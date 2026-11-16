@@ -34,9 +34,7 @@ value wins. Put `-base` and `-namespace` before the command following `-e`.
 
 When `-recover=true`, minimega attempts recovery after mesh initialization even
 if `-force=true`; `-force` only takes precedence when removing an existing
-command socket. The compiled `-h` text for `-recover` still says "only if
--force is not set"; the implementation in `cmd/minimega/main.go` runs recovery
-whenever `-recover` is set, so treat that help string as stale on this point.
+command socket.
 
 When `-base` changes while `-filepath` retains its default value, minimega
 rebases the file path to `<base>/files`.
