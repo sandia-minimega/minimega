@@ -56,6 +56,22 @@ func consoleWsHandler(tty *os.File, pid int) func(*websocket.Conn) {
 			tty.Close()
 		}()
 
+		// attached: cancel the reaper for never-attached consoles. The reaper
+		// may have closed this pty and reaped the child after consoleHandler
+		// looked it up, in which case pid may be reused: check that this pty
+		// is still the registered one before touching the process.
+		ptyMu.Lock()
+		if ptys[pid] != tty {
+			ptyMu.Unlock()
+			log.Warn("console %v was reaped before attach", pid)
+			return
+		}
+		if t, ok := ptyReapers[pid]; ok {
+			t.Stop()
+			delete(ptyReapers, pid)
+		}
+		ptyMu.Unlock()
+
 		proc, err := os.FindProcess(pid)
 		if err != nil {
 			log.Error("unable to find process: %v", pid)
@@ -74,6 +90,8 @@ func consoleWsHandler(tty *os.File, pid int) func(*websocket.Conn) {
 		ptyMu.Lock()
 		defer ptyMu.Unlock()
 
-		delete(ptys, pid)
+		if ptys[pid] == tty {
+			delete(ptys, pid)
+		}
 	}
 }
