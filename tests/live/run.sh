@@ -8,14 +8,14 @@
 #   sudo tests/live/run.sh [image]
 #
 # Steps:
-#   1. pull the image (the one CI published, by default)
+#   1. pull the minimega and miniweb images (the ones CI published, by default)
 #   2. build the KVM guest kernel/initrd with the image's vmbetter (tests/live/image/live.conf)
 #   3. unpack the initrd as the filesystem of the containers, if the group has any
-#   4. start minimega from the image exactly as docker/README.md documents
+#   4. start minimega and miniweb from the images exactly as docker/README.md documents
 #   5. load tests/live/$LIVE_GROUP/topology.mm with "mm read" (the CLI path)
 #      after sourcing tests/live/$LIVE_GROUP/setup.sh, if the group has one
 #   6. run the Go tests in tests/live/$LIVE_GROUP over the command socket (the phenix path)
-#   7. collect diagnostics, tear the experiment down, and stop the container
+#   7. collect diagnostics, tear the experiment down, and stop the containers
 #
 # Requirements: Linux, root, Docker, /dev/kvm (not with LIVE_QEMU), the
 # openvswitch kernel module, and Go (unless LIVE_TEST_BIN points at a prebuilt test binary).
@@ -26,8 +26,12 @@
 #                         topology.mm and the group's Go tests (default: core)
 #   LIVE_IMAGE            image to test (default: first argument, then
 #                         ghcr.io/sandia-minimega/minimega:master)
-#   LIVE_PULL=0           use a local image without pulling
-#   LIVE_CONTAINER        container name (default: minimega)
+#   LIVE_MINIWEB_IMAGE    miniweb image to test (default: the minimega image
+#                         with the name miniweb, e.g. ghcr.io/sandia-minimega/miniweb:master;
+#                         required when the minimega image is given by digest)
+#   LIVE_PULL=0           use local images without pulling
+#   LIVE_CONTAINER        container name (default: minimega); the miniweb
+#                         container gets the same name with a "-miniweb" suffix
 #   LIVE_MM_BASE          minimega base dir, same path on host and in the
 #                         container (default: /tmp/minimega)
 #   LIVE_ARTIFACTS        output directory (default: ./live-artifacts)
@@ -41,12 +45,12 @@
 #   LIVE_TEST_ARGS        extra arguments for the test binary (e.g. -test.run)
 #   LIVE_LOGLEVEL         minimega log level (default: info, or debug for a
 #                         group with containers)
-#   LIVE_KEEP=1           leave the experiment and container running
+#   LIVE_KEEP=1           leave the experiment and containers running
 #   LIVE_FORCE=1          replace an existing container and delete a non-empty
 #                         base directory
 #   LIVE_COVERDIR         host directory for the coverage counters of minimega
-#                         and miniweb in an image built with COVERAGE=1 (the
-#                         container gets it as GOCOVERDIR); absolute, empty or
+#                         and miniweb in images built with COVERAGE=1 (both
+#                         containers get it as GOCOVERDIR); absolute, empty or
 #                         missing, and outside LIVE_MM_BASE, which this script
 #                         deletes
 #   LIVE_GUEST_DIR        directory with a prebuilt live.kernel and live.initrd
@@ -66,7 +70,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 IMAGE="${1:-${LIVE_IMAGE:-ghcr.io/sandia-minimega/minimega:master}}"
+MINIWEB_IMAGE="${LIVE_MINIWEB_IMAGE:-$(sed -E 's#(^|/)minimega([:@]|$)#\1miniweb\2#' <<<"${IMAGE}")}"
 CONTAINER="${LIVE_CONTAINER:-minimega}"
+MINIWEB_CONTAINER="${CONTAINER}-miniweb"
 MM_BASE="${LIVE_MM_BASE:-/tmp/minimega}"
 MM_FILES="${MM_BASE}/files"
 STAGE="${MM_FILES}/live"
@@ -81,6 +87,9 @@ mm() { timeout "${MM_TIMEOUT:-0}" docker exec -i "${CONTAINER}" minimega -e "$@"
 # --- preflight ---------------------------------------------------------------
 
 GROUP="${LIVE_GROUP:-core}"
+[[ "${MINIWEB_IMAGE}" != "${IMAGE}" ]] || die "unable to derive the miniweb image from ${IMAGE}; set LIVE_MINIWEB_IMAGE"
+# a digest names one image, so the miniweb image has a different digest
+[[ -n "${LIVE_MINIWEB_IMAGE:-}" || "${IMAGE}" != *@* ]] || die "unable to derive the miniweb image from the digest reference ${IMAGE}; set LIVE_MINIWEB_IMAGE"
 [[ "${GROUP}" =~ ^[A-Za-z0-9_-]+$ ]] || die "LIVE_GROUP must be a plain directory name, got '${GROUP}'"
 [[ -f "${SCRIPT_DIR}/${GROUP}/topology.mm" ]] || die "no test group ${GROUP}: ${SCRIPT_DIR}/${GROUP}/topology.mm not found"
 
@@ -132,9 +141,9 @@ if [[ -n "${COVERDIR}" ]]; then
     COVER_ARGS=(-v "${COVERDIR}:${COVERDIR}" -e GOCOVERDIR="${COVERDIR}")
 fi
 
-if docker inspect "${CONTAINER}" >/dev/null 2>&1 || [[ -S "${MM_BASE}/minimega" ]]; then
-    [[ "${LIVE_FORCE:-0}" == "1" ]] || die "container ${CONTAINER} or ${MM_BASE}/minimega exists; set LIVE_FORCE=1 to replace it"
-    docker rm -f "${CONTAINER}" >/dev/null 2>&1
+if docker inspect "${CONTAINER}" >/dev/null 2>&1 || docker inspect "${MINIWEB_CONTAINER}" >/dev/null 2>&1 || [[ -S "${MM_BASE}/minimega" ]]; then
+    [[ "${LIVE_FORCE:-0}" == "1" ]] || die "container ${CONTAINER}, container ${MINIWEB_CONTAINER}, or ${MM_BASE}/minimega exists; set LIVE_FORCE=1 to replace it"
+    docker rm -f "${MINIWEB_CONTAINER}" "${CONTAINER}" >/dev/null 2>&1
 fi
 # a leftover base directory (even without a socket) is only removed on request
 if [[ -n "$(ls -A "${MM_BASE}" 2>/dev/null)" ]]; then
@@ -150,10 +159,15 @@ lsmod | grep -q '^openvswitch' || log "warning: openvswitch module not loaded; O
 # --- image -------------------------------------------------------------------
 
 if [[ "${LIVE_PULL:-1}" == "1" ]]; then
-    log "pulling ${IMAGE}"
-    docker pull -q "${IMAGE}" || die "unable to pull ${IMAGE}"
+    for img in "${IMAGE}" "${MINIWEB_IMAGE}"; do
+        log "pulling ${img}"
+        docker pull -q "${img}" || die "unable to pull ${img}"
+    done
 fi
-docker image inspect "${IMAGE}" --format 'image {{.Id}} created {{.Created}}' | tee "${ARTIFACTS}/image.txt"
+for img in "${IMAGE}" "${MINIWEB_IMAGE}"; do
+    docker image inspect "${img}" --format "${img} {{.Id}} created {{.Created}}" || die "image ${img} not found"
+done > "${ARTIFACTS}/image.txt"
+cat "${ARTIFACTS}/image.txt"
 
 if [[ -n "${LIVE_GUEST_DIR:-}" ]]; then
     log "using guest image from ${LIVE_GUEST_DIR}"
@@ -224,26 +238,29 @@ fi
 
 # --- start minimega ----------------------------------------------------------
 
-# docker stop sends SIGTERM to start-minimega.sh, which stops minimega and then
-# miniweb and waits for each; a coverage build writes its counters as it exits.
-# The teardown took 1 s after a passed run (the "stopped" line below
-# logs it). The timeout leaves room for a failed run that still has VMs.
+# docker stop sends SIGTERM to miniweb, and to minimega through the init process
+# of its container, and waits for each; a coverage build writes its counters as
+# it exits. The teardown took 1 s after a passed run (the "stopped" lines below
+# log it). The timeout leaves room for a failed run that still has VMs.
 STOP_TIMEOUT=60
 
 cleanup() {
     if [[ "${LIVE_KEEP:-0}" == "1" ]]; then
-        log "LIVE_KEEP=1: leaving ${CONTAINER} running"
+        log "LIVE_KEEP=1: leaving ${CONTAINER} and ${MINIWEB_CONTAINER} running"
         return
     fi
     # a group's setup.sh may define group_cleanup for what it started
     declare -F group_cleanup >/dev/null && group_cleanup
-    if docker inspect "${CONTAINER}" >/dev/null 2>&1; then
+    # miniweb first, because it is in the network namespace of ${CONTAINER}
+    for name in "${MINIWEB_CONTAINER}" "${CONTAINER}"; do
+        docker inspect "${name}" >/dev/null 2>&1 || continue
         stop_start=$(date +%s)
-        docker stop -t "${STOP_TIMEOUT}" "${CONTAINER}" >/dev/null 2>&1 || true
-        log "stopped ${CONTAINER} in $(( $(date +%s) - stop_start ))s"
-    fi
+        docker stop -t "${STOP_TIMEOUT}" "${name}" >/dev/null 2>&1 || true
+        log "stopped ${name} in $(( $(date +%s) - stop_start ))s"
+    done
+    docker logs "${MINIWEB_CONTAINER}" > "${ARTIFACTS}/logs/miniweb-container.log" 2>&1 || true
     docker logs "${CONTAINER}" > "${ARTIFACTS}/logs/container.log" 2>&1 || true
-    docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+    docker rm -f "${MINIWEB_CONTAINER}" "${CONTAINER}" >/dev/null 2>&1 || true
     if [[ -n "${COVERDIR}" ]]; then
         log "coverage counters: $(ls "${COVERDIR}" | wc -l) files in ${COVERDIR}"
     fi
@@ -262,6 +279,7 @@ log "starting ${CONTAINER}"
 docker run -d \
     --name "${CONTAINER}" \
     --hostname minimega \
+    --init \
     --privileged \
     --cap-add ALL \
     --cgroupns private \
@@ -286,9 +304,20 @@ for _ in $(seq 1 60); do
 done
 mm version || { docker logs "${CONTAINER}" | tail -50; die "minimega did not start"; }
 
+# miniweb shares the network namespace of the minimega container, which
+# publishes port 9001, and reaches minimega over the socket in MM_BASE.
+log "starting ${MINIWEB_CONTAINER}"
+docker run -d \
+    --name "${MINIWEB_CONTAINER}" \
+    --network "container:${CONTAINER}" \
+    -v "${MM_BASE}:${MM_BASE}" \
+    -e MINIWEB_BASE="${MM_BASE}" \
+    ${COVER_ARGS[@]+"${COVER_ARGS[@]}"} \
+    "${MINIWEB_IMAGE}" >/dev/null || die "unable to start miniweb"
+
 # --- group setup -------------------------------------------------------------
 
-# A group can prepare more than the one container (e.g. mesh peers) in an
+# A group can prepare more than these containers (e.g. mesh peers) in an
 # optional setup.sh, sourced here with this script's variables and helpers.
 if [[ -f "${SCRIPT_DIR}/${GROUP}/setup.sh" ]]; then
     log "running ${GROUP}/setup.sh"

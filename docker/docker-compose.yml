@@ -1,14 +1,16 @@
-# minimega in one container, with Open vSwitch and miniweb. See README.md in
-# this directory.
+# minimega and Open vSwitch in one container, and miniweb in a second one. See
+# README.md in this directory.
 #
-# Set MINIMEGA_IMAGE to use an image other than the latest release, for
-# example the latest build of the master branch:
+# Set MINIMEGA_IMAGE and MINIWEB_IMAGE to use images other than the latest
+# release, for example the latest build of the master branch:
 #
-#   MINIMEGA_IMAGE=ghcr.io/sandia-minimega/minimega:master docker compose up -d
+#   MINIMEGA_IMAGE=ghcr.io/sandia-minimega/minimega:master \
+#   MINIWEB_IMAGE=ghcr.io/sandia-minimega/miniweb:master docker compose up -d
 #
-# To build the image from this checkout and name it "minimega":
+# To build the images from this checkout and name them "minimega" and
+# "miniweb":
 #
-#   MINIMEGA_IMAGE=minimega docker compose up -d --build
+#   MINIMEGA_IMAGE=minimega MINIWEB_IMAGE=miniweb docker compose up -d --build
 name: minimega
 
 services:
@@ -18,6 +20,7 @@ services:
     build:
       context: ../
       dockerfile: docker/Dockerfile
+      target: minimega
     container_name: minimega
     # Open vSwitch, KVM, taps, and disk injection need full access to the host.
     privileged: true
@@ -27,8 +30,8 @@ services:
     # minimega stops its VMs before it exits.
     stop_grace_period: 30s
     environment:
-      # Write the log to the mounted directory. Other MM_*, MINIWEB_*, and
-      # OVS_* variables also go here.
+      # Write the log to the mounted directory. Other MM_* and OVS_* variables
+      # also go here.
       MM_LOGFILE: /var/log/minimega/minimega.log
     logging:
       driver: "json-file"
@@ -50,3 +53,62 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
+
+  miniweb:
+    image: ${MINIWEB_IMAGE:-ghcr.io/sandia-minimega/miniweb:latest}
+    build:
+      context: ../
+      dockerfile: docker/Dockerfile
+      target: miniweb
+    container_name: miniweb
+    # miniweb proxies VNC and container consoles straight to the per-VM shim
+    # ports that minimega opens, so it shares the minimega network: here, the
+    # network of the host.
+    # This also means `ports` and `hostname` cannot be set on this service.
+    network_mode: "service:minimega"
+    # When an override takes minimega off the host network, each start of
+    # minimega creates a new network namespace, so restart miniweb with it.
+    # Compose does not do this after a crash restart.
+    depends_on:
+      minimega:
+        condition: service_started
+        restart: true
+    restart: unless-stopped
+    # miniweb spawns a minimega client per web console; an init process reaps
+    # the ones whose browser tab goes away before the websocket closes.
+    init: true
+    # miniweb only serves files, talks to the minimega socket, and binds an
+    # unprivileged port, so it needs no capabilities of its own.
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    # Hardening for the reference deployment: nothing miniweb serves needs a
+    # writable image, so a compromise cannot rewrite the assets it hands to
+    # browsers. Drop `read_only` and `tmpfs` when developing or debugging in
+    # the container, where writing to the filesystem is the point. With
+    # `read_only` set, MINIWEB_LOGFILE has to point inside a mounted volume,
+    # such as /var/log/minimega.
+    read_only: true
+    tmpfs:
+    - /tmp
+    # The MINIWEB_* variables go here. The web console is off by default
+    # because it is an unauthenticated minimega command line. See "The web
+    # console" in README.md.
+    # environment:
+    #   MINIWEB_CONSOLE: /console-attach.sh
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    volumes:
+    - /etc/localtime:/etc/localtime:ro
+    - /tmp/minimega:/tmp/minimega
+    - /var/log/minimega:/var/log/minimega
+    # Uses the default MINIWEB_PORT; update it when changing the port.
+    # Off the host network, a miniweb left in the namespace of a stopped
+    # minimega has no routes, so the check fails and `docker ps` shows miniweb
+    # as unhealthy.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "[ $$(wc -l < /proc/net/route) -gt 1 ] && exec 3<>/dev/tcp/127.0.0.1/9001"]

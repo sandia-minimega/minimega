@@ -31,6 +31,7 @@ log "starting ${PEER}"
 docker run -d \
     --name "${PEER}" \
     --hostname "${PEER_HOST}" \
+    --init \
     --privileged \
     --cap-add ALL \
     --cgroupns private \

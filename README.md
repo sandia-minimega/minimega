@@ -59,7 +59,7 @@ vm flush  # remove the stopped VMs
 disconnect
 ```
 
-Then cleanly stop the container:
+Then cleanly stop the containers:
 
 ```shell
 sudo docker compose -f docker/docker-compose.yml down

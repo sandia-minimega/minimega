@@ -10,14 +10,15 @@ name: Live Tests
 # The containers job also checks with tests/live/stop.sh that the containers
 # stop with minimega in Docker; the DEB Build workflow checks it for systemd.
 #
-# Called by the Docker workflow: on master with the image it just pushed, on
-# pull requests with no image, so this job builds the checked-out code from
-# docker/Dockerfile and tests it in the same job. Run by hand (Actions > Live
-# Tests > Run workflow, or `gh workflow run live.yml --ref <branch>`), it
-# builds the dispatched branch the same way, so it works on a fork without a
-# pull request. Set "image" to test an existing image instead.
+# Called by the Docker workflow: on master with the minimega and miniweb images
+# it just pushed, on pull requests with no images, so this job builds the
+# checked-out code from docker/Dockerfile and tests it in the same job. Run by
+# hand (Actions > Live Tests > Run workflow, or `gh workflow run live.yml --ref
+# <branch>`), it builds the dispatched branch the same way, so it works on a
+# fork without a pull request. Set "image" (and optionally "miniweb-image") to
+# test existing images instead.
 #
-# When it builds the image, the core job builds minimega and miniweb with
+# When it builds the images, the core job builds minimega and miniweb with
 # coverage counters (COVERAGE=1), runs the tests of the Tier 2 packages as
 # root, and fails when a package is under its floor in
 # .github/coverage-floors-tier2.yml. The other groups use a normal build.
@@ -30,10 +31,20 @@ on:
         required: false
         type: string
         default: ""
+      miniweb-image:
+        description: miniweb image reference to test with image (empty derives it from image, which a digest reference does not allow)
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       image:
         description: Image to test, e.g. ghcr.io/sandia-minimega/minimega:master (empty builds this branch)
+        required: false
+        default: ""
+        type: string
+      miniweb-image:
+        description: miniweb image to test with image, e.g. ghcr.io/sandia-minimega/miniweb:master (empty derives it from image, which a digest reference does not allow)
         required: false
         default: ""
         type: string
@@ -56,8 +67,10 @@ jobs:
       LIVE_GROUP: ${{ matrix.group }}
       IMAGE: ${{ inputs.image || 'minimega:live' }}
       BUILD: ${{ inputs.image == '' }}
+      # empty lets run.sh derive the miniweb image from the minimega image
+      LIVE_MINIWEB_IMAGE: ${{ inputs.image == '' && 'miniweb:live' || inputs.miniweb-image }}
       # the coverage build and the Tier 2 gate: only the core group, and only
-      # when this job builds the image
+      # when this job builds the images
       COVER: ${{ inputs.image == '' && matrix.group == 'core' }}
     steps:
       - name: Checkout
@@ -91,6 +104,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
+          target: minimega
           push: false
           load: true
           tags: ${{ env.IMAGE }}
@@ -100,7 +114,22 @@ jobs:
             CHECKS=${{ github.event_name == 'pull_request' && '0' || '1' }}
             COVERAGE=${{ env.COVER == 'true' && '1' || '0' }}
 
-      - name: Use the local image
+      - name: Build miniweb container image
+        if: env.BUILD == 'true'
+        uses: docker/build-push-action@v7.3.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: miniweb
+          push: false
+          load: true
+          tags: ${{ env.LIVE_MINIWEB_IMAGE }}
+          # the same values as above, so the miniweb build reuses the Go build
+          build-args: |
+            CHECKS=${{ github.event_name == 'pull_request' && '0' || '1' }}
+            COVERAGE=${{ env.COVER == 'true' && '1' || '0' }}
+
+      - name: Use the local images
         if: env.BUILD == 'true'
         run: echo "LIVE_PULL=0" >> "$GITHUB_ENV"
 
@@ -165,7 +194,7 @@ jobs:
         run: |
           docs=()
           [[ "${LIVE_DOCS_SKIP:-}" == "1" ]] && docs=(LIVE_DOCS_DIR=)
-          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GROUP,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS,LIVE_COVERDIR \
+          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_MINIWEB_IMAGE,LIVE_GROUP,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS,LIVE_COVERDIR \
             "${docs[@]}" \
             LIVE_TEST_BIN="${{ runner.temp }}/live.test" \
             LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" \
@@ -198,7 +227,7 @@ jobs:
           key: ${{ steps.guest.outputs.cache-primary-key }}
 
       # The Tier 2 gate needs the coverage build, so it runs only in the core
-      # job, and only when this job built the image. The test tools come after
+      # job, and only when this job built the images. The test tools come after
       # the live run, because their Open vSwitch would compete with the one in
       # the container.
       - name: Merge the live coverage
@@ -208,8 +237,8 @@ jobs:
           go tool covdata merge -i="$RUNNER_TEMP/live-cover" -o=live-coverage/counters
           go tool covdata textfmt -i=live-coverage/counters -o=live-coverage/live.out \
             -pkg=github.com/sandia-minimega/minimega/v2/cmd/minimega,github.com/sandia-minimega/minimega/v2/cmd/miniweb
-          # only the daemon runs miniweb, so its counters show that it exited
-          # and was not killed
+          # only the miniweb container runs miniweb, so its counters show that
+          # it exited and was not killed
           grep -qE '/v2/cmd/miniweb/[^/]+\.go:.* [1-9][0-9]*$' live-coverage/live.out \
             || { echo "::error::no live coverage for cmd/miniweb"; exit 1; }
 

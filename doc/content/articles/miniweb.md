@@ -32,10 +32,13 @@ the socket goes away, miniweb redials on the next request.
 
 === "Docker"
 
-    The Docker image starts miniweb for you. See
-    [Running in Docker](docker.md). `start-minimega.sh` starts miniweb before
-    minimega with `-root=$MINIWEB_ROOT -addr=$MINIWEB_HOST:$MINIWEB_PORT`. The
-    defaults are `/opt/minimega/web`, `0.0.0.0`, and `9001`.
+    With Docker, miniweb has its own image and runs in its own container, next
+    to the minimega container. See
+    [Running in Docker](docker.md#starting-miniweb). `start-miniweb.sh` starts
+    miniweb with
+    `-root=$MINIWEB_ROOT -addr=$MINIWEB_HOST:$MINIWEB_PORT -base=$MINIWEB_BASE`.
+    The defaults are `/opt/minimega/web`, `0.0.0.0`, `9001`, and
+    `/tmp/minimega`.
 
 === "Source"
 
@@ -71,7 +74,7 @@ such as `-passwords`.
 
 At startup, miniweb registers every subdirectory of `-root` as a static file
 server at `/<name>/`. Examples are `/css/`, `/js/`, `/novnc/`, and `/xterm.js/`.
-The Docker image copies the built documentation to `/opt/minimega/web/docs`,
+The miniweb Docker image has the built documentation in `/opt/minimega/web/docs`,
 which is why <http://localhost:9001/docs/> works inside a container. To publish
 your own files the same way, create a directory under `-root`.
 

@@ -47,8 +47,8 @@ Write runtime tests using [minitest](minitest.md).
 View it with `go tool cover -html=coverage.out`, or summarize it per package
 with `./scripts/coverage.bash coverage.out`.
 
-The end-to-end tests in `tests/live/` boot a KVM topology from the minimega
-Docker image and drive it over the command socket (see
+The end-to-end tests in `tests/live/` boot a KVM topology from the minimega and
+miniweb Docker images and drive it over the command socket (see
 [`tests/live/README.md`](https://github.com/sandia-minimega/minimega/blob/master/tests/live/README.md)).
 
 ## Documentation

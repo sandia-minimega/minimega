@@ -90,9 +90,10 @@ all three where a path differs.
 
 === "Docker"
 
-    The Docker image bundles minimega, its dependencies, miniweb and this
-    documentation. It must run privileged, with the host's `/dev` and kernel
-    modules, because QEMU and Open vSwitch run inside it:
+    The Docker image bundles minimega and its dependencies. miniweb has an image
+    of its own, which you start in [chapter 5](05-miniweb.md). The minimega
+    container must run privileged, with the host's `/dev` and kernel modules,
+    because QEMU and Open vSwitch run inside it:
 
     ```bash
     docker pull ghcr.io/sandia-minimega/minimega:latest
