@@ -213,6 +213,10 @@ func cliLogMesh(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 
 	node := c.StringArgs["node"]
 
+	if node == hostname {
+		return errors.New("cannot use self as destination node for mesh logging")
+	}
+
 	if _, ok := meshageNode.Mesh()[node]; !ok {
 		return fmt.Errorf("node %s not in mesh", node)
 	}
@@ -239,6 +243,9 @@ func cliLogRing(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	size, err := strconv.Atoi(c.StringArgs["size"])
 	if err != nil {
 		return err
+	}
+	if size <= 0 {
+		return fmt.Errorf("invalid log ring size: %v", size)
 	}
 
 	if logRing != nil {
