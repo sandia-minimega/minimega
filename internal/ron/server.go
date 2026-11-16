@@ -470,6 +470,7 @@ func (s *Server) GetProcesses(uuid string) ([]*Process, error) {
 func (s *Server) GetExitCode(id int, client string) (int, error) {
 	var cid string
 
+	s.clientLock.Lock()
 	if _, ok := s.clients[client]; ok {
 		cid = client
 	} else {
@@ -480,6 +481,7 @@ func (s *Server) GetExitCode(id int, client string) (int, error) {
 			}
 		}
 	}
+	s.clientLock.Unlock()
 
 	if cid == "" {
 		return 0, fmt.Errorf("no client %s", client)
@@ -841,6 +843,11 @@ func (s *Server) recvFile(uuid string, f *File) error {
 		return err
 	}
 
+	// the name and uuid come from the guest, keep them inside the response dir
+	if !filepath.IsLocal(f.Name) || !filepath.IsLocal(uuid) {
+		return fmt.Errorf("invalid file name from client %q: %q", uuid, f.Name)
+	}
+
 	fpath := filepath.Join(s.responsePath(&f.ID), uuid, f.Name)
 	return f.Recv(fpath)
 }
@@ -1094,6 +1101,10 @@ func (s *Server) clientHandler(c *client) {
 					log.Error("file error from %v: %v", c.UUID, m.Error)
 					continue
 				}
+				if m.File == nil {
+					err = fmt.Errorf("file message from %v without a file", c.UUID)
+					break
+				}
 				if m.File.Data == nil && m.File.Offset == 0 {
 					// client requested file
 					err = s.sendFile(c, m.File.Name)
@@ -1102,6 +1113,10 @@ func (s *Server) clientHandler(c *client) {
 					err = s.recvFile(c.UUID, m.File)
 				}
 			case MESSAGE_CLIENT:
+				if m.Client == nil {
+					err = fmt.Errorf("client message from %v without a client", c.UUID)
+					break
+				}
 				if c.mangled {
 					m.Client.UUID = unmangle(m.Client.UUID)
 				}
@@ -1154,9 +1169,10 @@ func (s *Server) addClient(c *client) error {
 	return nil
 }
 
-// removeClient conditionally remove client from the client list, closing
-// connections if possible. It does nothing if the client list has a different
-// client for the same UUID, for example after the client reconnected.
+// removeClient removes c from the client list, if it is still the registered
+// client for its UUID, closing connections if possible. It does nothing if the
+// client list has a different client for the same UUID, for example after the
+// client reconnected.
 func (s *Server) removeClient(c *client) {
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
@@ -1166,24 +1182,30 @@ func (s *Server) removeClient(c *client) {
 	log.Debug("removeClient: %v", uuid)
 
 	if s.clients[uuid] == c {
-		c.conn.Close()
-
-		// with the client conn closed, close any lingering plumbing
-		c.pipeLock.Lock()
-		defer c.pipeLock.Unlock()
-		for _, p := range c.pipeReaders {
-			p.Close()
-		}
-		for _, p := range c.pipeWriters {
-			close(p)
-		}
-
-		// stop Goroutine sending heartbeats to this client
-		close(c.cancelHeartbeat)
-
-		delete(s.clients, uuid)
+		s.dropClient(c)
 		s.setCCActive(uuid, false)
 	}
+}
+
+// dropClient closes the client's connection, plumbing and heartbeat and
+// removes it from the client list. The caller must hold clientLock.
+func (s *Server) dropClient(c *client) {
+	c.conn.Close()
+
+	// with the client conn closed, close any lingering plumbing
+	c.pipeLock.Lock()
+	defer c.pipeLock.Unlock()
+	for _, p := range c.pipeReaders {
+		p.Close()
+	}
+	for _, p := range c.pipeWriters {
+		close(p)
+	}
+
+	// stop Goroutine sending heartbeats to this client
+	close(c.cancelHeartbeat)
+
+	delete(s.clients, c.UUID)
 }
 
 // sendCommands send a commands message to the specified UUID. If UUID is not
@@ -1264,16 +1286,39 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 func (s *Server) sendFile(c *client, filename string) error {
 	log.Debug("sendFile: %v to %v", filename, c.UUID)
 
+	// the name comes from the guest, keep it inside the files dir, links
+	// included. Names can leave the subpath: NewFilesSendCommand sends
+	// "../shared" for a file in the files dir.
+	root, err := filepath.EvalSymlinks(s.path)
+	if err != nil {
+		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
+	}
+	local := func(base, p string) bool {
+		rel, err := filepath.Rel(base, p)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	inFiles := func(p string) bool {
+		if !local(s.path, p) {
+			return false
+		}
+		// a missing file has no target to escape through, SendFile reports it
+		real, err := filepath.EvalSymlinks(p)
+		return err != nil || local(root, real)
+	}
+
 	// try to send version from subpath first
 	dir := filepath.Join(s.path, s.subpath)
 	fpath := filepath.Join(dir, filename)
-	if _, err := os.Stat(fpath); err == nil {
+	if _, err := os.Stat(fpath); err == nil && inFiles(fpath) {
 		// found file in subpath
 		return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
 	}
 
 	dir = s.path
 	fpath = filepath.Join(dir, filename)
+	if !inFiles(fpath) {
+		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
+	}
 	return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
 }
 
@@ -1557,10 +1602,7 @@ func (s *Server) reapClients() {
 
 		if !active {
 			log.Debug("client %v expired", k)
-			// the same as removeClient except we already hold clientLock
-			v.conn.Close()
-			close(v.cancelHeartbeat)
-			delete(s.clients, k)
+			s.dropClient(v)
 		}
 
 		s.setCCActive(k, active)
