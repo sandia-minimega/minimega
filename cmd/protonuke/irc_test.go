@@ -94,6 +94,12 @@ func ircPeer(t *testing.T, addr, nick string, seen *atomic.Int32, done <-chan st
 // the client's state concurrently. Run with -race. The client targets ::1, so
 // it only shows up in the channel if it could connect to an IPv6 address.
 func TestIRCClientNoRace(t *testing.T) {
+	if l, err := net.Listen("tcp6", "[::1]:0"); err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
+	} else {
+		l.Close()
+	}
+
 	// ircServer and ircClient read the port from the flag. Use an OS-assigned
 	// one so an occupied 6667 cannot make ircServer exit the test binary.
 	startIRC.Do(func() {
