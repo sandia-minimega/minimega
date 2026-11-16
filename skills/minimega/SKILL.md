@@ -64,9 +64,7 @@ depth; the essentials are:
   or `--`, and the last repeated flag wins. Put `-base` and `-namespace` before
   the command following `-e`.
 - **`-force` and `-recover`.** With `-recover=true`, recovery runs after mesh
-  initialization even if `-force=true`. The compiled `-h` text for `-recover`
-  says "only if -force is not set"; the implementation disagrees, so treat that
-  help string as stale.
+  initialization even if `-force=true`.
 - **No startup command file.** Server startup ignores positional arguments.
   Apply runtime configuration afterwards with `minimega -e read <file>`; the
   `check` form validates syntax without executing. `read` stops at invalid
@@ -308,13 +306,25 @@ Consult command help before mutating state; subcommand requirements evolve.
 
 Repository paths, relative to the minimega repository root:
 
-- `doc/content/articles/usage.md`: startup, scripts, command socket, mesh
-  operation, and logging.
+- `doc/content/articles/running.md`: startup flags, `MM_*` environment,
+  systemd service, attach and `-e`, recovery, and logging.
+- `doc/content/articles/cli.md`: builtins, scripts, `read`/`write`,
+  `background`, and the command socket.
+- `doc/content/articles/vm-lifecycle.md` and
+  `doc/content/articles/vm-config-reference.md`: VM lifecycle and every
+  `vm config` field.
+- `doc/content/articles/vmtypes.md`: KVM, container, Android, and bare-metal
+  behavior.
+- `doc/content/articles/networking.md`: netspec, VLAN aliases, taps, bridges,
+  dnsmasq, QoS, and NAT.
 - `doc/content/articles/namespaces.md`: namespace scheduling.
-- `doc/content/articles/vmtypes.md`: KVM and container behavior.
 - `doc/content/articles/vnc.md`: VNC recording, playback, typing, and copy and
   paste.
-- `docker/README.md`: container operation and configuration.
+- `doc/content/articles/cluster.md`: deploy, mesh operation, and multi-host
+  networking.
+- `doc/content/articles/docker.md` and `docker/README.md`: container operation
+  and configuration.
+- `doc/content/training/miniclass/index.md`: the training course.
 
 External:
 

@@ -46,7 +46,8 @@ To inject files into an image:
 
 Each argument after the image should be a source and destination pair,
 separated by a ':'. If the file paths contain spaces, use double quotes.
-Optionally, you may specify a partition (partition 1 will be used by default):
+Optionally, you may specify a partition. Without one, inject uses the only
+partition of the image, and fails if the image has more than one:
 
 	disk inject window7_miniccc.qc2:2 files "miniccc":"Program Files/miniccc"
 
@@ -89,8 +90,8 @@ To extract files from an image:
 Each argument after the image should be a source and destination pair,
 separated by a ':', where the source is a path within the image and the
 destination is a path on the host. If the file paths contain spaces, use
-double quotes. Optionally, you may specify a partition (partition 1 will be
-used by default):
+double quotes. Optionally, you may specify a partition. Without one, extract
+uses the only partition of the image, and fails if the image has more than one:
 
 	disk extract window7_miniccc.qc2:2 files "Program Files/miniccc":miniccc
 
