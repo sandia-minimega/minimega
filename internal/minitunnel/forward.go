@@ -3,6 +3,7 @@ package minitunnel
 import (
 	"fmt"
 	"net"
+	"sync"
 )
 
 type forward struct {
@@ -11,17 +12,35 @@ type forward struct {
 	host string
 	dst  int
 
-	listener    net.Listener
+	listener net.Listener
+
+	connLock    sync.Mutex // protects connections and closed
 	connections []net.Conn
+	closed      bool
 }
 
-func (f *forward) addConnection(c net.Conn) {
+// addConnection records c so that close closes it. After close, it closes c
+// instead and returns false, so the caller must not tunnel c.
+func (f *forward) addConnection(c net.Conn) bool {
+	f.connLock.Lock()
+	defer f.connLock.Unlock()
+
+	if f.closed {
+		c.Close()
+		return false
+	}
+
 	f.connections = append(f.connections, c)
+	return true
 }
 
 func (f *forward) close() {
 	f.listener.Close()
 
+	f.connLock.Lock()
+	defer f.connLock.Unlock()
+
+	f.closed = true
 	for _, conn := range f.connections {
 		conn.Close()
 	}
@@ -56,17 +75,16 @@ func (t *Tunnel) ListForwards() map[int]string {
 }
 
 func (t *Tunnel) CloseForward(id int) error {
+	t.sendLock.Lock()
 	f, ok := t.forwards[id]
+	delete(t.forwards, id)
+	t.sendLock.Unlock()
+
 	if !ok {
 		return fmt.Errorf("forwarder with ID %d not found", id)
 	}
 
 	f.close()
-
-	t.sendLock.Lock()
-	defer t.sendLock.Unlock()
-
-	delete(t.forwards, f.fid)
 	return nil
 }
 
