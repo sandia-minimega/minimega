@@ -5,12 +5,16 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 func qemuImgReply() map[string]interface{} {
@@ -670,5 +674,161 @@ func TestMountedImageClose(t *testing.T) {
 				t.Errorf("mount point exists = %v, want %v", exists, !c.disconnect)
 			}
 		})
+	}
+}
+
+func TestParseFilesDeleteList(t *testing.T) {
+	tests := []struct {
+		in   interface{}
+		want []string
+	}{
+		{[]string{"foo.txt", "bar.txt"}, []string{"foo.txt", "bar.txt"}},
+		{[]string{"a", "b,c"}, []string{"a", "b", "c"}},
+		{[]string{"a,b"}, []string{"a", "b"}},
+		{[]string{"a"}, []string{"a"}},
+		{"a,b", []string{"a", "b"}},
+	}
+	for _, tt := range tests {
+		_, got, err := parseFiles(tt.in, true)
+		if err != nil || !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("parseFiles(%v) = %v, %v; want %v", tt.in, got, err, tt.want)
+		}
+	}
+}
+
+func TestCLIDiskSnapshotNoDstDoesNotLeak(t *testing.T) {
+	old := *f_iomBase
+	*f_iomBase = t.TempDir()
+	defer func() { *f_iomBase = old }()
+
+	nfds := func() int {
+		ents, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Skip("needs /proc")
+		}
+		return len(ents)
+	}
+
+	c := &minicli.Command{StringArgs: map[string]string{"image": "missing.qcow2"}}
+	before := nfds()
+	for i := 0; i < 5; i++ {
+		// the source image does not exist so the snapshot fails
+		if err := cliDiskSnapshot(nil, c, &minicli.Response{}); err == nil {
+			t.Fatal("expected error")
+		}
+	}
+	if after := nfds(); after != before {
+		t.Errorf("leaked %d file descriptors", after-before)
+	}
+	if ents, _ := os.ReadDir(*f_iomBase); len(ents) != 0 {
+		t.Errorf("failed snapshot left %d temp files behind", len(ents))
+	}
+}
+
+// fake qemu-img printing a two-image backing chain.
+func TestCLIDiskInfoRecursiveInUsePerImage(t *testing.T) {
+	dir := t.TempDir()
+	top, base := filepath.Join(dir, "top.qcow2"), filepath.Join(dir, "base.qcow2")
+	for _, p := range []string{top, base} {
+		if err := os.WriteFile(p, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// only the backing image is locked
+	f, err := os.Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+
+	chain := fmt.Sprintf(`[{"filename":%q,"format":"qcow2","virtual-size":1,"actual-size":1,"backing-filename":"base.qcow2"},`+
+		`{"filename":%q,"format":"qcow2","virtual-size":1,"actual-size":1}]`, top, base)
+	bin := t.TempDir()
+	script := "#!/bin/sh\ncat <<'EOF'\n" + chain + "\nEOF\n"
+	if err := os.WriteFile(filepath.Join(bin, "qemu-img"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	c := &minicli.Command{
+		StringArgs: map[string]string{"image": top},
+		BoolArgs:   map[string]bool{"recursive": true},
+	}
+	resp := &minicli.Response{}
+	if err := cliDiskInfo(nil, c, resp); err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[string]string{}
+	for _, row := range resp.Tabular {
+		got[row[0]] = row[5]
+	}
+	if got[top] != "false" || got[base] != "true" {
+		t.Errorf("inuse by image = %v; want top false, base true", got)
+	}
+}
+
+func TestRemoveInMount(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	if err := os.WriteFile(victim, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mnt := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(mnt, "etc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(mnt, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mnt, "keep"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// a symlinked parent that leaves the mount is refused
+	if err := removeInMount(mnt, "etc/victim"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected escape error, got %v", err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("file outside the mount was removed: %v", err)
+	}
+
+	// a path under a regular file is not-exist, not a hard error
+	if err := removeInMount(mnt, "keep/x"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected not-exist for keep/x, got %v", err)
+	}
+
+	// a final symlink is removed as a link, not followed
+	if err := removeInMount(mnt, "link"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(mnt, "link")); !os.IsNotExist(err) {
+		t.Errorf("link not removed: %v", err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("link target was removed: %v", err)
+	}
+
+	// a final symlink to a directory outside is removed as a link too
+	if err := removeInMount(mnt, "etc"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("link target was removed: %v", err)
+	}
+
+	// a missing path reports not-exist; a normal file is removed
+	if err := removeInMount(mnt, "nope"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("got %v, want not-exist", err)
+	}
+	if err := removeInMount(mnt, "keep"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(mnt, "keep")); !os.IsNotExist(err) {
+		t.Errorf("file not removed: %v", err)
 	}
 }

@@ -90,7 +90,7 @@ func diskChainInfo(image string) ([]DiskInfo, error) {
 		if err != nil {
 			return infos, fmt.Errorf("[image %s] %v", image, err)
 		}
-		info.InUse, err = checkDiskInUse(image)
+		info.InUse, err = checkDiskInUse(info.Name)
 		if err != nil {
 			return infos, fmt.Errorf("could not check if image in use: %w", err)
 		}
@@ -543,6 +543,37 @@ func hasMountType(options []string) bool {
 	return false
 }
 
+// removeInMount deletes path (relative to the mounted image at mntDir). The
+// parent directory is resolved first and must stay inside mntDir, so a symlink
+// in the image (etc -> /etc) cannot redirect the delete to the host. A final
+// symlink is removed as a link, never followed. An absolute symlink inside the
+// image (var/run -> /run) resolves on the host, so it counts as an escape and
+// is refused. Returns an error wrapping
+// os.ErrNotExist when there is nothing to delete.
+// ponytail: check-then-remove leaves a TOCTOU window; the mount is operator
+// controlled. Switch to os.Root.RemoveAll when go.mod reaches 1.25.
+func removeInMount(mntDir, path string) error {
+	full := filepath.Join(mntDir, path)
+	if _, err := os.Lstat(full); errors.Is(err, syscall.ENOTDIR) {
+		// a path under a regular file (file/x) is as absent as a missing one
+		return fmt.Errorf("%w: %s", os.ErrNotExist, path)
+	} else if err != nil {
+		return err
+	}
+	root, err := filepath.EvalSymlinks(mntDir)
+	if err != nil {
+		return err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(full))
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(root, parent); err != nil || !filepath.IsLocal(rel) {
+		return fmt.Errorf("path escapes the image: %q", path)
+	}
+	return os.RemoveAll(filepath.Join(parent, filepath.Base(full)))
+}
+
 // diskInject injects files into or deletes files from a disk image.
 // dst/partition specify the image and the partition number. for injecting
 // files, pairs is the dst/src filepaths. for deleting files, paths is the
@@ -560,14 +591,10 @@ func diskInject(dst, partition string, pairs map[string]string, options []string
 	if delete {
 		// delete the file paths from mntDir.
 		for _, path := range paths {
-			mntPath := filepath.Join(mi.mntDir, path)
-			if _, err := os.Stat(mntPath); os.IsNotExist(err) {
+			if err := removeInMount(mi.mntDir, path); errors.Is(err, os.ErrNotExist) {
 				log.Warn("[image %s] path does not exist to delete: %v", dst, path)
-			} else {
-				err := os.RemoveAll(mntPath)
-				if err != nil {
-					return fmt.Errorf("[image %s] error deleting '%s': %v", dst, path, err)
-				}
+			} else if err != nil {
+				return fmt.Errorf("[image %s] error deleting '%s': %v", dst, path, err)
 			}
 		}
 	} else {
@@ -805,10 +832,8 @@ func parseFiles(files interface{}, delete bool) (map[string]string, []string, er
 	switch v := files.(type) {
 	case []string:
 		if delete {
-			if sliceContainsString(v, ",") {
-				paths = strings.Split(v[0], ",")
-			} else {
-				paths = []string{v[0]} // single file
+			for _, p := range v {
+				paths = append(paths, strings.Split(p, ",")...)
 			}
 		} else {
 			pairs, err = parseInjectPairs(v)
