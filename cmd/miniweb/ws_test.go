@@ -60,12 +60,85 @@ func TestConsoleWsHandlerRemoteClose(t *testing.T) {
 	}
 	defer cmd.Process.Kill()
 
+	ptyMu.Lock()
+	ptys[cmd.Process.Pid] = tty
+	ptyMu.Unlock()
+	defer func() {
+		ptyMu.Lock()
+		delete(ptys, cmd.Process.Pid)
+		ptyMu.Unlock()
+	}()
+
 	go func() {
 		peer.WriteString("$ ")
 		peer.Close()
 	}()
 
 	readUntilClose(t, websocket.Handler(consoleWsHandler(tty, cmd.Process.Pid)), "$ ")
+
+	// the handler unregisters the pty once it has stopped the process
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ptyMu.Lock()
+		_, ok := ptys[cmd.Process.Pid]
+		ptyMu.Unlock()
+		if !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pty still registered after the handler finished")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// If the reaper already closed the pty and reaped the child, the pid may belong
+// to another process by the time the websocket attaches, so consoleWsHandler
+// must not signal it.
+func TestConsoleWsHandlerReapedBeforeAttach(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tty := os.NewFile(uintptr(fds[0]), "tty")
+	peer := os.NewFile(uintptr(fds[1]), "peer")
+	defer peer.Close()
+
+	// stands in for an unrelated process that got the reaped child's pid;
+	// it is deliberately not in ptys
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+
+	h := consoleWsHandler(tty, cmd.Process.Pid)
+	handled := make(chan struct{})
+	srv := httptest.NewServer(websocket.Handler(func(ws *websocket.Conn) {
+		defer close(handled)
+		h(ws)
+	}))
+	defer srv.Close()
+	ws, err := websocket.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), "", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+
+	// the handler returns on its own; if it attached instead, it would sit in
+	// io.Copy until the client goes away
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		ws.Close()
+		<-handled
+	}
+
+	// the process must still be running (a killed child shows up as ESRCH or
+	// "process already finished" here)
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Errorf("handler killed an unregistered pid: %v", err)
+	}
 }
 
 // readUntilClose connects to h and reads the websocket until the server
