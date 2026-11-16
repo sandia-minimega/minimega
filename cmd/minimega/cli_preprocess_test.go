@@ -9,8 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // TestCLIPreprocessLeavesFileURLs checks that "file://" arguments, such as
@@ -152,5 +155,24 @@ func TestCLIPreprocessSiblingPrefixStaysInFilesDir(t *testing.T) {
 	got, err := cliPreprocess(srv.URL + *f_iomBase + "-evil/x.bin")
 	if err != nil || !strings.HasPrefix(got, *f_iomBase+string(filepath.Separator)) {
 		t.Errorf("got %q, %v; want a path under %q", got, err, *f_iomBase)
+	}
+}
+
+// TestCLIPreprocessorKeepsCCSendGlobs checks that cc send file globs reach the
+// command without the "file:" prefix, so that cc send expands them on the mesh
+// before it gets the files.
+func TestCLIPreprocessorKeepsCCSendGlobs(t *testing.T) {
+	base := useFileMesh(t)
+	writeTestFiles(t, base, "one.txt")
+	t.Setenv("CC_SEND_DIR", "dir")
+
+	c := minicli.MustCompile("cc send file:*.txt *.log file:$CC_SEND_DIR/[ab].txt file:one.txt")
+	if err := cliPreprocessor(c); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"*.txt", "*.log", "dir/[ab].txt", filepath.Join(base, "one.txt")}
+	if got := c.ListArgs["file"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("files = %q, want %q", got, want)
 	}
 }
