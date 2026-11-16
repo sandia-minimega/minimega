@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"syscall"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -86,14 +87,28 @@ func (ns *Namespace) disableAffinity() error {
 	ns.affinityMu.Lock()
 	defer ns.affinityMu.Unlock()
 
+	var errs []error
+
 	for cpu, pids := range ns.affinityCPUSets {
+		var failed []int
 		for _, pid := range pids {
 			if err := clearAffinity(pid); err != nil {
-				return err
+				// the VM may have exited; don't let that block disabling
+				if syscall.Kill(pid, 0) == syscall.ESRCH {
+					log.Warn("unable to clear affinity for exited %v: %v", pid, err)
+					continue
+				}
+				errs = append(errs, fmt.Errorf("unable to clear affinity for %v: %v", pid, err))
+				failed = append(failed, pid)
 			}
 		}
 
-		ns.affinityCPUSets[cpu] = nil
+		ns.affinityCPUSets[cpu] = failed
+	}
+
+	// keep the live PIDs that failed tracked so that a retry can reset them
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 
 	ns.affinityCPUSets = nil
@@ -105,7 +120,7 @@ func (ns *Namespace) disableAffinity() error {
 func setAffinity(cpu string, pid int) error {
 	log.Debug("set affinity to %v for %v", cpu, pid)
 
-	out, err := processWrapper("taskset", "-a", "-p", cpu, strconv.Itoa(pid))
+	out, err := processWrapper("taskset", "-a", "-c", "-p", cpu, strconv.Itoa(pid))
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, out)
 	}
