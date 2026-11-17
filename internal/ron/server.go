@@ -1175,7 +1175,6 @@ func (s *Server) addClient(c *client) error {
 // client reconnected.
 func (s *Server) removeClient(c *client) {
 	s.clientLock.Lock()
-	defer s.clientLock.Unlock()
 
 	// updateClient replaces c.Client while it holds clientLock
 	uuid := c.UUID
@@ -1185,22 +1184,19 @@ func (s *Server) removeClient(c *client) {
 		s.dropClient(c)
 		s.setCCActive(uuid, false)
 	}
+	s.clientLock.Unlock()
+
+	// c's handler is exiting, so its plumbing goes whether or not it was
+	// still registered
+	c.closePipes()
 }
 
-// dropClient closes the client's connection, plumbing and heartbeat and
-// removes it from the client list. The caller must hold clientLock.
+// dropClient closes the client's connection and heartbeat and removes it from
+// the client list. The caller must hold clientLock, and must call
+// c.closePipes after releasing it: closing cancelHeartbeat releases a pipe
+// write blocked in pipeHandler, which holds pipeLock until then.
 func (s *Server) dropClient(c *client) {
 	c.conn.Close()
-
-	// with the client conn closed, close any lingering plumbing
-	c.pipeLock.Lock()
-	defer c.pipeLock.Unlock()
-	for _, p := range c.pipeReaders {
-		p.Close()
-	}
-	for _, p := range c.pipeWriters {
-		close(p)
-	}
 
 	// stop Goroutine sending heartbeats to this client
 	close(c.cancelHeartbeat)
@@ -1585,17 +1581,22 @@ func (s *Server) clientReaper() {
 		case <-ticker.C:
 		}
 
-		s.reapClients()
+		// close the pipes outside clientLock, see dropClient
+		for _, v := range s.reapClients() {
+			v.closePipes()
+		}
 	}
 }
 
-// reapClients removes the clients that did not check in within clientExpiry.
-// It sets cc_active to false for the VMs of these clients and to true for the
-// VMs of all other clients.
-func (s *Server) reapClients() {
+// reapClients removes the clients that did not check in within clientExpiry
+// and returns them; the caller must call closePipes on each after reapClients
+// returns. It sets cc_active to false for the VMs of these clients and to true
+// for the VMs of all other clients.
+func (s *Server) reapClients() []*client {
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
 
+	var expired []*client
 	for k, v := range s.clients {
 		// checked in more recently than expiration time
 		active := time.Now().Sub(v.checkin) < s.clientExpiry
@@ -1603,10 +1604,13 @@ func (s *Server) reapClients() {
 		if !active {
 			log.Debug("client %v expired", k)
 			s.dropClient(v)
+			expired = append(expired, v)
 		}
 
 		s.setCCActive(k, active)
 	}
+
+	return expired
 }
 
 func (s *Server) getResponses(base string, raw bool) (string, error) {
