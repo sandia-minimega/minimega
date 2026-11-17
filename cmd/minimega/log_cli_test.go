@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"io"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -27,18 +27,17 @@ func TestCLILogRingInvalidSize(t *testing.T) {
 }
 
 func TestCLILogMeshSelfKeepsExisting(t *testing.T) {
-	oldHost, oldNode, oldMesh := hostname, meshageNode, logMeshNode
+	oldHost, oldMesh := hostname, logMeshNode
 	t.Cleanup(func() {
 		log.DelLogger("meshage")
-		hostname, meshageNode, logMeshNode = oldHost, oldNode, oldMesh
+		hostname, logMeshNode = oldHost, oldMesh
 	})
 
+	// an existing mesh logger to the head node; a discard writer stands in for
+	// meshageLogWriter so the test needs no meshage node
 	hostname = "self"
-	meshageNode, _ = meshage.NewNode(hostname, "", 1, nil, 19999, "test")
-
-	if err := setupMeshageLogging("head"); err != nil {
-		t.Fatal(err)
-	}
+	log.AddLogger("meshage", io.Discard, log.INFO, false)
+	logMeshNode = "head"
 
 	c := &minicli.Command{StringArgs: map[string]string{"node": hostname}}
 	if err := cliLogMesh(nil, c, &minicli.Response{}); err == nil {
