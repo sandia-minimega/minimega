@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
@@ -48,8 +49,9 @@ type meshageVMLaunch struct {
 // meshageVMResponse is sent back to the scheduler to notify it of any errors
 // that occurred
 type meshageVMResponse struct {
-	Errors []string // Errors from launch, can't actually encode error type
-	TID    int32    // unique ID for command/response pair
+	Errors   []string // Errors from launch, can't actually encode error type
+	Launched int      // number of VMs that launched
+	TID      int32    // unique ID for command/response pair
 }
 
 // meshageBulkCells is the number of table cells above which a response uses
@@ -63,10 +65,14 @@ const meshageBulkBytes = 64 << 10
 var (
 	meshageNode *meshage.Node
 
-	meshageCommandChan    = make(chan *meshage.Message, 1024)
-	meshageResponseChan   = make(chan *meshage.Message, 1024)
-	meshageVMLaunchChan   = make(chan *meshage.Message, 1024)
-	meshageVMResponseChan = make(chan *meshage.Message, 1024)
+	meshageCommandChan  = make(chan *meshage.Message, 1024)
+	meshageResponseChan = make(chan *meshage.Message, 1024)
+	meshageVMLaunchChan = make(chan *meshage.Message, 1024)
+
+	// meshageVMResponses has a channel for each launch that waits for its
+	// meshageVMResponse, indexed by TID
+	meshageVMResponses     = map[int32]chan meshageVMResponse{}
+	meshageVMResponsesLock sync.Mutex
 
 	meshageTimeout = time.Duration(math.MaxInt64) // default is no timeout
 )
@@ -137,7 +143,7 @@ func meshageMux(messages <-chan *meshage.Message) {
 		case meshageVMLaunch:
 			meshageVMLaunchChan <- m
 		case meshageVMResponse:
-			meshageVMResponseChan <- m
+			meshageVMResponseDeliver(m.Body.(meshageVMResponse))
 		case iomeshage.Message:
 			iom.Messages <- m
 		case miniplumber.Message:
@@ -271,10 +277,10 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 // meshageLaunchResponse wraps a remote launch response up into a
 // minicli.Response. Response is the number of VMs launched, as for local
 // launches.
-func meshageLaunchResponse(host string, queued *QueuedVMs, body meshageVMResponse) *minicli.Response {
+func meshageLaunchResponse(host string, body meshageVMResponse) *minicli.Response {
 	return &minicli.Response{
 		Host:     host,
-		Response: strconv.Itoa(len(queued.Names)),
+		Response: strconv.Itoa(body.Launched),
 		Error:    strings.Join(body.Errors, "\n"),
 	}
 }
@@ -285,16 +291,19 @@ func meshageLaunchResponse(host string, queued *QueuedVMs, body meshageVMRespons
 func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Responses {
 	out := make(chan minicli.Responses)
 
+	tid, wait := meshageVMResponseWait()
+
 	to := []string{host}
 	msg := meshageVMLaunch{
 		QueuedVMs: queued,
 		Namespace: namespace,
-		TID:       rand.Int31(),
+		TID:       tid,
 		From:      hostname,
 	}
 
 	go func() {
 		defer close(out)
+		defer meshageVMResponseDone(tid)
 
 		if _, err := meshageNode.Set(to, msg); err != nil {
 			out <- errResp(err)
@@ -303,27 +312,57 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 
 		log.Info("VM schedule sent to %v, waiting on response", host)
 
-		for {
-			// wait on a response from the client
-			select {
-			case resp := <-meshageVMResponseChan:
-				body := resp.Body.(meshageVMResponse)
-				if body.TID != msg.TID {
-					// put it back for another goroutine to pick up...
-					meshageVMResponseChan <- resp
-				} else {
-					resp := meshageLaunchResponse(host, queued, body)
-
-					out <- minicli.Responses{resp}
-					return
-				}
-			case <-time.After(meshageTimeout):
-				// Didn't hear back from any node within the timeout
-				log.Error("timed out waiting for %v to launch VMs", host)
-				return
-			}
+		// wait on a response from the client
+		select {
+		case body := <-wait:
+			out <- minicli.Responses{meshageLaunchResponse(host, body)}
+		case <-time.After(meshageTimeout):
+			// Didn't hear back from any node within the timeout
+			log.Error("timed out waiting for %v to launch VMs", host)
 		}
 	}()
 
 	return out
+}
+
+// meshageVMResponseWait returns a new TID and the channel that gets the
+// meshageVMResponse with that TID.
+func meshageVMResponseWait() (int32, <-chan meshageVMResponse) {
+	meshageVMResponsesLock.Lock()
+	defer meshageVMResponsesLock.Unlock()
+
+	for {
+		tid := rand.Int31()
+		if _, ok := meshageVMResponses[tid]; ok {
+			continue
+		}
+
+		c := make(chan meshageVMResponse, 1)
+		meshageVMResponses[tid] = c
+
+		return tid, c
+	}
+}
+
+// meshageVMResponseDone stops the wait for the response with tid.
+func meshageVMResponseDone(tid int32) {
+	meshageVMResponsesLock.Lock()
+	defer meshageVMResponsesLock.Unlock()
+
+	delete(meshageVMResponses, tid)
+}
+
+// meshageVMResponseDeliver sends resp to the launch that waits for it.
+func meshageVMResponseDeliver(resp meshageVMResponse) {
+	meshageVMResponsesLock.Lock()
+	c, ok := meshageVMResponses[resp.TID]
+	delete(meshageVMResponses, resp.TID)
+	meshageVMResponsesLock.Unlock()
+
+	if !ok {
+		log.Warn("invalid TID from VM response: %d", resp.TID)
+		return
+	}
+
+	c <- resp
 }

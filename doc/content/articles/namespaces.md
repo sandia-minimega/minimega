@@ -122,6 +122,10 @@ mm0  | 02 Jan 06 15:04 MST | 02 Jan 06 15:04 MST | completed | 2        | 0     
 launching anything. `ns schedule status` lists every scheduler run so far.
 Queued VMs do not appear in `vm info` until minimega launches them.
 
+Each node gets the VMs of one `vm launch` command in one launch. A node runs up
+to one launch for each CPU at the same time. In `ns schedule status`,
+`launched` and `failures` are numbers of VMs.
+
 ### Load
 
 The scheduler places each VM on the least loaded host. `ns load` shows or
