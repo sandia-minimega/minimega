@@ -28,9 +28,9 @@ The script configures the disk once and launches eleven VMs from it.
 ## Common configuration
 
 Some fields apply to every VM type: `memory`, `vcpus`, `networks`, `bonds`,
-`snapshot`, `uuid`, `backchannel`, `tags`, and the scheduler hints `schedule`,
-`colocate`, and `coschedule`. The rest are type specific, and minimega ignores
-fields that do not apply to the type that you launch.
+`snapshot`, `uuid`, `backchannel`, `cc-policy`, `tags`, and the scheduler hints
+`schedule`, `colocate`, and `coschedule`. The rest are type specific, and
+minimega ignores fields that do not apply to the type that you launch.
 
 | Type | Fields you will usually set | Details |
 |---|---|---|

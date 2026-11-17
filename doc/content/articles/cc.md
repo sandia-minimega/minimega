@@ -511,6 +511,23 @@ cc rtunnel 4444 myserver 80
 `cc rtunnel list` shows the reverse tunnels that are open on each client, or
 only on the VM that you name.
 
+### Tunnel requests from the guest
+
+A program in the guest can also ask minimega for a tunnel. `vm config cc-policy`
+sets what minimega does with these requests:
+
+| Policy | A request to listen on the host | A request to connect from the host |
+|---|---|---|
+| `strict` | refused | refused, except for a reverse tunnel that you made with `cc rtunnel` |
+| `legacy` (default) | allowed | allowed |
+
+`cc tunnel` works with both policies. Use `strict` for a guest that runs code
+that you do not trust:
+
+```minimega
+vm config cc-policy strict
+```
+
 ## Plumbing
 
 To attach a command's standard streams to minimega named pipes, prefix it with
@@ -539,3 +556,4 @@ client that matches the current filter.
     - [`cc mount`](../reference/minimega.md#cc-mount)
     - [`clear cc`](../reference/minimega.md#clear-cc)
     - [`vm config backchannel`](../reference/minimega.md#vm-config-backchannel)
+    - [`vm config cc-policy`](../reference/minimega.md#vm-config-cc-policy)

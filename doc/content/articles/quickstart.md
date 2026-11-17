@@ -135,6 +135,7 @@ nothing set, it shows the defaults:
     Coschedule limit: -1
     Colocate:
     Backchannel:      true
+    CC policy:
     Tags:             {}
 
     KVM configuration:
