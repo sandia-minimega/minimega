@@ -140,3 +140,64 @@ func TestMeshageVMResponseWait(t *testing.T) {
 		t.Error("the wait for a delivered response is still registered")
 	}
 }
+
+func TestVMConflicts(t *testing.T) {
+	vm := &KvmVM{BaseVM: &BaseVM{Name: "taken", BaseConfig: BaseConfig{UUID: "u1"}}}
+	vms := []VM{vm}
+
+	for _, tt := range []struct {
+		q        *QueuedVMs
+		want     string
+		warnings int
+	}{
+		{&QueuedVMs{Names: []string{"free", ""}}, "", 0},
+		{&QueuedVMs{Names: []string{"free", "taken"}}, "name `taken`", 0},
+		{&QueuedVMs{Names: []string{"free"}, VMConfig: VMConfig{BaseConfig: BaseConfig{UUID: "u1"}}}, "UUID `u1`", 0},
+		// a name that differs only in letter case gives a warning
+		{&QueuedVMs{Names: []string{"free", "Taken"}}, "", 1},
+	} {
+		warnings, err := vmConflicts(vms, []*QueuedVMs{tt.q})
+		if tt.want == "" && err != nil {
+			t.Errorf("%v: %v, want no error", tt.q.Names, err)
+		}
+		if tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+			t.Errorf("%v: %v, want an error with %q", tt.q.Names, err, tt.want)
+		}
+		if len(warnings) != tt.warnings {
+			t.Errorf("%v: warnings %q, want %d", tt.q.Names, warnings, tt.warnings)
+		}
+		for _, w := range warnings {
+			if !strings.Contains(w, "conflicts with existing vm `taken`") {
+				t.Errorf("%v: unexpected warning %q", tt.q.Names, w)
+			}
+		}
+	}
+}
+
+// TestQueueIndex checks that queued names conflict with each other, and that
+// the index starts again with an empty queue.
+func TestQueueIndex(t *testing.T) {
+	n := &Namespace{Name: "test", QueueVMs: true}
+
+	if _, err := n.Queue("a[1-3]", KVM, VMConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Queue("a2", KVM, VMConfig{}); err == nil || !strings.Contains(err.Error(), "already queued") {
+		t.Errorf("Queue of a queued name = %v, want already queued", err)
+	}
+	if _, err := n.Queue("b1", KVM, VMConfig{}); err != nil {
+		t.Errorf("Queue of a new name = %v", err)
+	}
+	// the index also finds a queued name that differs only in letter case
+	warnings, err := n.Queue("B1", KVM, VMConfig{})
+	if err != nil || len(warnings) != 1 || !strings.Contains(warnings[0], "conflicts with queued vm `b1`") {
+		t.Errorf("Queue of a name in another letter case = %q, %v, want one warning", warnings, err)
+	}
+
+	// what schedule and `ns flush` do
+	n.clearQueue()
+
+	if _, err := n.Queue("a2", KVM, VMConfig{}); err != nil {
+		t.Errorf("Queue after the queue was cleared = %v", err)
+	}
+}
