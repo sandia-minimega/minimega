@@ -34,7 +34,7 @@ override:
   - path: ^internal/meshage$
     threshold: 28
   - path: ^internal/miniplumber$
-    threshold: 59
+    threshold: 91
   - path: ^internal/minitunnel$
     threshold: 89
   - path: ^internal/nbd$
@@ -62,7 +62,7 @@ override:
   - path: ^pkg/minicli$
     threshold: 46
   - path: ^pkg/miniclient$
-    threshold: 0
+    threshold: 74
   - path: ^pkg/minilog$
     threshold: 32
   - path: ^pkg/minipager$
@@ -93,4 +93,4 @@ override:
   - path: ^internal/pcapfile$
     threshold: 95
   - path: ^tests/live/harness$
-    threshold: 40
+    threshold: 52

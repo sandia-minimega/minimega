@@ -25,8 +25,10 @@ A pipe delivers a write to the readers that the mode of the pipe selects. If
 there are no readers, the pipe discards the message, and it keeps no messages
 for a reader that attaches later. A write can return before the readers consume
 the message. The `pipe` command queues its messages, and the pipe delivers them
-in order, so a slow reader delays the messages behind it. A slow reader also
-slows a writer that streams lines, such as `minimega -pipe`.
+in order, so a slow reader delays the messages behind it. A slow reader on the
+same host can also slow a writer that streams lines, such as `minimega -pipe`. A
+reader on a different host does not slow the writer, and its messages wait in
+memory on that host.
 
 Each message is at most 1 MiB. If a single input line exceeds that size,
 `minimega -pipe` and `miniccc -pipe` exit with an error.
@@ -65,6 +67,11 @@ pipe foo "Or would you rather use English?"
 
 The reader prints both lines. The same commands work from a VM with
 `miniccc -pipe foo` and from any other minimega instance in the mesh.
+
+A `minimega -pipe` process prints every line that is written to the pipe, also
+the lines that it writes itself. When its standard input closes, it exits after
+minimega writes all of its lines to the pipe, so a slow reader can delay the
+exit.
 
 Attach the streams of a guest program directly:
 
@@ -105,6 +112,9 @@ clear pipe foo mode
 
 `clear pipe <name> mode` returns the pipe to `all`.
 
+A `minimega -pipe` process that writes to the pipe also reads from it, so it can
+be the reader that gets its own message.
+
 ### Logging a pipe
 
 To see what flows through a pipe without attaching a reader, turn on logging.
@@ -121,9 +131,10 @@ clear pipe foo log
 
 A via is an external program that runs once for every reader on every write. It
 gets the message on its standard input, and minimega delivers its output to
-that reader in place of the original message. Use vias for values that differ
-per reader. In this example, each reader on `foo` gets its own normally
-distributed sample around the mean that the writer sent.
+that reader in place of the original message. In the round-robin and random
+modes, the via runs only for the reader that gets the message. Use vias for
+values that differ per reader. In this example, each reader on `foo` gets its
+own normally distributed sample around the mean that the writer sent.
 
 ![A writer sends 1.5 to the pipe foo, and the via program normal gives each of three readers a different value](via.png){ data-title="A writer sends 1.5 to the pipe foo, and the via program normal gives each of three readers a different value" }
 
