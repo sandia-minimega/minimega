@@ -96,7 +96,7 @@ type Pipe struct {
 	viaHost       string
 	readerCache   []int64
 	numMessages   int64
-	writes        []string // values queued by Write, sent in order by drainWrites
+	writes        []queuedWrite // values queued by Write, sent in order by drainWrites
 	writing       bool
 	deleteQueued  bool // PipeDeleteAfterWrites deletes the pipe when writes is empty
 
@@ -133,6 +133,18 @@ type Message struct {
 	Data    map[int64]string
 	Readers []int64
 	Value   string
+
+	// Skip is the ID of a reader that must not get the value of a
+	// MESSAGE_FORWARD or MESSAGE_VIA_WRITE: the reader of whoever wrote it.
+	// 0 means that every reader may get it.
+	Skip int64
+}
+
+// queuedWrite is a value that Write queued for a pipe. The reader with ID
+// skip, if any, doesn't get it.
+type queuedWrite struct {
+	value string
+	skip  int64
 }
 
 type int64Sorter []int64
@@ -196,8 +208,9 @@ func newPlumber(n mesh) *Plumber {
 }
 
 // forward a value written to a pipe on this host to the plumbers on the other
-// hosts, for recipient r as chosen by schedule. No lock may be held.
-func (p *Plumber) forward(pipe string, pp *Pipe, data string, r int64) error {
+// hosts, for recipient r as chosen by schedule. The reader with ID skip, if
+// any, doesn't get it. No lock may be held.
+func (p *Plumber) forward(pipe string, pp *Pipe, data string, r, skip int64) error {
 	if p.node == nil {
 		return nil
 	}
@@ -212,7 +225,7 @@ func (p *Plumber) forward(pipe string, pp *Pipe, data string, r int64) error {
 			refreshed = true
 		}
 
-		m, ok, err := p.forwardMessage(pipe, pp, data, r, r != SCHEDULE_ALL || refreshed)
+		m, ok, err := p.forwardMessage(pipe, pp, data, r, skip, r != SCHEDULE_ALL || refreshed)
 		if err != nil {
 			return err
 		}
@@ -243,7 +256,7 @@ func (p *Plumber) isCurrent(pipe string, pp *Pipe) bool {
 // forwardMessage builds the message that forward broadcasts. ok is false if
 // the pipe has a via and the reader cache was not refreshed for this value.
 // It returns errPipeReplaced if pp is no longer the pipe with that name.
-func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r int64, cached bool) (*Message, bool, error) {
+func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r, skip int64, cached bool) (*Message, bool, error) {
 	if !p.isCurrent(pipe, pp) {
 		return nil, false, errPipeReplaced
 	}
@@ -253,6 +266,7 @@ func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r int64, ca
 		Type: MESSAGE_FORWARD,
 		Pipe: pipe,
 		Data: make(map[int64]string),
+		Skip: skip,
 	}
 
 	// forwarding with an enabled via is much more involved than just
@@ -278,6 +292,10 @@ func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r int64, ca
 		}
 
 		for _, k := range readers {
+			if k == skip {
+				continue
+			}
+
 			d, err := pp.via(data)
 			if err != nil {
 				return nil, false, err
@@ -360,9 +378,9 @@ func (p *Plumber) drain(pipe string) {
 
 		switch m.Type {
 		case MESSAGE_FORWARD:
-			p.writeNoForward(m.Pipe, m.Data)
+			p.writeNoForward(m.Pipe, m.Data, m.Skip)
 		case MESSAGE_VIA_WRITE:
-			p.Write(m.Pipe, m.Value)
+			p.write(m.Pipe, m.Value, m.Skip)
 		case MESSAGE_VIA_HOST:
 			p.lock.Lock()
 
@@ -795,11 +813,22 @@ func (p *Plumber) NewWriterDone(pipe string) (chan<- string, <-chan struct{}) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	return p.newWriter(pipe)
+	return p.newWriter(pipe, 0)
 }
 
-// assume the lock is held
-func (p *Plumber) newWriter(pipe string) (chan<- string, <-chan struct{}) {
+// NewWriterExcept is like NewWriterDone, for a writer that also reads the pipe
+// with r: nothing sent on the writer is delivered to r. In round-robin and
+// random modes, one of the other readers gets it.
+func (p *Plumber) NewWriterExcept(pipe string, r *Reader) (chan<- string, <-chan struct{}) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	return p.newWriter(pipe, r.ID)
+}
+
+// assume the lock is held. The reader with ID skip, if any, gets nothing of
+// what is sent on the writer.
+func (p *Plumber) newWriter(pipe string, skip int64) (chan<- string, <-chan struct{}) {
 	log.Debug("newWriter: %v", pipe)
 
 	c := make(chan string)
@@ -820,7 +849,7 @@ func (p *Plumber) newWriter(pipe string) (chan<- string, <-chan struct{}) {
 		defer close(done)
 
 		for v := range c {
-			p.send(pipe, pp, v)
+			p.send(pipe, pp, v, skip)
 		}
 		pp.lock.Lock()
 		pp.numWriters--
@@ -830,8 +859,9 @@ func (p *Plumber) newWriter(pipe string) (chan<- string, <-chan struct{}) {
 	return c, done
 }
 
-// send delivers v to the readers of pipe, both local and across meshage
-func (p *Plumber) send(pipe string, pp *Pipe, v string) {
+// send delivers v to the readers of pipe, both local and across meshage. The
+// reader with ID skip, if any, doesn't get it.
+func (p *Plumber) send(pipe string, pp *Pipe, v string, skip int64) {
 	// don't do local writes if the via doesn't belong to
 	// us - post it to the owner instead.
 	if p.node != nil {
@@ -849,6 +879,7 @@ func (p *Plumber) send(pipe string, pp *Pipe, v string) {
 				From:  p.node.Name(),
 				Type:  MESSAGE_VIA_WRITE,
 				Pipe:  pipe,
+				Skip:  skip,
 				Value: v,
 			}
 
@@ -863,9 +894,9 @@ func (p *Plumber) send(pipe string, pp *Pipe, v string) {
 		}
 	}
 
-	r, err := p.schedule(pipe, pp)
+	r, err := p.schedule(pipe, pp, skip)
 	if err == nil {
-		err = p.forward(pipe, pp, v, r)
+		err = p.forward(pipe, pp, v, r, skip)
 	}
 	if errors.Is(err, errPipeReplaced) {
 		log.Debug("dropping value for pipe %v: %v", pipe, err)
@@ -875,12 +906,18 @@ func (p *Plumber) send(pipe string, pp *Pipe, v string) {
 		return
 	}
 
-	pp.write(v, r)
+	pp.write(v, r, skip)
 }
 
 // Write sends value to pipe without waiting for it to be delivered. Values
 // written to the same pipe are delivered in the order they were written.
 func (p *Plumber) Write(pipe string, value string) {
+	p.write(pipe, value, 0)
+}
+
+// write is Write for a value that the reader with ID skip, if any, doesn't
+// get.
+func (p *Plumber) write(pipe string, value string, skip int64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
@@ -895,7 +932,7 @@ func (p *Plumber) Write(pipe string, value string) {
 	pp.lock.Lock()
 	defer pp.lock.Unlock()
 
-	pp.writes = append(pp.writes, value)
+	pp.writes = append(pp.writes, queuedWrite{value, skip})
 
 	// a single goroutine per pipe sends queued values so they stay in order
 	if !pp.writing {
@@ -924,18 +961,19 @@ func (p *Plumber) drainWrites(pipe string, pp *Pipe) {
 		}
 
 		v := pp.writes[0]
-		pp.writes[0] = ""
+		pp.writes[0] = queuedWrite{}
 		pp.writes = pp.writes[1:]
 		pp.lock.Unlock()
 
-		p.send(pipe, pp, v)
+		p.send(pipe, pp, v.value, v.skip)
 	}
 }
 
 // Based on the pipe mode, choose a recipient - system wide. This means
 // querying other plumber's state over meshage. It returns errPipeReplaced if
-// pp is no longer the pipe with that name.
-func (p *Plumber) schedule(pipe string, pp *Pipe) (int64, error) {
+// pp is no longer the pipe with that name. The reader with ID skip, if any, is
+// never chosen.
+func (p *Plumber) schedule(pipe string, pp *Pipe, skip int64) (int64, error) {
 	var readers []int64
 
 	if !p.isCurrent(pipe, pp) {
@@ -965,10 +1003,15 @@ func (p *Plumber) schedule(pipe string, pp *Pipe) (int64, error) {
 	}
 
 	for k, _ := range pp.readers {
-		readers = append(readers, k)
+		if k != skip {
+			readers = append(readers, k)
+		}
 	}
-
-	readers = append(readers, pp.readerCache...)
+	for _, k := range pp.readerCache {
+		if k != skip {
+			readers = append(readers, k)
+		}
+	}
 
 	sort.Sort(int64Sorter(readers))
 
@@ -1063,7 +1106,7 @@ func (p *Plumber) hasVia(pipe string) bool {
 
 // write to a named pipe without forwarding the message over meshage or
 // scheduling its delivery
-func (p *Plumber) writeNoForward(pipe string, data map[int64]string) {
+func (p *Plumber) writeNoForward(pipe string, data map[int64]string, skip int64) {
 	p.lock.Lock()
 	pp, ok := p.pipes[pipe]
 	p.lock.Unlock()
@@ -1071,7 +1114,7 @@ func (p *Plumber) writeNoForward(pipe string, data map[int64]string) {
 	// pp.write can wait on readers, which may need the plumber lock
 	if ok {
 		for r, v := range data {
-			pp.write(v, r)
+			pp.write(v, r, skip)
 		}
 	}
 }
@@ -1432,7 +1475,10 @@ func (p *Pipe) via(value string) (string, error) {
 }
 
 // don't assume the plumber lock is held
-func (p *Pipe) write(value string, r int64) {
+// write a value to the pipe's readers on this host: to all of them if r is
+// SCHEDULE_ALL, else to the reader with ID r. The reader with ID skip, if
+// any, doesn't get it.
+func (p *Pipe) write(value string, r, skip int64) {
 	// values are sent after the pipe lock is released, so a reader that is
 	// slow or waiting on the plumber cannot block other users of the pipe
 	type delivery struct {
@@ -1461,6 +1507,10 @@ func (p *Pipe) write(value string, r int64) {
 			log.Debug("%s", fmt.Sprintf("pipe %v: %v", p.name, strings.TrimSpace(value)))
 		}
 		for _, c := range p.readers {
+			if c.ID == skip {
+				continue
+			}
+
 			d, err := p.via(value)
 			if err != nil {
 				log.Errorln(err)
@@ -1469,7 +1519,7 @@ func (p *Pipe) write(value string, r int64) {
 			out = append(out, delivery{c, d})
 		}
 	} else {
-		if c, ok := p.readers[r]; ok {
+		if c, ok := p.readers[r]; ok && r != skip {
 			if p.log {
 				log.Debug("%s", fmt.Sprintf("pipe %v: %v", p.name, strings.TrimSpace(value)))
 			}
