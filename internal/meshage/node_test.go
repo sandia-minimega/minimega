@@ -13,7 +13,7 @@ import (
 // peer as soon as its MSA arrives, before the periodic refresh that Mesh waits
 // for; iomeshage relies on this to decide whether it is alone in the mesh.
 func TestBroadcastRecipientsSeesNewPeer(t *testing.T) {
-	n := newNode("a", t.Name(), 0, net.IPv4(127, 0, 0, 1), 0, "test")
+	n := newNode("a", t.Name(), 0, DEFAULT_MSA_TIMEOUT, net.IPv4(127, 0, 0, 1), 0, "test")
 
 	// a is connected to b, and b's MSA says it is connected to a
 	n.network["a"] = []string{"b"}
