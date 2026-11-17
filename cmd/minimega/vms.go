@@ -73,17 +73,6 @@ var getFile = iomHelper
 // fields that take a file. If updatee is provided, it will periodically be sent
 // status update messages about file transfer status.
 func (q *QueuedVMs) GetFiles(updatee string) error {
-	files := []string{
-		q.ContainerConfig.Preinit,
-		q.KVMConfig.CdromPath,
-		q.KVMConfig.InitrdPath,
-		q.KVMConfig.KernelPath,
-		q.KVMConfig.MigratePath,
-	}
-	for _, f := range q.KVMConfig.Disks {
-		files = append(files, f.Path)
-	}
-
 	// A host without the extracted filesystem extracts the tarball itself. Do
 	// this first: the fetch of a file in the filesystem makes its directory.
 	if q.FilesystemTar != "" && !isDir(q.FilesystemPath) {
@@ -108,7 +97,7 @@ func (q *QueuedVMs) GetFiles(updatee string) error {
 		recordTarSource(q.FilesystemPath, q.FilesystemTar, false, true)
 	}
 
-	for _, f := range files {
+	for _, f := range q.files() {
 		if strings.HasPrefix(f, *f_iomBase) {
 			if _, err := getFile(f, updatee); err != nil {
 				return err
@@ -117,6 +106,29 @@ func (q *QueuedVMs) GetFiles(updatee string) error {
 	}
 
 	return nil
+}
+
+// files returns the paths of the files that the VMs in q use.
+func (q *QueuedVMs) files() []string {
+	files := []string{
+		q.ContainerConfig.Preinit,
+		q.KVMConfig.CdromPath,
+		q.KVMConfig.InitrdPath,
+		q.KVMConfig.KernelPath,
+		q.KVMConfig.MigratePath,
+	}
+	for _, f := range q.KVMConfig.Disks {
+		files = append(files, f.Path)
+	}
+	if p := q.FirecrackerConfig.FirecrackerSnapshotPath; p != "" && q.VMType == FIRECRACKER {
+		p = fcSnapshotPrefix(p)
+		files = append(files, p+".json", p+".state", p+".mem")
+		if size, _ := fcParseSize(q.FirecrackerConfig.FirecrackerScratch); size > 0 {
+			files = append(files, p+fcSaveSuffix(0, true))
+		}
+	}
+
+	return files
 }
 
 // Count of launched VMs, including the VMs that are launching.
@@ -380,6 +392,7 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 		}
 
 		var wg sync.WaitGroup
+		var fcBatch fcLaunchBatch
 
 		for _, vm := range reserved {
 			wg.Add(1)
@@ -396,10 +409,18 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 					errs <- err
 					return
 				}
+
+				if vm.GetType() == FIRECRACKER {
+					fcBatch.add(vm)
+				}
 			}(vm)
 		}
 
 		wg.Wait()
+
+		if fcBatch.len() > 0 {
+			log.Info("%v", fcBatch.message(time.Since(start)))
+		}
 
 		stop := time.Now()
 		log.Info("launched %v %v vms in %v", len(q.Names), q.VMType, stop.Sub(start))
