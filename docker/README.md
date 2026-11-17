@@ -43,11 +43,12 @@ This command uses the image of the latest release. To use an image that you
 `minimega`.
 
 With `docker run`, the container runs the `start-minimega.sh` script as PID 1,
-which takes care of starting openvswitch, miniweb, and finally minimega. With
-the [Compose file](#using-docker-compose), an init process is PID 1 and starts
-the script. On container stop, the script forwards the shutdown signal to
-minimega and removes stale PID/socket state. This means the minimega logs will
-be available in the container logs via Docker (`docker logs minimega`).
+which takes care of starting openvswitch, miniweb (unless
+`MINIWEB_ENABLED=false`), and finally minimega. With the
+[Compose file](#using-docker-compose), an init process is PID 1 and starts the
+script. On container stop, the script forwards the shutdown signal to minimega
+and removes stale PID/socket state. This means the minimega logs will be
+available in the container logs via Docker (`docker logs minimega`).
 
 The image includes the documentation in `/opt/minimega/docs`. With the default
 `MINIWEB_ROOT`, miniweb also serves it at
@@ -128,6 +129,15 @@ docker build -t minimega -f docker/Dockerfile .
 # Ensure the build was successful
 docker run --rm -it minimega /opt/minimega/bin/minimega -version
 ```
+
+## OOM killer
+
+`start-minimega.sh` sets `oom_score_adj` to -1000 for the Open vSwitch
+daemons. Set `MM_OOM_SCORE_ADJ=-1000` to also protect minimega.
+
+> [!CAUTION]
+> The VMs that minimega starts get the `oom_score_adj` value of minimega. With
+> -1000, the OOM killer cannot stop the VMs either.
 
 ## Extras
 
@@ -235,7 +245,11 @@ MM_FORCE=true
 MM_RECOVER=false
 MM_CGROUP=/sys/fs/cgroup
 MM_ABSSNAPSHOT=false
+MM_OOM_SCORE_ADJ=
 ```
+
+`MM_OOM_SCORE_ADJ` is empty by default, so the script does not change the
+`oom_score_adj` of minimega. See [OOM killer](#oom-killer).
 
 The defaults set for miniweb are:
 
@@ -244,7 +258,11 @@ MINIWEB_ROOT=/opt/minimega/web
 MINIWEB_HOST=0.0.0.0
 MINIWEB_PORT=9001
 MINIWEB_APPEND=
+MINIWEB_ENABLED=true
 ```
+
+Set `MINIWEB_ENABLED=false` to not start miniweb. With a value other than
+`true` or `false`, the script stops before it starts any service.
 
 The default miniweb root contains the bundled documentation under `docs/`.
 When `MINIWEB_ROOT` points elsewhere, the documentation remains available

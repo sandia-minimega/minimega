@@ -123,9 +123,9 @@ before you move from it to the new file.
 With `docker run`, the entry point, `/start-minimega.sh`, runs as PID 1. It
 removes a stale socket and PID file that a previous run left, starts Open
 vSwitch with `ovs-ctl`, and waits up to thirty seconds for `ovs-vsctl show` to
-succeed. Then it optionally adds host interfaces to a bridge, starts miniweb,
-and starts minimega with `-nostdin` and the flags that it builds from the
-variables below.
+succeed. Then it optionally adds host interfaces to a bridge, starts miniweb
+(unless `MINIWEB_ENABLED=false`), and starts minimega with `-nostdin` and the
+flags that it builds from the variables below.
 
 When you stop the container, the daemon receives SIGTERM and tears down VMs,
 taps and dnsmasq instances. A command after the image name replaces the entry
@@ -166,10 +166,12 @@ is unrelated to the `/etc/minimega/minimega.conf` of the host service.
 | `MM_CGROUP` | `/sys/fs/cgroup` | `-cgroup` |
 | `MM_ABSSNAPSHOT` | `false` | `-abssnapshot` |
 | `MM_APPEND` | empty | appended verbatim to the command line |
+| `MM_OOM_SCORE_ADJ` | empty | `oom_score_adj` of the minimega process |
 | `MINIWEB_ROOT` | `/opt/minimega/web` | miniweb `-root` |
 | `MINIWEB_HOST` | `0.0.0.0` | miniweb `-addr` (with `MINIWEB_PORT`) |
 | `MINIWEB_PORT` | `9001` | miniweb `-addr` |
 | `MINIWEB_APPEND` | empty | appended verbatim to the miniweb command line |
+| `MINIWEB_ENABLED` | `true` | with `false`, the entry point does not start miniweb |
 | `OVS_APPEND` | empty | extra arguments to `ovs-ctl start` |
 | `OVS_HOST_IFACE` | empty | host interfaces to add to a bridge |
 
@@ -191,6 +193,16 @@ you change `MM_BASE`, also change the `/tmp/minimega` mount. With the new
 the health check use the new directory. A value that is only in
 `/etc/default/minimega` does not reach `docker exec`, so use
 `minimega -base <path> -e ...` there.
+
+### OOM killer
+
+The entry point sets `oom_score_adj` to `-1000` for the Open vSwitch daemons,
+so the OOM killer does not stop them. Set `MM_OOM_SCORE_ADJ=-1000` to also
+protect minimega.
+
+!!! warning
+    The VMs that minimega starts get the `oom_score_adj` value of minimega.
+    With `-1000`, the OOM killer cannot stop the VMs either.
 
 ### Open vSwitch inside the container
 
@@ -255,6 +267,9 @@ documentation, served from `/opt/minimega/web/docs`. If you point
 !!! warning "miniweb has no password by default"
     Without `-passwords`, miniweb requires no login, and a visitor can list,
     start, stop, and kill VMs and connect to their consoles.
+
+Set `MINIWEB_ENABLED=false` to not start miniweb. With a value other than
+`true` or `false`, the entry point stops before it starts any service.
 
 `MINIWEB_APPEND` carries the miniweb flags that have no variable, for example
 `MINIWEB_APPEND="-passwords=/etc/miniweb/passwords"` to require a password (see
