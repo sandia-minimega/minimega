@@ -32,11 +32,15 @@ flowchart LR
   subgraph ctr [container guest]
     c2[miniccc]
   end
+  subgraph fc [Firecracker guest]
+    c4[miniccc]
+  end
   subgraph tcp [any guest]
     c3[miniccc]
   end
   mm ---|"virtio-serial (/dev/virtio-ports/cc)"| c1
   mm ---|"UNIX socket (/cc)"| c2
+  mm ---|"vsock (port 9002)"| c4
   mm ---|"TCP (cc listen, miniccc -parent)"| c3
   files -->|cc send| mm
   mm -->|cc recv| resp
@@ -86,6 +90,19 @@ The init of the container image runs:
 ```bash
 miniccc -family unix -parent /cc -logfile /miniccc.log
 ```
+
+### vsock (Firecracker guests)
+
+A Firecracker VM has no virtio-serial port, so the guest connects to the host
+over vsock:
+
+```bash
+miniccc -family vsock -port 9002
+```
+
+The guest kernel needs the virtio vsock transport. As over the virtio-serial
+port, minimega gives miniccc the UUID of the VM. See
+[Firecracker VMs](firecracker.md#command-and-control-over-vsock).
 
 ### TCP (any guest)
 
@@ -519,8 +536,9 @@ sets what minimega does with these requests:
 | Policy | A request to listen on the host | A request to connect from the host |
 |---|---|---|
 | `strict` | refused | refused, except for a reverse tunnel that you made with `cc rtunnel` |
-| `legacy` (default) | allowed | allowed |
+| `legacy` | allowed | allowed |
 
+The default is `strict` for Firecracker VMs and `legacy` for the other types.
 `cc tunnel` works with both policies. Use `strict` for a guest that runs code
 that you do not trust:
 
@@ -548,6 +566,7 @@ client that matches the current filter.
 
 - [Plumbing (pipes)](plumbing.md)
 - [Windows guests](windows.md)
+- [Firecracker VMs](firecracker.md)
 - [File management](file.md)
 - [Security considerations](security.md)
 - [Troubleshooting](troubleshooting.md)

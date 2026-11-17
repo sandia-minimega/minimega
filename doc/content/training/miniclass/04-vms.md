@@ -16,8 +16,8 @@ you launch two spare clients from a saved configuration. At the end, the
 sandwich is back exactly as it was, and you know why `vm start all` sometimes
 does nothing.
 
-Everything here applies to all three VM types. The last section introduces the
-other two.
+Everything here applies to all four VM types. The last section introduces the
+other three.
 
 ## The template
 
@@ -283,7 +283,7 @@ configurations, and runs the lifecycle and tag steps:
 
 ## The other VM types
 
-`vm launch kvm` is one of three type keywords. The same template, lifecycle,
+`vm launch kvm` is one of four type keywords. The same template, lifecycle,
 networking, `cc`, and capture commands apply to all of them.
 
 KVM VMs are QEMU processes. Each is a full machine with its own kernel, and it
@@ -306,6 +306,12 @@ from an AVD that you name with `vm config android-avd`. miniweb gives them a
 browser console with the display, input, GPS, and orientation.
 [Chapter 18](18-android.md) launches one.
 
+Firecracker VMs (`vm launch firecracker`) are small Linux guests that boot
+quickly from a kernel and a disk image. Each runs in a jail with a small device
+model, which suits many small nodes and guests that run code that you do not
+trust. They have no graphics console.
+[Firecracker VMs](../../articles/firecracker.md) describes them.
+
 Bare-metal firmware guests are KVM VMs with `vm config baremetal true`. They are
 QEMU with the PC devices removed, for firmware and RTOS images that are built
 for boards like the Arm MPS2. [Chapter 19](19-specialty-guests.md) boots one,
@@ -325,7 +331,7 @@ together with TPM-backed and Windows guests.
 - [VM lifecycle](../../articles/vm-lifecycle.md): configure, launch, start,
   the state table, tags and the instance directory.
 - [VM types](../../articles/vmtypes.md): KVM, containers,
-  Android and bare metal in detail.
+  Android, Firecracker and bare metal in detail.
 - [VM config reference](../../articles/vm-config-reference.md): every
   field, every `vm info` column.
 - References:

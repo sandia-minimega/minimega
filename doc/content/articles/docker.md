@@ -34,7 +34,7 @@ The image contains these paths:
 | `/opt/minimega/web/` | the miniweb root |
 | `/opt/minimega/web/docs/` | this documentation, also linked as `/opt/minimega/docs` |
 | `/usr/local/bin/mm` | `minimega -e "$@"`, a shortcut to run one command |
-| `/usr/local/bin/firecracker`, `/usr/local/bin/jailer` | Firecracker v1.17.0 and its jailer (not in release 3.4.0 and earlier) |
+| `/usr/local/bin/firecracker`, `/usr/local/bin/jailer` | Firecracker v1.17.0 and its jailer, for [Firecracker VMs](firecracker.md) (not in release 3.4.0 and earlier) |
 | `/start-minimega.sh` | the container's entry point |
 | `/usr/share/bash-completion/completions/minimega` | bash completion for shells inside the container |
 | `/usr/share/doc/minimega/` | `LICENSE` and the third-party licenses in `LICENSES/` |

@@ -37,7 +37,7 @@ sudo systemctl stop minimega
 ```
 
 The unit reads `/etc/minimega/minimega.conf` with `EnvironmentFile=` and passes
-each variable to an explicit flag on the `ExecStart` line, so that file is the
+the variables to explicit flags on the `ExecStart` line, so that file is the
 only place where you change how the service starts. The file is a symlink into
 `/opt/minimega`, and `readlink -f /etc/minimega/minimega.conf` shows which file
 you edit. Use only plain `KEY=value` lines in it.
@@ -60,6 +60,13 @@ you edit. Use only plain `KEY=value` lines in it.
 | `MM_CGROUP` | `-cgroup` | `/sys/fs/cgroup` | cgroup mount for containers |
 | `MM_PANIC` | `-panic` | `false` | panic on SIGINT or SIGTERM to dump stack traces |
 | `MM_ABSSNAPSHOT` | `-abssnapshot` | `false` | absolute backing-file paths in snapshots |
+| `MM_FIRECRACKER_DIR` | `-firecracker-dir` | `/var/lib/minimega/firecracker` | jails, instance directories and image cache of Firecracker VMs |
+| `MM_FIRECRACKER_UID_BASE` | `-firecracker-uid-base` | `2000000000` | first uid and gid of the Firecracker processes |
+| `MM_FIRECRACKER_LAUNCH_PARALLEL` | `-firecracker-launch-parallel` | `0` | Firecracker VMs that prepare at the same time |
+| `MM_FIRECRACKER_START_PARALLEL` | `-firecracker-start-parallel` | `0` | Firecracker VMs that boot at the same time |
+
+The `ExecStart` line has no flag for the four `MM_FIRECRACKER_*` variables. The
+daemon reads them from its environment.
 
 Only the legacy init script uses `MINIMEGA_DIR` from the same file.
 
@@ -143,6 +150,10 @@ run `minimega -e read /path/to/script.mm` (see
 | `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers |
 | `-hashfiles` | `false` | hash files served by the file API |
 | `-abssnapshot` | `false` | write absolute paths to backing images into snapshots |
+| `-firecracker-dir` | `/var/lib/minimega/firecracker` | directory for the jails, instance directories and image cache of [Firecracker VMs](firecracker.md#the-firecracker-directory) |
+| `-firecracker-uid-base` | `2000000000` | first uid and gid of the Firecracker processes. Each VM uses the base plus its VM ID |
+| `-firecracker-launch-parallel` | `0` | maximum number of Firecracker VMs that prepare at the same time. `0` is the number of CPUs |
+| `-firecracker-start-parallel` | `0` | maximum number of Firecracker VMs that boot at the same time. `0` is the number of CPUs |
 | `-panic` | `false` | panic on SIGINT (Ctrl-C) or SIGTERM, for stack traces |
 | `-level` | `error` | log level: `debug`, `info`, `warn`, `error`, `fatal` |
 | `-logfile` | | file to log to. minimega creates the parent directories |
@@ -183,7 +194,9 @@ minimega keeps everything that it knows about the running experiment under
 Two daemons cannot share a base directory. If the socket exists, a second start
 with the same `-base` exits with `minimega appears to already be running,
 override with -force`. Check that the old instance is gone, then pass `-force`,
-which removes the stale socket.
+which removes the stale socket. Two daemons on one host also need different
+`-firecracker-dir` and `-firecracker-uid-base` values (see
+[Firecracker VMs](firecracker.md#startup-flags)).
 
 !!! warning
     Do not delete the base directory to remove the socket, because `files/` is
@@ -217,9 +230,10 @@ of the daemon, so a host process can take part in a pipeline (see
 
 If the base directory is left over from a crash and you want a clean slate,
 start with `-force`. minimega then removes the stale socket and ignores the old
-state. If the previous daemon died but its QEMU processes still run and you
-want them back, start with `-recover` instead. After the mesh comes up,
-recovery does the following:
+state, except that each start of minimega kills and removes the Firecracker VMs
+that the previous daemon left. If the previous daemon died but its QEMU
+processes still run and you want them back, start with `-recover` instead. After
+the mesh comes up, recovery does the following:
 
 - It reloads the VLAN allocations and host taps recorded under the base
   directory.
@@ -230,8 +244,8 @@ recovery does the following:
   process is gone comes back as `QUIT`.
 - It reattaches the taps and bonds of the VM to their bridges.
 
-Recovery handles only KVM VMs. It skips Android VMs with a warning and does not
-adopt containers.
+Recovery handles only KVM VMs. It skips Android and Firecracker VMs with a
+warning and does not adopt containers.
 
 The daemon attempts recovery whenever `-recover` is set, with or without
 `-force`. Both flags remove a stale socket, and `-force -recover` then adopts
@@ -305,10 +319,11 @@ daemon. To keep the daemon down, use `systemctl stop minimega`.
 
 If a daemon crashes and leaves VMs, taps or bridges behind, start a new daemon
 with `-force` and run [`nuke`](../reference/minimega.md#nuke). `nuke` kills the
-QEMU and dnsmasq processes recorded under the base directory and any
-containers, and deletes every `mega_tap*` interface on the host. It removes the
-bridges that minimega created (not ones that existed before it started). Then
-it deletes the whole base directory and exits.
+QEMU and dnsmasq processes recorded under the base directory, any containers,
+and the Firecracker VMs of this instance, and deletes every `mega_tap*`
+interface on the host. It removes the bridges that minimega created (not ones
+that existed before it started). Then it deletes the whole base directory and
+exits. It keeps the image cache in `-firecracker-dir`.
 
 !!! warning
     At its default location, `files/` is in the base directory, so `nuke` also

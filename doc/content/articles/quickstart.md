@@ -180,6 +180,17 @@ nothing set, it shows the defaults:
     Extra Args:        []
     Writable System:   false
     GRPC Base Port:    0
+
+    Firecracker configuration:
+    Firecracker Path: firecracker
+    Jailer Path:      jailer
+    PCI:              false
+    Entropy:          true
+    Vsock CID:        3
+    Snapshot:
+    Clone:            false
+    Scratch:
+    Injects:          []
     ```
 
 Two of these matter now. `Snapshot: true` means that disks are copy-on-write

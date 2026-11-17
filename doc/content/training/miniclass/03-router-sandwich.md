@@ -353,7 +353,8 @@ Three items in this output matter:
   one image. The backchannel is the virtio-serial port that miniccc talks over.
   If you switch it off, the router has no way to receive its configuration.
 
-minimega ignores the container and Android blocks below these for a KVM launch.
+minimega ignores the container, Android, and Firecracker blocks below these for
+a KVM launch.
 Each launched VM carries its own copy of this description, and
 `vm config clone <vm>` copies the description of a VM back into the template.
 [Chapter 4](04-vms.md) describes this command, and it launches spares from a

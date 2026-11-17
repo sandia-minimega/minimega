@@ -7,15 +7,15 @@ status: new
 
 minimega turns a description of a virtual machine into a running VM, and then
 lets you start, stop, inspect, and remove it. The commands are the same for all
-three VM types (`kvm`, `container`, and `android`). The type-specific details
-are in [VM types](vmtypes.md), and the
+four VM types (`kvm`, `container`, `android`, and `firecracker`). The
+type-specific details are in [VM types](vmtypes.md), and the
 [VM config reference](vm-config-reference.md) lists every `vm config`
 field.
 
 You need a running minimega (see [Running minimega](running.md)) and something
-to boot: a disk image, a container filesystem, or an Android AVD. The examples
-use the interactive prompt, but they also work in a command file or through
-`minimega -e` (see [Command line and scripting](cli.md)).
+to boot: a disk image, a kernel, a container filesystem, or an Android AVD. The
+examples use the interactive prompt, but they also work in a command file or
+through `minimega -e` (see [Command line and scripting](cli.md)).
 
 ## Configure, launch, start
 
@@ -25,8 +25,8 @@ minimega separates describing a VM from creating it and from running it:
    created yet.
 2. `vm launch <type> <name or count>` copies the current configuration into one
    or more new VMs. Each VM begins in the `BUILDING` state: its instance
-   directory, network taps, and (for KVM) the QEMU process exist, but the guest
-   is not executing.
+   directory, network taps, and (for KVM and Firecracker) the QEMU or
+   Firecracker process exist, but the guest is not executing.
 3. `vm start <target>` starts the guest and moves it to `RUNNING`.
 
 The current configuration is a template that persists between launches, so the
@@ -47,13 +47,15 @@ vm start all
 
 `vm config` with no arguments prints the template: one block for the fields
 that every type shares (`VM configuration:`) and one block for each type
-(`KVM configuration:`, `Container configuration:`, and
-`Android configuration:`).
+(`KVM configuration:`, `Container configuration:`, `Android configuration:`, and
+`Firecracker configuration:`).
 
 Every field is a subcommand: `vm config memory` prints the current value and
 `vm config memory 4096` sets it. minimega ignores fields that do not apply to
 the type that you launch, so a leftover `vm config disks` does no harm to a
-container.
+container. A Firecracker launch fails for some leftover KVM fields, such as
+`cdrom` (see
+[Firecracker VMs](firecracker.md#ignored-and-unsupported-settings)).
 
 minimega resolves relative image paths under the files directory (`-filepath`).
 Use an absolute path for an image that is stored elsewhere, or a `file:` prefix
@@ -107,7 +109,7 @@ configuration across restarts, put the `vm config` commands in a command file
 ## Launching VMs
 
 ```text
-vm launch <kvm,container,android> <name or count> [config]
+vm launch <kvm,container,android,firecracker> <name or count> [config]
 ```
 
 The second argument is either a count or a name expression:
@@ -215,7 +217,8 @@ stateDiagram-v2
 ```
 
 - `BUILDING`: created but never started. The process exists (QEMU, the
-  container shim, or the Android emulator) and is waiting for `vm start`.
+  container shim, the Android emulator, or Firecracker) and is waiting for
+  `vm start`.
 - `RUNNING`: the guest is executing.
 - `PAUSED`: stopped by `vm stop` or by `vm save`.
 - `QUIT`: the process exited, either because of `vm kill` or because the guest
@@ -295,9 +298,11 @@ These commands act on VMs after launch:
 - `vm shutdown <target>` asks the guest of a running KVM VM to shut down, as the
   power button of a computer does (an ACPI event). It returns at once. The
   guest decides when to power off and can ignore the request. `vm info` shows
-  `QUIT` after the guest powers off.
+  `QUIT` after the guest powers off. A Firecracker VM gets Ctrl-Alt-Del instead,
+  and its guest needs the i8042 and AT keyboard drivers.
 - `vm net add|connect|disconnect|bond` adds, moves, or removes network
-  interfaces. See [Host networking](networking.md).
+  interfaces. A Firecracker VM supports only `connect` and `disconnect`. See
+  [Host networking](networking.md).
 - `vm cdrom eject|change <target> ...` swaps the CD-ROM image of a KVM VM.
 - `vm hotplug add <target> <file> [1.1|2.0|3.0]` attaches a disk image as a USB
   drive to a KVM VM. USB 3.0 needs `vm config usb-use-xhci true`, which is the
@@ -305,16 +310,24 @@ These commands act on VMs after launch:
   `vm hotplug remove <target> <id or all>` detaches them.
 - `vm screenshot <name> [max dimension]` writes `screenshot.png` to the VM's
   instance directory. `vm screenshot <name> file <path>` writes it elsewhere.
+  Firecracker VMs have no graphics device, so they do not support it.
 - `vm qmp <name> '<json>'` sends a raw QMP command to a KVM VM.
   `vm serial <name> [port] [milliseconds] [bytes]` reads a bounded snapshot from
-  one of its serial sockets. See [VM types](vmtypes.md).
-- `vm save <name> [filename]` writes the memory state and disk of a KVM VM to
-  files. See [Saving and restoring experiments](save-restore.md).
+  one of its serial sockets. See [VM types](vmtypes.md). For a Firecracker VM,
+  `vm serial <name> 0` returns the last part of its console log.
+- `vm save <name> [filename]` writes the memory state and disk of a KVM or
+  Firecracker VM to files. See
+  [Saving and restoring experiments](save-restore.md).
 - `vm memory-dump <name> <file>` writes the guest memory of a running or paused
-  KVM VM to an ELF core file for memory analysis tools. The guest stops while
-  QEMU writes the file. A relative path is relative to the files directory, and
-  the file must not exist. `vm memory-dump` with no arguments shows the
-  progress of the dumps.
+  KVM or Firecracker VM to an ELF core file for memory analysis tools. The guest
+  stops while minimega writes the file. A relative path is relative to the files
+  directory, and the file must not exist. `vm memory-dump` with no arguments
+  shows the progress of the dumps. A Firecracker VM also has a `raw` format (see
+  [Memory dumps](firecracker.md#memory-dumps)).
+- `vm reset-disk <target>` builds the disks of a Firecracker VM again after it
+  quits, and `vm export-disk <name> <file> [raw|qcow2]` writes its first disk to
+  an image file. See
+  [Firecracker VMs](firecracker.md#shut-down-reset-and-export-disks).
 
 ## The instance directory
 
@@ -333,6 +346,9 @@ Every VM owns a directory under the base path (`-base`, by default
 - `fifo<n>`: named pipes shared with a container.
 - `screenshot.png` from `vm screenshot`, `qemu.log` for bare-metal KVM VMs, and
   `android-emulator.log` for Android VMs.
+- `console.log`, `firecracker.log`, and `jailer.log` for Firecracker VMs. The
+  instance directory of a Firecracker VM is a link to a directory under
+  `-firecracker-dir`.
 
 A symlink `/tmp/minimega/namespaces/<namespace>/<uuid>` points at the same
 directory, so tools can find a VM by namespace and UUID instead of by the
@@ -356,5 +372,7 @@ per-host ID. `vm flush` deletes the directory and the symlink.
     - [`vm info`](../reference/minimega.md#vm-info)
     - [`vm shutdown`](../reference/minimega.md#vm-shutdown)
     - [`vm memory-dump`](../reference/minimega.md#vm-memory-dump)
+    - [`vm reset-disk`](../reference/minimega.md#vm-reset-disk)
+    - [`vm export-disk`](../reference/minimega.md#vm-export-disk)
     - [`vm tag`](../reference/minimega.md#vm-tag)
     - [`vm top`](../reference/minimega.md#vm-top)

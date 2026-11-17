@@ -150,9 +150,9 @@ namespace's own pages:
 
 | Path | Method | Purpose |
 |---|---|---|
-| `/vm/<name>/connect/` | GET | Console page: noVNC for KVM VMs, xterm.js for containers, the Android console for Android VMs. |
+| `/vm/<name>/connect/` | GET | Console page: noVNC for KVM VMs, xterm.js for containers, the Android console for Android VMs. Firecracker VMs have no console and answer 404. |
 | `/vm/<name>/connect/ws` | WebSocket | Raw tunnel to the VM's `vnc_port` (KVM) or `console_port` (container) as reported by `vm info`. Not used by Android VMs. |
-| `/vm/<name>/screenshot.png` | GET | Current screenshot. `?size=<pixels>` scales it. `&base64=1` returns a `data:` URI instead of PNG bytes. Containers answer 404. |
+| `/vm/<name>/screenshot.png` | GET | Current screenshot. `?size=<pixels>` scales it. `&base64=1` returns a `data:` URI instead of PNG bytes. Containers and Firecracker VMs answer 404. |
 | `/vm/<name>/start`, `/vm/<name>/stop`, `/vm/<name>/kill` | POST | Run `vm start`, `vm stop`, or `vm kill` for that VM and return the rendered response. If minimega returns an error, the route answers 400 with the error text, and if minimega does not answer, it answers 502. |
 | `/vm/<name>/android/display/ws` | WebSocket | Live PNG frames from the Android emulator. |
 | `/vm/<name>/android/api/v1/emulator/status` | GET | Emulator status. |

@@ -60,7 +60,18 @@ a UNIX socket and no VNC password. Anyone who can reach the addresses of the
 host can therefore open the console of any VM, watch it and type into it. For
 each container, minimega opens a TCP listener for the console in the same way,
 on the port in the `console_port` column. A host firewall that admits only the
-management network to those ports mitigates this.
+management network to those ports mitigates this. A Firecracker VM has no VNC
+or console port.
+
+## Firecracker VMs
+
+The Firecracker jailer runs the virtual machine monitor (VMM) of each
+Firecracker VM in its own chroot, cgroup, and network namespace, with a seccomp
+filter. Each VMM has its own user ID, and none runs as root. The configuration
+of the VM names the `firecracker` and `jailer` binaries, and minimega starts
+the jailer as root. The group and other users must therefore not have write
+access to the binaries, to `-firecracker-dir`, or to their parent directories.
+See [Firecracker VMs](firecracker.md#host-requirements).
 
 ## miniweb
 
@@ -110,9 +121,9 @@ has no authentication or encryption in either direction.
 
 Which side can reach the channel is what matters:
 
-- minimega creates the virtio-serial port and the container UNIX socket, and
-  they exist only on the host, so nothing on the experiment network can reach
-  them.
+- minimega creates the virtio-serial port, the container UNIX socket, and the
+  UNIX socket of the vsock device of a Firecracker VM. They exist only on the
+  host, so nothing on the experiment network can reach them.
 - `cc listen <port>` opens a TCP listener on all of the addresses of the host.
   It accepts any connection that presents the UUID of a VM in the namespace,
   and `vm info` and every guest show UUIDs. If something other than a guest
@@ -128,7 +139,8 @@ receives. minimega limits what each client can send (see
 `cc tunnel` opens a listener on the minimega host that reaches whatever the
 tunneling guest can reach. A working reverse tunnel can give guests a path to
 whatever the host can reach. By default, a guest can also ask minimega for such
-a tunnel. To refuse these requests, set `vm config cc-policy strict` (see
+a tunnel, except for the guest of a Firecracker VM. To refuse these requests,
+set `vm config cc-policy strict` (see
 [Tunnel requests from the guest](cc.md#tunnel-requests-from-the-guest)).
 
 Treat the host as part of the experiment boundary, and keep it isolated.

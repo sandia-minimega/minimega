@@ -9,8 +9,9 @@ VM displays. It can play keyboard and mouse recordings back into any VM. The
 same machinery types strings, clicks on items after they appear on screen, and
 runs fleets of "users" with vncdrone.
 
-All of this needs KVM VMs, because containers and Android VMs have no VNC
-console. To watch a console interactively, see [miniweb](miniweb.md).
+All of this needs KVM VMs, because containers, Android VMs, and Firecracker VMs
+have no VNC console. To watch a console interactively, see
+[miniweb](miniweb.md).
 
 ## How it works
 

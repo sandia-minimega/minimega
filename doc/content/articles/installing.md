@@ -224,6 +224,8 @@ the features that use it.
 | `mount`, `blockdev`, `lsmod`, `modprobe`, `taskset`, `cp`, `tar` | `util-linux`, `kmod`, `coreutils`, `tar` | `util-linux`, `kmod`, `coreutils`, `tar` | file injection, `optimize`, `tar:` paths |
 | libpcap (shared library) | `libpcap0.8` | `libpcap` | captures. The binary does not start without it |
 | `emulator`, `adb` | Android SDK | Android SDK | [Android VMs](android.md) |
+| `firecracker`, `jailer` (1.17.0 or later) | [Firecracker release](https://github.com/firecracker-microvm/firecracker/releases) | Firecracker release | [Firecracker VMs](firecracker.md#host-requirements) |
+| `dmsetup`, `losetup`, `setfacl` | `dmsetup`, `mount`, `acl` | `device-mapper`, `util-linux`, `acl` | the disks of Firecracker VMs |
 | a TPM emulator such as `swtpm` | `swtpm` | `swtpm` | `vm config tpm-socket` (minimega attaches to a socket you provide) |
 
 The smallest useful set is QEMU, Open vSwitch and iproute2, which gives you KVM
