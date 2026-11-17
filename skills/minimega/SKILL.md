@@ -1,13 +1,14 @@
 ---
 name: minimega
-description: 'Runs, configures, and troubleshoots minimega, which launches KVM virtual machines, containers, and Android emulators on one host or a mesh cluster. Use for minimega commands and startup flags, namespaces, VM configuration and lifecycle, VLANs, taps, packet captures, VNC, miniccc command and control, a Docker or systemd deployment, or when a phēnix or FIREWHEEL experiment fails in minimega.'
+description: 'Runs, configures, and troubleshoots minimega, which launches KVM virtual machines, Firecracker microVMs, containers, and Android emulators on one host or a mesh cluster. Use for minimega commands and startup flags, namespaces, VM configuration and lifecycle, VLANs, taps, packet captures, VNC, miniccc command and control, a Docker or systemd deployment, or when a phēnix or FIREWHEEL experiment fails in minimega.'
 license: GPL-3.0-only
 ---
 
 # minimega
 
-minimega launches and manages KVM virtual machines, containers, and Android
-emulators on one Linux host, or on a cluster of hosts joined in a mesh.
+minimega launches and manages KVM virtual machines, Firecracker microVMs,
+containers, and Android emulators on one Linux host, or on a cluster of hosts
+joined in a mesh.
 
 The help in the binary is the authority for syntax:
 
@@ -70,8 +71,8 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
   `mesh dial` ignores it.
 - **VM lifecycle.** `vm config` sets the values for the next launches. It
   stays set in the namespace and does not change VMs that exist; reset it with
-  `clear vm config`. `vm launch <kvm|container|android> <name>` makes a VM in
-  the `BUILDING` state, and `vm start <name|all>` boots it. With
+  `clear vm config`. `vm launch <kvm|container|android|firecracker> <name>`
+  makes a VM in the `BUILDING` state, and `vm start <name|all>` boots it. With
   `ns queueing true`, `vm launch <type> <name>` only queues the VM; `vm launch`
   with no arguments then schedules and makes the queued VMs, which also need
   `vm start`.
@@ -104,10 +105,17 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
   `bridge mirrors`.
 - **Text pasted through VNC is typed as keys** (printable ASCII, about 50
   characters each second), unless the VM was launched with
-  `vm config bidirectional-copy-paste true`. Bare-metal VMs have no VNC.
+  `vm config bidirectional-copy-paste true`. Bare-metal and Firecracker VMs
+  have no VNC.
 - **`cc auto-update` updates only clients that show `auto-update`** in the
   `capabilities` column of `cc clients`.
 - **One host runs at most 64 Android VMs.**
+- **Firecracker VMs do not survive a restart of minimega.** `-recover` skips
+  them, and each start of minimega removes the VMs in `-firecracker-dir`. So a
+  second daemon on one host needs its own `-firecracker-dir` and
+  `-firecracker-uid-base`, also when its `-base` is different.
+- **A Firecracker guest has no virtio-serial port for `cc`.** Start
+  `miniccc -family vsock` in the guest.
 - **In Docker and under systemd, the defaults and the stop procedure differ**
   from a daemon you start yourself. Read
   [references/configuration.md](references/configuration.md) before you change
@@ -123,6 +131,7 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 | Namespaces, hosts, scheduling, queueing | `help ns` | `namespaces` |
 | KVM, bare-metal firmware, containers | `help vm config`, `help vm launch` | `vmtypes` |
 | Android emulators | `help vm config` | `android` |
+| Firecracker microVMs | `help vm config`, `help vm launch` | `firecracker` |
 | VLANs, aliases, the blacklist | `help vlans`, `help clear vlans` | `vlans` |
 | Taps, bridges, mirrors | `help tap`, `help bridge` | `mirror` |
 | Packet captures | `help capture`, `help ns` | `namespaces` |
@@ -141,6 +150,6 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 | A VM stays in `BUILDING` | That is the state before `vm start`. With queueing on, run `vm launch` with no arguments first. |
 | A VM is in `ERROR` | Read `vm info` and the minimega log. Run `check` for missing external tools. Check the image path and that KVM is available. |
 | An image is not found | A relative path is under `-filepath`. In Docker, the path must exist inside the container. |
-| Peers are not in the mesh | The daemons need the same `-context` and `-port`, one broadcast domain, and at least one daemon with a `-degree` above 0. Otherwise connect them with `mesh dial`. |
+| Peers are not in the mesh | The daemons need the same `-context` and `-port`, one broadcast domain, and at least one daemon with a `-degree` above 0. Otherwise connect them with `mesh dial`. If a log says `peer uses an older mesh protocol`, upgrade minimega on every node. |
 | A phēnix experiment fails in minimega | Run the minimega command through `phenix mm <command>`, then look at the namespace, VM, file, and `cc` state. |
 | A FIREWHEEL experiment fails in minimega | Get the minimega command that FIREWHEEL made, and run it directly. |

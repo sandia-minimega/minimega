@@ -1,8 +1,8 @@
 # AGENTS.md
 
 This repository holds minimega, a Go platform that launches and manages KVM
-virtual machines, containers, and Android emulators on one host or a cluster.
-The module is `github.com/sandia-minimega/minimega/v2`.
+virtual machines, Firecracker microVMs, containers, and Android emulators on
+one host or a cluster. The module is `github.com/sandia-minimega/minimega/v2`.
 
 ## Read first
 
@@ -13,6 +13,7 @@ The module is `github.com/sandia-minimega/minimega/v2`.
 | Change locking, namespaces, naming, status updates, or dependencies | The article for the topic in [`doc/content/articles/developer/`](doc/content/articles/developer/) |
 | Write or run a minitest | [`doc/content/articles/minitest.md`](doc/content/articles/minitest.md) |
 | Change VM lifecycle, networking, minirouter, or miniccc | [`tests/live/README.md`](tests/live/README.md) |
+| Change Firecracker VMs | [`doc/content/articles/firecracker.md`](doc/content/articles/firecracker.md) and [`tests/firecracker/README.md`](tests/firecracker/README.md) |
 | Open or update a pull request | [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) |
 
 The code is the authority. When a change makes one of these files wrong,
@@ -87,15 +88,15 @@ Regenerate these files; do not edit them.
 | `internal/version/version.go` (git-ignored) | `./scripts/version.bash` |
 | `doc/content/reference/minimega.md`, `doc/content/reference/minirouter.md`, `lib/minimega.py` (git-ignored) | `./scripts/build.bash && ./scripts/doc.bash` |
 
-`vmconfiger` reads the `BaseConfig`, `KVMConfig`, `ContainerConfig`, and
-`AndroidConfig` structs. To add a `vm config` field, add a struct field of type
-`string`, `int64`, `uint64`, `bool`, `[]string`, or `map[string]string`. Other
-types need hand-written handlers and `WriteConfig` code. The field's
-comment becomes the help text, and a last comment line `Default: <value>` sets
-the default. Also add the field to the `String()` method of the struct, or
-`vm config` does not print it. For a slice or map field, also make a deep copy
-in the `Copy()` method of the struct, or a later `vm config` can change VMs
-that exist.
+`vmconfiger` reads the `BaseConfig`, `KVMConfig`, `ContainerConfig`,
+`AndroidConfig`, and `FirecrackerConfig` structs. To add a `vm config` field,
+add a struct field of type `string`, `int64`, `uint64`, `bool`, `[]string`, or
+`map[string]string`. Other types need hand-written handlers and `WriteConfig`
+code. The field's comment becomes the help text, and a last comment line
+`Default: <value>` sets the default. Also add the field to the `String()`
+method of the struct, or `vm config` does not print it. For a slice or map
+field, also make a deep copy in the `Copy()` method of the struct, or a later
+`vm config` can change VMs that exist.
 
 ## Rules
 
