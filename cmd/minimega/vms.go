@@ -44,6 +44,10 @@ type QueuedVMs struct {
 	VMType   // embed
 	VMConfig // embed
 
+	// FilesystemTar is the tarball that the tar: prefix extracted to
+	// FilesystemPath, which every host extracts before launching containers.
+	FilesystemTar string
+
 	// book keeping for scheduler
 
 	// counts for colocated VMs, indexed by name
@@ -52,11 +56,14 @@ type QueuedVMs struct {
 	colocatedCount int
 }
 
+// getFile fetches one file for GetFiles. Tests replace it.
+var getFile = iomHelper
+
 // GetFiles looks through the VMConfig for files in the IOMESHAGE directory and
 // fetches them if they do not already exist. Currently, we enumerate all the
 // fields that take a file. If updatee is provided, it will periodically be sent
 // status update messages about file transfer status.
-func (q QueuedVMs) GetFiles(updatee string) error {
+func (q *QueuedVMs) GetFiles(updatee string) error {
 	files := []string{
 		q.ContainerConfig.Preinit,
 		q.KVMConfig.CdromPath,
@@ -68,9 +75,33 @@ func (q QueuedVMs) GetFiles(updatee string) error {
 		files = append(files, f.Path)
 	}
 
+	// A host without the extracted filesystem extracts the tarball itself. Do
+	// this first: the fetch of a file in the filesystem makes its directory.
+	if q.FilesystemTar != "" && !isDir(q.FilesystemPath) {
+		tarball, err := fetchTarball(q.FilesystemTar, updatee)
+		if err != nil {
+			return err
+		}
+
+		if updatee != "" {
+			sendStatusMessage(fmt.Sprintf("extracting filesystem %s", tarball), updatee)
+		}
+
+		dst, _, err := untar(tarball, func(dst string, extracted bool) {
+			recordTarSource(dst, q.FilesystemTar, extracted, false)
+		})
+		if err != nil {
+			return err
+		}
+
+		q.FilesystemPath = dst
+	} else if q.FilesystemTar != "" {
+		recordTarSource(q.FilesystemPath, q.FilesystemTar, false, true)
+	}
+
 	for _, f := range files {
 		if strings.HasPrefix(f, *f_iomBase) {
-			if _, err := iomHelper(f, updatee); err != nil {
+			if _, err := getFile(f, updatee); err != nil {
 				return err
 			}
 		}
