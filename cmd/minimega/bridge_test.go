@@ -59,36 +59,77 @@ func TestHostTapRecoveryKeepsNamespace(t *testing.T) {
 // TestMirrorDeleteAllContinues checks that deleting all the mirrors of a
 // namespace tries each mirror after an error.
 func TestMirrorDeleteAllContinues(t *testing.T) {
-	ns := &Namespace{Mirrors: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
+	fakeHostTaps(t)
+	ns := testTapNamespace()
 
-	err := mirrorDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("mirrorDelete(all) = %v, want an error for each mirror", err)
+	br, err := getBridge(DefaultBridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var taps []string
+	for range 2 {
+		tap, err := tapCreate(ns, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := br.CreateMirror("", tap, ns.Name); err != nil {
+			t.Fatal(err)
+		}
+		ns.Mirrors[tap] = true
+		taps = append(taps, tap)
+	}
+
+	// the delete of each mirror fails
+	t.Setenv("FAKE_TOOLS_FAIL", "remove bridge "+DefaultBridge+" mirrors")
+
+	err = mirrorDelete(ns, Wildcard)
+	for _, tap := range taps {
+		if err == nil || !strings.Contains(err.Error(), tap) {
+			t.Errorf("mirrorDelete(all) = %v, want an error for %v", err, tap)
+		}
 	}
 }
 
 // TestHostTapDeleteAllContinues checks that deleting all the host taps of a
 // namespace tries each tap after an error and rewrites the taps file.
 func TestHostTapDeleteAllContinues(t *testing.T) {
-	originalBase := *f_base
-	*f_base = t.TempDir()
-	t.Cleanup(func() { *f_base = originalBase })
+	fakeHostTaps(t)
+	ns := testTapNamespace()
 
-	tapsFile := filepath.Join(*f_base, "taps")
-	if err := os.WriteFile(tapsFile, []byte("Bridge Tap VLAN Namespace\nmega_bridge mm_test_gone1 lan owner\n"), 0o600); err != nil {
+	br, err := getBridge(DefaultBridge)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	ns := &Namespace{Taps: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
-
-	err := hostTapDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("hostTapDelete(all) = %v, want an error for each tap", err)
+	var taps []string
+	for range 2 {
+		tap, err := tapCreate(ns, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := br.CreateMirror("", tap, ns.Name); err != nil {
+			t.Fatal(err)
+		}
+		taps = append(taps, tap)
 	}
 
-	if got, err := os.ReadFile(tapsFile); err != nil {
+	stale := "Bridge Tap VLAN Namespace\nmega_bridge mm_test_gone1 lan owner\n"
+	if err := os.WriteFile(filepath.Join(*f_base, "taps"), []byte(stale), 0o600); err != nil {
 		t.Fatal(err)
-	} else if string(got) != hostTapInfo() {
+	}
+
+	// the mirror of each tap blocks its delete
+	t.Setenv("FAKE_TOOLS_FAIL", "remove bridge "+DefaultBridge+" mirrors")
+
+	err = hostTapDelete(ns, Wildcard)
+	for _, tap := range taps {
+		if err == nil || !strings.Contains(err.Error(), tap) {
+			t.Errorf("hostTapDelete(all) = %v, want an error for %v", err, tap)
+		}
+	}
+
+	if got := tapsFile(t); got != hostTapInfo() {
 		t.Errorf("taps file = %q, want %q", got, hostTapInfo())
 	}
 }
