@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -197,9 +199,16 @@ func runCommand(c *ron.Command) (string, string, int) {
 		}()
 
 		go func() {
+			// give up the pipe when the command no longer reads its input
+			defer cStdin.Close()
+
 			for v := range cStdin.C {
 				_, err := pStdin.Write([]byte(v))
-				if err != nil {
+				if errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed) {
+					// not an error: the command closed its input or exited
+					log.Debug("%v no longer reads its input: %v", c.Command, err)
+					return
+				} else if err != nil {
 					log.Errorln(err)
 					return
 				}
@@ -249,7 +258,8 @@ func runCommand(c *ron.Command) (string, string, int) {
 					return
 				}
 			}
-			if err := scanner.Err(); err != nil {
+			// the read fails when finish closed output that did not end in time
+			if err := scanner.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
 				log.Errorln(err)
 				// read the rest so that the command does not block on a full pipe
 				io.Copy(io.Discard, pr)
