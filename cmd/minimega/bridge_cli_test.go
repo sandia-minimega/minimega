@@ -10,6 +10,7 @@ import (
 	"github.com/gopacket/gopacket/pcap"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	"github.com/vishvananda/netlink"
 )
 
 // `tap create ... ip` must report the ip failure to the user even though the
@@ -22,6 +23,14 @@ func TestTapCreateIPFailureIsReported(t *testing.T) {
 		t.Skipf("cannot capture on lo: %v", err)
 	}
 	h.Close()
+
+	// the tap comes up through netlink (CAP_NET_ADMIN), and the fake ovs-vsctl
+	// creates no internal port, so a dummy link takes its place
+	tapLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "mmtap0"}}
+	if err := netlink.LinkAdd(tapLink); err != nil {
+		t.Skipf("cannot add a link: %v", err)
+	}
+	t.Cleanup(func() { netlink.LinkDel(tapLink) })
 
 	originalVLANs, originalBase := vlans.Default, *f_base
 	defer func() { vlans.Default, *f_base = originalVLANs, originalBase }()

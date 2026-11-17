@@ -57,9 +57,11 @@ func ovsBridgeExists(name string) bool {
 	return exec.Command("ovs-vsctl", "br-exists", name).Run() == nil
 }
 
-// ovsDelBridge deletes a openvswitch bridge.
+// ovsDelBridge deletes a openvswitch bridge. --if-exists lets a retry succeed
+// when the bridge is already gone.
 func ovsDelBridge(name string) error {
 	args := []string{
+		"--if-exists",
 		"del-br",
 		name,
 	}
@@ -115,7 +117,7 @@ func ovsDelPort(bridge, tap string) error {
 	}
 
 	if _, err := ovsCmdWrapper(args); err != nil {
-		return fmt.Errorf("remove port failed: %v", err)
+		return fmt.Errorf("remove port failed: %w", err)
 	}
 
 	return nil
