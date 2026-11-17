@@ -95,6 +95,25 @@ func testMiniweb(t *testing.T) {
 	t.Run("VNC", testMiniwebVNC)
 	t.Run("VMControl", testMiniwebVMControl)
 	t.Run("ConsoleDisabled", testMiniwebConsoleDisabled)
+	t.Run("UnknownNamespace", testMiniwebUnknownNamespace)
+}
+
+// testMiniwebUnknownNamespace checks that browsing to a namespace that does not
+// exist does not create it (#1255).
+func testMiniwebUnknownNamespace(t *testing.T) {
+	// a name that the namespace of the topology cannot have
+	missing := harness.Namespace + "-missing"
+	if namespaceListed(t, missing) {
+		t.Fatalf("namespace %v exists before the check", missing)
+	}
+
+	if code := miniwebStatus(t, "/"+missing+"/vms/info.json"); code != http.StatusNotFound {
+		t.Errorf("GET /%v/vms/info.json: status %v, want 404", missing, code)
+	}
+	if namespaceListed(t, missing) {
+		t.Errorf("miniweb created namespace %v", missing)
+		_, _ = harness.Raw("clear namespace " + missing)
+	}
 }
 
 func testMiniwebRedirects(t *testing.T) {

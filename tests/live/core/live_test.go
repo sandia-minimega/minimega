@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -567,6 +568,35 @@ func testDisk(t *testing.T) {
 	if len(snap) == 0 || !strings.Contains(snap[0]["backingfile"], "data.qcow2") {
 		t.Errorf("snapshot backing file: %v", snap)
 	}
+}
+
+// miniwebStatus returns the status code miniweb answers path with.
+func miniwebStatus(t *testing.T, path string) int {
+	t.Helper()
+	code, _, _ := webDo(t, http.MethodGet, path)
+	return code
+}
+
+// miniwebNamespaces returns the namespaces miniweb lists.
+func miniwebNamespaces(t *testing.T) map[string]bool {
+	t.Helper()
+
+	res := map[string]bool{}
+	for _, r := range webJSON(t, "/namespaces.json") {
+		res[r["namespace"]] = true
+	}
+	return res
+}
+
+// namespaceListed reports whether minimega lists the namespace.
+func namespaceListed(t *testing.T, name string) bool {
+	t.Helper()
+	for _, r := range toRowsMust(t, "namespace") {
+		if r["namespace"] == name {
+			return true
+		}
+	}
+	return false
 }
 
 // --- guests come up ----------------------------------------------------------
@@ -1533,10 +1563,17 @@ func testClearNamespace(t *testing.T) {
 		t.Fatalf("clear namespace: %v", err)
 	}
 
-	for _, r := range toRowsMust(t, "namespace") {
-		if r["namespace"] == harness.Namespace {
-			t.Errorf("namespace %v still exists", harness.Namespace)
-		}
+	if namespaceListed(t, harness.Namespace) {
+		t.Errorf("namespace %v still exists", harness.Namespace)
+	}
+
+	// a miniweb page left open on the cleared namespace keeps polling it; that
+	// must neither succeed nor recreate the namespace (#1255)
+	if code := miniwebStatus(t, "/"+harness.Namespace+"/vms/info.json"); code != http.StatusNotFound {
+		t.Errorf("miniweb /%v/vms/info.json after clear: status %v, want 404", harness.Namespace, code)
+	}
+	if miniwebNamespaces(t)[harness.Namespace] || namespaceListed(t, harness.Namespace) {
+		t.Errorf("namespace %v recreated by miniweb", harness.Namespace)
 	}
 
 	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
@@ -1550,6 +1587,14 @@ func testClearNamespace(t *testing.T) {
 		}
 		return nil
 	})
+
+	// the default namespace stays listed even after it is cleared
+	if _, err := harness.Raw("clear namespace minimega"); err != nil {
+		t.Errorf("clear namespace minimega: %v", err)
+	}
+	if !namespaceListed(t, "minimega") || !miniwebNamespaces(t)["minimega"] {
+		t.Errorf("default namespace not listed after clearing it")
+	}
 }
 
 func toRowsMust(t *testing.T, cmd string) []harness.Row {
