@@ -16,8 +16,10 @@ const orderCount = 2000
 func newTestNode(t *testing.T, name string) *Node {
 	t.Helper()
 
-	n := newNode(name, "test", 0, net.IPv4bcast, 0, "test")
-	go n.messageHandler()
+	n := newNode(name, "test", 0, DEFAULT_MSA_TIMEOUT, net.IPv4bcast, 0, "test")
+	for class := range n.messagePump {
+		go n.messageHandler(Class(class))
+	}
 
 	return n
 }
@@ -29,7 +31,7 @@ func TestMessageHandlerDeliversInOrder(t *testing.T) {
 
 	go func() {
 		for i := 0; i < orderCount; i++ {
-			n.messagePump <- &Message{
+			n.messagePump[Control] <- &Message{
 				Recipients: []string{"b"},
 				Source:     "a",
 				Command:    MESSAGE,
@@ -40,7 +42,7 @@ func TestMessageHandlerDeliversInOrder(t *testing.T) {
 
 	for want := 0; want < orderCount; want++ {
 		select {
-		case m := <-n.receive:
+		case m := <-n.receive[Control]:
 			if got := m.Body.(int); got != want {
 				t.Fatalf("received message %d, want %d", got, want)
 			}
@@ -59,7 +61,7 @@ func TestMessageHandlerDoesNotBlock(t *testing.T) {
 	sent := make(chan struct{})
 	go func() {
 		for i := 0; i < total; i++ {
-			n.messagePump <- &Message{
+			n.messagePump[Control] <- &Message{
 				Recipients: []string{"b"},
 				Source:     "a",
 				Command:    MESSAGE,
@@ -77,7 +79,7 @@ func TestMessageHandlerDoesNotBlock(t *testing.T) {
 
 	for want := 0; want < total; want++ {
 		select {
-		case m := <-n.receive:
+		case m := <-n.receive[Control]:
 			if got := m.Body.(int); got != want {
 				t.Fatalf("received message %d, want %d", got, want)
 			}
@@ -93,19 +95,19 @@ func TestMessageHandlerDoesNotBlock(t *testing.T) {
 func addTestClient(t *testing.T, n *Node, name string, ack bool) <-chan *Message {
 	t.Helper()
 
+	hour := func() time.Duration { return time.Hour }
+
 	local, remote := net.Pipe()
+	in := &progressReader{conn: local, timeout: hour}
+	enc := gob.NewEncoder(&deadlineWriter{conn: local, timeout: n.timeout})
+	l := newLink(Control, local, enc, gob.NewDecoder(in), in, hour, hour)
+	go l.writer()
 	t.Cleanup(func() {
-		local.Close()
+		l.close(errLinkClosed)
 		remote.Close()
 	})
 
-	c := &client{
-		name: name,
-		conn: local,
-		enc:  gob.NewEncoder(local),
-		dec:  gob.NewDecoder(local),
-		ack:  make(chan uint64, RECEIVE_BUFFER),
-	}
+	c := newClient(name, "", 1, 1, l)
 
 	n.clientLock.Lock()
 	n.clients[name] = c
@@ -119,10 +121,10 @@ func addTestClient(t *testing.T, n *Node, name string, ack bool) <-chan *Message
 	go func() {
 		for {
 			var m Message
-			if err := c.dec.Decode(&m); err != nil {
+			if err := l.dec.Decode(&m); err != nil {
 				return
 			}
-			c.ack <- m.ID
+			l.acked(m.Seq)
 		}
 	}()
 
@@ -136,7 +138,7 @@ func addTestClient(t *testing.T, n *Node, name string, ack bool) <-chan *Message
 				return
 			}
 			if ack {
-				if err := enc.Encode(Message{Command: ACK, ID: m.ID}); err != nil {
+				if err := enc.Encode(Message{Command: ACK, Seq: m.Seq}); err != nil {
 					return
 				}
 			}
@@ -157,7 +159,7 @@ func TestMessageHandlerRelaysInOrder(t *testing.T) {
 	go func() {
 		for i := 0; i < orderCount; i++ {
 			for _, src := range []string{"a1", "a2"} {
-				n.messagePump <- &Message{
+				n.messagePump[Control] <- &Message{
 					Recipients: []string{"b", "c"},
 					Source:     src,
 					Command:    MESSAGE,
@@ -169,7 +171,7 @@ func TestMessageHandlerRelaysInOrder(t *testing.T) {
 
 	for i := 0; i < 2*orderCount; i++ {
 		select {
-		case <-n.receive:
+		case <-n.receive[Control]:
 		case <-time.After(10 * time.Second):
 			t.Fatalf("timed out waiting for local message %d", i)
 		}
@@ -198,9 +200,9 @@ func TestRelayDoesNotWaitOnOtherHops(t *testing.T) {
 	healthy := addTestClient(t, n, "c", true)
 	stuck := addTestClient(t, n, "d", false)
 
-	n.messagePump <- &Message{Recipients: []string{"d"}, Source: "a", Command: MESSAGE, Body: -1}
+	n.messagePump[Control] <- &Message{Recipients: []string{"d"}, Source: "a", Command: MESSAGE, Body: -1}
 	for i := 0; i < 100; i++ {
-		n.messagePump <- &Message{Recipients: []string{"c"}, Source: "a", Command: MESSAGE, Body: i}
+		n.messagePump[Control] <- &Message{Recipients: []string{"c"}, Source: "a", Command: MESSAGE, Body: i}
 	}
 
 	select {
@@ -218,6 +220,45 @@ func TestRelayDoesNotWaitOnOtherHops(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("message %d to c waited on the unacknowledged message to d", want)
 		}
+	}
+}
+
+// TestMessageHandlerClassesDoNotWait checks that a class that nobody reads
+// does not hold up the local messages of another class, also when both classes
+// arrive on the control link.
+func TestMessageHandlerClassesDoNotWait(t *testing.T) {
+	n := newTestNode(t, "b")
+
+	for i := 0; i < RECEIVE_BUFFER+10; i++ {
+		n.messagePump[Control] <- &Message{Recipients: []string{"b"}, Source: "a", Command: MESSAGE, Body: i, Class: Bulk}
+	}
+	n.messagePump[Control] <- &Message{Recipients: []string{"b"}, Source: "a", Command: MESSAGE, Body: -1}
+
+	select {
+	case m := <-n.receive[Control]:
+		if got := m.Body.(int); got != -1 {
+			t.Fatalf("received message %d on the control channel, want -1", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the control message waited for the bulk messages")
+	}
+}
+
+// TestRelayKeepsClass checks that a relayed message keeps its class, so that
+// the next hop sends it on the right link.
+func TestRelayKeepsClass(t *testing.T) {
+	n := newTestNode(t, "b")
+	received := addTestClient(t, n, "c", true)
+
+	n.messagePump[Bulk] <- &Message{Recipients: []string{"c"}, Source: "a", Command: MESSAGE, Body: 0, Class: Bulk}
+
+	select {
+	case m := <-received:
+		if m.Class != Bulk {
+			t.Fatalf("relayed class = %v, want %v", m.Class, Bulk)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the relayed message")
 	}
 }
 
