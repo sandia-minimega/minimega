@@ -54,13 +54,14 @@ starts remote nodes over SSH with the credentials of the user who runs it.
 ## VM consoles
 
 For each KVM VM, minimega opens a TCP listener on all of the addresses of the
-host, on a random port that the `vnc_port` column of `vm info` shows. It
-proxies the listener to the VNC socket of QEMU, and it starts QEMU with VNC on
-a UNIX socket and no VNC password. Anyone who can reach the addresses of the
-host can therefore open the console of any VM, watch it and type into it. For
-each container, minimega opens a TCP listener for the console in the same way,
-on the port in the `console_port` column. A host firewall that admits only the
-management network to those ports mitigates this.
+host. The port is random unless `vm config vnc-port` sets it, and the `vnc_port`
+column of `vm info` shows it. minimega proxies the listener to the VNC
+socket of QEMU, and it starts QEMU with VNC on a UNIX socket and no VNC
+password. Anyone who can reach the addresses of the host can therefore open the
+console of any VM, watch it and type into it. For each container, minimega opens
+a TCP listener for the console in the same way, on the port in the
+`console_port` column. A host firewall that admits only the management network
+to those ports mitigates this.
 
 ## miniweb
 
