@@ -4,8 +4,9 @@ name: Live Tests
 # boot a 23-VM KVM topology (tests/live/core/topology.mm), and exercise it over the
 # command socket. See tests/live/README.md.
 #
-# One job runs per test group: core, and containers
-# (tests/live/containers/topology.mm), which runs containers next to a KVM VM.
+# One job runs per test group: core, containers
+# (tests/live/containers/topology.mm), which runs containers next to a KVM VM,
+# and mesh (tests/live/mesh/topology.mm), which runs containers on two nodes.
 # The containers job also checks with tests/live/stop.sh that the containers
 # stop with minimega in Docker; the DEB Build workflow checks it for systemd.
 #
@@ -50,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         # one job per test group, a directory under tests/live
-        group: [core, containers]
+        group: [core, containers, mesh]
     env:
       LIVE_GROUP: ${{ matrix.group }}
       IMAGE: ${{ inputs.image || 'minimega:live' }}

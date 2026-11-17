@@ -132,6 +132,17 @@ minimega$ vm config filesystem
 The tarball must contain exactly one top-level directory, because that
 directory becomes the filesystem path.
 
+In a namespace, each host that launches containers with a `tar:` filesystem
+fetches and extracts the tarball itself before launching them, so the tarball
+only needs to exist on one node in the mesh (or, outside of the files
+directory, at the same path on every host). A host that already has the
+extracted directory uses it as is, and a host that already has the tarball
+does not fetch it again. To use a changed tarball, delete the extracted
+directory on every host. Also delete the old tarball on every host that does
+not have the changed tarball. minimega remembers which tarball it extracted
+until it restarts: after a restart, run the `tar:` command again before
+launching containers on other hosts.
+
 ### http:// and https://
 
 The preprocessor also changes an argument that starts with `http://` or

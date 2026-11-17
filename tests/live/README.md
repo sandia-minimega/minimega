@@ -72,6 +72,7 @@ tests/live/
   core/         the 23-VM test group: topology.mm, topology_test.go, live_test.go,
                 vnc_test.go
   containers/   the container test group (5 containers and 1 KVM VM), same files
+  mesh/         two-node mesh group: setup.sh (peer container), topology.mm, mesh_test.go
 ```
 
 Each test group is a sub-folder holding its `topology.mm` and the Go tests
@@ -158,10 +159,10 @@ phases (screenshots, QMP, serial, ...) still run.
 | Documentation | 14 chapter scripts of the training course (chapters 2 to 9 and 11 to 16) and two user guide examples (`quickstart.mm`, `capture/mirror.mm`), each run as written with `read`. A command that returns an error fails the test, and so does output that does not show what the chapter demonstrates |
 | Teardown | `clear namespace` removes VMs, QEMU processes, and OVS ports; miniweb does not recreate the cleared namespace; the default namespace stays listed after `clear namespace minimega` |
 
-Out of scope: Android, bare-metal VMs, and multi-node meshes. The
-documentation phase does not run the scripts of chapters 17 to 20, which need
-the container filesystem of the course, the Android SDK, `swtpm`, and a second
-host.
+Out of scope: Android, bare-metal VMs, and multi-node meshes (see
+[Mesh group](#mesh-group)). The documentation phase does not run the scripts of
+chapters 17 to 20, which need the container filesystem of the course, the
+Android SDK, `swtpm`, and a second host.
 
 ### Documentation scripts
 
@@ -255,6 +256,20 @@ sudo tests/live/stop.sh docker-host-cgroupns minimega:dev
 sudo tests/live/stop.sh systemd
 ```
 
+## Mesh group
+
+`LIVE_GROUP=mesh` covers a namespace that spans two minimega nodes. Its
+`setup.sh`, which `run.sh` sources once minimega is up, starts a second
+container from the same image (`minimega-peer`, with its own base directory
+`${LIVE_MM_BASE}/peer`), joins it to the mesh, and packs the guest initramfs
+into `live/containerfs.tar.gz` on the first node only. `topology.mm` then
+launches four containers with `vm config filesystem tar:live/containerfs.tar.gz`,
+two scheduled on each node, and `mesh_test.go` checks the mesh, the placement,
+that the peer fetched and extracted the tarball itself, and that every
+container runs. The group launches no KVM VMs, but `run.sh` still builds the
+guest image (the containers' filesystem comes from its initramfs), and the host
+must support minimega containers.
+
 ## Running locally
 
 Needs Linux, root, Docker, `/dev/kvm`, the `openvswitch` kernel module, and Go.
@@ -338,6 +353,9 @@ go tool covdata percent -i=/tmp/live-cover
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
+- A group that needs more than the one container can add a `setup.sh`, which
+  `run.sh` sources (with its variables and helpers) before loading
+  `topology.mm`; define `group_cleanup` there to remove what it started.
 - Add a group by creating `tests/live/<name>/` with a `topology.mm` and
   `//go:build live` tests in `package <name>` that import
   `github.com/sandia-minimega/minimega/v2/tests/live/harness`. Call

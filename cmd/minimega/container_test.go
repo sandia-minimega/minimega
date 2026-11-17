@@ -1,9 +1,15 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
 package main
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
 // launch() runs on every relaunch of a quit/errored container and the fifos
@@ -20,5 +26,22 @@ func TestMkfifosRelaunch(t *testing.T) {
 		if err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
 			t.Fatalf("%v: %v %v", n, fi, err)
 		}
+	}
+}
+
+// TestContainerMountsSkipMissingPaths checks that masked and read-only /proc
+// paths missing from the kernel, such as /proc/kcore without CONFIG_PROC_KCORE
+// or /proc/sysrq-trigger without CONFIG_MAGIC_SYSRQ, do not fail the launch.
+func TestContainerMountsSkipMissingPaths(t *testing.T) {
+	testenv.RequirePrivileged(t)
+
+	fsPath := t.TempDir()
+
+	if err := containerMaskPaths(fsPath); err != nil {
+		t.Errorf("containerMaskPaths: %v", err)
+	}
+
+	if err := containerRemountReadOnly(fsPath); err != nil {
+		t.Errorf("containerRemountReadOnly: %v", err)
 	}
 }
