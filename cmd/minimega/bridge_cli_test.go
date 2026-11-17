@@ -44,7 +44,11 @@ func TestTapCreateIPFailureIsReported(t *testing.T) {
 	t.Cleanup(func() { netlink.LinkDel(tapLink) })
 
 	originalVLANs, originalBase := vlans.Default, *f_base
-	defer func() { vlans.Default, *f_base = originalVLANs, originalBase }()
+	defer func() {
+		// drop a delayed write of the bridges file before the base dir goes away
+		bridgesFile.reset(func() error { return nil })
+		vlans.Default, *f_base = originalVLANs, originalBase
+	}()
 	vlans.Default = vlans.NewVLANs()
 	*f_base = t.TempDir()
 
@@ -130,6 +134,10 @@ func fakeHostTaps(t *testing.T) func() string {
 	bridges.NoSnoop = true
 	vlans.Default = vlans.NewVLANs()
 	*f_base = t.TempDir()
+	// a delayed write of the bridges file must not run after f_base is restored
+	noop := func() error { return nil }
+	bridgesFile.reset(noop)
+	t.Cleanup(func() { bridgesFile.reset(noop) })
 
 	return func() string {
 		t.Helper()
