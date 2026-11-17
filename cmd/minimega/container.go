@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,9 +104,10 @@ const (
 	DEFAULT_CAPS = CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_FSETID | CAP_FOWNER | CAP_MKNOD | CAP_NET_RAW | CAP_SETGID | CAP_SETUID | CAP_SETFCAP | CAP_SETPCAP | CAP_NET_BIND_SERVICE | CAP_SYS_CHROOT | CAP_KILL | CAP_AUDIT_WRITE | CAP_NET_ADMIN | CAP_DAC_READ_SEARCH | CAP_AUDIT_CONTROL
 )
 
+// capHeader is the kernel's struct __user_cap_header_struct, where pid is 32 bits
 type capHeader struct {
 	version uint32
-	pid     int
+	pid     int32
 }
 
 type capData struct {
@@ -403,6 +405,9 @@ func containerTeardown() {
 //	10+: source:target volumes, `--` signifies end
 //	11+ :  init program and args (relative to filesystem path)
 func containerShim() {
+	// capabilities are per thread, so init must exec on the thread that drops them
+	runtime.LockOSThread()
+
 	args := flag.Args()
 	if flag.NArg() < 11 { // 11 because init args can be nil
 		os.Exit(1)
@@ -1463,7 +1468,8 @@ func (vm *ContainerVM) WriteConfig(w io.Writer) error {
 func containerSetCapabilities() error {
 	c := new(cap)
 	c.header.version = CAPV3
-	c.header.pid = os.Getpid()
+	// pid 0 is the calling thread, which containerShim keeps until exec
+	c.header.pid = 0
 
 	caps := DEFAULT_CAPS
 
