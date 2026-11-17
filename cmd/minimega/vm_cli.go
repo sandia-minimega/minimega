@@ -149,7 +149,9 @@ example:
 
 If queueing is enabled (see "ns"), VMs will be queued for launching until "vm
 launch" is called with no additional arguments. This allows the scheduler to
-better allocate resources across the cluster.
+better allocate resources across the cluster. With queueing, minimega checks
+the names and UUIDs of the queued VMs against the VMs in the namespace when the
+queue launches.
 
 Android VMs use host-side emulator console/ADB port pairs. minimega currently
 uses 64 valid port pairs per host, so each host can run at most 64 Android VMs
@@ -810,17 +812,23 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
 		done()
 
-		resp.Response = strings.Join(warnings, "\n")
-
 		if err == nil && !ns.QueueVMs {
 			// no error queueing and user has disabled queueing -- launch now!
-			return ns.Schedule(false)
+			// Queue gave the warnings for the names of this command.
+			warnings, err = ns.scheduleResponse(false, warnings)
 		}
+
+		resp.Response = strings.Join(warnings, "\n")
 
 		return err
 	}
 
-	return ns.Schedule(false)
+	// With queueing, the names in the queue were not compared with the VMs in
+	// the namespace: the warnings for them come now.
+	warnings, err := ns.scheduleResponse(false, nil)
+	resp.Response = strings.Join(warnings, "\n")
+
+	return err
 }
 
 func cliVMQmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
