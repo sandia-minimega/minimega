@@ -43,6 +43,10 @@ fi
 : "${MM_RECOVER:=false}"
 : "${MM_CGROUP:=/sys/fs/cgroup}"
 : "${MM_ABSSNAPSHOT:=false}"
+: "${MM_FIRECRACKER_DIR:=/var/lib/minimega/firecracker}"
+: "${MM_FIRECRACKER_UID_BASE:=2000000000}"
+: "${MM_FIRECRACKER_LAUNCH_PARALLEL:=0}"
+: "${MM_FIRECRACKER_START_PARALLEL:=0}"
 : "${MM_APPEND:=}"
 : "${MM_OOM_SCORE_ADJ:=}"
 
@@ -168,6 +172,20 @@ log() {
   echo "$*" | tee -a "${MM_LOGFILE}"
 }
 
+# Each Firecracker VM uses several file descriptors in minimega.
+raise_nofile() {
+  local hard
+
+  hard="$(ulimit -Hn)"
+  if ! ulimit -n "${hard}" 2>/dev/null; then
+    log "unable to raise the open file limit to ${hard}"
+  fi
+
+  if [[ "$(ulimit -n)" != "unlimited" && "$(ulimit -n)" -lt 100000 ]]; then
+    log "WARNING: the open file limit is $(ulimit -n); firecracker VMs need more (docker run --ulimit nofile=1048576:1048576)"
+  fi
+}
+
 # Keep the OOM killer away from the Open vSwitch daemons.
 protect_ovs() {
   local f pid
@@ -183,6 +201,7 @@ trap shutdown EXIT
 trap 'exit 143' TERM INT
 
 cleanup_stale_minimega_state
+raise_nofile
 
 cgroup_mount="${MM_CGROUP}"
 if ! setup_cgroup2; then
@@ -271,6 +290,10 @@ fi
   -logfile=${MM_LOGFILE} \
   -cgroup=${MM_CGROUP} \
   -abssnapshot=${MM_ABSSNAPSHOT} \
+  -firecracker-dir=${MM_FIRECRACKER_DIR} \
+  -firecracker-uid-base=${MM_FIRECRACKER_UID_BASE} \
+  -firecracker-launch-parallel=${MM_FIRECRACKER_LAUNCH_PARALLEL} \
+  -firecracker-start-parallel=${MM_FIRECRACKER_START_PARALLEL} \
   ${MM_APPEND} &
 MINIMEGA_PID=$!
 echo "[$(date --rfc-3339=seconds)] minimega started with PID ${MINIMEGA_PID}" | tee -a ${MM_LOGFILE}
