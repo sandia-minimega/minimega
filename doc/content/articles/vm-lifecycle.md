@@ -176,8 +176,8 @@ In practice:
 - `vm stop` pauses the guest and keeps its memory, so `vm start` resumes the
   guest at the exact point where it stopped.
 - `vm kill` is the equivalent of pulling the power cord. It terminates the
-  process and blocks until the process is gone. For a clean stop, shut the
-  guest down from inside.
+  process and blocks until the process is gone. For a clean stop, use
+  [`vm shutdown`](#changing-a-running-vm) or shut the guest down from inside.
 - `vm flush` removes `QUIT` and `ERROR` VMs from `vm info`, deletes their
   instance directories, and frees their names for reuse.
 
@@ -292,6 +292,10 @@ Tags appear in the `tags` column of `vm info`.
 
 These commands act on VMs after launch:
 
+- `vm shutdown <target>` asks the guest of a running KVM VM to shut down, as the
+  power button of a computer does (an ACPI event). It returns at once. The
+  guest decides when to power off and can ignore the request. `vm info` shows
+  `QUIT` after the guest powers off.
 - `vm net add|connect|disconnect|bond` adds, moves, or removes network
   interfaces. See [Host networking](networking.md).
 - `vm cdrom eject|change <target> ...` swaps the CD-ROM image of a KVM VM.
@@ -345,5 +349,6 @@ per-host ID. `vm flush` deletes the directory and the symlink.
     - [`vm launch`](../reference/minimega.md#vm-launch)
     - [`vm config`](../reference/minimega.md#vm-config)
     - [`vm info`](../reference/minimega.md#vm-info)
+    - [`vm shutdown`](../reference/minimega.md#vm-shutdown)
     - [`vm tag`](../reference/minimega.md#vm-tag)
     - [`vm top`](../reference/minimega.md#vm-top)
