@@ -378,7 +378,7 @@ func cliNamespaceFlush(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
 
-	ns.queue = nil
+	ns.clearQueue()
 	return nil
 }
 
@@ -436,7 +436,10 @@ func cliNamespaceSchedule(ns *Namespace, c *minicli.Command, resp *minicli.Respo
 
 		return nil
 	default:
-		return ns.Schedule(false)
+		warnings, err := ns.scheduleResponse(false, nil)
+		resp.Response = strings.Join(warnings, "\n")
+
+		return err
 	}
 }
 
