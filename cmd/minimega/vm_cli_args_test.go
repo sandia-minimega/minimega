@@ -377,7 +377,7 @@ func TestVMSaveArgs(t *testing.T) {
 	}
 
 	c = &minicli.Command{StringArgs: map[string]string{"vm": "ct2"}}
-	wantErr(t, cliVMSave(ns, c, &minicli.Response{}), "vm save is only supported for KVM VMs")
+	wantErr(t, cliVMSave(ns, c, &minicli.Response{}), `vm save is not supported for "ct2" (type container)`)
 }
 
 func TestVMNetModArgs(t *testing.T) {
