@@ -310,6 +310,11 @@ These commands act on VMs after launch:
   one of its serial sockets. See [VM types](vmtypes.md).
 - `vm save <name> [filename]` writes the memory state and disk of a KVM VM to
   files. See [Saving and restoring experiments](save-restore.md).
+- `vm memory-dump <name> <file>` writes the guest memory of a running or paused
+  KVM VM to an ELF core file for memory analysis tools. The guest stops while
+  QEMU writes the file. A relative path is relative to the files directory, and
+  the file must not exist. `vm memory-dump` with no arguments shows the
+  progress of the dumps.
 
 ## The instance directory
 
@@ -350,5 +355,6 @@ per-host ID. `vm flush` deletes the directory and the symlink.
     - [`vm config`](../reference/minimega.md#vm-config)
     - [`vm info`](../reference/minimega.md#vm-info)
     - [`vm shutdown`](../reference/minimega.md#vm-shutdown)
+    - [`vm memory-dump`](../reference/minimega.md#vm-memory-dump)
     - [`vm tag`](../reference/minimega.md#vm-tag)
     - [`vm top`](../reference/minimega.md#vm-top)
