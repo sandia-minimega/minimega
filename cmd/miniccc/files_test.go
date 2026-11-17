@@ -1,3 +1,7 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
 package main
 
 import (
@@ -61,7 +65,7 @@ func recv(t *testing.T, files []string, done chan struct{}) error {
 
 	res := make(chan error, 1)
 	go func() {
-		res <- recvFiles(files, &session{done: done, conn: tsess.conn, files: tsess.files})
+		res <- recvFiles(files, "", &session{done: done, conn: tsess.conn, files: tsess.files})
 	}()
 
 	select {
@@ -505,5 +509,21 @@ func TestRecvFilesFailedTransferKeepsExistingFile(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(dir, "a"))
 	if string(got) != "old" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRecvDir(t *testing.T) {
+	base := filepath.FromSlash("/tmp/miniccc")
+
+	cases := map[string]string{
+		"":         filepath.Join(base, "files"),
+		"sub/dir":  filepath.Join(base, "files", "sub", "dir"),
+		"/opt/foo": filepath.FromSlash("/opt/foo"),
+	}
+
+	for destination, want := range cases {
+		if got := recvDir(base, destination); got != want {
+			t.Errorf("recvDir(%q) = %q, want %q", destination, got, want)
+		}
 	}
 }
