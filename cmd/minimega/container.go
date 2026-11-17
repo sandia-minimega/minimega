@@ -969,14 +969,19 @@ func (vm *ContainerVM) launch() error {
 	childLog.Close()
 	log.LogAll(parentLog, log.DEBUG, "containerShim")
 
-	go vm.console(pseudotty)
+	// console only sets up listeners, so run it inline: teardown below must
+	// see the listeners it creates.
+	vm.console(pseudotty)
 
 	// network creation for containers happens /after/ the container is
 	// started, as we need the PID in order to attach a veth to the container
 	// side of the network namespace. That means that unlike kvm vms, we MUST
 	// create/destroy taps on launch/kill boundaries (kvm destroys taps on
 	// flush).
-	if err = vm.launchNetwork(); err != nil {
+	// taps counts the NICs whose tap this launch created, the only taps a
+	// failed launch may destroy
+	var taps int
+	if taps, err = vm.launchNetwork(); err != nil {
 		log.Errorln(err)
 	}
 
@@ -994,6 +999,55 @@ func (vm *ContainerVM) launch() error {
 		parentSync2.Close()
 	}
 
+	cgroupFreezer := vm.cgroup("freezer")
+	cgroupMemory := vm.cgroup("memory")
+	cgroupDevices := vm.cgroup("devices")
+	cgroupCPU := vm.cgroup("cpu")
+	cgroups := []string{cgroupFreezer, cgroupMemory, cgroupDevices, cgroupCPU}
+
+	// teardown releases the listeners, netns, the taps of nics and the cgroups
+	// of this launch. The caller must hold vm.lock.
+	teardown := func(nics []NetConfig) {
+		if vm.ptyUnixListener != nil {
+			vm.ptyUnixListener.Close()
+		}
+		if vm.ptyTCPListener != nil {
+			vm.ptyTCPListener.Close()
+		}
+
+		vm.unlinkNetns()
+
+		for _, net := range nics {
+			br, err := getBridge(net.Bridge)
+			if err != nil {
+				log.Error("get bridge: %v", err)
+			} else {
+				br.DestroyTap(net.Tap)
+			}
+		}
+
+		// clean up the cgroup directory
+		for _, cgroup := range cgroups {
+			if err := os.Remove(cgroup); err != nil {
+				log.Errorln(err)
+			}
+		}
+	}
+
+	if err != nil {
+		// Some error occurred. Reap the process and tear down before
+		// returning, while vm.lock is still held, so that a relaunch or flush
+		// cannot run until the cleanup is done.
+		cmd.Process.Kill()
+		pseudotty.Close()
+		vm.thaw() // a frozen process cannot exit
+		cmd.Wait()
+
+		teardown(vm.Networks[:taps])
+
+		return vm.setErrorf("%v", err)
+	}
+
 	// Channel to signal when the process has exited
 	errChan := make(chan error)
 
@@ -1006,12 +1060,6 @@ func (vm *ContainerVM) launch() error {
 
 	go func() {
 		defer vm.cond.Signal()
-
-		cgroupFreezer := vm.cgroup("freezer")
-		cgroupMemory := vm.cgroup("memory")
-		cgroupDevices := vm.cgroup("devices")
-		cgroupCPU := vm.cgroup("cpu")
-		cgroups := []string{cgroupFreezer, cgroupMemory, cgroupDevices, cgroupCPU}
 
 		select {
 		case err := <-errChan:
@@ -1061,45 +1109,13 @@ func (vm *ContainerVM) launch() error {
 			}
 		}
 
-		if vm.ptyUnixListener != nil {
-			vm.ptyUnixListener.Close()
-		}
-		if vm.ptyTCPListener != nil {
-			vm.ptyTCPListener.Close()
-		}
-
-		vm.unlinkNetns()
-
-		for _, net := range vm.Networks {
-			br, err := getBridge(net.Bridge)
-			if err != nil {
-				log.Error("get bridge: %v", err)
-			} else {
-				br.DestroyTap(net.Tap)
-			}
-		}
-
-		// clean up the cgroup directory
-		for _, cgroup := range cgroups {
-			if err := os.Remove(cgroup); err != nil {
-				log.Errorln(err)
-			}
-		}
+		teardown(vm.Networks)
 
 		if vm.State != VM_ERROR {
 			// Set to QUIT unless we've already been put into the error state
 			vm.setState(VM_QUIT)
 		}
 	}()
-
-	if err != nil {
-		// Some error occurred.. kill the process. The goroutines above reap
-		// it and release the listeners, taps, netns and cgroups.
-		cmd.Process.Kill()
-		pseudotty.Close()
-
-		return vm.setErrorf("%v", err)
-	}
 
 	return nil
 }
@@ -1146,11 +1162,14 @@ func (vm *ContainerVM) Disconnect(cc *ron.Server) error {
 	return cc.CloseUnix(ccPath)
 }
 
-func (vm *ContainerVM) launchNetwork() error {
+// launchNetwork creates the taps of the VM's NICs. It returns how many NICs,
+// from the first, got a tap it created, so that a failed launch destroys only
+// those and not a tap that already held a requested name.
+func (vm *ContainerVM) launchNetwork() (int, error) {
 	// create and add taps if we are associated with any networks
 	// expose the network namespace to iptool
 	if err := vm.symlinkNetns(); err != nil {
-		return fmt.Errorf("symlinkNetns: %v", err)
+		return 0, fmt.Errorf("symlinkNetns: %v", err)
 	}
 
 	for i := range vm.Networks {
@@ -1161,30 +1180,31 @@ func (vm *ContainerVM) launchNetwork() error {
 
 		br, err := getBridge(nic.Bridge)
 		if err != nil {
-			return fmt.Errorf("get bridge: %v", err)
+			return i, fmt.Errorf("get bridge: %v", err)
 		}
 
-		nic.Tap, err = br.CreateContainerTap(nic.Tap, vm.netns, nic.MAC, nic.VLAN, i)
+		tap, err := br.CreateContainerTap(nic.Tap, vm.netns, nic.MAC, nic.VLAN, i)
 		if err != nil {
-			return fmt.Errorf("create tap: %v", err)
+			return i, fmt.Errorf("create tap: %v", err)
 		}
+		nic.Tap = tap
 
 		br.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
 
 		if nic.QinQ {
 			if err := br.SetTapQinQ(nic.Tap, nic.VLAN); err != nil {
-				return err
+				return i + 1, err
 			}
 		}
 	}
 
 	if len(vm.Networks) > 0 {
 		if err := vm.writeTaps(); err != nil {
-			return fmt.Errorf("write taps: %v", err)
+			return len(vm.Networks), fmt.Errorf("write taps: %v", err)
 		}
 	}
 
-	return nil
+	return len(vm.Networks), nil
 }
 
 func (vm *ContainerVM) Flush() error {
