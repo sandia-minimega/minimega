@@ -74,7 +74,7 @@ func processCommand(cmd *ron.Command, s *session) {
 	// get any files needed for the command
 	failed := false
 	if len(cmd.FilesSend) != 0 {
-		if err := recvFiles(cmd.FilesSend, s); err != nil {
+		if err := recvFiles(cmd.FilesSend, cmd.FilesSendDir, s); err != nil {
 			log.Errorln(err)
 			failResponse(resp, err)
 			failed = true

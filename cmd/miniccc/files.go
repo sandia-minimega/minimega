@@ -73,14 +73,15 @@ var fileIdleTimeout = 30 * time.Second
 // recvFiles retrieves a list of files from the ron server by requesting each
 // one individually. It stops at the first error. It also stops if the session
 // ends, which means the connection is lost.
-func recvFiles(files []string, s *session) error {
+func recvFiles(files []string, destination string, s *session) error {
 	start := time.Now()
 	var size int64
+	destDir := recvDir(*f_path, destination)
 
 	for _, v := range files {
 		log.Info("requesting file %v", v)
 
-		dst := filepath.Join(*f_path, "files", v)
+		dst := filepath.Join(destDir, v)
 
 		// A handler of a lost connection must not send a request on the new
 		// connection.
@@ -213,4 +214,21 @@ func hashFile(path string) (n int64, sum string) {
 	}
 
 	return n, hex.EncodeToString(h.Sum(nil))
+}
+
+// recvDir returns the client directory that receives sent files. A relative
+// destination is below the files directory in base.
+func recvDir(base, destination string) string {
+	dir := filepath.Join(base, "files")
+
+	if destination == "" {
+		return dir
+	}
+
+	// On Windows, IsAbs is false for a path such as \opt that has no drive.
+	if filepath.IsAbs(destination) || os.IsPathSeparator(destination[0]) {
+		return filepath.Clean(destination)
+	}
+
+	return filepath.Join(dir, destination)
 }
