@@ -212,6 +212,23 @@ func TestNewWriterDone(t *testing.T) {
 	}
 }
 
+// writeExcept sends values on a new writer whose own reader is r, and returns
+// once they are all written to the pipe.
+func writeExcept(t *testing.T, p *Plumber, pipe string, r *Reader, values ...string) {
+	t.Helper()
+
+	w, done := p.NewWriterExcept(pipe, r)
+	for _, v := range values {
+		w <- v
+	}
+	close(w)
+
+	wait(t, done, "writer to finish")
+}
+
+// modes are the delivery modes of a pipe, by the names the pipe API uses.
+var modes = map[string]int{"all": MODE_ALL, "round-robin": MODE_RR, "random": MODE_RND}
+
 // numbered returns n distinct messages.
 func numbered(prefix string, n int) []string {
 	var res []string
@@ -219,6 +236,64 @@ func numbered(prefix string, n int) []string {
 		res = append(res, fmt.Sprintf("%v %d\n", prefix, i))
 	}
 	return res
+}
+
+// TestNewWriterExcept checks that a writer's own reader gets nothing of what
+// the writer writes, and still its share of what others write, in every mode.
+func TestNewWriterExcept(t *testing.T) {
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			p := New(nil)
+			p.Mode("foo", mode)
+
+			own := p.NewReader("foo")
+			mine := collect(t, own)
+
+			// without another reader the messages are discarded, like
+			// those written to a pipe without readers
+			writeExcept(t, p, "foo", own, "nobody", "reads", "this")
+
+			pp := getPipe(t, p, "foo")
+			if got := pp.NumMessages(); got != 3 {
+				t.Errorf("messages = %v, want 3", got)
+			}
+			if got := pp.Last(); got != "this\n" {
+				t.Errorf("last = %q, want %q", got, "this\n")
+			}
+
+			// another reader gets every message, also when a message
+			// goes to one reader only
+			other := collect(t, p.NewReader("foo"))
+
+			own20 := numbered("own", 20)
+			writeExcept(t, p, "foo", own, own20...)
+			other.expect(t, own20...)
+
+			// someone else's messages go to both readers, or to one of
+			// them
+			write(t, p, "foo", numbered("else", 40)...)
+
+			want := map[int]int{MODE_ALL: 80, MODE_RR: 40, MODE_RND: 40}[mode]
+			counts := total(t, 20+want, mine, other)
+
+			switch mode {
+			case MODE_ALL, MODE_RR:
+				if want := want / 2; counts[0] != want {
+					t.Errorf("the writer's reader got %d messages, want %d", counts[0], want)
+				}
+			case MODE_RND:
+				if counts[0] == 0 {
+					t.Error("the writer's reader got none of 40 messages")
+				}
+			}
+
+			for _, v := range mine.Lines() {
+				if !strings.HasPrefix(v, "else") {
+					t.Errorf("the writer's reader got %q", v)
+				}
+			}
+		})
+	}
 }
 
 func TestModeRoundRobin(t *testing.T) {
@@ -240,6 +315,40 @@ func TestModeRoundRobin(t *testing.T) {
 	b.count(t, 2)
 	if got := pp.NumMessages(); got != 4 {
 		t.Errorf("messages = %v, want 4", got)
+	}
+}
+
+// TestModeRoundRobinWriterExcept lets two clients write in turns to a pipe
+// that has a third reader. Each client is skipped for its own messages, but
+// every reader still gets a share.
+func TestModeRoundRobinWriterExcept(t *testing.T) {
+	p := New(nil)
+	p.Mode("foo", MODE_RR)
+
+	ra, rb := p.NewReader("foo"), p.NewReader("foo")
+	a, b, c := collect(t, ra), collect(t, rb), collect(t, p.NewReader("foo"))
+
+	for i := 0; i < 6; i++ {
+		writeExcept(t, p, "foo", ra, "from a")
+		writeExcept(t, p, "foo", rb, "from b")
+	}
+
+	for i, n := range total(t, 12, a, b, c) {
+		if n < 3 {
+			t.Errorf("reader %d got %d of 12 messages, want at least 3", i, n)
+		}
+	}
+
+	// the pipe forgets the turns of a reader that is gone
+	rb.Close()
+	wait(t, b.done, "reader to be closed")
+	writeExcept(t, p, "foo", ra, "from a")
+
+	pp := getPipe(t, p, "foo")
+	pp.lock.Lock()
+	defer pp.lock.Unlock()
+	if got := len(pp.turns); got != 2 {
+		t.Errorf("turns of %d readers, want 2", got)
 	}
 }
 

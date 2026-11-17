@@ -68,8 +68,9 @@ pipe foo "Or would you rather use English?"
 The reader prints both lines. The same commands work from a VM with
 `miniccc -pipe foo` and from any other minimega instance in the mesh.
 
-A `minimega -pipe` process prints every line that is written to the pipe, also
-the lines that it writes itself. When its standard input closes, it exits after
+A `minimega -pipe` process prints the lines that others write to the pipe, and
+not the lines that it writes itself. A `miniccc -pipe` process also gets its own
+lines back. When the standard input of `minimega -pipe` closes, it exits after
 minimega writes all of its lines to the pipe, so a slow reader can delay the
 exit.
 
@@ -112,8 +113,8 @@ clear pipe foo mode
 
 `clear pipe <name> mode` returns the pipe to `all`.
 
-A `minimega -pipe` process that writes to the pipe also reads from it, so it can
-be the reader that gets its own message.
+A `minimega -pipe` process that writes to the pipe is never the reader that gets
+its own message. A `miniccc -pipe` process can be that reader.
 
 ### Logging a pipe
 
