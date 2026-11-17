@@ -941,16 +941,12 @@ func testPipes(t *testing.T) {
 	t.Run("WriteAndExit", func(t *testing.T) {
 		pipe := pipeName("write")
 
-		var want strings.Builder
-		for i := 1; i <= 50; i++ {
-			fmt.Fprintf(&want, "hello %d\n", i)
-		}
-
-		// the client is a reader of the pipe too, so it reads its lines back
+		// the client is a reader of the pipe too, but it doesn't get its own
+		// lines back, so it prints nothing
 		out := pipeClientCLI(t, fmt.Sprintf(
 			`for i in $(seq 1 50); do echo "hello $i" | minimega -pipe %v//%v || exit 1; done`, ns, pipe))
-		if out != want.String() {
-			t.Errorf("minimega -pipe printed %q, want %q", out, want.String())
+		if out != "" {
+			t.Errorf("minimega -pipe printed %q, want nothing", out)
 		}
 
 		// no waiting here: the last client has exited
@@ -980,20 +976,29 @@ func testPipes(t *testing.T) {
 		expectLines(t, a, "from the cli\n", "from minimega -pipe\n")
 
 		b := attachPipe(t, pipe)
+		if err := a.Write("from a"); err != nil {
+			t.Fatal(err)
+		}
+		expectLines(t, b, "from a\n")
+
 		if err := b.Write("from b"); err != nil {
 			t.Fatal(err)
 		}
 		expectLines(t, a, "from the cli\n", "from minimega -pipe\n", "from b\n")
 
-		// b's session ends once its line is in the pipe; b read it back
+		// b's session ends once its line is in the pipe. Each client read
+		// the other's line, and not its own.
 		closePipe(t, b)
-		if got, want := b.Lines(), []string{"from b\n"}; !reflect.DeepEqual(got, want) {
+		if got, want := b.Lines(), []string{"from a\n"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("b read %q, want %q", got, want)
 		}
 
 		closePipe(t, a)
-		if info := harness.PipeInfo(t, pipe); info["readers"] != "0" || info["writers"] != "0" || info["count"] != "3" {
-			t.Errorf("pipe has %v readers, %v writers and count %v, want 0, 0 and 3", info["readers"], info["writers"], info["count"])
+		if got, want := a.Lines(), []string{"from the cli\n", "from minimega -pipe\n", "from b\n"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("a read %q, want %q", got, want)
+		}
+		if info := harness.PipeInfo(t, pipe); info["readers"] != "0" || info["writers"] != "0" || info["count"] != "4" {
+			t.Errorf("pipe has %v readers, %v writers and count %v, want 0, 0 and 4", info["readers"], info["writers"], info["count"])
 		}
 
 		// a pipe without writers can be deleted
@@ -1008,8 +1013,6 @@ func testPipes(t *testing.T) {
 
 		a := attachPipe(t, pipe)
 		b := attachPipe(t, pipe)
-		defer closePipe(t, a)
-		defer closePipe(t, b)
 
 		harness.MustRun(t, fmt.Sprintf("pipe %v mode round-robin", pipe))
 		if info := harness.PipeInfo(t, pipe); info["mode"] != "round-robin" {
@@ -1043,6 +1046,25 @@ func testPipes(t *testing.T) {
 		sort.Strings(got)
 		if !reflect.DeepEqual(got, messages) {
 			t.Errorf("readers got %q, want each of %q once", got, messages)
+		}
+
+		// what a client writes itself goes to one of the other readers,
+		// never back to the client
+		aSeen, bSeen := a.Lines(), b.Lines()
+		if err := a.Write("from-a-0", "from-a-1", "from-a-2", "from-a-3"); err != nil {
+			t.Fatal(err)
+		}
+		bWant := append(bSeen, "from-a-0\n", "from-a-1\n", "from-a-2\n", "from-a-3\n")
+		expectLines(t, b, bWant...)
+		// once its session has ended, a has read all that minimega sent it
+		closePipe(t, a)
+		if got := a.Lines(); !reflect.DeepEqual(got, aSeen) {
+			t.Errorf("a read %q after its own writes, want %q", got, aSeen)
+		}
+		// and b has read each of a's lines once, and nothing more
+		closePipe(t, b)
+		if got := b.Lines(); !reflect.DeepEqual(got, bWant) {
+			t.Errorf("b read %q after a's writes, want %q", got, bWant)
 		}
 
 		harness.MustRun(t, fmt.Sprintf("clear pipe %v mode", pipe))
