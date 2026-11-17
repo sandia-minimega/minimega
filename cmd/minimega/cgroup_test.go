@@ -199,6 +199,11 @@ func TestContainerLaunchCgroupError(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "no cgroups") || vm.State != VM_ERROR {
 				t.Fatalf("launch: got %v and state %v, want the cgroup error", err, vm.State)
 			}
+			if mounts, err := os.ReadFile("/proc/self/mounts"); err != nil {
+				t.Fatal(err)
+			} else if strings.Contains(string(mounts), fmt.Sprintf("megamount_%v ", vm.ID)) {
+				t.Error("the overlay is mounted after the cgroup error")
+			}
 
 			if err := vm.Flush(); err != nil {
 				t.Fatalf("flush: %v", err)
@@ -207,6 +212,53 @@ func TestContainerLaunchCgroupError(t *testing.T) {
 				t.Errorf("instance directory: got %v, want it removed", err)
 			}
 		})
+	}
+}
+
+// TestContainerFlushAfterOverlayError checks that vm flush removes a container
+// that failed to launch because its overlay did not mount.
+func TestContainerFlushAfterOverlayError(t *testing.T) {
+	for name, filesystem := range map[string]func(*testing.T) string{
+		"missing filesystem": func(t *testing.T) string {
+			return filepath.Join(t.TempDir(), "missing")
+		},
+		// the lower directory of an overlay cannot be a file
+		"filesystem is a file": func(t *testing.T) string {
+			file := filepath.Join(t.TempDir(), "file")
+			if err := os.WriteFile(file, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			return file
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setContainerInit(t, nil)
+			vm := testContainer(t, true)
+			vm.FilesystemPath = filesystem(t)
+
+			err := vm.Launch()
+			if err == nil || !strings.Contains(err.Error(), "overlayMount") || vm.State != VM_ERROR {
+				t.Fatalf("launch: got %v and state %v, want the overlay error", err, vm.State)
+			}
+
+			if err := vm.Flush(); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			if _, err := os.Stat(vm.instancePath); !os.IsNotExist(err) {
+				t.Errorf("instance directory: got %v, want it removed", err)
+			}
+		})
+	}
+}
+
+// TestContainerOverlayUnmountNoOverlay checks that overlayUnmount does nothing
+// for a container that has no overlay mount, as after a failed launch.
+func TestContainerOverlayUnmountNoOverlay(t *testing.T) {
+	vm := testContainer(t, false)
+	vm.effectivePath = vm.FilesystemPath
+
+	if err := vm.overlayUnmount(); err != nil {
+		t.Errorf("overlayUnmount without an overlay: %v", err)
 	}
 }
 
