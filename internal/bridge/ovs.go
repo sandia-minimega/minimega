@@ -126,16 +126,22 @@ func ovsAddPort(bridge, tap string, vlan int, host bool) error {
 	}
 
 	if _, err := ovsCmdWrapper(args); err != nil {
-		if ovsCommandError(err) {
-			if br, err2 := ovsPortBridge(tap); err2 == nil && br == bridge {
-				return errAlreadyExists
-			}
-		}
-
-		return fmt.Errorf("add port failed: %v", err)
+		return ovsAddPortError(bridge, tap, err)
 	}
 
 	return nil
+}
+
+// ovsAddPortError returns the error for an add-port of one port that failed
+// with err: errAlreadyExists when the port is already on this bridge.
+func ovsAddPortError(bridge, tap string, err error) error {
+	if ovsCommandError(err) {
+		if br, err2 := ovsPortBridge(tap); err2 == nil && br == bridge {
+			return errAlreadyExists
+		}
+	}
+
+	return fmt.Errorf("add port failed: %v", err)
 }
 
 // ovsPortBridge returns the name of the bridge that has the port, from
@@ -277,8 +283,8 @@ func ovsDelMirror(bridge, tap string) error {
 }
 
 // ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, stderr, and any
-// error produced running the command.
-func ovsCmdWrapper(args []string) (string, error) {
+// error produced running the command. Tests replace it.
+var ovsCmdWrapper = func(args []string) (string, error) {
 	out, err := ovsExec(args)
 	if err == nil {
 		return out, nil
