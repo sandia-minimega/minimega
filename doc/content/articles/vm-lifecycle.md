@@ -302,6 +302,7 @@ These commands act on VMs after launch:
 - `vm screenshot <name> [max dimension]` writes `screenshot.png` to the VM's
   instance directory. `vm screenshot <name> file <path>` writes it elsewhere.
 - `vm qmp <name> '<json>'` sends a raw QMP command to a KVM VM.
+  `vm hmp <name> <command>` runs a QEMU human monitor command.
   `vm serial <name> [port] [milliseconds] [bytes]` reads a bounded snapshot from
   one of its serial sockets. See [VM types](vmtypes.md).
 - `vm save <name> [filename]` writes the memory state and disk of a KVM VM to
