@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -290,6 +291,7 @@ func newTestKVM(t *testing.T, handler func(cmd map[string]interface{}) interface
 func ret(v interface{}) interface{} { return map[string]interface{}{"return": v} }
 
 func TestSaveMultiDiskNames(t *testing.T) {
+	out := t.TempDir()
 	vm, f := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
 		switch cmd["execute"] {
 		case "query-block":
@@ -303,17 +305,37 @@ func TestSaveMultiDiskNames(t *testing.T) {
 			return ret(devs)
 		case "query-block-jobs":
 			return ret([]interface{}{})
+		case "drive-backup":
+			os.WriteFile(cmd["arguments"].(map[string]interface{})["target"].(string), nil, 0o644)
 		}
 		return ret(map[string]interface{}{})
 	})
 	vm.ID = 9
 	vm.Disks = DiskConfigs{{}}
 
-	if err := vm.Save("/out/vm.qcow2"); err != nil {
+	// fake qemu-img that records each image that Save checks for a backing file
+	bin, infoLog := t.TempDir(), filepath.Join(out, "info.log")
+	script := "#!/bin/sh\necho \"$2\" >> '" + infoLog + "'\n" +
+		`echo '{"filename":"x","format":"qcow2","virtual-size":1,"actual-size":1}'` + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "qemu-img"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	if err := vm.Save(filepath.Join(out, "vm.qcow2")); err != nil {
 		t.Fatal(err)
 	}
 
-	want := []string{"/out/vm.qcow2", "/out/vm.qcow2.1", "/out/vm.qcow2.2", "/out/vm.qcow2.3"}
+	var want []string
+	for _, s := range []string{"vm.qcow2", "vm.qcow2.1", "vm.qcow2.2", "vm.qcow2.3"} {
+		want = append(want, filepath.Join(out, s))
+	}
+	if b, err := os.ReadFile(infoLog); err != nil {
+		t.Fatal(err)
+	} else if got := strings.Fields(string(b)); !reflect.DeepEqual(got, want) {
+		t.Errorf("checked the backing files of %v, want %v", got, want)
+	}
+
 	cmds := f.executed("drive-backup")
 	if len(cmds) != len(want) {
 		t.Fatalf("got %d drive-backup commands, want %d", len(cmds), len(want))
