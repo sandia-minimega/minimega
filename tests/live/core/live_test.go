@@ -1288,6 +1288,12 @@ func testHotplug(t *testing.T) {
 
 func testSave(t *testing.T) {
 	harness.MustRun(t, "vm save host-c2 live/saved-c2")
+	// the save pauses host-c2; resume it on failure too, because SaveRestore uses it
+	t.Cleanup(func() {
+		if s := harness.VMInfo(t)["host-c2"]["state"]; s != "RUNNING" {
+			logRun(t, "vm start host-c2")
+		}
+	})
 	// poll quickly so the listing also sees the setup states QEMU reports before RAM progress
 	seen := map[string]bool{}
 	harness.Eventually(t, 3*time.Minute, 200*time.Millisecond, func() error {
@@ -1496,27 +1502,41 @@ func launched(t *testing.T, vm string) {
 	}
 }
 
-// guestUptime returns a guest's /proc/uptime in seconds.
-func guestUptime(t *testing.T, vm string) float64 {
+// waitSaved waits until QEMU reports that the migration of "vm save" is
+// complete. It asks QMP, so this phase does not depend on the status list of
+// "vm save", which testSave checks.
+func waitSaved(t *testing.T, vm string) {
 	t.Helper()
-	out := harness.CCOK(t, vm, "cat /proc/uptime")
-	f := strings.Fields(out)
-	if len(f) == 0 {
-		t.Fatalf("%v /proc/uptime: %q", vm, out)
-	}
-	up, err := strconv.ParseFloat(f[0], 64)
-	if err != nil {
-		t.Fatalf("%v /proc/uptime: %q: %v", vm, out, err)
-	}
-	return up
+	harness.Eventually(t, 3*time.Minute, 3*time.Second, func() error {
+		out, err := harness.Text("vm qmp " + vm + ` '{ "execute": "query-migrate" }'`)
+		if err != nil {
+			return err
+		}
+		var r struct {
+			Return struct {
+				Status string `json:"status"`
+			} `json:"return"`
+		}
+		if i := strings.Index(out, "{"); i < 0 {
+			return fmt.Errorf("query-migrate: %q", out)
+		} else if err := json.Unmarshal([]byte(out[i:]), &r); err != nil {
+			return fmt.Errorf("query-migrate: %q: %v", out, err)
+		}
+		if r.Return.Status != "completed" {
+			return fmt.Errorf("migration status %q", r.Return.Status)
+		}
+		return nil
+	})
 }
 
 func testSaveRestore(t *testing.T) {
 	// host-c2 has an IDE disk, miniccc, and a static MAC; the Save phase
 	// already showed that it saves
 	const vm, name = "host-c2", "live/restore-c2"
-	// skip now when there is no container, not after the VM is gone
-	harness.InContainer(t, "true")
+	// skip or fail now when there is no container, not after the VM is gone
+	if out, err := harness.InContainer(t, "true"); err != nil {
+		t.Fatalf("docker exec in the minimega container: %v\n%s", err, out)
+	}
 	state := harness.MMFiles + "/" + name + ".state"
 	disk := harness.MMFiles + "/" + name + ".hdd"
 	before := harness.VMInfo(t)[vm]
@@ -1524,20 +1544,15 @@ func testSaveRestore(t *testing.T) {
 	// clone needs a launched VM, so take the configuration now
 	harness.MustRun(t, "vm config clone "+vm)
 	defer harness.Run("clear vm config")
-	saved := guestUptime(t, vm)
+	// a file in the guest tmpfs survives a restore but not a reboot
+	const markerFile = "/tmp/live-save-restore"
+	marker := fmt.Sprintf("restore-%d", time.Now().UnixNano())
+	harness.CCOK(t, vm, "echo "+marker+" > "+markerFile)
+	// a block on the IDE disk is only in the saved disk, not in the base image
+	harness.CCOK(t, vm, "echo "+marker+" | dd of=/dev/sda bs=512 count=1 2>/dev/null; sync")
 
 	harness.MustRun(t, "vm save "+vm+" "+name)
-	harness.Eventually(t, 3*time.Minute, 3*time.Second, func() error {
-		for _, r := range harness.MustTable(t, "vm save") {
-			if r["name"] == vm {
-				if r["status"] != "completed" {
-					return fmt.Errorf("save status: %v", r)
-				}
-				return nil
-			}
-		}
-		return fmt.Errorf("vm save does not list %v", vm)
-	})
+	waitSaved(t, vm)
 	for _, f := range []string{state, disk} {
 		if fi, err := os.Stat(f); err != nil || fi.Size() == 0 {
 			t.Fatalf("saved file %v: %v", f, err)
@@ -1582,11 +1597,13 @@ func testSaveRestore(t *testing.T) {
 	if after["uuid"] != before["uuid"] || after["mac"] != before["mac"] {
 		t.Errorf("restored %v uuid/mac = %v/%v, want %v/%v", vm, after["uuid"], after["mac"], before["uuid"], before["mac"])
 	}
-	// a restore continues the guest clock; a reboot starts it again near 0
-	if up := guestUptime(t, vm); up <= saved {
-		t.Errorf("%v uptime %.1fs after restore, %.1fs before save: the guest rebooted", vm, up, saved)
-	} else {
-		t.Logf("%v uptime %.1fs before save, %.1fs after restore", vm, saved, up)
+	// drop the page cache so the read comes from the restored disk, not RAM
+	if out := harness.CCOK(t, vm, "echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/sda bs=512 count=1 2>/dev/null"); !strings.Contains(out, marker) {
+		t.Errorf("restored %v does not read its write from the saved disk %v", vm, disk)
+	}
+	// a missing file means that the guest rebooted
+	if out := harness.CCOK(t, vm, "cat "+markerFile); strings.TrimSpace(out) != marker {
+		t.Errorf("%v %v after restore = %q, want %q", vm, markerFile, out, marker)
 	}
 }
 
