@@ -58,6 +58,9 @@ configured. There are several APIs to configure new netflow captures:
 	capture netflow gzip [true,false]
 	capture netflow timeout [timeout]
 
+A bridge capture (PCAP or netflow) fails if the bridge does not exist; it never
+creates one.
+
 PCAP capture can be from a bridge or VM interface. By default, PCAP files use
 the classic pcap format with nanosecond timestamps. To set the snaplen, filter
 or file format for new PCAP captures in the namespace, use:
