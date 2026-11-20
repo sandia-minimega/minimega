@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -302,5 +303,24 @@ func TestCapturePatterns(t *testing.T) {
 		if err != nil || c2 == nil || len(c2.ListArgs["option"]) != len(tc.opts) {
 			t.Errorf("Compile(%q) after round trip: %v", c.Original, err)
 		}
+	}
+}
+
+func TestCaptureBridgeRefusesMissingBridge(t *testing.T) {
+	const name = "mm_no_such_bridge"
+	for _, f := range []func() error{
+		func() error {
+			_, err := (&captures{}).CaptureBridge(name, "x.pcap", bridge.CaptureConfig{})
+			return err
+		},
+		func() error { return (&captures{}).CaptureNetflowFile(name, "x.nf") },
+	} {
+		err := f()
+		if err == nil || !strings.Contains(err.Error(), `bridge "`+name+`" does not exist`) {
+			t.Fatalf("expected missing bridge error, got %v", err)
+		}
+	}
+	if _, ok := bridges.Lookup(name); ok {
+		t.Fatal("bridge was created")
 	}
 }
