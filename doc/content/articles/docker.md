@@ -99,7 +99,9 @@ the container has the host name of the machine. It uses the image of the
 latest release and sets `MM_LOGFILE`. It also runs an init process as PID 1
 (`init: true`), which starts the entry point. To use a different image, set the `MINIMEGA_IMAGE`
 environment variable, for example
-`MINIMEGA_IMAGE=ghcr.io/sandia-minimega/minimega:master`.
+`MINIMEGA_IMAGE=ghcr.io/sandia-minimega/minimega:master`. The `latest`
+tag moves to each new release. For a deployment that must not change, set a
+release tag, for example `ghcr.io/sandia-minimega/minimega:3.4.0`.
 
 With `docker run`, the entry point, `/start-minimega.sh`, runs as PID 1. It
 removes a stale
