@@ -115,9 +115,27 @@ jobs:
       - name: Build test binary
         run: go test -c -tags live -o "${{ runner.temp }}/live.test" ./tests/live/core
 
+      # The documentation scripts take about 14 minutes, so a pull request
+      # runs them only when it changes a script or the live tests.
+      - name: Choose the documentation scripts
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed="$(git diff --name-only "$BASE" HEAD)"
+          if grep -qE '^(doc/content/.*\.mm$|tests/live/|\.github/workflows/live\.yml$)' <<< "$changed"; then
+            echo "the pull request changes a documentation script or the live tests"
+          else
+            echo "LIVE_DOCS_SKIP=1" >> "$GITHUB_ENV"
+            echo "the pull request changes no documentation script or live test, so the job skips the scripts"
+          fi
+
       - name: Run live tests
         run: |
+          docs=()
+          [[ "${LIVE_DOCS_SKIP:-}" == "1" ]] && docs=(LIVE_DOCS_DIR=)
           sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS \
+            "${docs[@]}" \
             LIVE_TEST_BIN="${{ runner.temp }}/live.test" \
             LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" \
             tests/live/run.sh "$IMAGE"
