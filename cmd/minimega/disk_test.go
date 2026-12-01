@@ -921,61 +921,75 @@ func TestSavedDiskBacking(t *testing.T) {
 	const image = "/b/files/saved/a.hdd"
 
 	cases := []struct {
-		name        string
-		image       string
-		stored      string
-		abs         bool
+		name   string
+		image  string
+		stored string
+		abs    bool
+		// the clean paths of the saved disk and its backing file, from which
+		// the expected name is relative; empty when the name does not change
 		wantImage   string
 		wantBacking string
-		wantRebase  bool
 	}{
-		{"no backing file", image, "", false, "", "", false},
-		{"no backing file, absolute", image, "", true, "", "", false},
-		{"absolute, clean", image, "/b/files/x.qcow2", true, image, "/b/files/x.qcow2", false},
-		{"absolute, through instance dir", image, "/b/13/../files/x.qcow2", true, image, "/b/files/x.qcow2", true},
-		{"absolute, stored relative", image, "../x.qcow2", true, image, "/b/files/x.qcow2", true},
-		{"relative, through instance dir", image, "/b/13/../files/x.qcow2", false, image, "/b/files/x.qcow2", true},
-		{"relative, clean", image, "../x.qcow2", false, image, "/b/files/x.qcow2", false},
-		{"relative, unclean", image, "../saved/../x.qcow2", false, image, "/b/files/x.qcow2", true},
-		{"relative, stored absolute", image, "/b/files/x.qcow2", false, image, "/b/files/x.qcow2", true},
-		{"protocol name", image, "nbd://host/x", false, "", "", false},
-		{"protocol name, absolute", image, "nbd://host/x", true, "", "", false},
-		{"protocol name, no slashes", image, "nbd:localhost:10809", false, "", "", false},
-		{"protocol name, socket", image, "nbd:unix:/b/13/../sock", true, "", "", false},
-		{"relative path with a colon in a directory", image, "../a:b/x.qcow2", false, image, "/b/files/a:b/x.qcow2", false},
-		{"relative, colon in a name in the same directory", image, "/b/13/../files/saved/ubuntu:22.04.qcow2", false, image, "/b/files/saved/ubuntu:22.04.qcow2", true},
-		{"relative, clean colon in a name in the same directory", image, "./ubuntu:22.04.qcow2", false, image, "/b/files/saved/ubuntu:22.04.qcow2", false},
-		{"json name", image, `json:{"driver":"qcow2","file":{"filename":"/b/13/../files/x.qcow2"}}`, false, "", "", false},
+		{"no backing file", image, "", false, "", ""},
+		{"no backing file, absolute", image, "", true, "", ""},
+		{"absolute, clean", image, "/b/files/x.qcow2", true, image, "/b/files/x.qcow2"},
+		{"absolute, through instance dir", image, "/b/13/../files/x.qcow2", true, image, "/b/files/x.qcow2"},
+		{"absolute, stored relative", image, "../x.qcow2", true, image, "/b/files/x.qcow2"},
+		{"relative, through instance dir", image, "/b/13/../files/x.qcow2", false, image, "/b/files/x.qcow2"},
+		{"relative, clean", image, "../x.qcow2", false, image, "/b/files/x.qcow2"},
+		{"relative, unclean", image, "../saved/../x.qcow2", false, image, "/b/files/x.qcow2"},
+		{"relative, stored absolute", image, "/b/files/x.qcow2", false, image, "/b/files/x.qcow2"},
+		{"protocol name", image, "nbd://host/x", false, "", ""},
+		{"protocol name, absolute", image, "nbd://host/x", true, "", ""},
+		{"protocol name, no slashes", image, "nbd:localhost:10809", false, "", ""},
+		{"protocol name, socket", image, "nbd:unix:/b/13/../sock", true, "", ""},
+		{"relative path with a colon in a directory", image, "../a:b/x.qcow2", false, image, "/b/files/a:b/x.qcow2"},
+		{"relative, colon in a name in the same directory", image, "/b/13/../files/saved/ubuntu:22.04.qcow2", false, image, "/b/files/saved/ubuntu:22.04.qcow2"},
+		{"relative, clean colon in a name in the same directory", image, "./ubuntu:22.04.qcow2", false, image, "/b/files/saved/ubuntu:22.04.qcow2"},
+		{"json name", image, `json:{"driver":"qcow2","file":{"filename":"/b/13/../files/x.qcow2"}}`, false, "", ""},
 
 		// the symlink, not the clean path, decides the parent of a ".."
-		{"absolute, symlink before ..", image, "/b/link/../x.qcow2", true, image, "/b/other/x.qcow2", true},
-		{"relative, symlink before ..", image, "/b/link/../x.qcow2", false, image, "/b/other/x.qcow2", true},
-		{"relative, stored relative, symlink before ..", image, "up/../x.qcow2", false, image, "/b/x.qcow2", true},
-		{"absolute, clean path through a symlink", image, "/b/files/live/x.qcow2", true, image, "/b/files/live/x.qcow2", false},
-		{"relative, clean path through a symlink", image, "../live/x.qcow2", false, image, "/b/files/live/x.qcow2", false},
-		{"relative, saved in a symlinked directory", "/b/files/slink/a.hdd", "/b/13/../files/x.qcow2", false, "/b/elsewhere/saved/a.hdd", "/b/files/x.qcow2", true},
-		{"absolute, saved in a symlinked directory", "/b/files/slink/a.hdd", "/b/13/../files/x.qcow2", true, "/b/files/slink/a.hdd", "/b/files/x.qcow2", true},
-		{"relative, saved through a symlink before ..", "/b/files/dlink/../saved/a.hdd", "../x.qcow2", false, "/b/elsewhere/saved/a.hdd", "/b/elsewhere/x.qcow2", false},
-		{"absolute, saved through a symlink before ..", "/b/files/dlink/../saved/a.hdd", "/b/13/../files/x.qcow2", true, "/b/elsewhere/saved/a.hdd", "/b/files/x.qcow2", true},
+		{"absolute, symlink before ..", image, "/b/link/../x.qcow2", true, image, "/b/other/x.qcow2"},
+		{"relative, symlink before ..", image, "/b/link/../x.qcow2", false, image, "/b/other/x.qcow2"},
+		{"relative, stored relative, symlink before ..", image, "up/../x.qcow2", false, image, "/b/x.qcow2"},
+		{"absolute, clean path through a symlink", image, "/b/files/live/x.qcow2", true, image, "/b/files/live/x.qcow2"},
+		{"relative, clean path through a symlink", image, "../live/x.qcow2", false, image, "/b/files/live/x.qcow2"},
+		{"relative, saved in a symlinked directory", "/b/files/slink/a.hdd", "/b/13/../files/x.qcow2", false, "/b/elsewhere/saved/a.hdd", "/b/files/x.qcow2"},
+		{"absolute, saved in a symlinked directory", "/b/files/slink/a.hdd", "/b/13/../files/x.qcow2", true, "/b/files/slink/a.hdd", "/b/files/x.qcow2"},
+		{"relative, saved through a symlink before ..", "/b/files/dlink/../saved/a.hdd", "../x.qcow2", false, "/b/elsewhere/saved/a.hdd", "/b/elsewhere/x.qcow2"},
+		{"absolute, saved through a symlink before ..", "/b/files/dlink/../saved/a.hdd", "/b/13/../files/x.qcow2", true, "/b/elsewhere/saved/a.hdd", "/b/files/x.qcow2"},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			img, backing, rebase, err := savedDiskBacking(b(c.image), b(c.stored), c.abs)
+			image, stored := b(c.image), b(c.stored)
+			// QEMU reports a relative name joined to the directory of the image
+			if i := strings.IndexAny(stored, ":/"); stored != "" && !filepath.IsAbs(stored) && (i < 0 || stored[i] == '/') {
+				stored = image[:strings.LastIndexByte(image, '/')+1] + stored
+			}
+
+			want := stored
+			if c.wantImage != "" {
+				var err error
+				if want, err = backingName(b(c.wantImage), b(c.wantBacking), c.abs); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, err := savedDiskBacking(image, stored, c.abs)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if img != b(c.wantImage) || backing != b(c.wantBacking) || rebase != c.wantRebase {
-				t.Errorf("savedDiskBacking(%q, %q, %v) = %q, %q, %v, want %q, %q, %v",
-					c.image, c.stored, c.abs, img, backing, rebase, b(c.wantImage), b(c.wantBacking), c.wantRebase)
+			if got != want {
+				t.Errorf("savedDiskBacking(%q, %q, %v) = %q, want %q", image, stored, c.abs, got, want)
 			}
 		})
 	}
 }
 
-// TestFixSavedDiskBacking makes the image chain that "vm save" makes with
-// qemu-img, then removes the VM instance directory as "vm flush" does.
-func TestFixSavedDiskBacking(t *testing.T) {
+// TestCreateSaveTarget makes the image chain that "vm save" makes, then removes
+// the VM instance directory as "vm flush" does.
+func TestCreateSaveTarget(t *testing.T) {
 	if _, err := exec.LookPath("qemu-img"); err != nil {
 		t.Skip("qemu-img not found")
 	}
@@ -1004,14 +1018,16 @@ func TestFixSavedDiskBacking(t *testing.T) {
 
 			qemuImg(t, "create", "-f", "qcow2", data, "1M")
 			qemuImg(t, "create", "-f", "qcow2", "-b", "../files/live/data.qcow2", "-F", "qcow2", overlay)
-			// the backing file name that QEMU writes in the drive-backup target
-			unclean := instance + "/../files/live/data.qcow2"
-			qemuImg(t, "create", "-f", "qcow2", "-b", unclean, "-F", "qcow2", saved)
-			if info, err := diskInfo(saved); err != nil || info.BackingFile != unclean {
-				t.Fatalf("before fix: backing file = %q, %v, want %q", info.BackingFile, err, unclean)
+			// the backing file name that QEMU reports for the overlay
+			dev := saveDevice{
+				Device:        "ide0-hd1",
+				Format:        "qcow2",
+				VirtualSize:   1 << 20,
+				Backing:       instance + "/../files/live/data.qcow2",
+				BackingFormat: "qcow2",
 			}
 
-			if err := fixSavedDiskBacking(saved); err != nil {
+			if err := createSaveTarget(dev, saved); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1031,8 +1047,8 @@ func TestFixSavedDiskBacking(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if info.BackingFile != want {
-				t.Errorf("backing file = %q, want %q", info.BackingFile, want)
+			if info.BackingFile != want || info.Format != "qcow2" || info.VirtualSize != 1<<20 {
+				t.Errorf("saved disk = %q, %v, %v, want %q, qcow2, %v", info.BackingFile, info.Format, info.VirtualSize, want, 1<<20)
 			}
 		})
 	}
@@ -1052,9 +1068,14 @@ func TestFixSavedDiskBacking(t *testing.T) {
 		}
 
 		qemuImg(t, "create", "-f", "qcow2", data, "1M")
-		qemuImg(t, "create", "-f", "qcow2", "-b", instance+"/../files/saved/ubuntu:22.04.qcow2", "-F", "qcow2", saved)
+		dev := saveDevice{
+			Format:        "qcow2",
+			VirtualSize:   1 << 20,
+			Backing:       instance + "/../files/saved/ubuntu:22.04.qcow2",
+			BackingFormat: "qcow2",
+		}
 
-		if err := fixSavedDiskBacking(saved); err != nil {
+		if err := createSaveTarget(dev, saved); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1074,11 +1095,29 @@ func TestFixSavedDiskBacking(t *testing.T) {
 			t.Errorf("backing file = %q, want %q", info.BackingFile, want)
 		}
 	})
+
+	t.Run("no backing file", func(t *testing.T) {
+		setDiskFlags(t, false)
+
+		saved := filepath.Join(t.TempDir(), "c2.hdd")
+		if err := createSaveTarget(saveDevice{Format: "qcow2", VirtualSize: 2 << 20}, saved); err != nil {
+			t.Fatal(err)
+		}
+
+		info, err := diskInfo(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.BackingFile != "" || info.Format != "qcow2" || info.VirtualSize != 2<<20 {
+			t.Errorf("saved disk = %q, %v, %v, want no backing file, qcow2, %v", info.BackingFile, info.Format, info.VirtualSize, 2<<20)
+		}
+	})
 }
 
-// TestFixSavedDiskBackingRelativePath gives fixSavedDiskBacking a path that is
-// relative to the current directory.
-func TestFixSavedDiskBackingRelativePath(t *testing.T) {
+// TestCreateSaveTargetRelativeName gives createSaveTarget a backing file name
+// that is relative to the current directory, as QEMU reports it when minimega
+// uses a relative base path.
+func TestCreateSaveTargetRelativeName(t *testing.T) {
 	if _, err := exec.LookPath("qemu-img"); err != nil {
 		t.Skip("qemu-img not found")
 	}
@@ -1089,19 +1128,24 @@ func TestFixSavedDiskBackingRelativePath(t *testing.T) {
 	*f_iomBase = filepath.Join(base, "files")
 	data := filepath.Join(base, "files", "live", "data.qcow2")
 	instance := filepath.Join(base, "13")
-	saved := filepath.Join("files", "saved", "c2.hdd")
-	for _, d := range []string{filepath.Dir(data), instance, filepath.Join(base, filepath.Dir(saved))} {
+	saved := filepath.Join(base, "files", "saved", "c2.hdd")
+	for _, d := range []string{filepath.Dir(data), instance, filepath.Dir(saved)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	qemuImg(t, "create", "-f", "qcow2", data, "1M")
-	qemuImg(t, "create", "-f", "qcow2", "-b", instance+"/../files/live/data.qcow2", "-F", "qcow2", filepath.Join(base, saved))
 
 	t.Chdir(base)
 
-	if err := fixSavedDiskBacking(saved); err != nil {
+	dev := saveDevice{
+		Format:        "qcow2",
+		VirtualSize:   1 << 20,
+		Backing:       "13/../files/live/data.qcow2",
+		BackingFormat: "qcow2",
+	}
+	if err := createSaveTarget(dev, saved); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1114,10 +1158,10 @@ func TestFixSavedDiskBackingRelativePath(t *testing.T) {
 	}
 }
 
-// TestFixSavedDiskBackingSymlinks puts a symlink where a clean path names
-// another image than QEMU opens. Each wrong image is 2M and the backing file
-// of the saved disk is 1M.
-func TestFixSavedDiskBackingSymlinks(t *testing.T) {
+// TestCreateSaveTargetSymlinks puts a symlink where a clean path names another
+// image than QEMU opens. Each wrong image is 2M and the backing file of the
+// saved disk is 1M.
+func TestCreateSaveTargetSymlinks(t *testing.T) {
 	if _, err := exec.LookPath("qemu-img"); err != nil {
 		t.Skip("qemu-img not found")
 	}
@@ -1186,10 +1230,14 @@ func TestFixSavedDiskBackingSymlinks(t *testing.T) {
 				qemuImg(t, "create", "-f", "qcow2", filepath.Join(base, c.data), "1M")
 				qemuImg(t, "create", "-f", "qcow2", filepath.Join(base, c.wrong), "2M")
 				saved := base + "/" + c.saved
-				stored := strings.ReplaceAll(c.stored, "$i", instance)
-				qemuImg(t, "create", "-f", "qcow2", "-b", stored, "-F", "qcow2", saved)
+				dev := saveDevice{
+					Format:        "qcow2",
+					VirtualSize:   1 << 20,
+					Backing:       strings.ReplaceAll(c.stored, "$i", instance),
+					BackingFormat: "qcow2",
+				}
 
-				if err := fixSavedDiskBacking(saved); err != nil {
+				if err := createSaveTarget(dev, saved); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.RemoveAll(instance); err != nil {

@@ -249,53 +249,51 @@ func backingName(image, backing string, abs bool) (string, error) {
 	return rel, err
 }
 
-// savedDiskBacking returns the path of the saved disk image and the path of
-// its backing file to give to diskRebase, and whether the stored backing name
-// is different from the name that diskRebase writes. For a drive-backup
-// target, QEMU writes the backing name that the VM overlay resolves to, such as
-// "<base>/<id>/../files/x.qcow2". That name does not open after "vm flush"
-// removes the instance directory. The clean paths are used when they identify
-// the same files as QEMU does. If a symlink makes them different, the paths
-// with resolved symlinks are used.
-func savedDiskBacking(image, stored string, abs bool) (string, string, bool, error) {
+// savedDiskBacking returns the backing file name to write in the saved disk
+// image. backing is the file name of the backing node as QEMU opened it,
+// absolute or relative to the current directory. For a VM overlay, that name
+// goes through the VM instance directory, such as
+// "<base>/<id>/../files/x.qcow2", and does not open after "vm flush" removes
+// the instance directory. The clean name is used when it opens the same file
+// as QEMU does. If a symlink makes them different, the name with resolved
+// symlinks is used. A protocol or "json:" name does not change.
+func savedDiskBacking(image, backing string, abs bool) (string, error) {
 	// as in QEMU, a ":" before the first "/" makes the name a protocol or
 	// "json:" name and not a path, so leave it as it is
-	if i := strings.IndexAny(stored, ":/"); stored == "" || (i >= 0 && stored[i] == ':') {
-		return "", "", false, nil
+	if i := strings.IndexAny(backing, ":/"); backing == "" || (i >= 0 && backing[i] == ':') {
+		return backing, nil
 	}
 
 	realImage, err := realPath(image)
 	if err != nil {
-		return "", "", false, err
+		return "", err
 	}
 	dir := filepath.Dir(realImage)
 
-	target, err := realPath(joinBacking(dir, stored))
+	target, err := realPath(backing)
 	if err != nil {
-		return "", "", false, err
+		return "", err
 	}
 
 	cleanImage, err := filepath.Abs(image)
 	if err != nil {
-		return "", "", false, err
+		return "", err
 	}
-	backing := filepath.Clean(joinBacking(filepath.Dir(cleanImage), stored))
+	clean, err := filepath.Abs(backing)
+	if err != nil {
+		return "", err
+	}
 
-	name, err := backingName(cleanImage, backing, abs)
+	name, err := backingName(cleanImage, clean, abs)
 	if err == nil {
 		gotImage, err1 := realPath(cleanImage)
 		gotBacking, err2 := realPath(joinBacking(dir, name))
 		if err1 == nil && err2 == nil && gotImage == realImage && gotBacking == target {
-			return cleanImage, backing, name != stored, nil
+			return name, nil
 		}
 	}
 
-	name, err = backingName(realImage, target, abs)
-	if err != nil {
-		return "", "", false, err
-	}
-
-	return realImage, target, name != stored, nil
+	return backingName(realImage, target, abs)
 }
 
 // joinBacking returns the path that QEMU opens for the backing file name of an
@@ -327,31 +325,6 @@ func realPath(p string) (string, error) {
 	}
 
 	return filepath.Join(dir, p[i+1:]), nil
-}
-
-// fixSavedDiskBacking rebases the saved disk image, without a data copy, so
-// that its backing file name does not use the VM instance directory.
-func fixSavedDiskBacking(image string) error {
-	info, err := diskInfo(image)
-	if err != nil {
-		return fmt.Errorf("saved disk %v: %w", image, err)
-	}
-
-	path, backing, rebase, err := savedDiskBacking(image, info.BackingFile, *f_absSnapshot)
-	if err != nil {
-		return fmt.Errorf("saved disk %v: %w", image, err)
-	}
-	if !rebase {
-		return nil
-	}
-
-	log.Debug("rebasing saved disk %v on %v", path, backing)
-
-	if err := diskRebase(path, backing, true); err != nil {
-		return fmt.Errorf("saved disk %v: %w", path, err)
-	}
-
-	return nil
 }
 
 func diskResize(image, size string) error {
