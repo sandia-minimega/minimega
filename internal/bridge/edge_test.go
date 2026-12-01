@@ -134,7 +134,7 @@ func TestDestroyEdgeMirrorFails(t *testing.T) {
 	bridgeLock.Lock()
 	fake := ovsExec
 	ovsExec = func(args []string) (string, error) {
-		return "ovs-vsctl: timeout", errNoSuchPort
+		return "ovs-vsctl: timeout", errors.New("exit status 1")
 	}
 	err = b.destroyMirror("mega_tap42")
 	_, ok := b.edgeCaptures["mega_tap42"]

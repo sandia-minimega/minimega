@@ -7,8 +7,6 @@ package bridge
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -448,13 +446,7 @@ func TestBridgesGetSkipsDestroyedBridge(t *testing.T) {
 // GetExisting must not create a new bridge in place of a bridge that a failed
 // destroy left when OVS no longer has the bridge.
 func TestBridgesGetExistingRefusesDestroyedBridge(t *testing.T) {
-	useFakeCommands(t)
-
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "ovs-vsctl"), []byte("#!/bin/sh\nexit 2\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	fakeOVSReplies(t, map[string]ovsReply{"br-exists": {"", exitStatus(2)}})
 
 	b0 := newTestBridge(&fakeReaper{})
 	b0.Name = "b0"
@@ -546,8 +538,15 @@ func TestBridgesReapTapsRetriesTrunksAndTunnels(t *testing.T) {
 }
 
 func TestDestroyForgetsMissingTrunk(t *testing.T) {
-	fail := true
-	failOVS(t, &fail, "ovs-vsctl: no port named eth1")
+	// ovs-vsctl fails for a port that does not exist, unless --if-exists is set
+	useFakeCommands(t)
+	ovsExec = func(args []string) (string, error) {
+		if args[0] != "--if-exists" {
+			return "ovs-vsctl: no port named eth1", errors.New("exit status 1")
+		}
+
+		return "", nil
+	}
 
 	b := newTestBridge(&fakeReaper{})
 	b.trunks["eth1"] = true
