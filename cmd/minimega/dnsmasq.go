@@ -81,7 +81,14 @@ additional argument.
 	dnsmasq start 10.0.0.1 10.0.0.2 10.0.254.254 /tmp/dnsmasq-extra.conf
 
 NOTE: If specifying an additional config file, you must provide the full path
-to the file.`,
+to the file.
+
+With dnsmasq 2.81 or newer and no user config file, minimega adds
+--dhcp-ignore-clid. dnsmasq then identifies each DHCP client by its MAC address
+only, and ignores dhcp-host=id: lines. Without a user config file, dnsmasq also
+reads its default config file, for example /etc/dnsmasq.conf. To use
+dhcp-host=id: lines, put them in a config file and give that file to minimega.
+You can add dhcp-ignore-clid to that file.`,
 		Patterns: []string{
 			"dnsmasq",
 			"dnsmasq start <listen address> <low dhcp range> <high dhcp range> [config]",
@@ -515,37 +522,12 @@ func dnsmasqStart(ip, min, max, config string) error {
 	var sErr bytes.Buffer
 
 	cmd := &exec.Cmd{
-		Path: p,
-		Args: []string{
-			p,
-			"--keep-in-foreground",
-			"--user=root",
-			fmt.Sprintf("--dhcp-hostsdir=%v", d.DHCPdir),
-			fmt.Sprintf("--dhcp-optsdir=%v", d.DHCPoptsdir),
-			fmt.Sprintf("--hostsdir=%v", d.Hostdir),
-			fmt.Sprintf("--pid-file=%v/dnsmasq.pid", d.Path),
-			fmt.Sprintf("--resolv-file=%v/resolv.conf", d.Path),
-		},
+		Path:   p,
+		Args:   d.args(p, config, dnsmasqVersion),
 		Env:    nil,
 		Dir:    "",
 		Stdout: &sOut,
 		Stderr: &sErr,
-	}
-
-	if ip != "" {
-		cmd.Args = append(cmd.Args, "--except-interface")
-		cmd.Args = append(cmd.Args, "lo")
-		cmd.Args = append(cmd.Args, "--listen-address")
-		cmd.Args = append(cmd.Args, ip)
-		cmd.Args = append(cmd.Args, "--bind-interfaces")
-		cmd.Args = append(cmd.Args, "--dhcp-range")
-		cmd.Args = append(cmd.Args, fmt.Sprintf("%v,%v", min, max))
-		cmd.Args = append(cmd.Args, fmt.Sprintf("--dhcp-leasefile=%v/dnsmasq.leases", d.Path))
-		cmd.Args = append(cmd.Args, "--dhcp-lease-max=4294967295")
-	}
-
-	if config != "" {
-		cmd.Args = append(cmd.Args, fmt.Sprintf("--conf-file=%v", config))
 	}
 
 	log.Debug("starting dnsmasq server with command: %v", cmd)
@@ -582,6 +564,70 @@ func dnsmasqStart(ip, min, max, config string) error {
 	}()
 
 	return nil
+}
+
+// args returns the command line for dnsmasq: p is the path of the dnsmasq
+// binary, config is the user configuration file or "", and versionFn probes
+// the dnsmasq version.
+func (d *dnsmasqServer) args(p, config string, versionFn func() ([]int, error)) []string {
+	args := []string{
+		p,
+		"--keep-in-foreground",
+		"--user=root",
+		fmt.Sprintf("--dhcp-hostsdir=%v", d.DHCPdir),
+		fmt.Sprintf("--dhcp-optsdir=%v", d.DHCPoptsdir),
+		fmt.Sprintf("--hostsdir=%v", d.Hostdir),
+		fmt.Sprintf("--pid-file=%v/dnsmasq.pid", d.Path),
+		fmt.Sprintf("--resolv-file=%v/resolv.conf", d.Path),
+	}
+
+	args = append(args, dnsmasqClientIDArgs(versionFn, config != "")...)
+
+	if d.Addr != "" {
+		args = append(args, "--except-interface")
+		args = append(args, "lo")
+		args = append(args, "--listen-address")
+		args = append(args, d.Addr)
+		args = append(args, "--bind-interfaces")
+		args = append(args, "--dhcp-range")
+		args = append(args, fmt.Sprintf("%v,%v", d.MinRange, d.MaxRange))
+		args = append(args, fmt.Sprintf("--dhcp-leasefile=%v/dnsmasq.leases", d.Path))
+		args = append(args, "--dhcp-lease-max=4294967295")
+	}
+
+	if config != "" {
+		args = append(args, fmt.Sprintf("--conf-file=%v", config))
+	}
+
+	return args
+}
+
+// dnsmasqClientIDArgs returns --dhcp-ignore-clid when there is no user
+// configuration file and versionFn reports dnsmasq 2.81 or newer. With this
+// option, dnsmasq identifies DHCP clients by MAC address only. VMs that boot
+// from one disk image can send the same client ID, and dnsmasq then gives
+// them the same address. minimega does not add the option with a user file:
+// dnsmasq then ignores dhcp-host=id:... lines, and no option undoes it.
+func dnsmasqClientIDArgs(versionFn func() ([]int, error), userConfig bool) []string {
+	if userConfig {
+		log.Debug("dnsmasq has a user configuration file, not adding --dhcp-ignore-clid")
+		return nil
+	}
+
+	version, err := versionFn()
+	if err != nil {
+		log.Warn("starting dnsmasq without --dhcp-ignore-clid: %v", err)
+		return nil
+	}
+
+	if !versionAtLeast(version, MIN_DNSMASQ_IGNORE_CLID) {
+		log.Warn("starting dnsmasq without --dhcp-ignore-clid: dnsmasq %v is older than %v",
+			printVersion(version), printVersion(MIN_DNSMASQ_IGNORE_CLID))
+		return nil
+	}
+
+	log.Debug("dnsmasq %v supports --dhcp-ignore-clid", printVersion(version))
+	return []string{"--dhcp-ignore-clid"}
 }
 
 func dnsmasqPath() (string, error) {
