@@ -291,32 +291,43 @@ func newTestKVM(t *testing.T, handler func(cmd map[string]interface{}) interface
 func ret(v interface{}) interface{} { return map[string]interface{}{"return": v} }
 
 func TestSaveMultiDiskNames(t *testing.T) {
-	out := t.TempDir()
+	out, src := t.TempDir(), t.TempDir()
+	var job string
 	vm, f := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
+		args, _ := cmd["arguments"].(map[string]interface{})
 		switch cmd["execute"] {
 		case "query-block":
 			var devs []interface{}
 			for i := 0; i < 4; i++ {
 				devs = append(devs, map[string]interface{}{
-					"device":   fmt.Sprintf("drive%d", i),
-					"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/9/disk%d", *f_base, i)},
+					"device": fmt.Sprintf("drive%d", i),
+					"inserted": map[string]interface{}{
+						"file": fmt.Sprintf("%s/9/disk%d", *f_base, i),
+						"image": map[string]interface{}{
+							"format":       "qcow2",
+							"virtual-size": 1048576,
+							"backing-image": map[string]interface{}{
+								"filename": filepath.Join(src, fmt.Sprintf("base%d.qcow2", i)),
+								"format":   "qcow2",
+							},
+						},
+					},
 				})
 			}
 			return ret(devs)
-		case "query-block-jobs":
-			return ret([]interface{}{})
-		case "drive-backup":
-			os.WriteFile(cmd["arguments"].(map[string]interface{})["target"].(string), nil, 0o644)
+		case "blockdev-backup":
+			job, _ = args["job-id"].(string)
+		case "query-jobs":
+			return ret([]interface{}{map[string]interface{}{"id": job, "type": "backup", "status": "concluded"}})
 		}
 		return ret(map[string]interface{}{})
 	})
 	vm.ID = 9
 	vm.Disks = DiskConfigs{{}}
 
-	// fake qemu-img that records each image that Save checks for a backing file
-	bin, infoLog := t.TempDir(), filepath.Join(out, "info.log")
-	script := "#!/bin/sh\necho \"$2\" >> '" + infoLog + "'\n" +
-		`echo '{"filename":"x","format":"qcow2","virtual-size":1,"actual-size":1}'` + "\n"
+	// fake qemu-img that records the arguments of each image that Save creates
+	bin, createLog := t.TempDir(), filepath.Join(out, "create.log")
+	script := "#!/bin/sh\necho \"$*\" >> '" + createLog + "'\n"
 	if err := os.WriteFile(filepath.Join(bin, "qemu-img"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -326,24 +337,44 @@ func TestSaveMultiDiskNames(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var want []string
-	for _, s := range []string{"vm.qcow2", "vm.qcow2.1", "vm.qcow2.2", "vm.qcow2.3"} {
-		want = append(want, filepath.Join(out, s))
+	var want, wantCreate []string
+	for i, s := range []string{"vm.qcow2", "vm.qcow2.1", "vm.qcow2.2", "vm.qcow2.3"} {
+		target := filepath.Join(out, s)
+		backing, err := filepath.Rel(out, filepath.Join(src, fmt.Sprintf("base%d.qcow2", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, target)
+		wantCreate = append(wantCreate, fmt.Sprintf("create -f qcow2 -b %s -F qcow2 %s 1048576", backing, target))
 	}
-	if b, err := os.ReadFile(infoLog); err != nil {
+	if b, err := os.ReadFile(createLog); err != nil {
 		t.Fatal(err)
-	} else if got := strings.Fields(string(b)); !reflect.DeepEqual(got, want) {
-		t.Errorf("checked the backing files of %v, want %v", got, want)
+	} else if got := strings.Split(strings.TrimSpace(string(b)), "\n"); !reflect.DeepEqual(got, wantCreate) {
+		t.Errorf("qemu-img calls = %q, want %q", got, wantCreate)
 	}
 
-	cmds := f.executed("drive-backup")
+	cmds := f.executed("blockdev-add")
 	if len(cmds) != len(want) {
-		t.Fatalf("got %d drive-backup commands, want %d", len(cmds), len(want))
+		t.Fatalf("got %d blockdev-add commands, want %d", len(cmds), len(want))
 	}
 	for i, c := range cmds {
-		if got := c["arguments"].(map[string]interface{})["target"]; got != want[i] {
+		file, _ := c["arguments"].(map[string]interface{})["file"].(map[string]interface{})
+		if got := file["filename"]; got != want[i] {
 			t.Errorf("disk %d saved to %v, want %v", i, got, want[i])
 		}
+	}
+
+	backups := f.executed("blockdev-backup")
+	if len(backups) != len(want) {
+		t.Fatalf("got %d blockdev-backup commands, want %d", len(backups), len(want))
+	}
+	for i, c := range backups {
+		if got := c["arguments"].(map[string]interface{})["device"]; got != fmt.Sprintf("drive%d", i) {
+			t.Errorf("backup %d copied device %v, want drive%d", i, got, i)
+		}
+	}
+	if n := len(f.executed("drive-backup")); n != 0 {
+		t.Errorf("sent %d drive-backup commands, want none", n)
 	}
 }
 
