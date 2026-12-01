@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"io/ioutil"
 	"os"
 	"os/exec"
@@ -33,6 +34,8 @@ type dnsmasqServer struct {
 	Hostnames       map[string]string // map IP to hostname
 	DHCPopts        []string          // DHCP options
 	UpstreamServers []string          // upstream DNS servers to use
+
+	proc *os.Process // dnsmasq child process that minimega started
 }
 
 var (
@@ -42,6 +45,9 @@ var (
 	// dnsmasqLock guards dnsmasqServers: held by the CLI handlers and by the
 	// waiter goroutines that remove exited servers.
 	dnsmasqLock sync.Mutex
+
+	// dnsmasqSignal sends a signal to a dnsmasq process. Tests replace it.
+	dnsmasqSignal = func(p *os.Process, s os.Signal) error { return p.Signal(s) }
 )
 
 var dnsmasqCLIHandlers = []minicli.Handler{
@@ -100,6 +106,9 @@ To set up a static IP allocation for a VM with the MAC address
 00:11:22:33:44:55:
 
 	dnsmasq configure 0 ip 00:11:22:33:44:55 172.17.0.50
+
+When you change static IP allocations or DHCP options, minimega sends SIGHUP to
+dnsmasq. dnsmasq then reads its DHCP files again and drops the old entries.
 
 To see DNS entries:
 
@@ -277,7 +286,12 @@ func (d *dnsmasqServer) writeDHCPhosts() {
 		contents = contents + fmt.Sprintf("%s,%s\n", mac, ip)
 	}
 
-	ioutil.WriteFile(filepath.Join(d.DHCPdir, "dhcp"), []byte(contents), 0755)
+	if err := ioutil.WriteFile(filepath.Join(d.DHCPdir, "dhcp"), []byte(contents), 0755); err != nil {
+		log.Error("write dnsmasq dhcp hosts: %v", err)
+		return
+	}
+
+	d.reload()
 }
 
 func (d *dnsmasqServer) writeDHCPopts() {
@@ -287,7 +301,12 @@ func (d *dnsmasqServer) writeDHCPopts() {
 		contents = contents + fmt.Sprintf("%s\n", opt)
 	}
 
-	ioutil.WriteFile(filepath.Join(d.DHCPoptsdir, "dhcp-options"), []byte(contents), 0755)
+	if err := ioutil.WriteFile(filepath.Join(d.DHCPoptsdir, "dhcp-options"), []byte(contents), 0755); err != nil {
+		log.Error("write dnsmasq dhcp options: %v", err)
+		return
+	}
+
+	d.reload()
 }
 
 func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -535,6 +554,10 @@ func dnsmasqStart(ip, min, max, config string) error {
 		return err
 	}
 
+	// --keep-in-foreground stops dnsmasq from forking, so this child process
+	// is also the process that writes the PID file.
+	d.proc = cmd.Process
+
 	id := dnsmasqID.Next()
 	dnsmasqServers[id] = d
 
@@ -573,21 +596,69 @@ func dnsmasqPID(id int) int {
 	if !ok {
 		return -1
 	}
-	path := c.Path
 
-	buf, err := ioutil.ReadFile(filepath.Join(path, "dnsmasq.pid"))
+	val, err := readDnsmasqPID(c.Path)
 	if err != nil {
-		log.Error("read dnsmasq pidfile: %v", err)
-		return -1
-	}
-
-	valString := strings.TrimSpace(string(buf))
-
-	val, err := strconv.Atoi(valString)
-	if err != nil {
-		log.Error("parse dnsmasq pid: %v", err)
+		log.Error("%v", err)
 		return -1
 	}
 
 	return val
+}
+
+// readDnsmasqPID reads the PID file that dnsmasq writes in path. A PID of 1 or
+// less is an error: kill(2) sends a signal to init, to the process group, or
+// to all processes for these values.
+func readDnsmasqPID(path string) (int, error) {
+	buf, err := ioutil.ReadFile(filepath.Join(path, "dnsmasq.pid"))
+	if err != nil {
+		return -1, fmt.Errorf("read dnsmasq pidfile: %w", err)
+	}
+
+	val, err := strconv.Atoi(strings.TrimSpace(string(buf)))
+	if err != nil {
+		return -1, fmt.Errorf("parse dnsmasq pid: %w", err)
+	}
+
+	if val <= 1 {
+		return -1, fmt.Errorf("invalid dnsmasq pid: %v", val)
+	}
+
+	return val, nil
+}
+
+// reload sends SIGHUP to the dnsmasq process so that it reads the DHCP host
+// and option files again. dnsmasq reads new and changed files in these
+// directories by itself, but it keeps the entries that were changed or
+// removed until it gets SIGHUP. Errors are logged and not returned because
+// the file write, which is the change that the user asked for, succeeded.
+//
+// SIGHUP ends a process that has no handler for it. reload sends it only when
+// the PID file exists, which shows that dnsmasq installed its handler, and
+// when the PID file names the child process that minimega started.
+func (d *dnsmasqServer) reload() {
+	pid, err := readDnsmasqPID(d.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		// dnsmasq writes its PID file before it reads these files for the
+		// first time, so a dnsmasq that is starting reads the new file.
+		log.Debug("dnsmasq in %v has no PID file yet, skipping reload", d.Path)
+		return
+	} else if err != nil {
+		log.Warn("cannot reload dnsmasq in %v: %v", d.Path, err)
+		return
+	}
+
+	if pid != d.proc.Pid {
+		log.Warn("cannot reload dnsmasq in %v: pid file has %v, minimega started %v", d.Path, pid, d.proc.Pid)
+		return
+	}
+
+	// os.Process sends nothing after Wait reaped the child, whose PID the OS
+	// can give to another process.
+	log.Debug("reloading dnsmasq pid %v", pid)
+	if err := dnsmasqSignal(d.proc, syscall.SIGHUP); errors.Is(err, os.ErrProcessDone) {
+		log.Debug("dnsmasq pid %v exited, skipping reload", pid)
+	} else if err != nil {
+		log.Warn("cannot reload dnsmasq pid %v: %v", pid, err)
+	}
 }
