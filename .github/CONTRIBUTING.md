@@ -12,6 +12,7 @@ Thank you for your interest in contributing to minimega! We welcome contribution
   - [Submitting Code](#submitting-code)
     - [EditorConfig](#editorconfig)
 - [Code Quality](#code-quality)
+- [Updating Actions](#updating-actions)
 - [License](#license)
 
 ## Getting Started
@@ -177,6 +178,39 @@ prek run --all-files --group fix
 ```
 
 Go-specific formatting and vetting continue to be enforced by `scripts/check.bash` (invoked via `make check`) since the repo does not currently maintain a top-level `golangci-lint` configuration.
+
+## Updating Actions
+
+The GitHub Workflows refer to each action by a full version tag, such as `actions/checkout@v7.0.1`. The lockfile, [`.github/workflows/actions.lock`](workflows/actions.lock), records the commit of each action and of the actions that it uses. GitHub Actions runs only the recorded commits. See [Workflow dependency lockfiles](https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles) for more information.
+
+The lockfile does not record container images. For example, `pypa/gh-action-pypi-publish` in [`python-publish.yml`](workflows/python-publish.yml) runs the container image that has the same tag as its `uses:` line.
+
+Do not edit the lockfile by hand. The [`gh actions-lock`](https://github.com/github/gh-actions-lock) extension of the [GitHub CLI](https://cli.github.com/) writes it. To install the extension, run:
+
+```bash
+gh extension install github/gh-actions-lock
+```
+
+To update the version of an action, or after you add a workflow or change a `uses:` line:
+
+1. Change the version tag in the `uses:` line, for example `@v7.0.0` to `@v7.0.1`.
+2. Update the lockfile from the root of the repository:
+
+    ```bash
+    gh actions-lock
+    ```
+
+3. Review the changes, then commit the lockfile together with the workflow files.
+
+To check the lockfile without changing any files, run:
+
+```bash
+gh actions-lock --verify
+```
+
+If a command reports an error, see the [troubleshooting guide](https://github.com/github/gh-actions-lock/blob/main/docs/troubleshooting.md) of the extension.
+
+The `Actions lockfile` job of the [Lint workflow](workflows/lint.yml) runs the same check for every pull request.
 
 ## License
 By contributing to this project, you agree that your contributions will be licensed under the [GNU General Public License v3.0](https://github.com/sandia-minimega/minimega/blob/master/LICENSE) License.
