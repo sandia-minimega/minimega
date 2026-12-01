@@ -45,3 +45,25 @@ func TestParseVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestVersionAtLeast(t *testing.T) {
+	tests := []struct {
+		version []int
+		min     []int
+		want    bool
+	}{
+		{version: []int{2, 81}, min: []int{2, 81}, want: true},
+		{version: []int{2, 80}, min: []int{2, 81}},
+		{version: []int{2, 9}, min: []int{2, 81}},
+		{version: []int{3}, min: []int{2, 81}, want: true},
+		{version: []int{2, 81, 1}, min: []int{2, 81}, want: true},
+		{version: []int{}, min: []int{2, 81}},
+		{version: []int{2, 81}, min: []int{}, want: true},
+	}
+
+	for _, tt := range tests {
+		if got := versionAtLeast(tt.version, tt.min); got != tt.want {
+			t.Errorf("versionAtLeast(%v, %v) = %v, want %v", tt.version, tt.min, got, tt.want)
+		}
+	}
+}

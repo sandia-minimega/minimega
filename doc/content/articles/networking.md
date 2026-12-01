@@ -213,6 +213,8 @@ tap delete all
 
 [Download this example](networking/dnsmasq.mm){ download="dnsmasq.mm" }
 
+With dnsmasq 2.81 or newer and no configuration file, minimega adds `--dhcp-ignore-clid`. dnsmasq then identifies clients by MAC address only and ignores `dhcp-host=id:` lines, also those in its default file, for example `/etc/dnsmasq.conf`. To use `dhcp-host=id:` lines, put them in a configuration file and give that file to minimega.
+
 `dnsmasq` alone lists the running instances, and `dnsmasq kill <id>` or `dnsmasq kill all` stops them:
 
 ```minimega
