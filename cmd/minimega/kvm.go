@@ -1340,13 +1340,14 @@ func (vm *KvmVM) HotplugRemoveAll() error {
 		return errors.New("no hotplug devices to remove")
 	}
 
+	var errs []error
 	for k := range vm.hotplug {
 		if err := vm.hotplugRemove(k); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (vm *KvmVM) HotplugRemove(id int) error {
@@ -1363,15 +1364,21 @@ func (vm *KvmVM) hotplugRemove(id int) error {
 		return errors.New("no such hotplug device")
 	}
 
+	// QEMU can already have deleted the device or the drive, for example after
+	// a device_del through vm qmp, or the drive when it finalizes the device.
+	notFound := fmt.Sprintf("Device '%v' not found", hid)
+
 	resp, err := vm.q.USBDeviceDel(hid)
-	if err != nil {
-		return err
+	if err = hmpResult(resp, err); err != nil && !strings.HasSuffix(err.Error(), notFound) {
+		return fmt.Errorf("device_del: %v", err)
 	}
 
 	log.Debugln("hotplug usb device del response:", resp)
+
+	// keep the entry until the drive is gone, so that a second remove tries drive_del again
 	resp, err = vm.q.DriveDel(hid)
-	if err != nil {
-		return err
+	if err = hmpResult(resp, err); err != nil && !strings.HasSuffix(err.Error(), notFound) {
+		return fmt.Errorf("drive_del: %v", err)
 	}
 
 	log.Debugln("hotplug usb drive del response:", resp)
