@@ -30,8 +30,10 @@ qos constraints include:
 - delay		: delay packets for specified unit of time (ms, ns, etc)
 - rate		: impose a maximum bandwidth on an interface in kbit, mbit, or gbit
 
-Note: due to limitations of the underlying tool, "tc", you can only add rate or
-loss/delay to a VM. Enabling loss or delay will disable rate and vice versa.
+Note: minimega applies qos with "tc". A rate by itself uses a tbf qdisc. Loss,
+delay, or both use a netem qdisc. When you set a rate together with loss or
+delay, one netem qdisc applies all of them. A netem rate has no burst, and
+netem holds at most 1000 packets in its queue.
 
 Note: qos applies only to traffic received by the VM (which is "egress" traffic
 on the mega_tap interface on the host) -- traffic sent by the VM ("ingress" on
@@ -51,6 +53,11 @@ Examples:
 	Rate limit the 0th interface on all vms in the active namespace to 1mbit/s
 
 	qos add all 0 rate 1 mbit
+
+	Rate limit the 0th interface for vm foo to 10mbit/s with a 50ms delay
+
+	qos add foo 0 rate 10 mbit
+	qos add foo 0 delay 50ms
 
 To clear active qos settings, use:
 
@@ -141,9 +148,12 @@ func cliParseQos(c *minicli.Command) (bridge.QosOption, error) {
 
 		rate := c.StringArgs["bw"]
 
-		_, err := strconv.ParseUint(rate, 10, 64)
+		v, err := strconv.ParseUint(rate, 10, 64)
 		if err != nil {
 			return op, fmt.Errorf("invalid rate: `%v`", rate)
+		}
+		if v == 0 {
+			return op, errors.New("rate must be greater than 0")
 		}
 
 		op.Value = rate + unit

@@ -290,11 +290,12 @@ The Open vSwitch tools work directly on the same bridge (see the [Open vSwitch d
 qos add client[1-3] 0 loss 5          # drop 5% of packets
 qos add client[1-3] 0 delay 100ms     # add 100 ms of latency (no unit means ms)
 qos add wan 1 rate 10 mbit            # cap at 10 Mbit/s; kbit, mbit or gbit
+qos add wan 1 delay 50ms              # keep the rate and add 50 ms of latency
 clear qos wan 1                       # one interface
 clear qos client[1-3] all             # every interface of the VM
 ```
 
-`loss` and `delay` combine. `rate` cannot coexist with them: if you add one, minimega removes the other from that interface and logs a warning.
+`rate`, `loss`, and `delay` combine. A rate by itself uses a `tbf` qdisc. When you set a rate together with loss or delay, one `netem` qdisc applies all of them. A `netem` rate has no burst, and `netem` holds at most 1000 packets in its queue.
 
 Shaping applies only to the traffic that the VM receives. To slow both directions of a link, shape the interface at each end.
 
