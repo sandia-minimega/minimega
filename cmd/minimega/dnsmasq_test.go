@@ -22,8 +22,10 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// fake dnsmasq: writes its pid to --pid-file and sleeps until SIGTERM.
+// fake dnsmasq: answers -v with a version, else writes its pid to --pid-file
+// and sleeps until SIGTERM.
 const fakeDnsmasqScript = `#!/bin/sh
+if [ "$1" = "-v" ]; then echo "Dnsmasq version 2.90  Copyright (c) 2000-2024 Simon Kelley"; exit 0; fi
 for a in "$@"; do case "$a" in --pid-file=*) echo $$ > "${a#--pid-file=}";; esac; done
 exec sleep 60
 `
@@ -365,5 +367,99 @@ func TestReadDnsmasqPID(t *testing.T) {
 	}
 	if pid, err := readDnsmasqPID(dir); err != nil || pid != 1234 {
 		t.Errorf("got %v, %v, want 1234", pid, err)
+	}
+}
+
+func TestDnsmasqClientIDArgs(t *testing.T) {
+	tests := []struct {
+		version []int
+		err     error
+		want    bool
+	}{
+		{version: []int{2, 73}},
+		{version: []int{2, 80}},
+		{version: []int{2, 81}, want: true},
+		{version: []int{2, 90}, want: true},
+		{version: []int{3, 0}, want: true},
+		{err: errors.New("check dnsmasq version failed")},
+	}
+
+	for _, tt := range tests {
+		for _, userConfig := range []bool{false, true} {
+			probes := 0
+			got := dnsmasqClientIDArgs(func() ([]int, error) {
+				probes++
+				return tt.version, tt.err
+			}, userConfig)
+
+			var want []string
+			if tt.want && !userConfig {
+				want = []string{"--dhcp-ignore-clid"}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("version %v, err %v, user config %v: got %q, want %q", tt.version, tt.err, userConfig, got, want)
+			}
+			if userConfig && probes != 0 {
+				t.Errorf("version %v, err %v: probed the version with a user config", tt.version, tt.err)
+			}
+		}
+	}
+}
+
+func TestDnsmasqArgs(t *testing.T) {
+	d := &dnsmasqServer{
+		Addr:        "10.0.0.1",
+		MinRange:    "10.0.0.2",
+		MaxRange:    "10.0.0.254",
+		Path:        "/mm/dnsmasq_1",
+		Hostdir:     "/mm/dnsmasq_1/hostdir",
+		DHCPdir:     "/mm/dnsmasq_1/dhcpdir",
+		DHCPoptsdir: "/mm/dnsmasq_1/dhcpoptsdir",
+	}
+	newDnsmasq := func() ([]int, error) { return []int{2, 91}, nil }
+	oldDnsmasq := func() ([]int, error) { return []int{2, 79}, nil }
+
+	base := []string{
+		"/usr/sbin/dnsmasq",
+		"--keep-in-foreground",
+		"--user=root",
+		"--dhcp-hostsdir=/mm/dnsmasq_1/dhcpdir",
+		"--dhcp-optsdir=/mm/dnsmasq_1/dhcpoptsdir",
+		"--hostsdir=/mm/dnsmasq_1/hostdir",
+		"--pid-file=/mm/dnsmasq_1/dnsmasq.pid",
+		"--resolv-file=/mm/dnsmasq_1/resolv.conf",
+	}
+	dhcp := []string{
+		"--except-interface", "lo",
+		"--listen-address", "10.0.0.1",
+		"--bind-interfaces",
+		"--dhcp-range", "10.0.0.2,10.0.0.254",
+		"--dhcp-leasefile=/mm/dnsmasq_1/dnsmasq.leases",
+		"--dhcp-lease-max=4294967295",
+	}
+	join := func(parts ...[]string) []string { return slices.Concat(parts...) }
+
+	// dnsmasq start 10.0.0.1 10.0.0.2 10.0.0.254
+	got := d.args("/usr/sbin/dnsmasq", "", newDnsmasq)
+	if want := join(base, []string{"--dhcp-ignore-clid"}, dhcp); !slices.Equal(got, want) {
+		t.Errorf("no config file:\ngot  %q\nwant %q", got, want)
+	}
+
+	got = d.args("/usr/sbin/dnsmasq", "", oldDnsmasq)
+	if want := join(base, dhcp); !slices.Equal(got, want) {
+		t.Errorf("dnsmasq 2.79:\ngot  %q\nwant %q", got, want)
+	}
+
+	// dnsmasq start 10.0.0.1 10.0.0.2 10.0.0.254 /tmp/extra.conf
+	got = d.args("/usr/sbin/dnsmasq", "/tmp/extra.conf", newDnsmasq)
+	if want := join(base, dhcp, []string{"--conf-file=/tmp/extra.conf"}); !slices.Equal(got, want) {
+		t.Errorf("with config file:\ngot  %q\nwant %q", got, want)
+	}
+
+	// dnsmasq start /tmp/extra.conf
+	d.Addr, d.MinRange, d.MaxRange = "", "", ""
+	got = d.args("/usr/sbin/dnsmasq", "/tmp/extra.conf", newDnsmasq)
+	if want := join(base, []string{"--conf-file=/tmp/extra.conf"}); !slices.Equal(got, want) {
+		t.Errorf("config file only:\ngot  %q\nwant %q", got, want)
 	}
 }
