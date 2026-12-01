@@ -344,9 +344,9 @@ delay : delay packets for specified unit of time (ms, ns, etc)
 rate : impose a maximum bandwidth on an interface in kbit, mbit, or gbit
 ```
 
-Note: due to limitations of the underlying tool, "tc", you can only add rate or loss/delay to a VM.
+Note: minimega applies qos with "tc". A rate by itself uses a tbf qdisc. Loss, delay, or both use a netem qdisc.
 
-Enabling loss or delay will disable rate and vice versa.
+When you set a rate together with loss or delay, one netem qdisc applies all of them. A netem rate has no burst, and netem holds at most 1000 packets in its queue.
 
 qos applies only to traffic received by the VM (which is "egress" traffic on the mega_tap interface on the host) -- traffic sent by the VM ("ingress" on the mega_tap interface on the host) is not policed to the desired rate.
 
@@ -370,6 +370,13 @@ Rate limit the 0th interface on all vms in the active namespace to 1mbit/s
 
 ```text
 qos add all 0 rate 1 mbit
+```
+
+Rate limit the 0th interface for vm foo to 10mbit/s with a 50ms delay
+
+```text
+qos add foo 0 rate 10 mbit
+qos add foo 0 delay 50ms
 ```
 
 Clear qos
