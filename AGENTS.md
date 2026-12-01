@@ -210,6 +210,11 @@ fork is allowed.
 
 - Follow [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) and
   [`.github/pull_request_template.md`](.github/pull_request_template.md).
+- Workflows refer to actions by full version tag, and
+  `.github/workflows/actions.lock` pins the commits. After a `uses:` change,
+  run `gh actions-lock` and commit the lockfile with the workflow. Do not edit
+  the lockfile by hand (see "Updating Actions" in
+  [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md)).
 - Use `type(scope): subject` for commit messages and pull request titles.
 - Use slash-free branch names such as `feat-add-user-authentication`.
 - Rebase onto upstream `master`; most pull requests should contain one commit.
