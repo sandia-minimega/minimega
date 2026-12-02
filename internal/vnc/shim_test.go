@@ -726,6 +726,10 @@ func TestProxyDrainTimeout(t *testing.T) {
 
 	r := startQEMUProxy(t, ProxyOptions{Name: "vm-" + t.Name()})
 
+	// Proxy copies server bytes only after it clears the handshake deadline,
+	// and a net.Pipe with a closed peer cannot clear a deadline.
+	pass(t, r.server, r.client, []byte{TypeBell})
+
 	start := time.Now()
 	r.client.Close()
 
