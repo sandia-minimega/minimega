@@ -19,6 +19,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"github.com/sandia-minimega/minimega/v2/pkg/minipager"
@@ -525,21 +526,32 @@ func cliPreprocess(v string) (string, error) {
 		case "http", "https":
 			log.Debug("http/s preprocessor")
 
-			// Check if we've already downloaded the file
-			v2, err := iomHelper(u.Path, "")
-			if err == nil {
-				return v2, err
+			// Pick the destination once, the way iomHelper maps a path under
+			// f_iomBase, so the cache lookup and the download agree.
+			rel := filepath.Clean(u.Path)
+			if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
+				if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
+					rel = r
+				}
 			}
 
-			if err.Error() == "file not found" {
+			// rel is cleaned from a rooted path, so ".." cannot climb out of
+			// f_iomBase here.
+			dst := filepath.Join(*f_iomBase, rel)
+
+			// Check if we've already downloaded the file. On a single node,
+			// iomHelper succeeds whether or not the file exists.
+			v2, err := iomHelper(dst, "")
+			if err == nil {
+				if _, err = os.Stat(v2); err == nil {
+					return v2, nil
+				}
+			}
+
+			if errors.Is(err, iomeshage.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 				log.Info("attempting to download %v", u)
 
 				// Try to download the file, save to files
-				dst := filepath.Join(*f_iomBase, u.Path)
-				if rel, err := filepath.Rel(*f_iomBase, dst); err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
-					return "", fmt.Errorf("path %v is outside %v", u.Path, *f_iomBase)
-				}
-
 				if err := wget(v, dst); err != nil {
 					return "", err
 				}
