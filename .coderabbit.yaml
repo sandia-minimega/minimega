@@ -1,0 +1,6 @@
+# CodeRabbit configuration.
+# Reference: https://docs.coderabbit.ai/reference/configuration
+reviews:
+  auto_review:
+    # Also review a pull request while it is a draft.
+    drafts: true
