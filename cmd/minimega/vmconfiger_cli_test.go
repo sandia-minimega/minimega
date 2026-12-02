@@ -34,6 +34,29 @@ func TestBaseConfigTagsRoundTrip(t *testing.T) {
 	}
 }
 
+// A config line longer than bufio.Scanner's 64 KiB default must read back.
+// Every reader scans the whole config, so a long tags line reaches them all.
+func TestVMConfigLongLineRoundTrip(t *testing.T) {
+	want := strings.Repeat(`a\b`, 32<<10) // %q doubles the backslashes
+
+	src := NewVMConfig()
+	src.Tags["big"] = want
+
+	var buf bytes.Buffer
+	if err := src.WriteConfig(&buf); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := NewVMConfig()
+	if err := dst.ReadConfig(bytes.NewReader(buf.Bytes()), "test-long-line"); err != nil {
+		t.Fatal(err)
+	}
+
+	if dst.Tags["big"] != want {
+		t.Errorf("tag big read back as %v bytes, want %v", len(dst.Tags["big"]), len(want))
+	}
+}
+
 // Configs written by older versions used unquoted values.
 func TestBaseConfigTagsReadLegacy(t *testing.T) {
 	dst := &BaseConfig{Tags: map[string]string{}}

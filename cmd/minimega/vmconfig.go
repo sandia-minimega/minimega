@@ -147,6 +147,17 @@ func (vm *VMConfig) WriteConfig(w io.Writer) error {
 	return nil
 }
 
+// configLineMax bounds one line of a written VM config. Values such as tags
+// are written unbounded, so it is far above bufio's 64 KiB default.
+const configLineMax = 64 << 20
+
+// newConfigScanner returns a line scanner for a written VM config.
+func newConfigScanner(r io.Reader) *bufio.Scanner {
+	s := bufio.NewScanner(r)
+	s.Buffer(nil, configLineMax)
+	return s
+}
+
 func (vm *VMConfig) ReadConfig(r io.ReadSeeker, ns string) error {
 	readers := []func(io.Reader, string, *VMConfig) error{
 		vm.KVMConfig.ReadConfig,
@@ -293,7 +304,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 			}
 		}
 
-		scanner := bufio.NewScanner(r)
+		scanner := newConfigScanner(r)
 
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -328,7 +339,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 
 		return nil
 	case "bonds":
-		scanner := bufio.NewScanner(r)
+		scanner := newConfigScanner(r)
 
 		for scanner.Scan() {
 			line := scanner.Text()

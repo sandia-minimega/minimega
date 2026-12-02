@@ -10,7 +10,6 @@ const headerTemplate = `
 package {{ .Package }}
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -313,7 +312,7 @@ func (v *{{ $type }} ) WriteConfig(w io.Writer) error {
 }
 
 func (v *{{ $type }} ) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error {
-	scanner := bufio.NewScanner(r)
+	scanner := newConfigScanner(r)
 
 	for scanner.Scan() {
 		line := scanner.Text()
