@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -1430,7 +1429,7 @@ func (v *AndroidConfig) WriteConfig(w io.Writer) error {
 }
 
 func (v *AndroidConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error {
-	scanner := bufio.NewScanner(r)
+	scanner := newConfigScanner(r)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -1586,7 +1585,7 @@ func (v *BaseConfig) WriteConfig(w io.Writer) error {
 }
 
 func (v *BaseConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error {
-	scanner := bufio.NewScanner(r)
+	scanner := newConfigScanner(r)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -1707,7 +1706,7 @@ func (v *ContainerConfig) WriteConfig(w io.Writer) error {
 }
 
 func (v *ContainerConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error {
-	scanner := bufio.NewScanner(r)
+	scanner := newConfigScanner(r)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -1958,7 +1957,7 @@ func (v *KVMConfig) WriteConfig(w io.Writer) error {
 }
 
 func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error {
-	scanner := bufio.NewScanner(r)
+	scanner := newConfigScanner(r)
 
 	for scanner.Scan() {
 		line := scanner.Text()

@@ -5,7 +5,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -301,7 +300,7 @@ func (old KVMConfig) Copy() KVMConfig {
 func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VMConfig) error {
 	switch field {
 	case "disks":
-		scanner := bufio.NewScanner(r)
+		scanner := newConfigScanner(r)
 
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -342,7 +341,7 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 
 		return nil
 	case "qemu-override":
-		scanner := bufio.NewScanner(r)
+		scanner := newConfigScanner(r)
 
 		for scanner.Scan() {
 			line := scanner.Text()
