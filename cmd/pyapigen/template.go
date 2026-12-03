@@ -96,6 +96,20 @@ def as_dict(resp):
     return res
 
 
+def _quote(value):
+    """
+    _quote returns value as one argument of a minimega command, in quotes if
+    minimega would otherwise split or change it.
+    """
+    if value != '' and not any(c.isspace() or c in '"\'\\#' for c in value):
+        return value
+
+    for old, new in (('\\', '\\\\'), ('"', '\\"'), ('\r', '\\r'), ('\n', '\\n'), ('\t', '\\t')):
+        value = value.replace(old, new)
+
+    return '"' + value + '"'
+
+
 def discard(mm):
     """
     discard streams responses from minimega until there are none left
@@ -120,6 +134,28 @@ class minimega:
     pickle it or share it across processes; create a new connection in each
     process instead.
     """
+
+    # The filter that cc commands name with "cc with-filter", already quoted,
+    # or None. See cc_with_filter.
+    _cc_filter = None
+
+    @property
+    def _state(self):
+        # The state of the connection. A copy of this client shares it, see
+        # namespace and cc_with_filter.
+        return self.__dict__.setdefault('_shared_state', {'more': False, 'has_cc_with_filter': None})
+
+    @property
+    def moreResponses(self):
+        """
+        Whether the last command has more responses to read with
+        streamResponses.
+        """
+        return self._state['more']
+
+    @moreResponses.setter
+    def moreResponses(self, value):
+        self._state['more'] = value
 
     def __init__(self, path, raise_errors, debug, namespace):
         """
@@ -273,6 +309,12 @@ class minimega:
         streamResponses.
         """
         cmd = list(args)
+        if self._cc_filter is not None:
+            if len(cmd) < 2 or cmd[0] != 'cc':
+                raise ValueError('a client from cc_with_filter sends only cc commands')
+
+            cmd = ['cc', 'with-filter', self._cc_filter] + cmd[1:]
+
         if self._namespace is not None:
             cmd = ['namespace', self._namespace] + cmd
 
@@ -323,6 +365,73 @@ class minimega:
 
         return __namespacer__()
 
+    def cc_with_filter(self, *filters):
+        """
+        Returns a client that sends each cc command with the given filter, as
+        "cc with-filter" does:
+
+            one = mm.cc_with_filter("uuid=abc")
+            one.cc_exec_once("hostname")
+            one.cc_send("script.sh")
+
+        The filter belongs to the command, so no other connection can change
+        which clients the command reaches, and the filter that cc_filter sets
+        is not used or changed. This is the way to send a command to one VM.
+
+        Each argument is exactly one id=value pair, and a client must match
+        all of them:
+
+            mm.cc_with_filter("os=linux", "note=two words")
+
+        The pairs are quoted for minimega, so a value can have spaces or any
+        other character. Do not add quotes, and do not put two pairs in one
+        argument: "os=linux arch=amd64" is the one pair os="linux arch=amd64".
+        minimega uses the pairs as they are, and does not expand environment
+        variables in them. Pass "all" alone to reach every client, whatever
+        filter is set.
+
+        The returned client shares this client's connection, like a namespace
+        wrapper, and sends only the cc commands that use a filter: send, recv,
+        exec, exec-once, background, background-once, process kill, process
+        killall, log level, rtunnel and test-conn. minimega rejects other cc
+        commands, so read responses with the original client. It needs a
+        minimega that has "cc with-filter" (see has_cc_with_filter).
+        """
+        pairs = [str(f) for f in filters]
+        if not pairs or any(p.strip() == '' for p in pairs):
+            raise ValueError('cc_with_filter requires at least one filter, and no blank filter')
+
+        # minimega splits the value into the pairs as it splits a command
+        # into arguments, so each pair is quoted, and then the value.
+        value = 'all' if pairs == ['all'] else ' '.join(_quote(p) for p in pairs)
+
+        mm = copy.copy(self)
+        mm._cc_filter = _quote(value)
+
+        return mm
+
+    def has_cc_with_filter(self):
+        """
+        Returns whether the connected minimega has "cc with-filter", and so
+        whether cc_with_filter can be used. Older versions do not. The answer
+        is kept for the life of the connection, and the namespace wrappers
+        and cc_with_filter clients of the connection share it.
+        """
+        state = self._state
+
+        if state['has_cc_with_filter'] is None:
+            mm = copy.copy(self)
+            mm._cc_filter = None
+            mm._namespace = None
+
+            # the usage in the help lists the commands that minimega has
+            resps = mm._run('help', 'cc')
+            mm._discard_pending_responses()
+
+            state['has_cc_with_filter'] = any('cc with-filter' in (resp.get('Response') or '') for resp in resps)
+
+        return state['has_cc_with_filter']
+
     @contextlib.contextmanager
     def cc_filtered(self, *filters):
         """
@@ -333,7 +442,20 @@ class minimega:
             with mm.cc_filtered("uuid=abc"):
                 mm.cc_exec_once("pkill iperf3")
 
-        Any previous filter is cleared, not restored.
+        Any previous filter is cleared, not restored. After the block, the
+        cc commands of this connection reach every client until it sets a
+        filter again.
+
+        minimega keeps this filter for each connection, so other connections
+        cannot change the clients that the commands in the block reach. The
+        filter is not private: a connection that has not set or cleared a
+        filter of its own uses the filter that was set most recently by any
+        connection, so the block changes which clients its commands reach.
+        Threads and namespace wrappers of this connection share the filter
+        too. Versions of minimega without "cc with-filter" keep one filter
+        for the whole namespace, which any connection can change between the
+        calls in the block. Prefer cc_with_filter, which names the filter in
+        each command and changes nothing else.
         """
         filter_string = " ".join(filters)
         if filter_string.strip() == '':

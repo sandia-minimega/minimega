@@ -67,6 +67,10 @@ var trie = &patternTrie{
 
 var history []string // command history for the write command
 
+// historyLock guards history and firstHistoryTruncate: commands can be
+// processed at the same time.
+var historyLock sync.Mutex
+
 // HistoryLen is the length of the history of commands that minicli stores.
 // This may be increased or decreased as needed. If set to 0 or less, the
 // history will grow unbounded and may cause an OOM crash.
@@ -100,8 +104,10 @@ var Preprocessor func(*Command) error
 // Reset minicli state including all registered handlers.
 func Reset() {
 	handlers = nil
+	historyLock.Lock()
 	history = nil
 	firstHistoryTruncate = true
+	historyLock.Unlock()
 
 	trie = &patternTrie{
 		Children: make(map[patternTrieKey]*patternTrie),
@@ -180,6 +186,9 @@ func ProcessCommand(c *Command) <-chan Responses {
 
 		// Append the command to the history
 		if c.Record {
+			historyLock.Lock()
+			defer historyLock.Unlock()
+
 			history = append(history, c.Original)
 
 			if len(history) > HistoryLen && HistoryLen > 0 {
@@ -353,11 +362,17 @@ func (r Responses) GoString() {
 // been run by minicli since it started or the last time that ClearHistory was
 // called.
 func History() string {
+	historyLock.Lock()
+	defer historyLock.Unlock()
+
 	return strings.Join(history, "\n")
 }
 
 // ClearHistory clears the command history.
 func ClearHistory() {
+	historyLock.Lock()
+	defer historyLock.Unlock()
+
 	history = make([]string, 0)
 }
 

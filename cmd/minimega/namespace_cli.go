@@ -699,8 +699,14 @@ func cliNamespaceRun(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	res := minicli.Responses{}
 
+	// The filter of a session is kept on this host, see ccOriginRun.
+	sub, done := ccOriginRun(c.Subcommand, respChan)
+	if done {
+		return
+	}
+
 	// see wrapBroadcastCLI
-	for resps := range runCommands(namespaceCommands(ns, c.Subcommand)...) {
+	for resps := range runCommands(namespaceCommands(ns, sub)...) {
 		for _, resp := range resps {
 			res = append(res, resp)
 		}

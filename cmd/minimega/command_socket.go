@@ -46,6 +46,12 @@ func commandSocketRemove() {
 }
 
 func commandSocketHandle(c net.Conn) {
+	// The commands of this connection are one session, see ccFilters. The
+	// connection is closed before the session is dropped, which can wait for
+	// the namespaces.
+	session := newSocketSession()
+	defer dropCCSession(session)
+
 	defer c.Close()
 
 	enc := json.NewEncoder(c)
@@ -144,6 +150,8 @@ func commandSocketHandle(c net.Conn) {
 		if hasCommand(cmd, "read") {
 			cmd.SetRecord(false)
 		}
+
+		cmd.SetSession(session)
 
 		go func() {
 			for {
