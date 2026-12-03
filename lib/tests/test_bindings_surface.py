@@ -99,10 +99,10 @@ def test_import_minimega_loads_only_the_bindings():
 
 
 def test_submodules_load_lazily_as_attributes():
-    from minimega import vms
+    from minimega import cc
 
-    assert minimega.vms is vms
-    assert {"client", "vms", "testing"} <= set(dir(minimega))
+    assert minimega.cc is cc
+    assert {"cc", "files", "vms", "testing"} <= set(dir(minimega))
     with pytest.raises(AttributeError):
         minimega.not_a_module  # noqa: B018
 
