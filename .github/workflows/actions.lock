@@ -47,6 +47,7 @@ workflows:
     '.github/workflows/test.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.0.0'
+        - 'actions/setup-python@v7.1.0'
         - 'actions/upload-artifact@v7.0.1'
         - 'mikepenz/action-junit-report@v6.7.1'
 dependencies:
