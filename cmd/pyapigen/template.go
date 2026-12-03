@@ -99,26 +99,78 @@ class Response(TypedDict):
 Arg: TypeAlias = str | int | float | os.PathLike[str]
 
 
-def connect(path: str = '/tmp/minimega/minimega', raise_errors: bool = True, debug: bool = False, namespace: str | None = None, timeout: float | None = None, warn_version: bool = True) -> 'minimega':
+def connect(path: str = '/tmp/minimega/minimega', raise_errors: bool = True, debug: bool = False, namespace: str | None = None, timeout: float | None = None, warn_version: bool = True, *, check_version: bool = True, version_timeout: float | None = 120, retries: int = 5, retry_delay: float = 10) -> 'minimega':
     """
-    Connect to the minimega instance with UNIX socket at <path> and return a
-    new minimega API object. See help(minimega.minimega) for an explanation of
-    the other parameters.
+    Connect to the minimega instance with UNIX socket at <path> (minimega's
+    -base directory followed by "/minimega") and return a new minimega API
+    object. See help(minimega.minimega) for <raise_errors>, <debug>,
+    <namespace> and <timeout>, the socket timeout for later commands.
 
-    If <warn_version> is set, a warning is printed when the minimega instance
-    reports a different version than the one these bindings were built for.
-    Set it to False to suppress the warning; minimega.client.check_version()
-    returns the result instead.
+    Unless <check_version> is False, minimega's version command is run first,
+    with a timeout of <version_timeout> seconds. When it times out, the
+    connection is reopened and the check retried, up to <retries> attempts in
+    total, with a random backoff of up to <retry_delay> * 2 ** attempt
+    seconds. If <warn_version> is set, a version that differs from the one
+    these bindings were built for is logged as a warning (through loguru;
+    see the package documentation); mm.check_version() returns the result.
+
+    Raises FileNotFoundError if the socket does not exist, TimeoutError if
+    every version check timed out, and Error if minimega returned an error.
+    The socket is closed before an error is raised.
     """
-    mm = minimega(path, raise_errors, debug, namespace, timeout)
-    try:
-        for resp in mm.version():
-            if warn_version and __version__ not in resp['Response']:
-                print('WARNING: API was built using a different version of minimega')
-    except Exception:
-        mm.close()
-        raise
-    return mm
+    if not os.path.exists(path):
+        raise FileNotFoundError(f'minimega socket does not exist at: {path}')
+
+    if not check_version:
+        return minimega(path, raise_errors, debug, namespace, timeout)
+
+    attempts = max(1, retries)
+    for attempt in range(1, attempts + 1):
+        mm = None
+        try:
+            mm = minimega(path, raise_errors, debug, namespace, version_timeout)
+            compatible = mm.check_version()
+        except TimeoutError:
+            # A timeout closes the connection, so the next attempt opens a new one.
+            if attempt == attempts:
+                raise TimeoutError(
+                    f'timed out after {version_timeout} seconds waiting for '
+                    f'minimega at {path} ({attempts} attempts)'
+                ) from None
+            # Imported here: "import minimega" loads only these bindings.
+            import random
+            from . import util
+
+            delay = random.SystemRandom().uniform(0, retry_delay * 2**attempt)
+            _log().warning(
+                'minimega at {} did not answer within {} seconds (attempt {}/{}); '
+                'retrying in {:.1f} seconds',
+                path, version_timeout, attempt, attempts, delay,
+            )
+            util.sleep(delay)
+            continue
+        except BaseException:
+            if mm is not None:
+                mm.close()
+            raise
+
+        if warn_version and not compatible:
+            _log().warning(
+                'minimega Python bindings {} were built for a different '
+                'minimega version than the one at {}',
+                __version__, path,
+            )
+        mm._socket.settimeout(timeout)
+        return mm
+
+    raise AssertionError('unreachable')
+
+
+def _log() -> Any:
+    """The package's loguru logger, imported when first needed."""
+    from loguru import logger
+
+    return logger
 
 
 def print_rows(resps: list[Response]) -> None:
@@ -200,7 +252,7 @@ class minimega:
 
         self._lock = threading.Lock()
         # Held from sending a command to reading the last message of its reply
-        # (see minimega.client.call), so another thread's command, or its
+        # (see _call), so another thread's command, or its
         # streamResponses(), cannot come in between. Shared by namespace()
         # copies; re-entrant, and always taken after _cc_lock.
         self._exchange = threading.RLock()
@@ -454,6 +506,106 @@ class minimega:
                 pass
 
         return __namespacer__()
+
+    def check_version(self) -> bool:
+        """
+        Return True if every host reports the minimega version these bindings
+        were built for (minimega.__version__).
+        """
+        versions = [resp.get('Response') or '' for resp in self.version()]
+        return bool(versions) and all(__version__ in v for v in versions)
+
+    def flags(self) -> dict[str, str]:
+        """
+        Return the command-line flags the connected minimega runs with, keyed
+        by flag name without the dash (for example "base", "filepath",
+        "port"); unset flags have their defaults. This is the args command,
+        parsed. It describes only the minimega this client is connected to,
+        with paths as that minimega sees them, which in a container may differ
+        from this process's.
+
+        Raises Error if minimega has no args command (releases before August
+        2024) or returned an error, even inside errors_as_rows() or with
+        raise_errors off.
+        """
+        # Bindings generated from a minimega without args lack the method.
+        args = getattr(self, 'args', None)
+        if args is None:
+            raise Error('invalid command: these bindings have no args command')
+        resps = self._call(args)
+        for resp in resps:
+            if resp.get('Error'):
+                raise Error(resp['Error'])
+        for resp in resps:
+            rows = as_dict(resp)
+            if rows:
+                return rows[0]
+        raise Error('minimega returned no arguments')
+
+    def _flags_or_none(self) -> 'dict[str, str] | None':
+        """
+        flags(), or None for a minimega too old to have the args command.
+        Other errors are raised, so callers never fall back to a guess.
+        """
+        try:
+            return self.flags()
+        except Error as e:
+            if 'invalid command' not in str(e):
+                raise
+            return None
+
+    def base_dir(self) -> str:
+        """
+        Return the connected minimega's -base directory. A minimega too old
+        to have the args command keeps its command socket at
+        <base>/minimega, so the socket's directory is used for it.
+
+        Raises Error if args failed for another reason.
+        """
+        found = self._flags_or_none()
+        if found and found.get('base'):
+            return found['base']
+        return os.path.dirname(self._path)
+
+    def files_dir(self) -> str:
+        """
+        Return the connected minimega's -filepath directory, the root of its
+        file store.
+
+        Raises Error if minimega cannot report it: releases before August
+        2024 have no args command, and -filepath may have been set
+        explicitly, so it is not guessed. Pass the directory explicitly to
+        the helpers that need it.
+        """
+        found = self._flags_or_none()
+        if found and found.get('filepath'):
+            return found['filepath']
+        raise Error(
+            'minimega did not report its -filepath (it needs the args command, '
+            'added in August 2024); pass files_dir explicitly'
+        )
+
+    def _call(self, method: Callable[..., list[Response]], *args: Arg | None, all_hosts: bool = False) -> list[Response]:
+        """
+        Run generated method <method> of this connection with <args> and
+        return every per-host response, including those of later streamed
+        messages. With <all_hosts>, host errors are returned as rows instead
+        of raised (see errors_as_rows). The connection is held until the last
+        message is read, so another thread cannot take part of this reply.
+        Used by the helper modules.
+        """
+        with self._exchange:
+            if all_hosts:
+                with self.errors_as_rows():
+                    return self._read_rest(method(*args))
+            return self._read_rest(method(*args))
+
+    def _read_rest(self, resps: list[Response]) -> list[Response]:
+        result = list(resps)
+        while self.moreResponses:
+            for more in self.streamResponses():
+                result.extend(more)
+        return result
 
     @contextlib.contextmanager
     def cc_filtered(self, *filters: str) -> Iterator['minimega']:
