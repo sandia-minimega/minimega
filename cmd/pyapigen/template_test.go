@@ -74,25 +74,45 @@ func TestPythonTemplateCCFiltered(t *testing.T) {
 }
 
 const ccFilteredTestScript = `
+import threading
+import warnings
+
 import minimega
+
+
+class FakeSocket:
+    def __init__(self, open=True):
+        self.open = open
+
+    def fileno(self):
+        return 3 if self.open else -1
+
+    def gettimeout(self):
+        return 7.5
 
 
 class Recorder(minimega.minimega):
     def __init__(self):
         self.calls = []
+        self._pending = minimega._Pending()
         self.moreResponses = False
         self.filter_error = ''
         self.clear_error = None
         self.stream_error = None
         self.stream_error_response = ''
         self._raise_errors = True
+        self._cc_lock = threading.RLock()
+        self._quiet = threading.local()
+        self._socket = FakeSocket()
+        self._path = '/test/minimega'
+        self._namespace = 'ns'
 
     def _get_response(self):
         raise AssertionError('not used')
 
     def cc_filter(self, f):
         self.calls.append(('filter', f))
-        if self._raise_errors and self.filter_error:
+        if self._raising() and self.filter_error:
             raise minimega.Error(self.filter_error)
         return [{'Error': self.filter_error}]
 
@@ -100,7 +120,7 @@ class Recorder(minimega.minimega):
         self.calls.append(('clear',))
         if self.clear_error is not None:
             raise self.clear_error
-        if self._raise_errors:
+        if self._raising():
             raise AssertionError('clear_cc_filter called with raise_errors enabled')
         return [{'Error': ''}]
 
@@ -240,6 +260,97 @@ def test_cleanup_error_raises_without_body_exception():
     assert mm.calls == [('filter', 'uuid=a'), ('stream',), ('clear',)]
 
 
+def test_body_exception_reports_failed_clear():
+    mm = Recorder()
+    mm.clear_error = minimega.Error('clear failed')
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        try:
+            with mm.cc_filtered('uuid=a'):
+                raise RuntimeError('body failed')
+        except RuntimeError as e:
+            notes = getattr(e, '__notes__', None)
+            assert notes is None or any('clear failed' in n for n in notes), notes
+        else:
+            raise AssertionError('body exception was not raised')
+    assert [str(w.message) for w in caught] == [
+        'cc_filtered could not clear the cc filter: clear failed'
+    ], caught
+    assert all(w.category is RuntimeWarning for w in caught)
+
+
+def test_warnings_as_errors_keep_the_body_exception():
+    mm = Recorder()
+    mm.clear_error = minimega.Error('clear failed')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        try:
+            with mm.cc_filtered('uuid=a'):
+                raise TimeoutError('body timed out')
+        except TimeoutError as e:
+            notes = getattr(e, '__notes__', None)
+            assert notes is None or any('clear failed' in n for n in notes), notes
+        else:
+            raise AssertionError('body exception was not raised')
+
+
+def test_closed_connection_clears_on_new_connection():
+    opened = []
+
+    class Fresh:
+        def __init__(self, path, raise_errors, debug, namespace, timeout):
+            opened.append((path, raise_errors, debug, namespace, timeout))
+            self.cleared = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            opened.append('closed')
+
+        def clear_cc_filter(self):
+            opened.append('clear')
+            return [{'Error': ''}]
+
+        def _run_and_raise_response_errors(self, func):
+            func()
+
+    mm = Recorder()
+    original = minimega.minimega
+    minimega.minimega = Fresh
+    try:
+        try:
+            with mm.cc_filtered('uuid=a'):
+                mm._socket.open = False
+                raise TimeoutError('timed out')
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError('timeout was not raised')
+    finally:
+        minimega.minimega = original
+    assert mm.calls == [('filter', 'uuid=a')], mm.calls
+    assert opened == [('/test/minimega', True, False, 'ns', 7.5), 'clear', 'closed'], opened
+
+
+def test_cleanup_error_raises_inside_a_callers_except_block():
+    # The block succeeds, but runs inside an except handler: the failed clear
+    # must still raise, not be mistaken for the block's own exception.
+    mm = Recorder()
+    mm.clear_error = minimega.Error('clear failed')
+    try:
+        raise KeyError('handled by the caller')
+    except KeyError:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')  # a warning here would be the bug
+            try:
+                with mm.cc_filtered('uuid=a'):
+                    pass
+            except minimega.Error as e:
+                assert str(e) == 'clear failed'
+            else:
+                raise AssertionError('cleanup error was not raised')
+
 if __name__ == '__main__':
     test_namespace_context_manager_still_shallow_copies()
     test_clears_on_exit_and_on_error()
@@ -250,4 +361,25 @@ if __name__ == '__main__':
     test_drains_pending_responses_before_clear()
     test_body_exception_survives_stream_and_clear_errors()
     test_cleanup_error_raises_without_body_exception()
+    test_body_exception_reports_failed_clear()
+    test_warnings_as_errors_keep_the_body_exception()
+    test_closed_connection_clears_on_new_connection()
+    test_cleanup_error_raises_inside_a_callers_except_block()
 `
+
+func TestArgType(t *testing.T) {
+	for _, tc := range []struct {
+		arg  Arg
+		want string
+	}{
+		{Arg{Name: "name"}, "Arg"},
+		{Arg{Name: "name", Optional: true}, "Arg | None"},
+		{Arg{Name: "true_or_false", Options: []string{"true", "false"}}, `Literal["true", "false"]`},
+		{Arg{Name: "a", Options: []string{"a"}, Optional: true}, "Arg | None"},
+		{Arg{Name: "q", Options: []string{"q\"x", "y"}, Optional: true}, `Literal["q\"x", "y"] | None`},
+	} {
+		if got := argType(tc.arg); got != tc.want {
+			t.Errorf("argType(%+v) = %s, want %s", tc.arg, got, tc.want)
+		}
+	}
+}
