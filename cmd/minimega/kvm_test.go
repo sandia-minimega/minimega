@@ -473,3 +473,17 @@ func TestQMPConcurrentCommandsGetOwnReplies(t *testing.T) {
 	close(start)
 	wg.Wait()
 }
+
+func TestReadQemuOverrideMalformed(t *testing.T) {
+	vm := &KVMConfig{}
+	err := vm.ReadFieldConfig(strings.NewReader("vm config qemu-override onlymatch\n"), "qemu-override", "", nil)
+	if err == nil {
+		t.Fatal("expected error for a qemu-override line with one argument")
+	}
+	if err := vm.ReadFieldConfig(strings.NewReader("vm config qemu-override a b\n"), "qemu-override", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(vm.QemuOverride) != 1 || vm.QemuOverride[0].Match != "a" || vm.QemuOverride[0].Repl != "b" {
+		t.Errorf("got %v", vm.QemuOverride)
+	}
+}
