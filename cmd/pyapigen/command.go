@@ -79,3 +79,21 @@ func NewVariant(pattern []minicli.PatternItem) *Variant {
 
 	return v
 }
+
+// argType returns the Python type annotation of a generated method's
+// parameter: a Literal of the choices when minimega accepts only those, or Arg
+// (anything sent with str()) otherwise. Optional parameters also accept None.
+func argType(arg Arg) string {
+	t := "Arg"
+	if len(arg.Options) > 1 {
+		quoted := make([]string, len(arg.Options))
+		for i, o := range arg.Options {
+			quoted[i] = strconv.Quote(o)
+		}
+		t = "Literal[" + strings.Join(quoted, ", ") + "]"
+	}
+	if arg.Optional {
+		t += " | None"
+	}
+	return t
+}

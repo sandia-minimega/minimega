@@ -40,7 +40,7 @@ RUN apt-get update \
 
 COPY --from=gobuilder /minimega/doc/content ./doc/content
 COPY --from=gobuilder /minimega/doc/overrides ./doc/overrides
-COPY --from=gobuilder /minimega/lib/minimega.py ./lib/minimega.py
+COPY --from=gobuilder /minimega/lib/minimega ./lib/minimega
 COPY --from=gobuilder /minimega/.git ./.git
 RUN python scripts/zensical_build.py build --strict
 
@@ -80,7 +80,7 @@ COPY --from=gobuilder /licenses/ /usr/share/doc/minimega/
 RUN mkdir -p /usr/share/bash-completion/completions \
   && /opt/minimega/bin/minimega -completion bash > /usr/share/bash-completion/completions/minimega
 
-# As the minimega API changes, so does the minimega.py generated file. Given
+# As the minimega API changes, so does the generated minimega/_bindings.py. Given
 # this, let's go ahead and also include the lib directory so we can grab the
 # updated Python package from the Docker image.
 COPY --from=gobuilder /minimega/lib       /opt/minimega/lib

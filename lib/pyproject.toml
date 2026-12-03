@@ -40,6 +40,7 @@ classifiers = [
   "Topic :: System :: Operating System",
   "Topic :: System :: Systems Administration",
   "Topic :: Utilities",
+  "Typing :: Typed",
 ]
 
 [project.urls]
@@ -49,9 +50,39 @@ changelog = "https://github.com/sandia-minimega/minimega/releases/"
 documentation = "https://sandia-minimega.github.io/minimega/"
 issues = "https://github.com/sandia-minimega/minimega/issues"
 
+[dependency-groups]
+test = ["pytest>=8", "pytest-cov>=5"]
+typecheck = ["mypy>=1.10"]
+
 [tool.setuptools]
-py-modules = ["minimega"]
+packages = ["minimega"]
+
+[tool.setuptools.package-data]
+minimega = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+  "live: needs a running minimega; set MINIMEGA_LIVE_SOCKET to its command socket",
+]
+
+# The generated bindings are excluded: their coverage depends on which
+# commands the tests happen to call.
+[tool.coverage.run]
+source = ["minimega"]
+omit = ["minimega/_bindings.py"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
 
 [tool.setuptools.dynamic]
 readme = {file = ["README.md"], content-type = "text/markdown"}
 version = {file = ["VERSION"]}
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+packages = ["minimega"]
