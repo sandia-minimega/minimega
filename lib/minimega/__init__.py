@@ -9,13 +9,23 @@ Python API for minimega.
 :class:`Error`, and the response helpers :func:`print_rows`, :func:`as_dict`
 and :func:`discard`.
 
-The hand-written modules beside the bindings are imported on first use, for
-example ``minimega.vms.vm_info(mm)`` or ``from minimega import hosts``:
+Start with the helpers on a connection: ``mm.vms``, ``mm.hosts`` and
+``mm.miniccc`` (for example ``mm.vms.list()`` or
+``mm.miniccc.exec_wait("router", "hostname")``) return records merged from
+every host and wait for results. The generated methods, such as
+``mm.vm_info()``, are the low-level layer: one raw command each.
+
+The helpers live in hand-written modules beside the bindings, imported on
+first use (``mm.vms`` is :class:`minimega.vms.VMs`, ``mm.hosts``
+:class:`minimega.hosts.Hosts`, ``mm.miniccc`` :class:`minimega.cc.CC`):
 
 * :mod:`minimega.responses`: turn Header/Tabular responses into dicts.
 * :mod:`minimega.values`: convert table cells (numbers, Go lists, durations, JSON).
 * :mod:`minimega.vms`: ``vm info`` as :class:`minimega.vms.VM` records.
 * :mod:`minimega.hosts`: ``host`` and mesh information.
+* :mod:`minimega.cc`: miniccc clients, commands, responses and file transfer.
+* :mod:`minimega.files`: a local cache of the minimega file store.
+* :mod:`minimega.cli`: run the minimega binary and mesh-wide shell commands.
 * :mod:`minimega.testing`: a fake minimega server for tests.
 * :mod:`minimega.util`: retries, polling clocks, hashing and safe tar extraction.
 
@@ -50,6 +60,9 @@ _logger.disable(__name__)
 
 _SUBMODULES: _Final[frozenset[str]] = frozenset(
     {
+        "cc",
+        "cli",
+        "files",
         "hosts",
         "responses",
         "testing",

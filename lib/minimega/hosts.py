@@ -3,7 +3,7 @@
 # retains certain rights in this software.
 """
 Host and mesh information from ``host``, ``mesh status`` and ``history``,
-through :class:`Hosts`, for example ``Hosts(mm).list()``.
+through ``mm.hosts`` (a :class:`Hosts`), for example ``mm.hosts.list()``.
 """
 
 import builtins
@@ -49,7 +49,7 @@ class Host(values.Record):
     def cpu_commit_ratio(self) -> float:
         """
         Committed vCPUs per host CPU, for example to throttle VM launches:
-        ``Hosts(mm).get(name).cpu_commit_ratio``. Infinite when ``cpus`` is 0.
+        ``mm.hosts.get(name).cpu_commit_ratio``. Infinite when ``cpus`` is 0.
         """
         return self.cpucommit / self.cpus if self.cpus else float("inf")
 
@@ -71,7 +71,8 @@ _COLUMNS: Final[frozenset[str]] = frozenset(Host.model_fields) - {"name", "raw"}
 
 class Hosts:
     """
-    The host helpers bound to one connection: ``Hosts(mm)``.
+    The host helpers bound to one connection; ``mm.hosts`` returns one, or
+    build it as ``Hosts(mm)``.
 
     The generated ``mm.host()`` returns the raw per-host responses;
     :meth:`list` returns :class:`Host` records.

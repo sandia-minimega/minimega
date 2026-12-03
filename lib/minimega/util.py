@@ -146,7 +146,7 @@ def safe_extract(tar: tarfile.TarFile, dest: str | Path) -> None:
         RuntimeError: this Python has no extraction filters; they need 3.10.12,
             3.11.4, 3.12 or newer.
     """
-    if not hasattr(tarfile, "data_filter"):  # pragma: no cover - old patch releases
+    if not hasattr(tarfile, "data_filter"):
         raise RuntimeError(
             "safe tar extraction needs Python 3.10.12, 3.11.4, 3.12 or newer"
         )

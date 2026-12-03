@@ -32,9 +32,10 @@ func TestPythonTemplateCCFiltered(t *testing.T) {
 	}{
 		Commands: map[string]*Command{
 			"cc_filter": {
-				Name: "cc_filter",
-				Help: "filter clients\n\tcc filter tag=foo:bar",
-				Args: []Arg{{Name: "filter", Optional: true}},
+				Name:    "cc_filter",
+				Help:    "filter clients\n\tcc filter tag=foo:bar",
+				SeeAlso: "use mm.miniccc.filtered_vm(vm).",
+				Args:    []Arg{{Name: "filter", Optional: true}},
 				Variants: []*Variant{{
 					Pattern:      "cc filter [filter]",
 					TemplateArgs: []string{"\"cc\"", "\"filter\"", "filter"},
@@ -58,6 +59,9 @@ func TestPythonTemplateCCFiltered(t *testing.T) {
 	}
 	if strings.Contains(string(contents), "\t") {
 		t.Fatal("generated Python contains tabs")
+	}
+	if want := "\n        See also: use mm.miniccc.filtered_vm(vm).\n        \"\"\"\n"; !strings.Contains(string(contents), want) {
+		t.Fatalf("generated docstring lacks the see-also line %q", want)
 	}
 
 	testPath := filepath.Join(dir, "test_cc_filtered.py")
@@ -366,6 +370,22 @@ if __name__ == '__main__':
     test_closed_connection_clears_on_new_connection()
     test_cleanup_error_raises_inside_a_callers_except_block()
 `
+
+func TestSeeAlsoNamesGeneratedMethods(t *testing.T) {
+	// Every entry is appended to a generated docstring and must name the
+	// helper, on an accessor or on the connection.
+	for name, text := range seeAlso {
+		if !identifier.MatchString(name) {
+			t.Errorf("see-also key %q is not a method name", name)
+		}
+		if !strings.Contains(text, "mm.") {
+			t.Errorf("see-also text of %v names no helper: %q", name, text)
+		}
+		if strings.Contains(text, `"""`) || strings.Contains(text, "\n") {
+			t.Errorf("see-also text of %v must be one line without quotes: %q", name, text)
+		}
+	}
+}
 
 func TestArgType(t *testing.T) {
 	for _, tc := range []struct {

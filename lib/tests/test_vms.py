@@ -274,11 +274,11 @@ def test_list_keeps_the_vms_matching_every_filter():
     with testing.FakeMinimega(hosts=["h1"]) as fake:
         _two_vms(fake)
         with fake.connect() as mm:
-            running = vms.VMs(mm).list({"state": ("=", "running")})
-            web_stopped = vms.VMs(mm).list(
+            running = mm.vms.list({"state": ("=", "running")})
+            web_stopped = mm.vms.list(
                 {"state": ("=", "stopped"), "tags": ("~", '"web"')}
             )
-            everything = vms.VMs(mm).list()
+            everything = mm.vms.list()
     assert [vm.name for vm in running] == ["vm-a"]
     assert web_stopped == []
     assert [vm.name for vm in everything] == ["vm-a", "vm-b"]
@@ -289,9 +289,9 @@ def test_list_raises_on_an_unknown_relation_or_column():
         _two_vms(fake)
         with fake.connect() as mm:
             with pytest.raises(ValueError, match="unsupported filter relation"):
-                vms.VMs(mm).list({"state": (">", "x")})
+                mm.vms.list({"state": (">", "x")})
             with pytest.raises(KeyError):
-                vms.VMs(mm).list({"no_such_column": ("=", "x")})
+                mm.vms.list({"no_such_column": ("=", "x")})
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +347,7 @@ def test_get_finds_a_vm_by_exact_name(resps, expected):
     with testing.FakeMinimega(hosts=["h1", "h2"]) as fake:
         fake.on("vm info summary", resps)
         with fake.connect() as mm:
-            found = vms.VMs(mm).get("foo", summary=True)
+            found = mm.vms.get("foo", summary=True)
     assert (found.uuid or None if found else None) == expected
 
 

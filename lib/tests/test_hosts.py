@@ -248,7 +248,7 @@ def test_cpu_commit_ratio():
             ],
         )
         with fake.connect() as mm:
-            ratio = hosts.Hosts(mm).get("host1").cpu_commit_ratio
+            ratio = mm.hosts.get("host1").cpu_commit_ratio
 
     assert ratio == 0.5
 

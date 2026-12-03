@@ -62,7 +62,12 @@ import os
 import socket
 import threading
 import warnings
-from typing import Any, Callable, Final, Iterator, Literal, TypeAlias, TypedDict
+from typing import TYPE_CHECKING as _TYPE_CHECKING, Any, Callable, Final, Iterator, Literal, TypeAlias, TypedDict
+
+# The helper modules import these bindings, so they are imported lazily (see
+# the vms, hosts and miniccc properties) and only named here for type checkers.
+if _TYPE_CHECKING:
+    from . import cc as _cc, hosts as _hosts, vms as _vms
 
 
 # This is the revision of minimega these bindings were created for and the date
@@ -607,6 +612,41 @@ class minimega:
                 result.extend(more)
         return result
 
+    # The helper modules bound to this connection. The generated methods
+    # below send one raw command each and return its per-host responses;
+    # these return records and wait for results. Each is imported on first
+    # use, so a client that never touches them loads only these bindings.
+
+    @property
+    def vms(self) -> '_vms.VMs':
+        """
+        The VMs of this connection's namespace (minimega.vms.VMs):
+        mm.vms.list(filters) and mm.vms.get(name).
+        """
+        from . import vms
+
+        return vms.VMs(self)
+
+    @property
+    def hosts(self) -> '_hosts.Hosts':
+        """
+        The host helpers of minimega.hosts bound to this connection, for
+        example mm.hosts.list(), mm.hosts.get(name) and mm.hosts.mesh_size().
+        """
+        from . import hosts
+
+        return hosts.Hosts(self)
+
+    @property
+    def miniccc(self) -> '_cc.CC':
+        """
+        The command and control helpers of minimega.cc bound to this
+        connection, for example mm.miniccc.exec_wait(vm, cmd).
+        """
+        from . import cc
+
+        return cc.CC(self)
+
     @contextlib.contextmanager
     def cc_filtered(self, *filters: str) -> Iterator['minimega']:
         """
@@ -718,7 +758,9 @@ class minimega:
         Variants:
 {{ range $i, $v := $cmd.Variants }}            {{ docstring $v.Pattern }}
 {{ end }}
-        {{ indent 8 (docstring $cmd.Help) }}
+        {{ indent 8 (docstring $cmd.Help) }}{{ if $cmd.SeeAlso }}
+
+        See also: {{ docstring $cmd.SeeAlso }}{{ end }}
         """
 
 {{ range $i, $v := $cmd.Variants }}        # {{ comment $v.Pattern }}

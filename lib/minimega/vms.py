@@ -4,10 +4,11 @@
 """
 VM information from ``vm info``.
 
-Two classes: :class:`VM` is one VM's record, and :class:`VMs` fetches them
-for a connection: ``VMs(mm).list()`` merges the answers from the hosts of
-the client's namespace, and ``VMs(mm).get(name)`` finds one. Values are the
-strings minimega prints; ``tags`` is parsed from its JSON column.
+Two classes: :class:`VM` is one VM's record, and :class:`VMs`, reached as
+``mm.vms``, fetches them for a connection: ``mm.vms.list()`` merges the
+answers from the hosts of the client's namespace, and ``mm.vms.get(name)``
+finds one. Values are the strings minimega prints; ``tags`` is parsed from
+its JSON column.
 """
 
 import builtins
@@ -165,10 +166,10 @@ def _matches(
 
 class VMs:
     """
-    The VMs of one connection's namespace: ``VMs(mm)``. :meth:`list` and
-    :meth:`get` return :class:`VM` records merged from the namespace's
-    hosts, where the generated ``mm.vm_info()`` returns minimega's raw
-    per-host responses.
+    The VMs of one connection's namespace; ``mm.vms`` returns one, or build
+    it as ``VMs(mm)``. :meth:`list` and :meth:`get` return :class:`VM`
+    records merged from the namespace's hosts, where the generated
+    ``mm.vm_info()`` returns minimega's raw per-host responses.
     """
 
     def __init__(self, mm: _bindings.minimega) -> None:

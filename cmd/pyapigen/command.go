@@ -16,6 +16,10 @@ type Command struct {
 	Name string
 	Help string
 
+	// SeeAlso, when set, names the helper that wraps this command; it is
+	// appended to the generated docstring.
+	SeeAlso string
+
 	// Args is the combination of all variants
 	Args []Arg
 

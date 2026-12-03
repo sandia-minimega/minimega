@@ -3,10 +3,12 @@
 # retains certain rights in this software.
 
 import datetime
+import ipaddress
 
+import pydantic
 import pytest
 
-from minimega import responses, testing, values
+from minimega import cc, responses, testing, values
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", "N/A"])
@@ -104,3 +106,97 @@ def test_call_all_hosts_returns_error_rows():
             got = mm._call(mm.cc_clients, all_hosts=True)
             assert responses.errors(got) == {"h2": "no client"}
             assert mm._raise_errors is True
+
+
+def test_cc_clients_records():
+    row = {
+        "uuid": "u-1",
+        "hostname": "web",
+        "arch": "amd64",
+        "os": "linux",
+        "ip": "[10.0.0.1 fe80::1]",
+        "mac": "[00:11:22:33:44:55]",
+        "capabilities": "a,b",
+    }
+    with testing.FakeMinimega(hosts=["h1", "h2"]) as fake:
+        fake.on(
+            "cc clients",
+            [testing.cc_clients_rows("h2", row), testing.resp("h1", error="x")],
+        )
+        with fake.connect() as mm:
+            (found,) = cc.CC(mm).clients()
+    assert found.host == "h2"
+    assert found.ips == [
+        ipaddress.ip_address("10.0.0.1"),
+        ipaddress.ip_address("fe80::1"),
+    ]
+    assert found.macs == ["00:11:22:33:44:55"]
+    assert found.capabilities == ["a", "b"]
+    assert found.raw["ip"] == "[10.0.0.1 fe80::1]"
+
+
+def test_cc_commands_records_and_host_filter():
+    with testing.FakeMinimega(hosts=["h1", "h2"]) as fake:
+        fake.on(
+            "cc commands",
+            [
+                testing.cc_commands_rows(
+                    "h1",
+                    {
+                        "id": "1",
+                        "command": "[ls -l]",
+                        "responses": "2",
+                        "once": "true",
+                        "sent": "[exp/a exp/b]",
+                    },
+                ),
+                testing.cc_commands_rows("h2", {"id": "1", "prefix": "p"}),
+            ],
+        )
+        with fake.connect() as mm:
+            every = cc.CC(mm).commands()
+            on_h1 = cc.CC(mm).commands(host="h1")
+    assert [c.host for c in every] == ["h1", "h2"]
+    (cmd,) = on_h1
+    assert cmd.command == ["ls", "-l"]
+    assert cmd.responses == 2 and cmd.once is True and cmd.background is False
+    assert cmd.sent == ["exp/a", "exp/b"]
+    assert cmd.raw["sent"] == "[exp/a exp/b]"
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "error"),
+    [
+        ("ip", "[10.0.0.256]", "valid IPv4 or IPv6 address"),
+        ("ip", "[not-an-ip]", "valid IPv4 or IPv6 address"),
+        ("mac", "[00:11:22:33:44]", "invalid MAC address"),
+        ("mac", "[00:11:22:33:44:zz]", "invalid MAC address"),
+    ],
+)
+def test_cc_clients_records_reject_malformed_addresses(column, value, error):
+    row = {"uuid": "u-1", "ip": "[]", "mac": "[]", column: value}
+    with pytest.raises(pydantic.ValidationError, match=error):
+        cc.Client.from_row(row, "h1")
+
+
+def test_cc_clients_records_normalize_macs_and_allow_empty_lists():
+    found = cc.Client.from_row(
+        {"uuid": "u", "ip": "[]", "mac": "[00:11:22:AA:BB:CC]"}, "h1"
+    )
+    assert found.ips == [] and found.macs == ["00:11:22:aa:bb:cc"]
+    # 8- and 20-byte hardware addresses (EUI-64, InfiniBand) are valid too.
+    values.mac_address("00:11:22:33:44:55:66:77")
+    values.mac_address(":".join(["00"] * 20))
+
+
+def test_records_validate_assignment():
+    found = cc.Client.from_row({"uuid": "u"}, "h1")
+    with pytest.raises(pydantic.ValidationError):
+        found.ips = ["nope"]
+
+
+def test_cc_commands_records_reject_a_bad_row():
+    with pytest.raises(pydantic.ValidationError, match="responses"):
+        cc.Command.from_row({"id": "1", "responses": "many"}, "h1")
+    with pytest.raises(pydantic.ValidationError, match="id"):
+        cc.Command.from_row({"id": ""}, "h1")

@@ -256,14 +256,19 @@ def test_no_global_side_effects():
     code = ";".join(
         [
             "import sys",
-            f"sys.path.insert(0, {str(LIB)!r})",
+            # -I ignores PYTHONPATH and user site-packages; keep the parent's
+            # path, so the dependencies are found however they are installed.
+            f"sys.path[:0] = {[str(LIB), *sys.path]!r}",
             "import multiprocessing, logging",
             "before = multiprocessing.get_start_method(allow_none=True)",
             "import minimega",
             "import minimega.vms",
             "import minimega.hosts",
+            "import minimega.cli",
             "import minimega.responses",
             "import minimega.util",
+            "import minimega.cc",
+            "import minimega.files",
             "import minimega.testing",
             "import minimega.values",
             "after = multiprocessing.get_start_method(allow_none=True)",
@@ -580,6 +585,11 @@ def test_a_failed_args_reply_is_not_replaced_by_a_guess():
         with fake.connect() as mm:
             with pytest.raises(_bindings.Error, match="namespace gone"):
                 mm.base_dir()
+
+
+def test_the_args_docstring_points_to_the_parsed_flags():
+    doc = minimega.minimega.args.__doc__
+    assert "See also:" in doc and "mm.flags()" in doc
 
 
 def test_there_is_one_way_to_connect():

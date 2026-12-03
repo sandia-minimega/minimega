@@ -178,6 +178,14 @@ func main() {
 		})
 	}
 
+	for name, text := range seeAlso {
+		if cmd, ok := cmds[name]; ok {
+			cmd.SeeAlso = text
+		} else {
+			log.Printf("warning: see-also entry for %v, which this minimega does not define", name)
+		}
+	}
+
 	// Names become Python identifiers in the generated source.
 	for _, cmd := range cmds {
 		if !identifier.MatchString(cmd.Name) {
