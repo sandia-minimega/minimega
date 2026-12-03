@@ -4,12 +4,17 @@
 """
 Tests for minimega.hosts.
 
-Source: FIREWHEEL: src/firewheel/tests/unit/lib/test_lib_minimega_api.py (rev d1625a7)
+Ported from FIREWHEEL's test_lib_minimega_api.py (revision d1625a7), in
+https://github.com/sandialabs/firewheel/tree/main/src/firewheel/tests/unit/lib/
+
 Covers: Hosts.list, Hosts.get, Hosts.mesh_size,
-Hosts.command_history, the Host record.
+Hosts.command_history, the Host record, and the commands run on the hosts:
+Hosts.mesh_run, Hosts.kill (FIREWHEEL's ns_kill_processes) and
+Hosts.set_group_perms.
 """
 
 import datetime
+import re
 
 import pytest
 
@@ -248,7 +253,7 @@ def test_cpu_commit_ratio():
             ],
         )
         with fake.connect() as mm:
-            ratio = hosts.Hosts(mm).get("host1").cpu_commit_ratio
+            ratio = mm.hosts.get("host1").cpu_commit_ratio
 
     assert ratio == 0.5
 
@@ -404,3 +409,322 @@ def test_host_reports_the_qemu_version_when_minimega_does():
     row = {"cpus": "4", "qemu": "QEMU emulator version 8.2.2"}
     assert hosts.Host.from_row(row, "h1").qemu == "QEMU emulator version 8.2.2"
     assert hosts.Host.from_row({"cpus": "4"}, "h1").qemu == ""
+
+
+# ---------------------------------------------------------------------------
+# set_group_perms (maps to test_set_group_perms_success / _failure)
+# ---------------------------------------------------------------------------
+
+
+def test_set_group_perms_success():
+    """set_group_perms returns True when shell chmod succeeds.
+
+    Maps to: test_set_group_perms_success
+    """
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.ok(re.compile(r"shell chmod.*"))
+        mm = fake.connect()
+        try:
+            result = mm.hosts.set_group_perms("/tmp/mm/subdir", base_dir="/tmp/mm")
+        finally:
+            mm.close()
+
+    assert result is True
+
+
+def test_set_group_perms_failure():
+    """set_group_perms returns False when any host reports an error.
+
+    Maps to: test_set_group_perms_failure
+    """
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.on(
+            re.compile(r"shell chmod.*"),
+            [testing.resp("h1", error="permission denied")],
+        )
+        mm = fake.connect(raise_errors=False)
+        try:
+            result = mm.hosts.set_group_perms("/tmp/mm/subdir", base_dir="/tmp/mm")
+        finally:
+            mm.close()
+
+    assert result is False
+
+
+def test_set_group_perms_relative_path():
+    """set_group_perms resolves a relative path against base_dir."""
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.ok(re.compile(r"shell chmod.*"))
+        mm = fake.connect()
+        try:
+            result = mm.hosts.set_group_perms("subdir", base_dir="/tmp/mm")
+        finally:
+            mm.close()
+
+    # The command received must include the absolute path
+    assert fake.calls(re.compile(r"shell chmod.*")) == [
+        "shell chmod g=u -R -- /tmp/mm/subdir"
+    ]
+    assert result is True
+
+
+# ---------------------------------------------------------------------------
+# kill (maps to test_ns_kill_processes_success / _status_1_returns_false)
+# ---------------------------------------------------------------------------
+
+
+def test_kill_success():
+    """kill returns True when pkill succeeds.
+
+    Maps to: test_ns_kill_processes_success
+    """
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.ok(re.compile(r"ns run shell.*pkill.*"))
+        mm = fake.connect()
+        try:
+            result = mm.hosts.kill("script.py")
+        finally:
+            mm.close()
+
+    assert result is True
+
+
+def test_kill_status_1_returns_false():
+    """kill returns False when pkill exits with status 1 (no process matched).
+
+    Maps to: test_ns_kill_processes_status_1_returns_false
+    """
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.on(
+            re.compile(r"ns run shell.*pkill.*"),
+            [testing.resp("h1", error="exit status 1")],
+        )
+        mm = fake.connect(raise_errors=True)
+        try:
+            result = mm.hosts.kill("script.py")
+        finally:
+            mm.close()
+
+    assert result is False
+
+
+def test_kill_reraises_other_errors():
+    """kill re-raises minimega errors that aren't status 1."""
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.on(
+            re.compile(r"ns run shell.*pkill.*"),
+            [testing.resp("h1", error="connection refused")],
+        )
+        mm = fake.connect(raise_errors=True)
+        try:
+            with pytest.raises(_bindings.Error, match="connection refused"):
+                mm.hosts.kill("script.py")
+        finally:
+            mm.close()
+
+
+def test_kill_reports_a_failure_hidden_behind_a_no_match():
+    # One host found nothing; another failed: the failure is not swallowed.
+    with testing.FakeMinimega(hosts=["h1", "h2"]) as fake:
+        fake.on(
+            re.compile(r"ns run shell.*pkill.*"),
+            [
+                testing.resp("h1", error="exit status 1"),
+                testing.resp("h2", error="permission denied"),
+            ],
+        )
+        with fake.connect() as mm:
+            with pytest.raises(_bindings.Error, match="h2: permission denied"):
+                mm.hosts.kill("script.py")
+
+
+def test_kill_ignores_raise_errors_off():
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.on(
+            re.compile(r"ns run shell.*pkill.*"),
+            [testing.resp("h1", error="permission denied")],
+        )
+        with fake.connect(raise_errors=False) as mm:
+            with pytest.raises(_bindings.Error, match="permission denied"):
+                mm.hosts.kill("script.py")
+
+
+def test_kill_and_set_group_perms_quote_their_argument(tmp_path):
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.ok(re.compile(r"ns run .*"), re.compile(r"shell .*"))
+        with fake.connect() as mm:
+            mm.hosts.kill(r"worker\.py")
+            mm.hosts.set_group_perms("/tmp/job#1 x")
+    assert fake.commands[1:] == [
+        r'ns run shell /usr/bin/pkill -f -- "worker\\.py"',
+        'shell chmod g=u -R -- "/tmp/job#1 x"',
+    ]
+
+
+def test_mesh_run_runs_the_local_member_of_a_mixed_list():
+    with testing.FakeMinimega(hosts=["here"]) as fake:
+        fake.ok("mesh status")
+        fake.on("shell uptime", [testing.resp("here", response="up")])
+        fake.on("mesh send peer shell uptime", [testing.resp("peer", response="up")])
+        with fake.connect() as mm:
+            resps = mm.hosts.mesh_run("here,peer", "uptime")
+    assert [r["Host"] for r in resps] == ["here", "peer"]
+
+
+def test_mesh_run_runs_tap_commands_on_each_host():
+    # phenix-apps' mgmt_tap creates and deletes host taps this way.
+    tap = "create 100 bridge mega_bridge ip 10.0.0.1/24 mgmt0"
+    with testing.FakeMinimega(hosts=["here"]) as fake:
+        fake.ok("mesh status", f"tap {tap}")
+        fake.on(f"mesh send peer tap {tap}", [testing.resp("peer")])
+        with fake.connect(namespace="exp") as mm:
+            resps = mm.hosts.mesh_run("here,peer", tap, kind="tap")
+    assert [r["Host"] for r in resps] == ["here", "peer"]
+    sent = [r for r in fake.requests if "tap" in r.command]
+    assert [(r.command, r.namespace) for r in sent] == [
+        (f"tap {tap}", "exp"),
+        (f"mesh send peer tap {tap}", "exp"),
+    ]
+
+
+@pytest.mark.parametrize("raise_errors", [True, False])
+def test_mesh_run_still_reaches_the_peers_when_the_local_run_fails(raise_errors):
+    with testing.FakeMinimega(hosts=["here"]) as fake:
+        fake.ok("mesh status")
+        fake.on("shell false", [testing.resp("here", error="exit status 1")])
+        fake.on("mesh send peer shell false", [testing.resp("peer", error="boom")])
+        with fake.connect(raise_errors=raise_errors) as mm:
+            if raise_errors:
+                # both hosts' errors, after both ran
+                with pytest.raises(
+                    _bindings.Error, match="here.*exit status 1.*peer.*boom"
+                ):
+                    mm.hosts.mesh_run("here,peer", "false")
+            else:
+                resps = mm.hosts.mesh_run("here,peer", "false")
+                assert {r["Host"]: r["Error"] for r in resps} == {
+                    "here": "exit status 1",
+                    "peer": "boom",
+                }
+    assert "mesh send peer shell false" in fake.commands
+
+
+# ---------------------------------------------------------------------------
+# mesh_run
+# ---------------------------------------------------------------------------
+
+
+def test_mesh_run_local_uses_shell(monkeypatch):
+    """mesh_run runs locally when the only host is this machine.
+
+    New behavior test.
+    """
+
+    with testing.FakeMinimega(hosts=["myhost"]) as fake:
+        fake.ok(re.compile(r"shell .*"), "mesh status")
+        mm = fake.connect()
+        try:
+            mm.hosts.mesh_run(["myhost"], "my-command", kind="shell")
+        finally:
+            mm.close()
+
+    # Command sent to minimega was "shell my-command", NOT "mesh send ..."
+    assert any(c == "shell my-command" for c in fake.commands), fake.commands
+
+
+def test_mesh_run_uses_the_daemons_host_name_not_this_processs(monkeypatch):
+    # Python in a container, minimega on "node1": node1 is local.
+    monkeypatch.setattr("socket.gethostname", lambda: "controller")
+    with testing.FakeMinimega(hosts=["node1"]) as fake:
+        fake.ok(re.compile(r"shell .*"), "mesh status")
+        with fake.connect() as mm:
+            mm.hosts.mesh_run(["node1"], "uptime")
+    assert fake.commands[-1] == "shell uptime"
+    assert not fake.calls(re.compile(r"mesh send .*"))
+
+
+def test_mesh_run_local_uses_background(monkeypatch):
+    """mesh_run uses background locally when kind='background'."""
+
+    with testing.FakeMinimega(hosts=["myhost"]) as fake:
+        fake.ok(re.compile(r"background .*"), "mesh status")
+        mm = fake.connect()
+        try:
+            mm.hosts.mesh_run(["myhost"], "my-command", kind="background")
+        finally:
+            mm.close()
+
+    assert any(c == "background my-command" for c in fake.commands), fake.commands
+
+
+def test_mesh_run_remote_uses_mesh_send(monkeypatch):
+    """mesh_run uses mesh send when the host is not this machine.
+
+    New behavior test.
+    """
+
+    with testing.FakeMinimega(hosts=["localnode"]) as fake:
+        fake.ok(re.compile(r"mesh send .*"), "mesh status")
+        mm = fake.connect()
+        try:
+            mm.hosts.mesh_run(["remotehost"], "my-command", kind="shell")
+        finally:
+            mm.close()
+
+    assert any(c == "mesh send remotehost shell my-command" for c in fake.commands), (
+        fake.commands
+    )
+
+
+def test_mesh_run_bad_kind_raises_value_error():
+    """mesh_run raises ValueError for unknown kinds.
+
+    New behavior test.
+    """
+    with testing.FakeMinimega() as fake:
+        mm = fake.connect()
+        try:
+            with pytest.raises(ValueError, match="kind"):
+                mm.hosts.mesh_run(["h1"], "cmd", kind="exec")
+        finally:
+            mm.close()
+
+
+def test_mesh_run_bad_token_raises_value_error():
+    """mesh_run raises ValueError when a host name contains invalid characters.
+
+    New behavior test.
+    """
+    with testing.FakeMinimega() as fake:
+        mm = fake.connect()
+        try:
+            with pytest.raises(ValueError):
+                mm.hosts.mesh_run(["bad host"], "cmd", kind="shell")
+        finally:
+            mm.close()
+
+
+def test_mesh_run_all_string(monkeypatch):
+    """mesh_run passes 'all' to mesh send for the string 'all'."""
+
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.ok(re.compile(r"mesh send .*"), "mesh status")
+        mm = fake.connect()
+        try:
+            mm.hosts.mesh_run("all", "my-command", kind="shell")
+        finally:
+            mm.close()
+
+    assert any("mesh send all shell my-command" == c for c in fake.commands), (
+        fake.commands
+    )
+
+
+def test_set_group_perms_asks_minimega_for_its_base():
+    """Without base_dir, a relative path is resolved against minimega's -base."""
+    with testing.FakeMinimega(hosts=["h1"]) as fake:
+        fake.ok(re.compile(r"shell chmod.*"))
+        with fake.connect() as mm:
+            assert mm.hosts.set_group_perms("subdir") is True
+        base = fake.base_dir
+    assert f"shell chmod g=u -R -- {base}/subdir" in fake.commands

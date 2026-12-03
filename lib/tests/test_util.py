@@ -234,6 +234,16 @@ def test_safe_extract_refuses_members_outside_the_destination(tmp_path, member):
     assert not (tmp_path / "outx").exists()
 
 
+def test_safe_extract_raises_even_when_the_tar_ignores_errors(tmp_path):
+    # errorlevel 0 makes tarfile skip a refused member without raising
+    tar = _tar(_member("../escape.txt"))
+    tar.errorlevel = 0
+    with pytest.raises(tarfile.TarError):
+        safe_extract(tar, tmp_path / "out")
+    assert tar.errorlevel == 0
+    assert not (tmp_path / "escape.txt").exists()
+
+
 def test_retry_backoff_is_bounded_by_base_delay_and_factor(clock):
     sleeps = clock.sleeps
     calls = {"n": 0}

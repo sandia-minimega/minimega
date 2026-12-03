@@ -6,7 +6,8 @@ Tests for connecting: minimega.connect() and the connection's own helpers
 (check_version, flags, base_dir, files_dir, errors_as_rows and the private
 _call the helper modules use).
 
-Source: FIREWHEEL: src/firewheel/tests/unit/lib/test_lib_minimega_api.py (rev d1625a7)
+Ported from FIREWHEEL's test_lib_minimega_api.py (revision d1625a7), in
+https://github.com/sandialabs/firewheel/tree/main/src/firewheel/tests/unit/lib/
 """
 
 import contextlib
@@ -265,7 +266,9 @@ def test_no_global_side_effects():
     code = ";".join(
         [
             "import sys",
-            f"sys.path.insert(0, {str(LIB)!r})",
+            # -I ignores PYTHONPATH and user site-packages; keep the parent's
+            # path, so the dependencies are found however they are installed.
+            f"sys.path[:0] = {[str(LIB), *sys.path]!r}",
             "import multiprocessing, logging",
             "before = multiprocessing.get_start_method(allow_none=True)",
             "import minimega",
@@ -273,6 +276,8 @@ def test_no_global_side_effects():
             "import minimega.hosts",
             "import minimega.responses",
             "import minimega.util",
+            "import minimega.cc",
+            "import minimega.files",
             "import minimega.testing",
             "import minimega.values",
             "after = multiprocessing.get_start_method(allow_none=True)",
@@ -591,6 +596,11 @@ def test_a_failed_args_reply_is_not_replaced_by_a_guess():
                 mm.base_dir()
 
 
+def test_the_args_docstring_points_to_the_parsed_flags():
+    doc = minimega.minimega.args.__doc__
+    assert "See also:" in doc and "mm.flags()" in doc
+
+
 def test_there_is_one_way_to_connect():
     # The helpers live on the connection; there is no separate client module.
     with pytest.raises(AttributeError):
@@ -611,7 +621,7 @@ def test_an_empty_namespace_name_is_refused():
 def test_cc_filtered_blocks_do_not_nest_in_one_namespace():
     with testing.FakeMinimega() as fake:
         fake.ok("cc filter a=1", "cc filter b=2", "clear cc filter")
-        with fake.connect() as mm:
+        with fake.connect(namespace="lab") as mm:
             with mm.cc_filtered("a=1"):
                 with pytest.raises(RuntimeError, match="do not nest"):
                     with mm.cc_filtered("b=2"):
@@ -621,18 +631,38 @@ def test_cc_filtered_blocks_do_not_nest_in_one_namespace():
                     pass
             with mm.cc_filtered("b=2"):  # closed blocks do not count
                 pass
-    sent = [c for c in fake.commands if "filter" in c]
+    sent = [(r.command, r.namespace) for r in fake.requests if "filter" in r.command]
     # the outer filter was never replaced or cleared by the refused block
     assert sent == [
+        ("cc filter a=1", "lab"),
+        ("cc filter b=2", "exp"),
+        ("clear cc filter", "exp"),
+        ("clear cc filter", "lab"),
+        ("cc filter b=2", "lab"),
+        ("clear cc filter", "lab"),
+    ]
+
+
+def test_a_cc_filtered_block_without_a_namespace_nests_with_no_other():
+    # Without a namespace, the filter is minimega's active namespace's, which
+    # may be the same one as the other block's.
+    with testing.FakeMinimega() as fake:
+        fake.ok("cc filter a=1", "cc filter b=2", "clear cc filter")
+        with fake.connect() as mm:
+            with mm.cc_filtered("a=1"):
+                with pytest.raises(RuntimeError, match="do not nest"):
+                    with mm.namespace("exp") as ns, ns.cc_filtered("b=2"):
+                        pass
+            with mm.namespace("exp") as ns, ns.cc_filtered("b=2"):
+                with pytest.raises(RuntimeError, match="do not nest"):
+                    with mm.cc_filtered("a=1"):
+                        pass
+    assert [r.command for r in fake.requests if "filter" in r.command] == [
         "cc filter a=1",
-        "cc filter b=2",
-        "clear cc filter",
         "clear cc filter",
         "cc filter b=2",
         "clear cc filter",
     ]
-    exp = [r.namespace for r in fake.requests if "filter" in r.command]
-    assert exp[1:3] == ["exp", "exp"]
 
 
 def test_an_interrupted_cc_filtered_cleanup_still_closes_the_block(monkeypatch):

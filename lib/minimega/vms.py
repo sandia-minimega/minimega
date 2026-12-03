@@ -4,10 +4,11 @@
 """
 VM information from ``vm info``.
 
-Two classes: :class:`VM` is one VM's record, and :class:`VMs` fetches them
-for a connection: ``VMs(mm).list()`` merges the answers from the hosts of
-the client's namespace, and ``VMs(mm).get(name)`` finds one. Values are the
-strings minimega prints; ``tags`` is parsed from its JSON column.
+Two classes: [`VM`][minimega.vms.VM] is one VM's record, and [`VMs`][minimega.vms.VMs],
+reached as [`mm.vms`][minimega.minimega.vms], fetches them for a connection:
+[`mm.vms.list()`][minimega.vms.VMs.list] merges the answers from the hosts of the
+client's namespace, and [`mm.vms.get(name)`][minimega.vms.VMs.get] finds one. Values are
+the strings minimega prints; ``tags`` is parsed from its JSON column.
 """
 
 import builtins
@@ -24,8 +25,8 @@ from . import _bindings, responses, values
 class VM(values.Record):
     """
     One VM from ``vm info``, validated: a malformed ``vm info`` row raises
-    :class:`pydantic.ValidationError`. ``raw`` holds every column as a string,
-    keyed by name.
+    [`pydantic.ValidationError`][pydantic_core.ValidationError]. ``raw`` holds every
+    column as a string, keyed by name.
 
     ``id`` and ``pid`` stay strings, as minimega prints them, because they are
     passed back to minimega and joined into paths. ``vnc_port`` and the
@@ -57,9 +58,9 @@ class VM(values.Record):
         data: dict[str, Any] | None = None,
     ) -> "VM":
         """
-        Build a :class:`VM` from one ``vm info`` row answered by ``host``. An
-        unreadable ``tags`` column gives ``{}`` with a warning; other bad
-        columns raise :class:`pydantic.ValidationError`.
+        Build a [`VM`][minimega.vms.VM] from one ``vm info`` row answered by ``host``.
+        An unreadable ``tags`` column gives ``{}`` with a warning; other bad columns
+        raise [`pydantic.ValidationError`][pydantic_core.ValidationError].
         """
         name = row.get("name", "")
         return cls(
@@ -86,10 +87,10 @@ class VM(values.Record):
 
         minimega keeps each VM's runtime files in ``<base_dir>/<id>``, where
         ``base_dir`` is minimega's ``-base`` (see
-        :meth:`minimega.minimega.base_dir`). When ``vm config virtio-ports`` is a
-        number, the ports are named ``virtio-serial0`` and up; QEMU guest
-        agent images usually use port 0. The socket exists only on the host
-        running the VM (:attr:`host`).
+        [`minimega.minimega.base_dir`][minimega.minimega.base_dir]). When ``vm config
+        virtio-ports`` is a number, the ports are named ``virtio-serial0`` and up; QEMU
+        guest agent images usually use port 0. The socket exists only on the host
+        running the VM (``host``).
 
         Raises:
             ValueError: the record has no ``id`` (``"0"`` is a valid one).
@@ -115,7 +116,7 @@ def _from_responses(
     resps: Iterable[_bindings.Response], namespace: str = ""
 ) -> list[VM]:
     """
-    Build :class:`VM` records from a ``vm info`` response list.
+    Build [`VM`][minimega.vms.VM] records from a ``vm info`` response list.
 
     Hosts that answered with an error are skipped. ``namespace`` is used when a
     VM's ``Data`` entry does not name one.
@@ -150,7 +151,7 @@ def _matches(
     row: Mapping[str, Any], filters: Mapping[str, tuple[str, Any]] | None
 ) -> bool:
     """
-    Whether ``row`` satisfies every filter (see :meth:`VMs.list`).
+    Whether ``row`` satisfies every filter (see [`VMs.list`][minimega.vms.VMs.list]).
 
     Raises:
         ValueError: an unsupported relation.
@@ -173,9 +174,10 @@ def _matches(
 
 class VMs:
     """
-    The VMs of one connection's namespace: ``VMs(mm)``. :meth:`list` and
-    :meth:`get` return :class:`VM` records merged from the namespace's
-    hosts, where the generated ``mm.vm_info()`` returns minimega's raw
+    The VMs of one connection's namespace; [`mm.vms`][minimega.minimega.vms] returns
+    one, or build it as ``VMs(mm)``. [`list`][minimega.vms.VMs.list] and
+    [`get`][minimega.vms.VMs.get] return [`VM`][minimega.vms.VM] records merged from the
+    namespace's hosts, where the generated ``mm.vm_info()`` returns minimega's raw
     per-host responses.
     """
 
@@ -196,10 +198,9 @@ class VMs:
         ``filters`` maps a ``vm info`` column to ``(relation, value)``, and a
         VM is kept when every column matches. The relations are ``=``,
         ``!=``, ``~`` (the column contains ``value``) and ``!~``. For example,
-        ``{"state": ("=", "RUNNING"), "tags": ("~", '"web"')}``. This is
-        FIREWHEEL's host filter. Columns are compared as the strings minimega
-        prints (:attr:`VM.raw`); for anything else, filter the records
-        yourself.
+        ``{"state": ("=", "RUNNING"), "tags": ("~", '"web"')}``. Columns are
+        compared as the strings minimega prints (``VM.raw``); for
+        anything else, filter the records yourself.
 
         Errors from individual hosts are logged and skipped. With ``summary``,
         ``vm info summary`` is used, which is faster and has fewer columns.
@@ -252,7 +253,7 @@ class VMs:
         """
         Return the VM called ``name``, or None. The match is exact: minimega
         keeps the case a VM was launched with. With ``summary``, the record
-        comes from ``vm info summary`` (see :meth:`list`).
+        comes from ``vm info summary`` (see [`list`][minimega.vms.VMs.list]).
         """
         for vm in self.list(summary=summary):
             if vm.name == name:

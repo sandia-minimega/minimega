@@ -4,7 +4,13 @@
 """
 Tests for minimega.vms.
 
-Source: FIREWHEEL: src/firewheel/tests/unit/lib/test_lib_minimega_api.py (rev d1625a7)
+Ported from FIREWHEEL's test_lib_minimega_api.py (revision d1625a7), in
+https://github.com/sandialabs/firewheel/tree/main/src/firewheel/tests/unit/lib/
+
+Some tests, each marked by a comment, are ported from sceptre-phenix-apps'
+test_utils.py (revision 2117be4), in src/python/phenix_apps/common/tests/ of
+https://github.com/sandialabs/sceptre-phenix-apps
+
 Covers: VMs.list (with filters), VMs.get, VM.virtio_serial_path, tag parsing.
 """
 
@@ -272,11 +278,11 @@ def test_list_keeps_the_vms_matching_every_filter():
     with testing.FakeMinimega(hosts=["h1"]) as fake:
         _two_vms(fake)
         with fake.connect() as mm:
-            running = vms.VMs(mm).list({"state": ("=", "running")})
-            web_stopped = vms.VMs(mm).list(
+            running = mm.vms.list({"state": ("=", "running")})
+            web_stopped = mm.vms.list(
                 {"state": ("=", "stopped"), "tags": ("~", '"web"')}
             )
-            everything = vms.VMs(mm).list()
+            everything = mm.vms.list()
     assert [vm.name for vm in running] == ["vm-a"]
     assert web_stopped == []
     assert [vm.name for vm in everything] == ["vm-a", "vm-b"]
@@ -287,9 +293,9 @@ def test_list_raises_on_an_unknown_relation_or_column():
         _two_vms(fake)
         with fake.connect() as mm:
             with pytest.raises(ValueError, match="unsupported filter relation"):
-                vms.VMs(mm).list({"state": (">", "x")})
+                mm.vms.list({"state": (">", "x")})
             with pytest.raises(KeyError):
-                vms.VMs(mm).list({"no_such_column": ("=", "x")})
+                mm.vms.list({"no_such_column": ("=", "x")})
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +326,7 @@ def test_virtio_serial_path_pathlib_base():
     assert p == Path("/base/1/virtio-serial0")
 
 
-# Ported from phenix-apps test_mm_vm_uuid_* (2117be4).
+# Ported from sceptre-phenix-apps' test_mm_vm_uuid_* (test_utils.py).
 @pytest.mark.parametrize(
     ("resps", "expected"),
     [
@@ -345,8 +351,11 @@ def test_get_finds_a_vm_by_exact_name(resps, expected):
     with testing.FakeMinimega(hosts=["h1", "h2"]) as fake:
         fake.on("vm info summary", resps)
         with fake.connect() as mm:
-            found = vms.VMs(mm).get("foo", summary=True)
-    assert (found.uuid or None if found else None) == expected
+            found = mm.vms.get("foo", summary=True)
+    if expected is None:
+        assert found is None
+    else:
+        assert found is not None and found.uuid == expected
 
 
 def test_vm_records_reject_a_malformed_row():
@@ -386,3 +395,27 @@ def test_a_filter_column_is_checked_against_the_header_with_no_vms():
             with pytest.raises(KeyError, match="nope"):
                 vms.VMs(mm).list({"nope": ("=", "x")})
             assert vms.VMs(mm).list({"state": ("=", "RUNNING")}) == []
+
+
+def test_virtio_serial_path_needs_an_id():
+    with pytest.raises(ValueError, match="no id"):
+        vms.VM.from_row({"name": "a"}).virtio_serial_path("/base")
+    assert vms.VM.from_row({"name": "a", "id": "0"}).virtio_serial_path("/b") == Path(
+        "/b/0/virtio-serial0"
+    )
+
+
+def test_vms_on_a_host_without_a_filter_column_are_left_out(caplog):
+    # an older minimega on h2 does not report "uuid"
+    with testing.FakeMinimega(hosts=["h1", "h2"]) as fake:
+        fake.on(
+            "vm info",
+            [
+                testing.resp("h1", ["name", "uuid"], [["a", "u-1"]]),
+                testing.resp("h2", ["name"], [["b"]]),
+            ],
+        )
+        with fake.connect() as mm, caplog.at_level("WARNING", logger="minimega.vms"):
+            found = vms.VMs(mm).list({"uuid": ("=", "u-1")})
+    assert [vm.name for vm in found] == ["a"]
+    assert any("leaving out VM b" in r.message for r in caplog.records)

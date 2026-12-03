@@ -4,20 +4,35 @@
 """
 Python API for minimega.
 
-``import minimega`` exposes the generated bindings: :func:`connect`, the
-:class:`minimega` client class with one method per minimega command,
-:class:`Error`, and the response helpers :func:`print_rows`, :func:`as_dict`
-and :func:`discard`.
+``import minimega`` exposes the generated bindings: [`connect`][minimega.connect], the
+[`minimega`][minimega.minimega] client class with one method per minimega command,
+[`Error`][minimega.Error], and the response helpers [`print_rows`][minimega.print_rows],
+[`as_dict`][minimega.as_dict] and [`discard`][minimega.discard].
 
-The hand-written modules beside the bindings are imported on first use, for
-example ``minimega.vms.vm_info(mm)`` or ``from minimega import hosts``:
+Start with the helpers on a connection: [`mm.vms`][minimega.minimega.vms],
+[`mm.hosts`][minimega.minimega.hosts] and [`mm.miniccc`][minimega.minimega.miniccc] (for
+example [`mm.vms.list()`][minimega.vms.VMs.list] or
+[`mm.miniccc.exec_wait("router", "hostname")`][minimega.cc.CC.exec_wait]) return records
+merged from every host and wait for results. The generated methods, such as
+``mm.vm_info()``, are the low-level layer: one raw command each.
 
-* :mod:`minimega.responses`: turn Header/Tabular responses into dicts.
-* :mod:`minimega.values`: convert table cells (numbers, Go lists, durations, JSON).
-* :mod:`minimega.vms`: ``vm info`` as :class:`minimega.vms.VM` records.
-* :mod:`minimega.hosts`: ``host`` and mesh information.
-* :mod:`minimega.testing`: a fake minimega server for tests.
-* :mod:`minimega.util`: retries, polling clocks, hashing and safe tar extraction.
+The helpers live in hand-written modules beside the bindings, imported on
+first use (``mm.vms`` is [`minimega.vms.VMs`][minimega.vms.VMs], ``mm.hosts``
+[`minimega.hosts.Hosts`][minimega.hosts.Hosts], ``mm.miniccc``
+[`minimega.cc.CC`][minimega.cc.CC]):
+
+* [`minimega.responses`][minimega.responses]: turn Header/Tabular responses into dicts.
+* [`minimega.values`][minimega.values]: convert table cells (numbers, Go lists,
+  durations, JSON).
+* [`minimega.vms`][minimega.vms]: ``vm info`` as [`minimega.vms.VM`][minimega.vms.VM]
+  records.
+* [`minimega.hosts`][minimega.hosts]: ``host`` and mesh information, and commands run on
+  the hosts.
+* [`minimega.cc`][minimega.cc]: miniccc clients, commands, responses and file transfer.
+* [`minimega.files`][minimega.files]: a local cache of the minimega file store.
+* [`minimega.testing`][minimega.testing]: a fake minimega server for tests.
+* [`minimega.util`][minimega.util]: retries, polling clocks, hashing and safe tar
+  extraction.
 
 The helpers log with `loguru <https://loguru.readthedocs.io>`_, disabled by
 default as loguru recommends for libraries; enable them with
@@ -50,6 +65,8 @@ _logger.disable(__name__)
 
 _SUBMODULES: _Final[frozenset[str]] = frozenset(
     {
+        "cc",
+        "files",
         "hosts",
         "responses",
         "testing",

@@ -62,7 +62,12 @@ import os
 import socket
 import threading
 import warnings
-from typing import Any, Callable, Final, Iterator, Literal, TypeAlias, TypedDict
+from typing import TYPE_CHECKING as _TYPE_CHECKING, Any, Callable, Final, Iterator, Literal, TypeAlias, TypedDict
+
+# The helper modules import these bindings, so they are imported lazily (see
+# the vms, hosts and miniccc properties) and only named here for type checkers.
+if _TYPE_CHECKING:
+    from . import cc as _cc, hosts as _hosts, vms as _vms
 
 
 # This is the revision of minimega these bindings were created for and the date
@@ -200,7 +205,7 @@ def discard(mm: 'minimega') -> None:
     try:
         for _ in mm.streamResponses():
             pass
-    except Exception as e:
+    except Error as e:
         if str(e) != 'no responses to stream from last command':
             raise
 
@@ -418,7 +423,7 @@ class minimega:
                             resp_error = self._first_response_error(resps)
                             if error is None:
                                 error = resp_error
-                except Exception:
+                except (Error, OSError):
                     if error is None:
                         raise
 
@@ -615,6 +620,43 @@ class minimega:
                 result.extend(more)
         return result
 
+    # The helper modules bound to this connection. The generated methods
+    # below send one raw command each and return its per-host responses;
+    # these return records and wait for results. Each is imported on first
+    # use, so a client that never touches them loads only these bindings.
+
+    @property
+    def vms(self) -> '_vms.VMs':
+        """
+        The VMs of this connection's namespace (minimega.vms.VMs):
+        mm.vms.list(filters) and mm.vms.get(name).
+        """
+        from . import vms
+
+        return vms.VMs(self)
+
+    @property
+    def hosts(self) -> '_hosts.Hosts':
+        """
+        The host helpers of minimega.hosts bound to this connection, for
+        example mm.hosts.list(), mm.hosts.get(name), mm.hosts.mesh_size(),
+        and mm.hosts.mesh_run(), mm.hosts.kill() and
+        mm.hosts.set_group_perms() to run commands on the hosts.
+        """
+        from . import hosts
+
+        return hosts.Hosts(self)
+
+    @property
+    def miniccc(self) -> '_cc.CC':
+        """
+        The command and control helpers of minimega.cc bound to this
+        connection, for example mm.miniccc.exec_wait(vm, cmd).
+        """
+        from . import cc
+
+        return cc.CC(self)
+
     @contextlib.contextmanager
     def cc_filtered(self, *filters: str) -> Iterator['minimega']:
         """
@@ -645,7 +687,9 @@ class minimega:
         namespace, and the inner block would replace and then clear the outer
         block's filter. A nested block for the same namespace raises
         RuntimeError before touching the filter; one for another namespace
-        is independent.
+        is independent. A connection without a namespace uses minimega's
+        active namespace, which may be any of them, so its blocks do not nest
+        with any other block.
         """
         filter_string = " ".join(filters)
         if filter_string.strip() == '':
@@ -657,11 +701,14 @@ class minimega:
         block_error: BaseException | None = None
         with self._cc_lock:
             scope = self._namespace
-            if scope in self._cc_scopes:
+            # None is minimega's active namespace, which may be any of them.
+            if scope in self._cc_scopes or (
+                self._cc_scopes and (scope is None or None in self._cc_scopes)
+            ):
                 raise RuntimeError(
                     'a cc_filtered block is already open for namespace '
-                    f'{scope or "(default)"}; blocks do not nest, because the '
-                    'inner one would clear the outer filter'
+                    f'{scope or "(active)"} or one it may be; blocks do not '
+                    'nest, because the inner one would clear the outer filter'
                 )
             self._cc_scopes.add(scope)
             try:
@@ -674,14 +721,16 @@ class minimega:
                 try:
                     try:
                         self._discard_pending_responses()
-                    except Exception as e:
+                    except (Error, OSError) as e:
                         cleanup_error = e
-
-                    try:
-                        self._clear_cc_filter_after_block()
-                    except Exception as e:
-                        if cleanup_error is None:
-                            cleanup_error = e
+                    finally:
+                        # cleared even when draining fails unexpectedly (a
+                        # bug), which then propagates as itself
+                        try:
+                            self._clear_cc_filter_after_block()
+                        except (Error, OSError) as e:
+                            if cleanup_error is None:
+                                cleanup_error = e
                 finally:
                     # even when the cleanup is interrupted (KeyboardInterrupt),
                     # so later blocks are not refused
@@ -744,7 +793,9 @@ class minimega:
         Variants:
 {{ range $i, $v := $cmd.Variants }}            {{ docstring $v.Pattern }}
 {{ end }}
-        {{ indent 8 (docstring $cmd.Help) }}
+        {{ indent 8 (docstring $cmd.Help) }}{{ if $cmd.SeeAlso }}
+
+        See also: {{ docstring $cmd.SeeAlso }}{{ end }}
         """
 
 {{ range $i, $v := $cmd.Variants }}        # {{ comment $v.Pattern }}

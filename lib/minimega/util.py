@@ -3,13 +3,16 @@
 # retains certain rights in this software.
 """
 Helpers used by the other modules and useful to their callers: the clock the
-polling loops use (:func:`monotonic`, :func:`sleep`, :class:`WaitLog`),
-:func:`retry`, :func:`sha1_file`, and tar extraction that refuses members
-outside the target directory (:func:`safe_extract`).
+polling loops use ([`monotonic`][minimega.util.monotonic],
+[`sleep`][minimega.util.sleep], [`WaitLog`][minimega.util.WaitLog]),
+[`retry`][minimega.util.retry], [`sha1_file`][minimega.util.sha1_file], and tar
+extraction that refuses members outside the target directory
+([`safe_extract`][minimega.util.safe_extract]).
 
-Every polling loop in this package reads the time with :func:`monotonic` and
-waits with :func:`sleep`, looked up on this module at each call, so a test can
-replace both (see :func:`minimega.testing.fake_time`).
+Every polling loop in this package reads the time with
+[`monotonic`][minimega.util.monotonic] and waits with [`sleep`][minimega.util.sleep],
+looked up on this module at each call, so a test can replace both (see
+[`minimega.testing.fake_time`][minimega.testing.fake_time]).
 """
 
 import functools
@@ -28,19 +31,20 @@ R = TypeVar("R")
 
 
 def monotonic() -> float:
-    """Return :func:`time.monotonic`; the clock every polling loop reads."""
+    """Return [`time.monotonic`][time.monotonic]; the clock every polling loop reads."""
     return time.monotonic()
 
 
 def sleep(seconds: float) -> None:
-    """Call :func:`time.sleep`; every polling loop waits with this."""
+    """Call [`time.sleep`][time.sleep]; every polling loop waits with this."""
     time.sleep(seconds)
 
 
 class WaitLog:
     """
-    Rate-limits a polling loop's "still waiting" message. :meth:`due` is true
-    at most once per interval, and the interval doubles up to ``max_interval``.
+    Rate-limits a polling loop's "still waiting" message.
+    [`due`][minimega.util.WaitLog.due] is true at most once per interval, and the
+    interval doubles up to ``max_interval``.
     """
 
     def __init__(self, interval: float = 10.0, max_interval: float = 320.0) -> None:
@@ -140,14 +144,22 @@ def safe_extract(tar: tarfile.TarFile, dest: str | Path) -> None:
     leading ``/`` is dropped); and drops unsafe permission bits.
 
     Members before an unsafe one are already extracted when it is refused.
+    An unsafe member raises even when ``tar.errorlevel`` is 0, which would
+    otherwise skip it silently; ``tar.errorlevel`` is restored afterwards.
 
     Raises:
-        tarfile.FilterError: a member is unsafe (a :class:`tarfile.TarError`).
+        tarfile.FilterError: a member is unsafe (a
+            [`tarfile.TarError`][tarfile.TarError]).
         RuntimeError: this Python has no extraction filters; they need 3.10.12,
             3.11.4, 3.12 or newer.
     """
-    if not hasattr(tarfile, "data_filter"):  # pragma: no cover - old patch releases
+    if not hasattr(tarfile, "data_filter"):
         raise RuntimeError(
             "safe tar extraction needs Python 3.10.12, 3.11.4, 3.12 or newer"
         )
-    tar.extractall(dest, filter="data")
+    errorlevel = tar.errorlevel
+    tar.errorlevel = max(errorlevel, 1)  # 0 would skip a refused member quietly
+    try:
+        tar.extractall(dest, filter="data")
+    finally:
+        tar.errorlevel = errorlevel
