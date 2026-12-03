@@ -141,6 +141,11 @@ sudo LIVE_PULL=0 tests/live/run.sh minimega:dev
 go vet -tags live ./tests/live/...
 ```
 
+`tests/live/python/` is a pytest group that smoke-tests the checkout's Python
+package, with bindings generated from the image's `minimega -cli`, against the
+same image (`LIVE_GROUP=python LIVE_PYTHON=<python with pytest, pydantic and
+loguru>`; it needs Go for `pyapigen`).
+
 Keep each group's `topology.mm` and `topology_test.go` in sync (for example
 `tests/live/core/topology.mm` and `tests/live/core/topology_test.go`), and
 extend the live tests when a change affects VM lifecycle, networking,
