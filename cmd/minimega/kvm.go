@@ -350,11 +350,11 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				continue
 			}
 
-			var (
-				config = strings.Fields(line)[3:]
-				match  = config[0]
-				repl   = config[1]
-			)
+			config := strings.Fields(line)[3:]
+			if len(config) < 2 {
+				return fmt.Errorf("malformed qemu-override line: %q", line)
+			}
+			match, repl := config[0], config[1]
 
 			vm.QemuOverride = append(vm.QemuOverride, qemuOverride{Match: match, Repl: repl})
 		}
