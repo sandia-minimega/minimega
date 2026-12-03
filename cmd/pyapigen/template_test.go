@@ -102,6 +102,7 @@ class Recorder(minimega.minimega):
         self.stream_error_response = ''
         self._raise_errors = True
         self._cc_lock = threading.RLock()
+        self._cc_scopes = set()
         self._quiet = threading.local()
         self._socket = FakeSocket()
         self._path = '/test/minimega'

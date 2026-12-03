@@ -98,10 +98,19 @@ def test_import_minimega_loads_only_the_bindings():
     assert out.strip() == "['minimega._bindings']"
 
 
+def test_submodules_load_lazily_as_attributes():
+    from minimega import vms
+
+    assert minimega.vms is vms
+    assert {"vms", "testing"} <= set(dir(minimega))
+    with pytest.raises(AttributeError):
+        minimega.not_a_module  # noqa: B018
+
+
 def test_hand_written_modules_use_only_declared_dependencies():
     allowed_prefixes = ("minimega", ".")
     # The standard library, plus lib/pyproject.toml's [project] dependencies.
-    stdlib = set(sys.stdlib_module_names)
+    stdlib = set(sys.stdlib_module_names) | {"loguru", "pydantic"}
     offenders = {}
     for path in (LIB / "minimega").glob("*.py"):
         if path.name == "_bindings.py":
