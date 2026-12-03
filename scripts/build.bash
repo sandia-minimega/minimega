@@ -58,7 +58,7 @@ echo
 "$SCRIPT_DIR/licenses.bash" || exit $?
 
 # Build Python bindings
-$ROOT_DIR/bin/pyapigen -out $ROOT_DIR/lib/minimega.py $ROOT_DIR/bin/minimega
+$ROOT_DIR/bin/pyapigen -out $ROOT_DIR/lib/minimega/_bindings.py $ROOT_DIR/bin/minimega
 
 # If python is installed, build a source distribution for the
 # minimega Python bindings.

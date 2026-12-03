@@ -56,8 +56,9 @@ behavior change makes it stale.
 - [`packages/`](packages/) contains maintained local module forks;
   [`web/`](web/) bundles Bootstrap, Font Awesome, Glyphicons, jQuery,
   DataTables, D3, grapher, mxGraph (`web/grapheditor/`), noVNC and xterm.js.
-- [`lib/`](lib/) contains Python package metadata; `lib/minimega.py` is
-  generated.
+- [`lib/`](lib/) contains the `minimega` Python package. Only
+  `lib/minimega/_bindings.py` is generated; the other modules in
+  `lib/minimega/` and the tests in `lib/tests/` are hand-written.
 
 Useful references are the
 [hosted documentation](https://sandia-minimega.github.io/minimega/), the
@@ -156,9 +157,12 @@ minirouter, or miniccc behavior.
 - Keep command registration, handlers, generated API Markdown, Python bindings,
   and external callers aligned when command syntax or output changes.
 - Do not directly edit `cmd/minimega/vmconfiger_cli.go`,
-  `internal/version/version.go`, generated API Markdown, or `lib/minimega.py`.
-  Regenerate API Markdown and Python bindings with `./scripts/doc.bash` after
-  building the documentation tools.
+  `internal/version/version.go`, generated API Markdown, or
+  `lib/minimega/_bindings.py`. Regenerate API Markdown and Python bindings with
+  `./scripts/doc.bash` after building the documentation tools, or only the
+  Python bindings with `./scripts/pybindings.bash`. In `lib/`, type-check with
+  `python -m mypy` (strict, including the bindings) and run the Python tests
+  with `python -m pytest`.
   Regenerate VM configuration handlers with:
 
   ```bash
