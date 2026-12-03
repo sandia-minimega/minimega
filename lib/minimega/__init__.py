@@ -8,11 +8,28 @@ Python API for minimega.
 :class:`minimega` client class with one method per minimega command,
 :class:`Error`, and the response helpers :func:`print_rows`, :func:`as_dict`
 and :func:`discard`.
+
+The hand-written modules beside the bindings are imported on first use, for
+example ``minimega.vms.vm_info(mm)`` or ``from minimega import hosts``:
+
+* :mod:`minimega.responses`: turn Header/Tabular responses into dicts.
+* :mod:`minimega.values`: convert table cells (numbers, Go lists, durations, JSON).
+* :mod:`minimega.client`: connect with a socket check, timeout and version check.
+* :mod:`minimega.vms`: ``vm info`` as :class:`minimega.vms.VM` records.
+* :mod:`minimega.hosts`: ``host`` and mesh information.
+* :mod:`minimega.testing`: a fake minimega server for tests.
+* :mod:`minimega.util`: retries, polling clocks, hashing and safe tar extraction.
+
+The helpers log with `loguru <https://loguru.readthedocs.io>`_, disabled by
+default as loguru recommends for libraries; enable them with
+``loguru.logger.enable("minimega")``.
 """
 
 import importlib as _importlib
 from types import ModuleType as _ModuleType
 from typing import Final as _Final
+
+from loguru import logger as _logger
 
 from ._bindings import *  # noqa: F401,F403
 from ._bindings import (  # noqa: F401
@@ -28,8 +45,21 @@ from ._bindings import (  # noqa: F401
     print_rows,
 )
 
-# The hand-written helper modules, imported on first use (see __getattr__).
-_SUBMODULES: _Final[frozenset[str]] = frozenset()
+# The helpers log with loguru, which libraries leave disabled: call
+# loguru.logger.enable("minimega") to see their messages.
+_logger.disable(__name__)
+
+_SUBMODULES: _Final[frozenset[str]] = frozenset(
+    {
+        "client",
+        "hosts",
+        "responses",
+        "testing",
+        "util",
+        "values",
+        "vms",
+    }
+)
 
 
 def __getattr__(name: str) -> _ModuleType:

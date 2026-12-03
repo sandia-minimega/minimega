@@ -162,7 +162,7 @@ minirouter, or miniccc behavior.
   `./scripts/doc.bash` after building the documentation tools, or only the
   Python bindings with `./scripts/pybindings.bash`. In `lib/`, type-check with
   `python -m mypy` (strict, including the bindings) and run the Python tests
-  with `python -m pytest`.
+  with `python -m pytest`; the package needs pydantic and loguru.
   Regenerate VM configuration handlers with:
 
   ```bash

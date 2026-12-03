@@ -11,6 +11,10 @@ authors = [
 description = "Python API for minimega"
 license = "GPL-3.0-only"
 requires-python = ">=3.10"
+dependencies = [
+  "loguru>=0.7",
+  "pydantic>=2.6",
+]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
@@ -86,3 +90,4 @@ version = {file = ["VERSION"]}
 python_version = "3.10"
 strict = true
 packages = ["minimega"]
+plugins = ["pydantic.mypy"]
