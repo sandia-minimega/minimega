@@ -12,7 +12,7 @@ description: An overview of the minimega command and control (cc) API, which run
 Command and control with minimega
 
 - First class feature in minimega via the `cc` API
-- Works on Windows, Linux, FreeBSD guests
+- Works on Windows and Linux guests
 - TCP or virtio-serial connection
 - Scales
 - File I/O
