@@ -124,7 +124,7 @@ namespace, so restart miniweb after minimega restarts. The Compose
   `MINIWEB_CONSOLE` have none; each maps to the same-named miniweb flag and is
   only passed when non-empty. `MINIWEB_CONSOLE=/console-attach.sh` enables the
   web console, which is an unauthenticated minimega command line unless
-  `MINIWEB_PASSWORDS` is also set. `MINIWEB_APPEND` adds raw miniweb flags. `MINIWEB_BASE` must match
+  `MINIWEB_PASSWORDS` is also set. The Compose file sets it. `MINIWEB_APPEND` adds raw miniweb flags. `MINIWEB_BASE` must match
   the minimega container's `MM_BASE`.
 - The Compose `miniweb` service is hardened for the reference deployment:
   `cap_drop: [ALL]`, `no-new-privileges`, `read_only: true`, and a tmpfs on
