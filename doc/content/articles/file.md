@@ -95,6 +95,10 @@ minimega$ file list
 minimega$
 ```
 
+`file delete` refuses a path that resolves to the file store root itself, such
+as `/`, `.` or `foo/..`. To delete everything in the file store, use a glob:
+`file delete *`.
+
 File transfers are always done by 'pulling' the file to the requesting node.
 There is no way to transfer a file to a remote node directly. In such cases,
 you will need to tell the remote node to pull the file using the `mesh` API.

@@ -45,7 +45,11 @@ Files can be deleted with the delete command:
 
 	file delete /foo
 
-If a directory is given, the directory will be recursively deleted.
+If a directory is given, the directory will be recursively deleted. Paths that
+resolve to the served directory itself, such as "/", "." or "foo/..", are
+rejected. To delete everything in the served directory, use a glob:
+
+	file delete *
 
 Files are transferred using the get command. When a get command is issued, the
 node will begin searching for a file matching the path and name within the mesh.

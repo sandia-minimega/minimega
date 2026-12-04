@@ -5,6 +5,7 @@
 package iomeshage
 
 import (
+	"errors"
 	"io"
 	"io/ioutil"
 	"os"
@@ -120,31 +121,25 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 	return res, nil
 }
 
-// Delete a file or directory on the local node. Supports Globs.
+// ErrDeleteRoot is returned by Delete when the path resolves to the base
+// directory itself.
+var ErrDeleteRoot = errors.New("refusing to delete the file store root")
+
+// Delete a file or directory on the local node. Supports Globs. Paths that
+// resolve to the base directory itself (such as "", ".", "/" or "x/..") are
+// rejected with ErrDeleteRoot.
 func (iom *IOMeshage) Delete(path string) error {
-	glob, err := filepath.Glob(iom.cleanPath(path))
+	path = iom.cleanPath(path)
+	if path == iom.base {
+		return ErrDeleteRoot
+	}
+
+	glob, err := filepath.Glob(path)
 	if err != nil {
 		return err
 	}
 
 	for _, f := range glob {
-		if f == iom.base {
-			// the user *probably* doesn't want to actually remove the iom.base
-			// directory since them they wouldn't be able to transfer any more
-			// files. Instead, remove all its contents.
-			log.Info("deleting iomeshage directory contents")
-			files, err := ioutil.ReadDir(f)
-			if err != nil {
-				return err
-			}
-
-			for _, file := range files {
-				if err := os.RemoveAll(filepath.Join(f, file.Name())); err != nil {
-					return err
-				}
-			}
-		}
-
 		if err := os.RemoveAll(f); err != nil {
 			return err
 		}
