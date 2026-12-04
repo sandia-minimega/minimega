@@ -100,6 +100,9 @@ type nsSender struct{}
 // nsCaptureSender sends the host-level final batches. Tests replace it.
 var nsCaptureSender nscapture.Sender = nsSender{}
 
+// nsHeadSender sends the acks and stops of the head captures. Tests replace it.
+var nsHeadSender nscapture.Sender = nsSender{}
+
 func (nsSender) Send(host string, body interface{}) error {
 	if host == hostname {
 		switch v := body.(type) {
@@ -351,6 +354,7 @@ type headCapture struct {
 	done    chan struct{}
 
 	stopOnce sync.Once
+	sends    sync.WaitGroup // the goroutines of spawn
 
 	mu      sync.Mutex
 	hosts   []string
@@ -497,10 +501,11 @@ func (c *headCapture) run() {
 				c.mu.Unlock()
 			} else if !ok && c.merger.Stale(b) {
 				// the stop to this member can be lost; the Unknown ack also stops it
-				go nsSender{}.Send(b.Host, nscapture.Control{
+				ctrl := nscapture.Control{
 					Op: nscapture.OpAck, Namespace: c.ns, Head: hostname, ID: c.id, Token: c.token, Gen: b.Gen,
 					Bridge: b.Bridge, Unknown: true,
-				})
+				}
+				c.spawn(func() { nsHeadSender.Send(b.Host, ctrl) })
 			}
 		case op := <-c.hostOps:
 			if op.add {
@@ -607,16 +612,16 @@ func (c *headCapture) sendAcks() {
 		return
 	}
 
-	go func() {
+	c.spawn(func() {
 		for key, a := range acks {
 			a.Window = window
 			a.HeadSend = time.Now().UnixNano()
 			host, _, _ := strings.Cut(key, "/")
-			if err := (nsSender{}).Send(host, a); err != nil {
+			if err := nsHeadSender.Send(host, a); err != nil {
 				log.Debug("namespace capture %v: ack to %v: %v", c.id, host, err)
 			}
 		}
-	}()
+	})
 }
 
 // sendStop sends OpStop to every host that accepted the start.
@@ -636,12 +641,28 @@ func (c *headCapture) sendStop() {
 // sendStopTo sends OpStop to the member of host with the start gen. It does
 // not wait.
 func (c *headCapture) sendStopTo(host string, gen uint64) {
-	go func() {
-		ctrl := nscapture.Control{Op: nscapture.OpStop, Namespace: c.ns, Head: hostname, ID: c.id, Token: c.token, Gen: gen}
-		if err := (nsSender{}).Send(host, ctrl); err != nil {
+	ctrl := nscapture.Control{Op: nscapture.OpStop, Namespace: c.ns, Head: hostname, ID: c.id, Token: c.token, Gen: gen}
+	c.spawn(func() {
+		if err := nsHeadSender.Send(host, ctrl); err != nil {
 			log.Warn("namespace capture %v: stop to %v: %v", c.id, host, err)
 		}
+	})
+}
+
+// spawn runs a send f in a goroutine that waitSends waits for. The capture
+// does not wait for it: a send is fire-and-forget.
+func (c *headCapture) spawn(f func()) {
+	c.sends.Add(1)
+	go func() {
+		defer c.sends.Done()
+		f()
 	}()
+}
+
+// waitSends waits for the sends of spawn. Tests call it after the capture
+// ended and left nsHeads, so that no send starts while it waits.
+func (c *headCapture) waitSends() {
+	c.sends.Wait()
 }
 
 func (c *headCapture) snapshot() {
