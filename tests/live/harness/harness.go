@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -270,46 +271,52 @@ func ccTry(filter, command string, want int, timeout time.Duration) (map[string]
 	if err := ccIssue(filter, command, prefix); err != nil {
 		return nil, -1, err
 	}
-	id, err := ccWait(prefix, command, want, timeout)
+	id, err := client.ccWait(func(r Row) bool { return r["prefix"] == prefix }, "prefix "+prefix, command, want, timeout)
 	if err != nil {
 		return nil, id, err
 	}
-	res, err := ccRead(id)
+	res, err := client.ccRead(id)
 	return res, id, err
 }
 
-// ccIssue sends a cc command under the given filter and prefix.
+// CCWithFilter returns the minimega command that sends the cc command (e.g.
+// `exec hostname`) to the clients that match filter, whatever cc filter is
+// set. The empty filter matches every client.
+func CCWithFilter(filter, command string) string {
+	if strings.TrimSpace(filter) == "" {
+		filter = "all"
+	}
+	return fmt.Sprintf("cc with-filter %v %v", minicli.Join([]string{filter}), command)
+}
+
+// ccIssue sends a cc command to the clients that match filter, under the
+// given prefix. The command names its filter (cc with-filter), so it does not
+// read or change the cc filter of the namespace or of a connection.
 func ccIssue(filter, command, prefix string) error {
-	cmds := []string{"clear cc filter", "cc prefix " + prefix, "cc " + command}
-	if filter != "" {
-		cmds = append(cmds[:1], append([]string{"cc filter " + filter}, cmds[1:]...)...)
+	_, err := client.run("cc prefix " + prefix)
+	if err == nil {
+		_, err = client.run(CCWithFilter(filter, command))
 	}
-	var err error
-	for _, c := range cmds {
-		if _, err = client.run(c); err != nil {
-			break
-		}
-	}
-	// always reset shared cc state before checking the error
+	// always reset the shared cc prefix before checking the error
 	client.run("clear cc prefix")
-	client.run("clear cc filter")
 	if err != nil {
 		return fmt.Errorf("cc %v: %w", command, err)
 	}
 	return nil
 }
 
-// ccWait waits until the cc command with the given prefix has want
-// responses and returns its ID (-1 if it never appeared).
-func ccWait(prefix, command string, want int, timeout time.Duration) (int, error) {
+// ccWait waits until the cc command that match selects has want responses
+// and returns its ID (-1 if it never appeared). what names the command in
+// errors.
+func (m *mm) ccWait(match func(Row) bool, what, command string, want int, timeout time.Duration) (int, error) {
 	id := -1
 	err := poll(timeout, 2*time.Second, func() error {
-		rows, err := client.table("cc commands")
+		rows, err := m.table("cc commands")
 		if err != nil {
 			return err
 		}
 		for _, r := range rows {
-			if r["prefix"] != prefix {
+			if !match(r) {
 				continue
 			}
 			id, _ = strconv.Atoi(r["id"])
@@ -318,7 +325,7 @@ func ccWait(prefix, command string, want int, timeout time.Duration) (int, error
 			}
 			return nil
 		}
-		return fmt.Errorf("cc command with prefix %v not found", prefix)
+		return fmt.Errorf("cc command with %v not found", what)
 	})
 	if err != nil {
 		return id, fmt.Errorf("after %v: %w", timeout, err)
@@ -326,9 +333,175 @@ func ccWait(prefix, command string, want int, timeout time.Duration) (int, error
 	return id, nil
 }
 
+// CCWait waits until the cc command with the given ID has want responses and
+// returns the per-VM results. Use it for commands that something other than
+// this package posted.
+func CCWait(t testing.TB, id, want int, timeout time.Duration) map[string]CCResult {
+	t.Helper()
+	res, err := client.ccWaitID(id, want, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func (m *mm) ccWaitID(id, want int, timeout time.Duration) (map[string]CCResult, error) {
+	sid := strconv.Itoa(id)
+	if _, err := m.ccWait(func(r Row) bool { return r["id"] == sid }, "ID "+sid, "ID "+sid, want, timeout); err != nil {
+		return nil, err
+	}
+	return m.ccRead(id)
+}
+
+// CCResults reads the responses that the cc command with the given ID has so
+// far, keyed by VM name.
+func CCResults(t testing.TB, id int) map[string]CCResult {
+	t.Helper()
+	res, err := client.ccRead(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// CCCommandFilter returns the filter that `cc commands` shows for the command
+// with the given ID, with its terms sorted (e.g. "name=host-a1 && role=server").
+// The filter that matches every client is "".
+func CCCommandFilter(t testing.TB, id int) string {
+	t.Helper()
+	sid := strconv.Itoa(id)
+	for _, r := range MustTable(t, "cc commands") {
+		if r["id"] == sid {
+			return sortFilter(r["filter"])
+		}
+	}
+	t.Fatalf("cc command %v not found", id)
+	return ""
+}
+
+// sortFilter sorts the terms of a filter as `cc commands` shows it: minimega
+// lists the tags of a filter in no fixed order.
+func sortFilter(s string) string {
+	terms := strings.Split(s, " && ")
+	sort.Strings(terms)
+	return strings.Join(terms, " && ")
+}
+
+// commandID returns the ID that minimega gave the cc command it posted for
+// resps.
+func commandID(resps minicli.Responses) (int, error) {
+	for _, r := range resps {
+		switch v := r.Data.(type) {
+		case float64:
+			if v == float64(int(v)) {
+				return int(v), nil
+			}
+		case int:
+			return v, nil
+		}
+	}
+	return -1, fmt.Errorf("no cc command ID in the response")
+}
+
+// Conn is one more connection to the minimega command socket. minimega keeps
+// a cc filter for each connection and namespace, so a test that sets one (`cc
+// filter`) uses a Conn of its own. Commands run in the test namespace.
+type Conn struct {
+	m *mm
+}
+
+// NewConn dials the minimega command socket. The connection is closed when
+// the test ends.
+func NewConn(t testing.TB) *Conn {
+	t.Helper()
+	m, err := dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Conn{m: m}
+	t.Cleanup(c.Close)
+	return c
+}
+
+// Close closes the connection. minimega then forgets its cc filter.
+func (c *Conn) Close() { c.m.conn.Close() }
+
+// Run runs a command in the test namespace on this connection.
+func (c *Conn) Run(cmd string) (minicli.Responses, error) { return c.m.run(cmd) }
+
+// MustRun runs a command on this connection and fails the test on error.
+func (c *Conn) MustRun(t testing.TB, cmd string) minicli.Responses {
+	t.Helper()
+	resps, err := c.m.run(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resps
+}
+
+// MustTable runs a command on this connection and returns its rows.
+func (c *Conn) MustTable(t testing.TB, cmd string) []Row {
+	t.Helper()
+	rows, err := c.m.table(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// CC posts a cc command (e.g. `exec hostname`) on this connection as given,
+// so that it uses the cc filter of the connection, and waits until `want`
+// clients have responded. It returns the per-VM results and the command ID.
+func (c *Conn) CC(t testing.TB, command string, want int, timeout time.Duration) (map[string]CCResult, int) {
+	t.Helper()
+	res, id, err := c.CCTry(command, want, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, id
+}
+
+// CCTry is CC without failing the test, for use from other goroutines.
+func (c *Conn) CCTry(command string, want int, timeout time.Duration) (map[string]CCResult, int, error) {
+	return c.ccPost("cc "+command, want, timeout)
+}
+
+// CCCommand is CC for a whole command that posts a cc command, such as
+// `ns run cc exec hostname`.
+func (c *Conn) CCCommand(t testing.TB, command string, want int, timeout time.Duration) (map[string]CCResult, int) {
+	t.Helper()
+	res, id, err := c.ccPost(command, want, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, id
+}
+
+// ccPost runs a command that posts a cc command and waits until `want`
+// clients have responded to the posted command.
+func (c *Conn) ccPost(command string, want int, timeout time.Duration) (map[string]CCResult, int, error) {
+	resps, err := c.m.run(command)
+	if err != nil {
+		return nil, -1, err
+	}
+	id, err := commandID(resps)
+	if err != nil {
+		return nil, -1, fmt.Errorf("%v: %w", command, err)
+	}
+	res, err := c.m.ccWaitID(id, want, timeout)
+	if err != nil {
+		return res, id, fmt.Errorf("%v: %w", command, err)
+	}
+	return res, id, nil
+}
+
+// SocketPath returns the path of the minimega command socket, for clients
+// other than this package (e.g. the Python binding).
+func SocketPath() string { return filepath.Join(mmBase, "minimega") }
+
 // ccRead reads the responses to a cc command, keyed by VM name.
-func ccRead(id int) (map[string]CCResult, error) {
-	rows, err := client.table("vm info")
+func (m *mm) ccRead(id int) (map[string]CCResult, error) {
+	rows, err := m.table("vm info")
 	if err != nil {
 		return nil, err
 	}

@@ -339,7 +339,7 @@ func TestCCRTunnelUsesNamespaceFilter(t *testing.T) {
 		return cliCC(ns, c, &minicli.Response{})
 	}
 
-	ns.ccFilter = &ron.Filter{OS: "plan9"}
+	ns.ccFilters.set("", mustCCFilter(t, "os=plan9"))
 	if err := rtunnel(freeTCPPort(t), "127.0.0.1", 80); err == nil || err.Error() != "no clients match filter: os=plan9" {
 		t.Fatalf("cc rtunnel with os=plan9 = %v, want no clients match filter", err)
 	}
@@ -373,7 +373,7 @@ func TestCCRTunnelUsesNamespaceFilter(t *testing.T) {
 		served <- err
 	}()
 
-	ns.ccFilter = &ron.Filter{OS: "linux"}
+	ns.ccFilters.set("", mustCCFilter(t, "os=linux"))
 	src := freeTCPPort(t)
 	if err := rtunnel(src, "127.0.0.1", dest.Addr().(*net.TCPAddr).Port); err != nil {
 		t.Fatalf("cc rtunnel with os=linux: %v", err)
@@ -505,7 +505,7 @@ func TestCCRTunnelList(t *testing.T) {
 		t.Fatalf("cc rtunnel without filter = %v, want an error for windows-client", err)
 	}
 
-	ns.ccFilter = &ron.Filter{OS: "linux"}
+	ns.ccFilters.set("", mustCCFilter(t, "os=linux"))
 	if _, err := run(fmt.Sprintf("cc rtunnel %d localhost 8080", lo)); err != nil {
 		t.Fatalf("cc rtunnel with os=linux: %v", err)
 	}

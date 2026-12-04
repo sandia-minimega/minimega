@@ -66,8 +66,23 @@ additional responses, consume them with `streamResponses()` or discard them with
 Create one connection per process. Do not pickle a connected client or share it
 across `multiprocessing` workers.
 
-Use `cc_filtered(...)` to scope command-and-control filters and automatically
-clear the filter on exit:
+Use `cc_with_filter(...)` to send command-and-control commands to specific
+clients. The filter is part of each command, so no other connection can change
+which clients the command reaches:
+
+```python
+with minimega.connect() as mm:
+    one = mm.cc_with_filter("uuid=abc")
+    one.cc_exec_once("pkill iperf3")
+```
+
+Each argument is exactly one `id=value` pair, which the bindings quote for
+minimega: `mm.cc_with_filter("os=linux", "note=two words")`. `cc_with_filter`
+needs a minimega that has `cc with-filter`; check with
+`mm.has_cc_with_filter()`. Use `cc_filtered(...)` to set the filter of the
+connection for a block of commands and automatically clear it on exit. The
+commands of connections that have no filter of their own use that filter too
+while it is set:
 
 ```python
 with minimega.connect() as mm:

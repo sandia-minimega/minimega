@@ -260,6 +260,9 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 			}
 		}
 
+		// The commands of the script belong to the session that reads it.
+		cmd.SetSession(c.Session)
+
 		forward(runCommands(cmd), respChan)
 
 		if namespace != "" {

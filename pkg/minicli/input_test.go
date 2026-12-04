@@ -39,3 +39,63 @@ func TestInputItemsString(t *testing.T) {
 		}
 	}
 }
+
+// TestFieldsJoin checks that Fields splits what Join wrote into the same
+// fields, and that Fields splits input as Compile does.
+func TestFieldsJoin(t *testing.T) {
+	tests := [][]string{
+		{},
+		{"one"},
+		{"os=linux", "ip=10.0.0.0/24"},
+		{"two words", "", "tab\there", "new\nline"},
+		{`say "hi"`, `it's`, `back\slash`, "#hash"},
+		{`os=linux "note=two words"`},
+	}
+
+	for _, want := range tests {
+		joined := Join(want)
+
+		got, err := Fields(joined)
+		if err != nil {
+			t.Fatalf("Fields(%q): %v", joined, err)
+		}
+
+		if len(got) != len(want) {
+			t.Fatalf("Fields(%q) = %q, want %q", joined, got, want)
+		}
+
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("Fields(%q)[%d] = %q, want %q", joined, i, got[i], want[i])
+			}
+		}
+	}
+
+	got, err := Fields(`a "b c" 'd' # comment`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{"a", "b c", "d"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf(`Fields = %q, want %q`, got, want)
+	}
+
+	if _, err := Fields(`"open`); err == nil {
+		t.Error("Fields with an open quote succeeded, want an error")
+	}
+}
+
+// TestSetSession checks that nested commands get the session, as they get
+// the namespace.
+func TestSetSession(t *testing.T) {
+	inner := &Command{}
+	outer := &Command{Subcommand: &Command{Subcommand: inner}}
+
+	outer.SetSession("socket-1")
+
+	for c := outer; c != nil; c = c.Subcommand {
+		if c.Session != "socket-1" {
+			t.Errorf("Session = %q, want socket-1", c.Session)
+		}
+	}
+}

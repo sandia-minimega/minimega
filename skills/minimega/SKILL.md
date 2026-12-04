@@ -197,6 +197,15 @@ See `doc/content/articles/vnc.md`.
   50); `.width 0`, piped output, `.csv true`, and `.json true` show all data.
 - Use `pkg/miniclient` for Go integrations instead of implementing the socket
   framing again.
+- To send a `cc` command to specific miniccc clients from a program, name the
+  filter in the command: `cc with-filter uuid=<uuid> exec <command>`, or
+  `mm.cc_with_filter("uuid=<uuid>")` in Python (one `id=value` pair for each
+  argument; the bindings quote them). `cc filter` is state: each command
+  socket connection has its own filter for each namespace, and a connection
+  that has not set or cleared one (each `minimega -e` command, for example)
+  uses the filter that was set most recently in the namespace. After `clear cc
+  filter` a connection reaches every client; `clear cc` makes it use the
+  shared filter again.
 - `lib/minimega.py` is not checked in; git ignores the file, and the file
   only exists after `scripts/build.bash` generates it with `pyapigen` from the
   built binary. Never edit it directly, and do not report it missing from a
