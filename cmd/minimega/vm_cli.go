@@ -59,7 +59,7 @@ Additional fields are available for KVM-based VMs:
 - disk          : disk image
 - kernel        : kernel image
 - initrd        : initrd image
-- save          : info about if the VM was saved
+- save          : state file that the VM starts from
 - pid           : pid of qemu process
 - serial        : number of serial ports
 - virtio-serial : number of virtio ports

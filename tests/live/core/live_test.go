@@ -735,6 +735,19 @@ func testCCSendRecv(t *testing.T) {
 		t.Errorf("guest read %q, want %q", out, payload)
 	}
 
+	dir := harness.Namespace + "/artifacts/"
+	for _, name := range []string{"send-a.txt", "send-b.txt"} {
+		p, _ := harness.Artifact(t, name)
+		if err := os.WriteFile(p, []byte(name+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	harness.CCRun(t, "name=host-c3", "send "+dir+"send-a.txt "+dir+"send-b.txt", 1, time.Minute)
+	out = harness.CCOK(t, "host-c3", "cat /tmp/miniccc/files/"+dir+"send-a.txt /tmp/miniccc/files/"+dir+"send-b.txt")
+	if out != "send-a.txt\nsend-b.txt\n" {
+		t.Errorf("guest read %q after one send of two files", out)
+	}
+
 	harness.CCOK(t, "host-c3", "echo from-guest-$(hostname) > /tmp/recv.txt")
 	_, id := harness.CCRun(t, "name=host-c3", "recv /tmp/recv.txt", 1, time.Minute)
 	uuid := harness.VMInfo(t)["host-c3"]["uuid"]

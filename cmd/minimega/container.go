@@ -777,6 +777,8 @@ func (vm *ContainerVM) Info(field string) (string, error) {
 		return marshal(vm.VolumePaths), nil
 	case "pid":
 		return strconv.Itoa(vm.Pid), nil
+	case "fifo":
+		return strconv.FormatUint(vm.Fifos, 10), nil
 	}
 
 	return vm.ContainerConfig.Info(field)

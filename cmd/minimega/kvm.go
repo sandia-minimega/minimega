@@ -555,6 +555,8 @@ func (vm *KvmVM) Info(field string) (string, error) {
 		return strconv.Itoa(vm.VNCPort), nil
 	case "pid":
 		return strconv.Itoa(vm.Pid), nil
+	case "save":
+		return vm.MigratePath, nil
 	}
 
 	return vm.KVMConfig.Info(field)
