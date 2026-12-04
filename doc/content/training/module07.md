@@ -55,7 +55,7 @@ To connect over TCP, provide the -parent flag with the host/ip of host running m
 miniccc -parent 10.0.0.1
 ```
 
-By default, miniccc will create the directory /tmp/miniccc to store state and files in. Files sent to the client will be stored in /tmp/miniccc/files. You can change this directory with the -base flag.
+By default, miniccc will create the directory /tmp/miniccc to store state and files in. Files sent to the client will be stored in /tmp/miniccc/files. You can change this directory with the -path flag.
 
 <a id="TOC_4."></a>
 
@@ -117,7 +117,7 @@ There are two things to note at this point:
 
 - Second, the response from the client isn't printed to screen.
 
-    -  Instead, responses are logged in a special directory structure in minimega's base path.
+    -  Instead, responses are logged in a special directory structure in the filepath directory of minimega.
     -  You can browse to the responses yourself, or use the `cc responses` command to view responses from clients.
 
 More on both of these API commands later.
@@ -202,9 +202,9 @@ Files will be transferred in the next heartbeat, and will appear in the files su
 
 ## File I/O - receiving
 
-Receiving files is just like sending files, except that you can specify any path on the client to receive files from.
+Receiving files is just like sending files, except that you can specify any absolute path on the client to receive files from.
 
-Globs (wildcards) work with receiving files too, so you can receive entire directories of files.
+Globs (wildcards) work with receiving files too, so you can receive all the files that a glob matches. A directory is not received.
 
 Clients will fetch the files from minimega before moving on to any other commands.
 

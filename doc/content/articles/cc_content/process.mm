@@ -1,4 +1,4 @@
-# send and receive files - including wildcards and directories
+# send and receive files - including wildcards (directories are not sent)
 cc send foo
 cc send my_whole_directory/*
 
