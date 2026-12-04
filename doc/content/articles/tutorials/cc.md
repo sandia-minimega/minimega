@@ -52,8 +52,9 @@ Commands issued with the cc API (including file I/O) are always executed
 file, execute that file, then receive the output from that file".
 
 Commands can also contain filters, which allow you to select which VMs execute
-that command. Filters are stacked, meaning you can apply filters such as
-"execute this command on windows VMs with an IP in the network 10.0.0.0/24."
+that command. A filter can have several keys, and a client must match all of
+them, such as "execute this command on windows VMs with an IP in the network
+10.0.0.0/24." A new `cc filter` command replaces the previous filter.
 
 <a id="TOC_2.1."></a>
 
@@ -67,6 +68,9 @@ minimega.
 ```bash
 miniccc -parent 10.0.0.1
 ```
+
+minimega accepts TCP clients only after you run `cc listen <port>`. Give the
+same port to miniccc with the `-port` flag, which is 9002 by default.
 
 To use virtio-serial, instead use the `-serial` flag, with the path to the
 virtio-serial file.
@@ -89,7 +93,7 @@ In Windows, the path is `\\.\Global\cc`.
 
 By default, miniccc will create the directory `/tmp/miniccc` to store state and
 files in. Files sent to the client will be stored in `/tmp/miniccc/files`. You
-can change this directory with the `-base` flag.
+can change this directory with the `-path` flag.
 
 <a id="TOC_3."></a>
 
@@ -186,9 +190,9 @@ There are two things to note at this point. First, commands don't go away until
 you delete them with `cc delete command`. This means that if you were to reset
 a VM or start new VMs, they would all see and execute this command. Second, the
 response from the client isn't printed to screen. Instead, responses are logged
-in a special directory structure in minimega's base path. You can browse to the
-responses yourself, or use the `cc responses` command to view responses from
-clients (more on that later).
+in a special directory structure in the filepath directory of minimega. You can
+browse to the responses yourself, or use the `cc responses` command to view
+responses from clients (more on that later).
 
 For now, we'll simply wait for the client to respond by checking `cc commands`,
 and then ask minimega to print the response.
@@ -311,7 +315,8 @@ minimega$ cc send somedirectory/*
 ```
 
 Files will appear in the `files` subdirectory in the client's base directory.
-By default, this is `/tmp/miniccc/files`.
+By default, this is `/tmp/miniccc/files`. A client that already has a file with
+the same name keeps that file and does not overwrite it.
 
 At this point we can both send and execute a file on the client. Let's execute
 the script we sent a moment ago:
@@ -335,8 +340,9 @@ After the client responds to the `cc exec` command, we can check the output.
 ### Receiving Files
 
 Receiving files is just like sending files, except that you can specify any
-path on the client to receive files from. Globs (wildcards) work with receiving
-files too, so you can receive entire directories of files.
+absolute path on the client to receive files from. Globs (wildcards) work with
+receiving files too, so you can receive all the files that a glob matches. A
+directory is not received.
 
 Let's modify our example above and send a bash script that creates a file,
 execute it, and then get that file back. We'll have our bash script create the
@@ -465,7 +471,9 @@ filter fields. You can set multiple filter arguments, such as restricting
 commands to only windows machines in a specific IP range.
 
 You can filter on any of UUID, hostname, architecture, OS, IP (including CIDR
-notation), and MAC address.
+notation), and MAC address. You can also filter on VM tags, for example
+`cc filter tag=foo:bar`, and on the columns of `vm info`, for example
+`cc filter name=server`.
 
 To clear the current filter, use `clear cc filter`.
 
@@ -478,8 +486,8 @@ The `cc` interface allows creating forward and reverse TCP tunnels over the
 the forward and reverse tunnel support in `ssh`. To create a forward tunnel,
 that is, a listening port on the minimega host that is tunneled to a
 destination host and port from the perspective of the client, use `cc tunnel`.
-When creating a forward tunnel the UUID of the client **must** be specified. The
-destination host can be `localhost` or any other host reachable from the
+When creating a forward tunnel the name or UUID of the VM **must** be specified.
+The destination host can be `localhost` or any other host reachable from the
 client.
 
 Similarly, a reverse tunnel, a listening port on the client tunneled to a host

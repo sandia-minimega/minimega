@@ -206,7 +206,7 @@ umount /mnt/kvm
 qemu-nbd --disconnect /dev/nbd0
 ```
 
-NOTE: By default, `miniccc` will create the directory `/tmp/miniccc` to store state and files in. Files sent to the client will be stored in `/tmp/miniccc/files`. You can change this directory with the `-base` flag.
+NOTE: By default, `miniccc` will create the directory `/tmp/miniccc` to store state and files in. Files sent to the client will be stored in `/tmp/miniccc/files`. You can change this directory with the `-path` flag.
 
 ## Launch VMs
 
@@ -288,7 +288,7 @@ In some cases, you may need to wrap a command in quotes or escape special charac
 $ cc commands
 ```
 
-There are two things to note at this point. First, commands don't go away until you delete them with `cc delete command`. This means that if you were to reset a VM or start new VMs, they would all see and execute this command. Second, the response from the client isn't printed to screen. Instead, responses are logged in a special directory structure in minimega's base path. You can browse to the responses yourself, or just use the `cc responses` command to view responses from clients, like this:
+There are two things to note at this point. First, commands don't go away until you delete them with `cc delete command`. This means that if you were to reset a VM or start new VMs, they would all see and execute this command. Second, the response from the client isn't printed to screen. Instead, responses are logged in a special directory structure in the filepath directory of minimega. You can browse to the responses yourself, or just use the `cc responses` command to view responses from clients, like this:
 
 ```
 $ cc responses all
@@ -403,16 +403,16 @@ or delete them all with
 $ cc delete command all
 ```
 
-You can also delete past responses from `<base>/miniccc_responses` with
+You can also delete past responses from `<filepath>/miniccc_responses` (`<filepath>/<namespace>/miniccc_responses` in a namespace other than the default) with
 
 ```
-$ cc delete responses 1
+$ cc delete response 1
 ```
 
 or delete them all with
 
 ```
-$ cc delete responses all
+$ cc delete response all
 ```
 
 ### Command Prefixes
@@ -509,7 +509,7 @@ cc responses 3
 
 #### Receiving Files
 
-Receiving files is just like sending files, except that you can specify any path on the client to receive files from. Globs (wildcards) work with receiving files too, so you can receive entire directories of files.
+Receiving files is just like sending files, except that you can specify any absolute path on the client to receive files from. Globs (wildcards) work with receiving files too, so you can receive all the files that a glob matches (a directory is not received).
 
 Let's modify our example above and send a bash script that creates a file, execute it, and then get that file back. We'll have our bash script create the file `/foo/bar.out`, and name it `bar.bash`:
 
