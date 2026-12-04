@@ -1148,6 +1148,25 @@ func testQoS(t *testing.T) {
 	if q := harness.VMInfo(t)["host-a2"]["qos"]; strings.Contains(q, "loss") {
 		t.Errorf("qos still set after clear: %q", q)
 	}
+
+	// a rate and a delay together use one netem qdisc
+	harness.MustRun(t, "qos add host-a2 0 rate 10 mbit")
+	harness.MustRun(t, "qos add host-a2 0 delay 250ms")
+	info := harness.VMInfo(t)["host-a2"]
+	if q := info["qos"]; !strings.Contains(q, "rate 10mbit") || !strings.Contains(q, "delay 250ms") {
+		t.Errorf("vm info qos with rate and delay = %q", q)
+	}
+	if rtt := avgRTT(t, "host-a4", target); rtt < 240 {
+		t.Errorf("rtt with 10mbit rate and 250ms delay = %.1fms", rtt)
+	}
+	taps := harness.List(info["tap"])
+	if len(taps) == 0 {
+		t.Fatalf("host-a2 has no taps: %q", info["tap"])
+	}
+	tc, err := harness.InContainer(t, "tc", "qdisc", "show", "dev", taps[0])
+	if err != nil || strings.Count(tc, "netem") != 1 || !strings.Contains(tc, "rate 10Mbit") || strings.Contains(tc, "tbf") {
+		t.Errorf("tc qdisc show dev %v: %v: %q", taps[0], err, tc)
+	}
 }
 
 func testCapturePcap(t *testing.T) {
