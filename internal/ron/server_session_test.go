@@ -92,19 +92,6 @@ func ccCalls(vm *ccFakeVM) []bool {
 	return append([]bool(nil), vm.calls...)
 }
 
-// waitFor fails the test when cond is not true within 5 seconds.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %v", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 // waitCCCalls waits until the SetCCActive calls of vm are want.
 func waitCCCalls(t *testing.T, vm *ccFakeVM, want ...bool) {
 	t.Helper()
@@ -613,6 +600,9 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 		t.Fatalf("handshake: %v", err)
 	}
 	startSession(t, s, c)
+
+	// the server drops files for a command that does not exist
+	addTestCommand(s, 4)
 
 	dir := filepath.Join(s.path, "ns", RESPONSE_PATH, "4", sessionUUID)
 
