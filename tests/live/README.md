@@ -57,6 +57,8 @@ tests/live/
                 artifact parsers) and their offline unit tests
   core/         the 23-VM test group: topology.mm, topology_test.go, live_test.go,
                 vnc_test.go
+  python/       the Python API smoke tests: topology.mm (3 VMs, no networks),
+                conftest.py, test_smoke.py
 ```
 
 Each test group is a sub-folder holding its `topology.mm` and the Go tests
@@ -144,6 +146,38 @@ phases (screenshots, QMP, serial, ...) still run.
 
 Out of scope: containers, Android, bare-metal VMs, and multi-node meshes.
 
+## Python API smoke tests (python group)
+
+`tests/live/python` checks the `minimega` Python package (`lib/`) against a
+real minimega. Its `topology.mm` launches three small KVM VMs without network
+interfaces; miniccc reaches minimega over the virtio-serial `cc` port. A group
+with a `conftest.py` is a pytest suite: `run.sh` copies the checkout's
+`lib/minimega`, generates its bindings with `pyapigen` from the image's
+`minimega -cli` command definitions (so they match the minimega under test,
+without running any Python from the image on the host), runs pytest with it,
+and tears the namespace down with `clear namespace`. The Live Tests workflow runs it after the core group, with
+the same image and guest.
+
+It exercises every hand-written module: `client` (version check, timeouts,
+paths from `args`), `hosts`, `vms` (tags, filters, `Data`, virtio-serial
+sockets), `cc` (`exec_wait` with stdout, stderr and exit codes, prefixes,
+`send_wait`, `stream_recv`, mounts, `kill_process`, `delete_file`), `files`
+(add, list, hash, QCOW2 backing files, tarballs), `cli` (`run`, `run_script`
+through `docker exec`, `set_group_perms`, `ns_kill`), and checks that the fake
+server in `minimega.testing` uses the headers and formats minimega really
+sends. The mount test skips when minimega runs in a container, because the
+host does not see mounts made in the container's mount namespace.
+
+```bash
+python3 -m venv /tmp/pysmoke && /tmp/pysmoke/bin/pip install pytest pydantic loguru
+sudo LIVE_PULL=0 LIVE_GROUP=python LIVE_PYTHON=/tmp/pysmoke/bin/python \
+  tests/live/run.sh minimega:dev
+```
+
+The tests only need a minimega socket, so they also run against a minimega
+started any other way, with `LIVE_MM_BASE`, `LIVE_MM_FILES` and
+`LIVE_NAMESPACE` set and the package on `PYTHONPATH` (see `conftest.py`).
+
 ## Running locally
 
 Needs Linux, root, Docker, `/dev/kvm`, the `openvswitch` kernel module, and Go.
@@ -195,6 +229,8 @@ slower.
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
+- A Python group is a `tests/live/<name>/` with a `topology.mm`, a
+  `conftest.py` and pytest tests; see `python/`.
 - Add a group by creating `tests/live/<name>/` with a `topology.mm` and
   `//go:build live` tests in `package <name>` that import
   `github.com/sandia-minimega/minimega/v2/tests/live/harness`. Call

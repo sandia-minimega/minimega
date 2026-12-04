@@ -104,3 +104,69 @@ jobs:
           sudo MINIMEGA_OVS_TEST=1 "$RUNNER_TEMP/bridge.test" -test.run '^TestOVSCapture$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ovs.log"
           # a skipped test, or no test that matches, also exits with 0
           grep -q '^--- PASS: TestOVSCapture ' "$RUNNER_TEMP/ovs.log"
+
+  python:
+    # The Python package needs the generated bindings, so build minimega and
+    # pyapigen first. The tests use minimega.testing.FakeMinimega, not a live
+    # minimega.
+    name: Run Python Tests (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libpcap-dev
+
+      - name: Setup Go
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Generate the Python bindings
+        run: ./scripts/pybindings.bash
+
+      - name: Run tests
+        working-directory: lib
+        run: |
+          # the package's dependencies, then the test and type-check tools
+          python -m pip install . pytest pytest-cov mypy
+          # check the annotations of the bindings and the hand-written modules
+          python -m mypy
+          # lib/pyproject.toml fails the run below 95% branch coverage of the
+          # hand-written modules.
+          python -m pytest -q --cov --cov-report=term --junitxml=python-junit.xml
+
+      - name: Report test results
+        if: ${{ !cancelled() && hashFiles('lib/python-junit.xml') != '' }}
+        uses: mikepenz/action-junit-report@v6.7.1
+        with:
+          report_paths: lib/python-junit.xml
+          check_name: Python tests (${{ matrix.python-version }})
+          annotate_only: true
+          detailed_summary: true
+          include_skipped: false
+          require_tests: true
+          fail_on_parse_error: true
+
+      - name: Build and install the wheel
+        run: |
+          python -m pip install build
+          python -m build lib
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install lib/dist/*.whl
+          cd /tmp
+          /tmp/wheel-venv/bin/python -c "import minimega, minimega.cc, minimega.files, minimega.testing; print(minimega.__version__)"
