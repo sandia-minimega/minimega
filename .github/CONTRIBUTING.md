@@ -122,7 +122,7 @@ We welcome suggestions for improvements! Please open an issue to discuss your id
     This commit introduces a new authentication system that allows users to log in using their email and password. It also includes validation for user input and error handling.
     ```
 
-4. **Push to Your Fork**: Push to your branch and ensure CI/CD workflows are passing.
+4. **Push to Your Fork**: Push to your branch. CI runs on the pull request that you open in the next step. To run a workflow before that, use **Run workflow** in the **Actions** tab of your fork.
 
     Example:
     ```bash

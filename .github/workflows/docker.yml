@@ -4,6 +4,8 @@ on:
   push:
   pull_request:
     branches: [master]
+    # closed: only to cancel this PR's runs (see concurrency); jobs skip it
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
@@ -89,6 +91,7 @@ jobs:
     # live test job.
     if: >-
       !cancelled() && needs.push-to-ghcr.result != 'failure' &&
+      github.event.action != 'closed' &&
       (github.event_name == 'pull_request' || github.ref == 'refs/heads/master')
     permissions:
       contents: read
