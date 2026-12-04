@@ -97,7 +97,8 @@ parameter on any request selects the namespace. A per-path password rule
 therefore cannot limit a user to one namespace.
 
 The miniweb Docker image's start script launches miniweb on `0.0.0.0:9001` with
-no password file. See [miniweb](miniweb.md) and [Running in Docker](docker.md).
+no password file. The Compose file in `docker/` also turns on the console. See
+[miniweb](miniweb.md) and [Running in Docker](docker.md#the-web-console).
 
 ## miniccc and the guest
 

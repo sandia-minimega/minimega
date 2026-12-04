@@ -146,8 +146,10 @@ minimega without miniweb, use `docker compose up -d minimega`.
 !!! warning "Open ports with no authentication"
     With the network of the host, the mesh port and the VNC and console ports
     of the VMs are open on every address of the host, with no authentication.
-    Read [Security considerations](security.md) before you use the Compose
-    file on a network that you do not control.
+    The Compose file also turns on the [web console](#the-web-console) of
+    miniweb, so anyone who can reach port 9001 of the host gets a full minimega
+    command line. Read [Security considerations](security.md) before you use the
+    Compose file on a network that you do not control.
 
 To use different images with Compose, set the `MINIMEGA_IMAGE` and
 `MINIWEB_IMAGE` environment variables, for example
@@ -333,10 +335,11 @@ carries the miniweb flags that have no variable.
 
 ### The web console
 
-The web console of miniweb is off by default. To turn it on, add
-`-e MINIWEB_CONSOLE=/console-attach.sh` to the `docker run` command of the
-miniweb container. The script runs `minimega -attach` with `MINIWEB_BASE` as the
-base directory.
+The web console of miniweb is off by default with `docker run`. To turn it on,
+add `-e MINIWEB_CONSOLE=/console-attach.sh` to the `docker run` command of the
+miniweb container. The Compose file turns the console on. To turn it off, remove
+`MINIWEB_CONSOLE` from the `miniweb` service. The script runs `minimega -attach`
+with `MINIWEB_BASE` as the base directory.
 
 !!! warning
     The console gives a full minimega command line, with `shell`, to anyone who
