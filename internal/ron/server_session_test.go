@@ -94,19 +94,6 @@ func ccCalls(vm *ccFakeVM) []bool {
 	return append([]bool(nil), vm.calls...)
 }
 
-// waitFor fails the test when cond is not true within 5 seconds.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %v", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 // waitCCCalls waits until the SetCCActive calls of vm are want.
 func waitCCCalls(t *testing.T, vm *ccFakeVM, want ...bool) {
 	t.Helper()
@@ -617,6 +604,9 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 	}
 	startSession(t, s, c)
 
+	// the server drops files for a command that does not exist
+	addTestCommand(s, 4)
+
 	dir := filepath.Join(s.path, "ns", RESPONSE_PATH, "4", sessionUUID)
 
 	t.Run("chunks", func(t *testing.T) {
@@ -994,13 +984,20 @@ func TestSameFile(t *testing.T) {
 		"same":       {f, 5, sum, true},
 		"size":       {f, 4, sum, false},
 		"hash":       {f, 5, "00", false},
-		"missing":    {filepath.Join(dir, "x"), 5, sum, false},
 		"directory":  {dir, fi.Size(), empty, false},
 		"empty hash": {f, 5, "", false},
 	} {
-		if got := sameFile(tc.path, tc.size, tc.hash); got != tc.want {
+		f, err := os.Open(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sameFile(f, tc.size, tc.hash); got != tc.want {
 			t.Errorf("%v: got %v", name, got)
 		}
+		if off, err := f.Seek(0, io.SeekCurrent); err != nil || off != 0 {
+			t.Errorf("%v: file is at offset %v, %v", name, off, err)
+		}
+		f.Close()
 	}
 }
 
