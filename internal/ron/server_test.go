@@ -690,3 +690,47 @@ func TestPipeReaderReopenedAfterClose(t *testing.T) {
 	default:
 	}
 }
+
+// A link that does not resolve must not pass the files folder check: its
+// target could appear between the check and the open. A missing name with no
+// link in it still passes, so SendFile can report it.
+func TestInFilesDirRejectsDanglingLinks(t *testing.T) {
+	outer := t.TempDir()
+	dir := filepath.Join(outer, "files")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "real"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"dangling":    filepath.Join(outer, "not-yet"),
+		"danglingdir": filepath.Join(outer, "no-dir-yet"),
+		"inlink":      "real",
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range map[string]bool{
+		"real":             true,
+		"inlink":           true,
+		"missing":          true,
+		"sub/missing":      true,
+		"dangling":         false,
+		"danglingdir/file": false,
+		"../outside":       false,
+	} {
+		if got := inFilesDir(dir, root, filepath.Join(dir, name)); got != want {
+			t.Errorf("inFilesDir(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
