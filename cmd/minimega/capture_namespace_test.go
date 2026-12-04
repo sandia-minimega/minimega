@@ -230,6 +230,12 @@ func TestNSCaptureInProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	hc.setState(nscapture.StateRunning, "")
+	t.Cleanup(func() {
+		hc.signalStop()
+		<-hc.done
+		nsHeads.remove(ns, hc.id)
+		hc.waitSends()
+	})
 
 	// a member with two bridges, registered as the fan-out would
 	m := &memberCapture{
@@ -354,6 +360,7 @@ func newTestHead(t *testing.T, ns string, id int, hosts []string) *headCapture {
 		endTestHead(hc, hosts...)
 		<-hc.done
 		nsHeads.remove(ns, id)
+		hc.waitSends()
 	})
 
 	return hc
@@ -1168,5 +1175,72 @@ func TestNSCaptureStaleMemberStops(t *testing.T) {
 	case <-m.done:
 	case <-time.After(5 * time.Second):
 		t.Error("the member of start 1 did not stop")
+	}
+}
+
+// blockSender holds each send until release is closed.
+type blockSender struct {
+	sent    chan string
+	release chan struct{}
+}
+
+func (s blockSender) Send(host string, _ interface{}) error {
+	s.sent <- host
+	<-s.release
+	return nil
+}
+
+// TestNSCaptureWaitSends checks that the stop of a head capture does not wait
+// for its sends, and that waitSends waits for them.
+func TestNSCaptureWaitSends(t *testing.T) {
+	sender := blockSender{sent: make(chan string, 16), release: make(chan struct{})}
+	old := nsHeadSender
+	nsHeadSender = sender
+	t.Cleanup(func() { nsHeadSender = old })
+
+	ns := "nscapture-sends"
+	hc := newTestHead(t, ns, 1, []string{"ghost"})
+
+	var once sync.Once
+	release := func() { once.Do(func() { close(sender.release) }) }
+	t.Cleanup(release)
+
+	// the stop of ns del-hosts, then the Unknown ack for a late batch
+	nsCaptureDelHosts(ns, []string{"ghost"})
+	hc.inbox <- &nscapture.Batch{Namespace: ns, Head: hostname, ID: hc.id, Token: hc.token, Host: "ghost", Bridge: "br_a",
+		Seq: 1}
+
+	for range 2 {
+		select {
+		case <-sender.sent:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the head did not send the stop and the Unknown ack")
+		}
+	}
+
+	hc.signalStop()
+	select {
+	case <-hc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stop waited for the sends")
+	}
+
+	waited := make(chan struct{})
+	go func() {
+		hc.waitSends()
+		close(waited)
+	}()
+
+	select {
+	case <-waited:
+		t.Error("waitSends returned while the sends run")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Error("waitSends did not return after the sends ended")
 	}
 }
