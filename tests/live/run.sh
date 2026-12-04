@@ -211,6 +211,8 @@ trap cleanup EXIT
 # -hashfiles (MM_APPEND) is on so the tests exercise file hashing.
 # The private cgroup namespace puts the cgroups of the containers where the
 # tests look for them, also when the Docker daemon defaults to the host one.
+# Port 9002 is for the "cc listen" that the tests start, so that a test can
+# connect as a cc client that is not miniccc. Only the test host can reach it.
 log "starting ${CONTAINER}"
 docker run -d \
     --name "${CONTAINER}" \
@@ -220,6 +222,7 @@ docker run -d \
     --cgroupns private \
     -p 9000:9000/udp \
     -p 9001:9001 \
+    -p 127.0.0.1:9002:9002 \
     -v /dev:/dev \
     -v /lib/modules:/lib/modules:ro \
     -v "${ARTIFACTS}/logs:/var/log/minimega" \
