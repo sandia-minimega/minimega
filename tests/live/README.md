@@ -158,6 +158,7 @@ phases (screenshots, QMP, serial, ...) still run.
 | VNC | the RFB handshake and a frame through miniweb and the VNC shim, `vnc record fb` decoded, keys typed on the `host-d3` console with QEMU extended key events, `vnc record kb` + `vnc play`, paste as keys, `vnc type`, `vnc inject` (key and `LoadFile`, with and without a playback), `vm kill` while recording and playing (entries stop, files close) |
 | File transfer | a second minimega node in its own network namespace joins the mesh: `vm launch` pulls the guest kernel and initrd over iomeshage, `mesh send <peer> file get` of a file that fits once but not twice arrives intact, and one larger than the disk fails with a no space error and leaves nothing behind |
 | Documentation | 14 chapter scripts of the training course (chapters 2 to 9 and 11 to 16) and two user guide examples (`quickstart.mm`, `capture/mirror.mm`), each run as written with `read`. A command that returns an error fails the test, and so does output that does not show what the chapter demonstrates |
+| Untrusted cc clients | a `cc rtunnel` from a guest to miniweb on the host; then a client that is not miniccc, connected through `cc listen` as a VM with no guest: files stay in the client's response folder, file requests stay in the files directory, a heartbeat with the UUID of another VM changes only the client's own VM, a tunnel request with no `cc rtunnel` is refused, and messages without a payload or with a bad UUID close the connection and do not stop minimega |
 | Teardown | `clear namespace` removes VMs, QEMU processes, and OVS ports; miniweb does not recreate the cleared namespace; the default namespace stays listed after `clear namespace minimega` |
 
 Out of scope: Android, bare-metal VMs, and multi-node meshes, except for the
@@ -354,6 +355,10 @@ go tool covdata percent -i=/tmp/live-cover
   adding it to the list in `TestLive` with the phases it needs. Use
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
+- To test what the cc server does with input that miniccc never sends, connect
+  with `harness.DialRonPeer` (see `core/cc_untrusted_test.go`). `run.sh`
+  publishes port 9002 of the container on `127.0.0.1` for this
+  (`LIVE_CC_ADDR`).
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
 - A group that needs more than the one container can add a `setup.sh`, which
   `run.sh` sources (with its variables and helpers) before loading
