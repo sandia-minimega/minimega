@@ -242,8 +242,10 @@ func (b Bridges) GetExisting(name string) (*Bridge, error) {
 	}
 
 	// a bridge that a failed destroy left is not managed any more
-	if br, ok := b.Lookup(name); (!ok || br.destroyed()) && !ovsBridgeExists(name) {
-		return nil, fmt.Errorf("bridge %q does not exist", name)
+	if br, ok := b.Lookup(name); !ok || br.destroyed() {
+		if exists, err := ovsBridgeExists(name); err != nil || !exists {
+			return nil, fmt.Errorf("bridge %q does not exist", name)
+		}
 	}
 
 	return b.Get(name)
