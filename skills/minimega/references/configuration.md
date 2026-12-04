@@ -110,8 +110,8 @@ shell characters.
   miniweb stays in the old network namespace, and the published port does not
   answer. Compose does this for its own restarts, but not after a crash.
 - `MINIWEB_CONSOLE=/console-attach.sh` turns on the web console: a full
-  minimega command line for anyone who can reach miniweb. Set
-  `MINIWEB_PASSWORDS` with it.
+  minimega command line for anyone who can reach miniweb. The Compose file sets
+  it. Set `MINIWEB_PASSWORDS` with it.
 - A command after the image name replaces the startup script of that image, so
   Open vSwitch and minimega, or miniweb, do not start.
 
