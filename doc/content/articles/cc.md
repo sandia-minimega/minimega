@@ -58,7 +58,7 @@ miniccc is a single static binary for Linux and Windows:
 | `-port <n>` | TCP port to connect to (default 9002). |
 | `-family tcp\|unix` | Dial family for `-parent` (default `tcp`). |
 | `-path <dir>` | Where miniccc keeps its state, received files and, on Linux, its PID file (default `/tmp/miniccc`). |
-| `-uuid <uuid>` | Override the UUID that the client reports. |
+| `-uuid <uuid>` | Override the UUID that the client reports. On the virtio-serial port, minimega accepts only the UUID of the VM. |
 | `-pipe <name>` | Attach standard input and output to a minimega named pipe, then exit (Linux only). |
 | `-tag <key> <value>` | Set a VM tag through a running miniccc, then exit (Linux only). |
 | `-level`, `-logfile`, `-v` | Logging, as for every minimega tool. |
@@ -177,6 +177,31 @@ recovery action that `miniccc.exe -install` sets then starts the new binary.
     The update kills every command that miniccc runs. This includes background
     processes from `cc background` and commands from `cc exec` that have not
     finished.
+
+### Client limits
+
+minimega does not trust the messages from a guest. These limits apply to each
+client:
+
+| Item | Limit |
+|---|---|
+| Size of a message | 16 MiB, or 256 KiB for the first message of a connection |
+| Size of a file that the guest sends | 1 GiB |
+| Responses and files in one hour | 4 GiB, and 65536 files and directories |
+| Open tunnel streams | 256 |
+| Open pipes | 64 |
+| Tags on the VM | 1024, with a total size of 1 MiB |
+
+minimega closes the connection of a client that does one of these:
+
+- It sends a message that is too large or is not valid.
+- It does not read a message in 15 seconds.
+- It does not send all of a message larger than 1 MiB in 30 seconds. minimega
+  reads at most two of these messages at the same time, for all clients.
+
+minimega refuses a file path from the guest that is absolute or goes out of its
+directory. It drops responses and files for a command that does not exist, for
+example a command that you deleted.
 
 ## Executing commands
 

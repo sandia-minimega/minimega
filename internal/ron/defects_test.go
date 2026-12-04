@@ -20,7 +20,7 @@ import (
 func TestFilesSendKeepsEveryArgument(t *testing.T) {
 	base := t.TempDir()
 
-	s := newTestServer(t, base, "ns")
+	s := newResponseDirServer(t, base, "ns")
 	defer s.Destroy()
 
 	for _, name := range []string{"a", "b", "c1", "c2"} {
@@ -46,7 +46,7 @@ func TestFilesSendKeepsEveryArgument(t *testing.T) {
 }
 
 func TestUnknownPrefixErrorNamesPrefix(t *testing.T) {
-	s := newTestServer(t, t.TempDir(), "ns")
+	s := newResponseDirServer(t, t.TempDir(), "ns")
 	defer s.Destroy()
 
 	want := "no such prefix: `nomatch`"
@@ -63,7 +63,7 @@ func TestUnknownPrefixErrorNamesPrefix(t *testing.T) {
 // Run with -race: the error for an unknown prefix must not read the server
 // while the goroutine that NewCommand starts uses it.
 func TestUnknownPrefixAfterNewCommand(t *testing.T) {
-	s := newTestServer(t, t.TempDir(), "ns")
+	s := newResponseDirServer(t, t.TempDir(), "ns")
 	defer s.Destroy()
 
 	s.NewCommand(&Command{Prefix: "known"})
@@ -107,7 +107,7 @@ func TestListenUnixAfterCloseUnixKeepsListener(t *testing.T) {
 
 	path := filepath.Join(dir, "cc")
 
-	s := newTestServer(t, dir, "ns")
+	s := newResponseDirServer(t, dir, "ns")
 	defer func() {
 		s.Destroy()
 		goleak.VerifyNone(t, ignore)

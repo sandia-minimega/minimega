@@ -122,7 +122,8 @@ Which side can reach the channel is what matters:
 Data flows upward too. Hostname, addresses, tags and command output come from
 the guest, and minimega stores and displays them unchanged. `cc filter` matches
 on them, so a guest that changes its hostname can change which commands it
-receives.
+receives. minimega limits what each client can send (see
+[Client limits](cc.md#client-limits)).
 
 `cc tunnel` opens a listener on the minimega host that reaches whatever the
 tunneling guest can reach. A working reverse tunnel can give guests a path to
