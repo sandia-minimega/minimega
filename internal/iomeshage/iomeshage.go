@@ -38,6 +38,9 @@ type IOMeshage struct {
 	head string // node to prioritize getting files from (if set)
 	hash bool   // file hashing enabled
 
+	// broadcast sends a body to all mesh nodes; tests replace it
+	broadcast func(body interface{}) ([]string, error)
+
 	// transferLock guards transfers
 	transferLock sync.RWMutex
 	transfers    map[string]*Transfer // current transfers
@@ -90,6 +93,7 @@ func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, e
 	r := &IOMeshage{
 		base:      base,
 		node:      node,
+		broadcast: node.Broadcast,
 		Messages:  make(chan *meshage.Message, 1024),
 		TIDs:      make(map[int64]chan *Message),
 		transfers: make(map[string]*Transfer),
@@ -120,7 +124,7 @@ func (iom *IOMeshage) info(file string) (*Files, error) {
 		TID:      TID,
 	}
 
-	recipients, err := iom.node.Broadcast(m)
+	recipients, err := iom.broadcast(m)
 	if err != nil {
 		return nil, err
 	}
@@ -154,12 +158,14 @@ func (iom *IOMeshage) info(file string) (*Files, error) {
 }
 
 // search the mesh for the file/glob/directory, returning a slice of string
-// matches. The search includes local matches.
-func (iom *IOMeshage) Info(file string) []string {
+// matches. The search includes local matches. Info returns no matches and an
+// error when the mesh search fails or times out. When only the local search
+// fails, Info returns the mesh matches and the local error.
+func (iom *IOMeshage) Info(file string) ([]string, error) {
 	var ret []string
 
 	// search locally
-	files, _ := iom.List(file, true)
+	files, localErr := iom.List(file, true)
 	for _, file := range files {
 		ret = append(ret, iom.Rel(file))
 	}
@@ -174,10 +180,9 @@ func (iom *IOMeshage) Info(file string) []string {
 		Filename: file,
 		TID:      TID,
 	}
-	recipients, err := iom.node.Broadcast(m)
+	recipients, err := iom.broadcast(m)
 	if err != nil {
-		log.Errorln(err)
-		return nil
+		return nil, err
 	}
 	if log.WillLog(log.DEBUG) {
 		log.Debug("sent info request to %v nodes", len(recipients))
@@ -204,12 +209,11 @@ func (iom *IOMeshage) Info(file string) []string {
 				}
 			}
 		case <-time.After(timeout):
-			log.Errorln(fmt.Errorf("timeout"))
-			return nil
+			return nil, fmt.Errorf("timeout")
 		}
 	}
 
-	return ret
+	return ret, localErr
 }
 
 // Retrieve a file from the shortest path node that has it. Get blocks until
@@ -547,7 +551,7 @@ func (iom *IOMeshage) whoHas(filename string, p int64) (string, error) {
 		Part:     p,
 	}
 
-	recipients, err := iom.node.Broadcast(m)
+	recipients, err := iom.broadcast(m)
 	if err != nil {
 		return "", err
 	}
