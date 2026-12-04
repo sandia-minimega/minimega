@@ -128,6 +128,10 @@ func TestLive(t *testing.T) {
 		p("VMNameRules", testVMNameRules, inv),
 		p("KillFlushRelaunch", testKillFlushRelaunch, cc),
 
+		// cc clients that are not miniccc
+		p("CCReverseTunnel", testCCReverseTunnel, cc),
+		p("CCUntrustedClient", testCCUntrustedClient, cc),
+
 		// tools shipped in the image
 		p("Passwordify", testPasswordify, cc),
 
