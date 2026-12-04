@@ -82,7 +82,7 @@ jobs:
   live-tests:
     name: Live tests
     needs: push-to-ghcr
-    # The 22-VM run is costly: test pull requests and master, not every branch
+    # The 23-VM run is costly: test pull requests and master, not every branch
     # push. A same-repo pull request gets both events, so this also runs once
     # per commit instead of twice.
     # push-to-ghcr is skipped for pull requests, which build the image in the

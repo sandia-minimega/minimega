@@ -36,9 +36,9 @@ behavior change makes it stale.
     `vncdrone`.
   - [`cmd/plumbing/`](cmd/plumbing/) contains support commands excluded from
     canonical build and test loops.
-- [`internal/`](internal/) contains private packages: `bridge`, `gonetflow`,
-  `iomeshage`, `meshage`, `miniplumber`, `minitunnel`, `nbd`, `nscapture`,
-  `pcapfile`, `present`, `qemu`, `qmp`, `recovery`, `ron`, `version`, `vlans`,
+- [`internal/`](internal/) contains private packages: `android`, `bridge`,
+  `gonetflow`, `iomeshage`, `meshage`, `miniplumber`, `minitunnel`, `nbd`,
+  `nscapture`, `pcapfile`, `qemu`, `qmp`, `recovery`, `ron`, `version`, `vlans`,
   `vmconfig`, and `vnc`.
 - [`pkg/`](pkg/) contains reusable packages: `minicli`, `miniclient`, `minilog`,
   `minipager`, and `ranges`.
@@ -127,11 +127,12 @@ fields, and never accept `.got` without reviewing it.
 ### Live integration tests
 
 [`tests/live/`](tests/live/) boots KVM topologies from a minimega Docker image
-and drives them over the command socket; CI runs it after the Docker workflow
-publishes an image. It needs root, Docker, `/dev/kvm`, and the `openvswitch`
-module. Each test group is a sub-folder (a `topology.mm` plus its `//go:build
+and drives them over the command socket. On `master`, CI runs it after the
+Docker workflow publishes an image. On a pull request, the live test job
+builds the image itself. It needs root, Docker, `/dev/kvm`, and the
+`openvswitch` module. Each test group is a sub-folder (a `topology.mm` plus its `//go:build
 live` Go tests); `tests/live/harness/` is the shared helper package, and
-`tests/live/core/` is the 22-VM group; the guest image is built by the
+`tests/live/core/` is the 23-VM group; the guest image is built by the
 image's own `vmbetter` from `tests/live/image/live.conf`. See
 [`tests/live/README.md`](tests/live/README.md).
 
