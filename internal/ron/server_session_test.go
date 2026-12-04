@@ -1,0 +1,916 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package ron
+
+import (
+	"bytes"
+	"encoding/gob"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const sessionUUID = "0b8a5a3e-6f2d-4c1b-9e7a-3d5f1c2b4a69"
+
+// sessionVM is a ron.VM with a namespace, tags, and info fields. It records
+// each SetCCActive and SetTag call.
+type sessionVM struct {
+	ccFakeVM
+
+	namespace string
+	info      map[string]string
+
+	tagMu sync.Mutex
+	tags  map[string]string
+	set   map[string]string
+}
+
+func newSessionVM(uuid string) *sessionVM {
+	return &sessionVM{
+		ccFakeVM: ccFakeVM{uuid: uuid},
+		info:     map[string]string{},
+		tags:     map[string]string{},
+		set:      map[string]string{},
+	}
+}
+
+func (vm *sessionVM) GetNamespace() string { return vm.namespace }
+
+func (vm *sessionVM) GetTags() map[string]string {
+	vm.tagMu.Lock()
+	defer vm.tagMu.Unlock()
+
+	res := map[string]string{}
+	for k, v := range vm.tags {
+		res[k] = v
+	}
+	return res
+}
+
+func (vm *sessionVM) SetTag(k, v string) {
+	vm.tagMu.Lock()
+	defer vm.tagMu.Unlock()
+
+	vm.set[k] = v
+}
+
+func (vm *sessionVM) Info(k string) (string, error) {
+	if v, ok := vm.info[k]; ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("invalid info field: %v", k)
+}
+
+// setTags returns the tags that the server set with SetTag.
+func (vm *sessionVM) setTags() map[string]string {
+	vm.tagMu.Lock()
+	defer vm.tagMu.Unlock()
+
+	res := map[string]string{}
+	for k, v := range vm.set {
+		res[k] = v
+	}
+	return res
+}
+
+// ccCalls returns a copy of the SetCCActive calls that vm recorded.
+func ccCalls(vm *ccFakeVM) []bool {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+
+	return append([]bool(nil), vm.calls...)
+}
+
+// waitFor fails the test when cond is not true within 5 seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %v", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// waitCCCalls waits until the SetCCActive calls of vm are want.
+func waitCCCalls(t *testing.T, vm *ccFakeVM, want ...bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for got := ccCalls(vm); !reflect.DeepEqual(got, want); got = ccCalls(vm) {
+		if time.Now().After(deadline) {
+			t.Fatalf("SetCCActive calls = %v, want %v", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// newSessionServer returns a server for tests that run client handlers. It has
+// a response handler but no client reaper. Cleanup closes the listeners and
+// stops the response handler.
+func newSessionServer(t *testing.T, vms ...VM) *Server {
+	t.Helper()
+
+	s := newCCTestServer(vms...)
+	s.path = t.TempDir()
+	s.conns = map[string]net.Conn{}
+	s.listeners = map[string]net.Listener{}
+	s.handlerDone = make(chan struct{})
+
+	go s.responseHandler()
+
+	t.Cleanup(func() {
+		s.listenersLock.Lock()
+		for _, ln := range s.listeners {
+			ln.Close()
+		}
+		s.listenersLock.Unlock()
+
+		waitFor(t, "the listeners to close", func() bool {
+			s.listenersLock.Lock()
+			defer s.listenersLock.Unlock()
+			return len(s.listeners) == 0
+		})
+
+		close(s.responses)
+		<-s.handlerDone
+	})
+
+	return s
+}
+
+// clientHello returns the first message that miniccc sends.
+func clientHello(uuid string) Message {
+	return Message{
+		Type:    MESSAGE_CLIENT,
+		UUID:    uuid,
+		Version: "v1",
+		Client:  &Client{UUID: uuid, Hostname: "guest"},
+	}
+}
+
+// cccPeer plays miniccc on one end of a connection.
+type cccPeer struct {
+	conn net.Conn
+	enc  *gob.Encoder
+
+	// hello is the handshake reply, set by handshakePipe
+	hello *Message
+
+	reply chan *Message // the handshake reply, closed when the peer stops
+	msgs  chan *Message // later messages except TUNNEL and HEARTBEAT
+	stop  chan struct{}
+	done  chan struct{}
+}
+
+// startPeer writes prefix, the magic bytes, and m to conn, reads the
+// handshake reply, and then reads messages until conn closes. Cleanup closes
+// conn and waits for the peer to stop.
+func startPeer(t *testing.T, conn net.Conn, prefix string, m Message) *cccPeer {
+	t.Helper()
+
+	p := &cccPeer{
+		conn:  conn,
+		enc:   gob.NewEncoder(conn),
+		reply: make(chan *Message, 1),
+		msgs:  make(chan *Message, 256),
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
+	}
+
+	t.Cleanup(func() {
+		conn.Close()
+		close(p.stop)
+		<-p.done
+	})
+
+	go func() {
+		defer close(p.done)
+		defer close(p.msgs)
+		defer close(p.reply)
+
+		if _, err := io.WriteString(conn, prefix+"RON"); err != nil {
+			return
+		}
+
+		var magic [3]byte
+		if _, err := io.ReadFull(conn, magic[:]); err != nil || string(magic[:]) != "RON" {
+			return
+		}
+
+		if err := p.enc.Encode(&m); err != nil {
+			return
+		}
+
+		dec := gob.NewDecoder(conn)
+
+		var r Message
+		if err := dec.Decode(&r); err != nil {
+			return
+		}
+		p.reply <- &r
+
+		for {
+			var m Message
+			if err := dec.Decode(&m); err != nil {
+				return
+			}
+			if m.Type == MESSAGE_TUNNEL || m.Type == MESSAGE_HEARTBEAT {
+				continue
+			}
+
+			select {
+			case p.msgs <- &m:
+			case <-p.stop:
+				return
+			}
+		}
+	}()
+
+	return p
+}
+
+// waitReply returns the handshake reply.
+func (p *cccPeer) waitReply(t *testing.T) *Message {
+	t.Helper()
+
+	select {
+	case m, ok := <-p.reply:
+		if !ok {
+			t.Fatal("peer got no handshake reply")
+		}
+		return m
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the handshake reply")
+	}
+
+	return nil
+}
+
+func (p *cccPeer) send(t *testing.T, m *Message) {
+	t.Helper()
+
+	if err := p.enc.Encode(m); err != nil {
+		t.Fatalf("send %v: %v", m.Type, err)
+	}
+}
+
+// next returns the next message from the server.
+func (p *cccPeer) next(t *testing.T) *Message {
+	t.Helper()
+
+	select {
+	case m, ok := <-p.msgs:
+		if !ok {
+			t.Fatal("connection closed")
+		}
+		return m
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a message")
+	}
+
+	return nil
+}
+
+// nextOf returns the next message of type typ, skipping other messages.
+func (p *cccPeer) nextOf(t *testing.T, typ Type) *Message {
+	t.Helper()
+
+	for {
+		if m := p.next(t); m.Type == typ {
+			return m
+		}
+	}
+}
+
+// noCommands fails the test if a command message arrives within d.
+func (p *cccPeer) noCommands(t *testing.T, d time.Duration) {
+	t.Helper()
+
+	timeout := time.After(d)
+	for {
+		select {
+		case m, ok := <-p.msgs:
+			if ok && m.Type == MESSAGE_COMMAND {
+				t.Fatalf("got commands %v, want none", commandIDs(m.Commands))
+			}
+		case <-timeout:
+			return
+		}
+	}
+}
+
+// recvFile reads file messages up to the last chunk of a file or a file error.
+func (p *cccPeer) recvFile(t *testing.T) []*Message {
+	t.Helper()
+
+	var res []*Message
+	for {
+		m := p.nextOf(t, MESSAGE_FILE)
+		res = append(res, m)
+		if m.Error != "" || m.File.EOF {
+			return res
+		}
+	}
+}
+
+func commandIDs(cmds map[int]*Command) []int {
+	var ids []int
+	for id := range cmds {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// handshakePipe runs s.handshake with expectedUUID against a peer that writes
+// prefix, the magic bytes, and m. The handshake fails when it does not complete
+// in 5 seconds. When the handshake succeeds, it waits for the reply and removes
+// the client on cleanup.
+func handshakePipe(t *testing.T, s *Server, prefix string, m Message, expectedUUID string) (*client, *cccPeer, error) {
+	t.Helper()
+
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { serverConn.Close() })
+
+	p := startPeer(t, clientConn, prefix, m)
+
+	if err := serverConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := s.handshake(serverConn, expectedUUID)
+	if err != nil {
+		serverConn.Close()
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			err = fmt.Errorf("handshake did not complete in 5s: %w", err)
+		}
+		return nil, p, err
+	}
+	t.Cleanup(func() { s.removeClient(c) })
+
+	if err := serverConn.SetDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	p.hello = p.waitReply(t)
+
+	return c, p, nil
+}
+
+// startSession runs clientHandler for c. Cleanup closes the connection and
+// waits for the handler to return.
+func startSession(t *testing.T, s *Server, c *client) <-chan struct{} {
+	t.Helper()
+
+	done := startClientHandler(s, c)
+	t.Cleanup(func() {
+		c.conn.Close()
+		waitHandler(t, done)
+	})
+
+	return done
+}
+
+func mustReadFile(t *testing.T, path string) string {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestHandshakeSkipsBytesBeforeMagic(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newCCTestServer(vm)
+
+	_, p, err := handshakePipe(t, s, "\x00noiseRO", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	if p.hello.Type != MESSAGE_CLIENT || p.hello.Client == nil || p.hello.Client.UUID != sessionUUID {
+		t.Fatalf("handshake reply = %+v, want a CLIENT message for %v", p.hello, sessionUUID)
+	}
+	if !s.HasClient(sessionUUID) {
+		t.Fatal("client was not added")
+	}
+	vm.wantCalls(t, true)
+}
+
+func TestHandshakeRejectsClientWithoutVersion(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newCCTestServer(vm)
+
+	m := clientHello(sessionUUID)
+	m.Version = ""
+
+	_, _, err := handshakePipe(t, s, "", m, "")
+	if !errors.Is(err, errClientTooOld) {
+		t.Fatalf("handshake error = %v, want errClientTooOld", err)
+	}
+	if s.HasClient(sessionUUID) {
+		t.Fatal("old client was added")
+	}
+	vm.wantCalls(t)
+}
+
+func TestHandshakeRejectsDuplicateUUID(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newCCTestServer(vm)
+
+	first, _, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("first handshake: %v", err)
+	}
+
+	if _, _, err := handshakePipe(t, s, "", clientHello(sessionUUID), ""); err == nil {
+		t.Fatal("second handshake with the same UUID succeeded")
+	}
+
+	s.clientLock.Lock()
+	got := s.clients[sessionUUID]
+	s.clientLock.Unlock()
+	if got != first {
+		t.Fatal("second handshake replaced the first client")
+	}
+	vm.wantCalls(t, true)
+}
+
+func TestHandshakeUnregisteredVM(t *testing.T) {
+	t.Run("UseVMs", func(t *testing.T) {
+		s := newCCTestServer()
+
+		_, _, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+		if err == nil || !strings.Contains(err.Error(), "unregistered client") {
+			t.Fatalf("handshake error = %v, want unregistered client", err)
+		}
+		if s.HasClient(sessionUUID) {
+			t.Fatal("unregistered client was added")
+		}
+	})
+
+	t.Run("no VMs", func(t *testing.T) {
+		s := newCCTestServer()
+		s.UseVMs = false
+
+		if _, _, err := handshakePipe(t, s, "", clientHello(sessionUUID), ""); err != nil {
+			t.Fatalf("handshake: %v", err)
+		}
+		if !s.HasClient(sessionUUID) {
+			t.Fatal("client was not added")
+		}
+	})
+}
+
+func TestHandshakeSetsNamespace(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	vm.namespace = "exp1"
+	s := newCCTestServer(vm)
+
+	c, _, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if c.Namespace != "exp1" {
+		t.Fatalf("client namespace = %q, want exp1", c.Namespace)
+	}
+}
+
+func TestHandshakeBindsExpectedUUID(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newCCTestServer(vm)
+
+	m := Message{Type: MESSAGE_CLIENT, Version: "v1", Client: &Client{Hostname: "guest"}}
+
+	c, p, err := handshakePipe(t, s, "", m, sessionUUID)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if c.UUID != sessionUUID {
+		t.Fatalf("client UUID = %q, want %v", c.UUID, sessionUUID)
+	}
+	if p.hello.UUID != sessionUUID || p.hello.Client.UUID != sessionUUID {
+		t.Fatalf("handshake reply UUIDs = %q, %q; want %v", p.hello.UUID, p.hello.Client.UUID, sessionUUID)
+	}
+	if !s.HasClient(sessionUUID) {
+		t.Fatal("client was not added")
+	}
+	vm.wantCalls(t, true)
+}
+
+func TestClientHandlerRecordsHeartbeat(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+	s.subpath = "ns"
+	s.commands[1] = &Command{ID: 1, Command: []string{"hostname"}}
+	s.commandCounter = 1
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+	expire(s, c)
+
+	p.send(t, &Message{
+		Type:    MESSAGE_CLIENT,
+		UUID:    sessionUUID,
+		Version: "v1",
+		Client: &Client{
+			UUID:     sessionUUID,
+			Hostname: "renamed",
+			IPs:      []string{"10.0.0.5"},
+			Tags:     map[string]string{"role": "web"},
+			Responses: []*Response{
+				{ID: 1, Stdout: "out\n", Stderr: "err\n", ExitCode: 3, RecordExitCode: true},
+			},
+		},
+	})
+
+	waitFor(t, "the check-in of command 1", func() bool {
+		return slices.Contains(s.GetCommand(1).CheckedIn, sessionUUID)
+	})
+
+	dir := filepath.Join(s.path, "ns", RESPONSE_PATH, "1", sessionUUID)
+	for name, want := range map[string]string{"stdout": "out\n", "stderr": "err\n", "exitcode": "3"} {
+		if got := mustReadFile(t, filepath.Join(dir, name)); got != want {
+			t.Errorf("%v = %q, want %q", name, got, want)
+		}
+	}
+
+	got := s.GetClients()[sessionUUID]
+	if got == nil || got.Hostname != "renamed" || !reflect.DeepEqual(got.IPs, []string{"10.0.0.5"}) {
+		t.Errorf("client after heartbeat = %+v, want hostname renamed and IP 10.0.0.5", got)
+	}
+
+	if tags := vm.setTags(); !reflect.DeepEqual(tags, map[string]string{"role": "web"}) {
+		t.Errorf("VM tags = %v, want role=web", tags)
+	}
+
+	s.reapClients()
+	if !s.HasClient(sessionUUID) {
+		t.Fatal("reaper removed a client that sent a heartbeat")
+	}
+}
+
+func TestClientHandlerSkipsEmptyResponseFiles(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+	s.commands[1] = &Command{ID: 1, Command: []string{"true"}}
+	s.commandCounter = 1
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	p.send(t, &Message{
+		Type:    MESSAGE_CLIENT,
+		UUID:    sessionUUID,
+		Version: "v1",
+		Client: &Client{
+			UUID:      sessionUUID,
+			Responses: []*Response{{ID: 1, Stderr: "err", ExitCode: 1}},
+		},
+	})
+
+	waitFor(t, "the check-in of command 1", func() bool {
+		return slices.Contains(s.GetCommand(1).CheckedIn, sessionUUID)
+	})
+
+	dir := filepath.Join(s.responsePath(nil), "1", sessionUUID)
+	if got := mustReadFile(t, filepath.Join(dir, "stderr")); got != "err" {
+		t.Errorf("stderr = %q, want err", got)
+	}
+	mustNotExist(t, filepath.Join(dir, "stdout"))
+	mustNotExist(t, filepath.Join(dir, "exitcode"))
+}
+
+func TestClientHandlerReceivesFiles(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+	s.subpath = "ns"
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	dir := filepath.Join(s.path, "ns", RESPONSE_PATH, "4", sessionUUID)
+
+	t.Run("chunks", func(t *testing.T) {
+		path := filepath.Join(dir, "tmp", "out.bin")
+
+		var offset int64
+		for i, part := range []string{"first-", "middle-", "last"} {
+			p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{
+				ID: 4, Name: "tmp/out.bin", Perm: 0o700, Data: []byte(part), Offset: offset, EOF: i == 2,
+			}})
+			offset += int64(len(part))
+
+			if i == 0 {
+				waitFor(t, path+".partial", func() bool {
+					data, err := os.ReadFile(path + ".partial")
+					return err == nil && string(data) == "first-"
+				})
+				mustNotExist(t, path)
+			}
+		}
+
+		waitFor(t, path, func() bool {
+			data, err := os.ReadFile(path)
+			return err == nil && string(data) == "first-middle-last"
+		})
+		mustNotExist(t, path+".partial")
+		mustHaveMode(t, path, 0o700)
+	})
+
+	t.Run("one chunk", func(t *testing.T) {
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{
+			ID: 4, Name: "single.txt", Perm: 0o700, Data: []byte("whole"), EOF: true,
+		}})
+
+		path := filepath.Join(dir, "single.txt")
+		waitFor(t, path, func() bool {
+			data, err := os.ReadFile(path)
+			return err == nil && string(data) == "whole"
+		})
+		mustNotExist(t, path+".partial")
+		mustHaveMode(t, path, 0o700)
+	})
+}
+
+func mustHaveMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != want {
+		t.Errorf("%v mode = %v, want %v", path, got, want)
+	}
+}
+
+func TestClientHandlerServesFileRequests(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+	s.subpath = "ns"
+
+	big := bytes.Repeat([]byte("0123456789"), (2*PART_SIZE+100)/10)
+	writeStaged(t, filepath.Join(s.path, "ns"), "both.txt", "from subpath")
+	writeStaged(t, s.path, "both.txt", "from base")
+	writeStaged(t, s.path, "base.txt", "base only")
+	writeStaged(t, s.path, "big.bin", string(big))
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	request := func(name string) []*Message {
+		t.Helper()
+
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{Name: name}})
+		return p.recvFile(t)
+	}
+
+	// join checks the name, offset, and EOF of each chunk and returns the data.
+	join := func(name string, chunks []*Message) []byte {
+		t.Helper()
+
+		var data []byte
+		for i, m := range chunks {
+			if m.Error != "" || m.File.Name != name {
+				t.Fatalf("%v chunk %d: name %v, error %q", name, i, m.File.Name, m.Error)
+			}
+			if m.File.Offset != int64(len(data)) {
+				t.Errorf("%v chunk %d: offset %d, want %d", name, i, m.File.Offset, len(data))
+			}
+			if m.File.EOF != (i == len(chunks)-1) {
+				t.Errorf("%v chunk %d of %d: EOF = %v", name, i, len(chunks), m.File.EOF)
+			}
+			data = append(data, m.File.Data...)
+		}
+		return data
+	}
+
+	for name, want := range map[string]string{"both.txt": "from subpath", "base.txt": "base only"} {
+		if got := join(name, request(name)); string(got) != want {
+			t.Errorf("request %v = %q, want %q", name, got, want)
+		}
+	}
+
+	got := request("missing.txt")
+	if len(got) != 1 || got[0].Error == "" || got[0].File.Name != "missing.txt" {
+		t.Fatalf("request for a missing file = %+v with error %q, want a file error", got[0].File, got[0].Error)
+	}
+
+	got = request("big.bin")
+	if n := len(got); n < 3 {
+		t.Fatalf("big file arrived in %d chunks, want more than two", n)
+	}
+	if data := join("big.bin", got); !bytes.Equal(data, big) {
+		t.Fatalf("big file has %d bytes after the join, want %d equal bytes", len(data), len(big))
+	}
+}
+
+func TestClientHandlerEndsOnUnknownMessageType(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	done := startSession(t, s, c)
+
+	p.send(t, &Message{Type: Type(99), UUID: sessionUUID})
+	waitHandler(t, done)
+
+	if s.HasClient(sessionUUID) {
+		t.Fatal("client is still in the client list")
+	}
+	vm.wantCalls(t, true, false)
+}
+
+func TestClientHandlerIgnoresCommandMessages(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+	writeStaged(t, s.path, "base.txt", "base only")
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	p.send(t, &Message{
+		Type:     MESSAGE_COMMAND,
+		UUID:     sessionUUID,
+		Commands: map[int]*Command{1: {ID: 1, Command: []string{"hostname"}}},
+	})
+
+	p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{Name: "base.txt"}})
+	if got := p.recvFile(t); string(got[0].File.Data) != "base only" {
+		t.Fatalf("file after a client command message = %q, want base only", got[0].File.Data)
+	}
+
+	if !s.HasClient(sessionUUID) {
+		t.Fatal("client was removed after it sent a command message")
+	}
+	if cmds := s.GetCommands(); len(cmds) != 0 {
+		t.Fatalf("server stored client commands %v", commandIDs(cmds))
+	}
+}
+
+func TestNewCommandReachesConnectedClient(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	id := s.NewCommand(&Command{Command: []string{"hostname"}})
+
+	got := p.nextOf(t, MESSAGE_COMMAND).Commands
+	if len(got) != 1 || got[id] == nil || !reflect.DeepEqual(got[id].Command, []string{"hostname"}) {
+		t.Fatalf("got commands %v, want only command %d", commandIDs(got), id)
+	}
+}
+
+func TestClientHandlerSendsExistingCommands(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+	s.commands[1] = &Command{ID: 1, Command: []string{"hostname"}}
+	s.commandCounter = 1
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	if got := p.nextOf(t, MESSAGE_COMMAND).Commands; len(got) != 1 || got[1] == nil {
+		t.Fatalf("got commands %v, want command 1", commandIDs(got))
+	}
+}
+
+func TestRouteSkipsFilteredCommand(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	other := s.NewCommand(&Command{Command: []string{"other"}, Filter: &Filter{Hostname: "other"}})
+	match := s.NewCommand(&Command{Command: []string{"guest"}, Filter: &Filter{Hostname: "guest"}})
+
+	got := p.nextOf(t, MESSAGE_COMMAND).Commands
+	if len(got) != 1 || got[match] == nil {
+		t.Fatalf("got commands %v, want only command %d", commandIDs(got), match)
+	}
+	p.noCommands(t, 100*time.Millisecond)
+
+	if n := s.GetCommand(other).Issued; n != 0 {
+		t.Fatalf("filtered command was issued %d times", n)
+	}
+}
+
+func TestRouteMatchesVMTagsAndInfo(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	vm.tags["role"] = "web"
+	vm.info["name"] = "vm-a"
+	s := newSessionServer(t, vm)
+
+	for id, tags := range map[int]map[string]string{
+		1: {"role": "db"},
+		2: {"role": "web"},
+		3: {"name": "vm-a"},
+		4: {"name": "vm-b"},
+	} {
+		s.commands[id] = &Command{ID: id, Command: []string{"hostname"}, Filter: &Filter{Tags: tags}}
+	}
+	s.commandCounter = 4
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	if got := commandIDs(p.nextOf(t, MESSAGE_COMMAND).Commands); !reflect.DeepEqual(got, []int{2, 3}) {
+		t.Fatalf("got commands %v, want [2 3]", got)
+	}
+}
+
+func TestRouteSendsOnlyNewCommands(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	first := s.NewCommand(&Command{Command: []string{"first"}})
+	if got := commandIDs(p.nextOf(t, MESSAGE_COMMAND).Commands); !reflect.DeepEqual(got, []int{first}) {
+		t.Fatalf("got commands %v, want [%d]", got, first)
+	}
+
+	second := s.NewCommand(&Command{Command: []string{"second"}})
+	if got := commandIDs(p.nextOf(t, MESSAGE_COMMAND).Commands); !reflect.DeepEqual(got, []int{second}) {
+		t.Fatalf("got commands %v, want [%d]", got, second)
+	}
+}
+
+func TestRouteSkipsUnregisteredVM(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	s.UnregisterVM(vm)
+
+	s.commandLock.Lock()
+	s.commandCounter = 1
+	s.commands[1] = &Command{ID: 1, Command: []string{"hostname"}}
+	s.commandLock.Unlock()
+
+	s.sendCommands("")
+
+	if n := s.GetCommand(1).Issued; n != 0 {
+		t.Fatalf("command for an unregistered VM was issued %d times", n)
+	}
+	p.noCommands(t, 100*time.Millisecond)
+}

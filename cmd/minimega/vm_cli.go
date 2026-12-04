@@ -36,33 +36,34 @@ info include:
 - name*      : the VM name, if it exists
 - state*     : one of (building, running, paused, quit, error)
 - uptime     : amount of time since the VM was launched
-- namespace* : namespace the VM belongs to
 - type*      : one of (kvm, container, android)
 - uuid*      : QEMU system uuid
-- cc_active* : indicates whether cc is connected
+- cc_active* : true if a miniccc client for the VM is connected (see cc clients)
 - vcpus      : the number of allocated CPUs
 - memory     : allocated memory, in megabytes
-- vlan*      : vlan, as an integer
+- snapshot   : true if the VM runs in snapshot mode
+- vlan*      : vlan alias and ID, or disconnected
 - bridge     : bridge name
 - tap        : tap name
 - mac        : mac address
 - ip         : IPv4 address
 - ip6        : IPv6 address
-- bandwidth  : stats regarding bandwidth usage
 - qos        : quality-of-service constraints on network interfaces
+- qinq       : taps and bonds that use QinQ, with the outer vlan ID
+- bond       : network bonds, with the taps of each bond
 - tags       : any additional information attached to the VM
 
 Additional fields are available for KVM-based VMs:
 
 - append        : kernel command line string
 - cdrom         : cdrom image
-- disk          : disk image
+- disks         : disk images
 - kernel        : kernel image
 - initrd        : initrd image
 - save          : info about if the VM was saved
 - pid           : pid of qemu process
-- serial        : number of serial ports
-- virtio-serial : number of virtio ports
+- serial-ports  : number of serial ports
+- virtio-ports  : virtio ports, as a number or as port names
 - vnc_port      : port for VNC shim
 - usb-use-xhci  : usb controller (true = xhci; false = ehci)
 - tpm-socket	: path of emulated tpm socket
@@ -77,6 +78,7 @@ Additional fields are available for container-based VMs:
 - preinit      : process to invoke at container launch before isolation
 - pid          : pid of container's init process
 - fifo         : number of fifo devices
+- volume       : volumes mounted in the container
 - console_port : port for console shim
 
 Additional fields are available for Android VMs:

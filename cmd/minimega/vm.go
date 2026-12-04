@@ -127,6 +127,10 @@ type BaseVM struct {
 
 	Pid int
 
+	// ccLock synchronizes ActiveCC. ron sets ActiveCC while it holds its
+	// client lock, so the write must not wait for a VM operation.
+	ccLock sync.Mutex
+
 	lock sync.Mutex // synchronizes changes to this VM
 	cond *sync.Cond
 
@@ -257,7 +261,7 @@ func (vm *BaseVM) copy() *BaseVM {
 	vm2.State = vm.State
 	vm2.LaunchTime = vm.LaunchTime
 	vm2.Type = vm.Type
-	vm2.ActiveCC = vm.ActiveCC
+	vm2.ActiveCC = vm.HasCC()
 	vm2.instancePath = vm.instancePath
 	vm2.Pid = vm.Pid
 
@@ -689,16 +693,20 @@ func (vm *BaseVM) GetQos() [][]bridge.QosOption {
 	return res
 }
 
+// SetCCActive records whether a miniccc client is connected. It does not take
+// the VM lock.
 func (vm *BaseVM) SetCCActive(active bool) {
-	vm.lock.Lock()
-	defer vm.lock.Unlock()
+	vm.ccLock.Lock()
+	defer vm.ccLock.Unlock()
 
 	vm.ActiveCC = active
 }
 
+// HasCC returns true if a miniccc client is connected. It does not take the VM
+// lock.
 func (vm *BaseVM) HasCC() bool {
-	vm.lock.Lock()
-	defer vm.lock.Unlock()
+	vm.ccLock.Lock()
+	defer vm.ccLock.Unlock()
 
 	return vm.ActiveCC
 }
@@ -907,7 +915,7 @@ func (vm *BaseVM) Info(field string) (string, error) {
 	case "tags":
 		return marshal(vm.Tags), nil
 	case "cc_active":
-		return strconv.FormatBool(vm.ActiveCC), nil
+		return strconv.FormatBool(vm.HasCC()), nil
 	default:
 		// at this point, hopefully field is part of BaseConfig
 		return vm.BaseConfig.Info(field)

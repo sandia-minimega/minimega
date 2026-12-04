@@ -1,0 +1,382 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package ron
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestNewCommandAssignsIDs(t *testing.T) {
+	s := newCCTestServer()
+
+	for want := 1; want <= 3; want++ {
+		c := &Command{Command: []string{"echo", "hello"}}
+		if id := s.NewCommand(c); id != want || c.ID != want {
+			t.Fatalf("NewCommand = %d with command ID %d, want %d", id, c.ID, want)
+		}
+	}
+
+	got := s.GetCommand(2)
+	if got == nil || got.ID != 2 || !reflect.DeepEqual(got.Command, []string{"echo", "hello"}) {
+		t.Fatalf("GetCommand(2) = %+v, want the stored command", got)
+	}
+}
+
+func TestGetCommandReturnsCopy(t *testing.T) {
+	s := newCCTestServer()
+	id := s.NewCommand(&Command{Command: []string{"echo", "hello"}, Prefix: "p"})
+
+	got := s.GetCommand(id)
+	got.Command[0] = "changed"
+	got.Prefix = "changed"
+
+	if again := s.GetCommand(id); again.Command[0] != "echo" || again.Prefix != "p" {
+		t.Fatalf("change to the copy changed the server command: %+v", again)
+	}
+
+	if got := s.GetCommand(id + 1); got != nil {
+		t.Fatalf("GetCommand for an unknown ID = %+v, want nil", got)
+	}
+}
+
+func TestGetCommandsReturnsCopies(t *testing.T) {
+	s := newCCTestServer()
+	a := s.NewCommand(&Command{Command: []string{"a"}})
+	b := s.NewCommand(&Command{Command: []string{"b"}})
+
+	got := s.GetCommands()
+	if len(got) != 2 || got[a].Command[0] != "a" || got[b].Command[0] != "b" {
+		t.Fatalf("GetCommands = %v, want commands %d and %d", commandIDs(got), a, b)
+	}
+
+	got[a].Command[0] = "changed"
+	delete(got, b)
+
+	again := s.GetCommands()
+	if len(again) != 2 || again[a].Command[0] != "a" {
+		t.Fatalf("change to the copies changed the server commands: %v", commandIDs(again))
+	}
+}
+
+func TestDeleteCommand(t *testing.T) {
+	s := newCCTestServer()
+	a := s.NewCommand(&Command{})
+	b := s.NewCommand(&Command{})
+
+	if err := s.DeleteCommand(a); err != nil {
+		t.Fatalf("DeleteCommand(%d): %v", a, err)
+	}
+	if s.GetCommand(a) != nil || s.GetCommand(b) == nil {
+		t.Fatalf("commands after delete = %v, want only %d", commandIDs(s.GetCommands()), b)
+	}
+
+	if err := s.DeleteCommand(a); err == nil {
+		t.Fatal("DeleteCommand for an unknown ID succeeded")
+	}
+}
+
+func TestDeleteCommandsByPrefix(t *testing.T) {
+	// no NewCommand: its goroutine races with the error text of DeleteCommands
+	s := newCCTestServer()
+	for id, prefix := range map[int]string{1: "a", 2: "b", 3: "a", 4: "", 5: "ab"} {
+		s.commands[id] = &Command{ID: id, Prefix: prefix}
+	}
+
+	if err := s.DeleteCommands("a"); err != nil {
+		t.Fatalf("DeleteCommands(a): %v", err)
+	}
+
+	if got := commandIDs(s.GetCommands()); !reflect.DeepEqual(got, []int{2, 4, 5}) {
+		t.Fatalf("commands after DeleteCommands(a) = %v, want [2 4 5]", got)
+	}
+
+	if err := s.DeleteCommands("missing"); err == nil {
+		t.Fatal("DeleteCommands for a prefix with no commands succeeded")
+	}
+}
+
+func TestClearCommandsResetsIDs(t *testing.T) {
+	s := newCCTestServer()
+	s.commands[4] = &Command{ID: 4}
+	s.commands[5] = &Command{ID: 5}
+	s.commandCounter = 5
+	c := &client{Client: &Client{UUID: "client"}, maxCommandID: 5}
+	s.clients["client"] = c
+
+	s.ClearCommands()
+
+	if c.maxCommandID != 0 {
+		t.Fatalf("client maxCommandID = %d, want 0", c.maxCommandID)
+	}
+	if got := s.GetCommands(); len(got) != 0 {
+		t.Fatalf("commands after clear = %v, want none", commandIDs(got))
+	}
+
+	// the client has no connection, so it must not get the new command
+	delete(s.clients, "client")
+
+	if id := s.NewCommand(&Command{}); id != 1 {
+		t.Fatalf("first ID after clear = %d, want 1", id)
+	}
+}
+
+func TestGetResponseFormat(t *testing.T) {
+	s := &Server{path: t.TempDir(), subpath: "ns"}
+	writeResponse(t, s, 1, sessionUUID, map[string]string{"stdout": "out", "stderr": "err", "exitcode": "0"})
+	writeResponse(t, s, 2, sessionUUID, map[string]string{"stdout": "two"})
+
+	want := "1/" + sessionUUID + "/stderr:\nerr\n1/" + sessionUUID + "/stdout:\nout\n"
+	if got, err := s.GetResponse(1, false); err != nil || got != want {
+		t.Errorf("GetResponse(1, false) = %q, %v; want %q", got, err, want)
+	}
+
+	if got, err := s.GetResponse(1, true); err != nil || got != "err\nout\n" {
+		t.Errorf("GetResponse(1, true) = %q, %v; want %q", got, err, "err\nout\n")
+	}
+
+	want += "2/" + sessionUUID + "/stdout:\ntwo\n"
+	if got, err := s.GetResponses(false); err != nil || got != want {
+		t.Errorf("GetResponses(false) = %q, %v; want %q", got, err, want)
+	}
+
+	if _, err := s.GetResponse(3, false); err == nil || err.Error() != "no responses for 3" {
+		t.Errorf("GetResponse(3) error = %v, want no responses for 3", err)
+	}
+}
+
+func TestDeleteResponse(t *testing.T) {
+	s := &Server{path: t.TempDir()}
+	writeResponse(t, s, 1, sessionUUID, map[string]string{"stdout": "one"})
+	writeResponse(t, s, 2, sessionUUID, map[string]string{"stdout": "two"})
+
+	if err := s.DeleteResponse(1); err != nil {
+		t.Fatalf("DeleteResponse(1): %v", err)
+	}
+
+	one, two := 1, 2
+	mustNotExist(t, s.responsePath(&one))
+	mustExist(t, s.responsePath(&two))
+}
+
+func TestDeleteResponsesByPrefix(t *testing.T) {
+	s := newCCTestServer()
+	s.path = t.TempDir()
+	s.commands[1] = &Command{ID: 1, Prefix: "a"}
+	s.commands[2] = &Command{ID: 2, Prefix: "b"}
+	s.commands[3] = &Command{ID: 3, Prefix: "a"}
+	s.commands[4] = &Command{ID: 4, Prefix: "ab"}
+
+	ids := []int{1, 2, 3, 4}
+	for _, id := range ids {
+		writeResponse(t, s, id, sessionUUID, map[string]string{"stdout": "out"})
+	}
+
+	if err := s.DeleteResponses("a"); err != nil {
+		t.Fatalf("DeleteResponses(a): %v", err)
+	}
+
+	mustNotExist(t, s.responsePath(&ids[0]))
+	mustExist(t, s.responsePath(&ids[1]))
+	mustNotExist(t, s.responsePath(&ids[2]))
+	mustExist(t, s.responsePath(&ids[3]))
+
+	if err := s.DeleteResponses("missing"); err == nil {
+		t.Fatal("DeleteResponses for a prefix with no commands succeeded")
+	}
+	mustExist(t, s.responsePath(&ids[1]))
+}
+
+func TestClearResponsesRemovesAll(t *testing.T) {
+	s := &Server{path: t.TempDir(), subpath: "ns"}
+	writeResponse(t, s, 1, sessionUUID, map[string]string{"stdout": "one"})
+	writeResponse(t, s, 2, "other", map[string]string{"stdout": "two"})
+
+	if err := s.ClearResponses(); err != nil {
+		t.Fatalf("ClearResponses: %v", err)
+	}
+	mustNotExist(t, s.responsePath(nil))
+}
+
+func TestGetExitCode(t *testing.T) {
+	s := &Server{
+		path: t.TempDir(),
+		clients: map[string]*client{
+			sessionUUID: {Client: &Client{UUID: sessionUUID, Hostname: "guest"}},
+		},
+	}
+	writeResponse(t, s, 1, sessionUUID, map[string]string{"exitcode": "7\n"})
+	writeResponse(t, s, 2, sessionUUID, map[string]string{"stdout": "no exit code"})
+	writeResponse(t, s, 3, sessionUUID, map[string]string{"exitcode": "not a number"})
+
+	for _, name := range []string{sessionUUID, "guest"} {
+		if got, err := s.GetExitCode(1, name); err != nil || got != 7 {
+			t.Errorf("GetExitCode(1, %v) = %d, %v; want 7", name, got, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		id   int
+		name string
+	}{
+		{1, "unknown"},
+		{2, sessionUUID},
+		{3, sessionUUID},
+	} {
+		if got, err := s.GetExitCode(tc.id, tc.name); err == nil {
+			t.Errorf("GetExitCode(%d, %v) = %d, nil; want an error", tc.id, tc.name, got)
+		}
+	}
+}
+
+func TestGetProcessesSorted(t *testing.T) {
+	s := &Server{clients: map[string]*client{
+		sessionUUID: {Client: &Client{UUID: sessionUUID, Processes: map[int]*Process{
+			30: {PID: 30}, 10: {PID: 10}, 20: {PID: 20},
+		}}},
+	}}
+
+	got, err := s.GetProcesses(sessionUUID)
+	if err != nil {
+		t.Fatalf("GetProcesses: %v", err)
+	}
+
+	var pids []int
+	for _, p := range got {
+		pids = append(pids, p.PID)
+	}
+	if !reflect.DeepEqual(pids, []int{10, 20, 30}) {
+		t.Fatalf("GetProcesses PIDs = %v, want [10 20 30]", pids)
+	}
+
+	if _, err := s.GetProcesses("unknown"); err == nil {
+		t.Fatal("GetProcesses for an unknown UUID succeeded")
+	}
+}
+
+func TestGetClientsReturnsDeepCopies(t *testing.T) {
+	c := &Client{
+		UUID:      sessionUUID,
+		IPs:       []string{"10.0.0.1"},
+		MACs:      []string{"00:11:22:33:44:55"},
+		Processes: map[int]*Process{1: {PID: 1}},
+	}
+	s := &Server{clients: map[string]*client{sessionUUID: {Client: c}}}
+
+	got := s.GetClients()[sessionUUID]
+	got.IPs[0] = "10.0.0.2"
+	got.MACs[0] = "66:77:88:99:aa:bb"
+	delete(got.Processes, 1)
+	got.Processes[2] = &Process{PID: 2}
+
+	if c.IPs[0] != "10.0.0.1" || c.MACs[0] != "00:11:22:33:44:55" {
+		t.Fatalf("change to the copy changed the client addresses: %v %v", c.IPs, c.MACs)
+	}
+	if len(c.Processes) != 1 || c.Processes[1] == nil {
+		t.Fatalf("change to the copy changed the client processes: %v", c.Processes)
+	}
+}
+
+func TestHasClientAndClients(t *testing.T) {
+	s := &Server{clients: map[string]*client{}}
+
+	if s.HasClient(sessionUUID) || s.Clients() != 0 {
+		t.Fatal("empty server reports a client")
+	}
+
+	for _, u := range []string{sessionUUID, "other"} {
+		s.clients[u] = &client{Client: &Client{UUID: u}}
+	}
+
+	if !s.HasClient(sessionUUID) || !s.HasClient("other") || s.HasClient("missing") {
+		t.Fatal("HasClient does not agree with the client list")
+	}
+	if n := s.Clients(); n != 2 {
+		t.Fatalf("Clients = %d, want 2", n)
+	}
+}
+
+// filesSendServer returns a server whose base folder has these files:
+// ns/sub.txt, ns/a.cfg, ns/g1.log, ns/g2.log, base.txt, and b.cfg.
+func filesSendServer(t *testing.T) *Server {
+	t.Helper()
+
+	base := t.TempDir()
+	for _, name := range []string{"ns/sub.txt", "ns/a.cfg", "ns/g1.log", "ns/g2.log", "base.txt", "b.cfg"} {
+		writeStaged(t, filepath.Join(base, filepath.Dir(name)), filepath.Base(name), "data")
+	}
+
+	return &Server{path: base, subpath: "ns"}
+}
+
+func TestNewFilesSendCommand(t *testing.T) {
+	s := filesSendServer(t)
+
+	for _, tc := range []struct {
+		file string
+		want []string
+	}{
+		{"sub.txt", []string{"sub.txt"}},
+		{"base.txt", []string{"base.txt"}},
+		{"*.cfg", []string{"a.cfg"}},
+		{"*.log", []string{"g1.log", "g2.log"}},
+		{filepath.Join(s.path, "ns", "sub.txt"), []string{filepath.Join(s.path, "ns", "sub.txt")}},
+	} {
+		cmd, err := s.NewFilesSendCommand([]string{tc.file})
+		if err != nil {
+			t.Errorf("NewFilesSendCommand(%v): %v", tc.file, err)
+			continue
+		}
+		if !reflect.DeepEqual(cmd.FilesSend, tc.want) {
+			t.Errorf("NewFilesSendCommand(%v) FilesSend = %v, want %v", tc.file, cmd.FilesSend, tc.want)
+		}
+	}
+}
+
+func TestNewFilesSendCommandErrors(t *testing.T) {
+	s := filesSendServer(t)
+
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for file, want := range map[string]string{
+		outside:       "can only send files from",
+		"missing.txt": "no such file",
+		"*.missing":   "no such file",
+	} {
+		if _, err := s.NewFilesSendCommand([]string{file}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("NewFilesSendCommand(%v) error = %v, want %q", file, err, want)
+		}
+	}
+}
+
+func TestIsSubdir(t *testing.T) {
+	base := filepath.FromSlash("/srv/files")
+
+	for _, tc := range []struct {
+		dir  string
+		want bool
+	}{
+		{"/srv/files/ns", true},
+		{"/srv/files/ns/" + RESPONSE_PATH, true},
+		{"/srv/files/..ns", true},
+		{"/srv/files", false},
+		{"/srv/files/", false},
+		{"/srv/files/ns/..", false},
+		{"/srv", false},
+		{"/srv/other", false},
+		{"/srv/files-other", false},
+		{"relative", false},
+	} {
+		if got := isSubdir(base, filepath.FromSlash(tc.dir)); got != tc.want {
+			t.Errorf("isSubdir(%v, %v) = %v, want %v", base, tc.dir, got, tc.want)
+		}
+	}
+}

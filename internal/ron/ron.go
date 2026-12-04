@@ -27,6 +27,8 @@ type Process struct {
 type VM interface {
 	GetNamespace() string
 	GetUUID() string
+	// SetCCActive runs while the server holds its client lock. It must not
+	// wait for a VM operation.
 	SetCCActive(bool)
 	GetTags() map[string]string
 	SetTag(string, string)
