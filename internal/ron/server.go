@@ -704,7 +704,7 @@ func (s *Server) DeleteCommands(prefix string) error {
 	}
 
 	if !matched {
-		return fmt.Errorf("no such prefix: `%v`", s)
+		return fmt.Errorf("no such prefix: `%v`", prefix)
 	}
 
 	return nil
@@ -769,7 +769,7 @@ func (s *Server) DeleteResponses(prefix string) error {
 	}
 
 	if !matched {
-		return fmt.Errorf("no such prefix: `%v`", s)
+		return fmt.Errorf("no such prefix: `%v`", prefix)
 	}
 
 	return nil
@@ -851,7 +851,9 @@ func (s *Server) serve(addr string, ln net.Listener) {
 		s.listenersLock.Lock()
 		defer s.listenersLock.Unlock()
 
-		delete(s.listeners, addr)
+		if s.listeners[addr] == ln {
+			delete(s.listeners, addr)
+		}
 		log.Info("closed listener: %v", addr)
 	}()
 
@@ -1252,7 +1254,7 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 			return nil, fmt.Errorf("no such file: %v", f)
 		}
 
-		cmd.FilesSend = send
+		cmd.FilesSend = append(cmd.FilesSend, send...)
 	}
 
 	return cmd, nil
