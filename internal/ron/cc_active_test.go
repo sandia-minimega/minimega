@@ -179,6 +179,22 @@ func TestCCActiveMangledUUID(t *testing.T) {
 	vm.wantCalls(t, true, false)
 }
 
+// TestHandshakeHeartbeatDoesNotRaceUnmangle waits for one heartbeat of a
+// client with a mangled UUID. Run with -race: the heartbeat goroutine must not
+// read the UUID that the handshake unmangles after the goroutine starts.
+func TestHandshakeHeartbeatDoesNotRaceUnmangle(t *testing.T) {
+	vm := &ccFakeVM{uuid: ccTestUUID}
+	s := newCCTestServer(vm)
+
+	c, clientConn := connectCCClient(t, s, unmangle(ccTestUUID))
+	done := startClientHandler(s, c)
+
+	time.Sleep((HEARTBEAT_RATE + 1) * time.Second)
+
+	clientConn.Close()
+	waitHandler(t, done)
+}
+
 func TestCCActiveReaperExpiresClient(t *testing.T) {
 	vm := &ccFakeVM{uuid: ccTestUUID}
 	s := newCCTestServer(vm)
