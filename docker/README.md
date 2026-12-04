@@ -338,7 +338,7 @@ command socket in `MINIWEB_BASE`, so it works across containers as long as
 `/console-attach.sh`, a wrapper that passes `MINIWEB_BASE` through, because
 miniweb runs the console binary with `-attach` alone.
 
-Set `MINIWEB_CONSOLE` to enable it:
+Set `MINIWEB_CONSOLE` to enable it. The Compose file sets it. With `docker run`:
 
 ```bash
 docker run -d \
@@ -355,7 +355,8 @@ docker run -d \
 > The console is a full minimega command line, so anyone who can reach miniweb
 > can run any minimega command, including `vm kill` and `clear all`. Leave
 > `MINIWEB_CONSOLE` unset unless miniweb is on a trusted network, and pair it
-> with `MINIWEB_PASSWORDS`. The console is off by default, which matches the
+> with `MINIWEB_PASSWORDS`. The Compose file turns the console on. With
+> `docker run`, the console is off by default, which matches the
 > single-container image: it never passed `-console` either.
 
 ## miniweb container hardening

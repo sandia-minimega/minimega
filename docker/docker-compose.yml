@@ -69,10 +69,10 @@ services:
     read_only: true
     tmpfs:
     - /tmp
-    # The web console is off by default because it is an unauthenticated
-    # minimega command line. See "The web console" in README.md.
-    # environment:
-    #   MINIWEB_CONSOLE: /console-attach.sh
+    # The web console is an unauthenticated minimega command line. Remove
+    # MINIWEB_CONSOLE to turn it off. See "The web console" in README.md.
+    environment:
+      MINIWEB_CONSOLE: /console-attach.sh
     logging:
       driver: "json-file"
       options:

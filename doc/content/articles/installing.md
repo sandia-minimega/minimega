@@ -121,7 +121,7 @@ docker run -d \
   ghcr.io/sandia-minimega/miniweb:master
 ```
 
-The miniweb web console is off by default. Add
+The miniweb web console is off by default with `docker run`. Add
 `-e MINIWEB_CONSOLE=/console-attach.sh` to enable it, keeping in mind that it
 exposes a full minimega command line to anyone who can reach miniweb.
 
