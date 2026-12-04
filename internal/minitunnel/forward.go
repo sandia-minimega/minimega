@@ -109,6 +109,42 @@ func (t *Tunnel) addReverse(r ReverseTunnel) {
 	}
 }
 
+// requestReverse records that this end asked the remote end for r.
+func (t *Tunnel) requestReverse(r ReverseTunnel) {
+	t.reverseLock.Lock()
+	defer t.reverseLock.Unlock()
+
+	t.requested = append(t.requested, r)
+}
+
+// cancelReverse removes one record of a request for r.
+func (t *Tunnel) cancelReverse(r ReverseTunnel) {
+	t.reverseLock.Lock()
+	defer t.reverseLock.Unlock()
+
+	for i, v := range t.requested {
+		if v == r {
+			t.requested = append(t.requested[:i], t.requested[i+1:]...)
+			return
+		}
+	}
+}
+
+// reverseRequested returns true if this end asked for a reverse tunnel to
+// host and port.
+func (t *Tunnel) reverseRequested(host string, port int) bool {
+	t.reverseLock.Lock()
+	defer t.reverseLock.Unlock()
+
+	for _, r := range t.requested {
+		if r.Host == host && r.Dest == port {
+			return true
+		}
+	}
+
+	return false
+}
+
 // clearReverses removes the records of all reverse tunnels. The mux calls it
 // when the tunnel quits, because no reverse tunnel can work after that.
 func (t *Tunnel) clearReverses() {
@@ -116,6 +152,7 @@ func (t *Tunnel) clearReverses() {
 	defer t.reverseLock.Unlock()
 
 	t.reverses = nil
+	t.requested = nil
 }
 
 // ListReverses returns the reverse tunnels that the remote end acknowledged, in
