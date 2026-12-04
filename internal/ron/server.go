@@ -1289,18 +1289,7 @@ func (s *Server) sendFile(c *client, filename string) error {
 	if err != nil {
 		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
 	}
-	local := func(base, p string) bool {
-		rel, err := filepath.Rel(base, p)
-		return err == nil && filepath.IsLocal(rel)
-	}
-	inFiles := func(p string) bool {
-		if !local(s.path, p) {
-			return false
-		}
-		// a missing file has no target to escape through, SendFile reports it
-		real, err := filepath.EvalSymlinks(p)
-		return err != nil || local(root, real)
-	}
+	inFiles := func(p string) bool { return inFilesDir(s.path, root, p) }
 
 	// try to send version from subpath first
 	dir := filepath.Join(s.path, s.subpath)
@@ -1316,6 +1305,37 @@ func (s *Server) sendFile(c *client, filename string) error {
 		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
 	}
 	return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
+}
+
+// inFilesDir reports whether p, a path under dir, stays inside dir once its
+// links are resolved. root is dir with its own links resolved. A missing path
+// with no links in it passes: it has no target to escape through, and SendFile
+// reports it. A path through a link that does not resolve fails: the link's
+// target could appear before SendFile opens it.
+func inFilesDir(dir, root, p string) bool {
+	local := func(base, p string) bool {
+		rel, err := filepath.Rel(base, p)
+		return err == nil && filepath.IsLocal(rel)
+	}
+
+	if !local(dir, p) {
+		return false
+	}
+
+	real, err := filepath.EvalSymlinks(p)
+	if err == nil {
+		return local(root, real)
+	}
+
+	// EvalSymlinks fails on a dangling link anywhere in p, so check every
+	// component that exists, not just the last one
+	dir = filepath.Clean(dir)
+	for q := p; q != dir && local(dir, q); q = filepath.Dir(q) {
+		if fi, err := os.Lstat(q); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // route an outgoing message to one or all clients, according to UUID
