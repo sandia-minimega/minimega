@@ -4,7 +4,32 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+// ron sets cc_active while it holds its client lock, so the write must not
+// wait for a VM operation that holds the VM lock.
+func TestSetCCActiveDoesNotTakeVMLock(t *testing.T) {
+	vm := &KvmVM{BaseVM: &BaseVM{}}
+
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	done := make(chan bool, 1)
+	go func() {
+		vm.SetCCActive(true)
+		done <- vm.HasCC()
+	}()
+
+	select {
+	case active := <-done:
+		if !active {
+			t.Fatal("HasCC() = false after SetCCActive(true)")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetCCActive waited for the VM lock")
+	}
+}
 
 // A VM that errored before launch created the namespace alias must still be
 // flushable: removed from the VM map, with its instance directory cleaned up.
