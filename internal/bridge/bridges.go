@@ -48,21 +48,7 @@ func NewBridges(d, tf, bf string) *Bridges {
 	)
 
 	// Start a goroutine to generate tap names for us
-	go func() {
-		defer close(tapChan)
-
-		for tapCount := 0; ; tapCount++ {
-			tapName := fmt.Sprintf(tf, tapCount)
-			fpath := filepath.Join("/sys/class/net", tapName)
-
-			if _, err := os.Stat(fpath); os.IsNotExist(err) {
-				tapChan <- tapName
-			} else if err != nil {
-				log.Fatal("unable to stat file -- %v %v", fpath, err)
-			}
-
-		}
-	}()
+	go genTapNames(tapChan, tf, os.Stat, time.Second)
 
 	// Start a goroutine to generate bond names for us
 	go func() {
@@ -91,6 +77,24 @@ func NewBridges(d, tf, bf string) *Bridges {
 	}()
 
 	return b
+}
+
+// genTapNames sends unused tap names on c. A name is unused when stat reports
+// that its path does not exist. Other stat errors are logged and the name is
+// skipped after a pause, so a transient error does not end allocation (a
+// closed channel would hand every receiver an empty name).
+func genTapNames(c chan<- string, tf string, stat func(string) (os.FileInfo, error), pause time.Duration) {
+	for tapCount := 0; ; tapCount++ {
+		tapName := fmt.Sprintf(tf, tapCount)
+		fpath := filepath.Join("/sys/class/net", tapName)
+
+		if _, err := stat(fpath); os.IsNotExist(err) {
+			c <- tapName
+		} else if err != nil {
+			log.Error("unable to stat file -- %v %v", fpath, err)
+			time.Sleep(pause)
+		}
+	}
 }
 
 // newBridge creates a new bridge with ovs, assumes that bridgeLock is held.

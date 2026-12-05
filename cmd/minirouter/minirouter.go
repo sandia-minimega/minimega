@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/sandia-minimega/minimega/v2/internal/version"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -28,6 +29,7 @@ func main() {
 	// flags
 	flag.Parse()
 
+	log.SetServiceVersion(version.Version)
 	log.Init()
 	logSetupPushUp()
 

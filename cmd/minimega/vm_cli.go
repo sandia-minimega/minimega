@@ -777,11 +777,11 @@ func cliClearVMNetBond(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			}
 		}
 
-		log.Debug("vm bonds: %v", vm.GetBonds())
+		vmLog(vm).Debug("vm bonds: %v", vm.GetBonds())
 
 		if err := writeVMConfig(vm); err != nil {
 			// don't propagate this error
-			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+			vmLog(vm).Warn("unable to update vm config: %v", err)
 		}
 
 		return true, nil
@@ -969,7 +969,7 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			if err != nil {
 				// one VM that cannot answer must not hide the other VMs
 				if vm.GetState()&(VM_QUIT|VM_ERROR) == 0 {
-					log.Warn("vm %v: unable to get the migration status: %v", vm.GetID(), err)
+					vmLog(vm).Warn("unable to get the migration status: %v", err)
 				}
 				continue
 			}
@@ -1149,11 +1149,11 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				}
 			}
 
-			log.Debug("vm networks: %v", vm.GetNetworks())
+			vmLog(vm).Debug("vm networks: %v", vm.GetNetworks())
 
 			if err := writeVMConfig(vm); err != nil {
 				// don't propagate this error
-				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+				vmLog(vm).Warn("unable to update vm config: %v", err)
 			}
 
 			return true, err
@@ -1176,11 +1176,11 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				return true, err
 			}
 
-			log.Debug("vm networks: %v", vm.GetNetworks())
+			vmLog(vm).Debug("vm networks: %v", vm.GetNetworks())
 
 			if err := writeVMConfig(vm); err != nil {
 				// don't propagate this error
-				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+				vmLog(vm).Warn("unable to update vm config: %v", err)
 			}
 
 			return true, nil
@@ -1196,11 +1196,11 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				return true, err
 			}
 
-			log.Debug("vm networks: %v", vm.GetNetworks())
+			vmLog(vm).Debug("vm networks: %v", vm.GetNetworks())
 
 			if err := writeVMConfig(vm); err != nil {
 				// don't propagate this error
-				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+				vmLog(vm).Warn("unable to update vm config: %v", err)
 			}
 
 			return true, nil
@@ -1276,11 +1276,11 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				return true, err
 			}
 
-			log.Debug("vm bonds: %v", vm.GetBonds())
+			vmLog(vm).Debug("vm bonds: %v", vm.GetBonds())
 
 			if err := writeVMConfig(vm); err != nil {
 				// don't propagate this error
-				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+				vmLog(vm).Warn("unable to update vm config: %v", err)
 			}
 
 			return true, nil

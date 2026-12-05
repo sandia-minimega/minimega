@@ -590,6 +590,8 @@ func containerShim() {
 
 	// GO!
 	log.Debug("vm %v exec: %v", vmID, vmInit)
+	// Exec skips timers: print pending "repeated" lines first
+	log.Flush()
 	err = syscall.Exec(vmInit[0], vmInit, nil)
 	if err != nil {
 		log.Fatal("Exec: %v", err)

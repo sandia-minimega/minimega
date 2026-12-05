@@ -122,7 +122,7 @@ func Proxy(client, server net.Conn, opts ProxyOptions) error {
 		return p.reason
 	}
 
-	log.Info("vnc shim %v: client %v connected, RFB %v", opts.Name, client.RemoteAddr(), version)
+	log.Debug("vnc shim %v: client %v connected, RFB %v", opts.Name, client.RemoteAddr(), version)
 
 	done := make(chan struct{})
 	go func() {
