@@ -303,7 +303,7 @@ func ccIssue(filter, command, prefix string) error {
 // responses and returns its ID (-1 if it never appeared).
 func ccWait(prefix, command string, want int, timeout time.Duration) (int, error) {
 	id := -1
-	err := poll(timeout, 2*time.Second, func() error {
+	err := poll(timeout, 250*time.Millisecond, func() error {
 		rows, err := client.table("cc commands")
 		if err != nil {
 			return err
@@ -374,7 +374,7 @@ func CCEventually(t testing.TB, vm, script string, timeout time.Duration) string
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var out string
-	Eventually(t, timeout, 3*time.Second, func() error {
+	Eventually(t, timeout, time.Second, func() error {
 		r, err := ccExecTry(vm, script, max(time.Until(deadline), 5*time.Second))
 		if err != nil {
 			return err

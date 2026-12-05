@@ -196,7 +196,7 @@ func testNamespace(t *testing.T) {
 }
 
 func testInventory(t *testing.T) {
-	harness.Eventually(t, 3*time.Minute, 5*time.Second, func() error {
+	harness.Eventually(t, 3*time.Minute, time.Second, func() error {
 		vms := harness.VMInfo(t)
 		if len(vms) != len(topology) {
 			return fmt.Errorf("got %d VMs, want %d (%v)", len(vms), len(topology), harness.Keys(vms))
@@ -603,7 +603,7 @@ func namespaceListed(t *testing.T, name string) bool {
 
 func testCCClients(t *testing.T) {
 	want := ccVMs()
-	harness.Eventually(t, harness.SettleTimeout, 5*time.Second, func() error {
+	harness.Eventually(t, harness.SettleTimeout, time.Second, func() error {
 		vms := harness.VMInfo(t)
 		var missing []string
 		for _, s := range want {
@@ -635,7 +635,7 @@ func testCCClients(t *testing.T) {
 func testDHCP(t *testing.T) {
 	// minimega learns guest addresses by snooping traffic on each tap, so
 	// this also covers the no-backchannel host.
-	harness.Eventually(t, harness.SettleTimeout, 5*time.Second, func() error {
+	harness.Eventually(t, harness.SettleTimeout, time.Second, func() error {
 		vms := harness.VMInfo(t)
 		var bad []string
 		for _, s := range topology {
@@ -679,7 +679,7 @@ func testDHCP(t *testing.T) {
 // testDHCPRelay checks host-e1's lease: rtr-cd relays lan-e's DHCP requests
 // to the server on rtr-ab, which has no interface on lan-e.
 func testDHCPRelay(t *testing.T) {
-	harness.Eventually(t, harness.SettleTimeout, 5*time.Second, func() error {
+	harness.Eventually(t, harness.SettleTimeout, time.Second, func() error {
 		if ips := harness.List(harness.VMInfo(t)["host-e1"]["ip"]); len(ips) == 0 || ips[0] != "10.10.5.11" {
 			return fmt.Errorf("host-e1 ip = %v, want 10.10.5.11", ips)
 		}
@@ -734,7 +734,8 @@ func testCCFilterTag(t *testing.T) {
 			servers = append(servers, s.Name)
 		}
 	}
-	res, _ := harness.CCRun(t, "role=server", "exec true", len(servers), 2*time.Minute)
+	res, id := harness.CCRun(t, "role=server", "exec true", len(servers), 2*time.Minute)
+	wantIssued(t, id, len(servers))
 	if len(res) != len(servers) {
 		t.Errorf("role=server reached %v, want %v", harness.Keys(res), servers)
 	}
@@ -745,7 +746,8 @@ func testCCFilterTag(t *testing.T) {
 	}
 
 	// filter on a "vm info" column
-	res, _ = harness.CCRun(t, "name=host-c2", "exec true", 1, time.Minute)
+	res, id = harness.CCRun(t, "name=host-c2", "exec true", 1, time.Minute)
+	wantIssued(t, id, 1)
 	if _, ok := res["host-c2"]; !ok || len(res) != 1 {
 		t.Errorf("name filter reached %v", harness.Keys(res))
 	}
@@ -793,7 +795,7 @@ func testCCSendRecv(t *testing.T) {
 	_, id := harness.CCRun(t, "name=host-c3", "recv /tmp/recv.txt", 1, time.Minute)
 	uuid := harness.VMInfo(t)["host-c3"]["uuid"]
 	path := fmt.Sprintf("%v/%v/miniccc_responses/%d/%v/tmp/recv.txt", harness.MMFiles, harness.Namespace, id, uuid)
-	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -809,7 +811,7 @@ func testCCBackgroundProcess(t *testing.T) {
 	harness.CCRun(t, "name=host-a3", "background sleep 7777", 1, time.Minute)
 
 	var pid string
-	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		for _, r := range harness.MustTable(t, "cc process list host-a3") {
 			if strings.Contains(r["command"], "sleep 7777") {
 				pid = r["pid"]
@@ -821,7 +823,7 @@ func testCCBackgroundProcess(t *testing.T) {
 	harness.CCOK(t, "host-a3", "ps | grep -q '[s]leep 7777'")
 
 	harness.CCRun(t, "name=host-a3", "process kill "+pid, 0, time.Minute)
-	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		for _, r := range harness.MustTable(t, "cc process list host-a3") {
 			if strings.Contains(r["command"], "sleep 7777") {
 				return fmt.Errorf("process %v still listed", pid)
@@ -1094,7 +1096,7 @@ func testHostTap(t *testing.T) {
 		t.Fatalf("add route: %v: %s", err, out)
 	}
 	defer harness.InContainer(t, "ip", "route", "del", "10.10.0.0/16")
-	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		out, err := harness.InContainer(t, "timeout", "10", "bash", "-c",
 			`exec 3<>/dev/tcp/10.10.3.11/80 && printf 'GET / HTTP/1.0\r\n\r\n' >&3 && head -1 <&3`)
 		if err != nil || !strings.HasPrefix(out, "HTTP/1.") {
@@ -1192,7 +1194,7 @@ func testScreenshot(t *testing.T) {
 }
 
 func testSerial(t *testing.T) {
-	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
 		out, err := harness.Text("vm serial host-a1 0 3000")
 		if err != nil {
 			return err
@@ -1221,7 +1223,8 @@ func testTags(t *testing.T) {
 	if len(rows) != 1 || rows[0]["value"] != "tested" {
 		t.Errorf("vm tag get = %v", rows)
 	}
-	res, _ := harness.CCRun(t, "stage=tested", "exec hostname", 1, time.Minute)
+	res, id := harness.CCRun(t, "stage=tested", "exec hostname", 1, time.Minute)
+	wantIssued(t, id, 1)
 	if len(res) != 1 || strings.TrimSpace(res["host-b5"].Stdout) != "host-b5" {
 		t.Errorf("tag filter reached %v", harness.Keys(res))
 	}
@@ -1240,7 +1243,7 @@ func testStopStart(t *testing.T) {
 		t.Errorf("state after stop = %v", s)
 	}
 	harness.MustRun(t, "vm start host-a4")
-	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
 		if s := harness.VMInfo(t)["host-a4"]["state"]; s != "RUNNING" {
 			return fmt.Errorf("state = %v", s)
 		}
@@ -1300,7 +1303,7 @@ func testSave(t *testing.T) {
 	})
 	t.Logf("save states seen: %v", seen)
 	for _, ext := range []string{".state", ".hdd"} {
-		harness.Eventually(t, time.Minute, 2*time.Second, func() error {
+		harness.Eventually(t, time.Minute, time.Second, func() error {
 			fi, err := os.Stat(fmt.Sprintf("%v/live/saved-c2%v", harness.MMFiles, ext))
 			if err != nil {
 				return err
@@ -1409,7 +1412,7 @@ func removeVM(t *testing.T, vm string) {
 		flushable := func(s string) bool { return s == "QUIT" || s == "ERROR" }
 		if !flushable(info["state"]) {
 			logRun(t, "vm kill "+vm)
-			harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+			harness.Eventually(t, 30*time.Second, time.Second, func() error {
 				if s := harness.VMInfo(t)[vm]["state"]; !flushable(s) {
 					return fmt.Errorf("%v state = %v", vm, s)
 				}
@@ -1433,7 +1436,7 @@ func logRun(t *testing.T, cmd string) {
 
 func testKillFlushRelaunch(t *testing.T) {
 	harness.MustRun(t, "vm kill host-a5")
-	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
 		if s := harness.VMInfo(t)["host-a5"]["state"]; s != "QUIT" {
 			return fmt.Errorf("state = %v", s)
 		}
@@ -1456,7 +1459,7 @@ func testKillFlushRelaunch(t *testing.T) {
 	harness.MustRun(t, "vm start host-a6")
 	harness.MustRun(t, "clear vm config")
 
-	harness.Eventually(t, 3*time.Minute, 5*time.Second, func() error {
+	harness.Eventually(t, 3*time.Minute, time.Second, func() error {
 		r := harness.VMInfo(t)["host-a6"]
 		if r["cc_active"] != "true" {
 			return fmt.Errorf("host-a6 state=%v cc=%v", r["state"], r["cc_active"])
@@ -1576,7 +1579,7 @@ func testClearNamespace(t *testing.T) {
 		t.Errorf("namespace %v recreated by miniweb", harness.Namespace)
 	}
 
-	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		out, _ := harness.InContainer(t, "pgrep", "-c", "qemu")
 		if n := strings.TrimSpace(out); n != "0" && n != "" {
 			return fmt.Errorf("%v qemu processes still running", n)

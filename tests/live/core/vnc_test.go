@@ -270,7 +270,7 @@ func launchVNCVM(t *testing.T, name string) {
 	harness.MustRun(t, "vm launch")
 	harness.MustRun(t, "clear vm config")
 	harness.MustRun(t, "vm start "+name)
-	harness.Eventually(t, time.Minute, 2*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		if s := harness.VMInfo(t)[name]["state"]; s != "RUNNING" {
 			return fmt.Errorf("%v state = %v", name, s)
 		}
