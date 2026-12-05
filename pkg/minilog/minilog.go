@@ -19,15 +19,8 @@ import (
 	"io"
 	golog "log"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
-)
-
-var (
-	loggers = make(map[string]*minilogger)
-	logLock sync.RWMutex
 )
 
 var (
@@ -42,10 +35,16 @@ var (
 const DefaultLevel = ERROR
 
 var (
-	LevelFlag   = DefaultLevel
-	VerboseFlag bool
-	FileFlag    string
+	LevelFlag     = DefaultLevel
+	VerboseFlag   bool
+	FileFlag      string
+	JSONFlag      string
+	OTLPFlag      string
+	ComponentFlag string
 )
+
+// exit is os.Exit, replaced in tests.
+var exit = os.Exit
 
 func init() {
 	// Add non-builtin flag type
@@ -53,43 +52,40 @@ func init() {
 	flag.BoolVar(&VerboseFlag, "v", true, "log on stderr")
 	flag.BoolVar(&VerboseFlag, "verbose", true, "log on stderr")
 	flag.StringVar(&FileFlag, "logfile", "", "specify file to log to")
+	flag.StringVar(&JSONFlag, "logjson", "", "specify file to log JSON lines to")
+	flag.StringVar(&OTLPFlag, "logotlp", "", "specify file to log OTLP/JSON lines to (OpenTelemetry)")
+	flag.DurationVar(&DedupFlag, "logdedup", DedupFlag, "collapse equal log lines seen within this time, 0 to disable")
+	flag.StringVar(&ComponentFlag, "logcomponent", "", "per-component levels, for example ron=debug,bridge=warn")
 }
 
 // Adds a logger set to log only events at level specified or higher.
 // output: io.Writer instance to which to log (can be os.Stderr or os.Stdout)
 // level:  one of the minilogging levels defined as a constant
 func AddLogger(name string, output io.Writer, level Level, color bool) {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	loggers[name] = &minilogger{golog.New(output, "", golog.LstdFlags), level, color, nil}
+	retire(putSink(newTextSink(name, golog.New(output, "", golog.LstdFlags), level, color)))
 }
 
 func AddLogRing(name string, l *Ring, level Level) {
-	logLock.Lock()
-	defer logLock.Unlock()
+	retire(putSink(newTextSink(name, l, level, false)))
+}
 
-	loggers[name] = &minilogger{
-		logger: l,
-		Level:  level,
+// Remove a named logger that was added using AddLogger. It returns after the
+// writes in flight finish, so the caller can close the writer.
+func DelLogger(name string) {
+	retire(removeSink(name))
+}
+
+// retire waits for the writes in flight of a sink that left the list.
+func retire(s *sink) {
+	if s != nil {
+		s.retire()
 	}
 }
 
-// Remove a named logger that was added using AddLogger
-func DelLogger(name string) {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	delete(loggers, name)
-}
-
 func Loggers() []string {
-	logLock.Lock()
-	defer logLock.Unlock()
-
 	var ret []string
-	for k, _ := range loggers {
-		ret = append(ret, k)
+	for _, s := range loadSinks() {
+		ret = append(ret, s.name)
 	}
 	return ret
 }
@@ -97,11 +93,13 @@ func Loggers() []string {
 // WillLog returns true if logging to a specific log level will result in
 // actual logging. Useful if the logging text itself is expensive to produce.
 func WillLog(level Level) bool {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	for _, v := range loggers {
-		if v.Level <= level {
+	for _, l := range loadOverrides() {
+		if l <= level {
+			return true
+		}
+	}
+	for _, s := range loadSinks() {
+		if Level(s.level.Load()) <= level {
 			return true
 		}
 	}
@@ -110,35 +108,28 @@ func WillLog(level Level) bool {
 
 // Change a log level for a named logger.
 func SetLevel(name string, level Level) error {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	if loggers[name] == nil {
+	s := getSink(name)
+	if s == nil {
 		return errors.New("logger does not exist")
 	}
-	loggers[name].Level = level
+	s.level.Store(int32(floor(name, level)))
 	return nil
 }
 
 // SetLevelAll changes the log level for all loggers to the provided level
 func SetLevelAll(level Level) {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	for _, logger := range loggers {
-		logger.Level = level
+	for _, s := range loadSinks() {
+		s.level.Store(int32(floor(s.name, level)))
 	}
 }
 
 // Return the log level for a named logger.
 func GetLevel(name string) (Level, error) {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	if loggers[name] == nil {
+	s := getSink(name)
+	if s == nil {
 		return -1, errors.New("logger does not exist")
 	}
-	return loggers[name].Level, nil
+	return Level(s.level.Load()), nil
 }
 
 // Log all input from an io.Reader, splitting on lines, until EOF. LogAll
@@ -152,7 +143,7 @@ func LogAll(i io.Reader, level Level, name string) {
 				log(level, name, "%s", d)
 			}
 			if level == FATAL {
-				os.Exit(1)
+				exit(1)
 			}
 			if err != nil {
 				break
@@ -174,130 +165,175 @@ func Init() {
 	}
 
 	if FileFlag != "" {
-		err := os.MkdirAll(filepath.Dir(FileFlag), 0755)
+		logfile, err := openAppend(FileFlag)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		logfile, err := os.OpenFile(FileFlag, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0660)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			exit(1)
 		}
 
 		AddLogger("file", logfile, LevelFlag, false)
 	}
+
+	if JSONFlag != "" {
+		if err := AddJSON(JSONFlag); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			exit(1)
+		}
+	}
+
+	if OTLPFlag != "" {
+		if err := AddOTLP(OTLPFlag); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			exit(1)
+		}
+	}
+
+	if err := SetComponentLevels(ComponentFlag); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		exit(1)
+	}
+
+	SetDedup(DedupFlag)
 }
 
 func Filters(name string) ([]string, error) {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	if l, ok := loggers[name]; ok {
-		var ret = make([]string, len(l.filters))
-		copy(ret, l.filters)
-		return ret, nil
-	} else {
+	s := getSink(name)
+	if s == nil {
 		return nil, fmt.Errorf("no such logger %v", name)
 	}
+
+	ret := []string{}
+	if p := s.filters.Load(); p != nil {
+		ret = append(ret, *p...)
+	}
+	return ret, nil
 }
 
 func AddFilter(name string, filter string) error {
-	logLock.Lock()
-	defer logLock.Unlock()
+	sinkMu.Lock()
+	defer sinkMu.Unlock()
 
-	if l, ok := loggers[name]; ok {
-		for _, f := range l.filters {
-			if f == filter {
-				return nil
-			}
-		}
-		l.filters = append(l.filters, filter)
-	} else {
+	s := getSink(name)
+	if s == nil {
 		return fmt.Errorf("no such logger %v", name)
 	}
+
+	var cur []string
+	if p := s.filters.Load(); p != nil {
+		cur = *p
+	}
+	for _, f := range cur {
+		if f == filter {
+			return nil
+		}
+	}
+	next := append(append([]string(nil), cur...), filter)
+	s.filters.Store(&next)
 	return nil
 }
 
 func DelFilter(name string, filter string) error {
-	logLock.Lock()
-	defer logLock.Unlock()
+	sinkMu.Lock()
+	defer sinkMu.Unlock()
 
-	if l, ok := loggers[name]; ok {
-		for i, f := range l.filters {
-			if f == filter {
-				l.filters = append(l.filters[:i], l.filters[i+1:]...)
-				return nil
-			}
-		}
-		return fmt.Errorf("filter %v does not exist", filter)
-	} else {
+	s := getSink(name)
+	if s == nil {
 		return fmt.Errorf("no such logger %v", name)
 	}
-}
 
-func log(level Level, name, format string, arg ...interface{}) {
-	logLock.RLock()
-	defer logLock.RUnlock()
-
-	for _, logger := range loggers {
-		if logger.Level <= level {
-			logger.log(level, name, format, arg...)
+	var cur []string
+	if p := s.filters.Load(); p != nil {
+		cur = *p
+	}
+	for i, f := range cur {
+		if f == filter {
+			next := append(append([]string(nil), cur[:i]...), cur[i+1:]...)
+			s.filters.Store(&next)
+			return nil
 		}
 	}
+	return fmt.Errorf("filter %v does not exist", filter)
 }
 
-func logln(level Level, name string, arg ...interface{}) {
-	logLock.Lock()
-	defer logLock.Unlock()
-
-	for _, logger := range loggers {
-		if logger.Level <= level {
-			logger.logln(level, name, arg...)
-		}
-	}
+// callerPC returns the PC of the caller skip frames above callerPC's own
+// caller: 0 is the caller of callerPC. It is a variable so a test can count
+// the calls.
+var callerPC = func(skip int) uintptr {
+	var pcs [1]uintptr
+	runtime.Callers(skip+2, pcs[:])
+	return pcs[0]
 }
 
 func Debug(format string, arg ...interface{}) {
-	log(DEBUG, "", format, arg...)
+	if false {
+		vetf(format, arg...)
+	}
+	emit(DEBUG, nil, false, format, arg)
 }
-
 func Info(format string, arg ...interface{}) {
-	log(INFO, "", format, arg...)
+	if false {
+		vetf(format, arg...)
+	}
+	emit(INFO, nil, false, format, arg)
 }
-
 func Warn(format string, arg ...interface{}) {
-	log(WARN, "", format, arg...)
+	if false {
+		vetf(format, arg...)
+	}
+	emit(WARN, nil, false, format, arg)
 }
-
 func Error(format string, arg ...interface{}) {
-	log(ERROR, "", format, arg...)
+	if false {
+		vetf(format, arg...)
+	}
+	emit(ERROR, nil, false, format, arg)
 }
 
 func Fatal(format string, arg ...interface{}) {
-	log(FATAL, "", format, arg...)
+	if false {
+		vetf(format, arg...)
+	}
+	emit(FATAL, nil, false, format, arg)
 
-	os.Exit(1)
+	exit(1)
 }
 
 func Debugln(arg ...interface{}) {
-	logln(DEBUG, "", arg...)
+	if false {
+		vetln(arg...)
+	}
+	emit(DEBUG, nil, true, "", arg)
 }
-
 func Infoln(arg ...interface{}) {
-	logln(INFO, "", arg...)
+	if false {
+		vetln(arg...)
+	}
+	emit(INFO, nil, true, "", arg)
 }
-
 func Warnln(arg ...interface{}) {
-	logln(WARN, "", arg...)
+	if false {
+		vetln(arg...)
+	}
+	emit(WARN, nil, true, "", arg)
 }
-
 func Errorln(arg ...interface{}) {
-	logln(ERROR, "", arg...)
+	if false {
+		vetln(arg...)
+	}
+	emit(ERROR, nil, true, "", arg)
 }
 
 func Fatalln(arg ...interface{}) {
-	logln(FATAL, "", arg...)
+	if false {
+		vetln(arg...)
+	}
+	emit(FATAL, nil, true, "", arg)
 
-	os.Exit(1)
+	exit(1)
 }
+
+// vetf and vetln are never called at run time. The Debug..Fatalln funcs
+// call them under "if false", so go vet still treats those funcs as printf
+// and print wrappers and checks the format at every call site.
+func vetf(format string, arg ...interface{}) { _ = fmt.Sprintf(format, arg...) }
+func vetln(arg ...interface{})               { _ = fmt.Sprint(arg...) }

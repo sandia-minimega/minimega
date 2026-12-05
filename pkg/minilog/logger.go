@@ -1,94 +1,70 @@
 package minilog
 
 import (
-	"fmt"
-	"runtime"
 	"strconv"
 	"strings"
 )
 
+// logger is what a text sink writes to: a log.Logger or a Ring.
 type logger interface {
 	Println(...interface{})
 }
 
-type minilogger struct {
-	// embed
-	logger
-
-	Level   Level
-	Color   bool // print in color
-	filters []string
-}
-
-func (l *minilogger) prologue(level Level, name string) (msg string) {
-	switch level {
-	case DEBUG:
-		msg += "DEBUG "
-	case INFO:
-		msg += "INFO "
-	case WARN:
-		msg += "WARN "
-	case ERROR:
-		msg += "ERROR "
-	default:
-		msg += "FATAL "
+// text builds the legacy text line (without time, golog or the Ring adds it):
+//
+//	LEVEL file.go:12: msg k=v
+//
+// With color, ANSI codes come before the level and a reset ends the line.
+func (r *rec) text(color bool) string {
+	var b strings.Builder
+	if color {
+		b.WriteString(colorLine)
 	}
-
-	if name == "" {
-		_, file, line, _ := runtime.Caller(4)
-		short := file
-		for i := len(file) - 1; i > 0; i-- {
-			if file[i] == '/' {
-				short = file[i+1:]
-				break
-			}
-		}
-		msg += short + ":" + strconv.Itoa(line) + ": "
+	b.WriteString(levelName(r.level))
+	b.WriteByte(' ')
+	if r.name != "" {
+		b.WriteString(r.name)
 	} else {
-		msg += name + ": "
+		pi := lookupPC(r.pc)
+		b.WriteString(pi.base)
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(pi.line))
 	}
-
-	if l.Color {
-		msg = colorLine + msg
-		switch level {
+	b.WriteString(": ")
+	if color {
+		switch r.level {
 		case DEBUG:
-			msg += colorDebug
+			b.WriteString(colorDebug)
 		case INFO:
-			msg += colorInfo
+			b.WriteString(colorInfo)
 		case WARN:
-			msg += colorWarn
+			b.WriteString(colorWarn)
 		case ERROR:
-			msg += colorError
+			b.WriteString(colorError)
 		default:
-			msg += colorFatal
+			b.WriteString(colorFatal)
 		}
 	}
-	return
+	b.WriteString(r.msg)
+	for _, a := range r.attrs {
+		b.WriteByte(' ')
+		b.WriteString(a.Key)
+		b.WriteByte('=')
+		b.WriteString(quoteValue(a.Value.Resolve().String()))
+	}
+	if color {
+		b.WriteString(Reset)
+	}
+
+	return b.String()
 }
 
-func (l *minilogger) epilogue() string {
-	if l.Color {
-		return Reset
+// quoteValue quotes a field value that would break the k=v list.
+func quoteValue(v string) string {
+	if v == "" || strings.ContainsFunc(v, func(c rune) bool {
+		return c <= ' ' || c == '=' || c == '"' || c == 0x7f
+	}) {
+		return strconv.Quote(v)
 	}
-	return ""
-}
-
-func (l *minilogger) log(level Level, name, format string, arg ...interface{}) {
-	msg := l.prologue(level, name) + fmt.Sprintf(format, arg...) + l.epilogue()
-	for _, f := range l.filters {
-		if strings.Contains(msg, f) {
-			return
-		}
-	}
-	l.Println(msg)
-}
-
-func (l *minilogger) logln(level Level, name string, arg ...interface{}) {
-	msg := l.prologue(level, name) + fmt.Sprint(arg...) + l.epilogue()
-	for _, f := range l.filters {
-		if strings.Contains(msg, f) {
-			return
-		}
-	}
-	l.Println(msg)
+	return v
 }

@@ -44,7 +44,9 @@ func recover() error {
 
 			name := strings.TrimSpace(string(body))
 
-			log.Info("recovering vm %s (ID: %s)", name, vm.VMID)
+			rl := log.With("vm", name, "ns", namespace)
+
+			rl.Info("recovering vm (ID: %s)", vm.VMID)
 
 			f, err := os.Open(filepath.Join(*f_base, vm.VMID, "config"))
 			if err != nil {
@@ -63,9 +65,8 @@ func recover() error {
 			// expose the KVM VNC shim and require Android-specific runtime reconstruction,
 			// so do not treat them as KVM VMs during recovery.
 			if androidConfigured(cfg.AndroidConfig) {
-				log.Warn(
-					"skipping recovery of Android VM %s (ID: %s, PID: %d): Android recovery is not supported",
-					name,
+				rl.Warn(
+					"skipping recovery of Android VM (ID: %s, PID: %d): Android recovery is not supported",
 					vm.VMID,
 					vm.PID,
 				)
@@ -156,7 +157,7 @@ func recover() error {
 			kvm.State = state
 
 			if state == VM_RUNNING || state == VM_PAUSED {
-				log.Info("finding process for vm %s (ID: %s)", name, vm.VMID)
+				rl.Info("finding process (ID: %s)", vm.VMID)
 
 				proc, err := os.FindProcess(vm.PID)
 				if err != nil {
@@ -168,7 +169,7 @@ func recover() error {
 
 				kvm.waitForExit(proc, wait)
 
-				log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
+				rl.Info("connecting to QEMU QMP (ID: %s)", vm.VMID)
 
 				if err := kvm.connectQMP(); err != nil {
 					return fmt.Errorf("unable to connect QMP for vm %s: %w", vm.VMID, err)
@@ -177,7 +178,7 @@ func recover() error {
 				go kvm.qmpLogger()
 
 				if !kvm.Baremetal {
-					log.Info("connecting to VNC for vm %s (ID: %s)", name, vm.VMID)
+					rl.Info("connecting to VNC (ID: %s)", vm.VMID)
 				}
 
 				if err := kvm.connectVNC(); err != nil {

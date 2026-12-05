@@ -1,0 +1,4 @@
+"FATAL golden_fatal_test.go:14: fatal 1\n"
+"FATAL golden_fatal_test.go:15: fatalln2x\n"
+"\x1b[33mFATAL golden_fatal_test.go:14: \x1b[31mfatal 1\x1b[0m\n"
+"\x1b[33mFATAL golden_fatal_test.go:15: \x1b[31mfatalln2x\x1b[0m\n"

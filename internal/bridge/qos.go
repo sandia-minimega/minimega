@@ -173,7 +173,7 @@ func (b *Bridge) RemoveQos(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	log.Info("clearing qos for tap %s", tap)
+	log.With("tap", tap).Debug("clearing qos")
 
 	t, ok := b.taps[tap]
 	if !ok {
@@ -186,7 +186,7 @@ func (b *Bridge) UpdateQos(tap string, op QosOption) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	log.Info("updating qos for tap %s", tap)
+	log.With("tap", tap).Debug("updating qos")
 
 	t, ok := b.taps[tap]
 	if !ok {

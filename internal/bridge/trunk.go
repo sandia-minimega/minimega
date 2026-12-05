@@ -15,7 +15,7 @@ func (b *Bridge) AddTrunk(iface string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	log.Info("adding trunk port on bridge %v: %v", b.Name, iface)
+	log.With("bridge", b.Name).Debug("adding trunk port: %v", iface)
 
 	if b.trunks[iface] {
 		return fmt.Errorf("bridge already trunking to %v", iface)
@@ -38,7 +38,7 @@ func (b *Bridge) RemoveTrunk(iface string) error {
 }
 
 func (b *Bridge) removeTrunk(iface string) error {
-	log.Info("removing trunk from bridge %v: %v", b.Name, iface)
+	log.With("bridge", b.Name).Debug("removing trunk: %v", iface)
 
 	if !b.trunks[iface] {
 		return fmt.Errorf("unknown trunk: %v", iface)

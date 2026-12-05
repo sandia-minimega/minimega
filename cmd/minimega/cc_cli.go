@@ -553,7 +553,7 @@ func cliCCTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		return vmNotFound(v)
 	}
 
-	log.Debug("got vm: %v %v", vm.GetID(), vm.GetName())
+	vmLog(vm).Debug("got vm: %v", vm.GetID())
 
 	uuid := vm.GetUUID()
 
@@ -1006,7 +1006,7 @@ func cliCCProcess(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		if vm == nil {
 			return vmNotFound(v)
 		}
-		log.Debug("got vm: %v %v", vm.GetID(), vm.GetName())
+		vmLog(vm).Debug("got vm: %v", vm.GetID())
 		activeVms = []string{vm.GetUUID()}
 	}
 
@@ -1360,7 +1360,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 			return
 		}
 
-		log.Debug("ufs for %v started on %v", vm.GetUUID(), port)
+		vmLog(vm).Debug("ufs for %v started on %v", vm.GetUUID(), port)
 
 		mnt := ccMount{
 			Name: vm.GetName(),
@@ -1377,7 +1377,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 			return
 		}
 
-		log.Info("mount for %v from :%v to %v", vm.GetUUID(), port, path)
+		vmLog(vm).Info("mount for %v from :%v to %v", vm.GetUUID(), port, path)
 
 		// do the mount
 		opts := fmt.Sprintf("trans=tcp,port=%v,version=9p2000", port)
@@ -1385,7 +1385,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 		if err := syscall.Mount("127.0.0.1", path, "9p", 0, opts); err != nil {
 			if err := ns.ccServer.DisconnectUFS(vm.GetUUID()); err != nil {
 				// zombie UFS
-				log.Error("unable to disconnect ufs for %v: %v", vm.GetUUID(), err)
+				vmLog(vm).Error("unable to disconnect ufs for %v: %v", vm.GetUUID(), err)
 			}
 			resp.Error = err.Error()
 
@@ -1441,7 +1441,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 	} else if port == 0 {
 		resp.Error = "unable to find UFS port"
 	} else {
-		log.Info("remote mount for %v from %v:%v to %v", vm.GetUUID(), vm.GetHost(), port, path)
+		vmLog(vm).Info("remote mount for %v from %v:%v to %v", vm.GetUUID(), vm.GetHost(), port, path)
 
 		addr, err := net.ResolveIPAddr("ip", vm.GetHost())
 		if err != nil {
@@ -1451,7 +1451,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 			return
 		}
 
-		log.Info("resolved host %v to %v", vm.GetHost(), addr)
+		vmLog(vm).Info("resolved host %v to %v", vm.GetHost(), addr)
 
 		// do the (remote) mount
 		opts := fmt.Sprintf("trans=tcp,port=%v,version=9p2000", port)

@@ -461,7 +461,7 @@ func (vm *KvmVM) Flush() error {
 		// assigned to any bridges.
 		if net.VLAN == DisconnectedVLAN {
 			if err := bridge.DestroyTap(net.Tap); err != nil {
-				log.Error("leaked tap %v: %v", net.Tap, err)
+				vm.logger().Error("leaked tap %v: %v", net.Tap, err)
 			}
 
 			continue
@@ -473,7 +473,7 @@ func (vm *KvmVM) Flush() error {
 		}
 
 		if err := br.DestroyTap(net.Tap); err != nil {
-			log.Error("leaked tap %v: %v", net.Tap, err)
+			vm.logger().Error("leaked tap %v: %v", net.Tap, err)
 		}
 	}
 
@@ -493,7 +493,7 @@ func (vm *KvmVM) Start() (err error) {
 	}
 
 	if vm.State == VM_QUIT || vm.State == VM_ERROR {
-		log.Info("relaunching VM: %v", vm.ID)
+		vm.logger().Info("relaunching VM")
 
 		// Create a new channel since we closed the other one to indicate that
 		// the VM should quit.
@@ -505,7 +505,7 @@ func (vm *KvmVM) Start() (err error) {
 		}
 	}
 
-	log.Info("starting VM: %v", vm.ID)
+	vm.logger().Info("starting VM")
 	if err := vm.q.Start(); err != nil {
 		return vm.setErrorf("unable to start: %v", err)
 	}
@@ -520,14 +520,14 @@ func (vm *KvmVM) Stop() error {
 	defer vm.lock.Unlock()
 
 	if vm.Name == "vince" {
-		log.Warn("vince is unstoppable")
+		vm.logger().Warn("vince is unstoppable")
 	}
 
 	if vm.State != VM_RUNNING {
 		return vmNotRunning(strconv.Itoa(vm.ID))
 	}
 
-	log.Info("stopping VM: %v", vm.ID)
+	vm.logger().Info("stopping VM")
 	if err := vm.q.Stop(); err != nil {
 		return vm.setErrorf("unstoppable: %v", vm.ID)
 	}
@@ -654,7 +654,7 @@ func (vm *KvmVM) QMPRaw(input string) (string, error) {
 func (vm *KvmVM) Save(filename string) error {
 	// skip save if using kernel/initrd or cdrom as boot device
 	if len(vm.KVMConfig.Disks) == 0 {
-		log.Warn("Skipping kvm disk save for non-disk VM: %v", vm.Name)
+		vm.logger().Warn("Skipping kvm disk save for non-disk VM")
 		return nil
 	}
 
@@ -692,7 +692,7 @@ func (vm *KvmVM) Save(filename string) error {
 			// Appending drive number if there are multiple drives.
 			name = fmt.Sprintf("%s.%d", filename, d)
 		}
-		log.Info("Saving disk %s to %s", devi, name)
+		vm.logger().Info("Saving disk %s to %s", devi, name)
 
 		if err := vm.q.SaveDisk(name, devi); err != nil {
 			return err
@@ -806,11 +806,11 @@ func (vm *KvmVM) connectQMP() (err error) {
 	for count := 0; count < QMP_CONNECT_RETRY; count++ {
 		vm.q, err = qmp.Dial(vm.path("qmp"))
 		if err == nil {
-			log.Debug("qmp dial to %v successful", vm.ID)
+			vm.logger().Debug("qmp dial successful")
 			return
 		}
 
-		log.Debug("qmp dial to %v : %v, redialing in %v", vm.ID, err, delay)
+		vm.logger().Debug("qmp dial: %v, redialing in %v", err, delay)
 		time.Sleep(delay)
 	}
 
@@ -827,7 +827,7 @@ func (vm *KvmVM) proxyVNC(ns *Namespace, addr string, remote net.Conn) {
 
 	local, err := net.Dial("unix", vm.path("vnc"))
 	if err != nil {
-		log.Error("unable to dial vnc socket of vm %v: %v", name, err)
+		vm.logger().Error("unable to dial vnc socket: %v", err)
 		return
 	}
 
@@ -837,7 +837,7 @@ func (vm *KvmVM) proxyVNC(ns *Namespace, addr string, remote net.Conn) {
 		OnMessage:         func(m vnc.ClientMessage) { ns.Recorder.Route(name, m) },
 		OnPaste: func(text string) {
 			if err := ns.Player.Paste(name, addr, text); err != nil {
-				log.Warn("unable to paste to vm %v: %v", name, err)
+				vm.logger().Warn("unable to paste: %v", err)
 			}
 		},
 	}
@@ -901,7 +901,7 @@ func (vm *KvmVM) addTap(name, bridge, mac string, vlan int, qinq bool) (string, 
 			// the caller has not recorded the tap yet, so nothing else
 			// would destroy it
 			if err := br.DestroyTap(tap); err != nil {
-				log.Error("unable to destroy tap %v: %v", tap, err)
+				vm.logger().Error("unable to destroy tap %v: %v", tap, err)
 			}
 			return tap, err
 		}
@@ -964,7 +964,7 @@ func (vm *KvmVM) createBonds() error {
 // launch is the low-level launch function for KVM VMs. The caller should hold
 // the VM's lock.
 func (vm *KvmVM) launch() error {
-	log.Info("launching vm: %v", vm.ID)
+	vm.logger().Info("launching vm")
 
 	// If this is the first time launching the VM, do the final configuration
 	// check and create directories for it.
@@ -1020,7 +1020,7 @@ func (vm *KvmVM) launch() error {
 
 	args := vmConfig.qemuArgs(vm.ID, vm.instancePath)
 	args = vmConfig.applyQemuOverrides(args)
-	log.Debug("final qemu args: %#v", args)
+	vm.logger().Debug("final qemu args: %#v", args)
 
 	// if the QemuPath is not absolute, try a lookup based on $PATH
 	qemu := vm.QemuPath
@@ -1062,7 +1062,7 @@ func (vm *KvmVM) launch() error {
 	}
 
 	vm.Pid = cmd.Process.Pid
-	log.Debug("vm %v has pid %v", vm.ID, vm.Pid)
+	vm.logger().Debug("pid %v", vm.Pid)
 
 	// Channel to signal when the process has exited
 	var waitChan = make(chan bool)
@@ -1156,9 +1156,9 @@ func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
 
 		select {
 		case <-wait:
-			log.Info("VM %v exited", vm.ID)
+			vm.logger().Info("VM exited")
 		case <-vm.kill:
-			log.Info("Killing VM %v", vm.ID)
+			vm.logger().Info("Killing VM")
 			p.Kill()
 			<-wait
 		}
@@ -1218,11 +1218,11 @@ func (vm *KvmVM) AddNIC(nic NetConfig) error {
 		vm.Networks = vm.Networks[:len(vm.Networks)-1]
 		if br, err := getBridge(nic.Bridge); err == nil {
 			if err := br.DestroyTap(nic.Tap); err != nil {
-				log.Error("unable to destroy tap %v: %v", nic.Tap, err)
+				vm.logger().Error("unable to destroy tap %v: %v", nic.Tap, err)
 			}
 		}
 		if err := vm.writeTaps(); err != nil {
-			log.Error("unable to write taps: %v", err)
+			vm.logger().Error("unable to write taps: %v", err)
 		}
 	}
 
@@ -1248,16 +1248,16 @@ func (vm *KvmVM) qmpAddNIC(nic NetConfig) error {
 	if err = hmpResult(r, err); err != nil {
 		return err
 	}
-	log.Debugln("qmp netdev_add response:", r)
+	vm.logger().Debugln("qmp netdev_add response:", r)
 
 	r, err = vm.q.NicAdd(nic.Tap, nic.Tap, "pci.0", nic.Driver, nic.MAC)
 	if err = hmpResult(r, err); err != nil {
 		if err := hmpResult(vm.q.HumanMonitorCommand("netdev_del " + nic.Tap)); err != nil {
-			log.Error("unable to delete netdev %v: %v", nic.Tap, err)
+			vm.logger().Error("unable to delete netdev %v: %v", nic.Tap, err)
 		}
 		return err
 	}
-	log.Debugln("qmp device_add response:", r)
+	vm.logger().Debugln("qmp device_add response:", r)
 
 	return nil
 }
@@ -1310,23 +1310,23 @@ func (vm *KvmVM) Hotplug(f, version, serial string) error {
 	}
 
 	hid := fmt.Sprintf("hotplug%v", id)
-	log.Debugln("hotplug generated id:", hid)
+	vm.logger().Debugln("hotplug generated id:", hid)
 
 	r, err := vm.q.DriveAdd(hid, f)
 	if err = hmpResult(r, err); err != nil {
 		return fmt.Errorf("drive_add: %v", err)
 	}
-	log.Debugln("hotplug drive_add response:", r)
+	vm.logger().Debugln("hotplug drive_add response:", r)
 
 	r, err = vm.q.USBDeviceAdd(hid, bus, serial)
 	if err = hmpResult(r, err); err != nil {
 		if _, derr := vm.q.DriveDel(hid); derr != nil {
-			log.Error("unable to remove drive %v: %v", hid, derr)
+			vm.logger().Error("unable to remove drive %v: %v", hid, derr)
 		}
 		return fmt.Errorf("device_add: %v", err)
 	}
 
-	log.Debugln("hotplug usb device add response:", r)
+	vm.logger().Debugln("hotplug usb device add response:", r)
 	vm.hotplug[id] = vmHotplug{f, version}
 
 	return nil
@@ -1358,7 +1358,7 @@ func (vm *KvmVM) HotplugRemove(id int) error {
 
 func (vm *KvmVM) hotplugRemove(id int) error {
 	hid := fmt.Sprintf("hotplug%v", id)
-	log.Debugln("hotplug id:", hid)
+	vm.logger().Debugln("hotplug id:", hid)
 	if _, ok := vm.hotplug[id]; !ok {
 		return errors.New("no such hotplug device")
 	}
@@ -1368,13 +1368,13 @@ func (vm *KvmVM) hotplugRemove(id int) error {
 		return err
 	}
 
-	log.Debugln("hotplug usb device del response:", resp)
+	vm.logger().Debugln("hotplug usb device del response:", resp)
 	resp, err = vm.q.DriveDel(hid)
 	if err != nil {
 		return err
 	}
 
-	log.Debugln("hotplug usb drive del response:", resp)
+	vm.logger().Debugln("hotplug usb drive del response:", resp)
 	delete(vm.hotplug, id)
 	return nil
 }
@@ -1789,7 +1789,7 @@ func (c QemuOverrides) WriteConfig(w io.Writer) error {
 // log any asynchronous messages, such as vnc connects, to log.Info
 func (vm KvmVM) qmpLogger() {
 	for v := vm.q.Message(); v != nil; v = vm.q.Message() {
-		log.Info("VM %v received asynchronous message: %v", vm.ID, v)
+		vm.logger().Info("received asynchronous message: %v", v)
 	}
 }
 
