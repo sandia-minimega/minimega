@@ -40,6 +40,10 @@ flowchart LR
    scripts are in `image/overlay/`. The unpacked rootfs is ~100 MiB and an
    initramfs lives in RAM (it may use about half of it), so the guests get
    352–448 MB each: 23 VMs take ~8.9 GB of a standard runner's 16 GB.
+   CI caches the guest. The cache key changes each week and when
+   `image/`, `run.sh`, or the `vmbetter` source changes. With a cached guest,
+   `run.sh` replaces `miniccc`, `minirouter`, and `protonuke` in the initrd
+   with the ones in the image under test (`LIVE_GUEST_AGENTS=1`).
 3. **Deployment** — the container starts with the flags from
    `docker/README.md` (privileged, `/dev`, `/lib/modules`, `/tmp/minimega`).
 4. **Topology** — the group's `topology.mm` is loaded with `mm read`, exercising the CLI

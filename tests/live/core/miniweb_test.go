@@ -204,7 +204,7 @@ func testMiniwebVMs(t *testing.T) {
 	}
 
 	// vm top samples CPU over time, so give it a moment to report every VM
-	harness.Eventually(t, time.Minute, 5*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		code, _, body := webDo(t, http.MethodGet, nsPath("/vms/top.json"))
 		var rows []map[string]string
 		if err := json.Unmarshal(body, &rows); code != http.StatusOK || err != nil {
@@ -382,7 +382,7 @@ func testMiniwebVMControl(t *testing.T) {
 		t.Errorf("state after POST stop = %v", s)
 	}
 	post("start")
-	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
 		if s := state(); s != "RUNNING" {
 			return fmt.Errorf("state after POST start = %v", s)
 		}

@@ -52,13 +52,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Free disk space
-        run: |
-          # the image, its guest build and 23 VMs need room; drop preinstalled
-          # toolchains we do not use
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup || true
-          df -h /
-
       - name: Check host support (KVM, Open vSwitch)
         run: |
           # GitHub-hosted Linux runners expose /dev/kvm; make it usable and
@@ -70,7 +63,7 @@ jobs:
           ls -l /dev/kvm
           sudo modprobe openvswitch
           lsmod | grep -E '^(kvm|openvswitch)'
-          nproc; free -h
+          nproc; free -h; df -h /
 
       - name: Build container image
         if: env.BUILD == 'true'
@@ -81,6 +74,9 @@ jobs:
           push: false
           load: true
           tags: ${{ env.IMAGE }}
+          # the Test workflow runs the unit tests of a pull request; a manual
+          # run keeps them
+          build-args: CHECKS=${{ github.event_name == 'pull_request' && '0' || '1' }}
 
       - name: Use the local image
         if: env.BUILD == 'true'
@@ -94,12 +90,34 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The guest changes when its configuration, run.sh, or vmbetter
+      # changes, and once a week for Debian updates. A cached guest gets
+      # the agents of the image under test. hashFiles ignores file modes.
+      - name: Compute the guest cache key
+        id: guest-week
+        run: |
+          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+          echo "modes=$(git ls-files -s tests/live/image | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the guest image
+        id: guest
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/live-guest
+          key: live-guest-${{ steps.guest-week.outputs.week }}-${{ steps.guest-week.outputs.modes }}-${{ hashFiles('tests/live/image/**', 'tests/live/run.sh', 'cmd/vmbetter/**', 'internal/vmconfig/**', 'internal/nbd/**') }}
+
+      - name: Use the cached guest image
+        if: steps.guest.outputs.cache-hit == 'true'
+        run: |
+          echo "LIVE_GUEST_DIR=${{ runner.temp }}/live-guest" >> "$GITHUB_ENV"
+          echo "LIVE_GUEST_AGENTS=1" >> "$GITHUB_ENV"
+
       - name: Build test binary
         run: go test -c -tags live -o "${{ runner.temp }}/live.test" ./tests/live/core
 
       - name: Run live tests
         run: |
-          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL \
+          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS \
             LIVE_TEST_BIN="${{ runner.temp }}/live.test" \
             LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" \
             tests/live/run.sh "$IMAGE"
@@ -107,6 +125,21 @@ jobs:
       - name: Fix artifact permissions
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" live-artifacts || true
+
+      - name: Stage the guest image for the cache
+        # a manual run can test an image whose vmbetter differs from the checkout
+        if: success() && steps.guest.outputs.cache-hit != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.image != '')
+        run: |
+          mkdir -p "${{ runner.temp }}/live-guest"
+          cp live-artifacts/guest/live.kernel live-artifacts/guest/live.initrd "${{ runner.temp }}/live-guest/"
+
+      - name: Save the guest image
+        # a manual run can test an image whose vmbetter differs from the checkout
+        if: success() && steps.guest.outputs.cache-hit != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.image != '')
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/live-guest
+          key: ${{ steps.guest.outputs.cache-primary-key }}
 
       - name: Upload artifacts
         if: always()
