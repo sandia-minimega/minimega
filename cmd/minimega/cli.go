@@ -55,6 +55,8 @@ func cliSetup() {
 	registerHandlers("io", ioCLIHandlers)
 	registerHandlers("log", logCLIHandlers)
 	registerHandlers("meshage", meshageCLIHandlers)
+	registerHandlers("heal", healCLIHandlers)
+	registerHandlers("heal", healQueryHandlers)
 	registerHandlers("misc", miscCLIHandlers)
 	registerHandlers("namespace", namespaceCLIHandlers)
 	registerHandlers("nuke", nukeCLIHandlers)

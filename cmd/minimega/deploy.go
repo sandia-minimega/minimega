@@ -5,11 +5,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -68,9 +71,26 @@ flags used when launching minimega.`,
 	},
 }
 
+// deployMu guards the three deploy settings below. The CLI writes them while
+// the heal loop reads them.
+var deployMu sync.Mutex
 var deployFlags []string
 var deployStdout string
 var deployStderr string
+
+// deploySettings is a copy of the deploy settings.
+type deploySettings struct {
+	flags          []string
+	stdout, stderr string // empty means /dev/null
+}
+
+// deploySnapshot copies the deploy settings under the lock.
+func deploySnapshot() deploySettings {
+	deployMu.Lock()
+	defer deployMu.Unlock()
+
+	return deploySettings{deployGetFlagList(), deployStdout, deployStderr}
+}
 
 func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	hosts := c.StringArgs["hosts"]
@@ -84,9 +104,14 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			return nil
 		}
 
+		deployMu.Lock()
 		deployFlags = flagsList
+		deployMu.Unlock()
 		return nil
 	} else if c.BoolArgs["stdout"] {
+		deployMu.Lock()
+		defer deployMu.Unlock()
+
 		if c.StringArgs["path"] == "" {
 			resp.Response = deployStdout
 			return nil
@@ -95,6 +120,9 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		deployStdout = c.StringArgs["path"]
 		return nil
 	} else if c.BoolArgs["stderr"] {
+		deployMu.Lock()
+		defer deployMu.Unlock()
+
 		if c.StringArgs["path"] == "" {
 			resp.Response = deployStderr
 			return nil
@@ -123,7 +151,38 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	// launch minimega on each remote node
 	errs2 := deployRun(hostsExpanded, user, remotePath, sudo)
 
-	return makeErrSlice(append(errs, errs2...))
+	// let heal know which hosts to watch: only those that started
+	allErrs := append(errs, errs2...)
+	healRecordDeploy(deployOK(hostsExpanded, allErrs), deploySnapshot().flags)
+
+	return makeErrSlice(allErrs)
+}
+
+// hostError is the error of one host. Its text is the text of err.
+type hostError struct {
+	host string
+	err  error
+}
+
+func (e hostError) Error() string { return e.err.Error() }
+
+// deployOK returns the hosts that have no hostError in errs.
+func deployOK(hosts []string, errs []error) []string {
+	failed := map[string]bool{}
+	for _, err := range errs {
+		var he hostError
+		if errors.As(err, &he) {
+			failed[he.host] = true
+		}
+	}
+
+	var ok []string
+	for _, h := range hosts {
+		if !failed[h] {
+			ok = append(ok, h)
+		}
+	}
+	return ok
 }
 
 func deployCopy(hosts []string, user, remotePath string) []error {
@@ -135,17 +194,12 @@ func deployCopy(hosts []string, user, remotePath string) []error {
 	log.Debug("minimega binary: %v", minimegaBinary)
 
 	for _, host := range hosts {
-		command := []string{"scp", "-B", "-o", "StrictHostKeyChecking=no", minimegaBinary}
-		if user != "" {
-			command = append(command, fmt.Sprintf("%v@%v:%v", user, host, remotePath))
-		} else {
-			command = append(command, fmt.Sprintf("%v:%v", host, remotePath))
-		}
+		command := scpArgs(manualSSHOpts, minimegaBinary, user, host, remotePath)
 		log.Debug("scp command: %v", command)
 
-		out, err := processWrapper(command...)
+		out, err := sshRunner(context.Background(), command...)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			errs = append(errs, hostError{host, fmt.Errorf("%v: %v", err, out)})
 		}
 	}
 
@@ -158,53 +212,60 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 	var errs []error
 
 	// minimega command
-	flags := deployGetFlags()
+	snap := deploySnapshot()
+	flags := strings.Join(snap.flags, " ")
 	log.Debug("minimega flags: %v", flags)
 
-	stdout := "/dev/null"
-	if deployStdout != "" {
-		stdout = deployStdout
+	stdout, stderr := snap.stdout, snap.stderr
+	if stdout == "" {
+		stdout = "/dev/null"
 	}
-	stderr := "/dev/null"
-	if deployStderr != "" {
-		stderr = deployStderr
+	if stderr == "" {
+		stderr = "/dev/null"
 	}
 
-	var minimegaCommand string
-	if sudo {
-		minimegaCommand = fmt.Sprintf("sudo -b nohup %v %v > %v 2> %v &", remotePath, flags, stdout, stderr)
-	} else {
-		minimegaCommand = fmt.Sprintf("nohup %v %v > %v 2>%v &", remotePath, flags, stdout, stderr)
-	}
+	minimegaCommand := deployLaunchCommand(remotePath, flags, stdout, stderr, sudo)
 
 	for _, host := range hosts {
-		command := []string{"ssh", "-o", "StrictHostKeyChecking=no"}
-		if user != "" {
-			command = append(command, fmt.Sprintf("%v@%v", user, host))
-		} else {
-			command = append(command, fmt.Sprintf("%v", host))
-		}
-		command = append(command, minimegaCommand)
+		command := sshArgs(manualSSHOpts, user, host, minimegaCommand)
 		log.Debug("ssh command: %v", command)
 
-		out, err := processWrapper(command...)
+		out, err := sshRunner(context.Background(), command...)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			errs = append(errs, hostError{host, fmt.Errorf("%v: %v", err, out)})
 		}
 	}
 
 	return errs
 }
 
-func deployGetFlags() string {
-	if deployFlags != nil {
-		f := strings.Join(deployFlags, " ")
+// deployLaunchCommand builds the remote shell line that starts minimega.
+func deployLaunchCommand(remotePath, flags, stdout, stderr string, sudo bool) string {
+	if sudo {
+		return fmt.Sprintf("sudo -b nohup %v %v > %v 2> %v &", remotePath, flags, stdout, stderr)
+	}
+	return fmt.Sprintf("nohup %v %v > %v 2>%v &", remotePath, flags, stdout, stderr)
+}
 
-		if !strings.Contains(f, "nostdin") {
-			f += " -nostdin=true"
+// deployGetFlags returns the flags for a remote minimega as one string.
+func deployGetFlags() string {
+	deployMu.Lock()
+	defer deployMu.Unlock()
+
+	return strings.Join(deployGetFlagList(), " ")
+}
+
+// deployGetFlagList returns the flags for a remote minimega. The caller must
+// hold deployMu or be the only user of deployFlags.
+func deployGetFlagList() []string {
+	if deployFlags != nil {
+		flags := append([]string(nil), deployFlags...)
+
+		if !strings.Contains(strings.Join(flags, " "), "nostdin") {
+			flags = append(flags, "-nostdin=true")
 		}
 
-		return f
+		return flags
 	}
 
 	// Default to having all mesh nodes using this node as the head node for
@@ -224,10 +285,12 @@ func deployGetFlags() string {
 		}
 	})
 
-	return strings.Join(flags, " ")
+	return flags
 }
 
 func cliDeployClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	deployMu.Lock()
 	deployFlags = nil
+	deployMu.Unlock()
 	return nil
 }
