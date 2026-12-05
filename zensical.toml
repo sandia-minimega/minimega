@@ -32,6 +32,7 @@ Home = "index.md"
 [[project.nav]]
 "User Guides" = [
   { "Cluster Setup" = "articles/cluster.md" },
+  { "Mesh Heal" = "articles/heal.md" },
   { "File Management" = "articles/file.md" },
   { Namespaces = "articles/namespaces.md" },
   { "Virtual Machine Types" = "articles/vmtypes.md" },
