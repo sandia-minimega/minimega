@@ -61,7 +61,7 @@ func ccActiveMismatch(t *testing.T) []string {
 // for longer than a client needs to connect again.
 func wantCCActiveMatch(t *testing.T) {
 	t.Helper()
-	harness.Eventually(t, 20*time.Second, 2*time.Second, func() error {
+	harness.Eventually(t, 20*time.Second, time.Second, func() error {
 		if bad := ccActiveMismatch(t); len(bad) > 0 {
 			return fmt.Errorf("vm info and cc clients disagree:\n%v", strings.Join(bad, "\n"))
 		}
@@ -209,7 +209,7 @@ func sameNames(got, want []string) bool {
 // what minimega knows about the VM.
 func testCCClientInfo(t *testing.T) {
 	// clients report their addresses with the next heartbeat
-	harness.Eventually(t, time.Minute, 5*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		vms := harness.VMInfo(t)
 		clients := map[string]harness.Row{}
 		for _, c := range harness.MustTable(t, "cc clients") {
@@ -257,6 +257,15 @@ func ccCommandRows(t *testing.T) map[int]harness.Row {
 		rows[id] = r
 	}
 	return rows
+}
+
+// wantIssued fails unless cc command id went to exactly want clients. A
+// filter that matches too many clients then fails before their responses arrive.
+func wantIssued(t *testing.T, id, want int) {
+	t.Helper()
+	if r := ccCommandRows(t)[id]; r["issued"] != strconv.Itoa(want) {
+		t.Errorf("command %d (filter %v) issued %v times, want %d", id, r["filter"], r["issued"], want)
+	}
 }
 
 // testCCFilters checks which clients each kind of cc filter selects.
@@ -371,7 +380,7 @@ func testCCCommands(t *testing.T) {
 	}
 
 	var ids []int
-	harness.Eventually(t, time.Minute, 2*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		ids = ids[:0]
 		for cid, r := range ccCommandRows(t) {
 			if r["prefix"] != prefix {
@@ -501,7 +510,7 @@ func testCCFileTransfer(t *testing.T) {
 	_, id := harness.CCRun(t, "name="+vm, "recv /tmp/big-recv.bin", 1, 2*time.Minute)
 	uuid := harness.VMInfo(t)[vm]["uuid"]
 	path := filepath.Join(harness.MMFiles, harness.Namespace, "miniccc_responses", strconv.Itoa(id), uuid, "tmp", "big-recv.bin")
-	harness.Eventually(t, time.Minute, 2*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -529,7 +538,7 @@ func testCCGuestTags(t *testing.T) {
 	harness.CCOK(t, vm, fmt.Sprintf("miniccc -tag %v %v", key, value))
 
 	// the tag travels with the next heartbeat of the client
-	harness.Eventually(t, time.Minute, 2*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		rows := harness.MustTable(t, fmt.Sprintf("vm tag %v %v", vm, key))
 		if len(rows) != 1 || rows[0]["value"] != value {
 			return fmt.Errorf("vm tag %v %v = %v, want %v", vm, key, rows, value)
@@ -556,7 +565,8 @@ func testCCGuestTags(t *testing.T) {
 		t.Errorf("vm tag %v = %v, want the guest tag and the tags from topology.mm", vm, all)
 	}
 
-	res, _ := harness.CCRun(t, key+"="+value, "exec hostname", 1, time.Minute)
+	res, id := harness.CCRun(t, key+"="+value, "exec hostname", 1, time.Minute)
+	wantIssued(t, id, 1)
 	if got := harness.Keys(res); !sameNames(got, []string{vm}) {
 		t.Errorf("cc filter %v=%v reached %v, want %v", key, value, got, vm)
 	}
@@ -597,7 +607,7 @@ func testCCTunnel(t *testing.T) {
 		t.Fatalf("cc tunnel list %v = %v, want one tunnel from %v to 127.0.0.1:80", vm, rows, port)
 	}
 
-	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
+	harness.Eventually(t, time.Minute, time.Second, func() error {
 		out, err := get()
 		if err != nil || !strings.HasPrefix(out, "HTTP/1.") {
 			return fmt.Errorf("http through the tunnel: %v: %q", err, out)

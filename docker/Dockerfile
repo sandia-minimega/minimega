@@ -3,9 +3,13 @@
 ARG BASE_IMAGE="ubuntu:22.04"
 ARG GO_IMAGE="golang:1.24.13"
 ARG PYTHON_IMAGE="python:3.13-slim"
+# CHECKS=0 skips the unit tests of all.bash. The live test job uses it for a
+# pull request, because the Test workflow runs them.
+ARG CHECKS=1
 
 # -- go builder --
 FROM ${GO_IMAGE} AS gobuilder
+ARG CHECKS
 
 ENV DEBIAN_FRONTEND="noninteractive"
 RUN apt-get update && apt-get install -y libpcap-dev
@@ -14,7 +18,7 @@ WORKDIR /minimega/
 
 COPY . .
 
-RUN ./scripts/all.bash
+RUN if [ "${CHECKS}" = 0 ]; then ./scripts/check.bash && ./scripts/build.bash && ./scripts/doc.bash; else ./scripts/all.bash; fi
 
 # Resolve the LICENSES symlinks, which point into web/, as the packages do.
 RUN mkdir -p /licenses && cp -rL LICENSE LICENSES /licenses/

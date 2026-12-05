@@ -36,6 +36,10 @@
 #   LIVE_GUEST_DIR        directory with a prebuilt live.kernel and live.initrd
 #                         to use instead of building them in the image (e.g.
 #                         x86 guests on an arm64 host)
+#   LIVE_GUEST_AGENTS=1   with LIVE_GUEST_DIR, replace miniccc, minirouter,
+#                         and protonuke in that initrd with the ones in the
+#                         image (the guest and the image must share an
+#                         architecture)
 #   LIVE_QEMU, LIVE_CPU   "vm config qemu" and "vm config cpu" for every VM
 #                         (e.g. /usr/bin/qemu-system-x86_64 and qemu64 to run
 #                         x86 guests without KVM)
@@ -111,6 +115,18 @@ docker image inspect "${IMAGE}" --format 'image {{.Id}} created {{.Created}}' | 
 if [[ -n "${LIVE_GUEST_DIR:-}" ]]; then
     log "using guest image from ${LIVE_GUEST_DIR}"
     cp "${LIVE_GUEST_DIR}/live.kernel" "${LIVE_GUEST_DIR}/live.initrd" "${STAGE}/" || die "no guest image in ${LIVE_GUEST_DIR}"
+    if [[ "${LIVE_GUEST_AGENTS:-0}" == "1" ]]; then
+        # repack the initrd the way vmbetter packs it, with the agents under test
+        log "replacing the guest agents with the ones in ${IMAGE}"
+        docker run --rm -v "${STAGE}:/guest" "${IMAGE}" bash -euxo pipefail -c '
+            mkdir /tmp/rootfs && cd /tmp/rootfs
+            zcat /guest/live.initrd | cpio -id --quiet
+            cp /opt/minimega/bin/miniccc /opt/minimega/bin/minirouter /opt/minimega/bin/protonuke usr/bin/
+            find . -print0 | cpio --quiet --null -o --format=newc | gzip -9 > /guest/live.initrd.new
+            mv /guest/live.initrd.new /guest/live.initrd
+        ' > "${ARTIFACTS}/logs/guest-agents.log" 2>&1 \
+            || { tail -20 "${ARTIFACTS}/logs/guest-agents.log"; die "unable to replace the guest agents"; }
+    fi
 else
     # Build with the vmbetter that ships in the image, against a staged copy of
     # the overlay holding the image's own agents (so the guest runs the binaries
@@ -137,12 +153,12 @@ else
     ' > "${ARTIFACTS}/logs/guest-build.log" 2>&1 \
         || { tail -50 "${ARTIFACTS}/logs/guest-build.log"; rm -rf "${BUILD_DIR}"; die "guest image build failed"; }
     mv "${BUILD_DIR}/live.kernel" "${BUILD_DIR}/live.initrd" "${STAGE}/" || die "vmbetter produced no live.kernel/live.initrd"
-    # keep the guest as an artifact, for LIVE_GUEST_DIR runs on hosts that cannot build it
-    mkdir -p "${ARTIFACTS}/guest" && cp "${STAGE}/live.kernel" "${STAGE}/live.initrd" "${ARTIFACTS}/guest/"
     rm -rf "${BUILD_DIR}"
     grep -E 'unpacked rootfs|bundled' "${ARTIFACTS}/logs/guest-build.log"
     log "guest image built in $(( $(date +%s) - build_start ))s: $(du -h "${STAGE}/live.initrd" | cut -f1) initrd, $(du -h "${STAGE}/live.kernel" | cut -f1) kernel"
 fi
+# keep the guest as an artifact, for LIVE_GUEST_DIR runs on hosts that cannot build it
+mkdir -p "${ARTIFACTS}/guest" && cp "${STAGE}/live.kernel" "${STAGE}/live.initrd" "${ARTIFACTS}/guest/"
 
 # Host overrides go into the common VM configuration, right after the first
 # "clear vm config", so every VM inherits them.
@@ -243,6 +259,7 @@ MM_TIMEOUT=30
     echo "## router rtr-cd"; mm namespace "${NAMESPACE}" router rtr-cd
     echo "## host"; mm host
     echo "## ovs"; timeout 30 docker exec "${CONTAINER}" ovs-vsctl show
+    echo "## disk"; df -h / "${MM_BASE}"
 } > "${ARTIFACTS}/diagnostics.txt" 2>&1
 cp -r "${MM_FILES}/${NAMESPACE}/miniccc_responses" "${ARTIFACTS}/" 2>/dev/null || true
 
