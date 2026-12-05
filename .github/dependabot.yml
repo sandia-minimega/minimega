@@ -1,0 +1,17 @@
+# web/novnc and web/xterm.js are vendored copies that minimega serves as
+# static files. Their package.json files install nothing and have no lockfile,
+# so Dependabot cannot find the installed versions and every security update
+# for them fails. Update these copies by hand when you replace them.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories:
+      - /web/novnc
+      - /web/xterm.js
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    ignore:
+      - dependency-name: "*"
+    cooldown:
+      default-days: 7
