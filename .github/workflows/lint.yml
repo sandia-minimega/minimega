@@ -7,6 +7,8 @@ on:
   push:
     branches: [master]
   pull_request:
+    # closed: only to cancel this PR's runs (see concurrency); jobs skip it
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
 
 permissions:
@@ -19,6 +21,7 @@ concurrency:
 jobs:
   actions-lock:
     name: Actions lockfile
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -31,6 +34,7 @@ jobs:
 
   prek:
     name: prek
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

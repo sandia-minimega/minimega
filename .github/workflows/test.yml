@@ -1,15 +1,27 @@
 name: Test
 on:
+  # Branches other than master run through pull_request only, so a push to an
+  # open pull request starts one run, not two. workflow_dispatch runs a branch
+  # that has no pull request.
   push:
+    branches: [master]
   pull_request:
+    # closed: only to cancel this PR's runs (see concurrency); jobs skip it
+    types: [opened, synchronize, reopened, closed]
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: test-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Run Tests
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -74,6 +86,7 @@ jobs:
             coverage.html
 
   ovs:
+    if: github.event.action != 'closed'
     # TestOVSCapture needs root and a running Open vSwitch, so it skips in the
     # job above.
     name: Run Open vSwitch Tests
