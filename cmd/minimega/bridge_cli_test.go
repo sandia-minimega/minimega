@@ -33,7 +33,11 @@ func TestTapCreateIPFailureIsReported(t *testing.T) {
 	t.Cleanup(func() { netlink.LinkDel(tapLink) })
 
 	originalVLANs, originalBase := vlans.Default, *f_base
-	defer func() { vlans.Default, *f_base = originalVLANs, originalBase }()
+	defer func() {
+		// drop a delayed write of the bridges file before the base dir goes away
+		bridgesFile.reset(func() error { return nil })
+		vlans.Default, *f_base = originalVLANs, originalBase
+	}()
 	vlans.Default = vlans.NewVLANs()
 	*f_base = t.TempDir()
 
