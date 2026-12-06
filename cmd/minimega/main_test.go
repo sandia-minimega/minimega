@@ -81,6 +81,11 @@ func TestQuitClosed(t *testing.T) {
 		{"quit 5", miniclient.ErrDisconnected, false},
 		{"vm info", miniclient.ErrDisconnected, false},
 		{"quitx", miniclient.ErrDisconnected, false},
+		{"namespace foo quit", miniclient.ErrDisconnected, true},
+		{"namespace foo quit", other, false},
+		{"namespace foo quit 5", miniclient.ErrDisconnected, false},
+		{"namespace foo vm info", miniclient.ErrDisconnected, false},
+		{"namespace quit", miniclient.ErrDisconnected, false},
 	} {
 		if got := quitClosed(tc.cmd, tc.err); got != tc.want {
 			t.Errorf("quitClosed(%q, %v) = %v, want %v", tc.cmd, tc.err, got, tc.want)
