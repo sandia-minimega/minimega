@@ -119,7 +119,7 @@ hosts already present in the mesh.
 
 ### VM configuration and lifecycle
 
-minimega supports `kvm`, `container`, and `android` VM types. `vm config` is
+minimega supports `kvm`, `container`, `android`, and `rkvm` VM types. `vm config` is
 mutable namespace-local state copied into every subsequently launched VM; it
 does not retroactively change existing VMs.
 
@@ -156,12 +156,16 @@ scheduler.
 
 ### VNC
 
+For a standalone server, set `vm config vnc_host` and `vm config vnc_port`,
+then launch and start an `rkvm` VM. See the RKVM section in the VM types article
+for the upstream protocol requirements.
+
 Each KVM VM has a VNC shim at the `vnc_port` column of `vm info`. Viewers,
 recordings, playbacks, and pastes each open a connection through it. QEMU
 allows 32 shared clients for each VM and closes each new connection after that.
 See `doc/content/articles/vnc.md`.
 
-- **Copy and paste.** `vm config bidirectional-copy-paste` selects the mode.
+- **KVM copy and paste.** `vm config bidirectional-copy-paste` selects the mode.
   With `false` (the default), the shim types client clipboard text as key
   events: printable ASCII, Tab, and Enter only, paced 10 ms for each key event,
   in order for each VM. `vnc type` uses the same path. That is approximately
@@ -170,6 +174,9 @@ See `doc/content/articles/vnc.md`.
   full"). Keys typed during a paste mix with it. With `true`, the text
   goes to QEMU `qemu-vdagent` (UTF-8, both directions). This mode needs QEMU
   6.1 or later and `spice-vdagent` in the guest.
+- **RKVM copy and paste.** The proxy forwards clipboard messages to the upstream
+  server. The upstream server determines clipboard support independently of
+  minimega's bidirectional-copy-paste setting.
 - **Recording.** `vnc record kb|fb <vm> <file>` writes on the VM host; a
   relative path is under `-filepath`. Recordings stop on `vnc stop`, VM kill,
   flush, or guest shutdown. kb files keep keysyms only: QEMU extended key events become

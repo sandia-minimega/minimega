@@ -450,7 +450,7 @@ func TestParseVMTypeAndroid(t *testing.T) {
 func TestNewVMAndroid(t *testing.T) {
 	cfg := testAndroidConfig()
 
-	vm, err := NewVM("phone0", DefaultNamespace, ANDROID, cfg)
+	vm, err := NewVM("phone0", &Namespace{Name: DefaultNamespace}, ANDROID, cfg)
 	if err != nil {
 		t.Fatalf("NewVM android failed: %v", err)
 	}
@@ -738,7 +738,7 @@ fi
 	cfg.EmulatorPath = filepath.Join(bin, "emulator")
 	cfg.ADBPath = filepath.Join(bin, "adb")
 
-	v, err := NewVM("phone0", DefaultNamespace, ANDROID, cfg)
+	v, err := NewVM("phone0", &Namespace{Name: DefaultNamespace}, ANDROID, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -267,7 +267,7 @@ func (vms *VMs) FindKvmVMs() []*KvmVM {
 // Launch takes QueuedVMs and launches them after performing a few sanity
 // checks. Launch returns any errors that occur via a channel since it launches
 // VMs asynchronously.
-func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
+func (vms *VMs) Launch(requestor string, ns *Namespace, q *QueuedVMs) <-chan error {
 	errs := make(chan error)
 
 	go func() {
@@ -289,7 +289,7 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 
 		for _, name := range q.Names {
 			// Create new VM and test it for conflicts against other VMs.
-			vm, err := NewVM(name, namespace, q.VMType, q.VMConfig)
+			vm, err := NewVM(name, ns, q.VMType, q.VMConfig)
 			if err == nil {
 				for _, vm2 := range vms.m {
 					if err = vm2.Conflicts(vm); err != nil {

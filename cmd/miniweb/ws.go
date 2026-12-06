@@ -19,7 +19,7 @@ import (
 func connectWsHandler(vmType, host string, port int) func(*websocket.Conn) {
 	return func(ws *websocket.Conn) {
 		switch vmType {
-		case "kvm":
+		case "kvm", "rkvm":
 			// Undocumented "feature" of websocket -- need to set to
 			// PayloadType in order for a direct io.Copy to work.
 			ws.PayloadType = websocket.BinaryFrame

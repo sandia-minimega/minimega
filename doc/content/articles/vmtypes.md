@@ -315,3 +315,26 @@ When launching `android` type VMs, the following occurs, in order:
 - The Android Emulator process is started with the appropriate SDK environment
 - A QMP connection is established for lifecycle management
 - Handlers are created to watch the emulator state and handle shutdown
+
+## Remote KVM (RKVM)
+
+An RKVM entry exposes a standalone VNC server through minimega. It supports a
+noVNC console in miniweb, screenshots, key and framebuffer recording, and VNC
+playback. It uses the minimega host's network to reach the server.
+
+```text
+vm config vnc_host 192.0.2.10
+vm config vnc_port 5900
+vm launch rkvm console
+vm start console
+.columns name,state,vnc_host,vnc_port vm info
+```
+
+The configured port is the upstream server port. The port shown in
+`vm info` is the local proxy port. The server must allow shared connections
+for simultaneous viewing and recording. Screenshots, recordings, and playback
+use minimega's VNC client, which requires RFB 3.3 compatibility, security type
+None, and Raw framebuffer encoding. Use a trusted network for those connections.
+
+`vm stop` changes the minimega state of the entry. The remote machine keeps
+running. `vm kill` closes the local proxy and its viewer connections.
