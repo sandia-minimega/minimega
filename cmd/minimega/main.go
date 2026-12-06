@@ -463,8 +463,17 @@ func teardown() {
 }
 
 // quitClosed reports whether err is minimega closing the connection after a
-// plain "quit", which shuts down without replying. That is success for -e.
+// plain "quit", or "namespace <name> quit" as sent with -namespace, which shut
+// down without replying. That is success for -e.
 func quitClosed(cmd string, err error) bool {
+	if !errors.Is(err, miniclient.ErrDisconnected) {
+		return false
+	}
+
 	f := strings.Fields(cmd)
-	return errors.Is(err, miniclient.ErrDisconnected) && len(f) == 1 && f[0] == "quit"
+	if len(f) == 1 {
+		return f[0] == "quit"
+	}
+
+	return len(f) == 3 && f[0] == "namespace" && f[2] == "quit"
 }
