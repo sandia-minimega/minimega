@@ -179,8 +179,10 @@ $
 ```
 
 Using `e` will connect to the local minimega instance's command port in the
-base directory, issue the command, and print any results/errors. This is
-especially useful for pipelining minimega commands with other unix utilities.
+base directory, issue the command, and print any results/errors. It exits 1
+if any response carries an error or the connection fails (a plain `quit`, which
+closes the connection without replying, exits 0). This is especially useful for
+pipelining minimega commands with other unix utilities.
 
 <a id="TOC_2.3."></a>
 

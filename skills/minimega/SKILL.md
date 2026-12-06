@@ -37,7 +37,8 @@ minimega -base /path -e vm info  # target a non-default base
 
 `-attach` and `-e` connect to `<base>/minimega`, under `/tmp/minimega` by
 default. For scripts and agents, prefer one-shot `-e` commands over an
-interactive prompt.
+interactive prompt: `-e` exits 1 if any response carries an error or the
+connection fails, so check its exit status.
 
 The repository container provides an `mm` wrapper that runs `minimega -e`:
 
