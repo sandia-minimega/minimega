@@ -613,3 +613,46 @@ func testCCTunnel(t *testing.T) {
 		t.Errorf("port %v still answers after cc tunnel close: %q", port, out)
 	}
 }
+
+// testCCAgentRestart kills the miniccc agent in one VM. The supervisor in the
+// guest must start the agent again, and minimega must see the restart count.
+func testCCAgentRestart(t *testing.T) {
+	const vm, prefix = "host-d2", "agent-restart"
+	uuid := harness.VMInfo(t)[vm]["uuid"]
+
+	restarts := func() string {
+		rows := harness.MustTable(t, fmt.Sprintf("vm tag %v miniccc_restarts", vm))
+		if len(rows) != 1 {
+			return ""
+		}
+		return rows[0]["value"]
+	}
+	waitRestarts := func(want string, timeout time.Duration) {
+		harness.Eventually(t, timeout, 2*time.Second, func() error {
+			if got := restarts(); got != want {
+				return fmt.Errorf("%v: miniccc_restarts = %q, want %q", vm, got, want)
+			}
+			return nil
+		})
+	}
+
+	waitRestarts("0", time.Minute)
+	supervisor := harness.CCOK(t, vm, "cat /tmp/miniccc/miniccc.pid")
+
+	// exec-once, so the restarted agent does not get the kill again
+	harness.MustRun(t, "cc filter name="+vm)
+	harness.MustRun(t, "cc prefix "+prefix)
+	harness.MustRun(t, `cc exec-once sh -c "kill -9 $(cat /tmp/miniccc/miniccc-agent.pid)"`)
+	harness.MustRun(t, "clear cc prefix")
+	harness.MustRun(t, "clear cc filter")
+	t.Cleanup(func() { harness.Run("cc delete command " + prefix) })
+
+	// Over serial, minimega answers the new agent only after it expires the
+	// old client (about 1 minute), and the agent retries its dial every 15 s.
+	waitRestarts("1", 3*time.Minute)
+	waitCCConnect(t, vm, uuid, time.Minute)
+
+	if got := harness.CCOK(t, vm, "cat /tmp/miniccc/miniccc.pid"); got != supervisor {
+		t.Errorf("%v: supervisor PID changed from %q to %q, want the same supervisor", vm, supervisor, got)
+	}
+}

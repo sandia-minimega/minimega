@@ -91,6 +91,38 @@ By default, miniccc will create the directory `/tmp/miniccc` to store state and
 files in. Files sent to the client will be stored in `/tmp/miniccc/files`. You
 can change this directory with the `-base` flag.
 
+On Linux, miniccc runs the client in a child process and starts it again when it
+fails. The wait before a restart starts at 1 second and doubles up to 1 minute.
+It goes back to 1 second after the client runs for 10 minutes. The client sends
+its restart count to minimega as the `miniccc_restarts` tag. The `miniccc.pid`
+file holds the PID of the supervisor, and a `SIGTERM` to it stops both
+processes. The supervisor does not start the client again when the client exits
+with status 0 or ends on `SIGTERM` or `SIGINT`. It treats these as a request to
+stop, and it stops too. This also holds for a client that an older minimega
+replaced with a miniccc from before the supervisor. To run the client without
+the supervisor, use `-supervise=false`. On Windows, install miniccc as a
+service with `-install`. The service restarts miniccc 5 seconds after it fails.
+
+When the client updates itself with `cc auto-update`, the supervisor protects
+the update. Before the client starts the new binary, it writes the file
+`miniccc-update` in the miniccc directory. The new client deletes the file when
+minimega accepts its connection. If the new client stops before that, the
+supervisor puts the old binary back and starts it. It does this one time for
+each update. The client also stops with the marker in place when minimega is
+unreachable for about 2 hours after the update. The supervisor then restores
+the old binary too. A client that runs with `-supervise=false` has no
+rollback.
+
+A client that starts again is a new client for minimega. minimega sends it
+every command that matches its filter again, except the commands that you sent
+with `cc exec-once` or `cc background-once`. A background command that still
+runs from before the restart then runs a second time. A supervised client
+writes the file `miniccc-inflight` in the miniccc directory while it runs a
+command. If the client stops during a command, the new client does not run that
+command again. It answers the command with exit code -1 and a message that
+explains why. The new client skips the command one time. A background command
+is only in the file while it starts, so it still runs again after a restart.
+
 <a id="TOC_3."></a>
 
 ## Client Information
