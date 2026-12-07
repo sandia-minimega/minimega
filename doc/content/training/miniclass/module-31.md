@@ -363,14 +363,14 @@ This will give you a minimega prompt where we'll enter the command to launch on 
 deploy launch m[2-5]
 ```
 
-The `deploy` command copies the current minimega binary to the nodes you specify using `scp`, then launches them with `ssh` using the same set of command line flags as the minimega instance that ran `deploy`. It occurs much like the script below:
+The `deploy` command copies the current minimega binary to the nodes you specify using `scp`, then launches them with `ssh` using the same set of command line flags as the minimega instance that ran `deploy`. It leaves out the flags that make minimega print and exit or act as a client: `-suggest`, `-completion`, `-e`, `-version`, `-attach`, `-pipe` and `-cli`. It occurs much like the script below:
 
 ```
 ssh -o StrictHostKeyChecking=no m2 nohup /tmp/minimega_deploy_1497399602 \
--attach=false -base=/tmp/minimega -ccport=9002 -cgroup=/sys/fs/cgroup -cli=false \
--context=miniclass -degree=3 -e=false -filepath=/tmp/minimega/files -force=false \
--level=error -logfile= -msa=10 -nostdin=true -panic=false -pipe= -port=9000 -v=true \
--verbose=true -version=false > /dev/null 2>&1 &
+-base=/tmp/minimega -ccport=9002 -cgroup=/sys/fs/cgroup \
+-context=miniclass -degree=3 -filepath=/tmp/minimega/files -force=false \
+-level=error -logfile= -msa=10 -nostdin=true -panic=false -port=9000 -v=true \
+-verbose=true > /dev/null 2>&1 &
 ```
 
 Instead of using `deploy` this can be also done manually by running this.
