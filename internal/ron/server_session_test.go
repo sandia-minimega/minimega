@@ -1021,3 +1021,21 @@ func partials(t *testing.T, dir string) []string {
 	}
 	return m
 }
+
+// TestClientHandlerReadsUUIDWithoutRace feeds a session MESSAGE_CLIENT and
+// MESSAGE_FILE error pairs. The first replaces c.Client under clientLock. The
+// second logs the UUID. Run with -race.
+func TestClientHandlerReadsUUIDWithoutRace(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startSession(t, s, c)
+
+	for i := 0; i < 300; i++ {
+		p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: sessionUUID, Client: &Client{UUID: sessionUUID, Hostname: "guest"}})
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, Error: "no such file"})
+	}
+}
