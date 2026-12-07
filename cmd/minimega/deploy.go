@@ -209,11 +209,24 @@ func deployGetFlags() string {
 
 	// Default to having all mesh nodes using this node as the head node for
 	// logging and file transfer purposes.
-	flags := []string{fmt.Sprintf("-headnode=%s", hostname)}
+	return strings.Join(deployFlagArgs(flag.CommandLine, hostname), " ")
+}
 
-	flag.VisitAll(func(f *flag.Flag) {
+// deployFlagArgs returns the flags of fs as arguments for a remote minimega,
+// with headnode as its head node.
+func deployFlagArgs(fs *flag.FlagSet, headnode string) []string {
+	flags := []string{fmt.Sprintf("-headnode=%s", headnode)}
+
+	fs.VisitAll(func(f *flag.Flag) {
 		// ignore headnode setting for this node (will likely be empty)
 		if f.Name == "headnode" {
+			return
+		}
+
+		// A one-shot flag makes the remote minimega print and exit, or act
+		// as a client, and not run as a node. An empty -suggest= counts as
+		// set.
+		if oneShotFlags[f.Name] {
 			return
 		}
 
@@ -224,7 +237,7 @@ func deployGetFlags() string {
 		}
 	})
 
-	return strings.Join(flags, " ")
+	return flags
 }
 
 func cliDeployClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {

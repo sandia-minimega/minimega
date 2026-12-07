@@ -42,6 +42,11 @@ type IOMeshage struct {
 	transferLock sync.RWMutex
 	transfers    map[string]*Transfer // current transfers
 
+	// failed holds the error of each transfer that failed, until a waiter
+	// takes it or a new transfer of the same file starts. Guarded by
+	// transferLock.
+	failed map[string]error
+
 	// tidLock guards TIDs
 	tidLock sync.Mutex
 	TIDs    map[int64]chan *Message // transfer ID -> channel
@@ -72,6 +77,13 @@ var (
 	timeout = time.Duration(30 * time.Second)
 )
 
+// transferPrefix is the name prefix of the temporary directories, directly
+// below the base directory, that hold the parts of in-flight transfers.
+const transferPrefix = "transfer_"
+
+// maxFailed is the most failed transfers that iomeshage remembers.
+const maxFailed = 1024
+
 // New returns a new iomeshage object service base directory via meshage
 func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, error) {
 	base = filepath.Clean(base)
@@ -93,6 +105,7 @@ func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, e
 		Messages:  make(chan *meshage.Message, 1024),
 		TIDs:      make(map[int64]chan *Message),
 		transfers: make(map[string]*Transfer),
+		failed:    make(map[string]error),
 		queue:     make(chan bool, QUEUE_LEN),
 		rand:      rand.New(rand.NewSource(time.Now().UnixNano())),
 		head:      head,
@@ -217,6 +230,11 @@ func (iom *IOMeshage) Info(file string) []string {
 // directory, the entire directory will be recursively transferred. If the file
 // already exists on this node, Get will return immediately with no error.
 func (iom *IOMeshage) Get(file string) error {
+	// forget an old failure, so that it does not fail a later wait
+	iom.transferLock.Lock()
+	delete(iom.failed, file)
+	iom.transferLock.Unlock()
+
 	// Short-circuit this entire process if there's only one node in the mesh,
 	// since the only node in the mesh will always have all the files.
 	if len(iom.node.Mesh()) == 1 {
@@ -276,7 +294,7 @@ func (iom *IOMeshage) Get(file string) error {
 			log.Info("found file on node %v with %v parts", use.From, use.Part)
 
 			// create a transfer object
-			tdir, err := ioutil.TempDir(iom.base, "transfer_")
+			tdir, err := ioutil.TempDir(iom.base, transferPrefix)
 			if err != nil {
 				return err
 			}
@@ -290,9 +308,7 @@ func (iom *IOMeshage) Get(file string) error {
 				Queued:   true,
 			}
 
-			iom.transferLock.Lock()
-			iom.transfers[use.Filename] = transfer
-			iom.transferLock.Unlock()
+			iom.startTransfer(transfer)
 
 			go iom.getParts(use)
 			inflight[use.Filename] = true
@@ -391,24 +407,24 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 // parts to maximize the distributed transfer behavior of iomeshage when used at
 // scale.
 func (iom *IOMeshage) getParts(msg *Message) {
-	defer iom.destroyTempTransfer(msg.Filename)
+	var err error
+	defer func() { iom.destroyTempTransfer(msg.Filename, err) }()
 
 	// corner case - empty file
 	if msg.Part == 0 {
 		fname := filepath.Join(iom.base, msg.Filename)
 		log.Debug("file %v has 0 parts, creating empty file", fname)
 
-		if err := touch(fname, msg.Perm); err != nil {
-			log.Error("touch failed: %v", err)
-		}
+		err = touch(fname, msg.Perm)
 
 		return
 	}
 
 	// create a random list of parts to grab
 	var (
-		parts []int64
-		i     int64
+		parts   []int64
+		i       int64
+		lastErr error
 	)
 
 	for i = 0; i < msg.Part; i++ {
@@ -443,6 +459,7 @@ Outer:
 
 			if err := iom.getPart(msg, p); err != nil {
 				log.Error("get filepart %v:%v failed: %v", msg.Filename, p, err)
+				lastErr = err
 
 				if attempt > 0 {
 					// we're most likely issuing multiple attempts because of
@@ -460,6 +477,7 @@ Outer:
 		if !iom.transfers[msg.Filename].Parts[p] {
 			log.Error("could not transfer filepart %v:%v after %v attempts", msg.Filename, p, MAX_ATTEMPTS)
 			iom.transferLock.RUnlock()
+			err = fmt.Errorf("get %v: part %v failed after %v attempts: %w", msg.Filename, p, MAX_ATTEMPTS, lastErr)
 			return
 		}
 		iom.transferLock.RUnlock()
@@ -472,23 +490,32 @@ Outer:
 	t := iom.transfers[msg.Filename]
 	iom.transferLock.RUnlock()
 
+	err = iom.assembleParts(msg, t)
+}
+
+// assembleParts copies the parts of a transfer into the whole file below the
+// base directory.
+func (iom *IOMeshage) assembleParts(msg *Message, t *Transfer) error {
 	tfile, err := ioutil.TempFile(t.Dir, "cat_")
 	if err != nil {
-		log.Errorln(err)
+		return err
 	}
 
-	for i = 0; i < msg.Part; i++ {
+	for i := int64(0); i < msg.Part; i++ {
 		fname := fmt.Sprintf("%v/%v.part_%v", t.Dir, filepath.Base(msg.Filename), i)
 
 		fpart, err := os.Open(fname)
 		if err != nil {
-			log.Errorln(err)
 			tfile.Close()
-			return
+			return err
 		}
 
-		io.Copy(tfile, fpart)
+		_, err = io.Copy(tfile, fpart)
 		fpart.Close()
+		if err != nil {
+			tfile.Close()
+			return err
+		}
 	}
 
 	name := tfile.Name()
@@ -498,24 +525,35 @@ Outer:
 	fullPath := filepath.Join(iom.base, msg.Filename)
 
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
-		log.Errorln(err)
-		return
+		return err
 	}
 
 	// Give the file system watcher time to start watching the directory (if it's
 	// not already) before moving the file into it.
 	time.Sleep(500 * time.Millisecond)
-	os.Rename(name, fullPath)
+
+	if err := os.Rename(name, fullPath); err != nil {
+		return err
+	}
 
 	log.Debug("changing permissions: %v %v", fullPath, msg.Perm)
 
-	if err := os.Chmod(fullPath, msg.Perm); err != nil {
-		log.Errorln(err)
-	}
+	return os.Chmod(fullPath, msg.Perm)
 }
 
-// Remove a temporary transfer directory and any transferred parts.
-func (iom *IOMeshage) destroyTempTransfer(filename string) {
+// startTransfer registers t as in flight and forgets an earlier failure of the
+// same file.
+func (iom *IOMeshage) startTransfer(t *Transfer) {
+	iom.transferLock.Lock()
+	defer iom.transferLock.Unlock()
+
+	iom.transfers[t.Filename] = t
+	delete(iom.failed, t.Filename)
+}
+
+// Remove a temporary transfer directory and any transferred parts. If the
+// transfer failed, remember err for TransferError.
+func (iom *IOMeshage) destroyTempTransfer(filename string, err error) {
 	iom.transferLock.RLock()
 	t, ok := iom.transfers[filename]
 	iom.transferLock.RUnlock()
@@ -526,13 +564,42 @@ func (iom *IOMeshage) destroyTempTransfer(filename string) {
 
 	iom.drainLock.Lock()
 	defer iom.drainLock.Unlock()
-	err := os.RemoveAll(t.Dir)
-	if err != nil {
-		log.Errorln(err)
+	if rmErr := os.RemoveAll(t.Dir); rmErr != nil {
+		log.Errorln(rmErr)
 	}
 	iom.transferLock.Lock()
 	delete(iom.transfers, filename)
+	if err != nil {
+		if len(iom.failed) >= maxFailed {
+			for k := range iom.failed { // drop an arbitrary old entry
+				delete(iom.failed, k)
+				break
+			}
+		}
+		iom.failed[filename] = err
+	}
 	iom.transferLock.Unlock()
+}
+
+// TransferError returns the errors of failed transfers of file, or of the files
+// below it if it is a directory, and forgets them. It returns nil if none failed. Callers
+// should call it after the transfer is no longer in Status.
+func (iom *IOMeshage) TransferError(file string) error {
+	iom.transferLock.Lock()
+	defer iom.transferLock.Unlock()
+
+	var errs []error
+
+	file = filepath.Clean(file)
+
+	for name, err := range iom.failed {
+		if name = filepath.Clean(name); name == file || strings.HasPrefix(name, file+string(filepath.Separator)) {
+			errs = append(errs, err)
+			delete(iom.failed, name)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 func (iom *IOMeshage) whoHas(filename string, p int64) (string, error) {
