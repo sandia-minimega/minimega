@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/nfnt/resize"
@@ -88,29 +89,36 @@ func (vm *RKVMVM) launch() error {
 	name, address, kill := vm.Name, vm.address(), vm.kill
 	ns := vm.ns
 	ctx, cancel := context.WithCancel(context.Background())
-	go vnc.Serve(listener, func(client net.Conn) {
-		defer client.Close()
-		unwatchClient := context.AfterFunc(ctx, func() { client.Close() })
-		defer unwatchClient()
-		dialer := net.Dialer{Timeout: 10 * time.Second}
-		server, err := dialer.DialContext(ctx, "tcp", address)
-		if err != nil {
-			log.Warn("rkvm %s: connect to %s: %v", name, address, err)
-			return
-		}
-		defer server.Close()
-		unwatchServer := context.AfterFunc(ctx, func() { server.Close() })
-		defer unwatchServer()
-		vnc.Proxy(client, server, vnc.ProxyOptions{
-			Name:              name,
-			ExtendedClipboard: true,
-			OnMessage:         func(msg vnc.ClientMessage) { ns.Recorder.Route(name, msg) },
-		})
-	})
+	var handlers sync.WaitGroup
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		vnc.ServeTracked(listener, func(client net.Conn) {
+			defer client.Close()
+			unwatchClient := context.AfterFunc(ctx, func() { client.Close() })
+			defer unwatchClient()
+			dialer := net.Dialer{Timeout: 10 * time.Second}
+			server, err := dialer.DialContext(ctx, "tcp", address)
+			if err != nil {
+				log.Warn("rkvm %s: connect to %s: %v", name, address, err)
+				return
+			}
+			defer server.Close()
+			unwatchServer := context.AfterFunc(ctx, func() { server.Close() })
+			defer unwatchServer()
+			vnc.Proxy(client, server, vnc.ProxyOptions{
+				Name:              name,
+				ExtendedClipboard: true,
+				OnMessage:         func(msg vnc.ClientMessage) { ns.Recorder.Route(name, msg) },
+			})
+		}, &handlers)
+	}()
 	go func() {
 		<-kill
 		cancel()
 		listener.Close()
+		<-serveDone
+		handlers.Wait()
 		ns.stopVMRecordings(name)
 		vm.lock.Lock()
 		defer vm.lock.Unlock()

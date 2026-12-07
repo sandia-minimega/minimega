@@ -48,3 +48,19 @@ func TestRKVMConfigRoundTrip(t *testing.T) {
 		t.Fatalf("restored RKVM config = %+v, want %+v", restored.RKVMConfig, config.RKVMConfig)
 	}
 }
+
+func TestRKVMAffinitySkipsProxy(t *testing.T) {
+	config := NewVMConfig()
+	config.VNCHost = "localhost"
+	vm, err := NewRKVM("console", &Namespace{Name: DefaultNamespace}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := &Namespace{affinityCPUSets: map[string][]int{"0": {}}}
+	if err := ns.addAffinity(vm); err != nil {
+		t.Fatal(err)
+	}
+	if len(ns.affinityCPUSets["0"]) != 0 {
+		t.Fatalf("proxy PID was added to affinity set: %v", ns.affinityCPUSets)
+	}
+}
