@@ -16,9 +16,10 @@ import (
 // the UUID. Returns the TCP port or an error.
 func (s *Server) ListenUFS(uuid string) (int, error) {
 	s.clientLock.Lock()
-	defer s.clientLock.Unlock()
-
 	c, ok := s.clients[uuid]
+	s.clientLock.Unlock()
+
+	// the send can block, so it runs without clientLock
 	if !ok {
 		return 0, fmt.Errorf("no such client: %v", uuid)
 	}

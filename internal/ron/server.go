@@ -37,8 +37,12 @@ type Server struct {
 	// conns stores connected but not necessarily active connections. Includes
 	// serial connections.
 	conns map[string]net.Conn
-	// connsLock synchronizes access to conns
+	// connsLock synchronizes access to conns. Lock order: connsLock before
+	// clientLock, never the reverse.
 	connsLock sync.Mutex
+	// monitors is the set of serial paths that have a DialSerial monitor.
+	// Protected by connsLock.
+	monitors map[string]struct{}
 
 	// listeners stores listening sockets. Includes unix domain sockets and TCP
 	listeners map[string]net.Listener
@@ -61,6 +65,15 @@ type Server struct {
 	// updateTimeout limits how long the server holds commands for a client
 	// after it sends an update. Zero means UPDATE_TIMEOUT.
 	updateTimeout time.Duration
+
+	// handshakeTimeout limits the reads and the reply write of the handshake
+	// of a new connection. Zero means CLIENT_EXPIRED seconds for the reads and
+	// HEARTBEAT_RATE seconds for the write.
+	handshakeTimeout time.Duration
+
+	// redialDelay is how long DialSerial waits before it tries a serial port
+	// again. Zero means CLIENT_RECONNECT_RATE seconds.
+	redialDelay time.Duration
 
 	// hashes caches the SHA-256 hashes of staged update binaries
 	hashes   map[string]stagedHash
@@ -304,9 +317,49 @@ func (s *Server) ListenUnix(path string) error {
 	return nil
 }
 
-// Dial a client serial port. The server will maintain this connection until a
-// client connects and then disconnects.
+func (s *Server) redialInterval() time.Duration {
+	if s.redialDelay > 0 {
+		return s.redialDelay
+	}
+	return CLIENT_RECONNECT_RATE * time.Second
+}
+
+// handshakeReadLimit is how long a new connection has to send its part of the
+// handshake. A slow guest hashes its binary between the magic bytes and its
+// first message, so the limit is long.
+func (s *Server) handshakeReadLimit() time.Duration {
+	if s.handshakeTimeout > 0 {
+		return s.handshakeTimeout
+	}
+	return CLIENT_EXPIRED * time.Second
+}
+
+// handshakeWriteLimit is how long the write of the handshake reply can take.
+// handshake holds clientLock during that write, so the limit is short.
+func (s *Server) handshakeWriteLimit() time.Duration {
+	if s.handshakeTimeout > 0 {
+		return s.handshakeTimeout
+	}
+	return HEARTBEAT_RATE * time.Second
+}
+
+// Dial a client serial port. The server will maintain this connection until
+// the VM is unregistered or the server is destroyed. A VM that quit has no
+// serial port, so the monitor keeps dialing until the VM starts again. A path
+// has one monitor at a time.
 func (s *Server) DialSerial(path, uuid string) error {
+	s.connsLock.Lock()
+	if _, ok := s.monitors[path]; ok {
+		s.connsLock.Unlock()
+		log.Debug("serial port %v already has a monitor", path)
+		return nil
+	}
+	if s.monitors == nil {
+		s.monitors = make(map[string]struct{})
+	}
+	s.monitors[path] = struct{}{}
+	s.connsLock.Unlock()
+
 	dial := func(path string) (net.Conn, error) {
 		log.Info("dial serial: %v", path)
 
@@ -332,39 +385,64 @@ func (s *Server) DialSerial(path, uuid string) error {
 	// Monitor this client connection, reconnecting when the client handler
 	// completes if the VM still exists.
 	go func() {
+		var failed bool
+
+		// stop ends the monitor. Caller must hold connsLock.
+		stop := func() {
+			if conn := s.conns[path]; conn != nil {
+				conn.Close()
+				delete(s.conns, path)
+			}
+			delete(s.monitors, path)
+		}
+
 		for {
+			// Check under connsLock, so a new DialSerial for this path either
+			// sees this monitor or finds the VM registered again.
+			s.connsLock.Lock()
 			s.clientLock.Lock()
 			_, exists := s.vms[uuid]
 			s.clientLock.Unlock()
 
-			if !exists {
+			if !exists || s.destroyed() {
 				log.Debug("vm %s (serial://%s) no longer exists -- closing serial connection", uuid, path)
-
-				s.connsLock.Lock()
-				if conn := s.conns[path]; conn != nil {
-					conn.Close()
-					delete(s.conns, path)
-				}
+				stop()
 				s.connsLock.Unlock()
 
 				return
 			}
+			s.connsLock.Unlock()
 
 			conn, err := dial(path)
 			if err != nil {
-				log.Error("dialing serial port %v failed: %v", path, err)
-				return
+				// A VM that quit has no serial port until it starts again.
+				// Log only the first error in a row as an error.
+				if failed {
+					log.Debug("dialing serial port %v failed: %v", path, err)
+				} else {
+					log.Error("dialing serial port %v failed: %v", path, err)
+				}
+				failed = true
+				time.Sleep(s.redialInterval())
+
+				continue
 			}
+			failed = false
 
 			cli, err := s.handshake(conn, uuid)
 			if err != nil {
 				if errors.Is(err, errClientTooOld) {
 					log.Error("%v", err.Error())
+
+					s.connsLock.Lock()
+					delete(s.monitors, path)
+					s.connsLock.Unlock()
+
 					return
 				}
 
 				log.Debug("handshake failed (due to %v) - retrying", err)
-				time.Sleep(CLIENT_RECONNECT_RATE * time.Second)
+				time.Sleep(s.redialInterval())
 
 				continue
 			}
@@ -880,17 +958,22 @@ func (s *Server) serve(addr string, ln net.Listener) {
 		remote := conn.RemoteAddr()
 
 		log.Debug("client connected: %v -> %v", remote, addr)
-		c, err := s.handshake(conn, "")
-		if err != nil {
-			if err != io.EOF {
-				// suppress these, VM was probably never started
-				log.Error("handshake failed: %v", err)
-			}
-			conn.Close()
-			continue
-		}
 
+		// handshake reads from the client, so run it apart from the accept
+		// loop and do not let a silent client hold it for ever.
 		go func() {
+			conn.SetReadDeadline(time.Now().Add(s.handshakeReadLimit()))
+			c, err := s.handshake(conn, "")
+			if err != nil {
+				if err != io.EOF {
+					// suppress these, VM was probably never started
+					log.Error("handshake failed: %v", err)
+				}
+				conn.Close()
+				return
+			}
+			conn.SetReadDeadline(time.Time{})
+
 			s.clientHandler(c)
 			log.Debug("client disconnected: %v -> %v", remote, addr)
 		}()
@@ -946,6 +1029,12 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
 
+	// Destroy waits for the clients to go. A handshake that ends after
+	// Destroy started must not add a client.
+	if s.destroyed() {
+		return nil, errors.New("server is destroyed")
+	}
+
 	if _, ok := s.clients[m.Client.UUID]; ok {
 		return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
 	}
@@ -1000,9 +1089,8 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, fmt.Errorf("client %s: %w", m.Client.UUID, errClientTooOld)
 	}
 
-	// set write deadline to prevent ron from hanging
-	conn.SetWriteDeadline(time.Now().Add(HEARTBEAT_RATE * time.Second))
-	if err := c.sendMessage(&m); err != nil {
+	// limit the write, so a client that does not read cannot hold clientLock
+	if err := c.sendMessageWithin(&m, s.handshakeWriteLimit()); err != nil {
 		// client disconnected before it read the full handshake
 		close(c.cancelHeartbeat)
 		if err != io.EOF {
@@ -1010,7 +1098,6 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		}
 		return nil, err
 	}
-	conn.SetWriteDeadline(time.Time{})
 
 	c.Client = m.Client
 	if c.mangled {
@@ -1338,29 +1425,40 @@ func inFilesDir(dir, root, p string) bool {
 	return true
 }
 
-// route an outgoing message to one or all clients, according to UUID
+// route an outgoing message to one or all clients, according to UUID. route
+// picks the clients and their messages while it holds clientLock. It writes
+// after it releases clientLock, so a client that does not read cannot block
+// the other users of the client list. The caller must hold commandLock, which
+// keeps the messages to one client in order.
 func (s *Server) route(m *Message) {
 	var maxCommandID int
-	var issuedLock sync.Mutex
 	for i := range m.Commands {
 		if i > maxCommandID {
 			maxCommandID = i
 		}
 	}
 
-	handleUUID := func(uuid string) {
+	type outgoing struct {
+		uuid string
+		c    *client
+		m    *Message
+	}
+
+	// prepare returns the message to send to the client, or nil if there is
+	// nothing to send. The caller must hold clientLock.
+	prepare := func(uuid string) *outgoing {
 		// create locally scoped pointer to message
 		m := m
 
 		c, ok := s.clients[uuid]
 		if !ok {
 			log.Error("no such client %v", uuid)
-			return
+			return nil
 		}
 
 		if c.maxCommandID == maxCommandID {
 			log.Debug("no commands for %v", uuid)
-			return
+			return nil
 		}
 
 		if m.Type == MESSAGE_COMMAND {
@@ -1373,7 +1471,7 @@ func (s *Server) route(m *Message) {
 				if !s.loadVMTags(uuid, c, filters) {
 					// odd, someone must have unregistered the client...
 					log.Error("unregistered client %v", uuid)
-					return
+					return nil
 				}
 			}
 
@@ -1391,13 +1489,11 @@ func (s *Server) route(m *Message) {
 			if len(m2.Commands) == 0 {
 				c.maxCommandID = maxCommandID
 				log.Debug("no commands for %v", uuid)
-				return
+				return nil
 			}
 
 			// keep maxCommandID so that the commands are sent after the update
 			if c.updating {
-				issuedLock.Lock()
-				defer issuedLock.Unlock()
 				for id, cmd := range m2.Commands {
 					if cmd.Once {
 						s.commands[id].holdFor(uuid)
@@ -1405,7 +1501,7 @@ func (s *Server) route(m *Message) {
 				}
 
 				log.Info("holding %v commands for %v during its update", len(m2.Commands), uuid)
-				return
+				return nil
 			}
 
 			c.maxCommandID = maxCommandID
@@ -1413,42 +1509,54 @@ func (s *Server) route(m *Message) {
 			m = &m2
 		}
 
-		if err := c.sendMessage(m); err != nil {
+		return &outgoing{uuid, c, m}
+	}
+
+	var issuedLock sync.Mutex
+
+	send := func(o *outgoing) {
+		if err := o.c.sendMessage(o.m); err != nil {
 			if strings.Contains(err.Error(), "broken pipe") {
-				log.Debug("client disconnected: %v", uuid)
+				log.Debug("client disconnected: %v", o.uuid)
 			} else {
-				log.Info("unable to send message to %v: %v", uuid, err)
+				log.Info("unable to send message to %v: %v", o.uuid, err)
 			}
-		} else if m.Type == MESSAGE_COMMAND {
+		} else if o.m.Type == MESSAGE_COMMAND {
 			issuedLock.Lock()
 			defer issuedLock.Unlock()
-			for id := range m.Commands {
+			for id := range o.m.Commands {
 				s.commands[id].Issued++
-				delete(s.commands[id].heldFor, uuid)
+				delete(s.commands[id].heldFor, o.uuid)
 			}
 		}
 	}
 
-	// handleUUID doesn't modify the clients map so we can allow parallel reads
+	var out []*outgoing
+
 	s.clientLock.Lock()
-	defer s.clientLock.Unlock()
-
 	if m.UUID != "" {
-		handleUUID(m.UUID)
-		return
+		if o := prepare(m.UUID); o != nil {
+			out = append(out, o)
+		}
+	} else {
+		for uuid := range s.clients {
+			if o := prepare(uuid); o != nil {
+				out = append(out, o)
+			}
+		}
 	}
+	s.clientLock.Unlock()
 
+	// send to all clients in parallel
 	var wg sync.WaitGroup
-
-	// send commands to all clients, in parallel
-	for uuid := range s.clients {
+	for _, o := range out {
 		wg.Add(1)
 
-		go func(uuid string) {
+		go func(o *outgoing) {
 			defer wg.Done()
 
-			handleUUID(uuid)
-		}(uuid)
+			send(o)
+		}(o)
 	}
 
 	wg.Wait()

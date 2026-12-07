@@ -6,6 +6,7 @@ package ron
 
 import (
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -79,6 +80,9 @@ type client struct {
 	// writeMu serializes calls to enc.Encode
 	writeMu sync.Mutex
 
+	// writeTimeout limits one write to the client. Zero means sendTimeout.
+	writeTimeout time.Duration
+
 	conn io.ReadWriteCloser
 	enc  *gob.Encoder
 	dec  *gob.Decoder
@@ -112,11 +116,37 @@ type client struct {
 	updating bool
 }
 
+// sendTimeout is how long one write to a client can take.
+const sendTimeout = 30 * time.Second
+
 func (c *client) sendMessage(m *Message) error {
+	limit := c.writeTimeout
+	if limit == 0 {
+		limit = sendTimeout
+	}
+
+	return c.sendMessageWithin(m, limit)
+}
+
+// sendMessageWithin sends the message. The write fails after limit.
+func (c *client) sendMessageWithin(m *Message, limit time.Duration) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	return c.enc.Encode(m)
+	// A client that stops reading must not block the writer for ever, for
+	// example route, which holds clientLock. A timed out write leaves a
+	// partial message on the wire, so close the connection to drop the client.
+	if conn, ok := c.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		conn.SetWriteDeadline(time.Now().Add(limit))
+	}
+
+	err := c.enc.Encode(m)
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		c.conn.Close()
+	}
+
+	return err
 }
 
 // HasCapability reports whether the client advertises the capability.
