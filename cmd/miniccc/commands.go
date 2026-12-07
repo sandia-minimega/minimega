@@ -8,17 +8,61 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// maxOutput is the most bytes of stdout, and of stderr, that miniccc keeps for
+// a command. A command that writes more is not stopped, but miniccc drops the
+// rest.
+var maxOutput = 4 << 20
+
+// waitDelay is how long miniccc waits for the output of a command after the
+// command ends. A process that the command started can keep the output open,
+// for example when it left the process group. It is a variable so that tests
+// can replace it.
+var waitDelay = 5 * time.Second
+
+// dialTimeout is a variable so that tests can replace it.
+var dialTimeout = net.DialTimeout
+
+// capWriter keeps the first max bytes that are written to it and drops the
+// rest.
+type capWriter struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (w *capWriter) Write(p []byte) (int, error) {
+	n := min(max(w.max-w.buf.Len(), 0), len(p))
+	w.buf.Write(p[:n])
+	if n < len(p) {
+		w.truncated = true
+	}
+
+	// never fail, or the command gets an error when it writes
+	return len(p), nil
+}
+
+func (w *capWriter) String() string {
+	if w.truncated {
+		return fmt.Sprintf("%s\n[output truncated after %d bytes]\n", w.buf.String(), w.max)
+	}
+
+	return w.buf.String()
+}
 
 func processCommand(cmd *ron.Command) {
 	log.Debug("processCommand %v", cmd)
@@ -83,11 +127,17 @@ func lookPath(file string, env []string) (string, error) {
 func runCommand(c *ron.Command) (string, string, int) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup // output forwarders
-	var bufout, buferr bytes.Buffer
+	bufout := capWriter{max: maxOutput}
+	buferr := capWriter{max: maxOutput}
+
+	// Read the variables that tests replace once, here. A background command
+	// can end long after runCommand returns.
+	delay, endHook := waitDelay, afterEnd
 
 	cmd := &exec.Cmd{
 		Args: c.Command,
 	}
+	setProcessGroup(cmd)
 
 	if c.Session != "" {
 		release, err := setSession(cmd, c.Session)
@@ -137,114 +187,216 @@ func runCommand(c *ron.Command) (string, string, int) {
 		}()
 	}
 
-	if c.Stdout != "" {
-		pStdout, err := cmd.StdoutPipe()
+	// The agent makes the output pipes itself, for the pipes and for the
+	// captured output. If exec made them, Wait would close them when the
+	// command exits, and output that was not read yet would be lost. Wait
+	// would also hide a lost output when the command exits with an error.
+	var readEnds, writeEnds []*os.File
+	closeFiles := func(files []*os.File) {
+		for _, f := range files {
+			f.Close()
+		}
+	}
+
+	// forward sends each line that the command writes to the returned file
+	// to the named pipe.
+	forward := func(name string) (*os.File, error) {
+		pr, pw, err := os.Pipe()
 		if err != nil {
-			log.Errorln(err)
-			close(done)
-			return "", "", -1
+			return nil, err
 		}
 
-		cStdout, err := NewPlumberWriter(c.Stdout)
+		out, err := NewPlumberWriter(name)
 		if err != nil {
-			log.Errorln(err)
-			close(done)
-			return "", "", -1
+			pr.Close()
+			pw.Close()
+			return nil, err
 		}
+		readEnds = append(readEnds, pr)
+		writeEnds = append(writeEnds, pw)
 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer close(cStdout)
-			scanner := bufio.NewScanner(pStdout)
+			defer close(out)
+			scanner := bufio.NewScanner(pr)
+			scanner.Buffer(nil, TOKEN_MAX)
 			for scanner.Scan() {
 				select {
-				case cStdout <- scanner.Text() + "\n":
+				case out <- scanner.Text() + "\n":
 				case <-done:
 					return
 				}
 			}
 			if err := scanner.Err(); err != nil {
 				log.Errorln(err)
-				return
+				// read the rest so that the command does not block on a full pipe
+				io.Copy(io.Discard, pr)
 			}
 		}()
-	} else {
-		cmd.Stdout = &bufout
+
+		return pw, nil
+	}
+
+	// capture keeps the output that the command writes to the returned file
+	// in w.
+	capture := func(w io.Writer) (*os.File, error) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			return nil, err
+		}
+		readEnds = append(readEnds, pr)
+		writeEnds = append(writeEnds, pw)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			io.Copy(w, pr)
+		}()
+
+		return pw, nil
+	}
+
+	// stop ends a command that did not start
+	stop := func(stderr string) (string, string, int) {
+		closeFiles(writeEnds)
+		closeFiles(readEnds)
+		close(done)
+		return "", stderr, -1
+	}
+
+	if c.Stdout != "" {
+		pw, err := forward(c.Stdout)
+		if err != nil {
+			log.Errorln(err)
+			return stop("")
+		}
+		cmd.Stdout = pw
+	} else if !c.Background {
+		// nobody reads the output of a background command, so it goes to
+		// the null device
+		pw, err := capture(&bufout)
+		if err != nil {
+			log.Errorln(err)
+			return stop("")
+		}
+		cmd.Stdout = pw
 	}
 
 	if c.Stderr != "" {
-		pStderr, err := cmd.StderrPipe()
+		pw, err := forward(c.Stderr)
 		if err != nil {
 			log.Errorln(err)
-			close(done)
-			return "", "", -1
+			return stop("")
 		}
-
-		cStderr, err := NewPlumberWriter(c.Stderr)
+		cmd.Stderr = pw
+	} else if !c.Background {
+		pw, err := capture(&buferr)
 		if err != nil {
 			log.Errorln(err)
-			close(done)
-			return "", "", -1
+			return stop("")
 		}
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer close(cStderr)
-			scanner := bufio.NewScanner(pStderr)
-			for scanner.Scan() {
-				select {
-				case cStderr <- scanner.Text() + "\n":
-				case <-done:
-					return
-				}
-			}
-			if err := scanner.Err(); err != nil {
-				log.Errorln(err)
-				return
-			}
-		}()
-	} else {
-		cmd.Stderr = &buferr
+		cmd.Stderr = pw
 	}
 
 	log.Info("executing: %v", c.Command)
 
-	if c.Background {
-		log.Debug("starting in background")
-		if err := cmd.Start(); err != nil {
-			log.Errorln(err)
-			close(done)
-			return "", buferr.String(), -1
-		}
+	if err := cmd.Start(); err != nil {
+		log.Errorln(err)
+		return stop(err.Error())
+	}
+	// the command has its own copies
+	closeFiles(writeEnds)
 
-		pid := cmd.Process.Pid
+	// The timer uses its own lock, not client.Lock, because dial holds
+	// client.Lock while the client reconnects. For the same reason, the timer
+	// starts before the command goes into the process table.
+	var (
+		timedOut atomic.Bool
+		timer    *time.Timer
+		endMu    sync.Mutex
+		ended    bool
+	)
+	if c.Timeout > 0 {
+		timer = time.AfterFunc(c.Timeout, func() {
+			endMu.Lock()
+			defer endMu.Unlock()
+
+			// the command may end just as the timer fires
+			if ended {
+				return
+			}
+
+			// After Wait, the group can be empty, and only the output is
+			// slow. That is not a timeout.
+			if err := killGroup(cmd.Process); err != nil {
+				log.Debug("timeout found no process: %v", err)
+				return
+			}
+			timedOut.Store(true)
+			log.Info("command timed out after %v, killed: %v", c.Timeout, c.Command)
+		})
+	}
+
+	// track the process so that cc process kill can find it
+	pid := cmd.Process.Pid
+	client.Lock()
+	client.Processes[pid] = &Process{
+		PID:     pid,
+		Command: c.Command,
+		process: cmd.Process,
+	}
+	client.Unlock()
+
+	// exited forgets the process, which has ended
+	exited := func() {
+		endMu.Lock()
+		ended = true
+		endMu.Unlock()
+
+		if endHook != nil {
+			endHook()
+		}
+		if timer != nil {
+			timer.Stop()
+		}
 
 		client.Lock()
 		defer client.Unlock()
-		client.Processes[pid] = &Process{
-			PID:     pid,
-			Command: c.Command,
-			process: cmd.Process,
+		delete(client.Processes, pid)
+	}
+
+	// finish lets the forwarders read the output that is left, for at most
+	// delay. Then it stops them and releases the stdin reader. A process
+	// that the command started can keep the output open. finish reports
+	// whether the delay ended first, and so the rest of the output is lost.
+	finish := func() (lost bool) {
+		drained := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(drained)
+		}()
+
+		select {
+		case <-drained:
+		case <-time.After(delay):
+			lost = true
 		}
+
+		close(done)
+		closeFiles(readEnds)
+		<-drained
+		return lost
+	}
+
+	if c.Background {
+		log.Debug("started in background")
 
 		go func() {
 			cmd.Wait()
-			// let the forwarders drain, then release the stdin reader
-			wg.Wait()
-			close(done)
+			exited()
+			finish()
 			log.Debug("command exited: %v", c.Command)
-			if bufout.Len() > 0 {
-				log.Debug("%s", bufout.String())
-			}
-			if buferr.Len() > 0 {
-				log.Debug("%s", buferr.String())
-			}
-
-			client.Lock()
-			defer client.Unlock()
-			delete(client.Processes, pid)
 		}()
 
 		return "", "", 0
@@ -254,7 +406,7 @@ func runCommand(c *ron.Command) (string, string, int) {
 	// isn't an exec.ExitError.
 	exitCode := -1
 
-	if err := cmd.Run(); err == nil {
+	if err := cmd.Wait(); err == nil {
 		exitCode = 0
 	} else {
 		log.Errorln(err)
@@ -263,11 +415,35 @@ func runCommand(c *ron.Command) (string, string, int) {
 			exitCode = exitErr.ExitCode()
 		}
 	}
+	// The timer stays on while finish waits for the output. A shell can exit
+	// before the timer kills the processes that it started.
+	lost := finish()
+	exited()
 
-	wg.Wait()
-	close(done)
+	stderr := buferr.String()
+	if lost {
+		// the exit code of the command is valid
+		stderr += fmt.Sprintf("output was still open %v after the command ended, the rest is lost\n", delay)
+	}
+	if timedOut.Load() {
+		// a shell can exit 0 before the timer kills its children
+		exitCode = -1
+		stderr += fmt.Sprintf("command timed out after %v\n", c.Timeout)
+	}
 
-	return bufout.String(), buferr.String(), exitCode
+	return bufout.String(), stderr, exitCode
+}
+
+// afterEnd is a test hook. runCommand calls it when a command has ended,
+// before it stops the timer of the command.
+var afterEnd func()
+
+// killProcess kills the command and the processes that it started. It logs the
+// error, if any.
+func killProcess(p *os.Process) {
+	if err := killGroup(p); err != nil {
+		log.Errorln(err)
+	}
 }
 
 func kill(pid int) {
@@ -278,9 +454,7 @@ func kill(pid int) {
 		// Wildcard
 		log.Info("killing all processes")
 		for _, p := range client.Processes {
-			if err := p.process.Kill(); err != nil {
-				log.Errorln(err)
-			}
+			killProcess(p.process)
 		}
 
 		return
@@ -288,9 +462,7 @@ func kill(pid int) {
 
 	log.Info("killing PID %v", pid)
 	if p, ok := client.Processes[pid]; ok {
-		if err := p.process.Kill(); err != nil {
-			log.Errorln(err)
-		}
+		killProcess(p.process)
 
 		return
 	}
@@ -307,9 +479,7 @@ func killAll(needle string) {
 	for _, p := range client.Processes {
 		if strings.Contains(strings.Join(p.Command, " "), needle) {
 			log.Info("killing matched process: %v", p.Command)
-			if err := p.process.Kill(); err != nil {
-				log.Errorln(err)
-			}
+			killProcess(p.process)
 		}
 	}
 }
@@ -329,7 +499,7 @@ func testConnect(test *ron.ConnTest) (string, string) {
 		case <-timeout:
 			return fmt.Sprintf("%s | fail", uri.Host), ""
 		default:
-			if conn, err := net.DialTimeout(uri.Scheme, uri.Host, 500*time.Millisecond); err == nil {
+			if conn, err := dialTimeout(uri.Scheme, uri.Host, 500*time.Millisecond); err == nil {
 				defer conn.Close()
 
 				if uri.Scheme == "udp" {
@@ -351,6 +521,13 @@ func testConnect(test *ron.ConnTest) (string, string) {
 				}
 
 				return fmt.Sprintf("%s | pass", uri.Host), ""
+			}
+
+			// do not use all of the CPU when the endpoint refuses at once
+			select {
+			case <-timeout:
+				return fmt.Sprintf("%s | fail", uri.Host), ""
+			case <-time.After(250 * time.Millisecond):
 			}
 		}
 	}

@@ -199,13 +199,13 @@ func TestHeartbeatReportsUpdateInfo(t *testing.T) {
 	defer serverConn.Close()
 	defer clientConn.Close()
 
-	client.enc = gob.NewEncoder(clientConn)
-	client.Processes = map[int]*Process{}
+	setEncoder(gob.NewEncoder(clientConn))
+	newProcessTable(t)
 	client.Tags = map[string]string{}
 	client.Capabilities = []string{ron.CapAutoUpdate}
 	client.SHA256 = "abc"
 	defer func() {
-		client.enc = nil
+		setEncoder(nil)
 		client.Capabilities = nil
 		client.SHA256 = ""
 	}()

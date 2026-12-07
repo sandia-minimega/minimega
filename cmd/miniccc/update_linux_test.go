@@ -7,6 +7,8 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -34,8 +36,7 @@ func TestRestartUpdatedKeepsBinaryWhenExecFails(t *testing.T) {
 }
 
 func TestKillBackgroundStopsProcesses(t *testing.T) {
-	client.Processes = map[int]*Process{}
-	defer func() { client.Processes = nil }()
+	newProcessTable(t)
 
 	if _, stderr, code := runCommand(&ron.Command{Command: []string{"sleep", "60"}, Background: true}); code != 0 {
 		t.Fatalf("start background process: %v, %v", code, stderr)
@@ -62,4 +63,30 @@ func TestKillBackgroundStopsProcesses(t *testing.T) {
 	if err := syscall.Kill(pid, 0); err == nil {
 		t.Errorf("background process %d is still running", pid)
 	}
+}
+
+// The update must also kill the processes that a command started.
+func TestKillBackgroundStopsChildren(t *testing.T) {
+	newProcessTable(t)
+
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	runCommand(&ron.Command{
+		Command:    []string{"sh", "-c", "sleep 60 & echo $! > \"$0\"; wait", pidFile},
+		Background: true,
+	})
+
+	var child int
+	waitFor(t, "child pid", func() bool {
+		b, err := os.ReadFile(pidFile)
+		if err != nil || !strings.HasSuffix(string(b), "\n") {
+			return false
+		}
+		child, err = strconv.Atoi(strings.TrimSpace(string(b)))
+		return err == nil
+	})
+	defer syscall.Kill(child, syscall.SIGKILL)
+
+	killBackground()
+
+	waitFor(t, "child to exit", func() bool { return gone(child) })
 }

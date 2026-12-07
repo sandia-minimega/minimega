@@ -80,18 +80,16 @@ func (u *updater) probe() (string, []string) {
 	return sum, []string{ron.CapAutoUpdate}
 }
 
-// killBackground kills the background processes that the client started and
-// waits a short time for them to exit.
+// killBackground kills the commands that the client runs, with the processes
+// that they started, and waits a short time for them to exit.
 func killBackground() {
 	client.Lock()
 	if len(client.Processes) > 0 {
-		log.Warn("miniccc auto-update kills %v background processes", len(client.Processes))
+		log.Warn("miniccc auto-update kills %v running commands", len(client.Processes))
 	}
 	for _, p := range client.Processes {
-		log.Info("killing background process %v: %v", p.PID, p.Command)
-		if err := p.process.Kill(); err != nil {
-			log.Error("kill background process %v: %v", p.PID, err)
-		}
+		log.Info("killing process %v: %v", p.PID, p.Command)
+		killProcess(p.process)
 	}
 	client.Unlock()
 

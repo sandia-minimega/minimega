@@ -36,8 +36,15 @@ var client struct {
 	enc  *gob.Encoder
 	dec  *gob.Decoder
 
-	commandChan chan map[int]*ron.Command
+	commandChan chan batch
 	fileChan    chan *ron.Message
+}
+
+// batch holds the commands of one server message that wait in the queue.
+type batch struct {
+	commands map[int]*ron.Command
+	// after is closed when the kills dispatched before the batch ended, or nil
+	after chan struct{}
 }
 
 type Process struct {
@@ -54,7 +61,7 @@ func NewClient() {
 
 	client.Processes = make(map[int]*Process)
 
-	client.commandChan = make(chan map[int]*ron.Command, 1024)
+	client.commandChan = make(chan batch, 1024)
 	client.fileChan = make(chan *ron.Message, 1024)
 }
 
