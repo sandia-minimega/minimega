@@ -83,7 +83,7 @@ func mux(done chan struct{}) {
 			go periodic(done)
 			go commandHandler(done)
 		case ron.MESSAGE_COMMAND:
-			client.commandChan <- m.Commands
+			dispatchCommands(m.Commands)
 		case ron.MESSAGE_FILE:
 			if m.File != nil && m.File.Update {
 				if m.Error != "" {
@@ -113,10 +113,106 @@ func mux(done chan struct{}) {
 	log.Info("mux exit: %v", err)
 }
 
+// killOnly reports whether a command only kills processes. It does no other
+// work that must keep its place in the queue.
+func killOnly(c *ron.Command) bool {
+	return (c.PID != 0 || c.KillAll != "") &&
+		len(c.Command) == 0 && len(c.FilesSend) == 0 && len(c.FilesRecv) == 0 && c.ConnTest == nil
+}
+
+// startsProcess reports whether c can start a process that a kill in the same
+// message must find.
+func startsProcess(c *ron.Command) bool {
+	return len(c.Command) != 0
+}
+
+// killsTracked reports whether c kills one process that already runs. A
+// command of the same message cannot be the one that starts it. The process
+// table holds no PID 0 or -1.
+func killsTracked(c *ron.Command) bool {
+	client.Lock()
+	defer client.Unlock()
+
+	_, ok := client.Processes[c.PID]
+	return ok
+}
+
+// kills is closed when every kill that mux dispatched so far ended, or nil.
+// Only mux uses it.
+var kills chan struct{}
+
+// dispatchCommands queues the commands that the server sent. A command that
+// only kills processes runs at once, in its own goroutine, so that a command
+// that does not end cannot hold it back. A kill keeps its place in the queue
+// if the same message has a command with a lower ID that can start a process,
+// because that command can start the process that the kill must find. A kill
+// of a process that already runs never waits. The queued commands start after
+// the kills dispatched before them end, so a kill does not find a process
+// that a later command started. The other commands keep their order.
+func dispatchCommands(commands map[int]*ron.Command) {
+	var ids []int
+	for id := range commands {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+
+	var killOnlys []*ron.Command
+	b := batch{commands: make(map[int]*ron.Command)}
+	started := false // a command with a lower ID can start a process
+	for _, id := range ids {
+		c := commands[id]
+		started = started || startsProcess(c)
+
+		if killOnly(c) && (!started || killsTracked(c)) {
+			killOnlys = append(killOnlys, c)
+		} else {
+			b.commands[id] = c
+		}
+	}
+
+	if len(killOnlys) != 0 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, c := range killOnlys {
+				processCommand(c)
+			}
+		}()
+		kills = bothDone(kills, done)
+	}
+	b.after = kills
+
+	if len(b.commands) != 0 {
+		client.commandChan <- b
+	}
+}
+
+// bothDone returns a channel that is closed when a and b are closed. A nil a
+// counts as closed.
+func bothDone(a, b chan struct{}) chan struct{} {
+	if a == nil {
+		return b
+	}
+
+	c := make(chan struct{})
+	go func() {
+		<-a
+		<-b
+		close(c)
+	}()
+
+	return c
+}
+
 func commandHandler(done chan struct{}) {
 	for {
 		select {
-		case commands := <-client.commandChan:
+		case b := <-client.commandChan:
+			if b.after != nil {
+				<-b.after
+			}
+
+			commands := b.commands
 			var ids []int
 			for k, _ := range commands {
 				ids = append(ids, k)

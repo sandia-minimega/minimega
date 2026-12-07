@@ -35,6 +35,7 @@ func TestCommandCopy(t *testing.T) {
 		Stdout:     "out",
 		Stderr:     "err",
 		Session:    SessionUser,
+		Timeout:    time.Minute,
 	}
 
 	// every exported field must be set for the comparison below to cover it

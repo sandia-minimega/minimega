@@ -100,6 +100,10 @@ type Command struct {
 	// Session runs the command in the logged-in user's desktop session
 	// instead of the client's own. Empty or one of the Session values.
 	Session Session
+
+	// Timeout limits how long the command runs. The client kills the command
+	// when the time is up. Zero means no limit.
+	Timeout time.Duration
 }
 
 type Response struct {
@@ -177,6 +181,7 @@ func (c *Command) Copy() *Command {
 		Stdout:     c.Stdout,
 		Stderr:     c.Stderr,
 		Session:    c.Session,
+		Timeout:    c.Timeout,
 	}
 
 	// make deep copies
