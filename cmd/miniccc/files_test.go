@@ -1,0 +1,509 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/gob"
+	"encoding/hex"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
+)
+
+// setupFiles points the agent at a temp dir and a fresh file channel. The
+// returned channel gets a value each time the agent writes to the server.
+// tsess is the session that setupFiles made.
+var tsess *session
+
+func setupFiles(t *testing.T) (string, chan struct{}) {
+	t.Helper()
+
+	oldPath := *f_path
+	*f_path = t.TempDir()
+	tsess = newSession(nil)
+
+	wrote := make(chan struct{}, 16)
+	setEncoder(gob.NewEncoder(notifyWriter{wrote}))
+
+	t.Cleanup(func() {
+		setEncoder(nil)
+		*f_path = oldPath
+	})
+
+	return filepath.Join(*f_path, "files"), wrote
+}
+
+type notifyWriter struct{ c chan struct{} }
+
+func (w notifyWriter) Write(p []byte) (int, error) {
+	select {
+	case w.c <- struct{}{}:
+	default:
+	}
+	return len(p), nil
+}
+
+func chunk(name string, off int64, data string, eof bool) *ron.Message {
+	return &ron.Message{Type: ron.MESSAGE_FILE, File: &ron.File{
+		Name: name, Perm: 0644, Offset: off, Data: []byte(data), EOF: eof,
+	}}
+}
+
+// recv runs recvFiles and fails the test if it does not return.
+func recv(t *testing.T, files []string, done chan struct{}) error {
+	t.Helper()
+
+	res := make(chan error, 1)
+	go func() {
+		res <- recvFiles(files, &session{done: done, conn: tsess.conn, commands: tsess.commands, files: tsess.files})
+	}()
+
+	select {
+	case err := <-res:
+		return err
+	case <-time.After(3 * time.Second):
+		t.Fatal("recvFiles did not return")
+		return nil
+	}
+}
+
+func TestRecvFilesStopsWhenConnectionDrops(t *testing.T) {
+	_, wrote := setupFiles(t)
+	done := make(chan struct{})
+
+	go func() {
+		<-wrote
+		close(done)
+	}()
+
+	if err := recv(t, []string{"a"}, done); err == nil {
+		t.Fatal("recvFiles returned no error after the connection dropped")
+	}
+}
+
+func TestRecvFilesIdleTimeout(t *testing.T) {
+	setupFiles(t)
+	old := fileIdleTimeout
+	fileIdleTimeout = 50 * time.Millisecond
+	defer func() { fileIdleTimeout = old }()
+
+	err := recv(t, []string{"a"}, make(chan struct{}))
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// Chunks left from an earlier transfer must not count as the new file.
+func TestRecvFilesDropsStaleChunks(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	tsess.files <- chunk("old", 0, "stale", true)
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "fresh", true)
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "a"))
+	if err != nil || string(got) != "fresh" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// A file named a.partial is a file of its own. The transfer of a must not
+// touch it.
+func TestRecvFilesLeavesOtherPartialName(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	os.MkdirAll(dir, 0770)
+	os.WriteFile(filepath.Join(dir, "a.partial"), []byte("mine"), 0644)
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "ab", false)
+		tsess.files <- chunk("a", 2, "cd", true)
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := os.ReadFile(filepath.Join(dir, "a"))
+	if string(got) != "abcd" {
+		t.Fatalf("got %q", got)
+	}
+	got, _ = os.ReadFile(filepath.Join(dir, "a.partial"))
+	if string(got) != "mine" {
+		t.Fatalf("a.partial = %q", got)
+	}
+}
+
+// closeRec records that the session closed its connection.
+type closeRec struct{ n atomic.Int32 }
+
+func (c *closeRec) Close() error { c.n.Add(1); return nil }
+
+// A transfer that stops while the server may still send chunks must close the
+// connection. A later request would take the late chunks for its own file.
+func TestRecvFilesDropsConnectionWhenTransferStops(t *testing.T) {
+	cases := map[string]func(){
+		"timeout":  func() {},
+		"missing":  func() { tsess.files <- chunk("a", 4, "ef", true) },
+		"io error": nil, // set below
+	}
+	cases["io error"] = func() { tsess.files <- chunk("a", 0, "x", true) }
+
+	for name, feed := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir, wrote := setupFiles(t)
+			if name == "io error" {
+				// a file where the parent directory should be
+				os.WriteFile(dir, []byte("x"), 0644)
+			}
+			old := fileIdleTimeout
+			fileIdleTimeout = 100 * time.Millisecond
+			defer func() { fileIdleTimeout = old }()
+
+			c := &closeRec{}
+			tsess.conn = c
+			go func() { <-wrote; feed() }()
+
+			if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
+				t.Fatal("no error")
+			}
+			if c.n.Load() != 1 {
+				t.Fatalf("connection closed %v times, want 1", c.n.Load())
+			}
+		})
+	}
+}
+
+// An answer from the server ends the transfer. The connection stays.
+func TestRecvFilesKeepsConnectionWhenTransferEnds(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	existing(t, dir, "old")
+	c := &closeRec{}
+	tsess.conn = c
+
+	go func() {
+		<-wrote
+		m := chunk("a", 0, "", false)
+		m.Error = "no such file"
+		tsess.files <- m
+	}()
+	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
+		t.Fatal("the server error was lost")
+	}
+
+	for len(wrote) > 0 {
+		<-wrote
+	}
+	go func() {
+		<-wrote
+		tsess.files <- &ron.Message{Type: ron.MESSAGE_FILE, File: &ron.File{Name: "a", Unchanged: true}}
+	}()
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+	if c.n.Load() != 0 {
+		t.Fatal("the connection was closed")
+	}
+}
+
+// drop empties the queue, so mux does not block on a send to it.
+func TestSessionDropFreesQueue(t *testing.T) {
+	s := newSession(nil)
+	for i := 0; i < cap(s.files); i++ {
+		s.files <- chunk("a", 0, "x", false)
+	}
+
+	s.drop()
+
+	select {
+	case s.files <- chunk("a", 0, "x", false):
+	default:
+		t.Fatal("the queue is still full")
+	}
+	select {
+	case <-s.done:
+	default:
+		t.Fatal("drop did not end the session")
+	}
+}
+
+// A failed transfer leaves no temporary file.
+func TestRecvFilesFailedTransferRemovesTemp(t *testing.T) {
+	dir, wrote := setupFiles(t)
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "ab", false)
+		tsess.files <- chunk("a", 4, "ef", true)
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
+		t.Fatal("no error")
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, "*")); len(m) != 0 {
+		t.Fatalf("files remain: %v", m)
+	}
+}
+
+func TestRecvFilesServerError(t *testing.T) {
+	_, wrote := setupFiles(t)
+
+	go func() {
+		<-wrote
+		m := chunk("a", 0, "", false)
+		m.Error = "no such file"
+		tsess.files <- m
+	}()
+
+	err := recv(t, []string{"a"}, make(chan struct{}))
+	if err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// A late chunk of an earlier transfer must not fail the file.
+func TestRecvFilesSkipsOtherFile(t *testing.T) {
+	dir, wrote := setupFiles(t)
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("other", 0, "x", true)
+		tsess.files <- chunk("a", 0, "fresh", true)
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "a"))
+	if err != nil || string(got) != "fresh" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// Chunks of another file do not keep the wait alive.
+func TestRecvFilesOtherFileDoesNotResetIdle(t *testing.T) {
+	_, wrote := setupFiles(t)
+	old := fileIdleTimeout
+	fileIdleTimeout = 200 * time.Millisecond
+	defer func() { fileIdleTimeout = old }()
+
+	// the feeder must end before the cleanup replaces the channel
+	files, stop, stopped := tsess.files, make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-stopped }()
+	go func() {
+		defer close(stopped)
+		<-wrote
+		for {
+			select {
+			case files <- chunk("other", 0, "x", false):
+				time.Sleep(50 * time.Millisecond)
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	err := recv(t, []string{"a"}, make(chan struct{}))
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// A missing chunk must fail the file. The file would have a hole.
+func TestRecvFilesMissingChunk(t *testing.T) {
+	dir, wrote := setupFiles(t)
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "ab", false)
+		tsess.files <- chunk("a", 4, "ef", true)
+	}()
+
+	err := recv(t, []string{"a"}, make(chan struct{}))
+	if err == nil || !strings.Contains(err.Error(), "offset 4, want 2") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a")); err == nil {
+		t.Fatal("the file with a hole was installed")
+	}
+}
+
+// A handler of a lost connection must not request a file.
+func TestRecvFilesAfterConnectionLost(t *testing.T) {
+	_, wrote := setupFiles(t)
+	done := make(chan struct{})
+	close(done)
+
+	if err := recv(t, []string{"a"}, done); err == nil {
+		t.Fatal("recvFiles returned no error after the connection was lost")
+	}
+	select {
+	case <-wrote:
+		t.Fatal("recvFiles sent a request after the connection was lost")
+	default:
+	}
+}
+
+// SendFile tells the server about a file that it cannot send and returns nil.
+// The command must still get the error.
+func TestSendFilesReportsUnreadableFile(t *testing.T) {
+	setupFiles(t)
+
+	err := sendFiles(1, []string{t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("sendFiles of a directory = %v, want an error", err)
+	}
+}
+
+func TestRecvFilesWriteError(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	// a file where the parent directory should be makes the write fail
+	os.WriteFile(dir, []byte("x"), 0644)
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "x", true)
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
+		t.Fatal("write error not returned")
+	}
+}
+
+func TestRecvFilesSendError(t *testing.T) {
+	setupFiles(t)
+	setEncoder(nil)
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
+		t.Fatal("send error not returned")
+	}
+}
+
+// reqCapture swaps the encoder for one that records what the agent sends.
+func reqCapture(t *testing.T, wrote chan struct{}) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(io.MultiWriter(&buf, notifyWriter{wrote})))
+	return &buf
+}
+
+func sha(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
+}
+
+func existing(t *testing.T, dir, data string) {
+	t.Helper()
+	os.MkdirAll(dir, 0770)
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The request carries the size and hash of the local copy. When the server
+// says that it is the same, the copy stays.
+func TestRecvFilesUnchangedKeepsExistingFile(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	buf := reqCapture(t, wrote)
+	existing(t, dir, "old")
+	go func() {
+		<-wrote
+		tsess.files <- &ron.Message{Type: ron.MESSAGE_FILE, File: &ron.File{Name: "a", Unchanged: true, EOF: true}}
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+
+	var req ron.Message
+	if err := gob.NewDecoder(buf).Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	if req.File.Name != "a" || req.File.Size != 3 || req.File.Hash != sha("old") {
+		t.Fatalf("request = %+v", req.File)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "a"))
+	if string(got) != "old" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// A changed file replaces the copy, even when the new file is shorter, and no
+// partial file stays.
+func TestRecvFilesChangedReplacesExistingFile(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	existing(t, dir, "old copy that is long")
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "new", true)
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := os.ReadFile(filepath.Join(dir, "a"))
+	if string(got) != "new" {
+		t.Fatalf("got %q", got)
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, "*")); len(m) != 1 {
+		t.Fatalf("partial file left: %v", m)
+	}
+}
+
+// An old server ignores Size and Hash and sends the whole file in chunks. The
+// old copy stays until the last chunk arrives.
+func TestRecvFilesOldServerReplacesExistingFile(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	existing(t, dir, "old")
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "ab", false)
+		tsess.files <- chunk("a", 2, "cd", true)
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := os.ReadFile(filepath.Join(dir, "a"))
+	if string(got) != "abcd" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// A failed transfer leaves the old copy.
+func TestRecvFilesFailedTransferKeepsExistingFile(t *testing.T) {
+	dir, wrote := setupFiles(t)
+	existing(t, dir, "old")
+
+	go func() {
+		<-wrote
+		tsess.files <- chunk("a", 0, "ab", false)
+		m := chunk("a", 2, "", false)
+		m.Error = "boom"
+		tsess.files <- m
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
+		t.Fatal("no error")
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "a"))
+	if string(got) != "old" {
+		t.Fatalf("got %q", got)
+	}
+}

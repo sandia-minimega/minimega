@@ -5,7 +5,9 @@
 package ron
 
 import (
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -838,7 +840,8 @@ func (s *Server) makeResponseDir() error {
 }
 
 // recvFile writes part of a file that a client sent to the response folder.
-func (s *Server) recvFile(uuid string, f *File) error {
+// tmps holds the temporary file of each transfer that is in progress.
+func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	if err := s.makeResponseDir(); err != nil {
 		return err
 	}
@@ -849,7 +852,15 @@ func (s *Server) recvFile(uuid string, f *File) error {
 	}
 
 	fpath := filepath.Join(s.responsePath(&f.ID), uuid, f.Name)
-	return f.Recv(fpath)
+	tmp := tmps[fpath]
+	err := f.Recv(fpath, &tmp)
+	if tmp == "" {
+		delete(tmps, fpath)
+	} else {
+		tmps[fpath] = tmp
+	}
+
+	return err
 }
 
 // serve
@@ -1077,6 +1088,14 @@ func (s *Server) clientHandler(c *client) {
 	// send the commands to our new client
 	go s.sendCommands(c.UUID)
 
+	// A transfer that the client does not finish leaves its temporary file.
+	tmps := make(map[string]string)
+	defer func() {
+		for _, tmp := range tmps {
+			os.Remove(tmp)
+		}
+	}()
+
 	var err error
 
 	for err == nil {
@@ -1107,10 +1126,10 @@ func (s *Server) clientHandler(c *client) {
 				}
 				if m.File.Data == nil && m.File.Offset == 0 {
 					// client requested file
-					err = s.sendFile(c, m.File.Name)
+					err = s.sendFile(c, m.File)
 				} else {
 					// client sent file
-					err = s.recvFile(c.UUID, m.File)
+					err = s.recvFile(c.UUID, m.File, tmps)
 				}
 			case MESSAGE_CLIENT:
 				if m.Client == nil {
@@ -1278,9 +1297,26 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 	return cmd, nil
 }
 
-// sendFile reads the file and sends it in multiple chunks to the client.
-func (s *Server) sendFile(c *client, filename string) error {
+// sendFile reads the requested file and sends it in multiple chunks to the
+// client. If the request has the size and hash of the client copy and the
+// server file matches, it sends one Unchanged message instead.
+func (s *Server) sendFile(c *client, req *File) error {
+	filename := req.Name
 	log.Debug("sendFile: %v to %v", filename, c.UUID)
+
+	send := func(dir, fpath string) error {
+		if req.Hash != "" && sameFile(fpath, req.Size, req.Hash) {
+			rel, err := filepath.Rel(dir, fpath)
+			if err != nil {
+				return err
+			}
+			return c.sendMessage(&Message{
+				Type: MESSAGE_FILE,
+				File: &File{Name: rel, Unchanged: true, EOF: true},
+			})
+		}
+		return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
+	}
 
 	// the name comes from the guest, keep it inside the files dir, links
 	// included. Names can leave the subpath: NewFilesSendCommand sends
@@ -1296,7 +1332,7 @@ func (s *Server) sendFile(c *client, filename string) error {
 	fpath := filepath.Join(dir, filename)
 	if _, err := os.Stat(fpath); err == nil && inFiles(fpath) {
 		// found file in subpath
-		return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
+		return send(dir, fpath)
 	}
 
 	dir = s.path
@@ -1304,7 +1340,28 @@ func (s *Server) sendFile(c *client, filename string) error {
 	if !inFiles(fpath) {
 		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
 	}
-	return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
+	return send(dir, fpath)
+}
+
+// sameFile reports whether the regular file at fpath has the given size and
+// sha256 hash (hex). It hashes the file only when the size matches.
+func sameFile(fpath string, size int64, hash string) bool {
+	f, err := os.Open(fpath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
+		return false
+	}
+
+	// a failed read gives a partial hash, which does not match
+	h := sha256.New()
+	io.Copy(h, f)
+
+	return hex.EncodeToString(h.Sum(nil)) == hash
 }
 
 // inFilesDir reports whether p, a path under dir, stays inside dir once its

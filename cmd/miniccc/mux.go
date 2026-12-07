@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sort"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 )
 
 // mux routes incoming messages from the server based on message type
-func mux(done chan struct{}) {
+func mux(s *session) {
 	// start piping data to minitunnel and trunking it over the ron
 	local, remote := net.Pipe()
 	defer local.Close()
@@ -53,8 +54,10 @@ func mux(done chan struct{}) {
 			return
 		})
 
-		if errors.Is(err, errTimeout) || errors.Is(err, io.EOF) {
+		if connLost(err) {
 			log.Warn("server connection lost: resetting client")
+
+			backoffIfRejected(tunnelStarted)
 
 			// server connection lost, so reset client
 			resetClient()
@@ -80,10 +83,16 @@ func mux(done chan struct{}) {
 			}
 			log.Debug("handshake complete")
 
-			go periodic(done)
-			go commandHandler(done)
+			// the server knows nothing of the old connection
+			ufsReset()
+			// replayPipes can block on a slow server. mux must go on reading
+			// and keep its timeout, or it cannot see a lost connection.
+			go replayPipes(s.done)
+
+			go periodic(s.done)
+			go commandHandler(s)
 		case ron.MESSAGE_COMMAND:
-			client.commandChan <- m.Commands
+			s.commands <- m.Commands
 		case ron.MESSAGE_FILE:
 			if m.File != nil && m.File.Update {
 				if m.Error != "" {
@@ -93,7 +102,7 @@ func mux(done chan struct{}) {
 					log.Error("miniccc auto-update: %v", err)
 				}
 			} else {
-				client.fileChan <- &m
+				s.files <- &m
 			}
 		case ron.MESSAGE_TUNNEL:
 			_, err = remote.Write(m.Tunnel)
@@ -113,10 +122,27 @@ func mux(done chan struct{}) {
 	log.Info("mux exit: %v", err)
 }
 
-func commandHandler(done chan struct{}) {
+// connLost reports whether a read error means that the server connection is
+// gone. sendMessage closes the connection when a write times out, so a closed
+// connection counts too.
+func connLost(err error) bool {
+	return errors.Is(err, errTimeout) || errors.Is(err, io.EOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
+}
+
+func commandHandler(s *session) {
 	for {
+		// select picks at random among ready cases. A handler of a lost
+		// connection stops before it takes a command that cannot get its files.
 		select {
-		case commands := <-client.commandChan:
+		case <-s.done:
+			log.Debug("command handler exit")
+			return
+		default:
+		}
+
+		select {
+		case commands := <-s.commands:
 			var ids []int
 			for k, _ := range commands {
 				ids = append(ids, k)
@@ -124,9 +150,9 @@ func commandHandler(done chan struct{}) {
 			sort.Ints(ids)
 
 			for _, id := range ids {
-				processCommand(commands[id])
+				processCommand(commands[id], s)
 			}
-		case <-done:
+		case <-s.done:
 			log.Debug("command handler exit")
 			return
 		}

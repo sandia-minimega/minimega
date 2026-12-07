@@ -88,7 +88,18 @@ Responses can also be displayed on the command line with the 'responses'
 command.
 
 Responses to executed commands (not backgrounded) will include the command's
-exit code, which can be displayed with the 'exitcode' command.
+exit code, which can be displayed with the 'exitcode' command. An updated
+miniccc handles file transfer errors as follows. If a file transfer fails, the
+response has the error in stderr and the exit code is -1. A command whose
+'send' files did not arrive does not run. This applies only to the command that
+has both the executable and the 'send' files. A separate later 'cc exec' is not
+held back, and it can use an old copy of the file. An older miniccc only logs
+the error and does not hold the command back.
+
+If a 'send' file exists on the client, an updated client sends its size and
+SHA-256 hash. An updated server sends the file only if the server copy differs.
+A new copy replaces the old one when it is complete. An older server or an
+older client always causes a full transfer.
 
 Filters may be set to limit which clients may execute a posted command.  For
 example, to filter on VMs that are running windows and have a specific IP.

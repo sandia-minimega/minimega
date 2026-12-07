@@ -6,7 +6,9 @@ package ron
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 
@@ -25,25 +27,41 @@ type File struct {
 	Data   []byte // data chunk
 	Offset int64  // offset for this chunk
 	EOF    bool   // final chunk in file
+
+	// Size and Hash are set in a file request when the client has a copy of
+	// the file. The server replies with one Unchanged message if its file is
+	// the same. Old peers ignore these fields.
+	Size      int64  // size of the client copy
+	Hash      string // sha256 of the client copy, in hex
+	Unchanged bool   // reply: the copy is the same, no data follows
 }
 
-// Recv part of a file, writing it to <fpath>.partial. Once the last piece of
-// the file has been received, renames to remove .partial suffix.
-func (f *File) Recv(fpath string) error {
-	finalPath := fpath
-
-	// append suffix if this is only part of the file
-	if !f.EOF || f.Offset > 0 {
-		fpath += ".partial"
+// Recv part of a file. It writes the data to a temporary file next to fpath.
+// tmp holds the name of that file between calls. It starts empty. The chunk at
+// offset 0 starts a new temporary file, and the last chunk renames it to
+// fpath. This replaces an existing file in one step. The name is random, so it
+// cannot be the name of another file that the same transfer installs.
+func (f *File) Recv(fpath string, tmp *string) error {
+	if f.Offset == 0 {
+		// An older transfer that stopped leaves a file. Remove it.
+		if *tmp != "" {
+			os.Remove(*tmp)
+		}
+		*tmp = fmt.Sprintf("%v.partial-%x", fpath, rand.Uint64())
+	} else if *tmp == "" {
+		return fmt.Errorf("file %v: chunk at offset %v without the first chunk", f.Name, f.Offset)
 	}
 
-	if err := f.Write(fpath); err != nil {
+	if err := f.Write(*tmp); err != nil {
 		return err
 	}
 
-	// finished writing all the parts so remove suffix
-	if f.EOF && f.Offset > 0 {
-		return os.Rename(fpath, finalPath)
+	if f.EOF {
+		err := os.Rename(*tmp, fpath)
+		if err == nil {
+			*tmp = ""
+		}
+		return err
 	}
 
 	return nil
@@ -58,7 +76,14 @@ func (f *File) Write(fpath string) error {
 		return err
 	}
 
-	file, err := os.OpenFile(fpath, os.O_RDWR|os.O_CREATE, f.Perm)
+	// The chunk at offset 0 starts the file. Drop the data of an older copy,
+	// or its tail stays after a shorter file.
+	flags := os.O_RDWR | os.O_CREATE
+	if f.Offset == 0 {
+		flags |= os.O_TRUNC
+	}
+
+	file, err := os.OpenFile(fpath, flags, f.Perm)
 	if err != nil {
 		return err
 	}

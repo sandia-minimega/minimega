@@ -304,6 +304,17 @@ Clients will fetch the files from minimega before moving on to any other
 commands. You can inspect file send commands with `cc commands`, just like we
 did with `cc exec` before.
 
+If a file already exists on the client, an updated client sends its size and
+SHA-256 hash with the request. An updated server sends the file only when its
+copy differs. A new copy replaces the old copy after it is complete. An older
+server always sends the full file. An updated server also sends the full file
+to an older client, because that client sends no hash. When you mix versions,
+do not expect the transfer of an unchanged file to be skipped.
+
+If a transfer fails, an updated client puts the error in the response and
+does not run the command that has the same 'send' files. A separate `cc exec`
+is a different command. It still runs and can use an old copy of the file.
+
 We can also send globs (wildcard) of files, using the * operator. For example:
 
 ```minimega

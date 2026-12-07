@@ -20,7 +20,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-func processCommand(cmd *ron.Command) {
+func processCommand(cmd *ron.Command, s *session) {
 	log.Debug("processCommand %v", cmd)
 
 	resp := &ron.Response{
@@ -28,8 +28,13 @@ func processCommand(cmd *ron.Command) {
 	}
 
 	// get any files needed for the command
+	failed := false
 	if len(cmd.FilesSend) != 0 {
-		recvFiles(cmd.FilesSend)
+		if err := recvFiles(cmd.FilesSend, s); err != nil {
+			log.Errorln(err)
+			failResponse(resp, err)
+			failed = true
+		}
 	}
 
 	// kill processes before starting new ones
@@ -46,21 +51,37 @@ func processCommand(cmd *ron.Command) {
 		log.SetLevelAll(*cmd.Level)
 	}
 
-	if len(cmd.Command) != 0 {
+	// do not run a command without the files it needs
+	if len(cmd.Command) != 0 && !failed {
 		resp.Stdout, resp.Stderr, resp.ExitCode = runCommand(cmd)
 		// don't record exit code if this is a background command
 		resp.RecordExitCode = !cmd.Background
 	}
 
-	if cmd.ConnTest != nil {
+	if cmd.ConnTest != nil && !failed {
 		resp.Stdout, resp.Stderr = testConnect(cmd.ConnTest)
 	}
 
 	if len(cmd.FilesRecv) != 0 {
-		sendFiles(cmd.ID, cmd.FilesRecv)
+		if err := sendFiles(cmd.ID, cmd.FilesRecv); err != nil {
+			log.Errorln(err)
+			failResponse(resp, err)
+		}
 	}
 
 	appendResponse(resp)
+}
+
+// failResponse adds a file transfer error to the response and makes the exit
+// code visible, so the operator does not see a success.
+func failResponse(resp *ron.Response, err error) {
+	if resp.Stderr != "" {
+		resp.Stderr += "\n"
+	}
+	resp.Stderr += err.Error()
+
+	resp.ExitCode = -1
+	resp.RecordExitCode = true
 }
 
 // lookPath wraps exec.LookPath to check $PATH and the files path. A non-nil

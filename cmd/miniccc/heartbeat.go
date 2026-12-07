@@ -5,6 +5,7 @@
 package main
 
 import (
+	"maps"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -44,6 +45,19 @@ func periodic(done chan struct{}) {
 
 // heartbeat sends the latest client info to the ron server.
 func heartbeat() {
+	sendClient(true)
+}
+
+// handshake sends the first client message of a connection. The server ignores
+// the responses in it, so it carries none. They wait for the next heartbeat.
+// The server can use the tags to filter the commands that it sends at once.
+// They stay in the queue, because the server records them at the next
+// heartbeat.
+func handshake() {
+	sendClient(false)
+}
+
+func sendClient(withState bool) {
 	client.Lock()
 	defer client.Unlock()
 
@@ -72,10 +86,14 @@ func heartbeat() {
 		}
 	}
 
-	c.Responses = client.Responses
-	client.Responses = []*ron.Response{}
-	c.Tags = client.Tags
-	client.Tags = make(map[string]string)
+	if withState {
+		c.Responses = client.Responses
+		client.Responses = []*ron.Response{}
+		c.Tags = client.Tags
+		client.Tags = make(map[string]string)
+	} else {
+		c.Tags = maps.Clone(client.Tags)
+	}
 
 	m := &ron.Message{
 		Type:    ron.MESSAGE_CLIENT,
@@ -86,8 +104,20 @@ func heartbeat() {
 
 	if err := sendMessage(m); err != nil {
 		log.Error("heartbeat failed: %v", err)
+		requeue(c)
 		return
 	}
 
 	client.lastHeartbeat = time.Now()
+}
+
+// requeue puts the responses and tags of a failed send back in the queue.
+// Assumes that the client lock is held.
+func requeue(c *ron.Client) {
+	client.Responses = append(c.Responses, client.Responses...)
+
+	// the lock was held during the send, so the tag queue is still empty
+	for k, v := range c.Tags {
+		client.Tags[k] = v
+	}
 }

@@ -125,6 +125,53 @@ func NewPlumberWriter(pipe string) (chan<- string, error) {
 	return ww, nil
 }
 
+// replayPipes tells the server which pipes this client still reads and writes.
+// A new connection starts with no pipes, so readers would starve without it.
+// done belongs to the connection. It stops the replay when that connection is
+// lost.
+func replayPipes(done <-chan struct{}) {
+	// Copy the names. A send can block, and it must not hold the lock that
+	// incoming pipe data needs.
+	type pipe struct {
+		name string
+		mode int
+	}
+	var pipes []pipe
+
+	plumberLock.Lock()
+	for name := range readerCount {
+		pipes = append(pipes, pipe{name, ron.PIPE_NEW_READER})
+	}
+	for name := range writerCount {
+		pipes = append(pipes, pipe{name, ron.PIPE_NEW_WRITER})
+	}
+	plumberLock.Unlock()
+
+	for _, p := range pipes {
+		m := &ron.Message{
+			Type:     ron.MESSAGE_PIPE,
+			Pipe:     p.name,
+			PipeMode: p.mode,
+		}
+
+		// A lost connection makes mux reset the client, which starts over.
+		if err := sendOn(done, m); err != nil {
+			return
+		}
+
+		// The local reader or writer can close after the copy and before the
+		// send. Then the server holds a pipe that the client no longer has.
+		// Close it again.
+		plumberLock.Lock()
+		if p.mode == ron.PIPE_NEW_READER && readerCount[p.name] == 0 {
+			closeUpstreamReader(p.name)
+		} else if p.mode == ron.PIPE_NEW_WRITER && writerCount[p.name] == 0 {
+			closeUpstreamWriter(p.name)
+		}
+		plumberLock.Unlock()
+	}
+}
+
 func closeUpstreamReader(pipe string) {
 	m := &ron.Message{
 		Type:     ron.MESSAGE_PIPE,
