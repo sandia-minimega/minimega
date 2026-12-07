@@ -39,6 +39,12 @@ var ValidSessions = []Session{SessionUser, SessionElevated}
 type Command struct {
 	ID int
 
+	// Serial is unique for each command of a server. cc clear commands sets
+	// the ID counter back to zero, but not Serial, so a client can tell a
+	// command that the server sends again from a new command with the same
+	// ID. It is zero from an older server.
+	Serial uint64
+
 	// run command in the background and return immediately
 	Background bool
 
@@ -170,6 +176,7 @@ func (f *Filter) String() string {
 func (c *Command) Copy() *Command {
 	c2 := &Command{
 		ID:         c.ID,
+		Serial:     c.Serial,
 		Background: c.Background,
 		PID:        c.PID,
 		KillAll:    c.KillAll,

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -656,6 +657,177 @@ func pipeData(msgs <-chan *ron.Message, pipe string) string {
 	}
 }
 
+// resetResponses empties the response queue now and when the test ends.
+func resetResponses(t *testing.T) {
+	t.Helper()
+
+	client.Lock()
+	client.Responses = nil
+	client.Unlock()
+
+	t.Cleanup(func() {
+		setEncoder(nil)
+		client.Lock()
+		client.Responses = nil
+		client.Unlock()
+	})
+}
+
+// If a file the command needs does not arrive, the command must not run and the
+// operator must see the error.
+func TestProcessCommandSkipsCommandWhenFileFails(t *testing.T) {
+	setupFiles(t)
+	resetResponses(t)
+	setEncoder(nil)
+
+	marker := filepath.Join(t.TempDir(), "ran")
+	processCommand(&ron.Command{
+		ID:        7,
+		FilesSend: []string{"a"},
+		Command:   []string{"touch", marker},
+	}, newSession(nil))
+
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("command ran although its file failed")
+	}
+
+	r := client.Responses[0]
+	if r.ExitCode != -1 || !r.RecordExitCode || !strings.Contains(r.Stderr, "a") {
+		t.Fatalf("failure not reported: %+v", r)
+	}
+}
+
+// A file the command should send back must report failure in the response.
+func TestProcessCommandReportsSendFailure(t *testing.T) {
+	resetResponses(t)
+	newProcessTable(t)
+
+	processCommand(&ron.Command{
+		ID:        8,
+		Command:   []string{"true"},
+		FilesRecv: []string{"["}, // bad glob pattern
+	}, newSession(nil))
+
+	r := client.Responses[0]
+	if r.ExitCode != -1 || !r.RecordExitCode || r.Stderr == "" {
+		t.Fatalf("failure not reported: %+v", r)
+	}
+}
+
+// A command that fails by itself keeps its own stderr next to the file error.
+// The exit code is -1 for every transfer failure, as the help says.
+func TestFailResponseKeepsStderr(t *testing.T) {
+	r := &ron.Response{Stderr: "boom", ExitCode: 3}
+
+	failResponse(r, errors.New("file x failed"))
+
+	if r.Stderr != "boom\nfile x failed" || r.ExitCode != -1 || !r.RecordExitCode {
+		t.Fatalf("unexpected response: %+v", r)
+	}
+}
+
+// A command with no file trouble runs and reports its exit code.
+func TestProcessCommandRunsCommand(t *testing.T) {
+	resetResponses(t)
+	newProcessTable(t)
+
+	marker := filepath.Join(t.TempDir(), "ran")
+	processCommand(&ron.Command{
+		ID:      9,
+		Command: []string{"touch", marker},
+	}, newSession(nil))
+
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("command did not run")
+	}
+
+	r := client.Responses[0]
+	if r.ExitCode != 0 || !r.RecordExitCode || r.Stderr != "" {
+		t.Fatalf("unexpected response: %+v", r)
+	}
+}
+
+// The connection test runs when the files arrived. It does not run, and does
+// not hide the file error, when they did not.
+func TestProcessCommandConnTest(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	test := &ron.ConnTest{Endpoint: "tcp://" + l.Addr().String(), Wait: time.Second}
+
+	resetResponses(t)
+	processCommand(&ron.Command{ID: 10, ConnTest: test}, newSession(nil))
+	if r := client.Responses[0]; !strings.HasSuffix(r.Stdout, "| pass") {
+		t.Fatalf("connection test did not run: %+v", r)
+	}
+
+	setupFiles(t)
+	setEncoder(nil)
+	processCommand(&ron.Command{ID: 11, ConnTest: test, FilesSend: []string{"a"}}, newSession(nil))
+	if r := client.Responses[1]; r.Stdout != "" || r.Stderr == "" {
+		t.Fatalf("connection test ran or hid the file error: %+v", r)
+	}
+}
+
+// A handler of a lost connection must not take a command of the new
+// connection. Each connection has its own queue.
+func TestCommandHandlerKeepsOtherSessionCommands(t *testing.T) {
+	resetResponses(t)
+
+	oldS, newS := newSession(nil), newSession(nil)
+	oldS.close()
+	newS.queue(queued{cmd: &ron.Command{ID: 1}})
+
+	commandHandler(oldS)
+
+	if _, ok := newS.next(); !ok {
+		t.Fatal("the old handler took the command of the new connection")
+	}
+}
+
+// A handler of a lost connection runs no command. It leaves the commands in
+// the queue, in order, and next gives none of them.
+func TestCommandHandlerExitsWhenDone(t *testing.T) {
+	resetResponses(t)
+
+	s := newSession(nil)
+	s.close()
+	for id := 1; id <= 3; id++ {
+		s.queue(queued{cmd: &ron.Command{ID: id}})
+	}
+
+	commandHandler(s)
+
+	if q, ok := s.next(); ok {
+		t.Fatalf("next gave command %v after the session ended", q.cmd.ID)
+	}
+	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{1, 2, 3}) {
+		t.Fatalf("queue is %v, want [1 2 3]", got)
+	}
+
+	client.Lock()
+	defer client.Unlock()
+	if len(client.Responses) != 0 {
+		t.Fatalf("handler ran %v commands", len(client.Responses))
+	}
+}
+
+// pendingIDs returns the IDs of the commands that wait in the queue of s.
+func pendingIDs(s *session) []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var ids []int
+	for _, q := range s.pending {
+		ids = append(ids, q.cmd.ID)
+	}
+
+	return ids
+}
+
 // A line longer than the default scanner limit must go through the pipe.
 func TestRunCommandPlumbedLongLine(t *testing.T) {
 	msgs := fakeServer(t)
@@ -852,20 +1024,19 @@ func TestKillBypassesQueue(t *testing.T) {
 			fakeServer(t)
 			client.Lock()
 			client.Responses = nil
-			client.commandChan = make(chan batch, 8)
 			client.Unlock()
 
-			stop, exited := make(chan struct{}), make(chan struct{})
+			s, exited := newSession(nil), make(chan struct{})
 			defer func() {
-				close(stop)
+				s.close()
 				<-exited
 			}()
 			go func() {
-				commandHandler(stop)
+				commandHandler(s)
 				close(exited)
 			}()
 
-			dispatchCommands(map[int]*ron.Command{1: {ID: 1, Command: []string{"sleep", "30"}}})
+			dispatchCommands(s, map[int]*ron.Command{1: {ID: 1, Command: []string{"sleep", "30"}}})
 
 			var pid int
 			waitFor(t, "process to be listed", func() bool {
@@ -881,7 +1052,7 @@ func TestKillBypassesQueue(t *testing.T) {
 				kc.PID = pid
 			}
 			start := time.Now()
-			dispatchCommands(map[int]*ron.Command{2: kc})
+			dispatchCommands(s, map[int]*ron.Command{2: kc})
 
 			waitFor(t, "both responses", func() bool {
 				client.Lock()
@@ -932,20 +1103,19 @@ func TestKillWaitsForEarlierCommandInBatch(t *testing.T) {
 	fakeServer(t)
 	client.Lock()
 	client.Responses = nil
-	client.commandChan = make(chan batch, 8)
 	client.Unlock()
 
-	stop, exited := make(chan struct{}), make(chan struct{})
+	s, exited := newSession(nil), make(chan struct{})
 	defer func() {
-		close(stop)
+		s.close()
 		<-exited
 	}()
 	go func() {
-		commandHandler(stop)
+		commandHandler(s)
 		close(exited)
 	}()
 
-	dispatchCommands(map[int]*ron.Command{
+	dispatchCommands(s, map[int]*ron.Command{
 		1: {ID: 1, Background: true, Command: []string{"sleep", "30"}},
 		2: {ID: 2, KillAll: "sleep 30"},
 	})
@@ -962,56 +1132,21 @@ func TestKillWaitsForEarlierCommandInBatch(t *testing.T) {
 	})
 }
 
-// A command that only sets the log level cannot start a process, so a kill
-// after it in the same message runs at once.
-func TestKillDoesNotWaitForLogLevel(t *testing.T) {
-	fakeServer(t)
-	client.Lock()
-	client.Responses = nil
-	client.commandChan = make(chan batch, 8)
-	client.Unlock()
-
-	level, err := log.GetLevel("stderr")
-	if err != nil {
-		level = log.ERROR
-	}
-
-	dispatchCommands(map[int]*ron.Command{
-		1: {ID: 1, Level: &level},
-		2: {ID: 2, KillAll: "no-such-process-miniccc-test"},
-	})
-
-	waitFor(t, "the kill to run without a command handler", func() bool {
-		client.Lock()
-		defer client.Unlock()
-		return len(client.Responses) == 1 && client.Responses[0].ID == 2
-	})
-	select {
-	case b := <-client.commandChan:
-		if b.commands[1] == nil {
-			t.Fatalf("log level command not queued: %v", b.commands)
-		}
-	default:
-		t.Fatal("log level command not queued")
-	}
-}
-
 // A kill runs before the later commands of the same message. It must not kill
 // the process that a later command starts.
 func TestKillEndsBeforeLaterCommandInBatch(t *testing.T) {
 	fakeServer(t)
 	client.Lock()
 	client.Responses = nil
-	client.commandChan = make(chan batch, 8)
 	client.Unlock()
 
-	stop, exited := make(chan struct{}), make(chan struct{})
+	s, exited := newSession(nil), make(chan struct{})
 	defer func() {
-		close(stop)
+		s.close()
 		<-exited
 	}()
 	go func() {
-		commandHandler(stop)
+		commandHandler(s)
 		close(exited)
 	}()
 
@@ -1020,7 +1155,7 @@ func TestKillEndsBeforeLaterCommandInBatch(t *testing.T) {
 
 	// The kill waits for the lock, so the later command must wait too.
 	client.Lock()
-	dispatchCommands(map[int]*ron.Command{
+	dispatchCommands(s, map[int]*ron.Command{
 		1: {ID: 1, KillAll: "sleep 31"},
 		2: {ID: 2, Background: true, Command: []string{"sh", "-c", "echo $$ > \"$0\"; exec sleep 31", pidFile}},
 	})
@@ -1042,100 +1177,6 @@ func TestKillEndsBeforeLaterCommandInBatch(t *testing.T) {
 		return len(client.Processes) == 1
 	})
 	// the process is listed before the shell wrote the file
-	waitForPidFile(t, pidFile)
-}
-
-// waitForPidFile waits until the shell wrote its whole PID to path.
-func waitForPidFile(t *testing.T, path string) {
-	t.Helper()
-
-	waitFor(t, "the pid file", func() bool {
-		b, err := os.ReadFile(path)
-		return err == nil && strings.HasSuffix(string(b), "\n")
-	})
-}
-
-// A kill of a process that already runs does not wait behind an earlier
-// command of the same message. For example, after a reconnect the server
-// sends the command that started the process again, together with the kill.
-func TestKillOfRunningProcessSkipsQueue(t *testing.T) {
-	fakeServer(t)
-	client.Lock()
-	client.Responses = nil
-	client.commandChan = make(chan batch, 8)
-	client.Unlock()
-	kills = nil
-
-	stop, exited := make(chan struct{}), make(chan struct{})
-	defer func() {
-		close(stop)
-		<-exited
-	}()
-	go func() {
-		commandHandler(stop)
-		close(exited)
-	}()
-
-	dispatchCommands(map[int]*ron.Command{1: {ID: 1, Command: []string{"sleep", "30"}}})
-
-	var pid int
-	waitFor(t, "process to be listed", func() bool {
-		client.Lock()
-		defer client.Unlock()
-		for pid = range client.Processes {
-			return true
-		}
-		return false
-	})
-
-	dispatchCommands(map[int]*ron.Command{
-		2: {ID: 2, Command: []string{"true"}},
-		3: {ID: 3, PID: pid},
-	})
-
-	waitFor(t, "the kill and the killed command", func() bool {
-		client.Lock()
-		defer client.Unlock()
-		return len(client.Responses) >= 2
-	})
-}
-
-// A kill-only message holds back the commands of later messages until the kill
-// ends. Otherwise the kill can find a process that a later command started.
-func TestLaterMessageWaitsForKill(t *testing.T) {
-	fakeServer(t)
-	client.Lock()
-	client.Responses = nil
-	client.commandChan = make(chan batch, 8)
-	client.Unlock()
-	kills = nil
-
-	stop, exited := make(chan struct{}), make(chan struct{})
-	defer func() {
-		close(stop)
-		<-exited
-	}()
-	go func() {
-		commandHandler(stop)
-		close(exited)
-	}()
-
-	pidFile := filepath.Join(t.TempDir(), "pid")
-	defer killPidFile(t, pidFile)
-
-	// The kill waits for the lock, so the later command must wait too.
-	client.Lock()
-	dispatchCommands(map[int]*ron.Command{1: {ID: 1, KillAll: "sleep 32"}})
-	dispatchCommands(map[int]*ron.Command{
-		2: {ID: 2, Background: true, Command: []string{"sh", "-c", "echo $$ > \"$0\"; exec sleep 32", pidFile}},
-	})
-	time.Sleep(300 * time.Millisecond)
-	_, err := os.Stat(pidFile)
-	client.Unlock()
-	if err == nil {
-		t.Fatal("the command of the later message started before the kill ended")
-	}
-
 	waitForPidFile(t, pidFile)
 }
 
@@ -1176,4 +1217,393 @@ func TestTimeoutIgnoresSlowOutput(t *testing.T) {
 	if !strings.Contains(stderr, "output was still open") {
 		t.Errorf("stderr = %q, want a note about the open output", stderr)
 	}
+}
+
+// A file that does not exist is a failure, not a success with nothing sent.
+func TestProcessCommandReportsMissingSendFile(t *testing.T) {
+	resetResponses(t)
+
+	missing := filepath.Join(t.TempDir(), "nothing-here")
+	processCommand(&ron.Command{ID: 9, FilesRecv: []string{missing}}, newSession(nil))
+
+	r := client.Responses[0]
+	if r.ExitCode != -1 || !strings.Contains(r.Stderr, missing) {
+		t.Fatalf("missing file not reported: %+v", r)
+	}
+}
+
+// mux never waits for the command handler, so it can always read a kill or
+// see a lost connection.
+func TestDispatchNeverBlocks(t *testing.T) {
+	s := newSession(nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for id := 1; id <= 5000; id++ {
+			dispatchCommands(s, map[int]*ron.Command{id: {ID: id, Command: []string{"true"}}})
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatch blocks without a command handler")
+	}
+	if len(s.pending) != 5000 {
+		t.Fatalf("%v batches queued, want 5000", len(s.pending))
+	}
+	// a handler that was not waiting yet must still wake up
+	if len(s.ready) != 1 {
+		t.Fatal("queue left no wakeup for the command handler")
+	}
+}
+
+// The commands that did not start on a lost connection run on the next one,
+// in order, with and without Once.
+func TestTakeCommandsKeepsOrder(t *testing.T) {
+	old, s := newSession(nil), newSession(nil)
+	old.queue(
+		queued{cmd: &ron.Command{ID: 1, Once: true}},
+		queued{cmd: &ron.Command{ID: 2}},
+		queued{cmd: &ron.Command{ID: 3}},
+		queued{cmd: &ron.Command{ID: 4, Once: true}},
+	)
+	old.close()
+
+	s.takeCommands(old)
+	s.takeCommands(nil)
+
+	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{1, 2, 3, 4}) {
+		t.Fatalf("queue is %v, want [1 2 3 4]", got)
+	}
+	if len(pendingIDs(old)) != 0 {
+		t.Fatal("commands left in the old queue")
+	}
+	if len(s.resent) != 2 || s.resent[2] == nil || s.resent[3] == nil {
+		t.Fatalf("resent = %v, want the commands without Once", s.resent)
+	}
+}
+
+// deliver returns c as the client gets it: a copy that went through gob.
+func deliver(t *testing.T, c *ron.Command) *ron.Command {
+	t.Helper()
+
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(&ron.Message{Commands: map[int]*ron.Command{c.ID: c.Copy()}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var m ron.Message
+	if err := gob.NewDecoder(&buf).Decode(&m); err != nil {
+		t.Fatal(err)
+	}
+
+	return m.Commands[c.ID]
+}
+
+// The server sends a command without Once again on a new connection. If the
+// client still has that command in its queue, it drops the copy, so the
+// command runs once and in its place. A new command with the same ID, after cc
+// clear commands, still runs.
+func TestDispatchDropsResentCopy(t *testing.T) {
+	cmd := &ron.Command{ID: 2, Command: []string{"mkdir", "/tmp/x"}, Filter: &ron.Filter{UUID: "a"}}
+	first := deliver(t, cmd)
+
+	// what the server changes when it sends the command
+	cmd.Sent = true
+	cmd.Issued++
+	cmd.CheckedIn = append(cmd.CheckedIn, "other")
+	cmd.Filter = &ron.Filter{UUID: "a", Tags: map[string]string{"k": "v"}}
+	again := deliver(t, cmd)
+
+	old, s := newSession(nil), newSession(nil)
+	old.queue(queued{cmd: first})
+	old.close()
+	s.takeCommands(old)
+
+	reused := deliver(t, &ron.Command{ID: 3, Command: []string{"true"}})
+	s.resent[3] = &ron.Command{ID: 3, Command: []string{"false"}}
+
+	dispatchCommands(s, map[int]*ron.Command{
+		2: again,
+		3: reused,
+		4: deliver(t, &ron.Command{ID: 4, Command: []string{"true"}}),
+	})
+
+	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{2, 3, 4}) {
+		t.Fatalf("queue is %v, want [2 3 4]", got)
+	}
+
+	// only the first command message on a connection carries resent copies
+	dispatchCommands(s, map[int]*ron.Command{2: again})
+	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{2, 3, 4, 2}) {
+		t.Fatalf("queue is %v, want [2 3 4 2]", got)
+	}
+}
+
+// A server that sends serials tells a resent command from a new one with the
+// same ID and content, made after cc clear commands while the client was away.
+func TestDispatchUsesSerial(t *testing.T) {
+	read := []string{"cat", "/tmp/value"}
+
+	old, s := newSession(nil), newSession(nil)
+	old.queue(
+		queued{cmd: &ron.Command{ID: 2, Serial: 7, Command: read}},
+		queued{cmd: &ron.Command{ID: 3, Serial: 8, Command: read}},
+	)
+	old.close()
+	s.takeCommands(old)
+
+	dispatchCommands(s, map[int]*ron.Command{
+		2: deliver(t, &ron.Command{ID: 2, Serial: 7, Command: read, Sent: true}), // resent
+		3: deliver(t, &ron.Command{ID: 3, Serial: 9, Command: read}),             // made again
+	})
+
+	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{2, 3, 3}) {
+		t.Fatalf("queue is %v, want [2 3 3]", got)
+	}
+}
+
+// A kill that comes after the resent copy of a command that waits in the
+// queue waits for that command, although the copy does not run. Otherwise the
+// kill finds no process, and the process starts later and stays.
+func TestKillWaitsForCarriedStart(t *testing.T) {
+	fakeServer(t)
+	resetResponses(t)
+
+	start := &ron.Command{ID: 1, Background: true, Command: []string{"sleep", "33"}}
+
+	old, s := newSession(nil), newSession(nil)
+	old.queue(queued{cmd: start})
+	old.close()
+	s.takeCommands(old)
+
+	dispatchCommands(s, map[int]*ron.Command{
+		1: deliver(t, start),
+		2: {ID: 2, KillAll: "sleep 33"},
+	})
+
+	time.Sleep(200 * time.Millisecond)
+	client.Lock()
+	n := len(client.Responses)
+	client.Unlock()
+	if n != 0 {
+		t.Fatal("the kill ran before the command that it must find")
+	}
+	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{1, 2}) {
+		t.Fatalf("queue is %v, want [1 2]", got)
+	}
+}
+
+// A command that waits for a kill stays in the queue if the connection is lost
+// during the wait, so the handler of the next session runs it.
+func TestCommandWaitingForKillStaysOnDrop(t *testing.T) {
+	resetResponses(t)
+
+	kill := make(chan struct{})
+	defer close(kill)
+
+	s := newSession(nil)
+	s.queue(queued{cmd: &ron.Command{ID: 1, Command: []string{"true"}}, after: kill})
+	s.startHandler()
+
+	time.Sleep(100 * time.Millisecond)
+	s.close()
+	<-s.idle
+
+	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{1}) {
+		t.Fatalf("queue is %v, want [1]", got)
+	}
+
+	client.Lock()
+	defer client.Unlock()
+	if len(client.Responses) != 0 {
+		t.Fatal("the command ran on the lost connection")
+	}
+}
+
+// If the connection is lost while a command runs, the handler of the next
+// session waits for that command to end. The commands of the old queue that
+// did not start then run first, on the new session.
+func TestCommandHandlerWaitsForOldHandler(t *testing.T) {
+	fakeServer(t)
+	resetResponses(t)
+
+	gate := filepath.Join(t.TempDir(), "gate")
+	wait := []string{"sh", "-c", "while [ ! -e \"$0\" ]; do sleep 0.05; done", gate}
+
+	old := newSession(nil)
+	old.queue(
+		queued{cmd: &ron.Command{ID: 1, Once: true, Command: wait}},
+		queued{cmd: &ron.Command{ID: 2, Once: true, Command: []string{"true"}}},
+		queued{cmd: &ron.Command{ID: 3, Command: []string{"true"}}},
+	)
+	old.startHandler()
+
+	waitFor(t, "command 1 to start", func() bool {
+		client.Lock()
+		defer client.Unlock()
+		return len(client.Processes) == 1
+	})
+	old.close()
+
+	s := newSession(nil)
+	s.takeCommands(old)
+	s.queue(queued{cmd: &ron.Command{ID: 4, Once: true, Command: []string{"true"}}})
+	s.startHandler()
+	defer func() {
+		s.close()
+		<-s.idle
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	client.Lock()
+	n := len(client.Responses)
+	client.Unlock()
+	if n != 0 {
+		t.Fatalf("%v commands ran while command 1 still ran", n)
+	}
+
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, "four responses", func() bool {
+		client.Lock()
+		defer client.Unlock()
+		return len(client.Responses) == 4
+	})
+
+	client.Lock()
+	defer client.Unlock()
+	for i, want := range []int{1, 2, 3, 4} {
+		if got := client.Responses[i].ID; got != want {
+			t.Fatalf("response %v is for command %v, want %v", i, got, want)
+		}
+	}
+}
+
+// A command that only sets the log level cannot start a process, so a kill
+// after it in the same message runs at once.
+func TestKillDoesNotWaitForLogLevel(t *testing.T) {
+	fakeServer(t)
+	resetResponses(t)
+
+	level, err := log.GetLevel("stderr")
+	if err != nil {
+		level = log.ERROR
+	}
+
+	s := newSession(nil)
+	dispatchCommands(s, map[int]*ron.Command{
+		1: {ID: 1, Level: &level},
+		2: {ID: 2, KillAll: "no-such-process-miniccc-test"},
+	})
+
+	waitFor(t, "the kill to run without a command handler", func() bool {
+		client.Lock()
+		defer client.Unlock()
+		return len(client.Responses) == 1 && client.Responses[0].ID == 2
+	})
+	if q, ok := s.next(); !ok || q.cmd.ID != 1 {
+		t.Fatalf("log level command not queued: %+v", q)
+	}
+}
+
+// A kill of a process that already runs does not wait behind an earlier
+// command of the same message. For example, after a reconnect the server
+// sends the command that started the process again, together with the kill.
+func TestKillOfRunningProcessSkipsQueue(t *testing.T) {
+	fakeServer(t)
+	resetResponses(t)
+
+	s := newSession(nil)
+	s.startHandler()
+	defer func() {
+		s.close()
+		<-s.idle
+	}()
+
+	dispatchCommands(s, map[int]*ron.Command{1: {ID: 1, Command: []string{"sleep", "30"}}})
+
+	var pid int
+	waitFor(t, "process to be listed", func() bool {
+		client.Lock()
+		defer client.Unlock()
+		for pid = range client.Processes {
+			return true
+		}
+		return false
+	})
+
+	dispatchCommands(s, map[int]*ron.Command{
+		2: {ID: 2, Command: []string{"true"}},
+		3: {ID: 3, PID: pid},
+	})
+
+	waitFor(t, "the kill and the killed command", func() bool {
+		client.Lock()
+		defer client.Unlock()
+		return len(client.Responses) >= 2
+	})
+}
+
+// A kill-only message holds back the commands of later messages until the kill
+// ends. Otherwise the kill can find a process that a later command started.
+func TestLaterMessageWaitsForKill(t *testing.T) {
+	fakeServer(t)
+	resetResponses(t)
+
+	s := newSession(nil)
+	s.startHandler()
+	defer func() {
+		s.close()
+		<-s.idle
+	}()
+
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	defer killPidFile(t, pidFile)
+
+	// The kill waits for the lock, so the later command must wait too.
+	client.Lock()
+	dispatchCommands(s, map[int]*ron.Command{1: {ID: 1, KillAll: "sleep 32"}})
+	dispatchCommands(s, map[int]*ron.Command{
+		2: {ID: 2, Background: true, Command: []string{"sh", "-c", "echo $$ > \"$0\"; exec sleep 32", pidFile}},
+	})
+	time.Sleep(300 * time.Millisecond)
+	_, err := os.Stat(pidFile)
+	client.Unlock()
+	if err == nil {
+		t.Fatal("the command of the later message started before the kill ended")
+	}
+
+	waitForPidFile(t, pidFile)
+}
+
+// A second handshake acknowledgement does not start a second handler.
+func TestStartHandlerTwice(t *testing.T) {
+	s := newSession(nil)
+	s.startHandler()
+	s.startHandler()
+	s.close()
+
+	select {
+	case <-s.idle:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not stop")
+	}
+
+	// a second handler would close idle again and panic
+	time.Sleep(200 * time.Millisecond)
+}
+
+// waitForPidFile waits until the shell wrote its whole PID to path.
+func waitForPidFile(t *testing.T, path string) {
+	t.Helper()
+
+	waitFor(t, "the pid file", func() bool {
+		b, err := os.ReadFile(path)
+		return err == nil && strings.HasSuffix(string(b), "\n")
+	})
 }
