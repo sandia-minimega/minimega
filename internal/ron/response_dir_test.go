@@ -184,13 +184,88 @@ func TestFileRecvCreatesResponseDir(t *testing.T) {
 	defer s.Destroy()
 
 	f := &File{ID: 2, Name: "out/file.txt", Perm: 0o660, Data: []byte("data"), EOF: true}
-	if err := s.recvFile("client-1", f); err != nil {
+	if err := s.recvFile("client-1", f, map[string]string{}); err != nil {
 		t.Fatalf("recvFile: %v", err)
 	}
 
 	got, err := os.ReadFile(filepath.Join(base, "ns", RESPONSE_PATH, "2", "client-1", "out", "file.txt"))
 	if err != nil || string(got) != "data" {
 		t.Fatalf("received file = %q, %v; want data", got, err)
+	}
+}
+
+// A transfer that stopped leaves a temporary file. The next transfer of a
+// shorter file must not keep its tail, and must remove the old file.
+func TestFileRecvReplacesLongerPartial(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "file.txt")
+	stale := dst + ".partial-old"
+	if err := os.WriteFile(stale, []byte("old data that is longer"), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	tmp := stale
+
+	for _, f := range []*File{
+		{Name: "file.txt", Perm: 0o660, Data: []byte("ne"), Offset: 0},
+		{Name: "file.txt", Perm: 0o660, Data: []byte("w"), Offset: 2, EOF: true},
+	} {
+		if err := f.Recv(dst, &tmp); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "new" {
+		t.Fatalf("received file = %q, %v; want new", got, err)
+	}
+	if _, err := os.Stat(stale); err == nil {
+		t.Fatal("the temporary file of the stopped transfer stays")
+	}
+	if tmp != "" {
+		t.Fatalf("tmp = %q after the last chunk, want empty", tmp)
+	}
+}
+
+// The temporary file of one file must not be the name of another file of the
+// same transfer. With FilesSend a.partial and a, the second transfer must not
+// delete or rename the first file.
+func TestFileRecvTempNameDoesNotHitOtherFile(t *testing.T) {
+	dir := t.TempDir()
+	partial, a := filepath.Join(dir, "a.partial"), filepath.Join(dir, "a")
+
+	var t1, t2 string
+	steps := []struct {
+		f   *File
+		dst string
+		tmp *string
+	}{
+		{&File{Name: "a.partial", Perm: 0o660, Data: []byte("P"), EOF: true}, partial, &t1},
+		{&File{Name: "a", Perm: 0o660, Data: []byte("A1"), Offset: 0}, a, &t2},
+		{&File{Name: "a", Perm: 0o660, Data: []byte("A2"), Offset: 2, EOF: true}, a, &t2},
+	}
+	for _, st := range steps {
+		if err := st.f.Recv(st.dst, st.tmp); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got, err := os.ReadFile(partial); err != nil || string(got) != "P" {
+		t.Fatalf("a.partial = %q, %v; want P", got, err)
+	}
+	if got, err := os.ReadFile(a); err != nil || string(got) != "A1A2" {
+		t.Fatalf("a = %q, %v; want A1A2", got, err)
+	}
+}
+
+// A chunk after offset 0 needs the chunk that started the file.
+func TestFileRecvNeedsFirstChunk(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "file.txt")
+	var tmp string
+
+	f := &File{Name: "file.txt", Perm: 0o660, Data: []byte("x"), Offset: 4, EOF: true}
+	if err := f.Recv(dst, &tmp); err == nil {
+		t.Fatal("Recv accepted a chunk without the first chunk")
+	}
+	if _, err := os.Stat(dst); err == nil {
+		t.Fatal("a file with a hole was installed")
 	}
 }
 
@@ -305,4 +380,19 @@ func TestDestroyIsIdempotent(t *testing.T) {
 
 	mustNotExist(t, filepath.Join(base, "ns"))
 	mustExist(t, base)
+}
+
+// The temporary name must fit when the name of the file is as long as the
+// file system allows.
+func TestFileRecvLongName(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), strings.Repeat("a", 250))
+
+	var tmp string
+	f := &File{Name: "long", Perm: 0o660, Data: []byte("x"), EOF: true}
+	if err := f.Recv(dst, &tmp); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "x" {
+		t.Fatalf("received file = %q, %v; want x", got, err)
+	}
 }

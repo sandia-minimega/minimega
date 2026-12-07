@@ -17,6 +17,7 @@ func TestCommandCopy(t *testing.T) {
 
 	c := &Command{
 		ID:         1,
+		Serial:     3,
 		Background: true,
 		Command:    []string{"echo", "hello"},
 		FilesSend:  []string{"send"},

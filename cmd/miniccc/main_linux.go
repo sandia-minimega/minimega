@@ -119,15 +119,17 @@ func main() {
 	<-sig
 }
 
-var done chan struct{}
+var sess *session
 
 // called by mux if loss of server is detected
 func resetClient() {
-	if done != nil {
+	old := sess
+	if sess != nil {
 		// Stop periodic heartbeat and command handler (started by mux) so they can
-		// be safely restarted again below.
-		close(done)
-		done = nil
+		// be safely restarted again below. This comes before the new writer, see
+		// sendOn.
+		sess.close()
+		sess = nil
 	}
 
 	// If called by mux due to loss of server connection, clean up shop and try
@@ -147,10 +149,13 @@ func resetClient() {
 
 	refreshUpdateInfo()
 
-	done = make(chan struct{})
+	// mux can fail at once and reset the client again, which replaces sess
+	s := newSession(client.conn)
+	s.takeCommands(old)
+	sess = s
 
-	go mux(done)
-	heartbeat() // handshake is first heartbeat
+	go mux(s)
+	handshake(s.done)
 }
 
 func updateTag() error {

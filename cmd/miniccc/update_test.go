@@ -210,7 +210,7 @@ func TestHeartbeatReportsUpdateInfo(t *testing.T) {
 		client.SHA256 = ""
 	}()
 
-	go heartbeat()
+	go heartbeat(nil)
 
 	var m ron.Message
 	if err := gob.NewDecoder(serverConn).Decode(&m); err != nil {

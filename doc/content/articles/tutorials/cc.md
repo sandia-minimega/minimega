@@ -236,8 +236,10 @@ only kills processes, such as `cc process kill`. It runs at once, even while a
 foreground command runs. If the server sends the kill together with an earlier
 command that can start a process, the kill waits behind that command in the
 queue. A kill of a process that already runs never waits. The commands that the
-server sends after a kill start after the kill ends. To stop a command that does not end, add a `timeout`
-option before the command. The value is a duration such as `30s` or `5m`. A
+server sends after a kill start after the kill ends. The rule also holds when the connection drops. If the connection drops
+while a foreground command runs, miniccc waits for that command to end before
+it runs the next command on the new connection. To stop a command that does not end, add a
+`timeout` option before the command. The value is a duration such as `30s` or `5m`. A
 background command does not block the next command, but it can have a time
 limit too:
 
@@ -355,6 +357,16 @@ Now we'll send it to the client by using the `cc send` command.
 Clients will fetch the files from minimega before moving on to any other
 commands. You can inspect file send commands with `cc commands`, just like we
 did with `cc exec` before.
+
+If a file already exists on the client, an updated client sends its size and
+SHA-256 hash with the request. An updated server sends the file only when its
+copy differs. A new copy replaces the old copy after it is complete. An older
+server always sends the full file. An older client does not ask for a file
+that it already has, so it keeps its old copy, even when the file changed.
+
+If a transfer fails, an updated client puts the error in the response and
+does not run the command that has the same 'send' files. A separate `cc exec`
+is a different command. It still runs and can use an old copy of the file.
 
 We can also send globs (wildcard) of files, using the * operator. For example:
 
