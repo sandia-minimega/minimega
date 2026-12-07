@@ -723,6 +723,31 @@ func TestCCCommandPreProcess(t *testing.T) {
 			},
 		},
 		{
+			name: "timeout",
+			args: []string{"timeout=1m30s", "sleep", "100"},
+			want: &ron.Command{Timeout: 90 * time.Second, Command: []string{"sleep", "100"}},
+		},
+		{
+			name: "shortest timeout",
+			args: []string{"timeout=1ns", "cat"},
+			want: &ron.Command{Timeout: 1, Command: []string{"cat"}},
+		},
+		{
+			name:    "invalid timeout",
+			args:    []string{"timeout=soon", "cat"},
+			wantErr: true,
+		},
+		{
+			name:    "zero timeout",
+			args:    []string{"timeout=0s", "cat"},
+			wantErr: true,
+		},
+		{
+			name:    "negative timeout",
+			args:    []string{"timeout=-1s", "cat"},
+			wantErr: true,
+		},
+		{
 			name:    "invalid session",
 			args:    []string{"session=root", "cat"},
 			wantErr: true,

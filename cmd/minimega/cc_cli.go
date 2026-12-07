@@ -82,6 +82,19 @@ On Windows, the command fails if no user is logged in or if "session=elevated"
 is selected and the logged-in user does not have privileges. On Linux, the
 session option is ignored and commands run as the miniccc client's own user.
 
+A command can also have a time limit. When the time is up, the client kills the
+command. On Linux, it also kills the processes in the process group of the
+command. A process that left the group, for example with setsid, stays alive.
+The limit is a duration such as "30s" or "5m". Without a limit, the client
+waits for a foreground command to end, and does not start the next command
+until then. The exception is a command that only kills processes, such as "cc
+process kill". It runs at once, even while a foreground command runs. A
+foreground command that the limit stops returns exit code -1 and a note in its
+stderr. A background command that the limit stops returns no note. For example:
+
+	cc exec timeout=30s /usr/bin/program
+	cc background timeout=1h /usr/bin/program
+
 Responses are organized in a structure within <filepath>/miniccc_responses, and
 include subdirectories for each client response named by the client's UUID.
 Responses can also be displayed on the command line with the 'responses'
@@ -159,7 +172,7 @@ If it fails, STDOUT will instead contain the following:
 "cc auto-update true" lets miniccc clients replace their binary with a matching
 miniccc binary from the files directory when the two binaries are different.
 When you enable the setting, each host gets the binaries over the mesh. The
-update kills the background processes that the client started. "cc clients"
+update kills the commands that the client runs, in the background or not. "cc clients"
 shows the capabilities of each client. Clients without the "auto-update"
 capability need a manual update.
 
@@ -1061,6 +1074,13 @@ func ccCommandPreProcess(c []string) (*ron.Command, error) {
 			}
 
 			cmd.Session = session
+		case "timeout":
+			d, err := time.ParseDuration(val)
+			if err != nil || d <= 0 {
+				return nil, fmt.Errorf("invalid timeout: `%v`", val)
+			}
+
+			cmd.Timeout = d
 		default:
 			// perhaps some goofy filename with an = in it
 			cmd.Command = c[i:]

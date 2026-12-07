@@ -216,8 +216,9 @@ queued to run.
 
 ### Process control
 
-Processes started in the background can later be listed and killed using the
-`cc process` API. For example:
+Processes that miniccc started can later be listed and killed using the
+`cc process` API. A kill reaches the process and the processes in its process
+group (Linux only). For example:
 
 ```minimega title="process.mm"
 --8<-- "articles/tutorials/cc/process.mm"
@@ -226,6 +227,47 @@ Processes started in the background can later be listed and killed using the
 [Download this example](cc/process.mm){ download="process.mm" }
 
 <a id="TOC_4.3."></a>
+
+### Command time limit
+
+miniccc runs one foreground command at a time. If a foreground command does not
+end, miniccc does not start the next command. The exception is a command that
+only kills processes, such as `cc process kill`. It runs at once, even while a
+foreground command runs. To stop a command that does not end, add a `timeout`
+option before the command. The value is a duration such as `30s` or `5m`. A
+background command does not block the next command, but it can have a time
+limit too:
+
+```minimega
+cc exec timeout=30s /usr/bin/program
+cc background timeout=1h /usr/bin/program
+```
+
+When the time is up, miniccc kills the command and the processes that it
+started, if they are in its process group (Linux only). A process that left
+the group, for example with `setsid`, stays alive. The response of a foreground
+command has the exit code `-1` and a note in `stderr`. Without `timeout`, there is no time limit. The
+time limit stops when the command ends. It does not apply to a process that
+the command started and left in the background, such as a daemon.
+
+A command can end while a process that it started keeps the output open. A
+daemon does this. miniccc then waits 5 seconds for the output, returns the exit
+code of the command, and adds a note to `stderr`. This is true when the command
+exits with an error too, and when the output goes to a pipe.
+
+On Linux, each command runs in its own process group. A signal to the process
+group of miniccc does not reach the commands.
+
+miniccc keeps the first 4 MiB of `stdout` and the first 4 MiB of `stderr` of a
+foreground command, for each stream that does not go to a pipe. It sends the
+output of a stream that goes to a pipe to the pipe and does not keep it. It
+adds a note to the response when it drops the rest of a kept stream. It does
+not keep the output of a background command, unless you connect the output to
+a pipe.
+
+**NOTE:** A miniccc client that predates this option ignores it.
+
+<a id="TOC_4.4."></a>
 
 ### User sessions
 

@@ -83,7 +83,7 @@ func mux(done chan struct{}) {
 			go periodic(done)
 			go commandHandler(done)
 		case ron.MESSAGE_COMMAND:
-			client.commandChan <- m.Commands
+			dispatchCommands(m.Commands)
 		case ron.MESSAGE_FILE:
 			if m.File != nil && m.File.Update {
 				if m.Error != "" {
@@ -111,6 +111,41 @@ func mux(done chan struct{}) {
 	}
 
 	log.Info("mux exit: %v", err)
+}
+
+// killOnly reports whether a command only kills processes. It does no other
+// work that must keep its place in the queue.
+func killOnly(c *ron.Command) bool {
+	return (c.PID != 0 || c.KillAll != "") &&
+		len(c.Command) == 0 && len(c.FilesSend) == 0 && len(c.FilesRecv) == 0 && c.ConnTest == nil
+}
+
+// dispatchCommands queues the commands that the server sent. A command that
+// only kills processes runs at once, in its own goroutine, so that a command
+// that does not end cannot hold it back. A kill keeps its place in the queue
+// if the same message has a command with a lower ID, because that command can
+// start the process that the kill must find. The other commands keep their
+// order.
+func dispatchCommands(commands map[int]*ron.Command) {
+	first := -1 // lowest ID of the commands that must wait
+	for id, c := range commands {
+		if !killOnly(c) && (first == -1 || id < first) {
+			first = id
+		}
+	}
+
+	queue := make(map[int]*ron.Command)
+	for id, c := range commands {
+		if killOnly(c) && (first == -1 || id < first) {
+			go processCommand(c)
+		} else {
+			queue[id] = c
+		}
+	}
+
+	if len(queue) != 0 {
+		client.commandChan <- queue
+	}
 }
 
 func commandHandler(done chan struct{}) {

@@ -59,6 +59,13 @@ The `cc` API provides a complete file and process control framework
 - Read/group responses
 - Track/kill processes
 
+A `cc process kill` or `cc process killall` command does not wait for a
+command that is still running. If you send it in the same message as an
+earlier queued command or file transfer, it waits for that work. Otherwise it
+runs at once. A separate kill can then run before a `cc background` command
+starts, and it finds nothing to kill. Before you send a separate kill, run
+`cc process list` and confirm that the job is there.
+
 <a id="TOC_6."></a>
 
 ## Commands, File I/O
