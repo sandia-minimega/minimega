@@ -46,7 +46,7 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
   `check` to only check the syntax. The daemon opens the file, so the path must
   exist where the daemon runs (inside the container, for Docker). `read` stops
   at a syntax error, but continues after a command that returns an error.
-  [examples/minimal-kvm.mm](examples/minimal-kvm.mm) is a complete file.
+  [assets/minimal-kvm.mm](assets/minimal-kvm.mm) is a complete file.
 - Put an output modifier before a command to get stable output:
   `.columns name,state vm info`, `.filter state=running vm info`,
   `.json true vm info`, `.csv true vm info`. A modifier with no command, such

@@ -32,6 +32,49 @@ jobs:
       # each locked commit is still the commit of its tag.
       - uses: github/gh-actions-lock@verify/v0.5.1
 
+  # The checks of the two ways to install the skill (see
+  # doc/content/articles/ai-agents.md).
+  skills:
+    name: Agent skills
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Pinned: change it by hand, with a run of this job.
+      CLAUDE_CODE_VERSION: '2.1.337'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the agent docs check
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      # What `gh skill install` reads: the directory, name and frontmatter of
+      # each skill. Only an error fails the dry run: its advice about
+      # repository settings is a warning. Needs GitHub CLI 2.90 or later.
+      - name: Validate the skill for gh skill
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh --version
+          gh skill publish --dry-run
+      # What `/plugin install` reads: the marketplace manifest, and the
+      # frontmatter of each skill. The validator does not read the skill
+      # paths of the manifest, so the last step installs the plugin from this
+      # checkout and counts its skills. No step needs a sign-in.
+      - name: Validate and install the Claude Code plugin
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_CODE_VERSION"
+          claude="$HOME/.local/bin/claude"
+          "$claude" plugin validate . --strict
+          "$claude" plugin validate skills --strict
+          plugin="$(jq -r '.plugins[0].name + "@" + .name' .claude-plugin/marketplace.json)"
+          "$claude" plugin marketplace add "$GITHUB_WORKSPACE"
+          "$claude" plugin install "$plugin"
+          "$claude" plugin details "$plugin" | tee "$RUNNER_TEMP/plugin-details.txt"
+          grep -q "Skills ($(find skills -mindepth 2 -maxdepth 2 -name SKILL.md | wc -l))" "$RUNNER_TEMP/plugin-details.txt"
+
   prek:
     name: prek
     if: github.event.action != 'closed'

@@ -45,6 +45,7 @@ Home = "index.md"
   { Plumbing = "articles/plumbing.md" },
   { VNC = "articles/vnc.md" },
   { "Command and Control" = "articles/cc.md" },
+  { "AI Agents" = "articles/ai-agents.md" },
 ]
 
 [[project.nav]]
