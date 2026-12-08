@@ -39,7 +39,7 @@ example of how status updates are being sent.
 The `meshageStatusPeriod` duration variable should be used by developers to
 limit how often status updates are sent for any particular long running task.
 The duration defaults to 3s, and can be configured by users via the `status
-update [frequency]` API command. Users are able to disable status updates by
+updates [frequency]` API command. Users are able to disable status updates by
 setting the frequency to 0. When status updates are disabled, rather than
 setting `meshageStatusPeriod` to 0, it is set to `math.MaxInt64` to make the
 common check of `if time.Since(lastUpdate) >= meshageStatusPeriod` work the same

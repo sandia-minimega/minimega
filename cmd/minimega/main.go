@@ -45,7 +45,7 @@ var (
 	f_vlanRange   = flag.String("vlanrange", "101-4096", "default VLAN range for namespaces")
 	f_port        = flag.Int("port", 9000, "meshage port to listen on")
 	f_force       = flag.Bool("force", false, "force minimega to run even if it appears to already be running")
-	f_recover     = flag.Bool("recover", false, "attempt to recover from a previously running instance (only if -force is not set)")
+	f_recover     = flag.Bool("recover", false, "attempt to recover from a previously running instance, with or without -force; like -force, run even if minimega appears to already be running")
 	f_nostdin     = flag.Bool("nostdin", false, "disable reading from stdin, useful for putting minimega in the background")
 	f_version     = flag.Bool("version", false, "print the version and exit")
 	f_context     = flag.String("context", "minimega", "meshage context for discovery")
