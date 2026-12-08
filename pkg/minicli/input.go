@@ -71,6 +71,33 @@ func needsQuote(s string) bool {
 		strings.ContainsAny(s, `"'\`+CommentLeader)
 }
 
+// Fields splits input into fields as Compile does: at spaces that are not in
+// quotes, with the same quotes and escapes, and up to the first comment.
+func Fields(input string) ([]string, error) {
+	in, err := lexInput(input)
+	if err != nil {
+		return nil, err
+	}
+
+	fields := make([]string, len(in.items))
+	for i, item := range in.items {
+		fields[i] = item.Value
+	}
+
+	return fields, nil
+}
+
+// Join joins fields with spaces into input that Fields splits into the same
+// fields. It quotes each field that needs quotes.
+func Join(fields []string) string {
+	items := make(inputItems, len(fields))
+	for i, field := range fields {
+		items[i] = inputItem{Value: field}
+	}
+
+	return items.String()
+}
+
 func lexInput(input string) (*Input, error) {
 	s := bufio.NewScanner(strings.NewReader(input))
 	s.Split(bufio.ScanRunes)
