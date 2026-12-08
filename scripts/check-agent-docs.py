@@ -22,9 +22,9 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS_URL = "https://sandia-minimega.github.io/minimega/"
 DOCS_DIR = ROOT / "doc" / "content"
-# The build writes the command reference pages, so the checkout has no source
-# file for them.
-GENERATED = ("reference/minimega", "reference/minirouter")
+# The build writes the command reference pages and the llms.txt files, so the
+# checkout has no source file for them.
+GENERATED = ("reference/minimega", "reference/minirouter", "llms.txt", "llms-full.txt")
 # Codex reads at most 32 KiB of AGENTS.md files, from the root to the working
 # directory (its project_doc_max_bytes default), and drops the rest.
 AGENTS_MAX_BYTES = 32 * 1024
@@ -102,6 +102,9 @@ def check_skill_links():
         for url in sorted(set(URL_RE.findall(text))):
             url = url.rstrip(".,;:")
             path = re.split(r"[?#]", url[len(DOCS_URL):])[0].strip("/")
+            # The Markdown copy of a page, such as articles/vlans/index.md.
+            if path == "index.md" or path.endswith("/index.md"):
+                path = path[: -len("index.md")].strip("/")
             if "<" in url or path in GENERATED:  # a pattern, or a built page
                 continue
             if docs_page(path) is None:

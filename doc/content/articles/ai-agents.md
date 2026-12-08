@@ -113,3 +113,14 @@ accurate. The skill teaches some of them, and you can ask for all of them:
   has users and roles for its REST API, so an agent can get a token that
   allows only some experiments. See
   [its user administration page](https://phenix.sceptre.dev/latest/user-administration/).
+
+## This documentation for agents
+
+This site follows the [llms.txt](https://llmstxt.org) convention:
+
+* <https://sandia-minimega.github.io/minimega/llms.txt> is an index of the
+  pages.
+* Each page is also there as Markdown: add `index.md` to its address, such
+  as <https://sandia-minimega.github.io/minimega/articles/vlans/index.md>.
+* <https://sandia-minimega.github.io/minimega/llms-full.txt> is every page in
+  one file. It is large.

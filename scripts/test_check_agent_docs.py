@@ -83,6 +83,11 @@ class CheckSkillLinksTest(FixtureTree):
 
     def test_published_urls(self):
         urls = [
+            "llms.txt",
+            "llms-full.txt",
+            "index.md",
+            "articles/vlans/index.md",
+            "reference/minimega/index.md",
             "articles/vlans/?view=1",
             "articles/vlans/?view=1#top",
             "",
