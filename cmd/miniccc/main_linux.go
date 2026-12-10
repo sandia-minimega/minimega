@@ -82,19 +82,6 @@ func main() {
 
 	pidPath := filepath.Join(*f_path, "miniccc.pid")
 
-	// try to find existing miniccc process
-	data, err := ioutil.ReadFile(pidPath)
-	if err == nil {
-		pid, err := strconv.Atoi(string(data))
-		if err == nil {
-			log.Info("search for miniccc pid: %v", pid)
-			if processExists(pid) {
-				log.Fatal("miniccc already running")
-			}
-			log.Info("process not found")
-		}
-	}
-
 	// write PID file
 	pid := strconv.Itoa(os.Getpid())
 	if err := ioutil.WriteFile(pidPath, []byte(pid), 0664); err != nil {
