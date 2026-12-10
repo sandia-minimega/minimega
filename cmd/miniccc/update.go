@@ -184,6 +184,19 @@ func (u *updater) abort() {
 	os.Remove(u.tmp)
 }
 
+// updateMarkerPath is the file that a supervised agent writes before it starts
+// an updated binary. It holds the path of the backup of the old binary. The
+// updated agent deletes it after the server acknowledges its handshake. A
+// supervisor that finds it after the agent stopped restores the backup.
+func updateMarkerPath() string {
+	return filepath.Join(*f_path, "miniccc-update")
+}
+
+// clearUpdateMarker tells the supervisor that the updated binary works.
+func clearUpdateMarker() {
+	os.Remove(updateMarkerPath())
+}
+
 func updateTempPath(path string) string {
 	return filepath.Clean(path) + ".update"
 }

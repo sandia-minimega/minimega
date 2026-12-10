@@ -80,7 +80,12 @@ func main() {
 
 	log.Info("starting ron client with UUID: %v", client.UUID)
 
+	// A supervised agent leaves miniccc.pid to its supervisor, so miniccc.pid
+	// names the process to stop.
 	pidPath := filepath.Join(*f_path, "miniccc.pid")
+	if supervisedAgent() {
+		pidPath = filepath.Join(*f_path, "miniccc-agent.pid")
+	}
 
 	// write PID file
 	pid := strconv.Itoa(os.Getpid())
@@ -90,6 +95,22 @@ func main() {
 
 	defer os.Remove(pidPath)
 
+	if *f_supervise && !supervised {
+		exe, err := os.Executable()
+		if err != nil {
+			log.Fatal("find miniccc binary: %v", err)
+		}
+
+		supervise(agentCommand(exe), stopSignals())
+		return
+	}
+
+	// A restarted agent skips the command that stopped the previous agent.
+	trackInflight = supervised
+	loadInflight(agentRestarts)
+
+	// The agent catches SIGTERM only after it connects. Before that, a SIGTERM
+	// must stop it while dial retries.
 	resetClient()
 
 	// path for tag update
@@ -101,9 +122,13 @@ func main() {
 	go commandSocketStart(udsPath)
 
 	// wait for SIGTERM
+	<-stopSignals()
+}
+
+func stopSignals() <-chan os.Signal {
 	sig := make(chan os.Signal, 1024)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	<-sig
+	return sig
 }
 
 var done chan struct{}
@@ -138,6 +163,10 @@ func resetClient() {
 
 	go mux(done)
 	heartbeat() // handshake is first heartbeat
+
+	// minimega ignores the tags of the handshake. Queue the count again after
+	// each handshake, because a failed heartbeat loses the queued tags.
+	tagRestarts()
 }
 
 func updateTag() error {

@@ -131,6 +131,9 @@ func TestLive(t *testing.T) {
 		// tools shipped in the image
 		p("Passwordify", testPasswordify, cc),
 
+		// runs last: the restarted agent runs earlier cc commands again
+		p("CCAgentRestart", testCCAgentRestart, cc),
+
 		// teardown
 		p("ClearNamespace", testClearNamespace, version),
 	})
