@@ -1289,6 +1289,15 @@ func cliCCMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 	return
 }
 
+// ccMountMsize is the 9p message size for cc mounts. The kernel client
+// allocates a contiguous buffer of this size per request, so it is kept small
+// enough that the allocation cannot fail when host memory is fragmented.
+const ccMountMsize = 32768
+
+func ccMountOpts(port int) string {
+	return fmt.Sprintf("trans=tcp,port=%v,version=9p2000,msize=%v", port, ccMountMsize)
+}
+
 func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 	ns := resolveNamespace(c)
 
@@ -1380,7 +1389,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 		log.Info("mount for %v from :%v to %v", vm.GetUUID(), port, path)
 
 		// do the mount
-		opts := fmt.Sprintf("trans=tcp,port=%v,version=9p2000", port)
+		opts := ccMountOpts(port)
 
 		if err := syscall.Mount("127.0.0.1", path, "9p", 0, opts); err != nil {
 			if err := ns.ccServer.DisconnectUFS(vm.GetUUID()); err != nil {
@@ -1454,7 +1463,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 		log.Info("resolved host %v to %v", vm.GetHost(), addr)
 
 		// do the (remote) mount
-		opts := fmt.Sprintf("trans=tcp,port=%v,version=9p2000", port)
+		opts := ccMountOpts(port)
 
 		if err := syscall.Mount(addr.IP.String(), path, "9p", 0, opts); err != nil {
 			resp.Error = err.Error()
