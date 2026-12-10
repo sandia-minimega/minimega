@@ -9,7 +9,10 @@ import (
 // otherwise one stalled stream blocks every other stream on the transport.
 func TestMuxSendReleasedByRemove(t *testing.T) {
 	c := makeChans()
-	in := c.add(1)
+	in, err := c.add(1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for len(in) < cap(in) {
 		in <- &tunnelMessage{}
 	}
