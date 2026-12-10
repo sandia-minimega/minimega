@@ -112,8 +112,30 @@ All commands have arguments based on the underlying CLI which are checked by
 the Python bindings. If an argument is invalid, a `ValueError` will be raised
 with a description of the error.
 
-For command-and-control operations, use `cc_filtered(...)` to scope a group of
-`cc` commands and automatically clear the filter when the block exits:
+For command-and-control operations, use `cc_with_filter(...)` to send `cc`
+commands to specific clients. It returns a client that names the filter in
+each command, as `cc with-filter` does, so no other connection can change which
+clients a command reaches:
+
+```python
+with minimega.connect() as mm:
+    one = mm.cc_with_filter("uuid=abc")
+    one.cc_exec_once("pkill iperf3")
+    one.cc_send("script.sh")
+```
+
+Each argument is exactly one `id=value` pair, and a client must match all of
+them: `mm.cc_with_filter("os=linux", "note=two words")`. The bindings quote the
+pairs for minimega, so do not add quotes and do not put two pairs in one
+argument. `"all"` alone matches every client. The returned client shares the
+connection of `mm` and sends only the `cc` commands that use a filter. Use `mm`
+itself for the others, such as `cc_responses`.
+
+`cc with-filter` is not in older versions of minimega. `has_cc_with_filter()`
+reports whether the connected minimega has it.
+
+`cc_filtered(...)` scopes a group of `cc` commands instead and automatically
+clears the filter when the block exits:
 
 ```python
 with minimega.connect() as mm:
@@ -122,7 +144,16 @@ with minimega.connect() as mm:
 ```
 
 `cc_filtered` rejects blank filters, raises if setting the filter returns any
-error, and clears the filter even when the block raises.
+error, and clears the filter even when the block raises. It sets the filter of
+the connection with `cc filter`, so other connections cannot change which
+clients the commands in the block reach. The filter is not private. A
+connection that has not set or cleared a filter of its own, such as each
+`minimega -e` command, uses the filter that was set most recently, so the block
+changes which clients its commands reach. Threads and namespace wrappers that
+share the connection use the filter too. After the block, the `cc` commands of
+the connection reach every client until it sets a filter again. Older versions
+of minimega keep one filter for the whole namespace, which any connection can
+change during the block. Prefer `cc_with_filter`, which changes no state.
 
 <a id="TOC_4."></a>
 

@@ -699,11 +699,29 @@ func cliNamespaceRun(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	res := minicli.Responses{}
 
+	// The filter of a session is kept on this host, see ccOriginRun.
+	sub, update, done := ccOriginRun(c.Subcommand, respChan)
+	if done {
+		return
+	}
+
+	var ok bool
+
 	// see wrapBroadcastCLI
-	for resps := range runCommands(namespaceCommands(ns, c.Subcommand)...) {
+	for resps := range runCommands(namespaceCommands(ns, sub)...) {
 		for _, resp := range resps {
+			if resp.Error == "" {
+				ok = true
+			}
+
 			res = append(res, resp)
 		}
+	}
+
+	// Run the update when a response has no error, or when there is no
+	// response and no ".filter" can hide a rejection, see ccRunUpdate.
+	if update != nil && update.accepted(ok, len(res)) {
+		update.apply()
 	}
 
 	respChan <- res

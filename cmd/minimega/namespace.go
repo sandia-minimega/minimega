@@ -98,9 +98,9 @@ type Namespace struct {
 	*vnc.Player   // embed vnc player for this namespace
 
 	// Command and control for this namespace
-	ccServer *ron.Server
-	ccFilter *ron.Filter
-	ccPrefix string
+	ccServer  *ron.Server
+	ccFilters ccFilters
+	ccPrefix  ccPrefix
 
 	// ccAutoUpdate is the last cc auto-update setting that this node sent to
 	// the hosts of the namespace. It is sent to hosts added later.
@@ -736,14 +736,29 @@ func (n *Namespace) endLaunch(qs []*QueuedVMs) {
 	}
 }
 
-// NewCommand takes a command, adds the current filter and prefix, and then
-// sends the command to ron.
-func (ns *Namespace) NewCommand(c *ron.Command) int {
-	c.Filter = ns.ccFilter
-	c.Prefix = ns.ccPrefix
+// ccPost posts cmd for the cc command c, with the filter for c (see
+// ccCommandFilter), and writes the ID of the posted command to resp.
+func (ns *Namespace) ccPost(c *minicli.Command, cmd *ron.Command, resp *minicli.Response) error {
+	filter, err := ns.ccCommandFilter(c)
+	if err != nil {
+		return err
+	}
 
+	resp.Data = ns.NewCommand(cmd, filter)
+
+	return nil
+}
+
+// NewCommand takes a command, adds the given filter and the current prefix,
+// and then sends the command to ron.
+func (ns *Namespace) NewCommand(c *ron.Command, filter *ron.Filter) int {
+	c.Filter = filter
+	c.Prefix = ns.ccPrefix.get()
+
+	// The server logs c. It must not be read after the server has it: the
+	// server changes it as it sends it to clients.
 	id := ns.ccServer.NewCommand(c)
-	log.Debug("generated command %v: %v", id, c)
+	log.Debug("generated command %v", id)
 
 	return id
 }
@@ -1177,6 +1192,14 @@ func GetOrCreateNamespace(name string) *Namespace {
 	if _, ok := namespaces[name]; !ok {
 		namespaces[name] = NewNamespace(name)
 	}
+
+	return namespaces[name]
+}
+
+// findNamespace returns the specified namespace, or nil if it does not exist.
+func findNamespace(name string) *Namespace {
+	namespaceLock.Lock()
+	defer namespaceLock.Unlock()
 
 	return namespaces[name]
 }

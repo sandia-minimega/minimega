@@ -8,12 +8,17 @@ package core
 
 import (
 	"bytes"
+	"context"
+	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,6 +78,9 @@ func TestLive(t *testing.T) {
 		// command and control
 		p("CCExec", testCCExec, cc),
 		p("CCFilterTag", testCCFilterTag, cc),
+		p("CCWithFilter", testCCWithFilter, cc),
+		p("CCFilterPerConnection", testCCFilterPerConnection, cc),
+		p("CCPythonBinding", testCCPythonBinding, cc),
 		p("CCExitCode", testCCExitCode, cc),
 		p("CCSendRecv", testCCSendRecv, cc),
 		p("CCBackgroundProcess", testCCBackgroundProcess, cc),
@@ -751,6 +759,300 @@ func testCCFilterTag(t *testing.T) {
 	if _, ok := res["host-c2"]; !ok || len(res) != 1 {
 		t.Errorf("name filter reached %v", harness.Keys(res))
 	}
+}
+
+// wantResponders fails the test unless exactly the named VMs answered a cc
+// command.
+func wantResponders(t *testing.T, what string, res map[string]harness.CCResult, want ...string) {
+	t.Helper()
+	if err := checkResponders(res, want...); err != nil {
+		t.Errorf("%v: %v", what, err)
+	}
+}
+
+func checkResponders(res map[string]harness.CCResult, want ...string) error {
+	got := harness.Keys(res)
+	sort.Strings(got)
+	want = append([]string(nil), want...)
+	sort.Strings(want)
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		return fmt.Errorf("answered by %v, want %v", got, want)
+	}
+	return nil
+}
+
+// ccVMNames returns the names of the VMs with a cc client that match keep.
+func ccVMNames(keep func(vmSpec) bool) []string {
+	var out []string
+	for _, s := range ccVMs() {
+		if keep == nil || keep(s) {
+			out = append(out, s.Name)
+		}
+	}
+	return out
+}
+
+// ccFilterShown returns the tags column of `cc filter` on conn, or "" when
+// the connection has no filter.
+func ccFilterShown(t *testing.T, conn *harness.Conn) string {
+	t.Helper()
+	rows := conn.MustTable(t, "cc filter")
+	switch len(rows) {
+	case 0:
+		return ""
+	case 1:
+		return rows[0]["tags"]
+	}
+	t.Fatalf("cc filter shows %d rows, want at most one: %v", len(rows), rows)
+	return ""
+}
+
+// testCCWithFilter checks that a cc command that names its filter (cc
+// with-filter) reaches the clients that match that filter, and that it does
+// not use or change the filter set with `cc filter`.
+func testCCWithFilter(t *testing.T) {
+	all := ccVMNames(nil)
+
+	// This connection sets a filter and leaves it set for the whole phase.
+	conn := harness.NewConn(t)
+	t.Cleanup(func() { conn.Run("clear cc filter") })
+	conn.MustRun(t, "cc filter name=host-b1")
+
+	// on the connection that set the other filter
+	res, first := conn.CC(t, "with-filter name=host-c2 exec hostname", 1, time.Minute)
+	wantResponders(t, "with-filter name=host-c2", res, "host-c2")
+	if got := strings.TrimSpace(res["host-c2"].Stdout); got != "host-c2" {
+		t.Errorf("with-filter name=host-c2: hostname = %q, want host-c2", got)
+	}
+	if got := harness.CCCommandFilter(t, first); got != "name=host-c2" {
+		t.Errorf("cc commands shows filter %q for command %d, want name=host-c2", got, first)
+	}
+
+	// on a connection that has not set a filter: without with-filter it
+	// would use the last filter set, name=host-b1
+	res, _ = harness.CCRun(t, "name=host-c3", "exec hostname", 1, time.Minute)
+	wantResponders(t, "with-filter name=host-c3 on another connection", res, "host-c3")
+
+	// several pairs in one argument: all of them must match
+	lanD := ccVMNames(func(s vmSpec) bool { return s.Tags["role"] == "server" && s.Tags["lan"] == "d" })
+	res, id := conn.CC(t, `with-filter "role=server lan=d" exec true`, len(lanD), 2*time.Minute)
+	wantResponders(t, "with-filter role=server lan=d", res, lanD...)
+	if got := harness.CCCommandFilter(t, id); got != "lan=d && role=server" {
+		t.Errorf("cc commands shows filter %q for command %d, want lan=d && role=server", got, id)
+	}
+
+	// `all` reaches every client although a filter is set
+	res, id = conn.CC(t, "with-filter all exec true", len(all), 2*time.Minute)
+	wantResponders(t, "with-filter all", res, all...)
+	if got := harness.CCCommandFilter(t, id); got != "" {
+		t.Errorf("cc commands shows filter %q for command %d, want none", got, id)
+	}
+
+	// exec-once is sent once to each client that matches
+	res, id = conn.CC(t, "with-filter name=host-c2 exec-once hostname", 1, time.Minute)
+	wantResponders(t, "with-filter name=host-c2 exec-once", res, "host-c2")
+	wantIssued(t, id, 1)
+
+	// commands that cannot be posted
+	before := len(harness.MustTable(t, "cc commands"))
+	for _, bad := range []string{
+		"cc with-filter name=host-c2 commands", // not sent to clients
+		"cc with-filter name=host-c2 filter",   // no filter inside a filter
+		"cc with-filter name exec true",        // not an id=value pair
+		`cc with-filter "" exec true`,          // every client is `all`
+	} {
+		if _, err := conn.Run(bad); err == nil {
+			t.Errorf("`%v`: want an error", bad)
+		}
+	}
+	if after := len(harness.MustTable(t, "cc commands")); after != before {
+		t.Errorf("rejected commands posted %d cc commands", after-before)
+	}
+
+	// the filter of the connection is as it was set, and still in use
+	if got := ccFilterShown(t, conn); !strings.Contains(got, `"name":"host-b1"`) {
+		t.Errorf("cc filter shows tags %q after cc with-filter, want name=host-b1", got)
+	}
+	res, id = conn.CC(t, "exec hostname", 1, time.Minute)
+	wantResponders(t, "cc exec with the filter of the connection", res, "host-b1")
+	if got := harness.CCCommandFilter(t, id); got != "name=host-b1" {
+		t.Errorf("cc commands shows filter %q for command %d, want name=host-b1", got, id)
+	}
+
+	// a client that the filter left out would have answered by now
+	wantResponders(t, "with-filter name=host-c2, read again", harness.CCResults(t, first), "host-c2")
+}
+
+// testCCFilterPerConnection checks that each connection to the command socket
+// has its own cc filter: a filter that one connection sets or clears does not
+// change the clients that the cc commands of another connection reach.
+func testCCFilterPerConnection(t *testing.T) {
+	all := ccVMNames(nil)
+
+	a, b := harness.NewConn(t), harness.NewConn(t)
+	t.Cleanup(func() { b.Run("clear cc filter") })
+
+	a.MustRun(t, "cc filter name=host-b1")
+	b.MustRun(t, "cc filter name=host-c2")
+
+	if got := ccFilterShown(t, a); !strings.Contains(got, `"name":"host-b1"`) {
+		t.Errorf("first connection: cc filter shows tags %q, want name=host-b1", got)
+	}
+	if got := ccFilterShown(t, b); !strings.Contains(got, `"name":"host-c2"`) {
+		t.Errorf("second connection: cc filter shows tags %q, want name=host-c2", got)
+	}
+
+	resA, idA := a.CC(t, "exec hostname", 1, time.Minute)
+	wantResponders(t, "first connection", resA, "host-b1")
+	if got := harness.CCCommandFilter(t, idA); got != "name=host-b1" {
+		t.Errorf("cc commands shows filter %q for command %d, want name=host-b1", got, idA)
+	}
+	resB, idB := b.CC(t, "exec hostname", 1, time.Minute)
+	wantResponders(t, "second connection", resB, "host-c2")
+	if got := harness.CCCommandFilter(t, idB); got != "name=host-c2" {
+		t.Errorf("cc commands shows filter %q for command %d, want name=host-c2", got, idB)
+	}
+
+	// "ns run" sends the command to the hosts as a command of the namespace.
+	// It must still use the filter of the connection.
+	res, id := a.CCCommand(t, "ns run cc exec hostname", 1, time.Minute)
+	wantResponders(t, "first connection, ns run", res, "host-b1")
+	if got := harness.CCCommandFilter(t, id); got != "name=host-b1" {
+		t.Errorf("cc commands shows filter %q for command %d from ns run, want name=host-b1", got, id)
+	}
+
+	// both connections at the same time, as two programs would use them
+	const rounds = 3
+	errs := make(chan error, 2)
+	for _, w := range []struct {
+		conn *harness.Conn
+		vm   string
+	}{{a, "host-b1"}, {b, "host-c2"}} {
+		go func() {
+			var err error
+			for i := 0; i < rounds && err == nil; i++ {
+				marker := fmt.Sprintf("per-connection-%v-%d", w.vm, i)
+				var res map[string]harness.CCResult
+				res, _, err = w.conn.CCTry("exec echo "+marker, 1, 2*time.Minute)
+				if err == nil {
+					err = checkResponders(res, w.vm)
+				}
+				if err == nil && strings.TrimSpace(res[w.vm].Stdout) != marker {
+					err = fmt.Errorf("stdout = %q, want %q", res[w.vm].Stdout, marker)
+				}
+				if err != nil {
+					err = fmt.Errorf("connection with filter name=%v, round %d: %w", w.vm, i, err)
+				}
+			}
+			errs <- err
+		}()
+	}
+	if err := errors.Join(<-errs, <-errs); err != nil {
+		t.Error(err)
+	}
+
+	// one connection clears its filter: the other keeps its own
+	b.MustRun(t, "clear cc filter")
+	if got := ccFilterShown(t, b); got != "" {
+		t.Errorf("second connection: cc filter shows tags %q after clear, want none", got)
+	}
+	res, _ = a.CC(t, "exec hostname", 1, time.Minute)
+	wantResponders(t, "first connection after the second cleared its filter", res, "host-b1")
+	res, _ = b.CC(t, "exec true", len(all), 2*time.Minute)
+	wantResponders(t, "second connection after it cleared its filter", res, all...)
+
+	// A connection that has not set a filter uses the last one set, as it
+	// did before connections had their own: programs that open a connection
+	// for each command (minimega -e) depend on this.
+	a.MustRun(t, "cc filter name=host-b2")
+	c := harness.NewConn(t)
+	res, _ = c.CC(t, "exec hostname", 1, time.Minute)
+	wantResponders(t, "connection without a filter of its own", res, "host-b2")
+	res, _ = b.CC(t, "exec true", len(all), 2*time.Minute)
+	wantResponders(t, "second connection after the first set a new filter", res, all...)
+
+	// clients that the filters left out would have answered by now
+	wantResponders(t, "first connection, read again", harness.CCResults(t, idA), "host-b1")
+	wantResponders(t, "second connection, read again", harness.CCResults(t, idB), "host-c2")
+}
+
+//go:embed cc_filter.py
+var ccFilterPy []byte
+
+// testCCPythonBinding runs cc_filter.py with the Python binding from the
+// image under test: two connections of the binding use different filters at
+// the same time.
+func testCCPythonBinding(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found on the test host")
+	}
+	binding, err := harness.InContainer(t, "cat", "/opt/minimega/lib/minimega.py")
+	if err != nil {
+		t.Fatalf("read the Python binding from the image: %v\n%s", err, binding)
+	}
+
+	dir := t.TempDir()
+	for name, data := range map[string][]byte{"minimega.py": []byte(binding), "cc_filter.py": ccFilterPy} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const first, second = "host-b3", "host-c4"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python, "-B", "cc_filter.py", harness.SocketPath(), harness.Namespace, first, second)
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("cc_filter.py: %v (context: %v)\nstdout: %s\nstderr: %s", err, ctx.Err(), out, stderr.String())
+	}
+
+	// the result is the last line; the binding may print warnings before it
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	var result struct {
+		HasCCWithFilter bool           `json:"has_cc_with_filter"`
+		IDs             map[string]int `json:"ids"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &result); err != nil {
+		t.Fatalf("cc_filter.py printed %q: %v", out, err)
+	}
+	if !result.HasCCWithFilter {
+		t.Error("has_cc_with_filter() = false, want true")
+	}
+
+	all := ccVMNames(nil)
+	lanD := ccVMNames(func(s vmSpec) bool { return s.Tags["role"] == "server" && s.Tags["lan"] == "d" })
+	for _, tt := range []struct {
+		key    string // command in cc_filter.py
+		want   []string
+		filter string
+	}{
+		{"with_filter", []string{first}, "name=" + first},
+		{"with_filter_pairs", lanD, "lan=d && role=server"},
+		{"filtered", []string{first}, "name=" + first},
+		{"other", []string{second}, "name=" + second},
+		{"cleared", all, ""},
+		{"other_after", []string{second}, "name=" + second},
+	} {
+		id, ok := result.IDs[tt.key]
+		if !ok {
+			t.Errorf("%v: cc_filter.py printed no command ID", tt.key)
+			continue
+		}
+		res := harness.CCWait(t, id, len(tt.want), 2*time.Minute)
+		wantResponders(t, tt.key, res, tt.want...)
+		if got := harness.CCCommandFilter(t, id); got != tt.filter {
+			t.Errorf("%v: cc commands shows filter %q for command %d, want %q", tt.key, got, id, tt.filter)
+		}
+	}
+
+	// clients that the filters left out would have answered by now
+	wantResponders(t, "with_filter, read again", harness.CCResults(t, result.IDs["with_filter"]), first)
+	wantResponders(t, "other, read again", harness.CCResults(t, result.IDs["other"]), second)
 }
 
 func testCCExitCode(t *testing.T) {
