@@ -69,7 +69,9 @@ and [`doc/content/articles/usage.md`](doc/content/articles/usage.md).
 
 Use a native Linux host for privileged runtime tests. On macOS or Windows, use
 the repository development container for Linux builds and unit tests; do not run
-the Linux-oriented scripts directly on the host.
+the Linux-oriented scripts directly on the host. `.devcontainer/run.sh` runs a
+command or the standard checks in that container from a macOS or Linux host (see
+[`.devcontainer/README.md`](.devcontainer/README.md)).
 
 Initialize each shell:
 
