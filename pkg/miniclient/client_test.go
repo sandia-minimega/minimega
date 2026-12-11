@@ -7,6 +7,7 @@ package miniclient
 import (
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -60,4 +61,66 @@ func TestPipeReadsLines(t *testing.T) {
 	}
 
 	checkPipeRequest(t, fs)
+}
+
+// Bug: the Pipe reader goroutine wrote mm.err without the lock that Error takes (data race).
+func TestPipeErrors(t *testing.T) {
+	tests := []struct {
+		name          string
+		script        func(enc *json.Encoder) bool
+		wantErr       string
+		wantErrPrefix string
+	}{
+		{
+			name:    "server disconnects",
+			script:  func(*json.Encoder) bool { return false },
+			wantErr: "server disconnected",
+		},
+		{
+			name:          "not a string",
+			script:        func(enc *json.Encoder) bool { return enc.Encode(5) == nil },
+			wantErrPrefix: "local command gob decode: json: cannot unmarshal number",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newFakeServer(t, pipeServer(tc.script))
+			mm := dial(t, fs)
+
+			rr, ww := mm.Pipe(testPipe)
+
+			polltest.Until(t, "the pipe error", func() bool { return mm.Error() != nil })
+
+			if err := ww.Close(); err != nil {
+				t.Fatalf("close the write end: %v", err)
+			}
+
+			polltest.Until(t, "the pipe reader to stop", func() bool { return fileClosed(rr) })
+
+			checkErr(t, mm.Error(), tc.wantErr, tc.wantErrPrefix)
+			checkPipeRequest(t, fs)
+		})
+	}
+}
+
+// checkErr fails t unless err has the text want, or, when wantPrefix is set,
+// starts with wantPrefix. Both empty means err must be nil.
+func checkErr(t *testing.T, err error, want, wantPrefix string) {
+	t.Helper()
+
+	switch {
+	case want == "" && wantPrefix == "":
+		if err != nil {
+			t.Errorf("Error() = %v, want nil", err)
+		}
+	case err == nil:
+		t.Errorf("Error() = nil, want %q%q", want, wantPrefix)
+	case wantPrefix != "":
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Errorf("Error() = %q, want the prefix %q", err, wantPrefix)
+		}
+	case err.Error() != want:
+		t.Errorf("Error() = %q, want %q", err, want)
+	}
 }

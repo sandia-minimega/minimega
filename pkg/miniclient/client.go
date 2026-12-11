@@ -141,10 +141,10 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 				return
 			}
 			if err == io.EOF {
-				mm.err = errors.New("server disconnected")
+				mm.setErr(errors.New("server disconnected"))
 				return
 			} else if err != nil {
-				mm.err = fmt.Errorf("local command gob decode: %v", err)
+				mm.setErr(fmt.Errorf("local command gob decode: %v", err))
 				return
 			}
 
@@ -153,7 +153,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 				return
 			}
 			if err != nil {
-				mm.err = fmt.Errorf("write: %v", err)
+				mm.setErr(fmt.Errorf("write: %v", err))
 				return
 			}
 		}
@@ -294,6 +294,15 @@ func (mm *Conn) Error() error {
 	defer mm.lock.Unlock()
 
 	return mm.err
+}
+
+// setErr stores err as the connection error under mm.lock, where Error reads
+// it. The caller must not hold mm.lock.
+func (mm *Conn) setErr(err error) {
+	mm.lock.Lock()
+	defer mm.lock.Unlock()
+
+	mm.err = err
 }
 
 // Attach creates a CLI interface to the dialed minimega instance
