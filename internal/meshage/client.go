@@ -113,7 +113,9 @@ func (n *Node) clientHandler(host string) {
 	// client has disconnected
 	c.conn.Close()
 	n.clientLock.Lock()
-	delete(n.clients, c.name)
+	if n.clients[c.name] == c {
+		delete(n.clients, c.name)
+	}
 	n.clientLock.Unlock()
 	go n.checkDegree()
 
