@@ -183,6 +183,10 @@ func DisconnectDevice(dev string) error {
 	// disconnect nbd
 	out, err := runCommand("qemu-nbd", "-d", dev)
 	if err != nil {
+		if strings.TrimSpace(out) == "" {
+			return fmt.Errorf("unable to disconnect nbd: %w", err)
+		}
+
 		return fmt.Errorf("unable to disconnect nbd: %v", out)
 	}
 
