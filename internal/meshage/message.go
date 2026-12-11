@@ -200,50 +200,55 @@ func (n *Node) BroadcastRecipients() []string {
 // node.
 func (n *Node) messageHandler() {
 	for {
-		m := <-n.messagePump
-		if log.WillLog(log.DEBUG) {
-			log.Debug("messageHandler: %v", m)
+		n.dispatch(<-n.messagePump)
+	}
+}
+
+// dispatch handles one message from messagePump: it floods a new MSA, and it
+// forwards a message and delivers it here when this node is a recipient.
+func (n *Node) dispatch(m *Message) {
+	if log.WillLog(log.DEBUG) {
+		log.Debug("messageHandler: %v", m)
+	}
+	m.CurrentRoute = append(m.CurrentRoute, n.name)
+
+	switch m.Command {
+	case MSA:
+		n.sequenceLock.Lock()
+		if m.ID == 1 && n.sequences[m.Instance] > LOLLIPOP_LENGTH {
+			n.sequences[m.Instance] = 0
 		}
-		m.CurrentRoute = append(m.CurrentRoute, n.name)
+		if m.ID > n.sequences[m.Instance] {
+			n.sequences[m.Instance] = m.ID
 
-		switch m.Command {
-		case MSA:
-			n.sequenceLock.Lock()
-			if m.ID == 1 && n.sequences[m.Instance] > LOLLIPOP_LENGTH {
-				n.sequences[m.Instance] = 0
-			}
-			if m.ID > n.sequences[m.Instance] {
-				n.sequences[m.Instance] = m.ID
-
-				go n.handleMSA(m)
-				go n.flood(m)
-			} else {
-				log.Debug("dropping broadcast: %v:%v", m.Source, m.ID)
-			}
-			n.sequenceLock.Unlock()
-		case MESSAGE:
-			var newRecipients []string
-			runLocal := false
-			for _, i := range m.Recipients {
-				if i == n.name {
-					runLocal = true
-				} else {
-					newRecipients = append(newRecipients, i)
-				}
-			}
-			m.Recipients = newRecipients
-
-			go n.Send(m)
-			if runLocal {
-				go n.handleMessage(m)
-			} else {
-				if n.Snoop != nil {
-					go n.Snoop(m)
-				}
-			}
-		default:
-			log.Errorln("invalid message command: ", m.Command)
+			go n.handleMSA(m)
+			go n.flood(m)
+		} else {
+			log.Debug("dropping broadcast: %v:%v", m.Source, m.ID)
 		}
+		n.sequenceLock.Unlock()
+	case MESSAGE:
+		var newRecipients []string
+		runLocal := false
+		for _, i := range m.Recipients {
+			if i == n.name {
+				runLocal = true
+			} else {
+				newRecipients = append(newRecipients, i)
+			}
+		}
+		m.Recipients = newRecipients
+
+		go n.Send(m)
+		if runLocal {
+			go n.handleMessage(m)
+		} else {
+			if n.Snoop != nil {
+				go n.Snoop(m)
+			}
+		}
+	default:
+		log.Errorln("invalid message command: ", m.Command)
 	}
 }
 

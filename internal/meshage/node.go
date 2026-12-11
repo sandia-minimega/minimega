@@ -316,39 +316,52 @@ func (n *Node) broadcastListener() {
 			log.Error("broadcastListener ReadFromUDP: %v", err)
 			continue
 		}
-		data := strings.Split(string(d[:read]), ":")
-		if len(data) != 3 {
-			log.Warn("got malformed udp data: %v", data)
-			continue
-		}
-		if data[0] != "meshage" {
-			log.Warn("got malformed udp data: %v", data)
-			continue
-		}
-		namespace := data[1]
-		host := data[2]
-		if namespace != n.namespace {
-			log.Debug("got solicitation from namespace %v, dropping", namespace)
-			continue
-		}
-		if host == n.name {
-			log.Debugln("got solicitation from myself, dropping")
-			continue
-		}
-		log.Debug("got solicitation from %v", host)
-
-		// to avoid spamming the node with connections, only 1/8 of the
-		// nodes should try to connect. If there are < 16 nodes, then
-		// always try.
-		if n.numClients() > SOLICIT_LIMIT {
-			n := n.rand.Intn(SOLICIT_RATIO)
-			if n != 0 {
-				log.Debugln("randomly skipping this solicitation")
-				continue
-			}
-		}
-		go n.dial(host, true)
+		n.handleSolicitation(d[:read])
 	}
+}
+
+// parseSolicitation returns the namespace and host of a solicitation
+// datagram, "meshage:<namespace>:<host>". ok is false for a datagram of
+// another form.
+func parseSolicitation(d []byte) (namespace, host string, ok bool) {
+	data := strings.Split(string(d), ":")
+	if len(data) != 3 || data[0] != "meshage" {
+		return "", "", false
+	}
+
+	return data[1], data[2], true
+}
+
+// handleSolicitation dials the host of solicitation datagram d, unless d is
+// malformed, comes from another namespace or from this node, or loses the
+// random draw of a crowded node. It reports whether it started a dial.
+func (n *Node) handleSolicitation(d []byte) bool {
+	namespace, host, ok := parseSolicitation(d)
+	if !ok {
+		log.Warn("got malformed udp data: %v", strings.Split(string(d), ":"))
+		return false
+	}
+	if namespace != n.namespace {
+		log.Debug("got solicitation from namespace %v, dropping", namespace)
+		return false
+	}
+	if host == n.name {
+		log.Debugln("got solicitation from myself, dropping")
+		return false
+	}
+	log.Debug("got solicitation from %v", host)
+
+	// to avoid spamming the node with connections, only 1/8 of the
+	// nodes should try to connect. If there are < 16 nodes, then
+	// always try.
+	if n.numClients() > SOLICIT_LIMIT {
+		if n.rand.Intn(SOLICIT_RATIO) != 0 {
+			log.Debugln("randomly skipping this solicitation")
+			return false
+		}
+	}
+	go n.dial(host, true)
+	return true
 }
 
 // checkDegree broadcasts connection solicitations with exponential backoff until
