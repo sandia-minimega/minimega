@@ -32,13 +32,13 @@ override:
   - path: ^internal/iomeshage$
     threshold: 35
   - path: ^internal/meshage$
-    threshold: 0
+    threshold: 95
   - path: ^internal/miniplumber$
     threshold: 34
   - path: ^internal/minitunnel$
     threshold: 89
   - path: ^internal/nbd$
-    threshold: 0
+    threshold: 97
   - path: ^internal/nscapture$
     threshold: 87
   - path: ^internal/polltest$
@@ -46,9 +46,9 @@ override:
   - path: ^internal/qemu$
     threshold: 59
   - path: ^internal/qmp$
-    threshold: 4
+    threshold: 98
   - path: ^internal/recovery$
-    threshold: 0
+    threshold: 97
   - path: ^internal/ron$
     threshold: 82
   - path: ^internal/testenv$
@@ -62,11 +62,11 @@ override:
   - path: ^pkg/minicli$
     threshold: 46
   - path: ^pkg/miniclient$
-    threshold: 0
+    threshold: 93
   - path: ^pkg/minilog$
-    threshold: 32
+    threshold: 98
   - path: ^pkg/minipager$
-    threshold: 33
+    threshold: 95
   - path: ^pkg/ranges$
     threshold: 87
   # Tier 3: tools (goal 60%)
