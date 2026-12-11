@@ -5,14 +5,15 @@
 package ron
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"go.uber.org/goleak"
 )
 
@@ -83,13 +84,16 @@ func serveGoroutines() int {
 func waitServeGoroutines(t *testing.T, want int) {
 	t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for serveGoroutines() != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("serve goroutines = %d, want %d", serveGoroutines(), want)
+	got := -1
+	defer func() {
+		if t.Failed() {
+			t.Logf("serve goroutines = %d, want %d", got, want)
 		}
-		time.Sleep(time.Millisecond)
-	}
+	}()
+	polltest.Until(t, fmt.Sprintf("%d serve goroutines", want), func() bool {
+		got = serveGoroutines()
+		return got == want
+	})
 }
 
 func TestListenUnixAfterCloseUnixKeepsListener(t *testing.T) {

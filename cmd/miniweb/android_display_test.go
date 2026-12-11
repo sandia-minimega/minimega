@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	emupb "github.com/sandia-minimega/minimega/v2/internal/android/emupb"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -172,7 +173,7 @@ func TestAndroidHTMLContract(t *testing.T) {
 	}
 
 	if htmlPath == "" {
-		t.Skip("android.html not found, skipping contract test")
+		testenv.Skipf(t, "android.html not found")
 	}
 
 	content, err := os.ReadFile(htmlPath)

@@ -16,6 +16,7 @@ import (
 	"github.com/gopacket/gopacket/pcap"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/vishvananda/netlink"
@@ -24,11 +25,13 @@ import (
 // `tap create ... ip` must report the ip failure to the user even though the
 // tap clean-up succeeds.
 func TestTapCreateIPFailureIsReported(t *testing.T) {
+	testenv.RequirePrivileged(t)
+
 	// creating the bridge starts a packet capture on it, which needs
 	// CAP_NET_RAW (unprivileged CI runners do not have it)
 	h, err := pcap.OpenLive("lo", 1600, true, time.Second)
 	if err != nil {
-		t.Skipf("cannot capture on lo: %v", err)
+		t.Fatalf("cannot capture on lo: %v", err)
 	}
 	h.Close()
 
@@ -36,7 +39,7 @@ func TestTapCreateIPFailureIsReported(t *testing.T) {
 	// creates no internal port, so a dummy link takes its place
 	tapLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "mmtap0"}}
 	if err := netlink.LinkAdd(tapLink); err != nil {
-		t.Skipf("cannot add a link: %v", err)
+		t.Fatalf("cannot add a link: %v", err)
 	}
 	t.Cleanup(func() { netlink.LinkDel(tapLink) })
 

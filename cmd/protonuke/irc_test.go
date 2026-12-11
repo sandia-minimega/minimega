@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	irc "github.com/thoj/go-ircevent"
 )
 
@@ -22,17 +24,6 @@ var (
 	startIRC sync.Once
 	ircAddr  string
 )
-
-func waitFor(t *testing.T, what string, timeout time.Duration, ok func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for !ok() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %v waiting for %s", timeout, what)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
 
 // ircPeer joins #a, says hello and parts until done is closed, and counts JOIN/PRIVMSG
 // lines from nicks that are not peers, which can only be the client under test.
@@ -95,7 +86,7 @@ func ircPeer(t *testing.T, addr, nick string, seen *atomic.Int32, done <-chan st
 // it only shows up in the channel if it could connect to an IPv6 address.
 func TestIRCClientNoRace(t *testing.T) {
 	if l, err := net.Listen("tcp6", "[::1]:0"); err != nil {
-		t.Skipf("no IPv6 loopback: %v", err)
+		testenv.Skipf(t, "no IPv6 loopback: %v", err)
 	} else {
 		l.Close()
 	}
@@ -113,7 +104,7 @@ func TestIRCClientNoRace(t *testing.T) {
 		ircAddr = "127.0.0.1:" + port
 
 		go ircServer()
-		waitFor(t, "the IRC server to listen", 10*time.Second, func() bool {
+		polltest.UntilWithin(t, "the IRC server to listen", 10*time.Second, func() bool {
 			c, err := net.Dial("tcp", ircAddr)
 			if err == nil {
 				c.Close()
@@ -138,7 +129,7 @@ func TestIRCClientNoRace(t *testing.T) {
 	// keep the churn going long enough for -race to see the callbacks overlap
 	// with the conversation loop, and until the client has shown up in #a
 	start := time.Now()
-	waitFor(t, "the client (connected to ::1) to appear in #a", 30*time.Second, func() bool {
+	polltest.UntilWithin(t, "the client (connected to ::1) to appear in #a", 30*time.Second, func() bool {
 		return seen.Load() > 0 && time.Since(start) > 2*time.Second
 	})
 

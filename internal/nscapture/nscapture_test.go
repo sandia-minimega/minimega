@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 
 	"github.com/gopacket/gopacket/pcapgo"
 )
@@ -477,17 +478,6 @@ func (f *fakeSender) get() []Batch {
 	return append([]Batch(nil), f.batches...)
 }
 
-func waitFor(t *testing.T, what string, fn func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if fn() {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %v", what)
-}
-
 func TestStreamBatches(t *testing.T) {
 	clock := newFakeClock()
 	sender := &fakeSender{}
@@ -501,7 +491,7 @@ func TestStreamBatches(t *testing.T) {
 	clock.Advance(BatchAge)
 	s.Flush()
 
-	waitFor(t, "first batch", func() bool { return len(sender.get()) == 1 })
+	polltest.Until(t, "first batch", func() bool { return len(sender.get()) == 1 })
 
 	b := sender.get()[0]
 	if b.Seq != 1 || b.Packets != 1 || b.Captured != 1 || b.Token != 7 {
@@ -511,7 +501,7 @@ func TestStreamBatches(t *testing.T) {
 	// an idle stream sends heartbeats
 	clock.Advance(HeartbeatPeriod)
 	s.Flush()
-	waitFor(t, "heartbeat", func() bool { return len(sender.get()) == 2 })
+	polltest.Until(t, "heartbeat", func() bool { return len(sender.get()) == 2 })
 	if hb := sender.get()[1]; hb.Packets != 0 || hb.Seq != 2 || hb.Through <= b.Through {
 		t.Errorf("heartbeat %+v", hb)
 	}
@@ -522,7 +512,7 @@ func TestStreamBatches(t *testing.T) {
 	for i := 0; i < BatchTarget/1516+1; i++ {
 		s.WriteRecord(0, rec(clock.Now(), big), pcapfile.RecordOptions{})
 	}
-	waitFor(t, "size flush", func() bool { return len(sender.get()) == 3 })
+	polltest.Until(t, "size flush", func() bool { return len(sender.get()) == 3 })
 
 	s.Fail("bridge destroyed")
 	s.Close()
@@ -544,14 +534,14 @@ func TestStreamWindowAndAck(t *testing.T) {
 		s.Flush()
 	}
 
-	waitFor(t, "window", func() bool { return len(sender.get()) == DefaultAckLimit })
+	polltest.Until(t, "window", func() bool { return len(sender.get()) == DefaultAckLimit })
 	time.Sleep(20 * time.Millisecond)
 	if n := len(sender.get()); n != DefaultAckLimit {
 		t.Fatalf("sent %d batches without acks, want %d", n, DefaultAckLimit)
 	}
 
 	s.Ack(Control{Op: OpAck, Seq: 4, Window: DefaultAckLimit})
-	waitFor(t, "more after ack", func() bool { return len(sender.get()) == 12 })
+	polltest.Until(t, "more after ack", func() bool { return len(sender.get()) == 12 })
 
 	// an ack stall lets the stream go on
 	for i := 0; i < 10; i++ {
@@ -559,9 +549,9 @@ func TestStreamWindowAndAck(t *testing.T) {
 		s.Flush()
 	}
 	clock.Advance(AckStall)
-	waitFor(t, "after stall", func() bool { return len(sender.get()) == 20 })
+	polltest.Until(t, "after stall", func() bool { return len(sender.get()) == 20 })
 	clock.Advance(AckStall)
-	waitFor(t, "after second stall", func() bool { return len(sender.get()) == 22 })
+	polltest.Until(t, "after second stall", func() bool { return len(sender.get()) == 22 })
 
 	unknown := make(chan struct{})
 	s.OnUnknown = func() { close(unknown) }
@@ -585,7 +575,7 @@ func TestStreamRetrySameSeq(t *testing.T) {
 	s.Flush()
 
 	// fails until the retry limit: the batch is dropped and counted
-	waitFor(t, "send drop", func() bool {
+	polltest.Until(t, "send drop", func() bool {
 		_, _, drops := s.Counters()
 		return drops == 1
 	})
@@ -596,7 +586,7 @@ func TestStreamRetrySameSeq(t *testing.T) {
 
 	clock.Advance(HeartbeatPeriod)
 	s.Flush()
-	waitFor(t, "next batch", func() bool { return len(sender.get()) == 1 })
+	polltest.Until(t, "next batch", func() bool { return len(sender.get()) == 1 })
 
 	if b := sender.get()[0]; b.Seq != 2 || b.SendDrops != 1 {
 		t.Errorf("batch after drop %+v", b)
@@ -624,7 +614,7 @@ func TestStreamSharedMAC(t *testing.T) {
 	s.WriteRecord(0, rec(clock.Now(), frame(other, 2)), pcapfile.RecordOptions{})
 	clock.Advance(BatchAge)
 	s.Flush()
-	waitFor(t, "batch", func() bool { return len(sender.get()) == 1 })
+	polltest.Until(t, "batch", func() bool { return len(sender.get()) == 1 })
 	s.Close()
 
 	b := sender.get()[0]
@@ -659,7 +649,7 @@ func TestStreamResendsPortTable(t *testing.T) {
 	s.WriteRecord(0, rec(clock.Now(), frame(mac, 1)), pcapfile.RecordOptions{})
 	clock.Advance(BatchAge)
 	s.Flush()
-	waitFor(t, "send drop", func() bool {
+	polltest.Until(t, "send drop", func() bool {
 		_, _, drops := s.Counters()
 		return drops == 1
 	})
@@ -671,7 +661,7 @@ func TestStreamResendsPortTable(t *testing.T) {
 	s.WriteRecord(0, rec(clock.Now(), frame(mac, 2)), pcapfile.RecordOptions{})
 	clock.Advance(BatchAge)
 	s.Flush()
-	waitFor(t, "next batch", func() bool { return len(sender.get()) == 1 })
+	polltest.Until(t, "next batch", func() bool { return len(sender.get()) == 1 })
 	s.Close()
 
 	if b := sender.get()[0]; len(b.PortTable) != 1 || b.PortTable[0].Port != "mega_tap1" {
@@ -896,7 +886,7 @@ func TestStreamAckNegativeRTT(t *testing.T) {
 	s.WriteRecord(0, rec(clock.Now(), make([]byte, 60)), pcapfile.RecordOptions{})
 	clock.Advance(BatchAge)
 	s.Flush()
-	waitFor(t, "first batch", func() bool { return len(sender.get()) == 1 })
+	polltest.Until(t, "first batch", func() bool { return len(sender.get()) == 1 })
 
 	t1 := sender.get()[0].SentAt
 	recv := t1 + int64(time.Second)
