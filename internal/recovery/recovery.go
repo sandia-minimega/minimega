@@ -67,6 +67,10 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 		rel, _ := filepath.Rel(filepath.Join(root, "namespaces"), path)
 		// details[0] is namespace, details[1] is vm uuid
 		details := strings.Split(rel, "/")
+		if len(details) < 2 {
+			log.Warn("%s in namespaces is not in a namespace folder -- skipping", rel)
+			return nil
+		}
 
 		link, err := filepath.EvalSymlinks(path)
 		if err != nil {
