@@ -338,3 +338,163 @@ func TestRecoverVMsErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestStatName(t *testing.T) {
+	tests := []struct {
+		name string
+		stat string
+		want string
+	}{
+		{name: "qemu", stat: qemuStat(100), want: "qemu-system-x86"},
+		{name: "bash", stat: "1 (bash) S 0", want: "bash"},
+		{name: "empty name", stat: "1 () S 0", want: ""},
+		// Bug R2: a stat text with no ")" after the first "(" panicked.
+		{name: "empty", stat: "", want: ""},
+		// Bug R2: a stat text with no ")" after the first "(" panicked.
+		{name: "no close", stat: "12 (qemu", want: ""},
+		// Bug R2: a stat text with no ")" after the first "(" panicked.
+		{name: "open only", stat: "(", want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := statName(tt.stat); got != tt.want {
+				t.Errorf("statName(%q) = %q, want %q", tt.stat, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProcesses(t *testing.T) {
+	full := func(name, uuid string) string {
+		return cmdline("qemu-system-x86_64", "-name", name, "-uuid", uuid, "-m", "512")
+	}
+
+	batch := map[string]string{
+		"1015/stat":    qemuStat(1015),
+		"1015/cmdline": full("15", "U15"),
+	}
+	for pid := 1000; pid < 1015; pid++ {
+		batch[fmt.Sprintf("%d/stat", pid)] = fmt.Sprintf("%d (bash) S 1", pid)
+	}
+
+	tests := []struct {
+		name     string
+		files    map[string]string
+		procPath string
+		want     map[string]QemuProcess
+		wantIs   error
+	}{
+		{
+			name: "qemu with name and uuid",
+			files: map[string]string{
+				"100/stat":    qemuStat(100),
+				"100/cmdline": full("7", "U1"),
+			},
+			want: map[string]QemuProcess{"U1": {PID: 100, UUID: "U1", VMID: "7"}},
+		},
+		{
+			name: "other command",
+			files: map[string]string{
+				"200/stat":    "200 (bash) S 1",
+				"200/cmdline": full("7", "U2"),
+			},
+			want: map[string]QemuProcess{},
+		},
+		{
+			name: "full binary name",
+			files: map[string]string{
+				"201/stat":    "201 (qemu-system-x86_64) S 1",
+				"201/cmdline": full("7", "U2"),
+			},
+			want: map[string]QemuProcess{},
+		},
+		{
+			name: "no uuid",
+			files: map[string]string{
+				"300/stat":    qemuStat(300),
+				"300/cmdline": cmdline("qemu-system-x86_64", "-name", "7"),
+			},
+			want: map[string]QemuProcess{},
+		},
+		{
+			name: "no name",
+			files: map[string]string{
+				"301/stat":    qemuStat(301),
+				"301/cmdline": cmdline("qemu-system-x86_64", "-uuid", "U"),
+			},
+			want: map[string]QemuProcess{},
+		},
+		{
+			name: "names that are not PIDs",
+			files: map[string]string{
+				"self/stat":    qemuStat(1),
+				"self/cmdline": full("7", "U"),
+				"12a/stat":     qemuStat(12),
+				"12a/cmdline":  full("7", "U"),
+			},
+			want: map[string]QemuProcess{},
+		},
+		{
+			name:  "no stat",
+			files: map[string]string{"400/cmdline": full("7", "U")},
+			want:  map[string]QemuProcess{},
+		},
+		{
+			name:  "no cmdline",
+			files: map[string]string{"500/stat": qemuStat(500)},
+			want:  map[string]QemuProcess{},
+		},
+		{
+			// Bug R2: a stat text with no ")" after the first "(" panicked.
+			name: "stat with no close",
+			files: map[string]string{
+				"600/stat":    "600 (qemu-system-x86",
+				"600/cmdline": full("7", "U6"),
+			},
+			want: map[string]QemuProcess{},
+		},
+		{
+			name:  "more than one batch",
+			files: batch,
+			want:  map[string]QemuProcess{"U15": {PID: 1015, UUID: "U15", VMID: "15"}},
+		},
+		{
+			name:     "proc folder missing",
+			procPath: "missing",
+			wantIs:   fs.ErrNotExist,
+		},
+		{
+			name:     "proc is a file",
+			files:    map[string]string{"file": ""},
+			procPath: "file",
+			wantIs:   syscall.ENOTDIR,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := fakeProc(t, tt.files)
+			if tt.procPath != "" {
+				procDir = filepath.Join(dir, tt.procPath)
+			}
+
+			got, err := processes()
+			if tt.wantIs != nil {
+				if !errors.Is(err, tt.wantIs) {
+					t.Fatalf("processes() error = %v, want errors.Is %v", err, tt.wantIs)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("processes() error = %v", err)
+			}
+
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("processes() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
