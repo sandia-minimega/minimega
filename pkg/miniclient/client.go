@@ -15,6 +15,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -129,14 +130,14 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 		log.Fatalln(err)
 	}
 
-	var done bool
+	var done atomic.Bool
 
 	go func() {
 		var buf string
 		defer rr.Close()
 		for {
 			err := mm.dec.Decode(&buf)
-			if done {
+			if done.Load() {
 				return
 			}
 			if err == io.EOF {
@@ -148,7 +149,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 			}
 
 			_, err = rw.WriteString(buf)
-			if done {
+			if done.Load() {
 				return
 			}
 			if err != nil {
@@ -178,7 +179,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 			}
 
 			log.Debugln("client closed stdin")
-			done = true
+			done.Store(true)
 			return
 		}
 	}()
