@@ -295,3 +295,23 @@ func TestHandlerSurvivesExtraACKs(t *testing.T) {
 	q1.Close()
 	polltest.Within(t, "the handler to return", func() { <-done })
 }
+
+// Bug F8: dispatch stores each MSA in its own goroutine, so an older client list can overwrite a newer one.
+func TestDispatchStoresMSAsInOrder(t *testing.T) {
+	quiet(t)
+
+	n := testNode(t, "a")
+	msa := func(id uint64, body ...string) *Message {
+		return &Message{Command: MSA, Source: "x", Instance: 78, ID: id, Body: body, CurrentRoute: []string{"x"}}
+	}
+
+	n.dispatch(msa(1, "y"))
+	n.dispatch(msa(2, "y", "z"))
+
+	n.meshLock.Lock()
+	got := n.network["x"]
+	n.meshLock.Unlock()
+	if diff := cmp.Diff([]string{"y", "z"}, got); diff != "" {
+		t.Errorf("network[x] after the two MSAs (-want +got):\n%s", diff)
+	}
+}

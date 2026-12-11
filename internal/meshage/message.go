@@ -225,7 +225,8 @@ func (n *Node) dispatch(m *Message) {
 		if m.ID > n.sequences[m.Instance] {
 			n.sequences[m.Instance] = m.ID
 
-			go n.handleMSA(m)
+			// store in ID order, so an older client list cannot overwrite a newer one
+			n.handleMSA(m)
 			go n.flood(m)
 		} else {
 			log.Debug("dropping broadcast: %v:%v", m.Source, m.ID)
