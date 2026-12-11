@@ -47,6 +47,10 @@ var (
 	FileFlag    string
 )
 
+// exit ends the process. It is a variable so that tests can observe a fatal
+// exit without ending the test binary.
+var exit = os.Exit
+
 func init() {
 	// Add non-builtin flag type
 	flag.Var(&LevelFlag, "level", "set log level: [debug, info, warn, error, fatal]")
@@ -152,7 +156,7 @@ func LogAll(i io.Reader, level Level, name string) {
 				log(level, name, "%s", d)
 			}
 			if level == FATAL {
-				os.Exit(1)
+				exit(1)
 			}
 			if err != nil {
 				break
@@ -177,12 +181,12 @@ func Init() {
 		err := os.MkdirAll(filepath.Dir(FileFlag), 0755)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			exit(1)
 		}
 		logfile, err := os.OpenFile(FileFlag, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0660)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			exit(1)
 		}
 
 		AddLogger("file", logfile, LevelFlag, false)
@@ -277,7 +281,7 @@ func Error(format string, arg ...interface{}) {
 func Fatal(format string, arg ...interface{}) {
 	log(FATAL, "", format, arg...)
 
-	os.Exit(1)
+	exit(1)
 }
 
 func Debugln(arg ...interface{}) {
@@ -299,5 +303,5 @@ func Errorln(arg ...interface{}) {
 func Fatalln(arg ...interface{}) {
 	logln(FATAL, "", arg...)
 
-	os.Exit(1)
+	exit(1)
 }
