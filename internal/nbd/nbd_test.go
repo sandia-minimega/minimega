@@ -6,8 +6,10 @@ package nbd
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -92,6 +94,30 @@ func (e *fakeEnv) recorded() ([][]string, []time.Duration) {
 	return append([][]string(nil), e.calls...), append([]time.Duration(nil), e.sleeps...)
 }
 
+// addDev creates an empty file in the fake /dev for each name.
+func (e *fakeEnv) addDev(t testing.TB, names ...string) {
+	t.Helper()
+
+	for _, name := range names {
+		writeFile(t, filepath.Join(e.dev, name))
+	}
+}
+
+// lockFile creates the qemu-nbd lock file of dev.
+func (e *fakeEnv) lockFile(t testing.TB, dev string) {
+	t.Helper()
+
+	writeFile(t, filepath.Join(e.lock, "qemu-nbd-"+dev))
+}
+
+func writeFile(t testing.TB, path string) {
+	t.Helper()
+
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func mkdirAll(t testing.TB, dir string) {
 	t.Helper()
 
@@ -140,6 +166,177 @@ func TestDisconnectDevice(t *testing.T) {
 
 			if tt.wantIs && !errors.Is(err, errFake) {
 				t.Errorf("errors.Is(%v, errFake) = false, want true", err)
+			}
+		})
+	}
+}
+
+func TestConnectImage(t *testing.T) {
+	ok := func([]string) (string, error) { return "", nil }
+
+	tests := []struct {
+		name     string
+		readOnly bool
+		setup    func(t *testing.T, e *fakeEnv)
+		wantDev  string
+		wantArgs [][]string
+		sleeps   []time.Duration
+		wantErr  string
+		wantIs   error
+	}{
+		{
+			name: "first try",
+			setup: func(t *testing.T, e *fakeEnv) {
+				e.addDev(t, "nbd0")
+				e.run = ok
+			},
+			wantDev:  "nbd0",
+			wantArgs: [][]string{{"qemu-nbd", "-c", "<dev>/nbd0", "img"}},
+		},
+		{
+			name:     "read-only",
+			readOnly: true,
+			setup: func(t *testing.T, e *fakeEnv) {
+				e.addDev(t, "nbd0")
+				e.run = ok
+			},
+			wantDev:  "nbd0",
+			wantArgs: [][]string{{"qemu-nbd", "--read-only", "-c", "<dev>/nbd0", "img"}},
+		},
+		{
+			name: "claimed since the check",
+			setup: func(t *testing.T, e *fakeEnv) {
+				e.addDev(t, "nbd0", "nbd1")
+
+				first := true
+				e.run = func([]string) (string, error) {
+					if !first {
+						return "", nil
+					}
+
+					first = false
+					e.lockFile(t, "nbd0")
+
+					return "busy", errFake
+				}
+			},
+			wantDev: "nbd1",
+			wantArgs: [][]string{
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+				{"qemu-nbd", "-c", "<dev>/nbd1", "img"},
+			},
+		},
+		{
+			name: "qemu-nbd always fails",
+			setup: func(t *testing.T, e *fakeEnv) {
+				e.addDev(t, "nbd0")
+				e.run = func([]string) (string, error) { return "busy", errFake }
+			},
+			wantArgs: [][]string{
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+			},
+			wantErr: "unable to connect to nbd: busy",
+		},
+		{
+			// Bug N3: connectImage dropped the error of qemu-nbd when it printed nothing.
+			name: "no output from qemu-nbd",
+			setup: func(t *testing.T, e *fakeEnv) {
+				e.addDev(t, "nbd0")
+				e.run = func([]string) (string, error) { return "", errFake }
+			},
+			wantArgs: [][]string{
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+			},
+			wantErr: "unable to connect to nbd: fake failure",
+			wantIs:  errFake,
+		},
+		{
+			name:    "no device on any attempt",
+			setup:   func(*testing.T, *fakeEnv) {},
+			sleeps:  []time.Duration{10 * time.Second, 10 * time.Second, 10 * time.Second},
+			wantErr: ErrNoDeviceAvailable.Error(),
+			wantIs:  ErrNoDeviceAvailable,
+		},
+		{
+			name: "device frees after a wait",
+			setup: func(t *testing.T, e *fakeEnv) {
+				e.addDev(t, "nbd0")
+				e.lockFile(t, "nbd0")
+				e.slept = func() {
+					if err := os.Remove(filepath.Join(e.lock, "qemu-nbd-nbd0")); err != nil {
+						t.Error(err)
+					}
+				}
+				e.run = ok
+			},
+			wantDev:  "nbd0",
+			wantArgs: [][]string{{"qemu-nbd", "-c", "<dev>/nbd0", "img"}},
+			sleeps:   []time.Duration{10 * time.Second},
+		},
+		{
+			name: "dev folder missing",
+			setup: func(_ *testing.T, e *fakeEnv) {
+				devDir = filepath.Join(e.dev, "missing")
+			},
+			wantIs: fs.ErrNotExist,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			tt.setup(t, e)
+
+			connect := ConnectImage
+			if tt.readOnly {
+				connect = ConnectImageReadOnly
+			}
+
+			got, err := connect("img")
+
+			wantDev := ""
+			if tt.wantDev != "" {
+				wantDev = filepath.Join(e.dev, tt.wantDev)
+			}
+
+			if got != wantDev {
+				t.Errorf("connect() path = %q, want %q", got, wantDev)
+			}
+
+			var wantArgs [][]string
+			for _, args := range tt.wantArgs {
+				var a []string
+				for _, arg := range args {
+					a = append(a, strings.ReplaceAll(arg, "<dev>", e.dev))
+				}
+
+				wantArgs = append(wantArgs, a)
+			}
+
+			calls, sleeps := e.recorded()
+			if diff := cmp.Diff(wantArgs, calls); diff != "" {
+				t.Errorf("calls (-want +got):\n%s", diff)
+			}
+
+			if diff := cmp.Diff(tt.sleeps, sleeps); diff != "" {
+				t.Errorf("sleeps (-want +got):\n%s", diff)
+			}
+
+			switch {
+			case tt.wantErr == "" && tt.wantIs == nil:
+				if err != nil {
+					t.Fatalf("connect() error = %v, want nil", err)
+				}
+			case tt.wantErr != "" && (err == nil || err.Error() != tt.wantErr):
+				t.Fatalf("connect() error = %v, want %q", err, tt.wantErr)
+			}
+
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("errors.Is(%v, %v) = false, want true", err, tt.wantIs)
 			}
 		})
 	}

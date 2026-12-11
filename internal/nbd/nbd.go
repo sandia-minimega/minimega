@@ -169,7 +169,11 @@ func connectImage(image string, readOnly bool) (string, error) {
 		}
 
 		// The device was likely claimed since the check; try the next one.
-		err = fmt.Errorf("unable to connect to nbd: %v", out)
+		if strings.TrimSpace(out) == "" {
+			err = fmt.Errorf("unable to connect to nbd: %w", cerr)
+		} else {
+			err = fmt.Errorf("unable to connect to nbd: %v", out)
+		}
 		log.Debug("nbd connect failed, retrying: %v", err)
 	}
 
