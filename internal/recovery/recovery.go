@@ -17,6 +17,9 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// procDir is the proc file system that processes reads. Tests replace it.
+var procDir = "/proc"
+
 type QemuProcess struct {
 	PID  int
 	UUID string
@@ -117,7 +120,7 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 // which ones are related to minimega by looking at the process arguments for
 // specific -name and -uuid options.
 func processes() (map[string]QemuProcess, error) {
-	return processesIn("/proc")
+	return processesIn(procDir)
 }
 
 // processesIn is processes with the proc file system at proc.
@@ -161,36 +164,13 @@ func processesIn(proc string) (map[string]QemuProcess, error) {
 				continue
 			}
 
-			// First, parse out the image name
-			data := string(body)
-			start := strings.IndexRune(data, '(') + 1
-			end := strings.IndexRune(data[start:], ')')
-
-			if name := data[start : start+end]; strings.HasPrefix(name, "qemu-system-") {
+			if strings.HasPrefix(statName(string(body)), "qemu-system-") {
 				body, err := ioutil.ReadFile(filepath.Join(dir, "cmdline"))
 				if err != nil {
 					continue
 				}
 
-				data := string(body)
-				args := strings.Split(data, "\x00")
-
-				var name string
-				var uuid string
-
-				for i := len(args) - 1; i >= 0; i-- {
-					switch args[i] {
-					case "-name":
-						name = args[i+1]
-					case "-uuid":
-						uuid = args[i+1]
-					}
-
-					if name != "" && uuid != "" {
-						break
-					}
-				}
-
+				name, uuid := cmdlineIDs(string(body))
 				if name != "" && uuid != "" {
 					procs[uuid] = QemuProcess{PID: int(pid), UUID: uuid, VMID: name}
 				}
@@ -199,4 +179,34 @@ func processesIn(proc string) (map[string]QemuProcess, error) {
 	}
 
 	return procs, nil
+}
+
+// statName returns the command name in the text of /proc/<pid>/stat: the
+// text between the first "(" and the next ")". When the text has no "(", the
+// name starts at the start of the text.
+func statName(stat string) string {
+	start := strings.IndexRune(stat, '(') + 1
+	end := strings.IndexRune(stat[start:], ')')
+	return stat[start : start+end]
+}
+
+// cmdlineIDs returns the values of the -name and -uuid options in the text
+// of /proc/<pid>/cmdline, where NUL bytes separate the arguments.
+func cmdlineIDs(cmdline string) (name, uuid string) {
+	args := strings.Split(cmdline, "\x00")
+
+	for i := len(args) - 1; i >= 0; i-- {
+		switch args[i] {
+		case "-name":
+			name = args[i+1]
+		case "-uuid":
+			uuid = args[i+1]
+		}
+
+		if name != "" && uuid != "" {
+			break
+		}
+	}
+
+	return name, uuid
 }
