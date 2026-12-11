@@ -1,0 +1,90 @@
+name: Fuzz
+
+# Runs each native Go fuzz target (scripts/fuzz.bash) for a bounded time, to
+# find inputs that the seed corpora miss. A cache keeps the corpus that the
+# fuzzer builds between runs.
+on:
+  schedule:
+    - cron: "41 6 * * 2"
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: How long to fuzz each target (a Go duration, such as 30s or 5m)
+        required: false
+        default: "2m"
+        type: string
+  # A short run checks a change to this workflow or to the script.
+  pull_request:
+    # closed: only to cancel this PR's runs (see concurrency); jobs skip it
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - .github/workflows/fuzz.yml
+      - scripts/fuzz.bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz Tests
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    # The targets run one after another, each for FUZZTIME.
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libpcap-dev
+
+      - name: Setup Go
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Find the fuzz cache
+        id: fuzz-cache
+        run: echo "dir=$(go env GOCACHE)/fuzz" >> "$GITHUB_OUTPUT"
+
+      # Each run saves a new cache entry, and the next run restores the newest.
+      - name: Restore the fuzz corpus
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.fuzz-cache.outputs.dir }}
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ runner.os }}-
+
+      # A step timeout fails the step, so the upload and the cache save below
+      # still run. A job timeout cancels them.
+      - name: Fuzz
+        timeout-minutes: 100
+        env:
+          FUZZTIME: ${{ github.event_name == 'pull_request' && '10s' || inputs.fuzztime || '2m' }}
+        run: ./scripts/fuzz.bash
+
+      - name: Upload failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: fuzz-failures
+          path: "**/testdata/fuzz/"
+          retention-days: 30
+          # a second attempt of the job replaces the artifact of the first
+          overwrite: true
+
+      # Pull requests do not save the corpus, so they do not fill the cache quota.
+      - name: Save the fuzz corpus
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.fuzz-cache.outputs.dir }}
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
