@@ -11,7 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func TestFilter(t *testing.T) {
@@ -161,13 +162,7 @@ func TestLogAll(t *testing.T) {
 	LogAll(source, DEBUG, "test")
 
 	// wait for the LogAll goroutine to log all three lines
-	deadline := time.Now().Add(5 * time.Second)
-	for strings.Count(out.String(), "\n") < 3 {
-		if time.Now().After(deadline) {
-			t.Fatal("sink got:", out.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	polltest.Until(t, "three lines in the sink", func() bool { return strings.Count(out.String(), "\n") >= 3 })
 
 	sink := bytes.NewBufferString(out.String())
 

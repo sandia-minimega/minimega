@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"go.uber.org/goleak"
 )
 
@@ -188,12 +190,7 @@ func TestDestroyReapsSilentTCPClient(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for deadline := time.Now().Add(5 * time.Second); s.Clients() != 1; {
-		if time.Now().After(deadline) {
-			t.Fatalf("Clients() = %d, want 1", s.Clients())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	polltest.Until(t, "one client", func() bool { return s.Clients() == 1 })
 
 	done := make(chan struct{})
 	go func() {
@@ -290,12 +287,7 @@ func dialGuest(t *testing.T, s *Server, uuid string) (net.Conn, *gob.Encoder, *g
 		t.Fatal(err)
 	}
 
-	for deadline := time.Now().Add(5 * time.Second); s.Clients() != 1; {
-		if time.Now().After(deadline) {
-			t.Fatalf("Clients() = %d, want 1", s.Clients())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	polltest.Until(t, "one client", func() bool { return s.Clients() == 1 })
 
 	return conn, enc, dec
 }
@@ -385,7 +377,7 @@ func TestGuestFileRequestCannotFollowLinkOutOfFilesDir(t *testing.T) {
 	}
 	for link, target := range map[string]string{"link": outside, "filelink": filepath.Join(outside, "secret"), "inlink": "real"} {
 		if err := os.Symlink(target, filepath.Join(base, link)); err != nil {
-			t.Skipf("symlinks unsupported: %v", err)
+			testenv.Skipf(t, "symlinks unsupported: %v", err)
 		}
 	}
 
@@ -476,12 +468,7 @@ func TestGuestMessageWithoutPayloadDropsGuest(t *testing.T) {
 
 			waitClosed(conn)
 
-			for deadline := time.Now().Add(2 * time.Second); s.Clients() != 0; {
-				if time.Now().After(deadline) {
-					t.Fatalf("Clients() = %d, want 0", s.Clients())
-				}
-				time.Sleep(time.Millisecond)
-			}
+			polltest.Until(t, "no clients", func() bool { return s.Clients() == 0 })
 		})
 	}
 }
@@ -738,7 +725,7 @@ func TestInFilesDirRejectsDanglingLinks(t *testing.T) {
 		"inlink":      "real",
 	} {
 		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
-			t.Skipf("symlinks unsupported: %v", err)
+			testenv.Skipf(t, "symlinks unsupported: %v", err)
 		}
 	}
 	root, err := filepath.EvalSymlinks(dir)
@@ -823,7 +810,7 @@ func checkStuckWriteKeepsLockFree(t *testing.T, s *Server, c *client, peer net.C
 	}()
 
 	// the write is stuck when writeMu stays locked
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if c.writeMu.TryLock() {
 			c.writeMu.Unlock()
 			return false
@@ -894,7 +881,7 @@ func TestSendCommandsStuckClientDoesNotHoldCommandLock(t *testing.T) {
 	id := s.NewCommand(&Command{Command: []string{"true"}})
 
 	// NewCommand started a sendCommands. It is stuck on the first write.
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if stuck.writeMu.TryLock() {
 			stuck.writeMu.Unlock()
 			return false
@@ -928,7 +915,7 @@ func TestSendCommandsDeleteDuringWrite(t *testing.T) {
 	s.clients["slow"] = c
 	id := s.NewCommand(&Command{Command: []string{"true"}})
 
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if c.writeMu.TryLock() {
 			c.writeMu.Unlock()
 			return false
@@ -955,7 +942,7 @@ func TestSendCommandsNewCommandWithSameIDDuringWrite(t *testing.T) {
 	s.clients["slow"] = c
 	id := s.NewCommand(&Command{Command: []string{"true"}})
 
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if c.writeMu.TryLock() {
 			c.writeMu.Unlock()
 			return false

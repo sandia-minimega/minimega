@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
 func TestPythonTemplateCCFiltered(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
-		t.Skip("python3 not found")
+		testenv.Skipf(t, "python3 is not installed")
 	}
 
 	dir := t.TempDir()

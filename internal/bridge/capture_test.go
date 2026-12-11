@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/pcap"
@@ -119,19 +120,6 @@ func useFakeSources(t *testing.T, srcs ...*fakeSource) {
 	}
 }
 
-func waitFor(t *testing.T, what string, fn func() bool) {
-	t.Helper()
-
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if fn() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	t.Fatalf("timed out waiting for %v", what)
-}
-
 func readFrames(t *testing.T, path string) [][]byte {
 	t.Helper()
 
@@ -180,7 +168,7 @@ func TestCaptureTapStopFlushes(t *testing.T) {
 		src.ch <- bytes.Repeat([]byte{byte(i)}, 60)
 	}
 
-	waitFor(t, "packets", func() bool {
+	polltest.Until(t, "packets", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.Packets == 10
 	})
@@ -190,7 +178,7 @@ func TestCaptureTapStopFlushes(t *testing.T) {
 		t.Errorf("unexpected info: %+v", info)
 	}
 
-	waitFor(t, "kernel drops", func() bool {
+	polltest.Until(t, "kernel drops", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.KernelDrops == 3
 	})
@@ -243,7 +231,7 @@ func TestCaptureStopBusyTap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitFor(t, "packets", func() bool {
+	polltest.Until(t, "packets", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.Packets > 10
 	})
@@ -332,7 +320,7 @@ func TestCaptureMaxSizeFull(t *testing.T) {
 		src.ch <- make([]byte, 100)
 	}
 
-	waitFor(t, "full", func() bool {
+	polltest.Until(t, "full", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.State == CaptureFull
 	})
@@ -347,7 +335,7 @@ func TestCaptureMaxSizeFull(t *testing.T) {
 	}
 
 	// the path is free again for a new capture
-	waitFor(t, "path release", func() bool {
+	polltest.Until(t, "path release", func() bool {
 		release, err := ClaimCapturePath(path)
 		if err == nil {
 			release()
@@ -374,7 +362,7 @@ func TestCaptureReadErrorFails(t *testing.T) {
 
 	close(src.ch)
 
-	waitFor(t, "failed", func() bool {
+	polltest.Until(t, "failed", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.State == CaptureFailed
 	})
@@ -403,7 +391,7 @@ func TestCaptureTapRemovedFails(t *testing.T) {
 	b.failTapCaptures("tap0")
 	bridgeLock.Unlock()
 
-	waitFor(t, "failed", func() bool {
+	polltest.Until(t, "failed", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.State == CaptureFailed && info.Error == "tap tap0 removed"
 	})
@@ -462,7 +450,7 @@ func TestStopCaptureReleasesLock(t *testing.T) {
 	}()
 
 	// the reader is blocked, so the stop waits; bridgeLock must be free
-	waitFor(t, "capture removed", func() bool {
+	polltest.Until(t, "capture removed", func() bool {
 		if !bridgeLock.TryLock() {
 			return false
 		}
@@ -711,7 +699,7 @@ func TestDestroyStopsCapturesTogether(t *testing.T) {
 	t.Cleanup(unblock)
 
 	// the readers are blocked, so destroy waits; all must be told to stop
-	waitFor(t, "all captures told to stop", func() bool {
+	polltest.Until(t, "all captures told to stop", func() bool {
 		for _, e := range engines {
 			if !e.stopped() {
 				return false
@@ -795,7 +783,7 @@ func TestCapturePcapng(t *testing.T) {
 		src.ch <- make([]byte, 60)
 	}
 
-	waitFor(t, "packets", func() bool {
+	polltest.Until(t, "packets", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.Packets == 3 && info.Format == "pcapng"
 	})
@@ -934,7 +922,7 @@ func TestCaptureMaxSizePcapng(t *testing.T) {
 		src.ch <- make([]byte, 100)
 	}
 
-	waitFor(t, "full", func() bool {
+	polltest.Until(t, "full", func() bool {
 		info, _ := b.CaptureInfo(id)
 		return info.State == CaptureFull
 	})
@@ -983,7 +971,7 @@ func TestDestroyWaitsForStoppingCapture(t *testing.T) {
 		b.StopCapture(id)
 		close(stopped)
 	}()
-	waitFor(t, "stop signaled", e.stopped)
+	polltest.Until(t, "stop signaled", e.stopped)
 
 	destroyed := make(chan error, 1)
 	go func() {

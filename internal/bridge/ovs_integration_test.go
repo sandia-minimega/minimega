@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcap"
@@ -23,12 +24,10 @@ import (
 )
 
 // TestOVSCapture runs captures on a real Open vSwitch bridge. It needs root
-// and a running Open vSwitch, so it runs only with MINIMEGA_OVS_TEST=1. The
+// and a running Open vSwitch, so it runs only with MM_TEST_PRIVILEGED=1. The
 // Test workflow runs it.
 func TestOVSCapture(t *testing.T) {
-	if os.Getenv("MINIMEGA_OVS_TEST") != "1" {
-		t.Skip("set MINIMEGA_OVS_TEST=1 to run with Open vSwitch")
-	}
+	testenv.RequirePrivileged(t, "ovs-vsctl")
 
 	bs := NewBridges("mmtest_br", "mmtest_tap%v", "mmtest_bond%v")
 	t.Cleanup(func() { bs.Destroy() })
