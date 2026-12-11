@@ -47,10 +47,10 @@ jobs:
       # These tests mount real disk images through nbd, so they run as root.
       - name: Run disk image tests
         env:
-          MINIMEGA_TEST_DISK_IMAGES: "1"
+          MM_TEST_PRIVILEGED: "1"
         run: |
           go test -c -race -o disk-image.test ./cmd/minimega
-          sudo --preserve-env=MINIMEGA_TEST_DISK_IMAGES ./disk-image.test -test.run '^TestDiskImage' -test.v
+          sudo --preserve-env=MM_TEST_PRIVILEGED ./disk-image.test -test.run '^TestDiskImage' -test.v
 
       # annotate_only needs no checks: write, so it also works for fork pull requests.
       - name: Report test results
@@ -114,6 +114,6 @@ jobs:
         run: |
           ./scripts/version.bash
           go test -c -race -o "$RUNNER_TEMP/bridge.test" ./internal/bridge
-          sudo MINIMEGA_OVS_TEST=1 "$RUNNER_TEMP/bridge.test" -test.run '^TestOVSCapture$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ovs.log"
+          sudo MM_TEST_PRIVILEGED=1 "$RUNNER_TEMP/bridge.test" -test.run '^TestOVSCapture$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ovs.log"
           # a skipped test, or no test that matches, also exits with 0
           grep -q '^--- PASS: TestOVSCapture ' "$RUNNER_TEMP/ovs.log"

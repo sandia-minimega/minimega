@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"golang.org/x/net/websocket"
 )
 
@@ -77,19 +78,12 @@ func TestConsoleWsHandlerRemoteClose(t *testing.T) {
 	readUntilClose(t, websocket.Handler(consoleWsHandler(tty, cmd.Process.Pid)), "$ ")
 
 	// the handler unregisters the pty once it has stopped the process
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	polltest.Until(t, "the handler to unregister the pty", func() bool {
 		ptyMu.Lock()
 		_, ok := ptys[cmd.Process.Pid]
 		ptyMu.Unlock()
-		if !ok {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("pty still registered after the handler finished")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return !ok
+	})
 }
 
 // If the reaper already closed the pty and reaped the child, the pid may belong

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vnc"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -191,7 +192,7 @@ func TestVNCGetStep(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ns.Player.Stop("vm-0") })
 
-	waitForVNC(t, "playback step", func() bool {
+	waitFor(t, "playback step", func() bool {
 		res, _ := ns.Player.GetStep("vm-0")
 		return res != ""
 	})
@@ -251,7 +252,7 @@ func TestVNCType(t *testing.T) {
 
 	// each typed character is a press and a release
 	const want = "s3crt-pw"
-	waitForVNC(t, "key events", func() bool {
+	waitFor(t, "key events", func() bool {
 		_, n := srv.typed()
 		return n >= 2*len(want)
 	})
@@ -342,7 +343,7 @@ func TestVNCRecordingsStopOnGuestExit(t *testing.T) {
 	if err := ns.Recorder.RecordKB("vm-0", addr, filepath.Join(dir, "2.kb")); err != nil {
 		t.Fatalf("record after the guest exit: %v", err)
 	}
-	waitForVNC(t, "paste stop", func() bool {
+	waitFor(t, "paste stop", func() bool {
 		entries, _ := os.ReadDir(pasteDir)
 		return len(entries) == 0 && len(ns.Player.Info()) == 0
 	})
@@ -508,7 +509,7 @@ func TestVNCRecordingsStopOnLaunchedVMExit(t *testing.T) {
 // A VM that -recover finds also stops its VNC recordings when QEMU exits.
 func TestVNCRecordingsStopOnRecoveredVMExit(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("recovery reads /proc")
+		testenv.Skipf(t, "recovery reads /proc")
 	}
 
 	originalBase := *f_base
@@ -577,17 +578,5 @@ func TestVNCRecordingsStopOnRecoveredVMExit(t *testing.T) {
 
 	if info := ns.Recorder.Info(); len(info) != 0 {
 		t.Fatalf("recordings after the guest exit: %q", info)
-	}
-}
-
-func waitForVNC(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-
-	deadline := time.Now().Add(10 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %v", what)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }

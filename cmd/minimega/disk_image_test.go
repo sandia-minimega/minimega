@@ -13,27 +13,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-)
 
-// diskImageTestEnv enables tests that mount real images via nbd (needs root).
-const diskImageTestEnv = "MINIMEGA_TEST_DISK_IMAGES"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+)
 
 func requireDiskImageTests(t *testing.T) {
 	t.Helper()
-
-	if os.Getenv(diskImageTestEnv) == "" {
-		t.Skipf("set %s=1 to run tests that mount disk images (needs root and nbd)", diskImageTestEnv)
-	}
-
-	if os.Geteuid() != 0 {
-		t.Fatal("disk image tests must run as root")
-	}
-
-	for _, tool := range []string{"qemu-img", "qemu-nbd", "sfdisk", "mkfs.ext4", "mount", "blockdev"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Fatalf("disk image tests need %s: %v", tool, err)
-		}
-	}
+	testenv.RequirePrivileged(t, "qemu-img", "qemu-nbd", "sfdisk", "mkfs.ext4", "mount", "blockdev")
 }
 
 func run(t *testing.T, args ...string) {
