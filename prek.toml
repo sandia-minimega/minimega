@@ -137,6 +137,59 @@ exclude = '^doc/content/(presentations|releases|training/miniclass)/'
 priority = "lint"
 
 
+# Agent skills: the Agent Skills specification (https://agentskills.io):
+# directory layout, frontmatter, size limits, and the links between the files
+# of a skill
+[[repos]]
+repo = "https://github.com/agent-ecosystem/skill-validator"
+rev = "v1.8.0"
+
+[[repos.hooks]]
+id = "skill-validator"
+# skill-validator needs a later Go than this project builds with
+language_version = "1.25.5"
+# Only the structure checks: the other groups fetch each external link and
+# print analysis metrics. check-agent-docs checks the names of the articles.
+args = ["check", "--strict", "--only", "structure", "skills/"]
+files = '^skills/'
+priority = "lint"
+
+
+# Agent instruction files (AGENTS.md and SKILL.md): agnix.
+# agnix follows the agent tools and releases often, so it is the exception to
+# the cooldown in [update]. prek has no cooldown setting for one repository,
+# so update this hook by itself:
+#   prek update --repo https://github.com/agent-sh/agnix --cooldown-days 0
+# A plain `prek update` leaves the rev alone, because it never moves a rev back.
+[[repos]]
+repo = "https://github.com/agent-sh/agnix"
+rev = "v0.63.0"
+
+[[repos.hooks]]
+id = "agnix"
+# Without `--strict`, the default argument of the hook: a new agnix release
+# can add rules, so only an error fails. `verbose` shows the warnings.
+args = []
+verbose = true
+priority = "lint"
+
+
+# The skill names articles of the published documentation, because an
+# installed skill cannot read this repository: each article must exist in
+# doc/content. The AGENTS.md files must fit in what an agent reads.
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "check-agent-docs"
+name = "skill links to the articles, AGENTS.md size, and the plugin skill list"
+entry = "python3 scripts/check-agent-docs.py"
+language = "system"
+pass_filenames = false
+files = '^(skills/.*\.md|doc/content/.*\.md|(.*/)?AGENTS\.md|\.claude-plugin/.*|scripts/(check-agent-docs|test_check_agent_docs)\.py)$'
+priority = "lint"
+
+
 # Shell: ShellCheck (checks shell scripts for common issues)
 # Unfortunately, ShellCheck's standard pre-commit hook calls into Docker,
 #   which doesn't work well in CI, since the CI runs in a container.
@@ -201,11 +254,15 @@ stages = ["commit-msg"]
 args = [
   "feat",
   "fix",
+  "perf",
   "docs",
   "style",
   "refactor",
   "test",
-  "chore"
+  "build",
+  "ci",
+  "chore",
+  "revert"
 ]
 priority = "format"
 

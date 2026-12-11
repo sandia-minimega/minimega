@@ -50,16 +50,22 @@ This project uses maintainer-managed releases through GitHub Actions.
 
    Any maintainer may manually run the GitHub Actions workflow:
 
-   [Create Release workflow](https://github.com/sandia-minimega/minimega/actions/workflows/release.yml)
+   [Create Draft Release workflow](https://github.com/sandia-minimega/minimega/actions/workflows/release.yml)
 
    Use the **Run workflow** button on `master`.
    The workflow stops if a CI workflow did not pass on the `master` commit, or if a CI workflow is still running.
    It also stops if a tag for the version in `VERSION` exists.
+   It builds the packages and attaches them to a draft release. A draft has no tag.
 
-6. Verify the release.
+6. Publish the draft release.
 
-   After the workflow completes, confirm that:
-   - The GitHub release was created.
+   Check the notes and the files of the draft on the Releases page, then publish it.
+   Publishing creates the tag, on the commit that the workflow ran on, and starts the workflow that uploads the Python package.
+
+7. Verify the release.
+
+   After you publish the draft, confirm that:
+   - The GitHub release and its tag exist.
    - Release artifacts were generated as expected.
    - Any downstream publishing, such as the Python package release, completed successfully.
 

@@ -1,0 +1,20 @@
+{
+  "name": "minimega",
+  "owner": {
+    "name": "Sandia National Laboratories"
+  },
+  "metadata": {
+    "description": "Agent skill for minimega, the tool that launches and manages virtual machines on one host or a cluster"
+  },
+  "plugins": [
+    {
+      "name": "minimega",
+      "source": "./skills",
+      "description": "Skill for minimega: start and operate minimega, launch VMs and containers, and debug networks, files, and command and control",
+      "strict": false,
+      "skills": [
+        "./minimega"
+      ]
+    }
+  ]
+}
