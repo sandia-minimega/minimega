@@ -2,6 +2,8 @@ module github.com/sandia-minimega/minimega/v2
 
 go 1.24.0
 
+toolchain go1.24.13
+
 require (
 	github.com/Harvey-OS/ninep v0.0.0-20200724082702-d30a6d4f9789
 	github.com/anthonynsimon/bild v0.14.0
