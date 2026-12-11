@@ -1,0 +1,340 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package recovery
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
+)
+
+// newRoot returns a temporary minimega base folder with its links resolved, so
+// that a VMID (a path relative to the root) is right where the temp folder is
+// a link.
+func newRoot(t *testing.T) string {
+	t.Helper()
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return root
+}
+
+// ptr returns a pointer to s, for the state argument of addVM.
+func ptr(s string) *string {
+	return &s
+}
+
+// addVM makes the folder of VM vmid under root, writes its state file when
+// state is not nil, and links <root>/namespaces/<ns>/<uuid> to the folder.
+func addVM(t *testing.T, root, ns, uuid, vmid string, state *string) {
+	t.Helper()
+
+	dir := filepath.Join(root, vmid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if state != nil {
+		if err := os.WriteFile(filepath.Join(dir, "state"), []byte(*state), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	nsDir := filepath.Join(root, "namespaces", ns)
+	if err := os.MkdirAll(nsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(dir, filepath.Join(nsDir, uuid)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeProc writes files, keyed by their paths relative to a new folder, sets
+// procDir to that folder until the end of the test, and returns the folder.
+func fakeProc(t *testing.T, files map[string]string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+
+	for rel, body := range files {
+		path := filepath.Join(dir, rel)
+
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	old := procDir
+	procDir = dir
+
+	t.Cleanup(func() { procDir = old })
+
+	return dir
+}
+
+// qemuStat returns the text of /proc/<pid>/stat for a QEMU process, with the
+// command name truncated by the kernel.
+func qemuStat(pid int) string {
+	return fmt.Sprintf("%d (qemu-system-x86) S 1 %d %d 0 -1 4194560", pid, pid, pid)
+}
+
+// cmdline returns the text of /proc/<pid>/cmdline for args, as the kernel
+// writes it: each argument ends with a NUL byte.
+func cmdline(args ...string) string {
+	return strings.Join(args, "\x00") + "\x00"
+}
+
+// lockedBuffer is a bytes.Buffer that a logger can write while a test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+// captureLog collects the minilog messages at WARN and above until the end of
+// the test.
+func captureLog(t *testing.T) *lockedBuffer {
+	t.Helper()
+
+	b := &lockedBuffer{}
+	log.AddLogger(t.Name(), b, log.WARN, false)
+
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	return b
+}
+
+func TestRecoverVMsErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(t *testing.T) string
+		want      map[string][]MinimegaQemuKVM
+		errText   string
+		errPrefix string
+		errIs     error
+		wantLog   string
+	}{
+		{
+			name: "no namespaces folder",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				fakeProc(t, nil)
+				procDir = filepath.Join(root, "no-proc")
+
+				return root
+			},
+		},
+		{
+			name: "empty namespaces folder",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				if err := os.Mkdir(filepath.Join(root, "namespaces"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				fakeProc(t, map[string]string{})
+
+				return root
+			},
+			want: map[string][]MinimegaQemuKVM{},
+		},
+		{
+			name: "namespaces cannot be read",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := filepath.Join(newRoot(t), "file")
+				if err := os.WriteFile(root, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				fakeProc(t, nil)
+
+				return root
+			},
+			errPrefix: "inspecting minimega namespaces:",
+		},
+		{
+			name: "proc error",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				if err := os.Mkdir(filepath.Join(root, "namespaces"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				fakeProc(t, nil)
+				procDir = filepath.Join(root, "no-proc")
+
+				return root
+			},
+			errPrefix: "discovering QEMU processes:",
+			errIs:     fs.ErrNotExist,
+		},
+		{
+			name: "VMID mismatch",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				addVM(t, root, "a", "u-run", "1", ptr("RUNNING"))
+				fakeProc(t, map[string]string{
+					"100/stat":    qemuStat(100),
+					"100/cmdline": cmdline("qemu-system-x86_64", "-name", "9", "-uuid", "u-run"),
+				})
+
+				return root
+			},
+			errText: "recovering vms: unknown mismatch between vm with UUID u-run and ID 9",
+		},
+		{
+			name: "state read error",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				addVM(t, root, "a", "u-run", "1", nil)
+				if err := os.Mkdir(filepath.Join(root, "1", "state"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				fakeProc(t, nil)
+
+				return root
+			},
+			errPrefix: "recovering vms: reading state file for vm 1:",
+			errIs:     syscall.EISDIR,
+		},
+		{
+			// Bug R1: a regular file directly under namespaces/ panicked.
+			name: "file directly under namespaces",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				addVM(t, root, "a", "u-run", "1", ptr("RUNNING"))
+				if err := os.WriteFile(filepath.Join(root, "namespaces", "stray"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				fakeProc(t, map[string]string{
+					"100/stat":    qemuStat(100),
+					"100/cmdline": cmdline("qemu-system-x86_64", "-name", "1", "-uuid", "u-run"),
+				})
+
+				return root
+			},
+			want: map[string][]MinimegaQemuKVM{
+				"a": {{
+					QemuProcess: QemuProcess{PID: 100, UUID: "u-run", VMID: "1"},
+					Namespace:   "a",
+					State:       "RUNNING",
+				}},
+			},
+			wantLog: "stray in namespaces is not in a namespace folder -- skipping",
+		},
+		{
+			// Bug R1: a link directly under namespaces/ panicked.
+			name: "link directly under namespaces",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				if err := os.MkdirAll(filepath.Join(root, "1"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.Mkdir(filepath.Join(root, "namespaces"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.Symlink(filepath.Join(root, "1"), filepath.Join(root, "namespaces", "u-x")); err != nil {
+					t.Fatal(err)
+				}
+
+				fakeProc(t, nil)
+
+				return root
+			},
+			want: map[string][]MinimegaQemuKVM{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			root := tt.setup(t)
+
+			got, err := RecoverVMs(root)
+
+			if tt.errText == "" && tt.errPrefix == "" {
+				if err != nil {
+					t.Fatalf("RecoverVMs() error = %v, want nil", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatalf("RecoverVMs() error = nil, want an error")
+				}
+
+				if tt.errText != "" && err.Error() != tt.errText {
+					t.Errorf("RecoverVMs() error = %q, want %q", err, tt.errText)
+				}
+
+				if !strings.HasPrefix(err.Error(), tt.errPrefix) {
+					t.Errorf("RecoverVMs() error = %q, want the prefix %q", err, tt.errPrefix)
+				}
+
+				if tt.errIs != nil && !errors.Is(err, tt.errIs) {
+					t.Errorf("RecoverVMs() error = %v, want errors.Is %v", err, tt.errIs)
+				}
+			}
+
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("RecoverVMs() mismatch (-want +got):\n%s", diff)
+			}
+
+			if tt.wantLog != "" && !strings.Contains(logs.String(), tt.wantLog) {
+				t.Errorf("log = %q, want it to contain %q", logs.String(), tt.wantLog)
+			}
+		})
+	}
+}
