@@ -161,6 +161,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 
 	go func() {
 		defer rw.Close()
+		defer wr.Close()
 		defer mm.Close()
 		for {
 			scanner := bufio.NewScanner(wr)

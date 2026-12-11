@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -161,6 +162,43 @@ func pipeServer(script func(enc *json.Encoder) bool) func(*fakeServer, net.Conn,
 			fs.recordLine(s)
 		}
 	}
+}
+
+// openPipes returns the pipe inodes that the fds of this process point to, as
+// /proc/self/fd shows them. An fd that closes during the scan is skipped.
+func openPipes(t *testing.T) map[string]bool {
+	t.Helper()
+
+	const fdDir = "/proc/self/fd"
+
+	ents, err := os.ReadDir(fdDir)
+	if err != nil {
+		t.Fatalf("read %v: %v", fdDir, err)
+	}
+
+	pipes := map[string]bool{}
+	for _, e := range ents {
+		target, err := os.Readlink(filepath.Join(fdDir, e.Name()))
+		if err == nil && strings.HasPrefix(target, "pipe:") {
+			pipes[target] = true
+		}
+	}
+
+	return pipes
+}
+
+// newPipes returns each pipe inode in openPipes that is not in before.
+func newPipes(t *testing.T, before map[string]bool) []string {
+	t.Helper()
+
+	var added []string
+	for p := range openPipes(t) {
+		if !before[p] {
+			added = append(added, p)
+		}
+	}
+
+	return added
 }
 
 // fileClosed reports whether the *os.File behind r is closed. Goroutine 1 of

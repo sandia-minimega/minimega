@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"testing"
@@ -182,6 +183,34 @@ func TestPipeWriteError(t *testing.T) {
 	err := mm.Error()
 	if !strings.HasPrefix(err.Error(), "write: ") || !strings.Contains(err.Error(), "broken pipe") {
 		t.Errorf("Error() = %q, want a write error with broken pipe", err)
+	}
+
+	checkPipeRequest(t, fs)
+}
+
+// Bug: Pipe never closed wr, the read end of the pipe behind ww (fd leak).
+func TestPipeClosesItsFiles(t *testing.T) {
+	// A GC would close the leaked file through its finalizer and hide the leak.
+	gcPercent := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(gcPercent) })
+
+	fs := newFakeServer(t, pipeServer(nil))
+	mm := dial(t, fs)
+	before := openPipes(t)
+
+	rr, ww := mm.Pipe(testPipe)
+
+	if err := ww.Close(); err != nil {
+		t.Fatalf("close the write end: %v", err)
+	}
+
+	polltest.Until(t, "the pipe reader to stop", func() bool { return fileClosed(rr) })
+	polltest.Until(t, "Pipe to close its pipe fds", func() bool {
+		return len(newPipes(t, before)) == 0
+	})
+
+	if err := mm.Error(); err != nil {
+		t.Errorf("Error() = %v, want nil", err)
 	}
 
 	checkPipeRequest(t, fs)
