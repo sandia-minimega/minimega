@@ -52,6 +52,19 @@ jobs:
           go test -c -race -o disk-image.test ./cmd/minimega
           sudo --preserve-env=MINIMEGA_TEST_DISK_IMAGES ./disk-image.test -test.run '^TestDiskImage' -test.v
 
+      # These tests make cgroups, load eBPF programs, set capabilities, and start
+      # a container shim, so they run as root. They skip in "Run tests".
+      - name: Run cgroup and container tests
+        shell: bash
+        run: |
+          go test -c -race -o "$RUNNER_TEMP/container.test" ./cmd/minimega
+          sudo "$RUNNER_TEMP/container.test" -test.count=1 -test.v \
+            -test.run '^(TestContainerLaunchCgroupError|TestContainerLaunchShimExit|TestContainerSetCapabilities|TestCgroupInitUnifiedDelegated|TestCgroupDeviceProgramLoad|TestCgroupDeviceProgramLoadSignal|TestCgroupUnified)$' |
+            tee "$RUNNER_TEMP/container.log"
+          # a skipped test, or no test that matches, also exits with 0
+          if grep -E '^ *--- SKIP' "$RUNNER_TEMP/container.log"; then exit 1; fi
+          grep -q '^--- PASS: TestCgroupUnified ' "$RUNNER_TEMP/container.log"
+
       # annotate_only needs no checks: write, so it also works for fork pull requests.
       - name: Report test results
         if: ${{ !cancelled() && hashFiles('junit.xml') != '' }}
