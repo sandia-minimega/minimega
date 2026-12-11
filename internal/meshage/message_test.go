@@ -198,6 +198,17 @@ func TestRelayDoesNotWaitOnOtherHops(t *testing.T) {
 	healthy := addTestClient(t, n, "c", true)
 	stuck := addTestClient(t, n, "d", false)
 
+	// end the send to d, which waits for the ACK that d never sends
+	t.Cleanup(func() {
+		n.clientLock.Lock()
+		d := n.clients["d"]
+		n.clientLock.Unlock()
+
+		if d != nil {
+			d.ack <- 0
+		}
+	})
+
 	n.messagePump <- &Message{Recipients: []string{"d"}, Source: "a", Command: MESSAGE, Body: -1}
 	for i := 0; i < 100; i++ {
 		n.messagePump <- &Message{Recipients: []string{"c"}, Source: "a", Command: MESSAGE, Body: i}
