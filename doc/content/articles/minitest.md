@@ -25,7 +25,7 @@ output by default.
 
 A test case consists of two files: one containing the commands to run and the
 other containing the expected output. minitests looks in a directory for tests
-(by default `/tests/` in the current directory). Test cases are files without a
+(by default `tests/` in the current directory). Test cases are files without a
 `.want` or `.got` extension. As mentioned above, the `.want` files contain the
 expected output from executing a test. For convenience, minitest records the
 output from the most recent execution of a test in `.got`. When developing a
@@ -110,5 +110,5 @@ allocated. For example, if a test included the full output from `vm info` it
 would be very unlikely to be useful because of the dynamically allocated fields
 such as tap names and the UUID, which may change on each run. For this reason,
 tests should be very specific -- take advantage of `.filter` and `.columns` to
-limit the output to just the fields of interest. See `tests/tap_lifecycle` and
+limit the output to just the fields of interest. See `tests/taps_lifecycle` and
 `tests/vm_lifecycle` for examples of this.
