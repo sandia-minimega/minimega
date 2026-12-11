@@ -6,7 +6,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -266,20 +265,6 @@ type KvmVM struct {
 
 	// onExit, if set, receives the VM name when QEMU exits.
 	onExit *exitHook
-}
-
-type BlockDevice struct {
-	Device   string `json:"device"`
-	Inserted *struct {
-		File string `json:"file"`
-	} `json:"inserted"`
-}
-
-type BlockDeviceJobs struct {
-	Device string `json:"device"`
-	Status int    `json:"io-status"`
-	Length int    `json:"len"`
-	Offset int    `json:"offset"`
 }
 
 // Ensure that KvmVM implements the VM interface
@@ -674,42 +659,25 @@ func (vm *KvmVM) Save(filename string) error {
 		return err
 	}
 
-	rString, err := json.Marshal(r)
-	var v []BlockDevice
-	json.Unmarshal(rString, &v)
-
-	// find the device name
-	var device []string
-	for _, dev := range v {
-		if dev.Inserted != nil {
-			if strings.Contains(dev.Inserted.File, fp) {
-				device = append(device, dev.Device)
-			}
-		}
+	devices, err := saveDevices(r, fp)
+	if err != nil {
+		return err
 	}
 
-	for d, devi := range device {
+	for d, dev := range devices {
 		name := filename
 		if d > 0 {
 			// Appending drive number if there are multiple drives.
 			name = fmt.Sprintf("%s.%d", filename, d)
 		}
-		log.Info("Saving disk %s to %s", devi, name)
+		log.Info("Saving disk %s to %s", dev.Device, name)
 
-		if err := vm.q.SaveDisk(name, devi); err != nil {
+		if err := saveDisk(&vm.q, dev, name); err != nil {
 			return err
-		}
-
-		// wait for drive-backup to finish
-		for {
-			if r, _ := vm.q.QueryBlockJobs(); len(r) == 0 {
-				break
-			}
-			time.Sleep(time.Second * 1)
 		}
 	}
 
-	return err
+	return nil
 }
 
 func (vm *KvmVM) Migrate(filename string) error {
