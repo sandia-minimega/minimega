@@ -139,3 +139,40 @@ func tcpAndUDP(t *testing.T) (*net.TCPListener, *net.UDPConn) {
 
 	return nil, nil
 }
+
+// Bug F3: SetDegree writes n.degree with no lock while other goroutines read it.
+func TestSetDegreeRaces(t *testing.T) {
+	quiet(t)
+
+	t.Run("GetDegree", func(t *testing.T) {
+		n := testNode(t, "a")
+
+		// The read takes no lock and logs nothing after the writer starts, and
+		// the writer does no sync before its write: no order exists.
+		done := make(chan struct{})
+		go func() {
+			n.SetDegree(0)
+			close(done)
+		}()
+		n.GetDegree()
+		<-done
+	})
+
+	t.Run("newConnection", func(t *testing.T) {
+		n := testNode(t, "a")
+
+		// degreeLock keeps the checkDegree of SetDegree away from clientLock
+		// until after the read of newConnection.
+		n.degreeLock.Lock()
+		done := make(chan struct{})
+		go func() {
+			n.SetDegree(0)
+			close(done)
+		}()
+		p1, p2 := net.Pipe()
+		p2.Close()
+		n.newConnection(p1)
+		<-done
+		n.degreeLock.Unlock()
+	})
+}

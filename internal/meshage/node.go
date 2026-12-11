@@ -143,12 +143,17 @@ func (n *Node) Dial(addr string) error {
 // SetDegree sets the degree for the current node. If the degree increases beyond
 // the current number of connected clients, it will begin broadcasting for connections.
 func (n *Node) SetDegree(degree uint) {
+	n.clientLock.Lock()
 	n.degree = degree
+	n.clientLock.Unlock()
 	go n.checkDegree()
 }
 
 // GetDegree returns the current degree for the node.
 func (n *Node) GetDegree() uint {
+	n.clientLock.Lock()
+	defer n.clientLock.Unlock()
+
 	return n.degree
 }
 
@@ -158,6 +163,14 @@ func (n *Node) numClients() uint {
 	defer n.clientLock.Unlock()
 
 	return uint(len(n.clients))
+}
+
+// needsClients reports whether the node has fewer clients than its degree.
+func (n *Node) needsClients() bool {
+	n.clientLock.Lock()
+	defer n.clientLock.Unlock()
+
+	return uint(len(n.clients)) < n.degree
 }
 
 // intn returns n.rand.Intn(k). broadcastListener and checkDegree draw from
@@ -234,7 +247,7 @@ func (n *Node) newConnection(conn net.Conn) {
 
 	// are we soliciting connections?
 	var solicited bool
-	if n.numClients() < n.degree {
+	if n.needsClients() {
 		solicited = true
 	} else {
 		solicited = false
@@ -383,7 +396,7 @@ func (n *Node) checkDegree() {
 	defer n.degreeLock.Unlock()
 
 	var backoff uint = 1
-	for n.numClients() < n.degree {
+	for n.needsClients() {
 		log.Debugln("soliciting connections")
 		addr := net.UDPAddr{
 			IP:   n.broadcastIP,
