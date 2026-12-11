@@ -5,6 +5,7 @@
 package miniclient
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // fakeServer serves the miniclient protocol on <dir>/minimega, as the command
@@ -169,4 +171,173 @@ func fileClosed(r io.Reader) bool {
 	_, err := r.(*os.File).Read(nil)
 
 	return errors.Is(err, os.ErrClosed)
+}
+
+func echoReply(cmd string) Response {
+	return Response{Resp: minicli.Responses{{Host: "h", Response: cmd}}, Rendered: "ran: " + cmd}
+}
+
+var moreReplies = []Response{
+	{Resp: minicli.Responses{{Host: "h1", Response: "one"}}, Rendered: "one", More: true},
+	{Resp: minicli.Responses{{Host: "h2", Response: "two"}}, Rendered: "two"},
+}
+
+var statusReplies = []Response{
+	{Rendered: "working", Status: true},
+	{Resp: minicli.Responses{{Host: "h", Response: "done"}}, Rendered: "done"},
+}
+
+var errorReply = Response{Resp: minicli.Responses{{Host: "h", Error: "boom"}}}
+
+// serveCommands is the scripted command server. It records each Request and
+// replies by the command or suggest text: "die" hangs up, "garbage" gets a
+// reply that does not decode, "more", "status", and "error" get their
+// package values, a suggest request gets two suggestions, and any other
+// command gets echoReply.
+func serveCommands(fs *fakeServer, c net.Conn, enc *json.Encoder, dec *json.Decoder) {
+	for {
+		var req Request
+		if dec.Decode(&req) != nil {
+			return
+		}
+
+		fs.record(req)
+
+		var replies []Response
+
+		switch {
+		case req.Command == "die" || req.Suggest == "die":
+			return
+		case req.Command == "garbage" || req.Suggest == "garbage":
+			if _, err := io.WriteString(c, `{"Resp": 5}`+"\n"); err != nil {
+				return
+			}
+
+			continue
+		case req.Suggest != "":
+			replies = []Response{{Suggest: []string{req.Suggest + "1", req.Suggest + "2"}}}
+		case req.Command == "more":
+			replies = moreReplies
+		case req.Command == "status":
+			replies = statusReplies
+		case req.Command == "error":
+			replies = []Response{errorReply}
+		default:
+			replies = []Response{echoReply(req.Command)}
+		}
+
+		for _, r := range replies {
+			if enc.Encode(r) != nil {
+				return
+			}
+		}
+	}
+}
+
+// captureOutput runs fn with os.Stdout and os.Stderr on pipes and returns what
+// fn wrote to each. A reader goroutine drains each pipe while fn runs, and a
+// defer restores both variables and closes the write ends, also when fn fails
+// the test.
+func captureOutput(t *testing.T, fn func()) (stdout, stderr string) {
+	t.Helper()
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outR.Close()
+		outW.Close()
+		t.Fatalf("pipe: %v", err)
+	}
+
+	var (
+		wg             sync.WaitGroup
+		outBuf, errBuf bytes.Buffer
+	)
+
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+
+		_, _ = io.Copy(&outBuf, outR)
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		_, _ = io.Copy(&errBuf, errR)
+	}()
+
+	defer func() {
+		wg.Wait()
+		outR.Close()
+		errR.Close()
+
+		stdout, stderr = outBuf.String(), errBuf.String()
+	}()
+
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outW, errW
+
+	defer func() {
+		os.Stdout, os.Stderr = oldOut, oldErr
+		outW.Close()
+		errW.Close()
+	}()
+
+	fn()
+
+	return "", ""
+}
+
+// withStdin makes os.Stdin the read end of a pipe that holds input and then
+// EOF, until the test ends.
+func withStdin(t *testing.T, input string) {
+	t.Helper()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+
+	_, err = io.WriteString(w, input)
+	w.Close()
+
+	if err != nil {
+		r.Close()
+		t.Fatalf("write stdin: %v", err)
+	}
+
+	old := os.Stdin
+	os.Stdin = r
+
+	t.Cleanup(func() {
+		os.Stdin = old
+		r.Close()
+	})
+}
+
+// pageRecorder is a minipager.Pager that records each page under a mutex.
+type pageRecorder struct {
+	mu    sync.Mutex
+	pages []string
+}
+
+func (p *pageRecorder) Page(output string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.pages = append(p.pages, output)
+}
+
+// got returns a copy of the recorded pages.
+func (p *pageRecorder) got() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]string(nil), p.pages...)
 }
