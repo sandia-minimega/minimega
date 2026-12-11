@@ -226,3 +226,36 @@ func TestDotWhileNetworkUpdates(t *testing.T) {
 	n.Dot()
 	<-done
 }
+
+// Bug F6: the handler of an old connection deletes the newer client of the same name.
+func TestOldHandlerKeepsNewerClient(t *testing.T) {
+	quiet(t)
+
+	n := testNode(t, "a")
+	p1, q1 := net.Pipe()
+	defer q1.Close()
+	addClient(n, "b", p1)
+	done := serve(n, "b")
+
+	enc, dec := gob.NewEncoder(q1), gob.NewDecoder(q1)
+	var msa Message
+	if err := dec.Decode(&msa); err != nil {
+		t.Fatalf("decode the start MSA: %v", err)
+	}
+	if err := enc.Encode(Message{Command: ACK, ID: msa.ID}); err != nil {
+		t.Fatalf("encode the ACK: %v", err)
+	}
+
+	c2 := addClient(n, "b", &scriptConn{})
+	defer removeClient(n, "b")
+
+	q1.Close()
+	polltest.Within(t, "the old handler to return", func() { <-done })
+
+	n.clientLock.Lock()
+	got := n.clients["b"]
+	n.clientLock.Unlock()
+	if got != c2 {
+		t.Errorf("clients[b] = %p, want the newer client %p", got, c2)
+	}
+}
