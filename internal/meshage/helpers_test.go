@@ -27,8 +27,17 @@ import (
 func waitGoroutines(tb testing.TB) {
 	tb.Helper()
 
+	var err error
+	defer func() {
+		if err != nil {
+			tb.Logf("goroutines left: %v", err)
+		}
+	}()
+
 	polltest.UntilWithin(tb, "the goroutines of the test to end", 15*time.Second, func() bool {
-		return goleak.Find(leakOptions()...) == nil
+		err = goleak.Find(leakOptions()...)
+
+		return err == nil
 	})
 }
 
@@ -302,10 +311,12 @@ func settleMesh(t *testing.T, nodes ...*Node) {
 	}
 
 	for _, n := range nodes {
-		polltest.Until(t, n.name+" to learn the client lists", func() bool {
+		var seen string
+		learned := func() bool {
 			n.meshLock.Lock()
 			defer n.meshLock.Unlock()
 
+			seen = fmt.Sprint(n.network)
 			for x, w := range want {
 				if !slices.Equal(n.network[x], w) {
 					return false
@@ -313,7 +324,16 @@ func settleMesh(t *testing.T, nodes ...*Node) {
 			}
 
 			return true
-		})
+		}
+		func() {
+			defer func() {
+				if t.Failed() {
+					t.Logf("%v knows %v, want %v", n.name, seen, want)
+				}
+			}()
+
+			polltest.Until(t, n.name+" to learn the client lists", learned)
+		}()
 	}
 
 	for _, n := range nodes {
