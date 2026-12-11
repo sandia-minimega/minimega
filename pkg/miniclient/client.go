@@ -331,6 +331,9 @@ func (mm *Conn) Attach(namespace string) {
 			continue
 		} else if err == io.EOF {
 			break
+		} else if err != nil {
+			log.Errorln(err)
+			break
 		}
 
 		line = strings.TrimSpace(line)
