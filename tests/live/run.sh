@@ -33,6 +33,11 @@
 #   LIVE_KEEP=1           leave the experiment and container running
 #   LIVE_FORCE=1          replace an existing container and delete a non-empty
 #                         base directory
+#   LIVE_COVERDIR         host directory for the coverage counters of minimega
+#                         and miniweb in an image built with COVERAGE=1 (the
+#                         container gets it as GOCOVERDIR); absolute, empty or
+#                         missing, and outside LIVE_MM_BASE, which this script
+#                         deletes
 #   LIVE_GUEST_DIR        directory with a prebuilt live.kernel and live.initrd
 #                         to use instead of building them in the image (e.g.
 #                         x86 guests on an arm64 host)
@@ -88,6 +93,25 @@ case "${MM_BASE}" in
         || die "refusing LIVE_MM_BASE=${MM_BASE}: too close to a system or home directory"
     ;;
 esac
+
+COVERDIR="${LIVE_COVERDIR:-}"
+COVER_ARGS=()
+if [[ -n "${COVERDIR}" ]]; then
+    case "${COVERDIR}" in
+    *//* | */ | */.. | */../* | */. | */./* | *:* | *,*) die "LIVE_COVERDIR must be a normalized path without ':' or ',', got '${COVERDIR}'" ;;
+    /*) ;;
+    *) die "LIVE_COVERDIR must be an absolute path, got '${COVERDIR}'" ;;
+    esac
+    # compare the physical paths: a symlink can put COVERDIR inside MM_BASE
+    cover_real="$(realpath -m -- "${COVERDIR}")" || die "unable to resolve LIVE_COVERDIR ${COVERDIR}"
+    base_real="$(realpath -m -- "${MM_BASE}")" || die "unable to resolve LIVE_MM_BASE ${MM_BASE}"
+    case "${cover_real}/" in
+    "${base_real}/"*) die "LIVE_COVERDIR must be outside LIVE_MM_BASE (${MM_BASE}), which this script deletes" ;;
+    esac
+    [[ -z "$(ls -A "${COVERDIR}" 2>/dev/null)" ]] || die "LIVE_COVERDIR ${COVERDIR} is not empty"
+    mkdir -p "${COVERDIR}" || die "unable to create ${COVERDIR}"
+    COVER_ARGS=(-v "${COVERDIR}:${COVERDIR}" -e GOCOVERDIR="${COVERDIR}")
+fi
 
 if docker inspect "${CONTAINER}" >/dev/null 2>&1 || [[ -S "${MM_BASE}/minimega" ]]; then
     [[ "${LIVE_FORCE:-0}" == "1" ]] || die "container ${CONTAINER} or ${MM_BASE}/minimega exists; set LIVE_FORCE=1 to replace it"
@@ -181,13 +205,27 @@ fi
 
 # --- start minimega ----------------------------------------------------------
 
+# docker stop sends SIGTERM to start-minimega.sh, which stops minimega and then
+# miniweb and waits for each; a coverage build writes its counters as it exits.
+# The teardown took 1 s after a passed run (the "stopped" line below
+# logs it). The timeout leaves room for a failed run that still has VMs.
+STOP_TIMEOUT=60
+
 cleanup() {
     if [[ "${LIVE_KEEP:-0}" == "1" ]]; then
         log "LIVE_KEEP=1: leaving ${CONTAINER} running"
         return
     fi
+    if docker inspect "${CONTAINER}" >/dev/null 2>&1; then
+        stop_start=$(date +%s)
+        docker stop -t "${STOP_TIMEOUT}" "${CONTAINER}" >/dev/null 2>&1 || true
+        log "stopped ${CONTAINER} in $(( $(date +%s) - stop_start ))s"
+    fi
     docker logs "${CONTAINER}" > "${ARTIFACTS}/logs/container.log" 2>&1 || true
     docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+    if [[ -n "${COVERDIR}" ]]; then
+        log "coverage counters: $(ls "${COVERDIR}" | wc -l) files in ${COVERDIR}"
+    fi
     # this run created MM_BASE and the artifacts are copied out of it; remove
     # it so the stale socket does not block the next run
     rm -rf "${MM_BASE}"
@@ -214,6 +252,7 @@ docker run -d \
     -e MM_LOGFILE=/var/log/minimega/minimega.log \
     -e MM_LOGLEVEL="${LIVE_LOGLEVEL:-info}" \
     -e MM_APPEND="-hashfiles" \
+    ${COVER_ARGS[@]+"${COVER_ARGS[@]}"} \
     --health-cmd "mm version" \
     "${IMAGE}" >/dev/null || die "unable to start container"
 

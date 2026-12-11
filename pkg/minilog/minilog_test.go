@@ -11,13 +11,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func TestFilter(t *testing.T) {
 	sink1 := new(bytes.Buffer)
 
 	AddLogger("sink1Level", sink1, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink1Level") })
 
 	testString := "test 123"
 	testString2 := "test 456"
@@ -56,7 +58,9 @@ func TestMultilog(t *testing.T) {
 	sink2 := new(bytes.Buffer)
 
 	AddLogger("sink1", sink1, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink1") })
 	AddLogger("sink2", sink2, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink2") })
 
 	testString := "test 123"
 
@@ -79,7 +83,9 @@ func TestLogLevels(t *testing.T) {
 	sink2 := new(bytes.Buffer)
 
 	AddLogger("sink1Level", sink1, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink1Level") })
 	AddLogger("sink2Level", sink2, INFO, false)
+	t.Cleanup(func() { DelLogger("sink2Level") })
 
 	testString := "test 123"
 
@@ -101,6 +107,7 @@ func TestDelLogger(t *testing.T) {
 	sink := new(bytes.Buffer)
 
 	AddLogger("sinkDel", sink, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sinkDel") })
 
 	testString := "test 123"
 	testString2 := "test 456"
@@ -161,13 +168,7 @@ func TestLogAll(t *testing.T) {
 	LogAll(source, DEBUG, "test")
 
 	// wait for the LogAll goroutine to log all three lines
-	deadline := time.Now().Add(5 * time.Second)
-	for strings.Count(out.String(), "\n") < 3 {
-		if time.Now().After(deadline) {
-			t.Fatal("sink got:", out.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	polltest.Until(t, "three lines in the sink", func() bool { return strings.Count(out.String(), "\n") >= 3 })
 
 	sink := bytes.NewBufferString(out.String())
 

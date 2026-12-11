@@ -10,6 +10,10 @@ name: Live Tests
 # Tests > Run workflow, or `gh workflow run live.yml --ref <branch>`), it
 # builds the dispatched branch the same way, so it works on a fork without a
 # pull request. Set "image" to test an existing image instead.
+#
+# When it builds the image, the job builds minimega and miniweb with coverage
+# counters (COVERAGE=1), runs the tests of the Tier 2 packages as root, and
+# fails when a package is under its floor in .github/coverage-floors-tier2.yml.
 
 on:
   workflow_call:
@@ -76,7 +80,9 @@ jobs:
           tags: ${{ env.IMAGE }}
           # the Test workflow runs the unit tests of a pull request; a manual
           # run keeps them
-          build-args: CHECKS=${{ github.event_name == 'pull_request' && '0' || '1' }}
+          build-args: |
+            CHECKS=${{ github.event_name == 'pull_request' && '0' || '1' }}
+            COVERAGE=1
 
       - name: Use the local image
         if: env.BUILD == 'true'
@@ -90,9 +96,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The guest changes when its configuration, run.sh, or vmbetter
-      # changes, and once a week for Debian updates. A cached guest gets
-      # the agents of the image under test. hashFiles ignores file modes.
+      # The guest changes when its configuration, run.sh, or the non-test code
+      # of vmbetter, vmconfig, or nbd changes, and once a week for Debian
+      # updates. A cached guest gets the agents of the image under test.
+      # hashFiles ignores file modes.
       - name: Compute the guest cache key
         id: guest-week
         run: |
@@ -104,7 +111,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/live-guest
-          key: live-guest-${{ steps.guest-week.outputs.week }}-${{ steps.guest-week.outputs.modes }}-${{ hashFiles('tests/live/image/**', 'tests/live/run.sh', 'cmd/vmbetter/**', 'internal/vmconfig/**', 'internal/nbd/**') }}
+          key: live-guest-${{ steps.guest-week.outputs.week }}-${{ steps.guest-week.outputs.modes }}-${{ hashFiles('tests/live/image/**', 'tests/live/run.sh', 'cmd/vmbetter/**', 'internal/vmconfig/**', 'internal/nbd/**', '!**/*_test.go', '!**/testdata/**') }}
 
       - name: Use the cached guest image
         if: steps.guest.outputs.cache-hit == 'true'
@@ -116,15 +123,18 @@ jobs:
         run: go test -c -tags live -o "${{ runner.temp }}/live.test" ./tests/live/core
 
       - name: Run live tests
+        env:
+          # a coverage build writes the counters of minimega and miniweb here
+          LIVE_COVERDIR: ${{ env.BUILD == 'true' && format('{0}/live-cover', runner.temp) || '' }}
         run: |
-          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS \
+          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS,LIVE_COVERDIR \
             LIVE_TEST_BIN="${{ runner.temp }}/live.test" \
             LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" \
             tests/live/run.sh "$IMAGE"
 
       - name: Fix artifact permissions
         if: always()
-        run: sudo chown -R "$(id -u):$(id -g)" live-artifacts || true
+        run: sudo chown -R "$(id -u):$(id -g)" live-artifacts "$RUNNER_TEMP/live-cover" || true
 
       - name: Stage the guest image for the cache
         # a manual run can test an image whose vmbetter differs from the checkout
@@ -140,6 +150,51 @@ jobs:
         with:
           path: ${{ runner.temp }}/live-guest
           key: ${{ steps.guest.outputs.cache-primary-key }}
+
+      # The Tier 2 gate needs the coverage build, so it runs only when this job
+      # built the image. The test tools come after the live run, because their
+      # Open vSwitch would compete with the one in the container.
+      - name: Merge the live coverage
+        if: success() && env.BUILD == 'true'
+        run: |
+          mkdir -p live-coverage/counters
+          go tool covdata merge -i="$RUNNER_TEMP/live-cover" -o=live-coverage/counters
+          go tool covdata textfmt -i=live-coverage/counters -o=live-coverage/live.out \
+            -pkg=github.com/sandia-minimega/minimega/v2/cmd/minimega,github.com/sandia-minimega/minimega/v2/cmd/miniweb
+          # only the daemon runs miniweb, so its counters show that it exited
+          # and was not killed
+          grep -qE '/v2/cmd/miniweb/[^/]+\.go:.* [1-9][0-9]*$' live-coverage/live.out \
+            || { echo "::error::no live coverage for cmd/miniweb"; exit 1; }
+
+      - name: Install the test tools
+        if: success() && env.BUILD == 'true'
+        run: ./scripts/ci-test-deps.bash
+
+      - name: Run the Tier 2 package tests
+        if: success() && env.BUILD == 'true'
+        run: ./scripts/test-privileged.bash live-coverage/tier2.out cmd/minimega cmd/miniccc cmd/miniweb cmd/minirouter cmd/rond
+
+      - name: Check the Tier 2 coverage floors
+        if: success() && env.BUILD == 'true'
+        run: |
+          {
+            echo "## Tier 2 coverage (package tests and live)"
+            echo
+            ./scripts/coverage.bash live-coverage/tier2.out live-coverage/live.out
+          } >> "$GITHUB_STEP_SUMMARY"
+          go run github.com/vladopajic/go-test-coverage/v2@v2.18.3 \
+            --config=.github/coverage-floors-tier2.yml \
+            --profile=live-coverage/tier2.out,live-coverage/live.out
+
+      - name: Upload the coverage
+        if: ${{ !cancelled() && env.BUILD == 'true' }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: live-coverage
+          path: live-coverage
+          retention-days: 14
+          if-no-files-found: warn
+          overwrite: true
 
       - name: Upload artifacts
         if: always()

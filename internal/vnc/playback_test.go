@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // startTestPlayback starts a playback of the kb lines against addr.
@@ -168,19 +170,6 @@ func TestPlaybackPointerMask(t *testing.T) {
 	}
 }
 
-// waitUntil polls cond until it is true, or fails the test after testTimeout.
-func waitUntil(t testing.TB, what string, cond func() bool) {
-	t.Helper()
-
-	deadline := time.Now().Add(testTimeout)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timeout waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 // within runs fn and fails the test if fn does not return in testTimeout.
 func within(t testing.TB, what string, fn func() error) error {
 	t.Helper()
@@ -323,7 +312,7 @@ func TestPlaybackPauseDuringWaitForIt(t *testing.T) {
 	tmpl := b64PNG(t, noiseImage(4, 4, 1))
 	p := startTestPlayback(t, addr, "0:WaitForIt,30s,"+tmpl+"\n")
 
-	waitUntil(t, "WaitForIt step", func() bool {
+	polltest.Until(t, "WaitForIt step", func() bool {
 		s, _ := p.GetStep()
 		return s != ""
 	})
@@ -356,7 +345,7 @@ func TestPlaybackInjectWhilePaused(t *testing.T) {
 	}
 
 	p := startTestPlayback(t, addr, "3600s:KeyEvent,true,a\n")
-	waitUntil(t, "first step", func() bool {
+	polltest.Until(t, "first step", func() bool {
 		s, _ := p.GetStep()
 		return s != ""
 	})
@@ -409,7 +398,7 @@ func TestPlaybackInjectRelativeLoadFile(t *testing.T) {
 	t.Chdir(dir)
 
 	p := startTestPlayback(t, addr, "3600s:KeyEvent,true,a\n")
-	waitUntil(t, "first step", func() bool {
+	polltest.Until(t, "first step", func() bool {
 		s, _ := p.GetStep()
 		return s != ""
 	})
@@ -431,7 +420,7 @@ func TestPlaybackStep(t *testing.T) {
 	p := startTestPlayback(t, addr, "3600s:KeyEvent,true,a\n3600s:KeyEvent,true,b\n")
 
 	for _, want := range []uint32{'a', 'b'} {
-		waitUntil(t, "step", func() bool {
+		polltest.Until(t, "step", func() bool {
 			s, _ := p.GetStep()
 			return strings.HasSuffix(s, string(rune(want)))
 		})
@@ -453,14 +442,14 @@ func TestPlaybackServerClose(t *testing.T) {
 	addr := f.listen(t)
 
 	p := startTestPlayback(t, addr, "3600s:KeyEvent,true,a\n")
-	waitUntil(t, "first step", func() bool {
+	polltest.Until(t, "first step", func() bool {
 		s, _ := p.GetStep()
 		return s != ""
 	})
 
 	f.closeConns()
 
-	waitUntil(t, "playback stop", p.Closed)
+	polltest.Until(t, "playback stop", p.Closed)
 	recv(t, p.ended, "playback end")
 
 	if err := within(t, "Pause", p.Pause); err == nil {
@@ -515,7 +504,7 @@ func TestPlaybackStopStalledServer(t *testing.T) {
 
 	// The playback stops after the writer takes the last event, and the
 	// server does not read that event.
-	waitUntil(t, "playback stop", p.Closed)
+	polltest.Until(t, "playback stop", p.Closed)
 	recv(t, p.ended, "playback end")
 }
 
@@ -550,7 +539,7 @@ func TestPlaybackWaitAfterPause(t *testing.T) {
 	if err := within(t, "Pause", p.Pause); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, "7s remaining", func() bool { return remaining(p) == 7*time.Second })
+	polltest.Until(t, "7s remaining", func() bool { return remaining(p) == 7*time.Second })
 
 	clk.Advance(100 * time.Second)
 	if err := within(t, "Continue", p.Continue); err != nil {
@@ -689,10 +678,10 @@ func TestPlaybackStopDuringMatch(t *testing.T) {
 	addr := f.listen(t)
 
 	p := startTestPlayback(t, addr, "0:WaitForIt,1h,"+b64PNG(t, tmpl)+"\n")
-	waitUntil(t, "template match", func() bool { return len(logs.lines("playback vm got screenshot")) != 0 })
+	polltest.Until(t, "template match", func() bool { return len(logs.lines("playback vm got screenshot")) != 0 })
 
 	p.Stop()
-	waitUntil(t, "playback goroutine end", func() bool {
+	polltest.Until(t, "playback goroutine end", func() bool {
 		p.Lock()
 		defer p.Unlock()
 		return p.file == nil

@@ -15,6 +15,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -129,30 +130,30 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 		log.Fatalln(err)
 	}
 
-	var done bool
+	var done atomic.Bool
 
 	go func() {
 		var buf string
 		defer rr.Close()
 		for {
 			err := mm.dec.Decode(&buf)
-			if done {
+			if done.Load() {
 				return
 			}
 			if err == io.EOF {
-				mm.err = errors.New("server disconnected")
+				mm.setErr(errors.New("server disconnected"))
 				return
 			} else if err != nil {
-				mm.err = fmt.Errorf("local command gob decode: %v", err)
+				mm.setErr(fmt.Errorf("local command gob decode: %v", err))
 				return
 			}
 
 			_, err = rw.WriteString(buf)
-			if done {
+			if done.Load() {
 				return
 			}
 			if err != nil {
-				mm.err = fmt.Errorf("write: %v", err)
+				mm.setErr(fmt.Errorf("write: %v", err))
 				return
 			}
 		}
@@ -160,6 +161,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 
 	go func() {
 		defer rw.Close()
+		defer wr.Close()
 		defer mm.Close()
 		for {
 			scanner := bufio.NewScanner(wr)
@@ -178,7 +180,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 			}
 
 			log.Debugln("client closed stdin")
-			done = true
+			done.Store(true)
 			return
 		}
 	}()
@@ -295,6 +297,15 @@ func (mm *Conn) Error() error {
 	return mm.err
 }
 
+// setErr stores err as the connection error under mm.lock, where Error reads
+// it. The caller must not hold mm.lock.
+func (mm *Conn) setErr(err error) {
+	mm.lock.Lock()
+	defer mm.lock.Unlock()
+
+	mm.err = err
+}
+
 // Attach creates a CLI interface to the dialed minimega instance
 func (mm *Conn) Attach(namespace string) {
 	fmt.Println("CAUTION: calling 'quit' will cause the minimega daemon to exit")
@@ -320,6 +331,9 @@ func (mm *Conn) Attach(namespace string) {
 		if err == liner.ErrPromptAborted {
 			continue
 		} else if err == io.EOF {
+			break
+		} else if err != nil {
+			log.Errorln(err)
 			break
 		}
 
