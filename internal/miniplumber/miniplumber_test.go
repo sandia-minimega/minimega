@@ -132,6 +132,7 @@ func TestHandleMessagesSurvivesUnknownTID(t *testing.T) {
 	go p.handleMessages()
 
 	r := p.NewReader("pipe")
+	t.Cleanup(r.Close)
 
 	p.Messages <- &meshage.Message{Body: Message{Type: MESSAGE_QUERY_RESPONSE, TID: 12345}}
 	p.Messages <- &meshage.Message{Body: Message{

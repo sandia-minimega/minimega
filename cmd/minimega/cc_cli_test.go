@@ -215,6 +215,7 @@ func TestCCClientsShowsCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(s.Destroy)
 	s.UseVMs = false
 
 	sock := filepath.Join(t.TempDir(), "cc")

@@ -25,6 +25,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/nscapture"
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 
 	"github.com/gopacket/gopacket/pcapgo"
@@ -913,6 +914,18 @@ func TestNSCaptureMemberStopUnreachableHead(t *testing.T) {
 	old := nsCaptureSender
 	nsCaptureSender = sender
 	t.Cleanup(func() { nsCaptureSender = old })
+	// let the retry loop of the final batch succeed, so that its goroutine ends
+	t.Cleanup(func() {
+		sender.mu.Lock()
+		sender.fails = 0
+		sender.mu.Unlock()
+
+		polltest.Until(t, "final batch sent", func() bool {
+			sender.mu.Lock()
+			defer sender.mu.Unlock()
+			return len(sender.bodies) > 0
+		})
+	})
 
 	m := &memberCapture{
 		key:     memberKey{ns: "nscapture-unreachable", head: "gone", id: 1, token: 5},
