@@ -5,9 +5,13 @@
 package meshage
 
 import (
+	"math/rand"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // Bug F1: a MSA whose body is not a client list panics in handleMSA.
@@ -57,4 +61,81 @@ func TestDispatchDropsMSAWithoutClientList(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Bug F2: handleSolicitation and checkDegree draw from n.rand with no lock.
+func TestSolicitationAndCheckDegreeDrawTogether(t *testing.T) {
+	quiet(t)
+
+	ln, udp := tcpAndUDP(t)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+
+	n := testNode(t, "a")
+	n.degree = 18
+	n.port = ln.Addr().(*net.TCPAddr).Port
+	n.rand = rand.New(rand.NewSource(seedWhere(t, func(r *rand.Rand) bool {
+		return r.Intn(2) == 1 && r.Intn(2) == 1
+	})))
+	fakeClients(t, n, 17)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		n.checkDegree()
+	}()
+
+	// After the datagram, checkDegree has passed its last log call and draws
+	// with no sync; its first wait is 1 s whichever goroutine draws first.
+	udp.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1024)
+	if _, _, err := udp.ReadFromUDP(buf); err != nil {
+		t.Fatalf("read solicitation: %v", err)
+	}
+
+	if n.handleSolicitation([]byte("meshage:test:127.0.0.1")) {
+		t.Error("handleSolicitation dialed, want the draw to skip")
+	}
+
+	addClient(n, "last", &scriptConn{})
+	defer removeClient(n, "last")
+
+	polltest.Within(t, "checkDegree to return", func() { <-done })
+}
+
+// tcpAndUDP returns a TCP listener and a UDP socket on one port of 127.0.0.1.
+// The test closes both when it ends.
+func tcpAndUDP(t *testing.T) (*net.TCPListener, *net.UDPConn) {
+	t.Helper()
+
+	for range 20 {
+		ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: ln.Addr().(*net.TCPAddr).Port})
+		if err != nil {
+			ln.Close()
+			continue
+		}
+
+		t.Cleanup(func() {
+			ln.Close()
+			udp.Close()
+		})
+
+		return ln, udp
+	}
+	t.Fatal("no port is free for both TCP and UDP")
+
+	return nil, nil
 }
