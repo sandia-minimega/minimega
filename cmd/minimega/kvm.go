@@ -572,6 +572,8 @@ func (vm *KvmVM) Conflicts(vm2 VM) error {
 		return vm.BaseVM.conflicts(vm2.BaseVM)
 	case *AndroidVM:
 		return vm.ConflictsAndroid(vm2)
+	case *RKVMVM:
+		return vm.BaseVM.conflicts(vm2.BaseVM)
 	}
 
 	return errors.New("unknown VM type")

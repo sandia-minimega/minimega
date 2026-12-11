@@ -32,6 +32,7 @@ const (
 	KVM
 	CONTAINER
 	ANDROID
+	RKVM
 )
 
 type VM interface {
@@ -154,6 +155,7 @@ var vmInfo = []string{
 	// android fields
 	"android_avd", "android_console_port", "android_adb_port", "android_serial",
 	"android_grpc_port",
+	"vnc_host",
 	// container fields
 	"filesystem", "hostname", "init", "preinit", "fifo", "volume",
 	"console_port",
@@ -177,16 +179,19 @@ func init() {
 	gob.Register(&KvmVM{})
 	gob.Register(&ContainerVM{})
 	gob.Register(&AndroidVM{})
+	gob.Register(&RKVMVM{})
 }
 
-func NewVM(name, namespace string, vmType VMType, config VMConfig) (VM, error) {
+func NewVM(name string, ns *Namespace, vmType VMType, config VMConfig) (VM, error) {
 	switch vmType {
 	case KVM:
-		return NewKVM(name, namespace, config)
+		return NewKVM(name, ns.Name, config)
 	case CONTAINER:
-		return NewContainer(name, namespace, config)
+		return NewContainer(name, ns.Name, config)
 	case ANDROID:
-		return NewAndroid(name, namespace, config)
+		return NewAndroid(name, ns.Name, config)
+	case RKVM:
+		return NewRKVM(name, ns, config)
 	}
 
 	return nil, errors.New("unknown VM type")
@@ -276,6 +281,8 @@ func (s VMType) String() string {
 		return "container"
 	case ANDROID:
 		return "android"
+	case RKVM:
+		return "rkvm"
 	default:
 		return "???"
 	}
@@ -289,6 +296,8 @@ func ParseVMType(s string) (VMType, error) {
 		return CONTAINER, nil
 	case "android":
 		return ANDROID, nil
+	case "rkvm":
+		return RKVM, nil
 	default:
 		return 0, errors.New("invalid VMType")
 	}

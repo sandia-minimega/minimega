@@ -388,6 +388,16 @@ func latin1(b []byte) string {
 // goroutine. It retries a failed Accept with backoff, and it returns only when
 // l is closed.
 func Serve(l net.Listener, handle func(net.Conn)) {
+	serve(l, handle, nil)
+}
+
+// ServeTracked registers each accepted handler before starting its goroutine.
+// Callers must wait for ServeTracked to return before waiting on handlers.
+func ServeTracked(l net.Listener, handle func(net.Conn), handlers *sync.WaitGroup) {
+	serve(l, handle, handlers)
+}
+
+func serve(l net.Listener, handle func(net.Conn), handlers *sync.WaitGroup) {
 	var delay time.Duration
 
 	for {
@@ -412,6 +422,14 @@ func Serve(l net.Listener, handle func(net.Conn)) {
 		}
 
 		delay = 0
-		go handle(conn)
+		if handlers == nil {
+			go handle(conn)
+		} else {
+			handlers.Add(1)
+			go func() {
+				defer handlers.Done()
+				handle(conn)
+			}()
+		}
 	}
 }

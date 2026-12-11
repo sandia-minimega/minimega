@@ -35,6 +35,7 @@ func TestVMInfoEveryColumnAnswered(t *testing.T) {
 		&KvmVM{BaseVM: &BaseVM{}},
 		&ContainerVM{BaseVM: &BaseVM{}},
 		&AndroidVM{BaseVM: &BaseVM{}},
+		&RKVMVM{BaseVM: &BaseVM{}},
 	}
 
 	for _, field := range vmInfo {

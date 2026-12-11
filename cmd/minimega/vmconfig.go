@@ -2,7 +2,7 @@
 // Under the terms of Contract DE-AC04-94AL85000 with Sandia Corporation,
 // the U.S. Government retains certain rights in this software.
 //
-//go:generate ../../bin/vmconfiger -type BaseConfig,KVMConfig,ContainerConfig,AndroidConfig
+//go:generate ../../bin/vmconfiger -type BaseConfig,KVMConfig,ContainerConfig,AndroidConfig,RKVMConfig
 
 package main
 
@@ -30,6 +30,7 @@ type VMConfig struct {
 	KVMConfig
 	ContainerConfig
 	AndroidConfig
+	RKVMConfig
 }
 
 func NewVMConfig() VMConfig {
@@ -113,6 +114,7 @@ func (old VMConfig) Copy() VMConfig {
 		KVMConfig:       old.KVMConfig.Copy(),
 		ContainerConfig: old.ContainerConfig.Copy(),
 		AndroidConfig:   old.AndroidConfig.Copy(),
+		RKVMConfig:      old.RKVMConfig,
 	}
 }
 
@@ -120,7 +122,8 @@ func (vm VMConfig) String(namespace string) string {
 	return vm.BaseConfig.String(namespace) +
 		vm.KVMConfig.String() +
 		vm.ContainerConfig.String() +
-		vm.AndroidConfig.String()
+		vm.AndroidConfig.String() +
+		vm.RKVMConfig.String()
 }
 
 func (vm *VMConfig) Clear(mask string) {
@@ -128,6 +131,7 @@ func (vm *VMConfig) Clear(mask string) {
 	vm.KVMConfig.Clear(mask)
 	vm.ContainerConfig.Clear(mask)
 	vm.AndroidConfig.Clear(mask)
+	vm.RKVMConfig.Clear(mask)
 }
 
 func (vm *VMConfig) WriteConfig(w io.Writer) error {
@@ -136,6 +140,7 @@ func (vm *VMConfig) WriteConfig(w io.Writer) error {
 		vm.KVMConfig.WriteConfig,
 		vm.ContainerConfig.WriteConfig,
 		vm.AndroidConfig.WriteConfig,
+		vm.RKVMConfig.WriteConfig,
 	}
 
 	for _, fn := range funcs {
@@ -164,6 +169,7 @@ func (vm *VMConfig) ReadConfig(r io.ReadSeeker, ns string) error {
 		vm.BaseConfig.ReadConfig,
 		vm.ContainerConfig.ReadConfig,
 		vm.AndroidConfig.ReadConfig,
+		vm.RKVMConfig.ReadConfig,
 	}
 
 	for i, read := range readers {
