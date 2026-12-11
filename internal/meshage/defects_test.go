@@ -207,3 +207,22 @@ func TestSetMSATimeoutWhileClientHandlerRuns(t *testing.T) {
 	q1.Close()
 	polltest.Within(t, "the handler to return", func() { <-done })
 }
+
+// Bug F5: Dot reads the effective network without meshLock.
+func TestDotWhileNetworkUpdates(t *testing.T) {
+	quiet(t)
+
+	n := testNode(t, "a")
+	n.network = mesh{"a": {"b"}, "b": {"a"}}
+	n.updateNetwork = true
+
+	// Dot takes no lock and logs nothing after the writer starts, and the
+	// writer does no sync before its write: no order exists.
+	done := make(chan struct{})
+	go func() {
+		n.checkUpdateNetwork()
+		close(done)
+	}()
+	n.Dot()
+	<-done
+}
