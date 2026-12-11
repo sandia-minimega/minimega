@@ -132,10 +132,14 @@ setup_cgroup2() {
 
   mkdir -p "${cgroup}/init" || return 1
   # A process that starts here during the move, such as a `docker exec`, makes
-  # the kernel refuse the controllers, so try a few times.
-  for _ in 1 2 3; do
+  # the kernel refuse the controllers. Outer-namespace setup processes (like
+  # `runc`) show as PID 0 in cgroup.procs and cannot be moved from inside this
+  # namespace, so retry with a short backoff until they finish.
+  for _ in $(seq 1 30); do
     # Read the whole list first, because it changes as the processes move.
     for pid in $(<"${cgroup}/cgroup.procs"); do
+      # PID 0 is a process outside this PID namespace; writing 0 would move this shell.
+      [[ "${pid}" == "0" ]] && continue
       # A process may exit before it is moved.
       echo "${pid}" > "${cgroup}/init/cgroup.procs" 2>/dev/null || true
     done
@@ -143,6 +147,7 @@ setup_cgroup2() {
     if echo "+cpu +memory" 2>/dev/null > "${cgroup}/cgroup.subtree_control"; then
       return 0
     fi
+    sleep 0.1
   done
 
   # once more, to report the error
