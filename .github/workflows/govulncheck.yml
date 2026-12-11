@@ -1,0 +1,74 @@
+name: Vulnerability Check
+
+# Runs govulncheck on the module, and reports each known vulnerability in code
+# that minimega calls. A finding gives a warning and does not fail the job
+# until go.mod moves to a supported Go (see the scan step). The weekly run
+# finds new advisories for code that did not change.
+on:
+  # Branches other than master run through pull_request only, so a push to an
+  # open pull request starts one run, not two. workflow_dispatch runs a branch
+  # that has no pull request.
+  push:
+    branches: [master]
+  pull_request:
+    # closed: only to cancel this PR's runs (see concurrency); jobs skip it
+    types: [opened, synchronize, reopened, closed]
+  schedule:
+    - cron: "29 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: govulncheck-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libpcap-dev
+
+      - name: Setup Go
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install govulncheck
+        run: GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+
+      # Go 1.24 gets no more security releases, and the fixes for the findings
+      # of today need Go 1.26 or later (the standard library and
+      # golang.org/x/net). So findings (exit code 3) give a warning and do not
+      # fail the job. Each other failure of the scan fails it. Remove the
+      # exception when go.mod moves to a supported Go.
+      - name: Run govulncheck
+        run: |
+          ./scripts/version.bash
+          status=0
+          "$RUNNER_TEMP/bin/govulncheck" ./... > govulncheck.txt || status=$?
+          cat govulncheck.txt
+          {
+            echo "## govulncheck"
+            echo
+            echo '````'
+            cat govulncheck.txt
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 3 ]; then
+            echo "::warning::govulncheck found vulnerabilities in code that minimega calls. See the job summary."
+            exit 0
+          fi
+          exit "$status"
