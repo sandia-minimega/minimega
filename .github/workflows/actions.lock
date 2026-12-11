@@ -31,6 +31,7 @@ workflows:
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.0.0'
+        - 'actions/setup-python@v7.1.0'
         - 'actions/upload-artifact@v7.0.1'
         - 'docker/build-push-action@v7.3.0'
         - 'docker/login-action@v4.6.0'
@@ -48,6 +49,7 @@ workflows:
     '.github/workflows/test.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.0.0'
+        - 'actions/setup-python@v7.1.0'
         - 'actions/upload-artifact@v7.0.1'
         - 'mikepenz/action-junit-report@v6.7.1'
 dependencies:

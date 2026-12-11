@@ -197,10 +197,15 @@ See `doc/content/articles/vnc.md`.
   50); `.width 0`, piped output, `.csv true`, and `.json true` show all data.
 - Use `pkg/miniclient` for Go integrations instead of implementing the socket
   framing again.
-- `lib/minimega.py` is not checked in; git ignores the file, and the file
-  only exists after `scripts/build.bash` generates it with `pyapigen` from the
-  built binary. Never edit it directly, and do not report it missing from a
-  fresh checkout.
+- `lib/minimega/_bindings.py` is not checked in; git ignores the file, and the
+  file only exists after `scripts/build.bash` generates it with `pyapigen` from
+  the built binary. Never edit it directly, and do not report it missing from a
+  fresh checkout. The other modules in `lib/minimega/` (connections, VM and host
+  info, cc, file store, test fake) are hand-written. In Python, prefer the
+  helpers on a connection (`mm.vms.list()`, `mm.hosts.list()`,
+  `mm.miniccc.exec_wait(vm, cmd)`) over raw generated methods such as
+  `mm.vm_info()`; the pointers in generated docstrings come from
+  `cmd/pyapigen/seealso.go`.
 - Use `phenix mm <minimega command...>` when debugging through a phēnix
   deployment.
 - Reproduce FIREWHEEL-generated commands directly in minimega when debugging

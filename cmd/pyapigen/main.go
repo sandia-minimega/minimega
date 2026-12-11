@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -27,8 +28,11 @@ var blacklist = map[string]bool{
 	"clear namespace": true,
 }
 
+var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 var (
-	f_out = flag.String("out", "minimega.py", "output file")
+	f_out      = flag.String("out", "_bindings.py", "output file (the minimega package installs it as minimega/_bindings.py)")
+	f_revision = flag.String("revision", "", "minimega revision the bindings are for (default: this pyapigen's); see minimega -version")
 )
 
 // parseCLI runs minimega and parses the CLI output.
@@ -174,6 +178,26 @@ func main() {
 		})
 	}
 
+	for name, text := range seeAlso {
+		if cmd, ok := cmds[name]; ok {
+			cmd.SeeAlso = text
+		} else {
+			log.Printf("warning: see-also entry for %v, which this minimega does not define", name)
+		}
+	}
+
+	// Names become Python identifiers in the generated source.
+	for _, cmd := range cmds {
+		if !identifier.MatchString(cmd.Name) {
+			log.Fatalf("command name is not a Python identifier: %q", cmd.Name)
+		}
+		for _, arg := range cmd.Args {
+			if !identifier.MatchString(arg.Name) {
+				log.Fatalf("argument name of %v is not a Python identifier: %q", cmd.Name, arg.Name)
+			}
+		}
+	}
+
 	out, err := os.Create(*f_out)
 	if err != nil {
 		log.Fatal(err)
@@ -183,7 +207,7 @@ func main() {
 		Commands map[string]*Command
 		Version  string
 		Date     string
-	}{cmds, version.Revision, time.Now().String()}
+	}{cmds, revision(), time.Now().String()}
 
 	if err := Template.Execute(out, context); err != nil {
 		log.Fatal(err)
@@ -211,4 +235,13 @@ func genName(pattern []minicli.PatternItem) string {
 	}
 
 	return strings.Join(parts, "_")
+}
+
+// revision returns the revision the generated bindings report as
+// __version__: -revision when set, otherwise the one pyapigen was built at.
+func revision() string {
+	if *f_revision != "" {
+		return *f_revision
+	}
+	return version.Revision
 }

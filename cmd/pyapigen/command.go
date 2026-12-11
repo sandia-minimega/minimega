@@ -16,6 +16,10 @@ type Command struct {
 	Name string
 	Help string
 
+	// SeeAlso, when set, names the helper that wraps this command; it is
+	// appended to the generated docstring.
+	SeeAlso string
+
 	// Args is the combination of all variants
 	Args []Arg
 
@@ -78,4 +82,22 @@ func NewVariant(pattern []minicli.PatternItem) *Variant {
 	v.TemplateArgs = template
 
 	return v
+}
+
+// argType returns the Python type annotation of a generated method's
+// parameter: a Literal of the choices when minimega accepts only those, or Arg
+// (anything sent with str()) otherwise. Optional parameters also accept None.
+func argType(arg Arg) string {
+	t := "Arg"
+	if len(arg.Options) > 1 {
+		quoted := make([]string, len(arg.Options))
+		for i, o := range arg.Options {
+			quoted[i] = strconv.Quote(o)
+		}
+		t = "Literal[" + strings.Join(quoted, ", ") + "]"
+	}
+	if arg.Optional {
+		t += " | None"
+	}
+	return t
 }
