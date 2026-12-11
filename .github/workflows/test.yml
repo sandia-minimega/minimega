@@ -44,6 +44,10 @@ jobs:
           JUNITFILE: junit.xml
         run: ./scripts/test.bash
 
+      - name: Check for dead code
+        if: ${{ !cancelled() }}
+        run: ./scripts/deadcode.bash
+
       # These tests mount real disk images through nbd, so they run as root.
       - name: Run disk image tests
         env:
