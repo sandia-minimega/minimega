@@ -10,9 +10,10 @@ The various components of the project use a specific naming convention: the name
 - minimega
 - miniccc
 - protonuke
-- igor
 - vmbetter
 - powerbot
+
+The same convention applies to igor, which now has its own repository.
 
 Good:
 
