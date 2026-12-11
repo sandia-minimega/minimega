@@ -19,15 +19,6 @@ import (
 	"github.com/twmb/murmur3"
 )
 
-// ignoredDirectories is a list of strings that cause a path to be ignored by
-// the hasher. A path is ignored when any of its components starts with one of
-// the strings. This includes the file name and the components of the base
-// directory.
-//
-// transfer_ - don't hash file parts as they're being transferred. Instead, just
-// wait for the CREATE event for the final, combined file.
-var ignoredDirectories = []string{"transfer_"}
-
 // hashDelay is how long a file must go without changing before it is hashed,
 // so a file is hashed once after a copy instead of once per write to it.
 var hashDelay = 2 * time.Second
@@ -126,15 +117,15 @@ func (h *hasher) handleEvent(event fsnotify.Event) {
 	// A removed or renamed path no longer exists, so checking it for a symlink
 	// tells us nothing. The new name of a renamed file gets its own CREATE event.
 	if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
-		if !ignoreDirectory(event.Name) {
-			log.Debug("deleting hash for file %s", event.Name)
-			h.forget(event.Name)
-		}
+		// Forget even an ignored name. The path may be a transfer directory
+		// now, but it can still hold a hash from the file that was there.
+		log.Debug("deleting hash for file %s", event.Name)
+		h.forget(event.Name)
 
 		return
 	}
 
-	if ignoreDirectory(event.Name) {
+	if h.ignored(event.Name) {
 		return
 	}
 
@@ -192,7 +183,7 @@ func (h *hasher) addDir(dir string) {
 	for _, entry := range entries {
 		path := filepath.Join(dir, entry.Name())
 
-		if ignoreDirectory(path) || entry.Type()&os.ModeSymlink != 0 {
+		if h.ignored(path) || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 
@@ -386,19 +377,32 @@ func hashFile(ctx context.Context, path string) (string, error) {
 	return hash, nil
 }
 
-// ignoreDirectory checks to see if any component of the given path, including
-// the file name, starts with one of the ignoredDirectories.
-func ignoreDirectory(path string) bool {
-	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
-		for _, ignore := range ignoredDirectories {
-			// match the start of a name, not the string anywhere in a name
-			if strings.HasPrefix(part, ignore) {
-				return true
-			}
-		}
+// ignored reports whether path is in a transfer directory: a directory
+// directly below the base directory whose name starts with transferPrefix.
+// Don't hash file parts as they're being transferred. Instead, just wait for
+// the CREATE event for the final, combined file. Other files, such as a user
+// file named transfer_disk.img, are hashed.
+func (h *hasher) ignored(path string) bool {
+	rel, err := filepath.Rel(h.iom.base, path)
+	if err != nil {
+		return false
 	}
 
-	return false
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if !strings.HasPrefix(parts[0], transferPrefix) {
+		return false
+	}
+
+	// a path inside the directory, or the directory itself
+	if len(parts) > 1 {
+		return true
+	}
+
+	// Lstat, so a link renamed over a transfer directory is not ignored and
+	// handleEvent can clear its old hash
+	info, err := os.Lstat(path)
+
+	return err == nil && info.IsDir()
 }
 
 // isLink checks to see if the given path is a symbolic link.

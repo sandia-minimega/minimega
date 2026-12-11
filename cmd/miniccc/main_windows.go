@@ -125,7 +125,7 @@ func main() {
 	<-sig
 }
 
-var done chan struct{}
+var sess *session
 
 // called by mux if loss of server is detected
 func resetClient() {
@@ -133,8 +133,8 @@ func resetClient() {
 	// `Access denied` error from Windows. Instead, just exit and let Windows
 	// restart the failed service. If running interactively, then the user will
 	// have to restart manually.
-	if done != nil {
-		close(done)
+	if sess != nil {
+		sess.close()
 		log.Fatal("reset called after initialization - aborting")
 	}
 
@@ -144,10 +144,10 @@ func resetClient() {
 
 	refreshUpdateInfo()
 
-	done = make(chan struct{})
+	sess = newSession(client.conn)
 
-	go mux(done)
-	heartbeat() // handshake is first heartbeat
+	go mux(sess)
+	handshake(sess.done)
 }
 
 const (

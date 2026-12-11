@@ -194,6 +194,10 @@ func iomHelper(file, updatee string) (string, error) {
 		file = rel
 	}
 
+	// collect the failures of this transfer for iomWait
+	w := iom.AddWaiter(file)
+	defer w.Release()
+
 	if err := iom.Get(file); err != nil {
 		// suppress in-flight error -- we'll just wait as normal
 		if !errors.Is(err, iomeshage.ErrInFlight) {
@@ -201,7 +205,9 @@ func iomHelper(file, updatee string) (string, error) {
 		}
 	}
 
-	iomWait(file, updatee)
+	if err := iomWait(file, updatee, w); err != nil {
+		return "", err
+	}
 
 	dst := filepath.Join(*f_iomBase, file)
 
@@ -230,8 +236,9 @@ func iomHelper(file, updatee string) (string, error) {
 }
 
 // iomWait polls until the file transfer is completed, optionally periodically
-// sending status update messages to the updatee if provided
-func iomWait(file, updatee string) {
+// sending status update messages to the updatee if provided. It returns the
+// errors of the failed transfers that w collected.
+func iomWait(file, updatee string, w *iomeshage.Waiter) error {
 	log.Info("waiting on file: %v", file)
 
 	lastStatus := time.Now()
@@ -266,6 +273,8 @@ outer:
 
 		break
 	}
+
+	return w.Err()
 }
 
 // a filename completer for goreadline that searches for the file: prefix,

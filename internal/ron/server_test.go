@@ -734,3 +734,222 @@ func TestInFilesDirRejectsDanglingLinks(t *testing.T) {
 		}
 	}
 }
+
+// A write to a client that does not read must time out and close the
+// connection, so the handler can drop the client.
+func TestSendMessageTimesOutOnStuckClient(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c := newGuestClient("stuck", a)
+	c.writeTimeout = 100 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() { done <- c.sendMessage(&Message{Type: MESSAGE_HEARTBEAT}) }()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("sendMessage to a stuck client succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendMessage to a stuck client did not return")
+	}
+
+	b.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := b.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("peer read = %v, want EOF after the connection closed", err)
+	}
+}
+
+// One stuck client must not hold clientLock for longer than the write limit.
+func TestRouteStuckClientReleasesLock(t *testing.T) {
+	s := newCCTestServer()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c := newGuestClient("stuck", a)
+	c.writeTimeout = 100 * time.Millisecond
+	c.maxCommandID = -1 // route skips clients that are up to date
+	s.clients["stuck"] = c
+
+	done := make(chan struct{})
+	go func() {
+		s.route(&Message{Type: MESSAGE_HEARTBEAT, UUID: "stuck"})()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("route did not return for a stuck client")
+	}
+}
+
+// checkStuckWriteKeepsLockFree runs blocked, waits until it holds the write of
+// the stuck client, and checks that the client list stays usable. Then it closes the
+// connection and checks that blocked returns.
+func checkStuckWriteKeepsLockFree(t *testing.T, s *Server, c *client, peer net.Conn, blocked func()) {
+	t.Helper()
+
+	done := make(chan struct{})
+	go func() {
+		blocked()
+		close(done)
+	}()
+
+	// the write is stuck when writeMu stays locked
+	waitFor(t, "the write to start", func() bool {
+		if c.writeMu.TryLock() {
+			c.writeMu.Unlock()
+			return false
+		}
+		return true
+	})
+
+	ok := make(chan struct{})
+	go func() {
+		s.HasClient("stuck")
+		s.AutoUpdate()
+		close(ok)
+	}()
+
+	select {
+	case <-ok:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the client list is blocked by a write to a stuck client")
+	}
+
+	peer.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the send did not end after the connection closed")
+	}
+}
+
+// A write to a stuck client must not hold clientLock, even before the write
+// limit.
+func TestRouteStuckClientDoesNotHoldLock(t *testing.T) {
+	s := newCCTestServer()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c := newGuestClient("stuck", a)
+	c.maxCommandID = -1 // route skips clients that are up to date
+	s.clients["stuck"] = c
+
+	// no UUID, so route sends to all clients
+	checkStuckWriteKeepsLockFree(t, s, c, b, func() {
+		s.route(&Message{Type: MESSAGE_HEARTBEAT})()
+	})
+}
+
+// ListenUFS sends UFS_OPEN to the client, and that must not hold clientLock.
+func TestListenUFSStuckClientDoesNotHoldLock(t *testing.T) {
+	s := newCCTestServer()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c := newGuestClient("stuck", a)
+	s.clients["stuck"] = c
+
+	checkStuckWriteKeepsLockFree(t, s, c, b, func() {
+		s.ListenUFS("stuck")
+	})
+}
+
+// A write to a stuck client must not hold commandLock, even before the write
+// limit. Command users for the other clients must not wait for it.
+func TestSendCommandsStuckClientDoesNotHoldCommandLock(t *testing.T) {
+	s := newCCTestServer()
+	s.UseVMs = false
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	stuck := newGuestClient("stuck", a)
+	s.clients["stuck"] = stuck
+	s.clients["other"] = newGuestClient("other", drainConn(t))
+	id := s.NewCommand(&Command{Command: []string{"true"}})
+
+	// NewCommand started a sendCommands. It is stuck on the first write.
+	waitFor(t, "the write to start", func() bool {
+		if stuck.writeMu.TryLock() {
+			stuck.writeMu.Unlock()
+			return false
+		}
+		return true
+	})
+
+	ok := make(chan struct{})
+	go func() {
+		s.commandCheckIn(id, "other")
+		s.NewCommand(&Command{Command: []string{"false"}})
+		s.GetCommand(id)
+		s.DeleteCommand(id)
+		close(ok)
+	}()
+
+	select {
+	case <-ok:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the command list is blocked by a write to a stuck client")
+	}
+}
+
+// A command that clients delete during a write must not stop the server.
+func TestSendCommandsDeleteDuringWrite(t *testing.T) {
+	s := newCCTestServer()
+	s.UseVMs = false
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c := newGuestClient("slow", a)
+	s.clients["slow"] = c
+	id := s.NewCommand(&Command{Command: []string{"true"}})
+
+	waitFor(t, "the write to start", func() bool {
+		if c.writeMu.TryLock() {
+			c.writeMu.Unlock()
+			return false
+		}
+		return true
+	})
+
+	s.DeleteCommand(id)
+
+	// let the write finish, then wait for it
+	go io.Copy(io.Discard, b)
+	s.routeLock.Lock()
+	s.routeLock.Unlock()
+}
+
+// cc clear commands sets the ID counter back, so a new command can get the ID
+// of a command that is on the wire. The write must not count for the new one.
+func TestSendCommandsNewCommandWithSameIDDuringWrite(t *testing.T) {
+	s := newCCTestServer()
+	s.UseVMs = false
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c := newGuestClient("slow", a)
+	s.clients["slow"] = c
+	id := s.NewCommand(&Command{Command: []string{"true"}})
+
+	waitFor(t, "the write to start", func() bool {
+		if c.writeMu.TryLock() {
+			c.writeMu.Unlock()
+			return false
+		}
+		return true
+	})
+
+	s.commandLock.Lock()
+	next := &Command{ID: id, Serial: s.commands[id].Serial + 1}
+	s.commands[id] = next
+	s.commandLock.Unlock()
+
+	// let the write finish, then wait for it
+	go io.Copy(io.Discard, b)
+	s.routeLock.Lock()
+	s.routeLock.Unlock()
+
+	s.commandLock.Lock()
+	defer s.commandLock.Unlock()
+	if next.Issued != 0 {
+		t.Fatalf("write of the old command counted for the new one: Issued = %v", next.Issued)
+	}
+}

@@ -113,11 +113,16 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 	return vms, nil
 }
 
-// processes finds all the `qemu-system-x86` processes running and determines
+// processes finds all the `qemu-system-*` processes running and determines
 // which ones are related to minimega by looking at the process arguments for
 // specific -name and -uuid options.
 func processes() (map[string]QemuProcess, error) {
-	d, err := os.Open("/proc")
+	return processesIn("/proc")
+}
+
+// processesIn is processes with the proc file system at proc.
+func processesIn(proc string) (map[string]QemuProcess, error) {
+	d, err := os.Open(proc)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +154,9 @@ func processes() (map[string]QemuProcess, error) {
 				continue
 			}
 
-			body, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			dir := filepath.Join(proc, name)
+
+			body, err := ioutil.ReadFile(filepath.Join(dir, "stat"))
 			if err != nil {
 				continue
 			}
@@ -159,8 +166,8 @@ func processes() (map[string]QemuProcess, error) {
 			start := strings.IndexRune(data, '(') + 1
 			end := strings.IndexRune(data[start:], ')')
 
-			if name := data[start : start+end]; name == "qemu-system-x86" {
-				body, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+			if name := data[start : start+end]; strings.HasPrefix(name, "qemu-system-") {
+				body, err := ioutil.ReadFile(filepath.Join(dir, "cmdline"))
 				if err != nil {
 					continue
 				}
