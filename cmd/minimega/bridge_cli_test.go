@@ -53,6 +53,14 @@ func TestTapCreateIPFailureIsReported(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 
+	// the command leaves the bridge registered; destroy it, with the fake
+	// tools still on PATH, so that its snooper goroutine ends
+	t.Cleanup(func() {
+		if err := bridges.DestroyBridge("lo"); err != nil {
+			t.Errorf("destroy the bridge: %v", err)
+		}
+	})
+
 	ns := &Namespace{Name: "ns", Taps: map[string]bool{}}
 	c := &minicli.Command{
 		BoolArgs: map[string]bool{"create": true},

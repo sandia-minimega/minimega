@@ -139,6 +139,7 @@ func TestHandleMessagesSurvivesUnknownTID(t *testing.T) {
 	go p.handleMessages()
 
 	r := p.NewReader("pipe")
+	t.Cleanup(r.Close)
 
 	p.Messages <- &meshage.Message{Body: Message{Type: MESSAGE_QUERY_RESPONSE, TID: 12345}}
 	p.Messages <- &meshage.Message{Body: Message{
@@ -258,6 +259,7 @@ func TestWriteOrder(t *testing.T) {
 func TestWriteReleasesBacklog(t *testing.T) {
 	plumber := New(nil)
 	r := plumber.NewReader("foo")
+	t.Cleanup(r.Close)
 
 	// nothing reads r yet, so the first value blocks and the rest queue up
 	for i := 0; i < 101; i++ {
@@ -300,6 +302,7 @@ func TestWriteOrderManyPipes(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		pipe := fmt.Sprintf("pipe%d", i)
 		r := plumber.NewReader(pipe)
+		t.Cleanup(r.Close)
 
 		go func() {
 			for j := 0; j < orderCount/4; j++ {
@@ -445,6 +448,7 @@ func plumbAndWait(t *testing.T, plumber *Plumber, src, dst string) {
 func TestPipelineFromWrites(t *testing.T) {
 	plumber := New(nil)
 	out := plumber.NewReader("bar")
+	t.Cleanup(out.Close)
 	plumbAndWait(t, plumber, "foo", "bar")
 
 	go func() {
@@ -469,6 +473,7 @@ func TestPipelineFromMesh(t *testing.T) {
 	go plumber.handleMessages()
 
 	out := plumber.NewReader("bar")
+	t.Cleanup(out.Close)
 	plumbAndWait(t, plumber, "foo", "bar")
 
 	go func() {
@@ -609,7 +614,10 @@ func replacePipe(t *testing.T, plumber *Plumber, pipe string) (*Pipe, *Reader) {
 		t.Fatalf("PipeDelete returned error: %v", err)
 	}
 
-	return stale, plumber.NewReader(pipe)
+	r := plumber.NewReader(pipe)
+	t.Cleanup(r.Close)
+
+	return stale, r
 }
 
 // TestSendWithReplacedPipe checks that a value taken from the queue of a pipe

@@ -166,7 +166,13 @@ func fakeMinimega(t *testing.T) {
 
 	old, oldmm := *f_base, mm
 	*f_base, mm = dir, nil
-	t.Cleanup(func() { *f_base, mm = old, oldmm })
+	t.Cleanup(func() {
+		// an open client keeps its server goroutine in Decode
+		if mm != nil {
+			mm.Close()
+		}
+		*f_base, mm = old, oldmm
+	})
 }
 
 // An error response with More=true makes screenshotHandler return early; the
