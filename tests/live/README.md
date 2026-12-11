@@ -41,7 +41,8 @@ flowchart LR
    initramfs lives in RAM (it may use about half of it), so the guests get
    352–448 MB each: 23 VMs take ~8.9 GB of a standard runner's 16 GB.
    CI caches the guest. The cache key changes each week and when
-   `image/`, `run.sh`, or the `vmbetter` source changes. With a cached guest,
+   `image/`, `run.sh`, or the non-test source of `vmbetter`, `vmconfig`, or
+   `nbd` changes. With a cached guest,
    `run.sh` replaces `miniccc`, `minirouter`, and `protonuke` in the initrd
    with the ones in the image under test (`LIVE_GUEST_AGENTS=1`).
 3. **Deployment** — the container starts with the flags from
@@ -191,6 +192,32 @@ sudo LIVE_PULL=0 LIVE_GUEST_DIR=/path/to/x86-guest \
 
 The image must contain `qemu-system-x86_64`. The suite passes this way, only
 slower.
+
+## Coverage
+
+The Live Tests workflow builds the image itself for a pull request and for a
+manual run with no `image` input. In those runs, it also measures coverage:
+
+1. It builds `minimega` and `miniweb` with coverage counters
+   (`--build-arg COVERAGE=1`) and sets `LIVE_COVERDIR`.
+2. `run.sh` mounts that directory in the container as `GOCOVERDIR`. It stops
+   the container with `docker stop`, so that both processes exit and write
+   their counters.
+3. The job runs the unit tests of the daemons (`cmd/minimega`, `cmd/miniccc`,
+   `cmd/miniweb`, `cmd/minirouter`, and `cmd/rond`) as root.
+4. It merges both profiles. If a daemon is under its floor in
+   `.github/coverage-floors-tier2.yml`, the job fails.
+
+The profiles are in the `live-coverage` artifact. A run on `master`, or a run
+with an `image` input, tests an image without counters and skips this check.
+
+To collect the counters locally:
+
+```bash
+docker build --build-arg COVERAGE=1 -t minimega:cover -f docker/Dockerfile .
+sudo LIVE_PULL=0 LIVE_COVERDIR=/tmp/live-cover tests/live/run.sh minimega:cover
+go tool covdata percent -i=/tmp/live-cover
+```
 
 ## Changing the tests
 
