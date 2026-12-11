@@ -8,6 +8,8 @@ import (
 	"encoding/gob"
 	"math/rand"
 	"net"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,8 +150,8 @@ func TestSetDegreeRaces(t *testing.T) {
 	t.Run("GetDegree", func(t *testing.T) {
 		n := testNode(t, "a")
 
-		// The read takes no lock and logs nothing after the writer starts, and
-		// the writer does no sync before its write: no order exists.
+		// No sync orders the read with the write, so the race detector stays
+		// quiet only when both take clientLock.
 		done := make(chan struct{})
 		go func() {
 			n.SetDegree(0)
@@ -161,21 +163,44 @@ func TestSetDegreeRaces(t *testing.T) {
 
 	t.Run("newConnection", func(t *testing.T) {
 		n := testNode(t, "a")
+		p1, p2 := net.Pipe()
 
-		// degreeLock keeps the checkDegree of SetDegree away from clientLock
-		// until after the read of newConnection.
-		n.degreeLock.Lock()
 		done := make(chan struct{})
 		go func() {
-			n.SetDegree(0)
+			n.newConnection(p1)
 			close(done)
 		}()
-		p1, p2 := net.Pipe()
+
+		// Write after the read, which clientLock then orders only when the read
+		// holds it. A stack trace orders the two with no sync the race detector sees.
+		polltest.Until(t, "newConnection to send its name", func() bool {
+			return goroutineIn("(*Node).newConnection", "net.(*pipe).write")
+		})
+		n.SetDegree(0)
 		p2.Close()
-		n.newConnection(p1)
-		<-done
-		n.degreeLock.Unlock()
+		polltest.Within(t, "newConnection to return", func() { <-done })
 	})
+}
+
+// goroutineIn reports whether the stack of a goroutine has each of frames.
+func goroutineIn(frames ...string) bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		found := true
+		for _, f := range frames {
+			if !strings.Contains(g, f) {
+				found = false
+				break
+			}
+		}
+		if found {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Bug F4: clientHandler reads n.msaTimeout without msaLock.
@@ -188,8 +213,8 @@ func TestSetMSATimeoutWhileClientHandlerRuns(t *testing.T) {
 	addClient(n, "b", p1)
 	done := serve(n, "b")
 
-	// The handler sent the start MSA under msaLock and reads msaTimeout after
-	// the unlock, so no lock orders its read with the write below.
+	// No sync orders the handler's reads of msaTimeout with the writes below,
+	// so the race detector stays quiet only when both take msaLock.
 	enc, dec := gob.NewEncoder(q1), gob.NewDecoder(q1)
 	var msa Message
 	if err := dec.Decode(&msa); err != nil {
@@ -204,6 +229,19 @@ func TestSetMSATimeoutWhileClientHandlerRuns(t *testing.T) {
 	if err := enc.Encode(Message{Command: ACK, ID: msa.ID}); err != nil {
 		t.Fatalf("encode the ACK: %v", err)
 	}
+
+	// The handler reads msaTimeout again for the write deadline of its ACK.
+	if err := enc.Encode(Message{Command: MESSAGE, Source: "b", ID: 7}); err != nil {
+		t.Fatalf("encode the message: %v", err)
+	}
+	n.SetMSATimeout(2)
+	var ack Message
+	if err := dec.Decode(&ack); err != nil {
+		t.Fatalf("decode the ACK of the message: %v", err)
+	}
+	if ack.Command != ACK || ack.ID != 7 {
+		t.Errorf("reply = %v, want an ACK of ID 7", &ack)
+	}
 	q1.Close()
 	polltest.Within(t, "the handler to return", func() { <-done })
 }
@@ -216,8 +254,8 @@ func TestDotWhileNetworkUpdates(t *testing.T) {
 	n.network = mesh{"a": {"b"}, "b": {"a"}}
 	n.updateNetwork = true
 
-	// Dot takes no lock and logs nothing after the writer starts, and the
-	// writer does no sync before its write: no order exists.
+	// No sync orders Dot with the write, so the race detector stays quiet only
+	// when both take meshLock.
 	done := make(chan struct{})
 	go func() {
 		n.checkUpdateNetwork()
