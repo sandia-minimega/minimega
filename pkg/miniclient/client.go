@@ -54,6 +54,10 @@ type Response struct {
 	Suggest []string `json:",omitempty"`
 }
 
+// ErrDisconnected is the connection error when minimega closes the connection
+// before a reply is complete. A plain "quit" closes it without replying.
+var ErrDisconnected = errors.New("server disconnected")
+
 type Conn struct {
 	url string
 
@@ -140,7 +144,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 				return
 			}
 			if err == io.EOF {
-				mm.err = errors.New("server disconnected")
+				mm.err = ErrDisconnected
 				return
 			} else if err != nil {
 				mm.err = fmt.Errorf("local command gob decode: %v", err)
@@ -220,7 +224,7 @@ func (mm *Conn) Run(cmd string) chan *Response {
 			var r Response
 			if err := mm.dec.Decode(&r); err != nil {
 				if err == io.EOF {
-					mm.err = errors.New("server disconnected")
+					mm.err = ErrDisconnected
 					return
 				}
 
@@ -248,8 +252,14 @@ func (mm *Conn) Run(cmd string) chan *Response {
 	return out
 }
 
-// Run a command and print the response.
-func (mm *Conn) RunAndPrint(cmd string, page bool) {
+// RunAndPrint runs cmd, prints each response and writes any response errors to
+// stderr. It returns the first response error or, when no response carried one,
+// the connection's stored error (a send, read or decode failure, or
+// ErrDisconnected), so that callers can report failure. The stored error is not
+// cleared between calls, so on a reused Conn it may come from an earlier call.
+func (mm *Conn) RunAndPrint(cmd string, page bool) error {
+	var first error
+
 	for resp := range mm.Run(cmd) {
 		if page && mm.Pager != nil {
 			mm.Pager.Page(resp.Rendered)
@@ -259,8 +269,18 @@ func (mm *Conn) RunAndPrint(cmd string, page bool) {
 
 		if err := resp.Resp.Error(); err != "" {
 			fmt.Fprintln(os.Stderr, err)
+
+			if first == nil {
+				first = errors.New(err)
+			}
 		}
 	}
+
+	if first != nil {
+		return first
+	}
+
+	return mm.Error()
 }
 
 func (mm *Conn) Suggest(input string) []string {
@@ -277,7 +297,7 @@ func (mm *Conn) Suggest(input string) []string {
 	var r Response
 	if err := mm.dec.Decode(&r); err != nil {
 		if err == io.EOF {
-			mm.err = errors.New("server disconnected")
+			mm.err = ErrDisconnected
 			return nil
 		}
 
