@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -472,6 +473,38 @@ func TestQMPConcurrentCommandsGetOwnReplies(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+}
+
+// HMP must wait for vm.lock, which launch holds while connectQMP sets vm.q.
+func TestHMPWaitsForVMLock(t *testing.T) {
+	vm, _ := newTestKVM(t, hmpHandler(func(string) string { return "old" }))
+	relaunched, _ := newTestKVM(t, hmpHandler(func(string) string { return "new" }))
+
+	type result struct {
+		out string
+		err error
+	}
+	done := make(chan result, 1)
+
+	vm.lock.Lock()
+	go func() {
+		out, err := vm.HMP("info status")
+		done <- result{out, err}
+	}()
+
+	select {
+	case r := <-done:
+		vm.lock.Unlock()
+		t.Fatalf("HMP ran while vm.lock was held: %q, %v", r.out, r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	vm.q = relaunched.q
+	vm.lock.Unlock()
+
+	if r := <-done; r.err != nil || r.out != "new" {
+		t.Errorf("HMP got %q, %v, want the reply of the new connection", r.out, r.err)
+	}
 }
 
 func TestReadQemuOverrideMalformed(t *testing.T) {
