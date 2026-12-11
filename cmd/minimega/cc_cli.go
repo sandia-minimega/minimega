@@ -45,16 +45,56 @@ var ccCLIHandlers = []minicli.Handler{
 	{ // cc
 		HelpShort: "command and control commands",
 		HelpLong: `
-Command and control for VMs running the miniccc client. Commands may include
-regular commands, backgrounded commands, and any number of sent and/or received
-files. Commands will be executed in command creation order. For example, to
-send a file 'foo' and display the contents on a remote VM:
+Command and control for VMs running the miniccc client. Each call to cc send,
+recv, exec, exec-once, background, background-once, test-conn, log level,
+process kill, or process killall posts one command with its own ID. Commands
+will be executed in command creation order. For example, to send a file 'foo'
+and display the contents on a remote VM:
 
 	cc send foo
-	cc exec cat foo
+	cc exec cat /tmp/miniccc/files/foo
+
+The client stores a sent file under the same relative name in the files
+directory below its -path directory, /tmp/miniccc/files by default. A client
+that already has a file with that name keeps the old file. The client creates
+a sent file with the permission bits of the file on the host, minus the umask
+of the client. Commands run in the working directory of the client, so give the
+full path of a sent file. A program name without a slash is also searched for
+in the files directory. The output of a command is stored as a response: use
+'cc responses' to display it.
 
 Files to be sent must be in the filepath directory, as set by the -filepath
-flag when launching minimega.
+flag when launching minimega. In a namespace other than the default namespace,
+a relative file name is looked up in <filepath>/<namespace> first, and then in
+the filepath directory. On a mesh of several hosts, a file that exists only in
+<filepath>/<namespace> is stored on the client as <namespace>/<name>. File
+names can contain globs. A glob can match directories, but directories are not
+sent. A host that does not have a file gets it over the mesh.
+
+'cc recv <file>...' makes the client send files back to minimega. Each file
+must be an absolute path on the client, for example /foo/bar.out, and it can
+contain a glob. The files are stored with the responses of the command. A
+directory cannot be received.
+
+The client runs one command at a time. 'cc exec' waits until the program ends,
+so the commands after it, also 'cc process kill', wait too. 'cc background'
+starts the program and continues, and stores no exit code and no output of the
+program. If the client does not find the program, the stderr file has the
+error. Any other start error is only in the log of miniccc. Programs run
+without a shell, so use a shell for pipes and redirects, for example:
+
+	cc exec bash -c "uname -a > /tmp/uname.out"
+
+The options stdin=, stdout=, stderr=, and session= must come before the
+program name.
+
+'cc process list <vm name, uuid, or all>' shows the processes that
+'cc background' started on connected clients. 'cc process kill <pid or all>'
+and 'cc process killall <name>' post commands that run on each client that
+matches the filter. They act only on processes that 'cc background' started.
+'killall' kills each of those processes whose command line contains the name.
+'cc log level <level>' also posts a command: it sets the log level of miniccc
+on each client that matches the filter.
 
 Executed commands can have their stdio tied to pipes used by the plumb and pipe
 APIs. To use named pipes, simply specify stdin, stdout, or stderr as a
@@ -63,9 +103,23 @@ key=value pair. For example:
 	cc exec stderr=foo cat server.log
 	cc background stdin=foo stdout=bar /usr/bin/program
 
+Output that goes to a pipe is not stored in the response.
+
+A command stays in the command list until you delete it. Each client that
+connects, also a client that connects again after a reboot or after it lost its
+connection, runs every matching command in the list. Exec-once and
+background-once commands that the server already sent are not included. On
+Linux, a client that only lost its connection keeps its background programs, so
+it starts a second copy of each program whose 'cc background' command is still
+in the list. 'cc clients' shows only the connected clients. The server drops a
+client 30 to 60 seconds after its last heartbeat, and at once when the
+connection closes.
+
 Executed commands can also be marked to be sent to miniccc clients only once.
 This will prevent the command from being sent again if the client restarts (for
-example, after a reboot).
+example, after a reboot). The server sends the command one time, to the clients
+that are connected and match the filter when you post it. A client that
+connects later does not receive it.
 
 	cc exec-once shutdown -r now
 
@@ -82,18 +136,60 @@ On Windows, the command fails if no user is logged in or if "session=elevated"
 is selected and the logged-in user does not have privileges. On Linux, the
 session option is ignored and commands run as the miniccc client's own user.
 
-Responses are organized in a structure within <filepath>/miniccc_responses, and
-include subdirectories for each client response named by the client's UUID.
-Responses can also be displayed on the command line with the 'responses'
-command.
+Responses are stored on the host that the client is connected to, in
+<filepath>/miniccc_responses/<command ID>/<client UUID>. In a namespace other
+than the default namespace, the path is
+<filepath>/<namespace>/miniccc_responses. The stdout and stderr files are
+present only if the command wrote output. The exitcode file is present for
+'cc exec' and 'cc exec-once'. A received file is stored under its full path on
+the client. The client sends its responses with its heartbeat, about every 5
+seconds. Responses can also be displayed on the command line with the
+'responses' command.
+
+'cc responses <id, prefix, or all>' prints the files of the commands. Each file
+follows its path below miniccc_responses, unless you add 'raw'. Exit codes are
+not included.
 
 Responses to executed commands (not backgrounded) will include the command's
 exit code, which can be displayed with the 'exitcode' command.
+'cc exitcode <id> <vm name, hostname, or uuid>' works only while the client is
+connected.
+
+'cc prefix <name>' marks each command that you post afterward with the name.
+Use the name in place of an ID with 'cc responses', 'cc delete command', and
+'cc delete response'. 'cc prefix' without an argument shows the prefix, and
+'clear cc prefix' removes it. Do not use a number or the word all as a prefix:
+'cc responses' and 'cc delete' read it as an ID or as all.
+
+'cc commands' lists the commands. The responses column counts the responses
+from clients, and the issued column counts the times that the server sent the
+command to a client. The sent and received columns list the files of 'cc send'
+and 'cc recv', and the connectivity column shows the 'cc test-conn' target.
+
+'cc delete command <id, prefix, or all>' removes commands from the list.
+Clients that did not get a command yet do not get it, and a program that a
+client already started does not stop. 'cc delete response <id, prefix, or all>'
+deletes the stored responses. 'cc delete command all' and 'clear cc commands'
+also set the next command ID back to 1, and do not delete the responses. A new
+command with a used ID writes into the old response directory, and replaces the
+stdout and stderr files only if it writes output. To delete responses by
+prefix, delete them before the commands, because a prefix is found through the
+command list. 'router <vm> commit' posts its own commands with the prefix
+minirouter-<vm name>. If you delete them, a router that reboots does not get
+its configuration again.
 
 Filters may be set to limit which clients may execute a posted command.  For
 example, to filter on VMs that are running windows and have a specific IP.
 
 	cc filter os=windows ip=10.0.0.1
+
+The keys uuid, hostname, arch, os, ip, and mac match the values that the client
+reports. The ip value can also be a CIDR, such as ip=10.0.0.0/24, and ip and
+mac match if any address of the client matches. A client must match every key.
+Each "cc filter" command replaces the previous filter. "cc filter" without
+arguments shows the filter, and "clear cc filter" removes it. Each command
+keeps the filter that was set when you posted it. "cc rtunnel" also uses the
+filter.
 
 Users can also filter by VM tags. For example, to filter on VMs that have the
 tag with key foo and value bar set:
@@ -108,9 +204,14 @@ treated as tags:
 Users can also filter by any column in "vm info" using a similar syntax:
 
 	cc filter name=server
-	cc filter vlan=DMZ
+	cc filter state=RUNNING
 
 "vm info" columns take precedence over tags when both define the same key.
+The value must equal the text that "vm info" shows for the column. A column
+that holds a list, such as vlan or ip6, shows as [value, value], and a VLAN
+alias shows as alias (number). Quote a value that contains a space:
+
+	cc filter "vlan=[DMZ (101)]"
 
 "cc mount" allows direct access to a guest's filesystem over the command and
 control connection. When given a VM uuid or name and a path, the VM's
@@ -118,11 +219,18 @@ filesystem is mounted to the local machine at the provided path. "cc mount"
 without arguments displays the existing mounts. Users can use "clear cc mount"
 to unmount the filesystem of one or all VMs. This should be done before killing
 or stopping the VM ("clear namespace <name>" will handle this automatically).
+The mount path is required, and it must be an existing directory. The client
+must be connected, and minimega needs the privilege to mount filesystems, which
+usually means root. "clear cc mount" also accepts a mount path in place of a VM
+name or uuid.
 
 "cc tunnel" allows users to tunnel TCP connections to a local port through a VM
 to a remote port. The local port will be created on the minimega cluster host
 that the tunneling VM is running on. The remote port can be on the same VM or on
 a different VM the tunneling VM has network access to.
+"cc tunnel list <vm name, uuid, or all>" shows the forward tunnels, and
+"cc tunnel close <vm name or uuid> <id>" closes the tunnel with that ID from the
+list. The local port accepts connections on all interfaces of the host.
 
 "cc rtunnel" creates reverse tunnels. Each connected client that matches the
 current filter listens on the source port and tunnels TCP connections back to
@@ -133,7 +241,9 @@ access to. For example, to connect port 4444 on each client to a web server:
 	cc rtunnel 4444 myserver 80
 
 "cc rtunnel list" shows the reverse tunnels that are open on each client, or
-only on the given VM. "cc tunnel list" does not show reverse tunnels.
+only on the given VM. "cc tunnel list" does not show reverse tunnels. There is
+no command to close a reverse tunnel: it stays open until the client
+disconnects.
 
 "cc rtunnel" returns an error if no client matches the filter. If a client does
 not open its tunnel, the error gives the UUID of that client. The tunnels on the
@@ -141,10 +251,12 @@ other clients stay open.
 
 "cc test-conn" allows users to test network connectivity from a guest to the
 given IP or domain name and port. The wait timeout should be specified as a Go
-duration string (e.g. 5s, 1m). If "udp" is used, a "base64 udp packet" that will
-generate a valid response must be specified. Results of the test will be written
-to the command's STDOUT file, whether it passed or failed. An example test is as
-follows:
+duration string (e.g. 5s, 1m). For "tcp", the client tries to connect until it
+succeeds or the wait time ends. For "udp", the client makes one attempt: it
+sends the "base64 udp packet", if one is given, and passes if the target sends
+any data within 500 ms. The packet is ignored for "tcp". Results of the test
+will be written to the command's STDOUT file, whether it passed or failed. An
+example test is as follows:
 
 	cc test-conn tcp 10.0.0.68 443 wait 10s
 
@@ -156,12 +268,29 @@ If it fails, STDOUT will instead contain the following:
 
 	10.0.0.68:443 | fail
 
+"cc listen <port>" makes each host in the namespace accept TCP connections from
+miniccc clients on the port. Until you run it, a client that uses TCP cannot
+connect. Such a client connects with "miniccc -parent <host> -port <port>". It
+must run in a VM of the namespace, and <host> must be the host that runs that
+VM. Clients in containers and clients that use virtio-serial do not need
+"cc listen".
+
+"cc clients" lists the connected clients, and "cc" without arguments shows
+their number.
+
 "cc auto-update true" lets miniccc clients replace their binary with a matching
 miniccc binary from the files directory when the two binaries are different.
 When you enable the setting, each host gets the binaries over the mesh. The
 update kills the background processes that the client started. "cc clients"
 shows the capabilities of each client. Clients without the "auto-update"
-capability need a manual update.
+capability need a manual update. "cc auto-update" without an argument shows
+the setting, and "cc auto-update false" turns it off. A client updates when it
+connects, so a client that is already connected updates after it connects
+again.
+
+The cc state, such as the commands, the filter, the prefix, and the responses,
+belongs to the active namespace. Most cc commands run on every host in the
+namespace.
 
 For more documentation, see the article "Command and Control API Tutorial".`,
 		Patterns: []string{
@@ -221,7 +350,16 @@ For more documentation, see the article "Command and Control API Tutorial".`,
 		HelpShort: "reset command and control state",
 		HelpLong: `
 Resets state for the command and control infrastructure provided by minimega.
-See "help cc" for more information.`,
+"clear cc" clears the filter, the prefix, the commands, the responses, and the
+mounts. It does not close listeners or tunnels, and it does not change the
+auto-update setting. "clear cc commands", "clear cc filter", "clear cc prefix",
+and "clear cc responses" each clear only that item. "clear cc mount" unmounts
+one VM, the mount at a path, or all mounts.
+
+"clear cc commands" sets the next command ID back to 1 and does not delete the
+responses, so new commands write into the old response directories. It also
+removes the commands that "router <vm> commit" posted, so a router that reboots
+does not get its configuration again. See "help cc" for more information.`,
 		Patterns: []string{
 			"clear cc",
 			"clear cc <commands,>",
