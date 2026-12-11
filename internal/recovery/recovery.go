@@ -196,7 +196,8 @@ func statName(stat string) string {
 func cmdlineIDs(cmdline string) (name, uuid string) {
 	args := strings.Split(cmdline, "\x00")
 
-	for i := len(args) - 1; i >= 0; i-- {
+	// the last argument has no value after it
+	for i := len(args) - 2; i >= 0; i-- {
 		switch args[i] {
 		case "-name":
 			name = args[i+1]

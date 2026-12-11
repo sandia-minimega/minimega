@@ -455,6 +455,15 @@ func TestProcesses(t *testing.T) {
 			want: map[string]QemuProcess{},
 		},
 		{
+			// Bug R3: a cmdline that ended with -name or -uuid panicked.
+			name: "cmdline ends with -name",
+			files: map[string]string{
+				"700/stat":    qemuStat(700),
+				"700/cmdline": "qemu\x00-uuid\x00U7\x00-name",
+			},
+			want: map[string]QemuProcess{},
+		},
+		{
 			name:  "more than one batch",
 			files: batch,
 			want:  map[string]QemuProcess{"U15": {PID: 1015, UUID: "U15", VMID: "15"}},
@@ -494,6 +503,57 @@ func TestProcesses(t *testing.T) {
 
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("processes() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCmdlineIDs(t *testing.T) {
+	tests := []struct {
+		name     string
+		cmdline  string
+		wantName string
+		wantUUID string
+	}{
+		{
+			name:     "name before uuid",
+			cmdline:  cmdline("qemu-system-x86_64", "-name", "7", "-uuid", "U", "-m", "512"),
+			wantName: "7",
+			wantUUID: "U",
+		},
+		{
+			name:     "uuid before name",
+			cmdline:  cmdline("qemu-system-x86_64", "-uuid", "U", "-name", "7"),
+			wantName: "7",
+			wantUUID: "U",
+		},
+		{
+			name:    "neither",
+			cmdline: cmdline("qemu-system-x86_64", "-m", "512"),
+		},
+		{
+			// Bug R3: a cmdline that ended with -name or -uuid panicked.
+			name:     "ends with -name",
+			cmdline:  "qemu\x00-uuid\x00U\x00-name",
+			wantUUID: "U",
+		},
+		{
+			// Bug R3: a cmdline that ended with -name or -uuid panicked.
+			name:     "ends with -uuid",
+			cmdline:  "qemu\x00-name\x007\x00-uuid",
+			wantName: "7",
+		},
+		{
+			name:    "empty",
+			cmdline: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			name, uuid := cmdlineIDs(tt.cmdline)
+			if name != tt.wantName || uuid != tt.wantUUID {
+				t.Errorf("cmdlineIDs(%q) = %q, %q, want %q, %q", tt.cmdline, name, uuid, tt.wantName, tt.wantUUID)
 			}
 		})
 	}
