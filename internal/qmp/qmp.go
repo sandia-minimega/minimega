@@ -87,6 +87,9 @@ func (q *Conn) connect(s string) error {
 }
 
 func success(v map[string]interface{}) bool {
+	if v == nil {
+		return false
+	}
 	for k, e := range v {
 		if k != "return" {
 			return false

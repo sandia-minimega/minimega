@@ -6,9 +6,15 @@ package qmp
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 const (
@@ -54,6 +60,170 @@ func lastCommand(t *testing.T, f *fake) map[string]interface{} {
 	}
 
 	return cmds[len(cmds)-1]
+}
+
+// waitStopped waits until the reader of q has stopped.
+func waitStopped(t *testing.T, q *Conn) {
+	t.Helper()
+
+	polltest.Within(t, "the reader to stop", func() { drain(q) })
+}
+
+func TestDial(t *testing.T) {
+	tests := []struct {
+		name  string
+		cfg   fakeConfig
+		check func(t *testing.T, f *fake, err error)
+	}{
+		{
+			name: "greeting is not JSON",
+			cfg:  fakeConfig{greeting: "not json"},
+			check: func(t *testing.T, f *fake, err error) {
+				t.Helper()
+				if err == nil {
+					t.Errorf("Dial() gave no error")
+				}
+				if got := f.commands(); len(got) != 0 {
+					t.Errorf("the fake received %v, want nothing", got)
+				}
+			},
+		},
+		{
+			name: "greeting is not an object",
+			cfg:  fakeConfig{greeting: "[]"},
+			check: func(t *testing.T, _ *fake, err error) {
+				t.Helper()
+				if err == nil {
+					t.Errorf("Dial() gave no error")
+				}
+			},
+		},
+		{
+			name: "capabilities write fails",
+			cfg:  fakeConfig{closeRead: true},
+			check: func(t *testing.T, _ *fake, err error) {
+				t.Helper()
+				if !errors.Is(err, syscall.EPIPE) {
+					t.Errorf("Dial() = %v, want EPIPE", err)
+				}
+			},
+		},
+		{
+			name: "capabilities reply is not JSON",
+			cfg:  fakeConfig{capsReply: "}"},
+			check: func(t *testing.T, _ *fake, err error) {
+				t.Helper()
+				if err == nil || err.Error() == "failed success" {
+					t.Errorf("Dial() = %v, want a decode error", err)
+				}
+			},
+		},
+		{
+			name: "capabilities refused",
+			cfg:  fakeConfig{capsReply: `{"error":{"class":"CommandNotFound","desc":"x"}}`},
+			check: func(t *testing.T, _ *fake, err error) {
+				t.Helper()
+				if got := errText(err); got != "failed success" {
+					t.Errorf("Dial() = %q, want %q", got, "failed success")
+				}
+			},
+		},
+		// Bug Q2: a null capabilities reply counted as success.
+		{
+			name: "capabilities reply is null",
+			cfg:  fakeConfig{capsReply: "null"},
+			check: func(t *testing.T, _ *fake, err error) {
+				t.Helper()
+				if got := errText(err); got != "failed success" {
+					t.Errorf("Dial() = %q, want %q", got, "failed success")
+				}
+			},
+		},
+	}
+
+	t.Run("good handshake", func(t *testing.T) {
+		f := newFake(t, fakeConfig{})
+		f.dial(t)
+
+		want := []map[string]interface{}{{"execute": "qmp_capabilities"}}
+		if diff := cmp.Diff(want, f.commands()); diff != "" {
+			t.Errorf("commands (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("no socket", func(t *testing.T) {
+		q, err := Dial(filepath.Join(t.TempDir(), "missing"))
+		if err == nil {
+			drain(&q)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Dial() = %v, want %v", err, fs.ErrNotExist)
+		}
+	})
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFake(t, tt.cfg)
+
+			q, err := Dial(f.path)
+			if err == nil {
+				f.hangup()
+				waitStopped(t, &q)
+			}
+			tt.check(t, f, err)
+		})
+	}
+}
+
+func TestReaderStopped(t *testing.T) {
+	// Bug Q2: a command that got no reply returned nil.
+	want := map[string]string{
+		"Raw":                 "received nil status",
+		"Status":              "received nil status",
+		"Start":               "could not start VM",
+		"Stop":                "could not stop VM",
+		"BlockdevEject":       "eject failed: map[]",
+		"BlockdevChange":      "change failed: map[]",
+		"Pmemsave":            "pmemsave",
+		"BlockdevSnapshot":    "blockdev_snapshot",
+		"Screendump":          "screendump",
+		"SaveDisk":            "error in qmp SaveDisk",
+		"MigrateDisk":         "migrate",
+		"QueryMigrate":        "invalid query-migrate response: map[]",
+		"QueryBlock":          "received nil status",
+		"QueryBlockJobs":      "received nil status",
+		"HumanMonitorCommand": "received nil response",
+		"DriveAdd":            "received nil response",
+		"USBDeviceAdd":        "received nil response",
+		"NetDevAdd":           "received nil response",
+		"NicAdd":              "received nil response",
+		"USBDeviceDel":        "received nil response",
+		"DriveDel":            "received nil response",
+	}
+
+	for _, c := range calls {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t, fakeConfig{})
+			q := f.dial(t)
+
+			f.send("}")
+			waitStopped(t, q)
+
+			if got := errText(c.run(q)); got != want[c.name] {
+				t.Errorf("%s() = %q, want %q", c.name, got, want[c.name])
+			}
+		})
+	}
+
+	// Bug Q2: a null reply counted as success.
+	t.Run("null reply", func(t *testing.T) {
+		f := newFake(t, replyWith("null"))
+		q := f.dial(t)
+
+		if got := errText(q.Start()); got != "could not start VM" {
+			t.Errorf("Start() = %q, want %q", got, "could not start VM")
+		}
+	})
 }
 
 func TestCommands(t *testing.T) {
