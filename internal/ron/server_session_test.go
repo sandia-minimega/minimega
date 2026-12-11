@@ -21,6 +21,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 const sessionUUID = "0b8a5a3e-6f2d-4c1b-9e7a-3d5f1c2b4a69"
@@ -94,30 +96,20 @@ func ccCalls(vm *ccFakeVM) []bool {
 	return append([]bool(nil), vm.calls...)
 }
 
-// waitFor fails the test when cond is not true within 5 seconds.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %v", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 // waitCCCalls waits until the SetCCActive calls of vm are want.
 func waitCCCalls(t *testing.T, vm *ccFakeVM, want ...bool) {
 	t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for got := ccCalls(vm); !reflect.DeepEqual(got, want); got = ccCalls(vm) {
-		if time.Now().After(deadline) {
-			t.Fatalf("SetCCActive calls = %v, want %v", got, want)
+	var got []bool
+	defer func() {
+		if t.Failed() {
+			t.Logf("SetCCActive calls = %v, want %v", got, want)
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	}()
+	polltest.Until(t, fmt.Sprintf("SetCCActive calls %v", want), func() bool {
+		got = ccCalls(vm)
+		return reflect.DeepEqual(got, want)
+	})
 }
 
 // newSessionServer returns a server for tests that run client handlers. It has
@@ -142,7 +134,7 @@ func newSessionServer(t *testing.T, vms ...VM) *Server {
 		}
 		s.listenersLock.Unlock()
 
-		waitFor(t, "the listeners to close", func() bool {
+		polltest.Until(t, "the listeners to close", func() bool {
 			s.listenersLock.Lock()
 			defer s.listenersLock.Unlock()
 			return len(s.listeners) == 0
@@ -546,7 +538,7 @@ func TestClientHandlerRecordsHeartbeat(t *testing.T) {
 		},
 	})
 
-	waitFor(t, "the check-in of command 1", func() bool {
+	polltest.Until(t, "the check-in of command 1", func() bool {
 		return slices.Contains(s.GetCommand(1).CheckedIn, sessionUUID)
 	})
 
@@ -594,7 +586,7 @@ func TestClientHandlerSkipsEmptyResponseFiles(t *testing.T) {
 		},
 	})
 
-	waitFor(t, "the check-in of command 1", func() bool {
+	polltest.Until(t, "the check-in of command 1", func() bool {
 		return slices.Contains(s.GetCommand(1).CheckedIn, sessionUUID)
 	})
 
@@ -630,7 +622,7 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 			offset += int64(len(part))
 
 			if i == 0 {
-				waitFor(t, "a temporary file", func() bool {
+				polltest.Until(t, "a temporary file", func() bool {
 					m := partials(t, filepath.Dir(path))
 					if len(m) != 1 {
 						return false
@@ -642,7 +634,7 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 			}
 		}
 
-		waitFor(t, path, func() bool {
+		polltest.Until(t, path, func() bool {
 			data, err := os.ReadFile(path)
 			return err == nil && string(data) == "first-middle-last"
 		})
@@ -658,7 +650,7 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 		}})
 
 		path := filepath.Join(dir, "single.txt")
-		waitFor(t, path, func() bool {
+		polltest.Until(t, path, func() bool {
 			data, err := os.ReadFile(path)
 			return err == nil && string(data) == "whole"
 		})

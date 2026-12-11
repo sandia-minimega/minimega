@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
@@ -242,15 +244,10 @@ func TestConsoleReapedWhenWebsocketNeverConnects(t *testing.T) {
 		t.Fatal("console was not registered")
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	polltest.Until(t, fmt.Sprintf("console %v to unregister and exit", pid), func() bool {
 		ptyMu.Lock()
 		n := len(ptys)
 		ptyMu.Unlock()
-		if n == 0 && syscall.Kill(pid, 0) != nil {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("console %v still registered or process alive after timeout", pid)
+		return n == 0 && syscall.Kill(pid, 0) != nil
+	})
 }

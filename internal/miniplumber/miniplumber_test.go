@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -128,18 +129,7 @@ func TestPlumbRejectsInvalidFileTerminalPosition(t *testing.T) {
 
 func waitForPipeline(t *testing.T, plumber *Plumber) {
 	t.Helper()
-
-	deadline := time.After(TIMEOUT)
-	for {
-		if len(plumber.Pipelines()) == 0 {
-			return
-		}
-		select {
-		case <-deadline:
-			t.Fatal("timed out waiting for pipeline")
-		case <-time.After(time.Millisecond):
-		}
-	}
+	polltest.UntilWithin(t, "no pipelines", TIMEOUT, func() bool { return len(plumber.Pipelines()) == 0 })
 }
 
 // A late QUERY_RESPONSE for an already-unregistered TID must not kill the

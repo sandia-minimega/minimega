@@ -15,20 +15,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/vishvananda/netlink"
 )
 
-// requireNetAdmin skips the test unless it runs as root and can create a tap.
-func requireNetAdmin(tb testing.TB) {
+// requireNetAdmin skips the test unless MM_TEST_PRIVILEGED=1, and fails it
+// when a named command is missing or the test cannot create a tap.
+func requireNetAdmin(tb testing.TB, commands ...string) {
 	tb.Helper()
-
-	if os.Geteuid() != 0 {
-		tb.Skip("requires root with CAP_NET_ADMIN")
-	}
+	testenv.RequirePrivileged(tb, commands...)
 
 	const probe = "mmtprobe"
 	if err := addTuntap(probe); err != nil {
-		tb.Skipf("requires CAP_NET_ADMIN and /dev/net/tun: %v", err)
+		tb.Fatalf("requires CAP_NET_ADMIN and /dev/net/tun: %v", err)
 	}
 	if err := destroyTap(probe); err != nil {
 		tb.Fatalf("destroy probe tap: %v", err)
@@ -86,11 +85,8 @@ func ipDetails(t *testing.T, name string) string {
 }
 
 func TestCreateTapMatchesIproute(t *testing.T) {
-	requireNetAdmin(t)
-
-	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("requires the ip command")
-	}
+	// sysfs shows the links of the host namespace, so this test runs there.
+	requireNetAdmin(t, "ip")
 
 	const ours, theirs = "mmtparity0", "mmtparity1"
 	cleanupLinks(t, ours, theirs)
@@ -123,6 +119,7 @@ func TestCreateTapMatchesIproute(t *testing.T) {
 }
 
 func TestCreateTapPersistsAfterProcessExits(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	const name = "mmtpersist"
@@ -154,6 +151,7 @@ func TestHelperCreateTap(t *testing.T) {
 }
 
 func TestCreateUpDestroyTap(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	const name = "mmtlife"
@@ -204,6 +202,7 @@ func TestCreateUpDestroyTap(t *testing.T) {
 }
 
 func TestDestroyTapsGroup(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	ours := []string{"mmtgrp0", "mmtgrp1", "mmtgrp2"}
@@ -251,6 +250,7 @@ func TestDestroyTapsGroup(t *testing.T) {
 }
 
 func TestDestroyTapsForeignLinkInGroup(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	ours := []string{"mmtown0", "mmtown1"}
