@@ -22,6 +22,11 @@ workflows:
         - 'actions/upload-artifact@v7.0.1'
         - 'actions/upload-pages-artifact@v5.0.0'
         - 'lycheeverse/lychee-action@v2.9.0'
+    '.github/workflows/fuzz.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-go@v7.0.0'
+        - 'actions/upload-artifact@v7.0.1'
     '.github/workflows/lint.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
