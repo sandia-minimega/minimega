@@ -259,3 +259,39 @@ func TestOldHandlerKeepsNewerClient(t *testing.T) {
 		t.Errorf("clients[b] = %p, want the newer client %p", got, c2)
 	}
 }
+
+// Bug F7: a full ACK buffer blocks clientHandler, so it stops reading the connection.
+func TestHandlerSurvivesExtraACKs(t *testing.T) {
+	quiet(t)
+
+	n := testNode(t, "a")
+	n.lastMSA = time.Now()
+	p1, q1 := net.Pipe()
+	defer q1.Close()
+	addClient(n, "b", p1)
+	done := serve(n, "b")
+
+	var got Message
+	polltest.Within(t, "the handler to ACK a message after 1025 stray ACKs", func() {
+		enc, dec := gob.NewEncoder(q1), gob.NewDecoder(q1)
+		for i := 0; i < RECEIVE_BUFFER+1; i++ {
+			if err := enc.Encode(Message{Command: ACK, ID: 99}); err != nil {
+				t.Errorf("encode ACK %v: %v", i, err)
+				return
+			}
+		}
+		if err := enc.Encode(Message{Command: MESSAGE, Source: "b", Recipients: []string{"a"}, ID: 0, Body: "after"}); err != nil {
+			t.Errorf("encode the message: %v", err)
+			return
+		}
+		if err := dec.Decode(&got); err != nil {
+			t.Errorf("decode the ACK: %v", err)
+		}
+	})
+	if got.Command != ACK || got.ID != 0 {
+		t.Errorf("reply = %v, want an ACK with ID 0", &got)
+	}
+
+	q1.Close()
+	polltest.Within(t, "the handler to return", func() { <-done })
+}

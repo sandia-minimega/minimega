@@ -90,7 +90,11 @@ func (n *Node) clientHandler(host string) {
 			log.Debug("decoded message: %v: %v", c.name, &m)
 		}
 		if m.Command == ACK {
-			c.ack <- m.ID
+			select {
+			case c.ack <- m.ID:
+			default:
+				log.Warn("client %v: ACK buffer full, dropping ACK %v", host, m.ID)
+			}
 		} else {
 			// send an ack
 			a := Message{
