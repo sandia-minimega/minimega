@@ -5,6 +5,7 @@
 package meshage
 
 import (
+	"encoding/gob"
 	"math/rand"
 	"net"
 	"testing"
@@ -175,4 +176,34 @@ func TestSetDegreeRaces(t *testing.T) {
 		<-done
 		n.degreeLock.Unlock()
 	})
+}
+
+// Bug F4: clientHandler reads n.msaTimeout without msaLock.
+func TestSetMSATimeoutWhileClientHandlerRuns(t *testing.T) {
+	quiet(t)
+
+	n := testNode(t, "a")
+	p1, q1 := net.Pipe()
+	defer q1.Close()
+	addClient(n, "b", p1)
+	done := serve(n, "b")
+
+	// The handler sent the start MSA under msaLock and reads msaTimeout after
+	// the unlock, so no lock orders its read with the write below.
+	enc, dec := gob.NewEncoder(q1), gob.NewDecoder(q1)
+	var msa Message
+	if err := dec.Decode(&msa); err != nil {
+		t.Fatalf("decode the start MSA: %v", err)
+	}
+	if msa.Command != MSA || !cmp.Equal(msa.Body, []string{"b"}) {
+		t.Errorf("start message = %v with body %v, want a MSA with body [b]", &msa, msa.Body)
+	}
+
+	n.SetMSATimeout(1)
+
+	if err := enc.Encode(Message{Command: ACK, ID: msa.ID}); err != nil {
+		t.Fatalf("encode the ACK: %v", err)
+	}
+	q1.Close()
+	polltest.Within(t, "the handler to return", func() { <-done })
 }
