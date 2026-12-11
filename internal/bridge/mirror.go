@@ -28,7 +28,7 @@ func (b *Bridge) createMirror(src, dst string, tags MirrorTags) error {
 // createMirrorVLANs is createMirror, limited to vlans when it is not empty.
 // port is as for ovsAddMirror.
 func (b *Bridge) createMirrorVLANs(src, dst string, vlans []int, tags MirrorTags, port []string) error {
-	log.Info("adding mirror on bridge: %v:%v to %v", b.Name, src, dst)
+	log.With("bridge", b.Name).Debug("adding mirror: %v to %v", src, dst)
 	if src == dst {
 		return errors.New("cannot mirror tap to itself")
 	}
@@ -69,7 +69,7 @@ func (b *Bridge) DestroyMirror(tap string) error {
 }
 
 func (b *Bridge) destroyMirror(tap string) error {
-	log.Info("removing mirror on bridge %v: %v", b.Name, tap)
+	log.With("bridge", b.Name).Debug("removing mirror: %v", tap)
 
 	if !b.mirrors[tap] {
 		return fmt.Errorf("tap is not a mirror on bridge %v: %v", b.Name, tap)

@@ -173,7 +173,7 @@ func (iom *IOMeshage) readPart(filename string, part int64) []byte {
 	}
 	f, err := os.Open(filename)
 	if err != nil {
-		log.Errorln(err)
+		log.With("file", filename).Error("reading part %v: %v", part, err)
 		return nil
 	}
 	defer f.Close()
@@ -181,13 +181,13 @@ func (iom *IOMeshage) readPart(filename string, part int64) []byte {
 	// we do have the file, calculate the number of parts
 	fi, err := f.Stat()
 	if err != nil {
-		log.Errorln(err)
+		log.With("file", filename).Error("reading part %v: %v", part, err)
 		return nil
 	}
 
 	parts := (fi.Size() + PART_SIZE - 1) / PART_SIZE // integer divide with ceiling instead of floor
 	if part > parts {
-		log.Errorln("attempt to read beyond file")
+		log.With("file", filename).Error("attempt to read beyond file: part %v", part)
 		return nil
 	}
 
@@ -197,7 +197,7 @@ func (iom *IOMeshage) readPart(filename string, part int64) []byte {
 
 	if err != nil {
 		if err != io.EOF {
-			log.Errorln(err)
+			log.With("file", filename).Error("reading part %v: %v", part, err)
 			return nil
 		}
 	}
@@ -268,7 +268,7 @@ func stream(fname string) (chan []byte, error) {
 
 			n, err := f.Read(buf)
 			if err == io.EOF {
-				log.Info("finished streaming: %v", fname)
+				log.Debug("finished streaming: %v", fname)
 				return
 			} else if err != nil {
 				log.Error("streaming %v failed: %v", fname, err)

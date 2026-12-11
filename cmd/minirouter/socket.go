@@ -32,7 +32,7 @@ func commandSocketServe(l net.Listener) {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		log.Infoln("client connected")
+		log.Debugln("client connected")
 
 		go commandSocketHandle(conn)
 	}

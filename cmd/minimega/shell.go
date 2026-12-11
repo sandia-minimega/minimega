@@ -174,8 +174,8 @@ type BackgroundWriter struct {
 }
 
 func (bw *BackgroundWriter) Write(data []byte) (n int, err error) {
-	logString := fmt.Sprintf("Background process %d: %s", bw.ProcessID, string(data))
-	log.Info("%s", logString)
+	// this is process output, not minimega status
+	log.With("component", "shell").Info("Background process %d: %s", bw.ProcessID, string(data))
 	return len(data), nil
 }
 

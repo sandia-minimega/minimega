@@ -25,7 +25,7 @@ const reapGroup = 0x6d6d7470
 // whether the interface is brought up in promiscuous mode or not. Tests replace
 // it.
 var upInterface = func(name string, promisc bool) error {
-	log.Info("up interface: %v", name)
+	log.With("tap", name).Debug("up interface")
 
 	link, err := netlink.LinkByName(name)
 	if err == nil {
@@ -43,7 +43,7 @@ var upInterface = func(name string, promisc bool) error {
 
 // downInterface deactivates an interface through netlink.
 func downInterface(name string) error {
-	log.Info("down interface: %v", name)
+	log.With("tap", name).Debug("down interface")
 
 	link, err := netlink.LinkByName(name)
 	if err == nil {
@@ -59,7 +59,7 @@ func downInterface(name string) error {
 // createTap creates a persistent tuntap of the specified name with the same
 // flags as `ip tuntap add mode tap`.
 func createTap(name string) error {
-	log.Info("creating tuntap: %v", name)
+	log.With("tap", name).Debug("creating tuntap")
 
 	err := addTuntap(name)
 	if errors.Is(err, unix.EBUSY) {
@@ -157,7 +157,7 @@ func DestroyTap(name string) error {
 
 // destroyTap destroys a tuntap device.
 func destroyTap(name string) error {
-	log.Info("destroying tuntap: %v", name)
+	log.With("tap", name).Debug("destroying tuntap")
 
 	link, err := netlink.LinkByName(name)
 	if err == nil {
@@ -183,7 +183,7 @@ func destroyTaps(names []string) ([]string, error) {
 	)
 
 	for _, name := range names {
-		log.Info("destroying tuntap: %v", name)
+		log.With("tap", name).Debug("destroying tuntap")
 
 		link, err := netlink.LinkByName(name)
 		if err == nil {
@@ -207,7 +207,7 @@ func destroyTaps(names []string) ([]string, error) {
 
 	err := checkReapGroup(want)
 	if err == nil {
-		log.Info("destroying %v tuntaps in link group %v", len(grouped), reapGroup)
+		log.Debug("destroying %v tuntaps in link group %v", len(grouped), reapGroup)
 		err = delLinkGroup(reapGroup)
 	}
 

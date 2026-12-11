@@ -82,7 +82,7 @@ func (iom *IOMeshage) handleInfo(m *Message) {
 		TID:      m.TID,
 	}
 
-	log.Info("handleInfo: %v", m.Filename)
+	log.With("file", m.Filename).Debug("handleInfo")
 
 	files, err := iom.List(m.Filename, true)
 	if err != nil || len(files) == 0 {
@@ -109,7 +109,7 @@ func (iom *IOMeshage) handleInfo(m *Message) {
 
 	_, err = iom.node.Set([]string{m.From}, resp)
 	if err != nil {
-		log.Errorln("handleInfo: sending message: ", err)
+		log.With("file", m.Filename).Error("handleInfo: sending message: %v", err)
 	}
 }
 
@@ -201,7 +201,7 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 	if resp.ACK {
 		_, err = iom.node.Set([]string{m.From}, resp)
 		if err != nil {
-			log.Errorln("handlePart: sending message: ", err)
+			log.With("file", m.Filename).Error("handlePart: sending message: %v", err)
 		}
 		return
 	}
@@ -231,6 +231,6 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 
 	_, err = iom.node.Set([]string{m.From}, resp)
 	if err != nil {
-		log.Errorln("handlePart: sending message: ", err)
+		log.With("file", m.Filename).Error("handlePart: sending message: %v", err)
 	}
 }

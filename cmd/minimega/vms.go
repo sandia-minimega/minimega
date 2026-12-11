@@ -398,15 +398,15 @@ func (vms *VMs) Flush(target string, cc *ron.Server) error {
 			return false, nil
 		}
 
-		log.Info("deleting VM: %v", vm.GetID())
+		vmLog(vm).Info("deleting VM")
 
 		if err := vm.Disconnect(cc); err != nil {
-			log.Error("unable to disconnect to cc for vm %v: %v", vm.GetID(), err)
+			vmLog(vm).Error("unable to disconnect to cc: %v", err)
 			return true, err
 		}
 
 		if err := vm.Flush(); err != nil {
-			log.Error("clogged vm %v: %v", vm.GetID(), err)
+			vmLog(vm).Error("clogged vm: %v", err)
 			return true, err
 		}
 
@@ -458,14 +458,14 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 			wg.Add(1)
 
 			go func(i int, vm VM) {
-				log.Info("deleting VM: %v", i)
+				vmLog(vm).Info("deleting VM")
 
 				if err := vm.Disconnect(cc); err != nil {
-					log.Error("unable to disconnect to cc for vm %v: %v", vm.GetID(), err)
+					vmLog(vm).Error("unable to disconnect to cc: %v", err)
 				}
 
 				if err := vm.Flush(); err != nil {
-					log.Error("clogged vm %v: %v", vm.GetID(), err)
+					vmLog(vm).Error("clogged vm: %v", err)
 				}
 
 				vms.stopFlushedVNC(vm)
@@ -507,7 +507,7 @@ func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 
 			p.A, err = vm.ProcStats()
 			if err != nil {
-				log.Error("failed to get process stats for %v: %v", vm.GetID(), err)
+				vmLog(vm).Error("failed to get process stats: %v", err)
 				return
 			}
 
@@ -515,7 +515,7 @@ func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 
 			p.B, err = vm.ProcStats()
 			if err != nil {
-				log.Error("failed to get process stats for %v: %v", vm.GetID(), err)
+				vmLog(vm).Error("failed to get process stats: %v", err)
 				return
 			}
 
