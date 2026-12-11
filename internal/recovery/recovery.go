@@ -191,6 +191,10 @@ func processesIn(proc string) (map[string]QemuProcess, error) {
 func statName(stat string) string {
 	start := strings.IndexRune(stat, '(') + 1
 	end := strings.IndexRune(stat[start:], ')')
+	if end < 0 {
+		return ""
+	}
+
 	return stat[start : start+end]
 }
 
