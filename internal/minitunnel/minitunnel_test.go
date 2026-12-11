@@ -16,6 +16,7 @@ import (
 	"time"
 
 	. "github.com/sandia-minimega/minimega/v2/internal/minitunnel"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"go.uber.org/goleak"
 )
@@ -397,13 +398,7 @@ func TestListReverses(t *testing.T) {
 
 	h.Close()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for len(tun.ListReverses()) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("ListReverses after close = %v, want none", tun.ListReverses())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	polltest.Until(t, "no reverse tunnels after close", func() bool { return len(tun.ListReverses()) == 0 })
 }
 
 // freePort returns a TCP port that nothing listens on.

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
 func TestRewriteSSHDConfig(t *testing.T) {
@@ -205,9 +207,7 @@ func TestInstallKeys(t *testing.T) {
 }
 
 func TestAddPasswordless(t *testing.T) {
-	if _, err := exec.LookPath("ssh-keygen"); err != nil {
-		t.Skip("ssh-keygen not found")
-	}
+	testenv.RequireCommands(t, "ssh-keygen")
 
 	dir := t.TempDir()
 	sshDir := filepath.Join(dir, "root/.ssh")
@@ -260,11 +260,7 @@ func TestAddPasswordless(t *testing.T) {
 }
 
 func TestUnpackRepack(t *testing.T) {
-	for _, tool := range []string{"bash", "cpio", "gzip", "zcat", "find"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%v not found", tool)
-		}
-	}
+	testenv.RequireCommands(t, "bash", "cpio", "gzip", "zcat", "find")
 
 	src := t.TempDir()
 	if err := os.Chmod(src, 0755); err != nil {

@@ -6,6 +6,7 @@ import (
 
 	"fmt"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -121,18 +122,7 @@ func TestPlumbRejectsInvalidFileTerminalPosition(t *testing.T) {
 
 func waitForPipeline(t *testing.T, plumber *Plumber) {
 	t.Helper()
-
-	deadline := time.After(TIMEOUT)
-	for {
-		if len(plumber.Pipelines()) == 0 {
-			return
-		}
-		select {
-		case <-deadline:
-			t.Fatal("timed out waiting for pipeline")
-		case <-time.After(time.Millisecond):
-		}
-	}
+	polltest.UntilWithin(t, "no pipelines", TIMEOUT, func() bool { return len(plumber.Pipelines()) == 0 })
 }
 
 // A late QUERY_RESPONSE for an already-unregistered TID must not kill the
@@ -142,6 +132,7 @@ func TestHandleMessagesSurvivesUnknownTID(t *testing.T) {
 	go p.handleMessages()
 
 	r := p.NewReader("pipe")
+	t.Cleanup(r.Close)
 
 	p.Messages <- &meshage.Message{Body: Message{Type: MESSAGE_QUERY_RESPONSE, TID: 12345}}
 	p.Messages <- &meshage.Message{Body: Message{

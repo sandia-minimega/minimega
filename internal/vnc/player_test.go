@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func writeKB(t *testing.T, path, lines string) {
@@ -96,7 +98,7 @@ func TestPlayerInjectLoadFileRunning(t *testing.T) {
 	if err := p.Playback("vm", addr, filepath.Join(base, "long.kb")); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, "first step", func() bool {
+	polltest.Until(t, "first step", func() bool {
 		s, _ := p.GetStep("vm")
 		return s != ""
 	})
@@ -132,7 +134,7 @@ func TestPlayerPlaybackMissingFile(t *testing.T) {
 	if info := p.Info(); len(info) != 0 {
 		t.Errorf("info = %q, want no playback", info)
 	}
-	waitUntil(t, "no open connection", func() bool { return f.active.Load() == 0 })
+	polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
 }
 
 // Paste types printable ASCII, Tab, and Enter, skips other characters,
@@ -172,7 +174,7 @@ func TestPlayerPasteKeys(t *testing.T) {
 	}
 
 	recv(t, f.ended, "paste connection end")
-	waitUntil(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
+	polltest.Until(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
 
 	if l := logs.lines("WARN", "vm-paste", "skipped 3 of 16 characters"); len(l) != 1 {
 		t.Errorf("got %d skip warnings, want 1: %q", len(l), logs.lines("vm-paste"))
@@ -223,7 +225,7 @@ func TestPlayerPasteQueue(t *testing.T) {
 		t.Errorf("12 key events took %v, want at least %v", d, min)
 	}
 
-	waitUntil(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
+	polltest.Until(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
 }
 
 // The paste file is removed when the playback fails, when it is
@@ -241,7 +243,7 @@ func TestPlayerPasteFileRemoved(t *testing.T) {
 		if err := within(t, "Paste", func() error { return p.Paste("vm", addr, "abc") }); err == nil {
 			t.Error("Paste to a closed port gave no error")
 		}
-		waitUntil(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
+		polltest.Until(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
 		if info := p.Info(); len(info) != 0 {
 			t.Errorf("info = %q, want no playback", info)
 		}
@@ -262,8 +264,8 @@ func TestPlayerPasteFileRemoved(t *testing.T) {
 		if err := within(t, "Stop", func() error { return p.Stop("vm") }); err != nil {
 			t.Fatal(err)
 		}
-		waitUntil(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
-		waitUntil(t, "no playback", func() bool { return len(p.Info()) == 0 })
+		polltest.Until(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
+		polltest.Until(t, "no playback", func() bool { return len(p.Info()) == 0 })
 		recv(t, f.ended, "paste connection end")
 		if n := f.active.Load(); n != 0 {
 			t.Errorf("%d open connections after Stop, want 0", n)
@@ -283,8 +285,8 @@ func TestPlayerPasteFileRemoved(t *testing.T) {
 		nextKey(t, f)
 
 		within(t, "Clear", func() error { p.Clear(); return nil })
-		waitUntil(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
-		waitUntil(t, "no open connection", func() bool { return f.active.Load() == 0 })
+		polltest.Until(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
+		polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
 	})
 
 	t.Run("other playback", func(t *testing.T) {
@@ -540,7 +542,7 @@ func TestPlayerSlowDial(t *testing.T) {
 	if err := p.Stop("vm"); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, "no open connection", func() bool { return f.active.Load() == 0 })
+	polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
 }
 
 // A stop during the dial of a playback returns no error. The playback does
@@ -577,7 +579,7 @@ func TestPlayerStopDuringDial(t *testing.T) {
 			if info := p.Info(); len(info) != 0 {
 				t.Errorf("info = %q, want no playback", info)
 			}
-			waitUntil(t, "no open connection", func() bool { return f.active.Load() == 0 })
+			polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
 			for _, m := range drainMessages(f.msgs) {
 				if _, ok := m.(*KeyEvent); ok {
 					t.Fatalf("server got %v after the stop", m)

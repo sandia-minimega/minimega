@@ -103,6 +103,35 @@ report through `gotestsum`. The Test workflow sets it, annotates failing tests,
 adds the test and coverage summaries to its job summary, and uploads the JUnit
 report, profile, and HTML coverage report as the `test-results` artifact.
 
+Test helpers:
+
+- [`internal/testenv`](internal/testenv/): `RequireCommands` and `Skipf` skip
+  a test on a laptop. If `CI` is set, they fail it. `RequirePrivileged` runs a
+  test that needs root only with `MM_TEST_PRIVILEGED=1`, and `NetNS` gives it
+  a network namespace of its own. `./scripts/test-privileged.bash <profile>`
+  runs those tests as root.
+- [`internal/polltest`](internal/polltest/): use `Until`, `UntilWithin`, or
+  `Within` in place of a hand-written wait loop.
+- `cmd/minimega` tests run a command line with `runCmd`, `runCmdOK`, or
+  `runCmdErr` (`runcmd_test.go`), which follow the command socket path.
+- A package whose tests start goroutines has a `TestMain` with
+  `goleak.VerifyTestMain`. Stop what a test starts in `t.Cleanup`.
+- Tests use the standard `testing` package, `go-cmp`, `rapid`, and `goleak`.
+  Do not add testify or a mock generator.
+
+The Test workflow also fails on these:
+
+- A function in `cmd/` or `internal/` that nothing reaches. Run
+  `./scripts/deadcode.bash`. The allowlist is `scripts/deadcode-allow.txt`.
+- A library or a tool under its coverage floor in
+  [`.github/coverage-floors.yml`](.github/coverage-floors.yml). The live test
+  job checks the daemons against
+  [`.github/coverage-floors-tier2.yml`](.github/coverage-floors-tier2.yml).
+  When tests raise the coverage of a package, raise its floor.
+
+`./scripts/fuzz.bash` runs each native fuzz target for `FUZZTIME` (default
+2m). The Fuzz workflow runs it each week.
+
 Run `./scripts/all.bash` when the change affects full builds or generated
 documentation. The scripts assume GNU/Linux and regenerate ignored binaries,
 version metadata, generated API Markdown, Python bindings, and distributions; inspect the
