@@ -30,9 +30,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libpcap-dev qemu-utils
+        run: ./scripts/ci-test-deps.bash
 
       - name: Setup Go
         uses: actions/setup-go@v7.0.0
@@ -47,14 +45,6 @@ jobs:
       - name: Check for dead code
         if: ${{ !cancelled() }}
         run: ./scripts/deadcode.bash
-
-      # These tests mount real disk images through nbd, so they run as root.
-      - name: Run disk image tests
-        env:
-          MM_TEST_PRIVILEGED: "1"
-        run: |
-          go test -c -race -o disk-image.test ./cmd/minimega
-          sudo --preserve-env=MM_TEST_PRIVILEGED ./disk-image.test -test.run '^TestDiskImage' -test.v
 
       # annotate_only needs no checks: write, so it also works for fork pull requests.
       - name: Report test results
@@ -88,12 +78,14 @@ jobs:
             junit.xml
             coverage.out
             coverage.html
+          # a second attempt of the job replaces the artifact of the first
+          overwrite: true
 
-  ovs:
+  privileged:
     if: github.event.action != 'closed'
-    # TestOVSCapture needs root and a running Open vSwitch, so it skips in the
-    # job above.
-    name: Run Open vSwitch Tests
+    # Tests that need root: taps and Open vSwitch, disk images through nbd, and
+    # network namespaces. They skip in the job above.
+    name: Run Privileged Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -102,11 +94,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libpcap-dev openvswitch-switch
-          sudo systemctl start openvswitch-switch
-          sudo ovs-vsctl show
+        run: ./scripts/ci-test-deps.bash
 
       - name: Setup Go
         uses: actions/setup-go@v7.0.0
@@ -114,10 +102,54 @@ jobs:
           go-version-file: go.mod
 
       - name: Run tests
-        shell: bash
+        run: ./scripts/test-privileged.bash privileged.out
+
+      - name: Upload coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: coverage-privileged
+          path: privileged.out
+          if-no-files-found: warn
+          overwrite: true
+
+  coverage:
+    if: github.event.action != 'closed'
+    name: Check Coverage Floors
+    needs: [test, privileged]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Download the unit profile
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: test-results
+          path: ${{ runner.temp }}/unit
+
+      - name: Download the privileged profile
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: coverage-privileged
+          path: ${{ runner.temp }}/privileged
+
+      - name: Check the coverage floors
         run: |
-          ./scripts/version.bash
-          go test -c -race -o "$RUNNER_TEMP/bridge.test" ./internal/bridge
-          sudo MM_TEST_PRIVILEGED=1 "$RUNNER_TEMP/bridge.test" -test.run '^TestOVSCapture$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ovs.log"
-          # a skipped test, or no test that matches, also exits with 0
-          grep -q '^--- PASS: TestOVSCapture ' "$RUNNER_TEMP/ovs.log"
+          unit="$RUNNER_TEMP/unit/coverage.out"
+          privileged="$RUNNER_TEMP/privileged/privileged.out"
+          {
+            echo "## Coverage (unit and privileged tests)"
+            echo
+            ./scripts/coverage.bash "$unit" "$privileged"
+          } >> "$GITHUB_STEP_SUMMARY"
+          go run github.com/vladopajic/go-test-coverage/v2@v2.18.3 \
+            --config=.github/coverage-floors.yml \
+            --profile="$unit,$privileged"

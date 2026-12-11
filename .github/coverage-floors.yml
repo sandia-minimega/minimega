@@ -1,0 +1,96 @@
+# Coverage floors for go-test-coverage: the libraries (Tier 1, goal 90%) and
+# the tools (Tier 3, goal 60%).
+# The Test workflow checks them against the unit and privileged profiles.
+# Each floor is just under the coverage of the package. Raise a floor when
+# tests raise the coverage. The floors of the daemons (Tier 2) are in
+# coverage-floors-tier2.yml.
+threshold:
+  file: 0
+  package: 0
+  total: 0
+exclude:
+  paths:
+    # out of scope
+    - ^packages/
+    - ^internal/android/
+    - ^internal/version/
+    - ^cmd/plumbing/
+    - ^misc/
+    - ^cmd/minifuzzer/
+    - ^cmd/vncdrone/
+    - ^cmd/minitest/
+    # Tier 2: daemons, in coverage-floors-tier2.yml
+    - ^cmd/minimega/
+    - ^cmd/miniccc/
+    - ^cmd/miniweb/
+    - ^cmd/minirouter/
+    - ^cmd/rond/
+override:
+  # Tier 1: libraries (goal 90%)
+  - path: ^internal/bridge$
+    threshold: 64
+  - path: ^internal/iomeshage$
+    threshold: 35
+  - path: ^internal/meshage$
+    threshold: 0
+  - path: ^internal/miniplumber$
+    threshold: 34
+  - path: ^internal/minitunnel$
+    threshold: 89
+  - path: ^internal/nbd$
+    threshold: 0
+  - path: ^internal/nscapture$
+    threshold: 87
+  - path: ^internal/polltest$
+    threshold: 99
+  - path: ^internal/qemu$
+    threshold: 59
+  - path: ^internal/qmp$
+    threshold: 4
+  - path: ^internal/recovery$
+    threshold: 0
+  - path: ^internal/ron$
+    threshold: 82
+  - path: ^internal/testenv$
+    threshold: 93
+  - path: ^internal/vlans$
+    threshold: 74
+  - path: ^internal/vmconfig$
+    threshold: 72
+  - path: ^internal/vnc$
+    threshold: 86
+  - path: ^pkg/minicli$
+    threshold: 46
+  - path: ^pkg/miniclient$
+    threshold: 0
+  - path: ^pkg/minilog$
+    threshold: 32
+  - path: ^pkg/minipager$
+    threshold: 33
+  - path: ^pkg/ranges$
+    threshold: 87
+  # Tier 3: tools (goal 60%)
+  - path: ^cmd/apigen$
+    threshold: 14
+  - path: ^cmd/nfcat$
+    threshold: 46
+  - path: ^cmd/passwordify$
+    threshold: 45
+  - path: ^cmd/powerbot$
+    threshold: 8
+  - path: ^cmd/protonuke$
+    threshold: 16
+  - path: ^cmd/pyapigen$
+    threshold: 0
+  - path: ^cmd/rfbplay$
+    threshold: 51
+  - path: ^cmd/vmbetter$
+    threshold: 1
+  - path: ^cmd/vmconfiger$
+    threshold: 0
+  - path: ^internal/gonetflow$
+    threshold: 56
+  - path: ^internal/pcapfile$
+    threshold: 95
+  - path: ^tests/live/harness$
+    threshold: 40
