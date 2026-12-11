@@ -1153,22 +1153,6 @@ func (s *Server) clientHandler(c *client) {
 	log.Errorln(err)
 }
 
-// addClient adds a client to the list of active clients
-func (s *Server) addClient(c *client) error {
-	log.Debug("addClient: %v", c.UUID)
-
-	s.clientLock.Lock()
-	defer s.clientLock.Unlock()
-
-	if _, ok := s.clients[c.UUID]; ok {
-		return fmt.Errorf("client %v already exists!", c.UUID)
-	}
-	s.clients[c.UUID] = c
-	s.setCCActive(c.UUID, true)
-
-	return nil
-}
-
 // removeClient removes c from the client list, if it is still the registered
 // client for its UUID, closing connections if possible. It does nothing if the
 // client list has a different client for the same UUID, for example after the

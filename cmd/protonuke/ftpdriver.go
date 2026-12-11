@@ -8,8 +8,6 @@ import (
 	"bytes"
 	"io"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/goftp/server"
@@ -68,11 +66,6 @@ func (f *FileInfo) IsDir() bool {
 
 func (f *FileInfo) Sys() interface{} {
 	return nil
-}
-
-func (driver *FileDriver) realPath(path string) string {
-	paths := strings.Split(path, "/")
-	return filepath.Join(append([]string{driver.RootPath}, paths...)...)
 }
 
 func (driver *FileDriver) Init(conn *server.Conn) {

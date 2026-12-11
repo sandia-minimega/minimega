@@ -502,13 +502,3 @@ func isMAC(mac string) bool {
 	_, err := net.ParseMAC(mac)
 	return err == nil
 }
-
-func isAllocatedMAC(mac string) bool {
-	hw, err := net.ParseMAC(mac)
-	if err != nil {
-		return false
-	}
-
-	_, allocated := macs.ValidMACPrefixMap[[3]byte{hw[0], hw[1], hw[2]}]
-	return allocated
-}

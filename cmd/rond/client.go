@@ -61,10 +61,6 @@ func Dial(path string) (*Conn, error) {
 	return c, nil
 }
 
-func (c *Conn) Close() error {
-	return c.conn.Close()
-}
-
 // Run a command through a JSON pipe, hand back channel for responses.
 func (c *Conn) Run(cmd string) chan *Response {
 	out := make(chan *Response)
@@ -132,11 +128,4 @@ func (c *Conn) RunAndPrint(cmd string, page bool) {
 			fmt.Fprintln(os.Stderr, err)
 		}
 	}
-}
-
-func (c *Conn) Error() error {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	return c.err
 }

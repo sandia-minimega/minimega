@@ -517,9 +517,6 @@ func Blacklist(vlan int) {
 func HoldBlacklisted(vlan int) (func(), error) {
 	return Default.HoldBlacklisted(vlan)
 }
-func Unblacklist(vlan int) error {
-	return Default.Unblacklist(vlan)
-}
 func GetBlacklist() []int {
 	return Default.GetBlacklist()
 }

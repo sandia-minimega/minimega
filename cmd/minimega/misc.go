@@ -22,7 +22,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"text/tabwriter"
 	"time"
 	"unicode"
@@ -36,12 +35,6 @@ import (
 )
 
 type errSlice []error
-
-// loggingMutex logs whenever it is locked or unlocked with the file and line
-// number of the caller. Can be swapped for sync.Mutex to track down deadlocks.
-type loggingMutex struct {
-	sync.Mutex // embed
-}
 
 // makeErrSlice turns a slice of errors into an errSlice which implements the
 // Error interface. This checks to make sure that there is at least one non-nil
@@ -75,22 +68,6 @@ func (errs errSlice) String() string {
 		}
 	}
 	return strings.Join(vals, "\n")
-}
-
-func (m *loggingMutex) Lock() {
-	_, file, line, _ := runtime.Caller(1)
-
-	log.Info("locking: %v:%v", file, line)
-	m.Mutex.Lock()
-	log.Info("locked: %v:%v", file, line)
-}
-
-func (m *loggingMutex) Unlock() {
-	_, file, line, _ := runtime.Caller(1)
-
-	log.Info("unlocking: %v:%v", file, line)
-	m.Mutex.Unlock()
-	log.Info("unlocked: %v:%v", file, line)
 }
 
 // unreachable returns an error when we reach a condition that should be
@@ -137,16 +114,6 @@ func randomMac() (string, error) {
 	}
 
 	return "", fmt.Errorf("no usable MAC generated in %v attempts", randomMACAttempts)
-}
-
-// Return true if any string in a string slice contains str
-func sliceContainsString(slice []string, str string) bool {
-	for _, s := range slice {
-		if strings.Contains(s, str) {
-			return true
-		}
-	}
-	return false
 }
 
 // Return a slice of strings, split on whitespace, not unlike strings.Fields(),
