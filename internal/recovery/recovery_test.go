@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -191,6 +192,7 @@ func TestRecoverVMsErrors(t *testing.T) {
 				return root
 			},
 			errPrefix: "inspecting minimega namespaces:",
+			errIs:     syscall.ENOTDIR,
 		},
 		{
 			name: "proc error",
@@ -348,6 +350,7 @@ func TestStatName(t *testing.T) {
 		{name: "qemu", stat: qemuStat(100), want: "qemu-system-x86"},
 		{name: "bash", stat: "1 (bash) S 0", want: "bash"},
 		{name: "empty name", stat: "1 () S 0", want: ""},
+		{name: "no open", stat: "x) S 0", want: "x"},
 		// Bug R2: a stat text with no ")" after the first "(" panicked.
 		{name: "empty", stat: "", want: ""},
 		// Bug R2: a stat text with no ")" after the first "(" panicked.
@@ -432,8 +435,36 @@ func TestProcesses(t *testing.T) {
 				"self/cmdline": full("7", "U"),
 				"12a/stat":     qemuStat(12),
 				"12a/cmdline":  full("7", "U"),
+				"-5/stat":      qemuStat(5),
+				"-5/cmdline":   full("7", "U"),
 			},
 			want: map[string]QemuProcess{},
+		},
+		{
+			name: "names that start with 0 or 9",
+			files: map[string]string{
+				"0/stat":      qemuStat(0),
+				"0/cmdline":   full("1", "U0"),
+				"900/stat":    qemuStat(900),
+				"900/cmdline": full("2", "U900"),
+			},
+			want: map[string]QemuProcess{
+				"U0":   {PID: 0, UUID: "U0", VMID: "1"},
+				"U900": {PID: 900, UUID: "U900", VMID: "2"},
+			},
+		},
+		{
+			name: "names with leading zeros read the parsed PID",
+			files: map[string]string{
+				"0012/stat":    qemuStat(12),
+				"0012/cmdline": full("7", "U"),
+				"12/stat":      "12 (bash) S 1",
+				"12/cmdline":   full("8", "V"),
+				"0034/cmdline": full("9", "W"),
+				"34/stat":      qemuStat(34),
+				"34/cmdline":   full("34", "U34"),
+			},
+			want: map[string]QemuProcess{"U34": {PID: 34, UUID: "U34", VMID: "34"}},
 		},
 		{
 			name:  "no stat",
@@ -544,6 +575,18 @@ func TestCmdlineIDs(t *testing.T) {
 			wantName: "7",
 		},
 		{
+			name:     "last -name wins",
+			cmdline:  "-name\x00a\x00-name\x00b\x00-uuid\x00u\x00",
+			wantName: "b",
+			wantUUID: "u",
+		},
+		{
+			name:     "last -uuid wins",
+			cmdline:  "-uuid\x00x\x00-name\x007\x00-uuid\x00y\x00",
+			wantName: "7",
+			wantUUID: "y",
+		},
+		{
 			name:    "empty",
 			cmdline: "",
 		},
@@ -556,5 +599,188 @@ func TestCmdlineIDs(t *testing.T) {
 				t.Errorf("cmdlineIDs(%q) = %q, %q, want %q, %q", tt.cmdline, name, uuid, tt.wantName, tt.wantUUID)
 			}
 		})
+	}
+}
+
+func TestCmdlineIDsRoundTrip(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		filler := rapid.StringMatching(`[a-z0-9=,.-]{1,8}`).Filter(func(s string) bool {
+			return s != "-name" && s != "-uuid"
+		})
+
+		fillers := rapid.SliceOf(filler).Draw(t, "fillers")
+		name := rapid.StringMatching(`[0-9]{1,4}`).Draw(t, "name")
+		uuid := rapid.StringMatching(`[0-9a-f-]{1,36}`).Draw(t, "uuid")
+
+		units := make([][]string, 0, len(fillers)+2)
+		for _, f := range fillers {
+			units = append(units, []string{f})
+		}
+
+		for _, pair := range [][]string{{"-name", name}, {"-uuid", uuid}} {
+			i := rapid.IntRange(0, len(units)).Draw(t, "position")
+			units = append(units[:i], append([][]string{pair}, units[i:]...)...)
+		}
+
+		var args []string
+		for _, u := range units {
+			args = append(args, u...)
+		}
+
+		text := strings.Join(args, "\x00")
+		if rapid.Bool().Draw(t, "trailing NUL") {
+			text += "\x00"
+		}
+
+		gotName, gotUUID := cmdlineIDs(text)
+		if gotName != name || gotUUID != uuid {
+			t.Fatalf("cmdlineIDs(%q) = %q, %q, want %q, %q", text, gotName, gotUUID, name, uuid)
+		}
+	})
+}
+
+func FuzzStatName(f *testing.F) {
+	for _, seed := range []string{qemuStat(1234), "", "(", ")", "12 (qemu", "x)", "((()))", "1 (a) b) S"} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, stat string) {
+		got := statName(stat)
+
+		if strings.Contains(got, ")") {
+			t.Errorf("statName(%q) = %q, which has a )", stat, got)
+		}
+
+		if got != "" && !strings.Contains(stat, got+")") {
+			t.Errorf("statName(%q) = %q, which is not followed by ) in the input", stat, got)
+		}
+	})
+}
+
+func FuzzCmdlineIDs(f *testing.F) {
+	seeds := []string{
+		cmdline("qemu-system-x86_64", "-name", "7", "-uuid", "U"),
+		"-name",
+		"-uuid",
+		"",
+		"\x00",
+		"-name\x00a\x00-name\x00b\x00-uuid\x00u\x00",
+		"x\x00-uuid\x00u\x00-name",
+	}
+	for _, seed := range seeds {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, text string) {
+		name, uuid := cmdlineIDs(text)
+		args := strings.Split(text, "\x00")
+
+		for _, opt := range []struct{ flag, value string }{{"-name", name}, {"-uuid", uuid}} {
+			if opt.value == "" {
+				continue
+			}
+
+			found := false
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == opt.flag && args[i+1] == opt.value {
+					found = true
+
+					break
+				}
+			}
+
+			if !found {
+				t.Errorf("cmdlineIDs(%q) gives %s %q, which is not in the input", text, opt.flag, opt.value)
+			}
+		}
+	})
+}
+
+func TestRecoverVMs(t *testing.T) {
+	logs := captureLog(t)
+
+	fakeProc(t, map[string]string{
+		"100/stat":    qemuStat(100),
+		"100/cmdline": cmdline("qemu-system-x86_64", "-name", "1", "-uuid", "u-run"),
+		"101/stat":    qemuStat(101),
+		"101/cmdline": cmdline("qemu-system-x86_64", "-name", "2", "-uuid", "u-pause"),
+		"102/stat":    qemuStat(102),
+		"102/cmdline": cmdline("qemu-system-x86_64", "-name", "3", "-uuid", "u-build"),
+		"105/stat":    qemuStat(105),
+		"105/cmdline": cmdline("qemu-system-x86_64", "-name", "5", "-uuid", "u-quit"),
+	})
+
+	root := newRoot(t)
+	addVM(t, root, "a", "u-build", "3", nil)
+	addVM(t, root, "a", "u-gone", "4", ptr("RUNNING"))
+	addVM(t, root, "a", "u-pause", "2", ptr("PAUSED"))
+	addVM(t, root, "a", "u-run", "1", ptr("RUNNING\n"))
+	addVM(t, root, "b", "u-err", "6", ptr("ERROR"))
+	addVM(t, root, "b", "u-nobuild", "7", nil)
+	addVM(t, root, "b", "u-quit", "5", ptr("QUIT"))
+
+	if err := os.Symlink(filepath.Join(root, "99"), filepath.Join(root, "namespaces", "b", "u-dangling")); err != nil {
+		t.Fatal(err)
+	}
+
+	vm := func(ns, uuid, vmid, state string, pid int) MinimegaQemuKVM {
+		return MinimegaQemuKVM{
+			QemuProcess: QemuProcess{PID: pid, UUID: uuid, VMID: vmid},
+			Namespace:   ns,
+			State:       state,
+		}
+	}
+
+	want := map[string][]MinimegaQemuKVM{
+		"a": {
+			vm("a", "u-build", "3", "BUILDING", 102),
+			vm("a", "u-gone", "4", "QUIT", 0),
+			vm("a", "u-pause", "2", "PAUSED", 101),
+			vm("a", "u-run", "1", "RUNNING", 100),
+		},
+		"b": {
+			vm("b", "u-err", "6", "ERROR", 0),
+			vm("b", "u-nobuild", "7", "QUIT", 0),
+			vm("b", "u-quit", "5", "QUIT", 0),
+		},
+	}
+
+	got, err := RecoverVMs(root)
+	if err != nil {
+		t.Fatalf("RecoverVMs() error = %v", err)
+	}
+
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RecoverVMs() mismatch (-want +got):\n%s", diff)
+	}
+
+	const wantLog = "vm u-dangling in namespace b doesn't have a valid ID -- skipping"
+	if !strings.Contains(logs.String(), wantLog) {
+		t.Errorf("log = %q, want it to contain %q", logs.String(), wantLog)
+	}
+}
+
+func TestRecoverVMsWalkError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a folder with mode 000")
+	}
+
+	fakeProc(t, nil)
+
+	root := newRoot(t)
+	dir := filepath.Join(root, "namespaces", "a")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	_, err := RecoverVMs(root)
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("RecoverVMs() error = %v, want errors.Is %v", err, fs.ErrPermission)
 	}
 }
