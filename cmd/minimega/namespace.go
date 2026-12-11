@@ -132,7 +132,7 @@ var (
 )
 
 func NewNamespace(name string) *Namespace {
-	log.Info("creating new namespace -- `%v`", name)
+	log.With("ns", name).Info("creating new namespace")
 
 	// so many maps
 	ns := &Namespace{
@@ -200,11 +200,11 @@ func NewNamespace(name string) *Namespace {
 // of the named VM.
 func (n *Namespace) stopVMRecordings(name string) {
 	if err := n.Recorder.StopVM(name); err != nil {
-		log.Warn("unable to stop vnc recordings of vm %v: %v", name, err)
+		log.With("vm", name, "ns", n.Name).Warn("unable to stop vnc recordings: %v", err)
 	}
 
 	if err := n.Player.Stop(name); err != nil && !errors.Is(err, vnc.ErrPlaybackNotFound) {
-		log.Warn("unable to stop vnc playback of vm %v: %v", name, err)
+		log.With("vm", name, "ns", n.Name).Warn("unable to stop vnc playback: %v", err)
 	}
 }
 
@@ -213,7 +213,7 @@ func (n *Namespace) String() string {
 }
 
 func (n *Namespace) Destroy() error {
-	log.Info("destroying namespace: %v", n.Name)
+	log.With("ns", n.Name).Info("destroying namespace")
 
 	for _, stats := range n.scheduleStats {
 		// TODO: We could kill the scheduler -- that wouldn't be too hard to do
@@ -1018,14 +1018,14 @@ func (n *Namespace) Save(dir string) error {
 			fmt.Fprintf(f, "vm config disks %s\n", diskConfigs.String())
 
 		} else if vm.GetType() == CONTAINER {
-			log.Warn("Saving configuration only for container: %q\n", vm.GetName())
+			vmLog(vm).Warn("Saving configuration only for container")
 			fmt.Fprintf(f, "clear vm config\n")
 
 			if err := vm.WriteConfig(f); err != nil {
 				return err
 			}
 		} else if vm.GetType() == ANDROID {
-			log.Warn("Saving configuration only for Android VM: %q\n", vm.GetName())
+			vmLog(vm).Warn("Saving configuration only for Android VM")
 
 			fmt.Fprintf(f, "# Android VM %q is saved as configuration only.\n", vm.GetName())
 			fmt.Fprintf(f, "# Android Emulator runtime state, AVD data changes, guest IP addresses,\n")
@@ -1098,7 +1098,7 @@ func (ns *Namespace) Start(target string) error {
 		}
 
 		if err := vm.Connect(ns.ccServer, reconnect); err != nil {
-			log.Warn("unable to connect to cc for vm %v: %v", vm.GetID(), err)
+			vmLog(vm).Warn("unable to connect to cc: %v", err)
 		}
 
 		return true, nil

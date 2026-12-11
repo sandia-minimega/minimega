@@ -30,12 +30,13 @@ func makeChans() chans {
 	}
 }
 
-func (c *chans) add(ID int) chan *tunnelMessage {
+func (c *chans) add(ID int) (chan *tunnelMessage, error) {
 	c.Lock()
 	defer c.Unlock()
 
 	if _, ok := c.chans[ID]; ok {
-		log.Fatal("ID %v already exists!", ID)
+		log.Error("ID %v already exists!", ID)
+		return nil, fmt.Errorf("ID %v already exists", ID)
 	}
 
 	r := &registration{
@@ -44,7 +45,7 @@ func (c *chans) add(ID int) chan *tunnelMessage {
 	}
 	c.chans[ID] = r
 
-	return r.c
+	return r.c, nil
 }
 
 func (c *chans) remove(ID int) {
@@ -146,7 +147,11 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 	// attempt to connect to the host/port
 	conn, err := net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
 	if err == nil {
-		in := t.chans.add(TID)
+		in, addErr := t.chans.add(TID)
+		if addErr != nil {
+			conn.Close()
+			return
+		}
 		go t.transfer(in, conn, TID)
 		return
 	}

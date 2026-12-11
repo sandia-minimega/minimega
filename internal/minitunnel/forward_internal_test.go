@@ -54,7 +54,7 @@ func TestTransferDrainsQueuedDataAfterHalfClose(t *testing.T) {
 		}
 
 		tun := &Tunnel{enc: gob.NewEncoder(io.Discard), chans: makeChans()}
-		in := tun.chans.add(1)
+		in, _ := tun.chans.add(1)
 		for i := 0; i < queued; i++ {
 			in <- &tunnelMessage{Type: DATA, TID: 1, Data: []byte("x")}
 		}

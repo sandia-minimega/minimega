@@ -55,7 +55,7 @@ func (p *snoopParser) parse(data []byte) (string, net.IP) {
 		}
 
 		if err != nil {
-			log.Error("error parsing packet: %v", err)
+			log.Debug("error parsing packet: %v", err)
 			return "", nil
 		}
 	}
@@ -86,7 +86,7 @@ func (b *Bridge) snooper() {
 		} else if err != nil {
 			// only log error if it's not because we've been destroyed
 			if !b.destroyed() {
-				log.Error("error reading packet data: %v", err)
+				log.With("bridge", b.Name).Error("error reading packet data: %v", err)
 			}
 			break
 		}
@@ -96,7 +96,7 @@ func (b *Bridge) snooper() {
 		}
 	}
 
-	log.Info("%v snoop out", b.Name)
+	log.With("bridge", b.Name).Debug("snoop out")
 }
 
 func (b *Bridge) updateIP(mac string, ip net.IP) {

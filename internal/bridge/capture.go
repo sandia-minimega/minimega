@@ -40,7 +40,7 @@ var disableIPv6 = func(tap string) error {
 // frames, so tap never receives the flooded frames of the bridge. Assumes
 // bridgeLock is held.
 func (b *Bridge) createCaptureTap(tap string, tags MirrorTags, mirror func(port []string) error) error {
-	log.Info("creating capture tap on bridge: %v %v", b.Name, tap)
+	log.With("bridge", b.Name, "tap", tap).Debug("creating capture tap")
 
 	b.reapTaps()
 
@@ -290,7 +290,7 @@ func (b *Bridge) StopCapture(id int) error {
 	// gets the flooded frames of all VLANs
 	bridgeLock.Unlock()
 
-	log.Info("stopping capture: %v %v", c.tap, id)
+	log.With("tap", c.tap).Debug("stopping capture: %v", id)
 	c.engine.Stop()
 
 	bridgeLock.Lock()
@@ -303,7 +303,7 @@ func (b *Bridge) StopCapture(id int) error {
 		b.reapTaps()
 	}
 
-	log.Info("stopped capture: %v %v", c.tap, id)
+	log.With("tap", c.tap).Debug("stopped capture: %v", id)
 
 	return nil
 }
