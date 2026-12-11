@@ -214,6 +214,10 @@ func (n *Node) dispatch(m *Message) {
 
 	switch m.Command {
 	case MSA:
+		if _, ok := m.Body.([]string); !ok {
+			log.Error("dropping MSA from %v: body is %T, not []string", m.Source, m.Body)
+			return
+		}
 		n.sequenceLock.Lock()
 		if m.ID == 1 && n.sequences[m.Instance] > LOLLIPOP_LENGTH {
 			n.sequences[m.Instance] = 0
