@@ -454,6 +454,8 @@ func TestVNCRecordingsStopOnLaunchedVMExit(t *testing.T) {
 	t.Cleanup(func() { *f_base, *f_iomBase = originalBase, originalIOMBase })
 
 	ns := NewNamespace(DefaultNamespace)
+	t.Cleanup(ns.vmID.Stop)
+	t.Cleanup(ns.counter.Stop)
 	t.Cleanup(ns.ccServer.Destroy)
 	t.Cleanup(ns.Recorder.Clear)
 	t.Cleanup(ns.Player.Clear)

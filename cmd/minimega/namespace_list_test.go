@@ -26,8 +26,12 @@ func TestListingRecreatesDefaultNamespace(t *testing.T) {
 		namespaceLock.Lock()
 		defer namespaceLock.Unlock()
 
-		if ns := namespaces[DefaultNamespace]; ns != nil && ns != old && ns.ccServer != nil {
-			ns.ccServer.Destroy()
+		if ns := namespaces[DefaultNamespace]; ns != nil && ns != old {
+			ns.vmID.Stop()
+			ns.counter.Stop()
+			if ns.ccServer != nil {
+				ns.ccServer.Destroy()
+			}
 		}
 
 		delete(namespaces, DefaultNamespace)
