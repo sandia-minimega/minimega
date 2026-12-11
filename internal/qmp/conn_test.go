@@ -7,12 +7,15 @@ package qmp
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
@@ -115,6 +118,26 @@ func TestDial(t *testing.T) {
 				t.Helper()
 				if err == nil || err.Error() == "failed success" {
 					t.Errorf("Dial() = %v, want a decode error", err)
+				}
+			},
+		},
+		{
+			name: "capabilities reply has a value",
+			cfg:  fakeConfig{capsReply: `{"return":{"x":1}}`},
+			check: func(t *testing.T, _ *fake, err error) {
+				t.Helper()
+				if got := errText(err); got != "failed success" {
+					t.Errorf("Dial() = %q, want %q", got, "failed success")
+				}
+			},
+		},
+		{
+			name: "capabilities reply is not an object",
+			cfg:  fakeConfig{capsReply: `{"return":"x"}`},
+			check: func(t *testing.T, _ *fake, err error) {
+				t.Helper()
+				if got := errText(err); got != "failed success" {
+					t.Errorf("Dial() = %q, want %q", got, "failed success")
 				}
 			},
 		},
@@ -283,6 +306,8 @@ func TestCommands(t *testing.T) {
 		},
 		{"Start", start, `{"execute":"cont"}`, okReply, nil, ""},
 		{"Start error", start, `{"execute":"cont"}`, errorReply, nil, "could not start VM"},
+		{"Start reply has a value", start, `{"execute":"cont"}`, `{"return":{"x":1}}`, nil, "could not start VM"},
+		{"Start reply is not an object", start, `{"execute":"cont"}`, `{"return":"x"}`, nil, "could not start VM"},
 		{"Stop", stop, `{"execute":"stop"}`, okReply, nil, ""},
 		{"Stop error", stop, `{"execute":"stop"}`, errorReply, nil, "could not stop VM"},
 		{"BlockdevEject", eject, ejectCmd, okReply, nil, ""},
@@ -350,4 +375,224 @@ func TestCommands(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHMPCommands(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(q *Conn) (string, error)
+		want string
+	}{
+		{
+			"DriveAdd", func(q *Conn) (string, error) { return q.DriveAdd("d1", "/tmp/a.img") },
+			"drive_add 0 id=d1,if=none,file=/tmp/a.img",
+		},
+		{
+			"USBDeviceAdd", func(q *Conn) (string, error) { return q.USBDeviceAdd("u1", "usb-bus.0", "") },
+			"device_add usb-storage,id=u1,drive=u1,bus=usb-bus.0",
+		},
+		{
+			"USBDeviceAdd serial", func(q *Conn) (string, error) { return q.USBDeviceAdd("u1", "usb-bus.0", "S1") },
+			"device_add usb-storage,id=u1,drive=u1,bus=usb-bus.0,serial=S1",
+		},
+		{
+			"NetDevAdd", func(q *Conn) (string, error) { return q.NetDevAdd("tap", "n1", "mega_tap1") },
+			"netdev_add type=tap,id=n1,ifname=mega_tap1,script=no,downscript=no",
+		},
+		{
+			"NicAdd", func(q *Conn) (string, error) { return q.NicAdd("nic1", "n1", "pci.1", "e1000", "00:11:22:33:44:55") },
+			"device_add id=nic1,netdev=n1,bus=pci.1,driver=e1000,mac=00:11:22:33:44:55",
+		},
+		{"USBDeviceDel", func(q *Conn) (string, error) { return q.USBDeviceDel("u1") }, "device_del u1"},
+		{"DriveDel", func(q *Conn) (string, error) { return q.DriveDel("d1") }, "drive_del d1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFake(t, replyWith(`{"return":""}`))
+			q := f.dial(t)
+
+			got, err := tt.run(q)
+			if got != "" || err != nil {
+				t.Errorf("%s = %q, %v; want \"\", nil", tt.name, got, err)
+			}
+
+			want := map[string]interface{}{
+				"execute":   "human-monitor-command",
+				"arguments": map[string]interface{}{"command-line": tt.want},
+			}
+			if diff := cmp.Diff(want, lastCommand(t, f)); diff != "" {
+				t.Errorf("command (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNotReady(t *testing.T) {
+	for _, c := range calls {
+		t.Run(c.name, func(t *testing.T) {
+			if err := c.run(&Conn{}); !errors.Is(err, ERR_READY) {
+				t.Errorf("%s() = %v, want %v", c.name, err, ERR_READY)
+			}
+		})
+	}
+
+	t.Run("write", func(t *testing.T) {
+		if err := (&Conn{}).write(nil); !errors.Is(err, ERR_READY) {
+			t.Errorf("write() = %v, want %v", err, ERR_READY)
+		}
+	})
+}
+
+func TestPeerClosed(t *testing.T) {
+	for _, c := range calls {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t, fakeConfig{})
+			q := f.dial(t)
+
+			f.hangup()
+			waitStopped(t, q)
+
+			if err := c.run(q); !errors.Is(err, syscall.EPIPE) {
+				t.Errorf("%s() = %v, want EPIPE", c.name, err)
+			}
+		})
+	}
+}
+
+func TestRawPeerRejectsInput(t *testing.T) {
+	f := newFake(t, fakeConfig{})
+	q := f.dial(t)
+
+	got, err := q.Raw("not json")
+	if got != "" || errText(err) != "received nil status" {
+		t.Errorf(`Raw("not json") = %q, %v; want "", received nil status`, got, err)
+	}
+}
+
+func TestMessage(t *testing.T) {
+	t.Run("event", func(t *testing.T) {
+		const event = `{"event":"STOP","timestamp":{"seconds":1,"microseconds":2}}`
+		f := newFake(t, fakeConfig{})
+		q := f.dial(t)
+
+		f.send(event)
+
+		var got map[string]interface{}
+		polltest.Within(t, "the event", func() { got = q.Message() })
+		if diff := cmp.Diff(decode(t, event), got); diff != "" {
+			t.Errorf("Message() (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("event before the reply", func(t *testing.T) {
+		f := newFake(t, fakeConfig{handle: func(cmd map[string]interface{}) ([]string, bool) {
+			if cmd["execute"] == "stop" {
+				return []string{`{"event":"STOP"}`, okReply}, false
+			}
+			return []string{okReply}, false
+		}})
+		q := f.dial(t)
+
+		if err := q.Stop(); err != nil {
+			t.Fatalf("Stop() = %v", err)
+		}
+
+		var got map[string]interface{}
+		polltest.Within(t, "the event", func() { got = q.Message() })
+		if diff := cmp.Diff(map[string]interface{}{"event": "STOP"}, got); diff != "" {
+			t.Errorf("Message() (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("peer closes", func(t *testing.T) {
+		f := newFake(t, fakeConfig{})
+		q := f.dial(t)
+
+		f.hangup()
+
+		for i := range 2 {
+			var got map[string]interface{}
+			polltest.Within(t, "the reader to stop", func() { got = q.Message() })
+			if got != nil {
+				t.Errorf("Message() call %d = %v, want nil", i+1, got)
+			}
+		}
+	})
+}
+
+func TestReaderKeepsOrder(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		kinds := rapid.SliceOfN(rapid.Bool(), 1, 50).Draw(rt, "kinds")
+
+		f := newFake(rt, fakeConfig{})
+		q := f.dial(rt)
+
+		var lines []string
+		var wantEvents, wantReplies []map[string]interface{}
+		for i, event := range kinds {
+			if event {
+				lines = append(lines, fmt.Sprintf(`{"event":"E%d"}`, i))
+				wantEvents = append(wantEvents, map[string]interface{}{"event": fmt.Sprintf("E%d", i)})
+			} else {
+				lines = append(lines, fmt.Sprintf(`{"return":{"n":%d}}`, i))
+				wantReplies = append(wantReplies, map[string]interface{}{
+					"return": map[string]interface{}{"n": float64(i)},
+				})
+			}
+		}
+		f.send(strings.Join(lines, "\n"))
+
+		var gotReplies, gotEvents []map[string]interface{}
+		for range wantReplies {
+			gotReplies = append(gotReplies, <-q.messageSync)
+		}
+		for range wantEvents {
+			gotEvents = append(gotEvents, q.Message())
+		}
+
+		if diff := cmp.Diff(wantReplies, gotReplies); diff != "" {
+			rt.Fatalf("replies (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(wantEvents, gotEvents); diff != "" {
+			rt.Fatalf("events (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func FuzzReply(f *testing.F) {
+	for _, seed := range []string{
+		`{"return":{}}`,
+		`{"return":[]}`,
+		`{"return":"x"}`,
+		`{"return":null}`,
+		`{"return":1}`,
+		`{"return":{"status":"running"}}`,
+		`{"error":{"class":"GenericError","desc":"x"}}`,
+		`{"event":"STOP"}`,
+		`{}`,
+		`null`,
+		`[]`,
+		`not json`,
+		``,
+		strings.Repeat(`{}`, 1100),
+	} {
+		f.Add([]byte(seed))
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// More than 1024 events before the reply would block the reader.
+		if len(data) > 4096 {
+			return
+		}
+
+		for _, c := range calls {
+			fk := newFake(t, fakeConfig{handle: func(map[string]interface{}) ([]string, bool) {
+				return []string{string(data)}, true
+			}})
+			q := fk.dial(t)
+
+			_ = c.run(q)
+		}
+	})
 }

@@ -162,9 +162,21 @@ func (f *fake) dial(t fakeT) *Conn {
 	return &q
 }
 
-// drain reads events until the reader of q stops.
+// drain reads events and replies until the reader of q stops. A full reply
+// channel would block the reader, so it reads both.
 func drain(q *Conn) {
-	for q.Message() != nil {
+	events, replies := q.messageAsync, q.messageSync
+	for events != nil || replies != nil {
+		select {
+		case _, ok := <-events:
+			if !ok {
+				events = nil
+			}
+		case _, ok := <-replies:
+			if !ok {
+				replies = nil
+			}
+		}
 	}
 }
 
