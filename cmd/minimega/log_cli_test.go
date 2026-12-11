@@ -27,15 +27,18 @@ func TestCLILogRingInvalidSize(t *testing.T) {
 }
 
 func TestCLILogMeshSelfKeepsExisting(t *testing.T) {
-	oldHost, oldMesh := hostname, logMeshNode
+	// a goroutine of an earlier capture test can still read hostname, so do
+	// not change it here
+	setTestHostname()
+
+	oldMesh := logMeshNode
 	t.Cleanup(func() {
 		log.DelLogger("meshage")
-		hostname, logMeshNode = oldHost, oldMesh
+		logMeshNode = oldMesh
 	})
 
 	// an existing mesh logger to the head node; a discard writer stands in for
 	// meshageLogWriter so the test needs no meshage node
-	hostname = "self"
 	log.AddLogger("meshage", io.Discard, log.INFO, false)
 	logMeshNode = "head"
 
