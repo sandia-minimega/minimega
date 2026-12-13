@@ -1510,9 +1510,6 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 			args = append(args, vm.Vga)
 		}
 
-		args = append(args, "-rtc")
-		args = append(args, "clock=vm,base=utc")
-
 		// for USB 1.0, creates bus named usb-bus.0
 		args = append(args, "-usb")
 		// create bus for xHCI or EHCI depending on config
@@ -1798,8 +1795,26 @@ func (c QemuOverrides) WriteConfig(w io.Writer) error {
 // log any asynchronous messages, such as vnc connects, to log.Info
 func (vm KvmVM) qmpLogger() {
 	for v := vm.q.Message(); v != nil; v = vm.q.Message() {
+		if qmpRoutineEvent(v) {
+			log.Debug("VM %v received asynchronous message: %v", vm.ID, v)
+			continue
+		}
+
 		log.Info("VM %v received asynchronous message: %v", vm.ID, v)
 	}
+}
+
+// qmpRoutineEvent reports whether v is an event that carries no news, such as
+// a guest rewriting its RTC with the time it already had.
+func qmpRoutineEvent(v map[string]interface{}) bool {
+	if v["event"] != "RTC_CHANGE" {
+		return false
+	}
+
+	data, _ := v["data"].(map[string]interface{})
+	offset, ok := data["offset"].(float64)
+
+	return ok && offset == 0
 }
 
 func validCPU(vmConfig VMConfig, cpu string) error {
