@@ -54,6 +54,10 @@ var (
 
 	nsHeads   = &headRegistry{m: map[string]map[int]*headCapture{}, next: map[string]int{}}
 	nsMembers = &memberRegistry{m: map[memberKey]*memberCapture{}}
+
+	// nsUnknownAcks counts the Unknown acks that nsCaptureDispatcher sends.
+	// Tests wait for them.
+	nsUnknownAcks sync.WaitGroup
 )
 
 func init() {
@@ -436,10 +440,15 @@ func nsCaptureDispatcher() {
 	for b := range nsCaptureInbox {
 		c := nsHeads.get(b.Namespace, b.ID)
 		if c == nil || b.Head != hostname || b.Token != c.token {
-			go nsSender{}.Send(b.Host, nscapture.Control{
+			host, ctrl := b.Host, nscapture.Control{
 				Op: nscapture.OpAck, Namespace: b.Namespace, Head: b.Head, ID: b.ID, Token: b.Token, Gen: b.Gen,
 				Bridge: b.Bridge, Unknown: true,
-			})
+			}
+			nsUnknownAcks.Add(1)
+			go func() {
+				defer nsUnknownAcks.Done()
+				nsSender{}.Send(host, ctrl)
+			}()
 			continue
 		}
 
@@ -1149,6 +1158,7 @@ type memberCapture struct {
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
+	running  sync.WaitGroup // loop and shutdown
 }
 
 func (r *memberRegistry) get(k memberKey) *memberCapture {
@@ -1222,7 +1232,11 @@ func cliNSCaptureMember(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 		return err
 	}
 
-	go m.loop()
+	m.running.Add(1)
+	go func() {
+		defer m.running.Done()
+		m.loop()
+	}()
 
 	m.smu.Lock()
 	resp.Response = strconv.Itoa(len(m.streams))
@@ -1475,8 +1489,18 @@ func (m *memberCapture) loop() {
 func (m *memberCapture) requestStop(reason string) {
 	m.stopOnce.Do(func() {
 		close(m.stop)
-		go m.shutdown(reason)
+		m.running.Add(1)
+		go func() {
+			defer m.running.Done()
+			m.shutdown(reason)
+		}()
 	})
+}
+
+// wait waits for the loop and the shutdown of m, also for the send of the
+// final batch. Tests call it after requestStop.
+func (m *memberCapture) wait() {
+	m.running.Wait()
 }
 
 func (m *memberCapture) shutdown(reason string) {

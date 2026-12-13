@@ -235,6 +235,7 @@ func TestNSCaptureInProcess(t *testing.T) {
 		<-hc.done
 		nsHeads.remove(ns, hc.id)
 		hc.waitSends()
+		settleNSCapture(t)
 	})
 
 	// a member with two bridges, registered as the fan-out would
@@ -249,6 +250,7 @@ func TestNSCaptureInProcess(t *testing.T) {
 	nsMembers.mu.Lock()
 	nsMembers.m[m.key] = m
 	nsMembers.mu.Unlock()
+	stopTestMember(t, m)
 
 	base := time.Now().Add(-time.Second)
 	for i, br := range []string{"br_a", "br_b"} {
@@ -361,9 +363,41 @@ func newTestHead(t *testing.T, ns string, id int, hosts []string) *headCapture {
 		<-hc.done
 		nsHeads.remove(ns, id)
 		hc.waitSends()
+		settleNSCapture(t)
 	})
 
 	return hc
+}
+
+// stopTestMember stops m when the test ends and waits for its goroutines, also
+// for the send of its final batch. Call settleNSCapture after it.
+func stopTestMember(t *testing.T, m *memberCapture) {
+	t.Cleanup(func() {
+		m.requestStop("")
+		m.wait()
+	})
+}
+
+// settleNSCapture waits until the dispatcher has handled each batch that was
+// sent before the call, and until its Unknown acks end.
+func settleNSCapture(t *testing.T) {
+	t.Helper()
+
+	// the dispatcher handles the batches in order: when it gives the marker to
+	// its capture, it has handled each batch before the marker
+	marker := &headCapture{ns: "nscapture-settle", id: 1, token: 1, inbox: make(chan *nscapture.Batch, 1)}
+	nsHeads.add(marker)
+	defer nsHeads.remove(marker.ns, marker.id)
+
+	nsCaptureInbox <- &nscapture.Batch{Namespace: marker.ns, Head: hostname, ID: marker.id, Token: marker.token}
+	select {
+	case <-marker.inbox:
+	case <-time.After(5 * time.Second):
+		t.Error("the dispatcher did not handle the marker batch")
+		return
+	}
+
+	nsUnknownAcks.Wait()
 }
 
 // setTestHostname sets hostname when the test runs without one. Call it
@@ -432,6 +466,9 @@ func TestNSCaptureMemberNewToken(t *testing.T) {
 		hostname = "testhost"
 	}
 
+	// the head does not know the capture, so the final batches get Unknown acks
+	t.Cleanup(func() { settleNSCapture(t) })
+
 	ns := &Namespace{Name: "nscapture-token"}
 	start := func(token string) (*memberCapture, error) {
 		c := &minicli.Command{
@@ -457,13 +494,13 @@ func TestNSCaptureMemberNewToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { old.requestStop(""); <-old.done })
+	stopTestMember(t, old)
 
 	m, err := start("2")
 	if err != nil {
 		t.Fatalf("start with a new token: %v", err)
 	}
-	t.Cleanup(func() { m.requestStop(""); <-m.done })
+	stopTestMember(t, m)
 
 	if _, err := start("2"); err == nil {
 		t.Error("second start with the same token did not fail")
@@ -601,8 +638,11 @@ func useFakeEdgeBridges(t *testing.T, brs map[string]*fakeEdgeBridge) {
 	}
 }
 
-// newTestMember registers a member of the capture of hc on this host.
-func newTestMember(hc *headCapture) *memberCapture {
+// newTestMember registers a member of the capture of hc on this host. The
+// member stops when the test ends.
+func newTestMember(t *testing.T, hc *headCapture) *memberCapture {
+	t.Helper()
+
 	m := &memberCapture{
 		key:      memberKey{ns: hc.ns, head: hostname, id: hc.id, token: hc.token},
 		opts:     hc.opts,
@@ -615,6 +655,7 @@ func newTestMember(hc *headCapture) *memberCapture {
 	nsMembers.mu.Lock()
 	nsMembers.m[m.key] = m
 	nsMembers.mu.Unlock()
+	stopTestMember(t, m)
 
 	return m
 }
@@ -629,7 +670,7 @@ func TestNSCaptureReconcileStartFails(t *testing.T) {
 	setTestHostname()
 
 	hc := newTestHead(t, "nscapture-startfails", 1, []string{hostname})
-	m := newTestMember(hc)
+	m := newTestMember(t, hc)
 
 	if err := m.reconcile(); err == nil || !strings.Contains(err.Error(), "mirror limit") {
 		t.Errorf("first reconcile: %v, want the mirror error", err)
@@ -677,7 +718,7 @@ func TestNSCaptureAckDuringReconcile(t *testing.T) {
 	useFakeEdgeBridges(t, map[string]*fakeEdgeBridge{"br_slow": slow})
 
 	hc := newTestHead(t, "nscapture-ackwait", 1, nil)
-	m := newTestMember(hc)
+	m := newTestMember(t, hc)
 	t.Cleanup(func() {
 		nsMembers.mu.Lock()
 		delete(nsMembers.m, m.key)
@@ -699,6 +740,11 @@ func TestNSCaptureAckDuringReconcile(t *testing.T) {
 		close(slow.taps)
 		<-reconciled
 		s.Close()
+
+		// the stream sent no data: the head would wait for its final batch
+		m.smu.Lock()
+		delete(m.streams, "br_slow")
+		m.smu.Unlock()
 	})
 
 	// wait until the reconcile waits in EdgeTaps
@@ -721,7 +767,7 @@ func TestNSCaptureDelHosts(t *testing.T) {
 
 	ns := &Namespace{Name: "nscapture-delhosts", Hosts: map[string]bool{hostname: true, "ghost": true}}
 	hc := newTestHead(t, ns.Name, 1, []string{hostname, "ghost"})
-	m := newTestMember(hc)
+	m := newTestMember(t, hc)
 
 	del := func(host string) {
 		c := &minicli.Command{StringArgs: map[string]string{"hostname": host}}
@@ -751,7 +797,7 @@ func TestNSCaptureDelHostsAll(t *testing.T) {
 
 	ns := &Namespace{Name: "nscapture-delhosts-all", Hosts: map[string]bool{hostname: true, "ghost": true}}
 	hc := newTestHead(t, ns.Name, 1, []string{hostname, "ghost"})
-	m := newTestMember(hc)
+	m := newTestMember(t, hc)
 
 	c := &minicli.Command{StringArgs: map[string]string{"hostname": Wildcard}}
 	if err := cliNamespaceDelHost(ns, c, &minicli.Response{}); err != nil {
@@ -792,7 +838,7 @@ func TestNSCaptureReAddHost(t *testing.T) {
 
 	ns := "nscapture-readd"
 	hc := newTestHead(t, ns, 1, []string{hostname})
-	old := newTestMember(hc)
+	old := newTestMember(t, hc)
 
 	packets := func(n uint64) func() bool {
 		return func() bool {
@@ -832,6 +878,11 @@ func TestNSCaptureReAddHost(t *testing.T) {
 	if err := cliNSCaptureMember(&Namespace{Name: ns}, c, &minicli.Response{}); err != nil {
 		t.Fatal(err)
 	}
+	m := nsMembers.get(old.key)
+	if m == nil {
+		t.Fatal("no member of start 1")
+	}
+	stopTestMember(t, m)
 
 	// the late batches of the old member, then a batch of the new member
 	now = time.Now()
@@ -864,7 +915,7 @@ func TestNSCaptureMemberNewStart(t *testing.T) {
 	setTestHostname()
 
 	hc := newTestHead(t, "nscapture-newstart", 1, nil)
-	old := newTestMember(hc)
+	old := newTestMember(t, hc)
 
 	ns := &Namespace{Name: hc.ns}
 	start := func(gen string) error {
@@ -890,7 +941,7 @@ func TestNSCaptureMemberNewStart(t *testing.T) {
 	if m == nil || m.opts.gen != 1 {
 		t.Fatalf("registered member %+v, want start 1", m)
 	}
-	t.Cleanup(func() { m.requestStop(""); <-m.done })
+	stopTestMember(t, m)
 
 	for _, gen := range []string{"0", "1"} {
 		if err := start(gen); err == nil || !strings.Contains(err.Error(), "already runs") {
@@ -1072,7 +1123,7 @@ func TestNSCaptureStopKeepsTail(t *testing.T) {
 	setTestHostname()
 
 	hc := newTestHead(t, "nscapture-tail", 1, []string{hostname})
-	m := newTestMember(hc)
+	m := newTestMember(t, hc)
 
 	base := time.Now()
 	for i, br := range []string{"br_a", "br_b"} {
@@ -1127,7 +1178,7 @@ func TestNSCaptureStaleMemberStops(t *testing.T) {
 
 	ns := "nscapture-stalemember"
 	hc := newTestHead(t, ns, 1, []string{hostname})
-	old := newTestMember(hc)
+	old := newTestMember(t, hc)
 
 	// ns del-hosts, but the stop does not reach the member
 	hc.mu.Lock()
@@ -1160,6 +1211,7 @@ func TestNSCaptureStaleMemberStops(t *testing.T) {
 	nsMembers.mu.Lock()
 	nsMembers.m[m.key] = m
 	nsMembers.mu.Unlock()
+	stopTestMember(t, m)
 
 	// a late batch of the old member
 	hc.inbox <- headBatch(hc, 0, 2, now, now.Add(-time.Second))
@@ -1243,4 +1295,35 @@ func TestNSCaptureWaitSends(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("waitSends did not return after the sends ended")
 	}
+}
+
+// TestNSCaptureSettle checks that a test can wait for the sends that a batch
+// of an unknown capture starts: the final batch of a member and the Unknown
+// acks of the dispatcher. A later write of hostname must not race with them.
+func TestNSCaptureSettle(t *testing.T) {
+	setTestHostname()
+	old := hostname
+	t.Cleanup(func() { hostname = old })
+
+	// a member on this host whose head does not know the capture
+	m := &memberCapture{
+		key:     memberKey{ns: "nscapture-settle-member", head: hostname, id: 1, token: 7},
+		opts:    nsCaptureOptions{token: 7},
+		streams: map[string]*memberStream{},
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	m.requestStop("")
+	m.wait()
+
+	// a batch of an unknown capture from another host
+	b := nscapture.Batch{Namespace: "nscapture-settle-ghost", Head: hostname, ID: 1, Token: 7, Host: "ghost",
+		Bridge: "br_a", Seq: 1}
+	if err := (nsSender{}).Send(hostname, b); err != nil {
+		t.Fatal(err)
+	}
+
+	settleNSCapture(t)
+
+	hostname = "nscapture-other"
 }

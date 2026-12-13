@@ -1,226 +1,162 @@
 # AGENTS.md
 
-## Project and scoped guidance
+minimega is a Go platform that launches and manages KVM virtual machines,
+containers, and Android emulators on one host or a cluster. The module is
+`github.com/sandia-minimega/minimega/v2`.
 
-minimega is a Go platform for managing KVM virtual machines, Android emulators,
-Linux containers, networks, and distributed experiments. The root module is
-`github.com/sandia-minimega/minimega/v2` and requires Go 1.24 or newer.
+## Read first
 
-Read the guide that matches the task instead of rediscovering repository
-behavior:
+| Task | Read |
+|---|---|
+| Learn how minimega behaves for an operator: flags, namespaces, VM lifecycle, Docker, systemd | [`skills/minimega/SKILL.md`](skills/minimega/SKILL.md) |
+| Build or test on macOS or Windows | [`.devcontainer/README.md`](.devcontainer/README.md) |
+| Change locking, namespaces, naming, status updates, or dependencies | The article for the topic in [`doc/content/articles/developer/`](doc/content/articles/developer/) |
+| Write or run a minitest | [`doc/content/articles/minitest.md`](doc/content/articles/minitest.md) |
+| Change VM lifecycle, networking, minirouter, or miniccc | [`tests/live/README.md`](tests/live/README.md) |
+| Open or update a pull request | [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) |
 
-- Read [`skills/minimega/SKILL.md`](skills/minimega/SKILL.md) before answering
-  minimega usage questions or changing startup flags, CLI commands, namespaces,
-  VM lifecycle, networking, file transfer, miniccc, miniweb, Docker or systemd
-  configuration, or phēnix/FIREWHEEL integration. See
-  [Development and validation](#development-and-validation) for minitest.
-- Read [`.devcontainer/README.md`](.devcontainer/README.md) before building or
-  testing on macOS or Windows.
-- Read the relevant article in
-  [`doc/content/articles/developer/`](doc/content/articles/developer/) before
-  changing locking, namespaces, naming, status updates, or dependencies.
-- Read [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) before opening or
-  updating a pull request.
+The code is the authority. When a change makes one of these files wrong,
+correct the file in the same change.
 
-Treat the implementation as authoritative. Update task-specific guidance when a
-behavior change makes it stale.
+## Commands
 
-## Repository map
-
-- `cmd/`
-  - [`cmd/minimega/`](cmd/minimega/) contains the main daemon, CLI handlers,
-    namespaces, scheduling, and VM lifecycle.
-  - Companion binaries are `apigen`, `miniccc`, `minifuzzer`,
-    `minirouter`, `minitest`, `miniweb`, `nfcat`, `passwordify`, `powerbot`,
-    `protonuke`, `pyapigen`, `rfbplay`, `rond`, `vmbetter`, `vmconfiger`, and
-    `vncdrone`.
-  - [`cmd/plumbing/`](cmd/plumbing/) contains support commands excluded from
-    canonical build and test loops.
-- [`internal/`](internal/) contains private packages: `android`, `bridge`,
-  `gonetflow`, `iomeshage`, `meshage`, `miniplumber`, `minitunnel`, `nbd`,
-  `nscapture`, `pcapfile`, `qemu`, `qmp`, `recovery`, `ron`, `version`, `vlans`,
-  `vmconfig`, and `vnc`.
-- [`pkg/`](pkg/) contains reusable packages: `minicli`, `miniclient`, `minilog`,
-  `minipager`, and `ranges`.
-- [`tests/`](tests/) contains minitest command files and matching `.want`
-  expectations, including distributed tests.
-- [`scripts/`](scripts/) contains canonical check, build, test, documentation,
-  install, and cleanup scripts.
-- [`doc/content/`](doc/content/) contains Markdown articles, presentations,
-  training material, and static content.
-- [`.devcontainer/`](.devcontainer/) provides Linux source-build and unit-test
-  tooling for macOS and Windows hosts.
-- [`docker/`](docker/), [`misc/daemon/`](misc/daemon/), and
-  [`packaging/`](packaging/) contain container, service, Debian, and RPM
-  configuration.
-- [`packages/`](packages/) contains maintained local module forks;
-  [`web/`](web/) bundles Bootstrap, Font Awesome, Glyphicons, jQuery,
-  DataTables, D3, grapher, mxGraph (`web/grapheditor/`), noVNC and xterm.js.
-- [`lib/`](lib/) contains Python package metadata; `lib/minimega.py` is
-  generated.
-
-Useful references are the
-[hosted documentation](https://sandia-minimega.github.io/minimega/), the
-[generated API documentation](https://sandia-minimega.github.io/minimega/reference/minimega/),
-[`doc/content/articles/installing.md`](doc/content/articles/installing.md),
-and [`doc/content/articles/usage.md`](doc/content/articles/usage.md).
-
-## Development and validation
-
-Use a native Linux host for privileged runtime tests. On macOS or Windows, use
-the repository development container for Linux builds and unit tests; do not run
-the Linux-oriented scripts directly on the host.
-
-Initialize each shell:
+The scripts need GNU/Linux. On macOS or Windows, use the development
+container.
 
 ```bash
-source scripts/env.bash
-go version
-```
-
-During iteration, run the narrowest relevant test:
-
-```bash
-go test ./pkg/minicli
-go test ./cmd/minimega -run '^TestName$'
+source scripts/env.bash        # once for each shell: binaries go to ./bin
+./scripts/version.bash         # once for each checkout: writes internal/version
+go test ./pkg/minicli          # run the narrowest test first
 go test -race ./cmd/minimega -run '^TestName$'
+./scripts/check.bash           # gofmt and go vet
+./scripts/test.bash            # all unit tests, with -race
+make lint                      # prek hooks on every file; first: make install-dev
+./scripts/build.bash           # every binary, into ./bin
 ```
 
-Use `-race` for concurrency, namespace, meshage, and VM lifecycle changes.
-Before submitting a Go change, run:
+- Without `scripts/version.bash`, packages that import `internal/version`
+  (such as `cmd/minimega`) do not compile.
+- Use `-race` for concurrency, namespace, meshage, and VM lifecycle changes.
+- Before you submit, run `./scripts/check.bash`, `./scripts/test.bash`, and
+  `make lint` for a Go change, and `make lint` for any other change.
+- `./scripts/all.bash` runs the check, build, test, and documentation steps.
+  The build and documentation steps write git-ignored files.
 
-```bash
-./scripts/check.bash
-./scripts/test.bash
-git diff --check
-```
+### Functional tests
 
-`./scripts/test.bash` writes a combined cover profile to `coverage.out` (set
-`COVERPROFILE` to change the path). View it with
-`go tool cover -html=coverage.out` or summarize it per package with
-`./scripts/coverage.bash coverage.out`. Set `JUNITFILE` to also write a JUnit
-report through `gotestsum`. The Test workflow sets it, annotates failing tests,
-adds the test and coverage summaries to its job summary, and uploads the JUnit
-report, profile, and HTML coverage report as the `test-results` artifact.
+These need root on an isolated Linux host, because they change the network,
+mount, and cgroup state of the host.
 
-Run `./scripts/all.bash` when the change affects full builds or generated
-documentation. The scripts assume GNU/Linux and regenerate ignored binaries,
-version metadata, generated API Markdown, Python bindings, and distributions; inspect the
-worktree afterward and clean only unwanted outputs.
-
-### minitest functional tests
-
-Run minitest only on a suitable isolated Linux host. Each test is an
-extensionless command file under [`tests/`](tests/) with a matching `.want`
-file; the runner writes ignored `.got` output.
+minitest runs command files in `tests/` against a running minimega and writes
+a `.got` file beside each `.want` file:
 
 ```bash
 sudo ./bin/minitest -dir tests -run '^vm_uuid$'
 diff -u tests/vm_uuid.want tests/vm_uuid.got
 ```
 
-An expectation mismatch prints `got != want` but does not produce a failing exit
-status. Automation must inspect the output or explicitly compare `.got` and
-`.want`. Use `.filter`, `.columns`, and `.annotate false` to remove unstable
-fields, and never accept `.got` without reviewing it.
+- Always give `-run`. Without it, minitest runs every file below `tests/` that
+  is not a `.want` or `.got` file, also the files in `tests/live/`.
+- minitest visits a subdirectory only when a file in the `-dir` directory
+  matches `-run`. For a test in `tests/distributed/`, pass
+  `-dir tests/distributed`.
+- A mismatch prints `got != want`, and minitest still exits with status 0.
+  Compare the files yourself. Read a `.got` file before you make it the
+  `.want` file.
 
-### Live integration tests
-
-[`tests/live/`](tests/live/) boots KVM topologies from a minimega Docker image
-and drives them over the command socket. On `master`, CI runs it after the
-Docker workflow publishes an image. On a pull request, the live test job
-builds the image itself. It needs root, Docker, `/dev/kvm`, and the
-`openvswitch` module. Each test group is a sub-folder (a `topology.mm` plus its `//go:build
-live` Go tests); `tests/live/harness/` is the shared helper package, and
-`tests/live/core/` is the 23-VM group; the guest image is built by the
-image's own `vmbetter` from `tests/live/image/live.conf`. CI caches the guest
-and replaces its agents with the image's. See
-[`tests/live/README.md`](tests/live/README.md).
+The live tests boot KVM topologies from a minimega Docker image. They also
+need Docker, Go, `/dev/kvm`, and the `openvswitch` kernel module:
 
 ```bash
 sudo LIVE_PULL=0 tests/live/run.sh minimega:dev
 go vet -tags live ./tests/live/...
 ```
 
-Keep each group's `topology.mm` and `topology_test.go` in sync (for example
-`tests/live/core/topology.mm` and `tests/live/core/topology_test.go`), and
-extend the live tests when a change affects VM lifecycle, networking,
-minirouter, or miniccc behavior.
+Keep `topology.mm` and `topology_test.go` of each group in `tests/live/` in
+sync. Add a live test when a change affects VM lifecycle, networking,
+minirouter, or miniccc.
 
-## Change conventions
+## Generated files
 
-- Run `gofmt` on changed Go files and follow nearby package and test patterns.
-- Preserve lowercase project names in prose.
-- Update CLI help, API documentation, articles, examples, and integration
-  guidance when user-visible behavior changes.
-- For new source files, use the current `cmd/minimega/main.go` copyright header as
-  the reference and set the year to the current calendar year.
-- Keep command registration, handlers, generated API Markdown, Python bindings,
-  and external callers aligned when command syntax or output changes.
-- Do not directly edit `cmd/minimega/vmconfiger_cli.go`,
-  `internal/version/version.go`, generated API Markdown, or `lib/minimega.py`.
-  Regenerate API Markdown and Python bindings with `./scripts/doc.bash` after
-  building the documentation tools.
-  Regenerate VM configuration handlers with:
+Regenerate these files; do not edit them.
 
-  ```bash
-  source scripts/env.bash
-  go install ./cmd/vmconfiger
-  go generate ./cmd/minimega
-  ```
+| File | Command |
+|---|---|
+| `cmd/minimega/vmconfiger_cli.go` | `go install ./cmd/vmconfiger && go generate ./cmd/minimega`, after `source scripts/env.bash` |
+| `internal/android/emupb/*.pb.go` | `./scripts/android_proto.bash` |
+| `internal/version/version.go` (git-ignored) | `./scripts/version.bash` |
+| `doc/content/reference/minimega.md`, `doc/content/reference/minirouter.md`, `lib/minimega.py` (git-ignored) | `./scripts/build.bash && ./scripts/doc.bash` |
 
-- Files under [`doc/content/`](doc/content/) use Markdown for documentation
-  content.
-- Files under [`doc/content/releases/`](doc/content/releases/) and
-  [`doc/content/presentations/`](doc/content/presentations/) are legacy
-  documentation; do not modify or update them.
-- Do not run `go mod tidy` or change dependencies unless dependency maintenance
-  is the task. Preserve license notices in `LICENSES/` and `packages/`.
-  `scripts/licenses.bash` generates `LICENSES/go/` from the Go build; update
-  the other `LICENSES/` files by hand when bundled non-module code changes.
-- Surface invalid configuration and operational errors through existing response
-  and logging patterns; do not add silent fallbacks.
-- Never add credentials, keys, proprietary data, VM images, packet captures, or
-  other sensitive artifacts.
+`vmconfiger` reads the `BaseConfig`, `KVMConfig`, `ContainerConfig`, and
+`AndroidConfig` structs. To add a `vm config` field, add a struct field of type
+`string`, `int64`, `uint64`, `bool`, `[]string`, or `map[string]string`. Other
+types need hand-written handlers and `WriteConfig` code. The field's
+comment becomes the help text, and a last comment line `Default: <value>` sets
+the default. Also add the field to the `String()` method of the struct, or
+`vm config` does not print it.
 
-## Concurrency and command invariants
+## Rules
 
-When changing [`cmd/minimega/`](cmd/minimega/):
+- **User-visible changes.** When command syntax, command output, or a startup
+  flag changes, update the help text of the handler (it becomes the API
+  reference) and each article in `doc/content/articles/` that shows the old
+  behavior. Update
+  `skills/minimega/` only when a statement in it becomes false; the skill
+  points to the help and the articles and does not repeat them.
+- **Command output is an interface.** phēnix, FIREWHEEL, and user scripts
+  parse it. Keep the columns and formats of existing commands, or state the
+  change in the pull request.
+- **Startup flags.** Flags are registered in `cmd/minimega/main.go` and
+  `pkg/minilog/minilog.go`. When you add or change one, also check its `MM_*`
+  mapping in `cmd/minimega/environment.go` (and `registerEnvironmentFlags` in
+  `environment_test.go`) and every launcher:
+  `docker/start-minimega.sh`, `misc/daemon/minimega.service`,
+  `misc/daemon/minimega.conf`, and `misc/daemon/minimega.init`. Then update
+  `docker/README.md` and `skills/minimega/references/configuration.md`.
+  `deploy launch` gives the remote nodes the current value of each flag, sets
+  their `-headnode` to the launching host, and sets `-nostdin`. A
+  `deploy flags` list replaces them (`deployGetFlags` in
+  `cmd/minimega/deploy.go`).
+- **Concurrency.** minimega makes heavy use of concurrency. When you change
+  code that takes a lock, make sure that it takes the locks in the order that
+  [`doc/content/articles/developer/locking.md`](doc/content/articles/developer/locking.md)
+  gives.
+- **Errors.** Report invalid configuration and failed operations through the
+  response and log patterns of the nearby code. Add no silent fallback.
+- **Legacy documentation.** Leave `doc/content/releases/` and
+  `doc/content/presentations/` as they are.
+- **Dependencies.** Run `go mod tidy` or change a dependency only when that is
+  the task. `scripts/licenses.bash` writes `LICENSES/go/`; update the other
+  files in `LICENSES/` by hand when bundled code that is not a Go module
+  changes.
+- **New source files.** Copy the copyright header of `cmd/minimega/main.go`,
+  with the current year.
+- **Names.** Write project names in lowercase in prose: minimega, miniccc.
+- **Repository contents.** Commit no VM images, packet captures, keys, or
+  credentials.
 
-- Route asynchronous command execution through `runCommands`; do not call
-  `minicli.ProcessCommand` directly.
-- Acquire locks in this order: `cmdChannel`, `vlanUseLock`, `vmLock`,
-  `VM.lock`, then other locks. minimega locks precede locks in other packages.
-- Use exported `VMs` and namespace helpers instead of directly accessing global
-  maps or namespace state.
-- Lowercase helpers may require an existing lock; preserve `// LOCK: ...`
-  annotations at non-obvious call sites.
-- Do not call `ron` operations while holding a VM lock except where existing
-  code explicitly documents safety.
-- Use the existing status-update mechanism and `meshageStatusPeriod` for
-  long-running distributed work.
+## Commits and pull requests
 
-## CI, releases, and pull requests
+[`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) has the full procedure
+and the commit types. In short:
 
-When build inputs, generated outputs, dependencies, or packaging change, update
-every affected workflow under [`.github/workflows/`](.github/workflows/). Do not
-publish artifacts, change `VERSION`, create tags, or use release credentials
-unless explicitly requested. Packages that a fork's own workflows publish to
-that fork's registry when you push a branch to the fork (for example
-`ghcr.io/<fork-owner>/minimega:<branch>`) are exempt; pushing branches to a
-fork is allowed.
-
-- Follow [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) and
-  [`.github/pull_request_template.md`](.github/pull_request_template.md).
-- Workflows refer to actions by full version tag, and
-  `.github/workflows/actions.lock` pins the commits. After a `uses:` change,
-  run `gh actions-lock` and commit the lockfile with the workflow. Do not edit
-  the lockfile by hand (see "Updating Actions" in
-  [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md)).
-- Use `type(scope): subject` for commit messages and pull request titles.
-- Use slash-free branch names such as `feat-add-user-authentication`.
-- Rebase onto upstream `master`; most pull requests should contain one commit.
-  Amend updates and use `--force-with-lease`, never `--force`.
-- Add a `Co-authored-by` trailer for each contributing AI agent.
-- Keep pull requests focused, update tests and documentation, self-review for
-  sensitive data, and report exact validation.
+- Commit messages and pull request titles are Conventional Commits:
+  `type(scope): subject`.
+- A branch name has only letters, digits, `-`, and `_`, such as
+  `feat-add-user-authentication`. The commit hook refuses a name with `/` and
+  refuses commits on `master`.
+- Rebase on upstream `master`. A pull request has one commit, unless separate
+  commits are easier to review. To update it, amend the commit and push with
+  `--force-with-lease`.
+- Add a `Co-authored-by` trailer for each AI agent that contributed.
+- Fill in [`.github/pull_request_template.md`](.github/pull_request_template.md),
+  and list the checks that you ran and their results.
+- After you change a `uses:` line in a workflow, run `gh actions-lock` and
+  commit `.github/workflows/actions.lock` with the workflow. Do not edit the
+  lockfile by hand.
+- When build inputs, generated outputs, dependencies, or packaging change,
+  update each workflow in `.github/workflows/` that uses them.
+- Publish no artifacts, change no `VERSION`, create no tags, and use no
+  release credentials unless the user asks. You can push a branch to a fork,
+  also when the workflows of the fork then publish packages to the registry
+  of the fork.
