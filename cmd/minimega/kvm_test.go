@@ -191,7 +191,6 @@ func TestKVMQemuArgsDefault(t *testing.T) {
 		{"-smp", "1"},
 		{"-qmp", "unix:/tmp/minimega/3/qmp,server=on"},
 		{"-vga", "std"},
-		{"-rtc", "clock=vm,base=utc"},
 		{"-usb"},
 		{"-device", "qemu-xhci,id=xhci"},
 		{"-device", "usb-tablet,bus=usb-bus.0"},
@@ -485,5 +484,31 @@ func TestReadQemuOverrideMalformed(t *testing.T) {
 	}
 	if len(vm.QemuOverride) != 1 || vm.QemuOverride[0].Match != "a" || vm.QemuOverride[0].Repl != "b" {
 		t.Errorf("got %v", vm.QemuOverride)
+	}
+}
+
+func TestQMPRoutineEvent(t *testing.T) {
+	rtc := func(offset interface{}) map[string]interface{} {
+		return map[string]interface{}{
+			"event": "RTC_CHANGE",
+			"data":  map[string]interface{}{"offset": offset},
+		}
+	}
+
+	tests := []struct {
+		name string
+		msg  map[string]interface{}
+		want bool
+	}{
+		{"rtc zero offset", rtc(float64(0)), true},
+		{"rtc nonzero offset", rtc(float64(-3)), false},
+		{"rtc without data", map[string]interface{}{"event": "RTC_CHANGE"}, false},
+		{"other event", map[string]interface{}{"event": "VNC_CONNECTED"}, false},
+	}
+
+	for _, tt := range tests {
+		if got := qmpRoutineEvent(tt.msg); got != tt.want {
+			t.Errorf("%v: got %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
