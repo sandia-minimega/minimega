@@ -95,6 +95,7 @@ func testMiniweb(t *testing.T) {
 	t.Run("VNC", testMiniwebVNC)
 	t.Run("VMControl", testMiniwebVMControl)
 	t.Run("ConsoleDisabled", testMiniwebConsoleDisabled)
+	t.Run("Xterm", testMiniwebXterm)
 	t.Run("UnknownNamespace", testMiniwebUnknownNamespace)
 }
 
@@ -399,6 +400,37 @@ func testMiniwebVMControl(t *testing.T) {
 	code, _, body := webDo(t, http.MethodPost, nsPath("/vm/no-such-vm/stop"))
 	if code != http.StatusBadRequest || !bytes.Contains(body, []byte("not found")) {
 		t.Errorf("POST stop on unknown VM = %v %q, want 400 vm not found", code, truncate(body))
+	}
+}
+
+// testMiniwebXterm checks that the image serves the xterm.js files that the
+// console page (web/templates/console.tmpl) and the container VM terminal
+// (web/terminal.html) load. The image has no container VM and runs miniweb
+// without -console, so no page in the other tests loads them. The unit test
+// TestConsoleAssets in cmd/miniweb checks that the pages load these paths.
+func testMiniwebXterm(t *testing.T) {
+	for path, want := range map[string]struct{ typ, text string }{
+		"/xterm.js/lib/xterm.js":        {"javascript", "Terminal"},
+		"/xterm.js/lib/addon-attach.js": {"javascript", "AttachAddon"},
+		"/xterm.js/lib/addon-fit.js":    {"javascript", "FitAddon"},
+		"/xterm.js/css/xterm.css":       {"text/css", ".xterm"},
+	} {
+		code, h, body := webDo(t, http.MethodGet, path)
+		if code != http.StatusOK {
+			t.Errorf("GET %v = %v", path, code)
+			continue
+		}
+		if typ := h.Get("Content-Type"); !strings.Contains(typ, want.typ) {
+			t.Errorf("GET %v: Content-Type %q, want %v", path, typ, want.typ)
+		}
+		if !bytes.Contains(body, []byte(want.text)) {
+			t.Errorf("GET %v: body does not contain %q", path, want.text)
+		}
+	}
+
+	// the xterm.js 2.0.1 tree is gone from the image
+	if code, _, _ := webDo(t, http.MethodGet, "/xterm.js/dist/xterm.js"); code != http.StatusNotFound {
+		t.Errorf("GET /xterm.js/dist/xterm.js = %v, want 404", code)
 	}
 }
 

@@ -60,7 +60,6 @@ cp -Lr $MM/lib $RPM_BUILD_ROOT/opt/minimega/
 cp -Lr $MM/misc/daemon $RPM_BUILD_ROOT/opt/minimega/misc/
 cp -r $MM/misc/vmbetter_configs $RPM_BUILD_ROOT/opt/minimega/misc/
 cp -Lr $MM/web $RPM_BUILD_ROOT/opt/minimega/
-rm -rf $RPM_BUILD_ROOT/opt/minimega/web/xterm.js/.[!.]*
 cp -Lr $MM/LICENSE $RPM_BUILD_ROOT/usr/share/doc/minimega/
 cp -Lr $MM/LICENSES $RPM_BUILD_ROOT/usr/share/doc/minimega/
 
