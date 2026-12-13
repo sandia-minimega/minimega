@@ -66,7 +66,7 @@ func TestUFSMessageDoesNotWaitForDisconnectSend(t *testing.T) {
 	// the guest sends UFS data while the host is blocked on UFS_CLOSE
 	received := make(chan struct{})
 	go func() {
-		c.ufsMessage(&Message{Type: MESSAGE_UFS, UfsMode: UFS_DATA, Tunnel: []byte("data")})
+		c.ufsMessage("client", &Message{Type: MESSAGE_UFS, UfsMode: UFS_DATA, Tunnel: []byte("data")})
 		close(received)
 	}()
 

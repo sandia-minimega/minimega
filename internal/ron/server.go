@@ -941,24 +941,32 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, err
 	}
 
+	// the UUID is the name of the folder for the responses of the client
+	if u := m.Client.UUID; u == "." || u == ".." || strings.ContainsRune(u, filepath.Separator) {
+		return nil, fmt.Errorf("invalid client UUID %q", u)
+	}
+
 	update := s.updateFileFor(m.Client)
 
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
 
-	if _, ok := s.clients[m.Client.UUID]; ok {
-		return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
+	// a serial connection keeps the UUID of its VM, also when the mangled
+	// UUID that the guest reports is the UUID of another VM
+	uuid := m.Client.UUID
+	if expectedUUID != "" {
+		uuid = expectedUUID
 	}
 
 	var namespace string
 
 	if s.UseVMs {
-		vm, ok := s.vms[m.Client.UUID]
-		if !ok {
+		vm, ok := s.vms[uuid]
+		if !ok && expectedUUID == "" {
 			// try again after unmangling the uuid, which qemu does in certain
 			// versions
-			vm, ok = s.vms[unmangle(m.Client.UUID)]
-			c.mangled = true
+			uuid = unmangle(uuid)
+			vm, ok = s.vms[uuid]
 		}
 		if !ok {
 			return nil, fmt.Errorf("unregistered client %v", m.Client.UUID)
@@ -967,7 +975,12 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		namespace = vm.GetNamespace()
 	}
 
+	if _, ok := s.clients[uuid]; ok {
+		return nil, fmt.Errorf("client %v already exists!", uuid)
+	}
+
 	c.Namespace = namespace
+	c.mangled = uuid != m.Client.UUID
 
 	if m.Client.Version != version.Revision {
 		log.Warn("mismatched miniccc version on %v: %v", m.Client.Hostname, m.Client.Version)
@@ -980,17 +993,19 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		// older clients from failing against this version of the server (sending a
 		// message to a client that doesn't recognize the message type will cause
 		// the client to fail).
+		// copy the UUID: the handshake unmangles m.Client.UUID after this
+		hbUUID := m.Client.UUID
 		go func() {
 			t := time.NewTicker(HEARTBEAT_RATE * time.Second)
 
 			for {
 				select {
 				case <-c.cancelHeartbeat:
-					log.Debug("stopping heartbeats to client %s", m.Client.UUID)
+					log.Debug("stopping heartbeats to client %s", hbUUID)
 					t.Stop()
 					return
 				case <-t.C:
-					log.Debug("sending HEARTBEAT to client %s", m.Client.UUID)
+					log.Debug("sending HEARTBEAT to client %s", hbUUID)
 					m := Message{Type: MESSAGE_HEARTBEAT, Version: "v1"}
 					c.sendMessage(&m) // a loss of connection is detected elsewhere.
 				}
@@ -1013,9 +1028,7 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 	conn.SetWriteDeadline(time.Time{})
 
 	c.Client = m.Client
-	if c.mangled {
-		c.UUID = unmangle(m.Client.UUID)
-	}
+	c.UUID = uuid
 	log.Debug("new client: %v", m.Client)
 
 	c.checkin = time.Now()
@@ -1035,6 +1048,11 @@ func bindClientUUID(m *Message, expectedUUID string) error {
 		return fmt.Errorf("client handshake missing client metadata")
 	}
 	if m.Client.UUID != "" {
+		// qemu can mangle the UUID that the guest reports
+		if expectedUUID != "" && m.Client.UUID != expectedUUID && unmangle(m.Client.UUID) != expectedUUID {
+			return fmt.Errorf("client UUID %v does not match serial binding %v", m.Client.UUID, expectedUUID)
+		}
+
 		return nil
 	}
 	if expectedUUID == "" {
@@ -1052,13 +1070,19 @@ func (s *Server) clientHandler(c *client) {
 	defer c.conn.Close()
 	defer s.removeClient(c)
 
+	// updateClient replaces c.Client under clientLock, also for a heartbeat
+	// that an earlier connection queued, so read the UUID once under it
+	s.clientLock.Lock()
+	uuid := c.UUID
+	s.clientLock.Unlock()
+
 	// Set up minitunnel, dialing the server that should be running on the
 	// client's side. Data is Trunk'd via Messages.
 	local, remote := net.Pipe()
 	defer local.Close()
 	defer remote.Close()
 
-	go Trunk(remote, c.UUID, c.sendMessage)
+	go Trunk(remote, uuid, c.sendMessage)
 
 	go func() {
 		tunnel, err := minitunnel.Dial(local)
@@ -1075,7 +1099,10 @@ func (s *Server) clientHandler(c *client) {
 	}()
 
 	// send the commands to our new client
-	go s.sendCommands(c.UUID)
+	go s.sendCommands(uuid)
+
+	// warn once for each connection: the guest sets how often this occurs
+	var warnedNoPlumber bool
 
 	var err error
 
@@ -1098,35 +1125,44 @@ func (s *Server) clientHandler(c *client) {
 				_, err = remote.Write(m.Tunnel)
 			case MESSAGE_FILE:
 				if m.Error != "" {
-					log.Error("file error from %v: %v", c.UUID, m.Error)
+					log.Error("file error from %v: %v", uuid, m.Error)
 					continue
 				}
 				if m.File == nil {
-					err = fmt.Errorf("file message from %v without a file", c.UUID)
+					err = fmt.Errorf("file message from %v without a file", uuid)
 					break
 				}
 				if m.File.Data == nil && m.File.Offset == 0 {
 					// client requested file
-					err = s.sendFile(c, m.File.Name)
+					err = s.sendFile(c, uuid, m.File.Name)
 				} else {
 					// client sent file
-					err = s.recvFile(c.UUID, m.File)
+					err = s.recvFile(uuid, m.File)
 				}
 			case MESSAGE_CLIENT:
 				if m.Client == nil {
-					err = fmt.Errorf("client message from %v without a client", c.UUID)
+					err = fmt.Errorf("client message from %v without a client", uuid)
 					break
 				}
-				if c.mangled {
-					m.Client.UUID = unmangle(m.Client.UUID)
-				}
+				// the handshake set the UUID of this connection, so do not
+				// let the client report for another UUID
+				m.Client.UUID = uuid
 				s.responses <- m.Client
 			case MESSAGE_COMMAND:
 				// this shouldn't be sent via the client...
 			case MESSAGE_PIPE:
+				if s.plumber == nil {
+					if !warnedNoPlumber {
+						warnedNoPlumber = true
+						log.Warn("dropping pipe messages from %v: this server has no plumber, so pipes do not work (for example with rond)", uuid)
+					} else {
+						log.Debug("dropping pipe message for %v: no plumber", uuid)
+					}
+					continue
+				}
 				c.pipeHandler(s.plumber, &m)
 			case MESSAGE_UFS:
-				c.ufsMessage(&m)
+				c.ufsMessage(uuid, &m)
 			default:
 				err = fmt.Errorf("unknown message type: %v", m.Type)
 			}
@@ -1278,16 +1314,17 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 	return cmd, nil
 }
 
-// sendFile reads the file and sends it in multiple chunks to the client.
-func (s *Server) sendFile(c *client, filename string) error {
-	log.Debug("sendFile: %v to %v", filename, c.UUID)
+// sendFile reads the file and sends it in multiple chunks to the client. uuid
+// is the UUID of the client: updateClient can replace c.UUID at the same time.
+func (s *Server) sendFile(c *client, uuid, filename string) error {
+	log.Debug("sendFile: %v to %v", filename, uuid)
 
 	// the name comes from the guest, keep it inside the files dir, links
 	// included. Names can leave the subpath: NewFilesSendCommand sends
 	// "../shared" for a file in the files dir.
 	root, err := filepath.EvalSymlinks(s.path)
 	if err != nil {
-		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
+		return fmt.Errorf("invalid file request from client %q: %q", uuid, filename)
 	}
 	inFiles := func(p string) bool { return inFilesDir(s.path, root, p) }
 
@@ -1302,7 +1339,7 @@ func (s *Server) sendFile(c *client, filename string) error {
 	dir = s.path
 	fpath = filepath.Join(dir, filename)
 	if !inFiles(fpath) {
-		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
+		return fmt.Errorf("invalid file request from client %q: %q", uuid, filename)
 	}
 	return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
 }

@@ -144,6 +144,7 @@ phases (screenshots, QMP, serial, ...) still run.
 | VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp`, `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
 | Tools | `passwordify` on the guest initrd: a VM booted from it accepts the new root password and has the installed keys |
 | VNC | the RFB handshake and a frame through miniweb and the VNC shim, `vnc record fb` decoded, keys typed on the `host-d3` console with QEMU extended key events, `vnc record kb` + `vnc play`, paste as keys, `vnc type`, `vnc inject` (key and `LoadFile`, with and without a playback), `vm kill` while recording and playing (entries stop, files close) |
+| Untrusted cc clients | a `cc rtunnel` from a guest to miniweb on the host; then a client that is not miniccc, connected through `cc listen` as a VM with no guest: files stay in the client's response folder, file requests stay in the files directory, a heartbeat with the UUID of another VM changes only the client's own VM, a tunnel request with no `cc rtunnel` is refused, and messages without a payload or with a bad UUID close the connection and do not stop minimega |
 | Teardown | `clear namespace` removes VMs, QEMU processes, and OVS ports; miniweb does not recreate the cleared namespace; the default namespace stays listed after `clear namespace minimega` |
 
 Out of scope: containers, Android, bare-metal VMs, and multi-node meshes.
@@ -198,6 +199,10 @@ slower.
   adding it to the list in `TestLive` with the phases it needs. Use
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
+- To test what the cc server does with input that miniccc never sends, connect
+  with `harness.DialRonPeer` (see `core/cc_untrusted_test.go`). `run.sh`
+  publishes port 9002 of the container on `127.0.0.1` for this
+  (`LIVE_CC_ADDR`).
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
 - Add a group by creating `tests/live/<name>/` with a `topology.mm` and
   `//go:build live` tests in `package <name>` that import
