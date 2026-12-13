@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -60,7 +61,7 @@ var (
 	f_hashfiles   = flag.Bool("hashfiles", false, "hash files to be served by iomeshage")
 	f_absSnapshot = flag.Bool("abssnapshot", false, "use absolute paths to backing images when creating snapshots")
 
-	f_e         = flag.Bool("e", false, "execute command on running minimega")
+	f_e         = flag.Bool("e", false, "execute command on running minimega; exit 1 if it fails")
 	f_attach    = flag.Bool("attach", false, "attach the minimega command line to a running instance of minimega")
 	f_namespace = flag.String("namespace", "", "prepend namespace to all -attach and -e commands")
 
@@ -243,7 +244,13 @@ func main() {
 			}
 			log.Info("got command: `%v`", cmd)
 
-			mm.RunAndPrint(cmd, false)
+			if err := mm.RunAndPrint(cmd, false); err != nil && !quitClosed(cmd, err) {
+				// RunAndPrint has already written response errors to stderr
+				if cerr := mm.Error(); cerr != nil {
+					fmt.Fprintln(os.Stderr, cerr)
+				}
+				os.Exit(1)
+			}
 		} else {
 			attached = mm
 			mm.Attach(*f_namespace)
@@ -453,4 +460,20 @@ func teardown() {
 		pprof.StopCPUProfile()
 		cpuProfileOut.Close()
 	}
+}
+
+// quitClosed reports whether err is minimega closing the connection after a
+// plain "quit", or "namespace <name> quit" as sent with -namespace, which shut
+// down without replying. That is success for -e.
+func quitClosed(cmd string, err error) bool {
+	if !errors.Is(err, miniclient.ErrDisconnected) {
+		return false
+	}
+
+	f := strings.Fields(cmd)
+	if len(f) == 1 {
+		return f[0] == "quit"
+	}
+
+	return len(f) == 3 && f[0] == "namespace" && f[2] == "quit"
 }

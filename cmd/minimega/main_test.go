@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/signal"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
 
 // -suggest runs cliSetup and minicli.Suggest without ever starting meshage, so
@@ -62,5 +64,31 @@ func TestSignalAfterShutdownDoesNotPanic(t *testing.T) {
 	case <-teardownSignals:
 	case <-time.After(2 * time.Second):
 		t.Fatal("SIGINT not caught during teardown")
+	}
+}
+
+func TestQuitClosed(t *testing.T) {
+	other := errors.New("vm not found: x")
+
+	for _, tc := range []struct {
+		cmd  string
+		err  error
+		want bool
+	}{
+		{"quit", miniclient.ErrDisconnected, true},
+		{" quit ", miniclient.ErrDisconnected, true},
+		{"quit", other, false},
+		{"quit 5", miniclient.ErrDisconnected, false},
+		{"vm info", miniclient.ErrDisconnected, false},
+		{"quitx", miniclient.ErrDisconnected, false},
+		{"namespace foo quit", miniclient.ErrDisconnected, true},
+		{"namespace foo quit", other, false},
+		{"namespace foo quit 5", miniclient.ErrDisconnected, false},
+		{"namespace foo vm info", miniclient.ErrDisconnected, false},
+		{"namespace quit", miniclient.ErrDisconnected, false},
+	} {
+		if got := quitClosed(tc.cmd, tc.err); got != tc.want {
+			t.Errorf("quitClosed(%q, %v) = %v, want %v", tc.cmd, tc.err, got, tc.want)
+		}
 	}
 }
