@@ -23,18 +23,30 @@ var (
 	// nbdLock serializes device selection and connection so concurrent
 	// callers can't claim the same device.
 	nbdLock sync.Mutex
+
+	// The folders and the file that GetDevice and Ready read, the command
+	// runner, and the sleep between attempts. Tests replace them.
+	devDir      = "/dev"
+	lockDir     = "/var/lock"
+	sysBlockDir = "/sys/block"
+	maxPartPath = "/sys/module/nbd/parameters/max_part"
+	runCommand  = processWrapper
+	sleep       = time.Sleep
 )
 
 const (
 	// How many times to retry connecting to a nbd device when all are
 	// currently in use.
 	maxConnectRetries = 3
+
+	// How long to sleep after an attempt that finds all devices in use.
+	retryDelay = 10 * time.Second
 )
 
 func Modprobe() error {
 	// Load the kernel module
 	// This will probably fail unless you are root
-	if _, err := processWrapper("modprobe", "nbd", "max_part=10"); err != nil {
+	if _, err := runCommand("modprobe", "nbd", "max_part=10"); err != nil {
 		return err
 	}
 
@@ -47,7 +59,7 @@ func Modprobe() error {
 // after this function returns no error.
 func Ready() error {
 	// Ensure that the kernel module has been loaded
-	out, err := processWrapper("lsmod")
+	out, err := runCommand("lsmod")
 	if err != nil {
 		return err
 	}
@@ -57,7 +69,7 @@ func Ready() error {
 	}
 
 	// Warn if nbd wasn't loaded with a max_part parameter
-	_, err = os.Stat("/sys/module/nbd/parameters/max_part")
+	_, err = os.Stat(maxPartPath)
 	if err != nil {
 		log.Warnln("no max_part parameter set for module nbd")
 	}
@@ -69,7 +81,7 @@ func Ready() error {
 // available, returns ErrNoDeviceAvailable.
 func GetDevice() (string, error) {
 	// Get a list of all devices
-	devFiles, err := ioutil.ReadDir("/dev")
+	devFiles, err := ioutil.ReadDir(devDir)
 	if err != nil {
 		return "", err
 	}
@@ -86,12 +98,12 @@ func GetDevice() (string, error) {
 
 		// Check whether the nbd has an associated socket or PID to determine
 		// if it is available
-		_, err_sock := os.Stat(filepath.Join("/var/lock", "qemu-nbd-"+dev))
-		_, err_pid := os.Stat(filepath.Join("/sys/block", dev, "pid"))
+		_, err_sock := os.Stat(filepath.Join(lockDir, "qemu-nbd-"+dev))
+		_, err_pid := os.Stat(filepath.Join(sysBlockDir, dev, "pid"))
 
 		if os.IsNotExist(err_sock) && os.IsNotExist(err_pid) {
 			log.Debug("found available nbd: %v", dev)
-			nbdPath = filepath.Join("/dev", dev)
+			nbdPath = filepath.Join(devDir, dev)
 			break
 		} else {
 			log.Debug("nbd %v could not be used", dev)
@@ -135,7 +147,7 @@ func connectImage(image string, readOnly bool) (string, error) {
 			}
 
 			log.Debug("all nbds in use, sleeping before retrying")
-			time.Sleep(time.Second * 10)
+			sleep(retryDelay)
 
 			continue
 		}
@@ -148,7 +160,7 @@ func connectImage(image string, readOnly bool) (string, error) {
 		}
 		args = append(args, "-c", nbdPath, image)
 
-		out, cerr := processWrapper(args...)
+		out, cerr := runCommand(args...)
 
 		nbdLock.Unlock()
 
@@ -157,7 +169,11 @@ func connectImage(image string, readOnly bool) (string, error) {
 		}
 
 		// The device was likely claimed since the check; try the next one.
-		err = fmt.Errorf("unable to connect to nbd: %v", out)
+		if strings.TrimSpace(out) == "" {
+			err = fmt.Errorf("unable to connect to nbd: %w", cerr)
+		} else {
+			err = fmt.Errorf("unable to connect to nbd: %v", out)
+		}
 		log.Debug("nbd connect failed, retrying: %v", err)
 	}
 
@@ -169,8 +185,12 @@ func DisconnectDevice(dev string) error {
 	log.Debug("disconnect nbd: %v", dev)
 
 	// disconnect nbd
-	out, err := processWrapper("qemu-nbd", "-d", dev)
+	out, err := runCommand("qemu-nbd", "-d", dev)
 	if err != nil {
+		if strings.TrimSpace(out) == "" {
+			return fmt.Errorf("unable to disconnect nbd: %w", err)
+		}
+
 		return fmt.Errorf("unable to disconnect nbd: %v", out)
 	}
 

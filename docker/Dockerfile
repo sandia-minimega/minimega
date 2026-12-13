@@ -6,6 +6,10 @@ ARG PYTHON_IMAGE="python:3.13-slim"
 # CHECKS=0 skips the unit tests of all.bash. The live test job uses it for a
 # pull request, because the Test workflow runs them.
 ARG CHECKS=1
+# COVERAGE=1 builds minimega and miniweb again with coverage counters, after
+# the normal build and the docs. The live test job uses it when it builds the
+# image itself. Set GOCOVERDIR when you run such a binary.
+ARG COVERAGE=0
 
 # -- go builder --
 FROM ${GO_IMAGE} AS gobuilder
@@ -19,6 +23,15 @@ WORKDIR /minimega/
 COPY . .
 
 RUN if [ "${CHECKS}" = 0 ]; then ./scripts/check.bash && ./scripts/build.bash && ./scripts/doc.bash; else ./scripts/all.bash; fi
+
+# pyapigen and apigen read the output of bin/minimega above. A coverage binary
+# with no GOCOVERDIR prints a warning, so the coverage build replaces the two
+# binaries only after them. The flags match scripts/build.bash.
+ARG COVERAGE
+RUN if [ "${COVERAGE}" = 1 ]; then \
+      go build -cover -covermode=atomic -ldflags="-s -w" -o bin/minimega ./cmd/minimega \
+      && go build -cover -covermode=atomic -ldflags="-s -w" -o bin/miniweb ./cmd/miniweb; \
+    fi
 
 # Resolve the LICENSES symlinks, which point into web/, as the packages do.
 RUN mkdir -p /licenses && cp -rL LICENSE LICENSES /licenses/

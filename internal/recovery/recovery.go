@@ -17,6 +17,9 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// procDir is the proc file system that processes reads. Tests replace it.
+var procDir = "/proc"
+
 type QemuProcess struct {
 	PID  int
 	UUID string
@@ -64,6 +67,10 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 		rel, _ := filepath.Rel(filepath.Join(root, "namespaces"), path)
 		// details[0] is namespace, details[1] is vm uuid
 		details := strings.Split(rel, "/")
+		if len(details) < 2 {
+			log.Warn("%s in namespaces is not in a namespace folder -- skipping", rel)
+			return nil
+		}
 
 		link, err := filepath.EvalSymlinks(path)
 		if err != nil {
@@ -117,7 +124,7 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 // which ones are related to minimega by looking at the process arguments for
 // specific -name and -uuid options.
 func processes() (map[string]QemuProcess, error) {
-	d, err := os.Open("/proc")
+	d, err := os.Open(procDir)
 	if err != nil {
 		return nil, err
 	}
@@ -149,41 +156,18 @@ func processes() (map[string]QemuProcess, error) {
 				continue
 			}
 
-			body, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			body, err := ioutil.ReadFile(fmt.Sprintf("%s/%d/stat", procDir, pid))
 			if err != nil {
 				continue
 			}
 
-			// First, parse out the image name
-			data := string(body)
-			start := strings.IndexRune(data, '(') + 1
-			end := strings.IndexRune(data[start:], ')')
-
-			if name := data[start : start+end]; name == "qemu-system-x86" {
-				body, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+			if statName(string(body)) == "qemu-system-x86" {
+				body, err := ioutil.ReadFile(fmt.Sprintf("%s/%d/cmdline", procDir, pid))
 				if err != nil {
 					continue
 				}
 
-				data := string(body)
-				args := strings.Split(data, "\x00")
-
-				var name string
-				var uuid string
-
-				for i := len(args) - 1; i >= 0; i-- {
-					switch args[i] {
-					case "-name":
-						name = args[i+1]
-					case "-uuid":
-						uuid = args[i+1]
-					}
-
-					if name != "" && uuid != "" {
-						break
-					}
-				}
-
+				name, uuid := cmdlineIDs(string(body))
 				if name != "" && uuid != "" {
 					procs[uuid] = QemuProcess{PID: int(pid), UUID: uuid, VMID: name}
 				}
@@ -192,4 +176,39 @@ func processes() (map[string]QemuProcess, error) {
 	}
 
 	return procs, nil
+}
+
+// statName returns the command name in the text of /proc/<pid>/stat: the
+// text between the first "(" and the next ")". When the text has no "(", the
+// name starts at the start of the text.
+func statName(stat string) string {
+	start := strings.IndexRune(stat, '(') + 1
+	end := strings.IndexRune(stat[start:], ')')
+	if end < 0 {
+		return ""
+	}
+
+	return stat[start : start+end]
+}
+
+// cmdlineIDs returns the values of the -name and -uuid options in the text
+// of /proc/<pid>/cmdline, where NUL bytes separate the arguments.
+func cmdlineIDs(cmdline string) (name, uuid string) {
+	args := strings.Split(cmdline, "\x00")
+
+	// the last argument has no value after it
+	for i := len(args) - 2; i >= 0; i-- {
+		switch args[i] {
+		case "-name":
+			name = args[i+1]
+		case "-uuid":
+			uuid = args[i+1]
+		}
+
+		if name != "" && uuid != "" {
+			break
+		}
+	}
+
+	return name, uuid
 }

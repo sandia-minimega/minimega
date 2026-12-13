@@ -6,16 +6,19 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
 // dnsClient must reach an IPv6 target: before the fix it dialed "::1:53".
 func TestDNSClientIPv6Target(t *testing.T) {
+	testenv.RequirePrivileged(t)
+
 	queried := make(chan struct{}, 1)
 	// dnsClient always dials port 53, so the server needs a privileged port
 	// on the IPv6 loopback
 	pc, err := net.ListenPacket("udp6", "[::1]:53")
 	if err != nil {
-		t.Skipf("cannot listen on [::1]:53: %v", err)
+		t.Fatalf("cannot listen on [::1]:53: %v", err)
 	}
 
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {

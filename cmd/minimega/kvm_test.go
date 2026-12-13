@@ -252,12 +252,18 @@ func newTestKVM(t *testing.T, handler func(cmd map[string]interface{}) interface
 	t.Cleanup(func() { l.Close() })
 
 	f := &qmpRecorder{}
+	accepted := make(chan net.Conn, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+
 		c, err := l.Accept()
 		if err != nil {
+			close(accepted)
 			return
 		}
 		defer c.Close()
+		accepted <- c
 
 		enc, dec := json.NewEncoder(c), json.NewDecoder(c)
 		enc.Encode(map[string]interface{}{"QMP": map[string]interface{}{}})
@@ -282,6 +288,13 @@ func newTestKVM(t *testing.T, handler func(cmd map[string]interface{}) interface
 	vm.q, err = qmp.Dial(filepath.Join(dir, "qmp"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// closing the server side ends both the server goroutine and the qmp reader
+	if c := <-accepted; c != nil {
+		t.Cleanup(func() {
+			c.Close()
+			<-done
+		})
 	}
 
 	return vm, f
