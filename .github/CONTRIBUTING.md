@@ -102,7 +102,7 @@ We welcome suggestions for improvements! Please open an issue to discuss your id
     git add .
     ```
 
-3. **Commit Your Changes**: Commit your changes using [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) notation. Your commit message should follow this format:
+4. **Commit Your Changes**: Commit your changes using [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) notation. Your commit message should follow this format:
     ```bash
     type(scope): subject
     ```
@@ -122,14 +122,30 @@ We welcome suggestions for improvements! Please open an issue to discuss your id
     This commit introduces a new authentication system that allows users to log in using their email and password. It also includes validation for user input and error handling.
     ```
 
-4. **Push to Your Fork**: Push to your branch. CI runs on the pull request that you open in the next step. To run a workflow before that, use **Run workflow** in the **Actions** tab of your fork.
+    If an AI agent contributed to the change, add a `Co-authored-by` trailer for it to the commit message.
+
+5. **Run the Checks**: Run the Go checks and unit tests, then the repository-wide hooks (see [Code Quality](#code-quality)):
+    ```bash
+    ./scripts/check.bash
+    ./scripts/test.bash
+    make lint
+    ```
+
+6. **Keep One Commit on Top of `master`**: A pull request should have one commit, rebased onto the upstream `master` branch, unless separate commits are intentionally reviewable. To update a pull request, amend the commit and rebase:
+    ```bash
+    git fetch upstream
+    git rebase upstream/master
+    ```
+
+7. **Push to Your Fork**: Push to your branch. CI runs on the pull request that you open in the next step. To run a workflow before that, use **Run workflow** in the **Actions** tab of your fork. After an amend or a rebase, push with `--force-with-lease`, not `--force`.
 
     Example:
     ```bash
-    git push origin feat-add-user-authentication
+    git push origin feat-add-user-authentication                     # the first push
+    git push --force-with-lease origin feat-add-user-authentication  # after an amend or a rebase
     ```
 
-5. **Open a Pull Request**: Go to the original repository and open a [pull request](https://github.com/sandia-minimega/minimega/pulls). Provide a clear description of your changes and reference any related issues.
+8. **Open a Pull Request**: Go to the original repository and open a [pull request](https://github.com/sandia-minimega/minimega/pulls). Give it a Conventional Commits title, fill in the pull request template, and reference any related issues.
 
 ### Contributor names
 
