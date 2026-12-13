@@ -48,14 +48,16 @@ that calling the internal function is indeed correct.
 
 #### `cmdChannel`
 
-`cmdChannel` is a channel that acts as a lock to serialize all commands from the
-CLI, meshage, domain socket, and other sources. All `cli*` handlers assume this
-channel is used for synchronization when they are invoked. `runCommands`, which
-wraps `minicli.ProcessCommand`, adds commands to the `cmdChannel` and should be
-used for all asynchronous tasks (e.g. handling meshage requests).
+`cmdChannel` is the channel that all commands from the CLI, meshage, domain
+socket, and other sources go through. `runCommands`, which wraps
+`minicli.ProcessCommand`, adds commands to the `cmdChannel` and should be used
+for all asynchronous tasks (e.g. handling meshage requests).
 `minicli.ProcessCommand` should only be called by `runCommands`.
 
-This channel greatly reduces the overall locking in minimega.
+The channel does not serialize commands: `cmdProcessor` runs each set of
+commands that it receives in a goroutine of its own, so commands from separate
+sources, such as two command socket connections, run at the same time. A
+`cli*` handler must lock the state that it shares with other handlers.
 
 <a id="TOC_1.2.2."></a>
 
@@ -97,9 +99,12 @@ for minimega once, when we try to launch the first container.
 
 `namespaceLock` synchronizes all operations regarding namespaces including
 getting and setting the active namespace and creating a new namespace. The
-exported `*Namespace` functions acquire this lock automatically. We currently
-do not use this lock to synchronize access to the underlying Namespace structs
--- these should be synchronized via the `cmdChannel` used by `runCommands`.
+exported `*Namespace` functions acquire this lock automatically. We do not use
+this lock to synchronize access to the underlying Namespace structs. Some
+state of a Namespace that handlers share has a lock of its own:
+`Namespace.configLock`, and the locks inside `Namespace.ccFilters` and
+`Namespace.ccPrefix`, which hold the `cc` filters and the `cc` prefix of the
+namespace and are taken after every other lock.
 
 <a id="TOC_1.2.7."></a>
 

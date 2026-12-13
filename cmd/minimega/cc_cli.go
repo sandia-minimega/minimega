@@ -7,7 +7,6 @@ package main
 import (
 	"encoding/base64"
 	"encoding/gob"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -112,6 +111,42 @@ Users can also filter by any column in "vm info" using a similar syntax:
 
 "vm info" columns take precedence over tags when both define the same key.
 
+Each connection, such as a "minimega -attach" session or a Python program, has
+its own filter in each namespace once it has set or cleared one with "cc
+filter" or "clear cc filter". Other connections cannot change that filter.
+After "clear cc filter", the commands of the connection are sent to every
+client until the connection sets a filter again.
+
+A connection that has not set or cleared a filter in the namespace uses the
+filter that was set most recently by any connection. Thus, separate "minimega
+-e" commands still share one filter, and a filter that one program sets can
+change which clients the commands of another program reach. "clear cc" clears
+the filter and makes the connection use this shared filter again. "cc filter"
+without arguments shows the filter that the connection uses. For a connection
+with its own filter, only the host that the connection is to shows it.
+
+To set the filter for a single command instead, use "cc with-filter". The
+command is sent to the clients that match the given filter, and the filter
+from "cc filter" is not used or changed. This is the safe way for a program to
+send a command to one VM:
+
+	cc with-filter uuid=99d2c66f-7e8f-4a26-af92-3876284d33f5 exec hostname
+	cc with-filter name=server send script.sh
+
+To give more than one id=value pair, quote them. To send a command to every
+client, whatever filter is set, use "all":
+
+	cc with-filter "os=linux ip=10.0.0.0/24" background-once /usr/bin/program
+	cc with-filter all exec hostname
+
+The filter of "cc with-filter" is used as it is written: environment variables
+in it are not expanded. All hosts of the namespace must have "cc with-filter",
+which is also how a connection with its own filter sends its commands to them.
+
+"cc with-filter" works with send, recv, exec, exec-once, background,
+background-once, process kill, process killall, log level, rtunnel, and
+test-conn. "cc commands" shows the filter of each command.
+
 "cc mount" allows direct access to a guest's filesystem over the command and
 control connection. When given a VM uuid or name and a path, the VM's
 filesystem is mounted to the local machine at the provided path. "cc mount"
@@ -200,6 +235,20 @@ For more documentation, see the article "Command and Control API Tutorial".`,
 			"cc <delete,> <response,> <id or prefix or all>",
 
 			"cc <test-conn,> <tcp,udp> <ip or fqdn> <port> wait <timeout> [base64 udp packet]",
+
+			// The same commands with a filter for the one command, see
+			// ccUsesFilter.
+			"cc <with-filter,> <filter> <send,> <file>...",
+			"cc <with-filter,> <filter> <recv,> <file>...",
+			"cc <with-filter,> <filter> <exec,> <command>...",
+			"cc <with-filter,> <filter> <exec-once,> <command>...",
+			"cc <with-filter,> <filter> <background,> <command>...",
+			"cc <with-filter,> <filter> <background-once,> <command>...",
+			"cc <with-filter,> <filter> <process,> <kill,> <pid or all>",
+			"cc <with-filter,> <filter> <process,> <killall,> <name>",
+			"cc <with-filter,> <filter> <log,> level <debug,info,warn,error,fatal>",
+			"cc <with-filter,> <filter> <rtunnel,> <src port> <host> <dst port>",
+			"cc <with-filter,> <filter> <test-conn,> <tcp,udp> <ip or fqdn> <port> wait <timeout> [base64 udp packet]",
 		},
 		Call: wrapCCCLI(cliCC),
 	},
@@ -241,13 +290,23 @@ See "help cc" for more information.`,
 }
 
 // wrapCCCLI wraps the cc subcommands with the wrapper that ccCLIWrapper
-// selects for each command. The broadcast wrapper is cliCCBroadcast.
+// selects for each command. The broadcast wrapper is cliCCBroadcast. On the
+// host where the command was entered, ccOrigin handles the command first.
 func wrapCCCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	broadcast := minicli.CLIFunc(cliCCBroadcast)
 	vmTarget := wrapVMTargetCLI(fn)
 	rtunnel := wrapCCRTunnelCLI(fn)
 
 	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+		// See note in wrapBroadcastCLI.
+		if c.Source == "" {
+			var done bool
+
+			if c, done = ccOrigin(c, respChan); done {
+				return
+			}
+		}
+
 		ccCLIWrapper(c, broadcast, vmTarget, rtunnel)(c, respChan)
 	}
 }
@@ -613,7 +672,12 @@ func cliCCRTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return fmt.Errorf("non-integer dst: %v : %v", c.StringArgs["dst"], err)
 	}
 
-	return ns.ccServer.Reverse(ns.ccFilter, src, c.StringArgs["host"], dst)
+	filter, err := ns.ccCommandFilter(c)
+	if err != nil {
+		return err
+	}
+
+	return ns.ccServer.Reverse(filter, src, c.StringArgs["host"], dst)
 }
 
 // rtunnel list
@@ -751,92 +815,29 @@ func cliCCExitCode(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 // prefix
 func cliCCPrefix(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if prefix, ok := c.StringArgs["prefix"]; ok {
-		ns.ccPrefix = prefix
+		ns.ccPrefix.set(prefix)
 		return nil
 	}
 
-	resp.Response = ns.ccPrefix
+	resp.Response = ns.ccPrefix.get()
 	return nil
 }
 
 // filter
 func cliCCFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	if len(c.ListArgs["filter"]) > 0 {
-		filter := &ron.Filter{}
-
-		// Process the id=value pairs
-		for _, v := range c.ListArgs["filter"] {
-			parts := strings.SplitN(v, "=", 2)
-			if len(parts) != 2 {
-				return fmt.Errorf("malformed id=value pair: %v", v)
-			}
-
-			switch strings.ToLower(parts[0]) {
-			case "uuid":
-				filter.UUID = strings.ToLower(parts[1])
-			case "hostname":
-				filter.Hostname = parts[1]
-			case "arch":
-				filter.Arch = parts[1]
-			case "os":
-				filter.OS = parts[1]
-			case "ip":
-				filter.IP = parts[1]
-			case "mac":
-				filter.MAC = parts[1]
-			case "tag":
-				// Explicit filter on tag
-				parts = parts[1:]
-				fallthrough
-			default:
-				// Implicit filter on a tag or `vm info` field
-				if filter.Tags == nil {
-					filter.Tags = make(map[string]string)
-				}
-
-				// Split on `=` or `:` -- who cares if they did `tag=foo=bar`,
-				// `tag=foo:bar` or `foo=bar`. `=` takes precedence.
-				if strings.Contains(parts[0], "=") {
-					parts = strings.SplitN(parts[0], "=", 2)
-				} else if strings.Contains(parts[0], ":") {
-					parts = strings.SplitN(parts[0], ":", 2)
-				}
-
-				if len(parts) == 1 {
-					filter.Tags[parts[0]] = ""
-				} else if len(parts) == 2 {
-					filter.Tags[parts[0]] = parts[1]
-				}
-			}
+	if args := c.ListArgs["filter"]; len(args) > 0 {
+		f, err := newCCFilter(args)
+		if err != nil {
+			return err
 		}
 
-		ns.ccFilter = filter
+		ns.ccFilters.set(c.Session, f)
 		return nil
 	}
 
 	// Summary of current filter
-	if ns.ccFilter != nil {
-		resp.Header = []string{"uuid", "hostname", "arch", "os", "ip", "mac", "tags"}
-		row := []string{
-			ns.ccFilter.UUID,
-			ns.ccFilter.Hostname,
-			ns.ccFilter.Arch,
-			ns.ccFilter.OS,
-			fmt.Sprintf("%v", ns.ccFilter.IP),
-			fmt.Sprintf("%v", ns.ccFilter.MAC),
-		}
-
-		// encode the tags using JSON
-		tags, err := json.Marshal(ns.ccFilter.Tags)
-		if err != nil {
-			log.Warn("Unable to json marshal tags: %v", err)
-		} else if ns.ccFilter.Tags == nil {
-			tags = []byte("{}")
-		}
-		row = append(row, string(tags))
-
-		resp.Tabular = append(resp.Tabular, row)
-	}
+	f, _ := ns.ccFilters.get(c.Session)
+	f.table(resp)
 
 	return nil
 }
@@ -884,8 +885,7 @@ func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		return err
 	}
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // recv
@@ -897,8 +897,7 @@ func cliCCFileRecv(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		cmd.FilesRecv = append(cmd.FilesRecv, file)
 	}
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // background (just exec with background==true)
@@ -910,8 +909,7 @@ func cliCCBackground(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 
 	cmd.Background = true
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // background-once (just exec with background==true)
@@ -924,17 +922,15 @@ func cliCCBackgroundOnce(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 	cmd.Once = true
 	cmd.Background = true
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 func cliCCProcessKill(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// kill all processes
 	if c.StringArgs["pid"] == Wildcard {
 		cmd := &ron.Command{PID: -1}
-		resp.Data = ns.NewCommand(cmd)
 
-		return nil
+		return ns.ccPost(c, cmd, resp)
 	}
 
 	// kill single process
@@ -944,9 +940,8 @@ func cliCCProcessKill(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 	}
 
 	cmd := &ron.Command{PID: pid}
-	resp.Data = ns.NewCommand(cmd)
 
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 func cliCCProcessKillAll(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -954,8 +949,7 @@ func cliCCProcessKillAll(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		KillAll: c.StringArgs["name"],
 	}
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // exec
@@ -965,8 +959,7 @@ func cliCCExec(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		return err
 	}
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // exec-once
@@ -978,8 +971,7 @@ func cliCCExecOnce(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 	cmd.Once = true
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // process
@@ -1087,8 +1079,7 @@ func cliCCLog(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		Level: &level,
 	}
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // clients
@@ -1238,8 +1229,7 @@ func cliCCTestConn(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 	cmd := &ron.Command{ConnTest: &test}
 
-	resp.Data = ns.NewCommand(cmd)
-	return nil
+	return ns.ccPost(c, cmd, resp)
 }
 
 // cliCCMount needs to collect mounts from both the local ccMounts for the
@@ -1492,13 +1482,13 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 
 				switch what {
 				case "filter":
-					ns.ccFilter = nil
+					ns.ccFilters.set(c.Session, ccFilter{})
 				case "commands":
 					ns.ccServer.ClearCommands()
 				case "responses":
 					ns.ccServer.ClearResponses()
 				case "prefix":
-					ns.ccPrefix = ""
+					ns.ccPrefix.set("")
 				}
 			}
 		}
@@ -1511,6 +1501,19 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		}
 
 		return nil
+	}
+
+	// The filter of a session is kept on this host only. The hosts clear
+	// their shared filter when they get the command.
+	switch {
+	case c.BoolArgs["filter"]:
+		// From now on the session reaches every client, whatever filter
+		// other sessions set.
+		ns.ccFilters.set(c.Session, ccFilter{})
+	case len(c.BoolArgs) == 0:
+		// "clear cc" puts the session back as it was at first: it uses the
+		// shared filter.
+		ns.ccFilters.drop(c.Session)
 	}
 
 	// local clean up

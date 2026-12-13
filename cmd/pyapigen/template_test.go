@@ -5,12 +5,72 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
+
+// ccWithFilterPairSets are id=value pairs for cc_with_filter. Each set must
+// reach minimega as the same pairs.
+var ccWithFilterPairSets = [][]string{
+	{"uuid=abc"},
+	{"uuid=abc", "os=linux"},
+	{"os=linux", "note=two words"},
+	{"note=#b", "uuid=abc"},
+	{"tag=a#b"},
+	{`note=say "hi"`},
+	{"note=it's"},
+	{`path=C:\Users\me`},
+	{"os=linux\tarch=amd64"},
+	{"uuid=abc os=linux"},
+	{" uuid=abc "},
+	{"note="},
+	{"all", "os=linux"},
+	{"name=$HOME"},
+}
+
+// ccWithFilterCases returns, as JSON, each set of pairs with the filter
+// argument that minimega reads back as those pairs: minimega splits the
+// argument into the pairs as it splits a command into arguments.
+func ccWithFilterCases(t *testing.T) string {
+	t.Helper()
+
+	type testCase struct {
+		Pairs []string `json:"pairs"`
+		Want  string   `json:"want"`
+	}
+
+	var cases []testCase
+
+	for _, pairs := range ccWithFilterPairSets {
+		want := minicli.Join([]string{minicli.Join(pairs)})
+
+		// what minimega does with it
+		args, err := minicli.Fields("cc with-filter " + want + " exec hostname")
+		if err != nil || len(args) != 5 {
+			t.Fatalf("Fields(%q) = %q, %v", want, args, err)
+		}
+
+		got, err := minicli.Fields(args[2])
+		if err != nil || strings.Join(got, "\x00") != strings.Join(pairs, "\x00") {
+			t.Fatalf("minimega reads %q as %q, %v, want %q", want, got, err, pairs)
+		}
+
+		cases = append(cases, testCase{Pairs: pairs, Want: want})
+	}
+
+	out, err := json.Marshal(cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return string(out)
+}
 
 func TestPythonTemplateCCFiltered(t *testing.T) {
 	python, err := exec.LookPath("python3")
@@ -31,6 +91,24 @@ func TestPythonTemplateCCFiltered(t *testing.T) {
 		Date     string
 	}{
 		Commands: map[string]*Command{
+			"cc_exec": {
+				Name: "cc_exec",
+				Args: []Arg{{Name: "command"}},
+				Variants: []*Variant{{
+					Pattern:      "cc exec <command>...",
+					TemplateArgs: []string{"\"cc\"", "\"exec\"", "command"},
+					Args:         []Arg{{Name: "command"}},
+				}},
+			},
+			"cc_send": {
+				Name: "cc_send",
+				Args: []Arg{{Name: "file"}},
+				Variants: []*Variant{{
+					Pattern:      "cc send <file>...",
+					TemplateArgs: []string{"\"cc\"", "\"send\"", "file"},
+					Args:         []Arg{{Name: "file"}},
+				}},
+			},
 			"cc_filter": {
 				Name: "cc_filter",
 				Help: "filter clients\n\tcc filter tag=foo:bar",
@@ -66,7 +144,7 @@ func TestPythonTemplateCCFiltered(t *testing.T) {
 	}
 
 	cmd := exec.Command(python, testPath)
-	cmd.Env = append(os.Environ(), "PYTHONPATH="+dir)
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+dir, "CC_WITH_FILTER_CASES="+ccWithFilterCases(t))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("cc_filtered Python test failed: %v\n%s", err, out)
@@ -74,6 +152,9 @@ func TestPythonTemplateCCFiltered(t *testing.T) {
 }
 
 const ccFilteredTestScript = `
+import json
+import os
+
 import minimega
 
 
@@ -240,7 +321,177 @@ def test_cleanup_error_raises_without_body_exception():
     assert mm.calls == [('filter', 'uuid=a'), ('stream',), ('clear',)]
 
 
+class Sender(minimega.minimega):
+    """Records the commands that _run sends, and answers each one."""
+
+    def __init__(self, help_text=''):
+        self.sent = []
+        self.moreResponses = False
+        self.help_text = help_text
+        self._lock = minimega.threading.Lock()
+        self._raise_errors = True
+        self._debug = False
+        self._namespace = None
+
+        class Socket:
+            def sendall(_, msg):
+                self.sent.append(minimega.json.loads(msg.decode('utf-8'))['Command'])
+
+        self._socket = Socket()
+
+    def _get_response(self):
+        response = self.help_text if self.sent[-1] == 'help cc' else ''
+        return {'More': False, 'Resp': [{'Error': '', 'Response': response}]}
+
+
+def test_cc_with_filter_names_the_filter_in_each_command():
+    mm = Sender()
+    one = mm.cc_with_filter('uuid=abc')
+    assert one is not mm
+    assert mm._cc_filter is None
+
+    one.cc_exec('hostname')
+    one.cc_send('script.sh')
+    mm.cc_exec('everywhere')
+    assert mm.sent == [
+        'cc with-filter uuid=abc exec hostname',
+        'cc with-filter uuid=abc send script.sh',
+        'cc exec everywhere',
+    ]
+
+
+def test_cc_with_filter_quotes_each_pair():
+    # The cases come from minimega's own lexer: want is the argument that
+    # minimega reads back as exactly these pairs.
+    cases = json.loads(os.environ['CC_WITH_FILTER_CASES'])
+    assert len(cases) > 10, cases
+
+    for case in cases:
+        mm = Sender()
+        mm.cc_with_filter(*case['pairs']).cc_exec('hostname')
+        assert mm.sent == ['cc with-filter ' + case['want'] + ' exec hostname'], (case, mm.sent)
+
+    for filters, want in [
+        (('uuid=abc', 'os=linux'), '"uuid=abc os=linux"'),
+        (('os=linux', 'note=two words'), '"os=linux \\"note=two words\\""'),
+        (('note=#b', 'uuid=abc'), '"\\"note=#b\\" uuid=abc"'),
+        (('all',), 'all'),
+    ]:
+        mm = Sender()
+        mm.cc_with_filter(*filters).cc_exec('hostname')
+        assert mm.sent == ['cc with-filter ' + want + ' exec hostname'], mm.sent
+
+
+def test_cc_with_filter_goes_inside_the_namespace():
+    mm = Sender()
+    with mm.namespace('exp') as ns:
+        ns.cc_with_filter('uuid=abc').cc_exec('hostname')
+    with mm.cc_with_filter('uuid=abc').namespace('exp') as ns:
+        ns.cc_exec('hostname')
+    assert mm.sent == ['namespace exp cc with-filter uuid=abc exec hostname'] * 2
+
+
+def test_cc_with_filter_rejects_blank_filter():
+    for args in [(), ('',), (' ', ''), ('uuid=abc', '')]:
+        try:
+            Sender().cc_with_filter(*args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('blank filter was accepted')
+
+
+def test_cc_with_filter_sends_only_cc_commands():
+    mm = Sender()
+    one = mm.cc_with_filter('uuid=abc')
+    for call in [lambda: one._run('vm', 'info'), lambda: one._run('cc')]:
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('a command that is not a cc subcommand was sent with a filter')
+    assert mm.sent == []
+
+
+def test_has_cc_with_filter_asks_once():
+    mm = Sender(help_text='Usage:\n\tcc with-filter <filter> exec <command>...')
+    with mm.namespace('exp') as ns:
+        assert ns.cc_with_filter('uuid=abc').has_cc_with_filter() is True
+    assert mm.has_cc_with_filter() is True
+    assert mm.has_cc_with_filter() is True
+    # the wrappers and the client share the answer
+    assert mm.sent == ['help cc'], mm.sent
+
+    old = Sender(help_text='Usage:\n\tcc exec <command>...')
+    assert old.has_cc_with_filter() is False
+    assert old.has_cc_with_filter() is False
+    assert old.sent == ['help cc'], old.sent
+
+
+def test_has_cc_with_filter_reads_only_its_own_responses():
+    mm = Sender(help_text='Usage:\n\tcc with-filter <filter> exec <command>...')
+    lock = mm._lock
+
+    # Another thread of the connection sends a command with more responses
+    # as soon as the probe first releases the lock.
+    class Lock:
+        def __enter__(_):
+            lock.acquire()
+
+        def __exit__(_, *args):
+            lock.release()
+            if mm.sent == ['help cc']:
+                mm.sent.append('other')
+                mm.moreResponses = True
+
+    mm._lock = Lock()
+    assert mm.has_cc_with_filter() is True
+    assert mm.sent == ['help cc', 'other'], mm.sent
+    assert mm.moreResponses is True, 'the probe read the responses of another command'
+
+
+def test_copies_share_response_state():
+    mm = Sender()
+    one = mm.cc_with_filter('uuid=abc')
+    with mm.namespace('exp') as ns:
+        one.moreResponses = True
+        assert mm.moreResponses is True and ns.moreResponses is True
+        try:
+            mm.cc_exec('hostname')
+        except minimega.Error as e:
+            assert str(e) == 'more responses to be read from last command'
+        else:
+            raise AssertionError('a command was sent before the responses of the last one were read')
+        ns.moreResponses = False
+        assert one.moreResponses is False
+    assert mm.sent == []
+
+
+def test_quote():
+    for value, want in [
+        ('plain', 'plain'),
+        ('', '""'),
+        ('two words', '"two words"'),
+        ('say "hi"', '"say \\"hi\\""'),
+        ("it's", '"it\'s"'),
+        ('back\\slash', '"back\\\\slash"'),
+        ('#hash', '"#hash"'),
+        ('tab\there', '"tab\\there"'),
+    ]:
+        assert minimega._quote(value) == want, (value, minimega._quote(value), want)
+
+
 if __name__ == '__main__':
+    test_cc_with_filter_names_the_filter_in_each_command()
+    test_cc_with_filter_quotes_each_pair()
+    test_cc_with_filter_goes_inside_the_namespace()
+    test_cc_with_filter_rejects_blank_filter()
+    test_cc_with_filter_sends_only_cc_commands()
+    test_has_cc_with_filter_asks_once()
+    test_has_cc_with_filter_reads_only_its_own_responses()
+    test_copies_share_response_state()
+    test_quote()
     test_namespace_context_manager_still_shallow_copies()
     test_clears_on_exit_and_on_error()
     test_rejects_blank_filter()

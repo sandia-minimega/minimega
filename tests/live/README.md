@@ -60,7 +60,7 @@ tests/live/
   harness/      package harness: shared helpers (socket client, cc, polling,
                 artifact parsers) and their offline unit tests
   core/         the 23-VM test group: topology.mm, topology_test.go, live_test.go,
-                vnc_test.go
+                vnc_test.go, cc_filter.py (run by the CCPythonBinding phase)
 ```
 
 Each test group is a sub-folder holding its `topology.mm` and the Go tests
@@ -138,7 +138,7 @@ phases (screenshots, QMP, serial, ...) still run.
 | Control plane | `version`, `check`, `host`, `namespace`, `ns hosts/queue/queueing`, `vm info` and `vm info summary` (columns, unique IDs, UUIDs, PIDs, taps and MACs, uptime, one value per NIC, `.columns` and `.filter`), `vlans`, `bridge` + OVS port/VLAN tags, `file list`, `-hashfiles` (no hash mid-copy, bounded CPU while copying, appends, renames, new directories), `disk info/snapshot` |
 | miniweb | every UI page with and without a namespace prefix and the assets they load, `/vms/info.json` and `/vms/top.json` against `vm info`, `hosts`/`vlans`/`namespaces`/`files` JSON, file download, screenshots (PNG, `size`, `base64`), the noVNC page and its websocket's RFB greeting, `POST /vm/<name>/stop` and `start`, the console left disabled, and unknown and cleared namespaces that stay absent |
 | Boot | all 23 VMs `RUNNING`, 22 miniccc clients, `cc_active` true for exactly the VMs in `cc clients`, every expected address learned from tap snooping |
-| Command and control | `cc exec` (one, all, tag and column filters), `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel` |
+| Command and control | `cc exec` (one, all, tag and column filters), `cc with-filter` (one pair, several pairs, `all`, rejected forms; a set `cc filter` is not used or changed), a `cc filter` per connection (two connections with different filters, also at the same time and through `ns run`; clear on one; a connection without a filter uses the last one set), the Python binding's `cc_with_filter` (one pair, several pairs) and `cc_filtered` on two connections, `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel` |
 | Guest view of config | SMBIOS serial from `qemu-append`, VM UUID, disk sizes per interface, snapshot isolation, Q35 vs i440FX, xHCI, SMP, NIC driver and MAC, dual-homed addressing, router addresses on the right NIC despite GRE fallback devices |
 | Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), QoS delay and loss, `capture pcap` |
 | VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp`, `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
@@ -199,6 +199,10 @@ slower.
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
+- `harness.CCRun` and the helpers built on it name the filter in each command
+  (`cc with-filter`), so they do not use or change a `cc filter`. A phase
+  that sets a `cc filter` does it on a connection of its own
+  (`harness.NewConn`), because minimega keeps that filter per connection.
 - Add a group by creating `tests/live/<name>/` with a `topology.mm` and
   `//go:build live` tests in `package <name>` that import
   `github.com/sandia-minimega/minimega/v2/tests/live/harness`. Call

@@ -469,6 +469,67 @@ notation), and MAC address.
 
 To clear the current filter, use `clear cc filter`.
 
+### Filters and Connections
+
+The filter that `cc filter` sets belongs to the connection that set it, in the
+namespace where it was set. A connection is one `minimega -attach` session, one
+Python client, or any other program that keeps the command socket open. Two
+connections can each set a filter and send commands at the same time: each
+command uses the filter of its own connection, and `clear cc filter` on one
+connection does not change the other.
+
+`clear cc filter` is also a filter of the connection's own: after it, the
+commands of the connection are sent to every client, whatever filter another
+connection sets, until the connection sets a filter again. `clear cc` clears
+the filter too, and puts the connection back as it was when it connected: it
+uses the shared filter that is described next.
+
+`cc filter` without arguments shows the filter that the connection uses. When
+the connection has its own filter, the response is one row from the host that
+the connection is to, because the other hosts of the namespace do not keep it.
+
+A connection that has not set or cleared a filter in a namespace uses the
+filter that any connection set most recently in that namespace. This keeps
+separate `minimega -e` commands working, because each one is a new connection:
+
+```bash
+minimega -e cc filter ip=10.0.0.0/24
+minimega -e cc exec hostname
+minimega -e clear cc filter
+```
+
+Commands that share a filter this way can still change it under each other,
+and a filter that a program sets and does not clear stays as the shared filter
+after the program disconnects. A program that sends a command to specific
+clients should not rely on it. Use `cc with-filter` instead.
+
+### Filtering One Command
+
+`cc with-filter` sends one command to the clients that match the filter given
+in the command itself. The filter from `cc filter` is not used and is not
+changed, so no other connection can change which clients get the command:
+
+```minimega title="with-filter.mm"
+--8<-- "articles/tutorials/cc/with-filter.mm"
+```
+
+[Download this example](cc/with-filter.mm){ download="with-filter.mm" }
+
+The filter is one argument. To filter on more than one field, put the fields
+in quotes. The filter `all` matches every client, which is useful when a
+filter is set and one command must ignore it. The filter is used as it is
+written: environment variables in it are not expanded.
+
+A connection that has its own filter sends its commands to the other hosts of
+the namespace as `cc with-filter` commands. A host that runs a version of
+minimega without `cc with-filter` rejects them as invalid commands, so upgrade
+all hosts of a cluster together.
+
+`cc with-filter` works with the commands that are sent to clients: `send`,
+`recv`, `exec`, `exec-once`, `background`, `background-once`, `process kill`,
+`process killall`, `log level`, `rtunnel`, and `test-conn`. `cc commands` shows
+the filter of each command.
+
 <a id="TOC_9."></a>
 
 ## TCP Tunnels

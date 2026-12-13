@@ -483,6 +483,8 @@ func cliLocal(input *liner.State) {
 			cmd.SetRecord(false)
 		}
 
+		cmd.SetSession(localSession)
+
 		// The namespace changed between when we prompted the user (and could
 		// still change before we actually run the command).
 		if ns != GetNamespace() {
@@ -612,6 +614,13 @@ func cliPreprocess(v string) (string, error) {
 // Current preprocessors are: "file:", "http://", and "https://".
 func cliPreprocessor(c *minicli.Command) error {
 	for k, v := range c.StringArgs {
+		// The filter of "cc with-filter" is used as it is written. The host
+		// where a command was entered names the filter of its session this
+		// way, and that filter has been through the preprocessor already.
+		if k == "filter" && c.BoolArgs["with-filter"] {
+			log.Debug("cliPreprocessor: skipping preprocessing for StringArg[%s]", k)
+			continue
+		}
 
 		v2, err := cliPreprocess(v)
 		if err != nil {

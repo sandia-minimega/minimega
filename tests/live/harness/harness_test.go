@@ -18,6 +18,8 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
+
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // These tests need no deployment: run them with `go test ./tests/live/...`.
@@ -205,6 +207,81 @@ func TestProcCPU(t *testing.T) {
 	for _, bad := range []string{"", "1234 (minimega) S 1", "1 (x) S 1 1 1 0 -1 0 0 0 0 0 a b 0 0"} {
 		if _, err := ProcCPU(bad); err == nil {
 			t.Errorf("ProcCPU(%q): want an error", bad)
+		}
+	}
+}
+
+func TestCCWithFilter(t *testing.T) {
+	tests := []struct {
+		name, filter, command, want string
+	}{
+		{"one pair", "name=host-a1", "exec hostname", "cc with-filter name=host-a1 exec hostname"},
+		{"no filter is every client", "", "exec hostname", "cc with-filter all exec hostname"},
+		{"blank filter is every client", "  ", "recv /tmp/x", "cc with-filter all recv /tmp/x"},
+		{"pairs are one argument", "role=server lan=c", "exec true", `cc with-filter "role=server lan=c" exec true`},
+		{"command keeps its quotes", "name=host-a1", `exec sh -c "exit 3"`, `cc with-filter name=host-a1 exec sh -c "exit 3"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := CCWithFilter(tt.filter, tt.command)
+			if got != tt.want {
+				t.Errorf("CCWithFilter(%q, %q) = %q, want %q", tt.filter, tt.command, got, tt.want)
+			}
+			// minimega splits the command as minicli does: the filter must
+			// stay the third field
+			fields, err := minicli.Fields(got)
+			if err != nil {
+				t.Fatalf("minicli.Fields(%q): %v", got, err)
+			}
+			wantFilter := "all"
+			if f := tt.filter; len(f) > 0 && f != "  " {
+				wantFilter = f
+			}
+			if len(fields) < 4 || fields[2] != wantFilter {
+				t.Errorf("fields of %q = %q, want filter %q as the third", got, fields, wantFilter)
+			}
+		})
+	}
+}
+
+func TestCommandID(t *testing.T) {
+	tests := []struct {
+		name    string
+		resps   minicli.Responses
+		want    int
+		wantErr bool
+	}{
+		{"decoded from JSON", minicli.Responses{{Host: "a", Data: float64(7)}}, 7, false},
+		{"int", minicli.Responses{{Host: "a", Data: 3}}, 3, false},
+		{"first host with an ID", minicli.Responses{{Host: "a"}, {Host: "b", Data: float64(12)}}, 12, false},
+		{"no data", minicli.Responses{{Host: "a", Response: "ok"}}, 0, true},
+		{"not a whole number", minicli.Responses{{Host: "a", Data: 1.5}}, 0, true},
+		{"other data", minicli.Responses{{Host: "a", Data: "7"}}, 0, true},
+		{"no responses", nil, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := commandID(tt.resps)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("commandID() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && got != tt.want {
+				t.Errorf("commandID() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSortFilter(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"", ""},
+		{"name=host-a1", "name=host-a1"},
+		{"role=server && lan=c", "lan=c && role=server"},
+		{"uuid=abc && role=server && lan=c", "lan=c && role=server && uuid=abc"},
+	}
+	for _, tt := range tests {
+		if got := sortFilter(tt.in); got != tt.want {
+			t.Errorf("sortFilter(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
