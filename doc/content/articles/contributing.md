@@ -7,20 +7,13 @@
 minimega is an open source project and we welcome contributions from the
 community.
 
+The
+[contributing guide](https://github.com/sandia-minimega/minimega/blob/master/.github/CONTRIBUTING.md)
+in the repository is the authority for how to submit a change: forks, branch
+names, commit messages, the checks to run, and pull requests. This article adds
+development practices that the guide does not cover.
+
 <a id="TOC_2."></a>
-
-## Trivial patches
-
-Many patches are simple enough to not need the more rigorous development
-approach detailed here. These include typos, additions to documentation without
-code revisions, and minor fixes (only a few lines of code). For these, simply
-format the patch according to the "Submitting a Patch" section below and issue
-a pull request.
-
-When submitting a trivial patch, include the text 'trivial' in the pull request
-title.
-
-<a id="TOC_3."></a>
 
 ## Discuss your design
 
@@ -28,62 +21,38 @@ New ideas and better solutions to existing code are always welcome. Open a
 GitHub issue before implementing a non-trivial change so the design and approach
 can be discussed.
 
-<a id="TOC_4."></a>
+<a id="TOC_3."></a>
 
 ## Development style
 
 minimega follows the formatting style enforced by the Go language
 specification, and *generally* follows the programming style used by core Go
-developers (and by luck most Go developers). There are exceptions, particularly
-in the few C files in the codebase.
+developers. There are exceptions, particularly in the few C files in the
+codebase.
 
 Unless the development in question is aimed at reformatting a piece of the
 codebase, you should adhere to the style in that particular section of code.
-minimega is growing rapidly and often times newer code is more well thought out
-(or not) than older code.
 
-<a id="TOC_5."></a>
+The articles under `Development` in the navigation cover locking, namespaces,
+naming, status updates, dependencies, and releases.
 
-## EditorConfig
-
-Use EditorConfig support in your editor so basic formatting rules are applied
-automatically when `.editorconfig` files are present in the tree.
-
-If you use VS Code, install the
-[EditorConfig for VS Code](https://marketplace.visualstudio.com/items?itemName=EditorConfig.EditorConfig)
-extension and ensure it is enabled for your workspace.
-
-Quick verification:
-
-- Open a file in a directory that has an `.editorconfig`.
-- Edit whitespace (for example indentation or trailing spaces) and save.
-- Confirm the file follows the directory's EditorConfig rules.
-
-EditorConfig complements language-native formatters such as `gofmt`; continue
-to run language-specific formatters and tests before opening a pull request.
-
-<a id="TOC_6."></a>
+<a id="TOC_4."></a>
 
 ## Tests
 
-Add unit tests using Go's unit test framework whenever possible. If your code
-is not Go, tests should be considered in some other capacity.
-
-Always make sure that your code revision builds and completes all tests by
-running `all.bash` in the repo. If your code revision applies to windows
-binaries (`protonuke`, `miniccc`, etc.), then make sure your change works on
-Windows as well.
+Add unit tests using Go's unit test framework whenever possible. Run
+`./scripts/check.bash` and `./scripts/test.bash` before you open a pull
+request. If your change applies to Windows binaries (`protonuke`, `miniccc`),
+make sure it works on Windows as well.
 
 Write runtime tests using [minitest](minitest.md).
 
-<a id="TOC_7."></a>
+<a id="TOC_5."></a>
 
 ## Documentation
 
 Always include updates and additions to the documents, API help, and tutorials
-(when appropriate) in your change. Some documentation is currently missing, so
-there is an emphasis on ensuring that revisions and especially new
-functionality is well documented.
+(when appropriate) in your change.
 
 Documentation is built with [Zensical](https://zensical.org/). Build and preview
 it locally with:
@@ -104,63 +73,7 @@ administrators must select **GitHub Actions** as the Pages source in repository
 settings. The workflow also checks external links on each push to `master`, each
 week, and on a manual run.
 
-<a id="TOC_8."></a>
-
-## Tracking issues
-
-If your change is being committed to a branch other than `master`, include
-"updates issue NNN" in the commit log. Never close an issue on a commit in a
-branch other than `master` unless that ticket is specific to that branch.
-
-<a id="TOC_9."></a>
-
-## Commit messages
-
-Try to adhere to common Git commit message
-[format](https://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html).
-When working on a one or two tools or packages, we typically prefix the summary
-with the its name (e.g. `minimega: ...`, `minimega,minicli: ...`). For commits
-that span many components, we typically prefix them with `various: ...`.
-
-<a id="TOC_10."></a>
-
-## Submitting a patch
-
-minimega is hosted on github.com, and we use github's 'pull request'
-functionality for code review and merging patches to the main repository. See
-[github's pull request page](https://docs.github.com/en/pull-requests/reference/pull-requests)
-for more information. In short, you will need to fork minimega to your
-own account, commit to your local tree, and issue a pull request to the main
-repository from your own.
-
-Generate the pull request from master (or the branch you are committing to) for
-all of the commits in your patchset, including updates to documentation.
-
-If your patchset fixes a listed issue, make sure 'fixes issue #NNN' is in the
-commit log, so the issue is referenced to your work.
-
-<a id="TOC_11."></a>
-
-## Code review
-
-When a pull request is made, at least one contributor will review the patchset,
-make comments, and either wait for more feedback or authorize the patch with a
-'LGTM' (looks good to me) phrase. After authorization, any committer may merge
-the pull request.
-
-<a id="TOC_12."></a>
-
-## Working with GitHub
-
-See [GitHub's pull request documentation](https://docs.github.com/en/pull-requests)
-for more information on effectively contributing to projects through GitHub.
-
-Of specific use may be
-[syncing a fork](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/syncing-a-fork) with an
-upstream repo, and
-[checking out a pull request locally](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/checking-out-pull-requests-locally).
-
-<a id="TOC_13."></a>
+<a id="TOC_6."></a>
 
 ## Copyright
 

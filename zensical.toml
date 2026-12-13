@@ -45,6 +45,7 @@ Home = "index.md"
   { Plumbing = "articles/plumbing.md" },
   { VNC = "articles/vnc.md" },
   { "Command and Control" = "articles/cc.md" },
+  { "AI Agents" = "articles/ai-agents.md" },
 ]
 
 [[project.nav]]
@@ -162,6 +163,22 @@ paths = ["lib"]
 docstring_style = "sphinx"
 show_root_heading = true
 show_source = false
+
+# Writes llms.txt (an index of the pages for AI agents), llms-full.txt (the
+# text of every page), and a Markdown copy of each page beside its HTML.
+[project.plugins.llmstxt]
+full_output = "llms-full.txt"
+markdown_description = "minimega launches and manages virtual machines on one host or a cluster. Each link below is the Markdown text of one page of this documentation. The agent skill for minimega is at https://github.com/sandia-minimega/minimega/tree/master/skills."
+
+[project.plugins.llmstxt.sections]
+Guides = ["index.md", "tools.md", "articles/*.md"]
+"Command reference" = ["reference/*.md"]
+Training = ["training/*.md"]
+"Legacy: presentations, screenshots, and the release notes to 2.9" = [
+  "presentations/*.md",
+  "screenshots/*.md",
+  "releases/*.md",
+]
 
 [project.markdown_extensions]
 admonition = {}
