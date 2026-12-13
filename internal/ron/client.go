@@ -254,9 +254,15 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 			p := plumber.NewReader(pipe)
 			c.pipeReaders[pipe] = p
 			go func() {
-				for {
+				for open := true; open; {
 					select {
-					case v := <-p.C:
+					case v, ok := <-p.C:
+						// miniplumber closes C after Done
+						if !ok {
+							open = false
+							break
+						}
+
 						c.sendMessage(&Message{
 							Type:     MESSAGE_PIPE,
 							Pipe:     m.Pipe, // use the non-namespace pipe name for downstream
@@ -264,27 +270,27 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 							PipeData: v,
 						})
 					case <-p.Done:
-						// If p is still registered, miniplumber closed it
-						// on its own: drop it and signal the close
-						// downstream. Otherwise the guest closed it and
-						// may already have opened a new reader on this
-						// pipe, which a close signal would kill.
-						c.pipeLock.Lock()
-						mine := c.pipeReaders[pipe] == p
-						if mine {
-							delete(c.pipeReaders, pipe)
-						}
-						c.pipeLock.Unlock()
-
-						if mine {
-							c.sendMessage(&Message{
-								Type:     MESSAGE_PIPE,
-								Pipe:     m.Pipe, // use the non-namespace pipe name for downstream
-								PipeMode: PIPE_CLOSE_READER,
-							})
-						}
-						return
+						open = false
 					}
+				}
+
+				// If p is still registered, miniplumber closed it on its
+				// own: drop it and signal the close downstream. Otherwise
+				// the guest closed it and may already have opened a new
+				// reader on this pipe, which a close signal would kill.
+				c.pipeLock.Lock()
+				mine := c.pipeReaders[pipe] == p
+				if mine {
+					delete(c.pipeReaders, pipe)
+				}
+				c.pipeLock.Unlock()
+
+				if mine {
+					c.sendMessage(&Message{
+						Type:     MESSAGE_PIPE,
+						Pipe:     m.Pipe, // use the non-namespace pipe name for downstream
+						PipeMode: PIPE_CLOSE_READER,
+					})
 				}
 			}()
 		}
