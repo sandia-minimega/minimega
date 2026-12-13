@@ -689,7 +689,7 @@ func (n *Namespace) Launch(requestor string, q *QueuedVMs) []error {
 
 	// collect all the errors
 	errs := []error{}
-	for err := range n.VMs.Launch(requestor, n.Name, q) {
+	for err := range n.VMs.Launch(requestor, n, q) {
 		errs = append(errs, err)
 	}
 
@@ -1033,6 +1033,11 @@ func (n *Namespace) Save(dir string) error {
 
 			fmt.Fprintf(f, "clear vm config\n")
 
+			if err := vm.WriteConfig(f); err != nil {
+				return err
+			}
+		} else if vm.GetType() == RKVM {
+			fmt.Fprintf(f, "clear vm config\n")
 			if err := vm.WriteConfig(f); err != nil {
 				return err
 			}

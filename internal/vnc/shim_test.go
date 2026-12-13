@@ -886,6 +886,53 @@ func TestServeRetriesAccept(t *testing.T) {
 	}
 }
 
+func TestServeTrackedWaitsForAcceptedHandler(t *testing.T) {
+	l := &flakyListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	l.conns <- a
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	var handlers sync.WaitGroup
+	served := make(chan struct{})
+	go func() {
+		ServeTracked(l, func(net.Conn) {
+			close(started)
+			<-release
+		}, &handlers)
+		close(served)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(testTimeout):
+		t.Fatal("accepted handler did not start")
+	}
+	l.Close()
+	select {
+	case <-served:
+	case <-time.After(testTimeout):
+		t.Fatal("ServeTracked did not stop after closing the listener")
+	}
+
+	waited := make(chan struct{})
+	go func() { handlers.Wait(); close(waited) }()
+	select {
+	case <-waited:
+		t.Fatal("handler was not tracked after ServeTracked returned")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release <- struct{}{}
+	select {
+	case <-waited:
+	case <-time.After(testTimeout):
+		t.Fatal("handler wait did not finish")
+	}
+}
+
 // readHexFixture reads a hex file and ignores whitespace and comments.
 func readHexFixture(t testing.TB, path string) []byte {
 	t.Helper()

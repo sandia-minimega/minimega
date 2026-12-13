@@ -341,7 +341,7 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 		vmType = vm["type"]
 
 		switch vmType {
-		case "kvm":
+		case "kvm", "rkvm":
 			port, _ = strconv.Atoi(vm["vnc_port"])
 		case "container":
 			port, _ = strconv.Atoi(vm["console_port"])
@@ -384,7 +384,7 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 	w.Header().Set("Expires", "0")                                         // Proxies.
 
 	switch vmType {
-	case "kvm":
+	case "kvm", "rkvm":
 		http.ServeFile(w, r, filepath.Join(*f_root, "vnc.html"))
 	case "container":
 		http.ServeFile(w, r, filepath.Join(*f_root, "terminal.html"))

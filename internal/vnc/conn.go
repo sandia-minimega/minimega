@@ -140,6 +140,9 @@ func (c *Conn) handshake() error {
 	if err := binary.Read(c, binary.BigEndian, &c.s.Height); err != nil {
 		return errors.New("unable to read height")
 	}
+	if err := validateDesktopSize(c.s.Width, c.s.Height); err != nil {
+		return err
+	}
 	if err := binary.Read(c, binary.BigEndian, &c.s.PixelFormat); err != nil {
 		return errors.New("unable to read pixel format")
 	}

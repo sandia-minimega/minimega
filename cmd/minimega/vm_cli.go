@@ -36,7 +36,7 @@ info include:
 - name*      : the VM name, if it exists
 - state*     : one of (building, running, paused, quit, error)
 - uptime     : amount of time since the VM was launched
-- type*      : one of (kvm, container, android)
+- type*      : one of (kvm, container, android, rkvm)
 - uuid*      : QEMU system uuid
 - cc_active* : true if a miniccc client for the VM is connected (see cc clients)
 - vcpus      : the number of allocated CPUs
@@ -69,6 +69,11 @@ Additional fields are available for KVM-based VMs:
 - tpm-socket	: path of emulated tpm socket
 - bidirectional-copy-paste : true if VNC clipboard text goes to qemu-vdagent
 - vga           : graphics card that QEMU emulates (for example, std or virtio)
+
+Additional fields are available for RKVM endpoints:
+
+- vnc_host      : hostname or IP of the upstream VNC server
+- vnc_port      : port for the local VNC shim
 
 Additional fields are available for container-based VMs:
 
@@ -113,6 +118,8 @@ have no effect on launched VMs.
 
 When you launch a VM, you supply the type of VM in the launch command. The
 supported VM types are:
+
+- rkvm : Standalone VNC server
 
 - kvm : QEMU-based vms
 - container: Linux containers
@@ -159,6 +166,7 @@ concurrently, and fewer if some of those ports are already in use.`,
 			"vm launch <kvm,> <name or count> [config]",
 			"vm launch <container,> <name or count> [config]",
 			"vm launch <android,> <name or count> [config]",
+			"vm launch <rkvm,> <name or count> [config]",
 		},
 		Call: wrapSimpleCLI(cliVMLaunch),
 	},

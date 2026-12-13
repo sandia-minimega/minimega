@@ -52,6 +52,11 @@ func (ns *Namespace) enableAffinity() error {
 
 // addAffinity adds affinity to a single VM.
 func (ns *Namespace) addAffinity(vm VM) error {
+	// RKVM proxies have no VM process to pin.
+	if _, ok := vm.(*RKVMVM); ok {
+		return nil
+	}
+
 	ns.affinityMu.Lock()
 	defer ns.affinityMu.Unlock()
 

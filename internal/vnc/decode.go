@@ -15,6 +15,17 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// maxFramebufferPixels limits the desktop and the total number of RGBA
+// pixels decoded per framebuffer update. Each decoded pixel uses four bytes.
+const maxFramebufferPixels = 16 * 1024 * 1024
+
+func validateDesktopSize(width, height uint16) error {
+	if width == 0 || height == 0 || int64(width)*int64(height) > maxFramebufferPixels {
+		return fmt.Errorf("unsupported desktop size %dx%d", width, height)
+	}
+	return nil
+}
+
 // ReadMessage reads the next server-to-client message
 func (c *Conn) ReadMessage() (any, error) {
 	var msgType uint8
@@ -39,8 +50,9 @@ func (c *Conn) ReadMessage() (any, error) {
 		log.Debugln("number of rectangles:", msg.NumRectangles)
 
 		// Read all the rectangles
+		remainingPixels := int64(maxFramebufferPixels)
 		for len(msg.Rectangles) < int(msg.NumRectangles) {
-			rect, err := c.readRectangle()
+			rect, err := c.readRectangle(&remainingPixels)
 			if err != nil {
 				return nil, err
 			}
@@ -106,7 +118,7 @@ func (c *Conn) ReadMessage() (any, error) {
 	return nil, fmt.Errorf("unhandled message type: %v", msgType)
 }
 
-func (c *Conn) readRectangle() (*Rectangle, error) {
+func (c *Conn) readRectangle(remainingPixels *int64) (*Rectangle, error) {
 	r := &Rectangle{}
 
 	if err := binary.Read(c, binary.BigEndian, &r.X); err != nil {
@@ -131,6 +143,12 @@ func (c *Conn) readRectangle() (*Rectangle, error) {
 		if w, h := c.size(); int(r.X)+int(r.Width) > int(w) || int(r.Y)+int(r.Height) > int(h) {
 			return nil, fmt.Errorf("raw rectangle %d x %d at (%d, %d) is outside the %d x %d desktop", r.Width, r.Height, r.X, r.Y, w, h)
 		}
+
+		pixels := int64(r.Width) * int64(r.Height)
+		if pixels > *remainingPixels {
+			return nil, fmt.Errorf("framebuffer update exceeds %d decoded pixels", maxFramebufferPixels)
+		}
+		*remainingPixels -= pixels
 
 		r.RGBA = image.NewRGBA(image.Rect(int(r.X), int(r.Y), int(r.X)+int(r.Width), int(r.Y)+int(r.Height)))
 		err = c.decodeRawEncoding(r)
@@ -180,6 +198,9 @@ func (c *Conn) decodeRawEncoding(r *Rectangle) error {
 }
 
 func (c *Conn) decodeDesktopSizeEncoding(r *Rectangle) error {
+	if err := validateDesktopSize(r.Width, r.Height); err != nil {
+		return err
+	}
 	oldW, oldH := c.size()
 	log.Info("new desktop size: %v x %v -> %v x %v", oldW, oldH, r.Width, r.Height)
 	c.setSize(r.Width, r.Height)

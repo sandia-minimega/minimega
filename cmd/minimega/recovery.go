@@ -72,6 +72,13 @@ func recover() error {
 				continue
 			}
 
+			// RKVM has no QEMU process to recover. Its proxy must be launched
+			// afresh, rather than reconstructed as a KVM VM.
+			if cfg.RKVMConfig.VNCHost != "" {
+				log.Warn("skipping recovery of RKVM VM %s (ID: %s): RKVM recovery is not supported", name, vm.VMID)
+				continue
+			}
+
 			if len(cfg.Networks) > 0 {
 				body, err = ioutil.ReadFile(filepath.Join(*f_base, vm.VMID, "taps"))
 				if err != nil {

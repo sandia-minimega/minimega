@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -127,13 +128,12 @@ func cliVNCPlay(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	}
 
 	return ns.Apply(target, func(vm VM, _ bool) (bool, error) {
-		kvm, ok := vm.(*KvmVM)
+		rhost, ok := vmVNCAddress(vm)
 		if !ok {
 			return false, nil
 		}
 
-		id := kvm.GetName()
-		rhost := fmt.Sprintf("%v:%v", kvm.GetHost(), kvm.VNCPort)
+		id := vm.GetName()
 
 		switch {
 		case c.BoolArgs["play"]:
@@ -181,13 +181,16 @@ func cliVNCRecord(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		fname = filepath.Join(*f_iomBase, fname)
 	}
 
-	vm, err := ns.FindKvmVM(c.StringArgs["vm"])
-	if err != nil {
-		return err
+	name := c.StringArgs["vm"]
+	vm := ns.FindVM(name)
+	if vm == nil {
+		return vmNotFound(name)
 	}
-
-	id := vm.Name
-	rhost := fmt.Sprintf("%v:%v", vm.GetHost(), vm.VNCPort)
+	rhost, ok := vmVNCAddress(vm)
+	if !ok {
+		return fmt.Errorf("VM %q does not provide VNC", name)
+	}
+	id := vm.GetName()
 
 	if c.BoolArgs["record"] {
 		if c.BoolArgs["kb"] {
@@ -198,9 +201,9 @@ func cliVNCRecord(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 	}
 
 	if c.BoolArgs["kb"] {
-		return ns.Recorder.StopKB(vm.Name)
+		return ns.Recorder.StopKB(id)
 	}
-	return ns.Recorder.StopFB(vm.Name)
+	return ns.Recorder.StopFB(id)
 }
 
 // List all active recordings and playbacks
@@ -211,4 +214,17 @@ func cliVNCList(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	resp.Tabular = append(resp.Tabular, ns.Player.Info()...)
 
 	return nil
+}
+
+func vmVNCAddress(vm VM) (string, bool) {
+	switch vm := vm.(type) {
+	case *KvmVM:
+		port, _ := vm.Info("vnc_port")
+		return net.JoinHostPort(vm.GetHost(), port), true
+	case *RKVMVM:
+		port, _ := vm.Info("vnc_port")
+		return net.JoinHostPort(vm.GetHost(), port), true
+	default:
+		return "", false
+	}
 }

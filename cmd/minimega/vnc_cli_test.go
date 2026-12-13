@@ -464,7 +464,7 @@ func TestVNCRecordingsStopOnLaunchedVMExit(t *testing.T) {
 	q := &QueuedVMs{Names: []string{"vm-l"}, VMType: KVM, VMConfig: config}
 
 	var errs []error
-	for err := range ns.VMs.Launch("", ns.Name, q) {
+	for err := range ns.VMs.Launch("", ns, q) {
 		errs = append(errs, err)
 	}
 	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "unable to start qemu") {

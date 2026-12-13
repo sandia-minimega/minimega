@@ -341,6 +341,9 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		case *ContainerVM:
 			ns.vmConfig.BaseConfig = vm.BaseConfig.Copy()
 			ns.vmConfig.ContainerConfig = vm.ContainerConfig.Copy()
+		case *RKVMVM:
+			ns.vmConfig.BaseConfig = vm.BaseConfig.Copy()
+			ns.vmConfig.RKVMConfig = vm.RKVMConfig
 		case *AndroidVM:
 			ns.vmConfig.BaseConfig = vm.BaseVM.BaseConfig.Copy()
 			ns.vmConfig.KVMConfig = vm.KVMConfig.Copy()
