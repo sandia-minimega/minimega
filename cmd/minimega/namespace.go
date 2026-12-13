@@ -365,11 +365,17 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
 
-	n.queue = append(n.queue, &QueuedVMs{
+	q := &QueuedVMs{
 		VMConfig: vmConfig,
 		VMType:   vmType,
 		Names:    names,
-	})
+	}
+
+	if vmType == CONTAINER {
+		q.FilesystemTar = tarSource(vmConfig.FilesystemPath)
+	}
+
+	n.queue = append(n.queue, q)
 
 	for _, warning := range warnings {
 		log.Warn("%v", warning)
