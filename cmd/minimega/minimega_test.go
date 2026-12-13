@@ -337,9 +337,10 @@ func TestVMLaunchResponseWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lines := strings.Split(resp.Response, "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], "existing vm `web1`") || !strings.Contains(lines[1], "`web_2`") {
-		t.Errorf("response = %q, want the two warnings", resp.Response)
+	// With queueing, the queue launch compares the names with the VMs in the
+	// namespace. Only the name rule gives a warning here.
+	if strings.Contains(resp.Response, "\n") || !strings.Contains(resp.Response, "`web_2`") {
+		t.Errorf("response = %q, want the warning for web_2 only", resp.Response)
 	}
 
 	resp = &minicli.Response{}
@@ -348,6 +349,34 @@ func TestVMLaunchResponseWarnings(t *testing.T) {
 	}
 	if resp.Response != "" {
 		t.Errorf("response = %q, want none", resp.Response)
+	}
+}
+
+// TestScheduleWarnings checks that, with queueing, the queue launch gives the
+// warning for a queued name that differs from the name of a VM in the
+// namespace only in letter case.
+func TestScheduleWarnings(t *testing.T) {
+	ns := queueTestNamespace(t, []string{"web1"}, nil)
+	ns.QueueVMs = true
+
+	warnings, err := ns.Queue("WEB1", KVM, VMConfig{})
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("Queue with queueing = %q, %v, want no warning", warnings, err)
+	}
+
+	// a dry run makes the same checks and launches no VM
+	warnings, err = ns.scheduleResponse(true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "existing vm `web1`") {
+		t.Errorf("warnings = %q, want one warning for the existing VM web1", warnings)
+	}
+
+	// a warning that the caller has already is not added again
+	again, err := ns.scheduleResponse(true, warnings)
+	if err != nil || len(again) != 1 {
+		t.Errorf("warnings = %q, %v, want the same one warning", again, err)
 	}
 }
 
