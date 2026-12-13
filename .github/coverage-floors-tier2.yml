@@ -1,0 +1,22 @@
+# Coverage floors for go-test-coverage: the daemons (Tier 2, goal 80%).
+# The Live Tests workflow checks them against the tests of these packages and
+# the live coverage of minimega and miniweb, when it builds the image itself.
+# Each floor is just under the coverage of the package. Raise a floor when
+# tests raise the coverage. The floors of the libraries (Tier 1) and the tools
+# (Tier 3) are in coverage-floors.yml.
+threshold:
+  file: 0
+  package: 0
+  total: 0
+override:
+  # Tier 2: daemons (goal 80%)
+  - path: ^cmd/miniccc$
+    threshold: 23
+  - path: ^cmd/minimega$
+    threshold: 56
+  - path: ^cmd/minirouter$
+    threshold: 14
+  - path: ^cmd/miniweb$
+    threshold: 58
+  - path: ^cmd/rond$
+    threshold: 0

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // newTestHasher makes a hasher over base with a short hashDelay, but does not
@@ -58,13 +59,9 @@ func startTestHasher(t *testing.T, h *hasher) {
 		<-done
 	})
 
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		if slices.Contains(h.watcher.WatchList(), h.iom.base) {
-			return
-		}
-	}
-
-	t.Fatal("base directory is not watched")
+	polltest.UntilWithin(t, "the watch of the base directory", 10*time.Second, func() bool {
+		return slices.Contains(h.watcher.WatchList(), h.iom.base)
+	})
 }
 
 // testHasher runs a hasher over base with a short hashDelay.
@@ -103,13 +100,7 @@ func blockHash(h *hasher, path, result string) (started, release chan struct{}) 
 func waitIdle(t *testing.T, h *hasher) {
 	t.Helper()
 
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		if len(h.sem) == 0 {
-			return
-		}
-	}
-
-	t.Fatal("a hash is still running")
+	polltest.UntilWithin(t, "no running hash", 10*time.Second, func() bool { return len(h.sem) == 0 })
 }
 
 func waitChan(t *testing.T, c <-chan struct{}, what string) {
@@ -165,14 +156,15 @@ func waitHash(t *testing.T, iom *IOMeshage, path, want string) {
 	t.Helper()
 
 	var got string
-
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if got = iom.getHash(path); got == want {
-			return
+	defer func() {
+		if t.Failed() {
+			t.Logf("hash of %v = %q, want %q", path, got, want)
 		}
-	}
-
-	t.Fatalf("hash of %v = %q, want %q", path, got, want)
+	}()
+	polltest.UntilWithin(t, fmt.Sprintf("hash %q of %v", want, path), 10*time.Second, func() bool {
+		got = iom.getHash(path)
+		return got == want
+	})
 }
 
 func TestHashFile(t *testing.T) {
@@ -829,15 +821,12 @@ func TestHasherRenameDirWhileHashing(t *testing.T) {
 	waitHash(t, iom, filepath.Join(base, "dir2", "sub", "file"), mustHash(t, []byte("data")))
 
 	// give the rename time to drop the job of the old path
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	polltest.Until(t, "the rename to drop the job of the old path", func() bool {
 		h.mu.Lock()
-		job := h.jobs[path]
-		h.mu.Unlock()
+		defer h.mu.Unlock()
 
-		if job == nil {
-			break
-		}
-	}
+		return h.jobs[path] == nil
+	})
 
 	close(release)
 	waitIdle(t, h)

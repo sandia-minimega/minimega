@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"go.uber.org/goleak"
 )
 
@@ -178,7 +179,7 @@ func TestDialSerialReconnects(t *testing.T) {
 	vm.wantCalls(t, true, false, true, false)
 
 	second.conn.Close()
-	waitFor(t, "the serial connection to close", func() bool {
+	polltest.Until(t, "the serial connection to close", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 

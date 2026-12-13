@@ -9,9 +9,9 @@ import (
 	"net"
 	"sync"
 	"testing"
-	"time"
 
 	. "github.com/sandia-minimega/minimega/v2/internal/minitunnel"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // Closing forwards while other forwards register and clients connect must not
@@ -35,9 +35,7 @@ func TestCloseForwardConcurrent(t *testing.T) {
 	if err := tun.Forward(ports[0], "127.0.0.1", 1); err != nil {
 		t.Fatal(err)
 	}
-	for len(tun.ListForwards()) < 1 {
-		time.Sleep(time.Millisecond)
-	}
+	polltest.Until(t, "the first forward", func() bool { return len(tun.ListForwards()) >= 1 })
 
 	var wg sync.WaitGroup
 	wg.Add(3)

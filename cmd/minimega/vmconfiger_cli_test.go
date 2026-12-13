@@ -5,8 +5,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // Tags with empty or multi-word values must survive the write/recover cycle.
@@ -78,28 +76,13 @@ func TestVMConfigTagsLookupByKey(t *testing.T) {
 	ns := &Namespace{Name: "test-vmconfig-tags-lookup"}
 	addTestNamespace(t, ns)
 
-	run := func(cmd string) *minicli.Response {
-		t.Helper()
-
-		c := minicli.MustCompile(cmd)
-		c.SetNamespace(ns.Name)
-
-		for _, h := range vmconfigerCLIHandlers {
-			for _, p := range h.Patterns {
-				if p != "vm config tags <key> [value]" {
-					continue
-				}
-				ch := make(chan minicli.Responses, 1)
-				h.Call(c, ch)
-				return (<-ch)[0]
-			}
+	runCmdOK(t, ns, "vm config tags foo bar")
+	resps := runCmdOK(t, ns, "vm config tags foo")
+	if len(resps) != 1 || resps[0].Response != "bar" {
+		var got []string
+		for _, r := range resps {
+			got = append(got, r.Response)
 		}
-		t.Fatal("handler not found")
-		return nil
-	}
-
-	run("vm config tags foo bar")
-	if r := run("vm config tags foo"); r.Response != "bar" {
-		t.Errorf("vm config tags foo = %q, want %q", r.Response, "bar")
+		t.Errorf("vm config tags foo: got %q, want %q", got, []string{"bar"})
 	}
 }

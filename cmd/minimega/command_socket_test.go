@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
 
@@ -17,13 +19,17 @@ func statusChanCount() int {
 
 func waitStatusChans(t *testing.T, want int) {
 	t.Helper()
-	for i := 0; i < 100; i++ {
-		if statusChanCount() == want {
-			return
+
+	got := -1
+	defer func() {
+		if t.Failed() {
+			t.Logf("status channels registered = %d, want %d", got, want)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("status channels registered = %d, want %d", statusChanCount(), want)
+	}()
+	polltest.Until(t, fmt.Sprintf("%d status channels", want), func() bool {
+		got = statusChanCount()
+		return got == want
+	})
 }
 
 // socketClient talks to commandSocketHandle over an in-memory connection.
