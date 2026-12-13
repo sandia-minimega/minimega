@@ -180,19 +180,12 @@ func cliFile(c *minicli.Command, respChan chan<- minicli.Responses) {
 // If updatee is provided, it will periodically be sent status update messages
 // about file transfer status.
 func iomHelper(file, updatee string) (string, error) {
-	// remove any weirdness from the filename like '..'
-	file = filepath.Clean(file)
-
-	// IOMeshage assumes relative paths so trim off the f_iomBase path prefix
-	// if it exists.
-	if strings.HasPrefix(file, *f_iomBase) {
-		rel, err := filepath.Rel(*f_iomBase, file)
-		if err != nil {
-			return "", err
-		}
-
-		file = rel
+	file, err := iomRel(file)
+	if err != nil {
+		return "", err
 	}
+
+	seq := iom.Seq()
 
 	if err := iom.Get(file); err != nil {
 		// suppress in-flight error -- we'll just wait as normal
@@ -202,6 +195,10 @@ func iomHelper(file, updatee string) (string, error) {
 	}
 
 	iomWait(file, updatee)
+
+	if err := iom.FailedSince(file, seq); err != nil {
+		return "", err
+	}
 
 	dst := filepath.Join(*f_iomBase, file)
 
@@ -227,6 +224,26 @@ func iomHelper(file, updatee string) (string, error) {
 	}
 
 	return dst, nil
+}
+
+// iomRel returns file relative to f_iomBase, with no leading slash, the form
+// of the transfer names that iomWait matches.
+func iomRel(file string) (string, error) {
+	// remove any weirdness from the filename like '..'
+	file = filepath.Clean(file)
+
+	// IOMeshage assumes relative paths so trim off the f_iomBase path prefix
+	// if it exists.
+	if strings.HasPrefix(file, *f_iomBase) {
+		rel, err := filepath.Rel(*f_iomBase, file)
+		if err != nil {
+			return "", err
+		}
+
+		file = rel
+	}
+
+	return strings.TrimPrefix(file, string(filepath.Separator)), nil
 }
 
 // iomWait polls until the file transfer is completed, optionally periodically
