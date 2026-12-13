@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,9 +104,10 @@ const (
 	DEFAULT_CAPS = CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_FSETID | CAP_FOWNER | CAP_MKNOD | CAP_NET_RAW | CAP_SETGID | CAP_SETUID | CAP_SETFCAP | CAP_SETPCAP | CAP_NET_BIND_SERVICE | CAP_SYS_CHROOT | CAP_KILL | CAP_AUDIT_WRITE | CAP_NET_ADMIN | CAP_DAC_READ_SEARCH | CAP_AUDIT_CONTROL
 )
 
+// capHeader is the kernel's struct __user_cap_header_struct, where pid is 32 bits
 type capHeader struct {
 	version uint32
-	pid     int
+	pid     int32
 }
 
 type capData struct {
@@ -291,6 +293,7 @@ type ContainerVM struct {
 	ContainerConfig // embed
 
 	effectivePath   string
+	overlay         bool // the overlay of the container is mounted
 	ptyUnixListener net.Listener
 	ptyTCPListener  net.Listener
 	netns           string
@@ -308,19 +311,32 @@ var (
 	containerInitLock    sync.Mutex
 	containerInitOnce    bool
 	containerInitSuccess bool
+	containerInitErr     error
 )
 
-func containerInit() error {
+func containerInit() (err error) {
 	containerInitLock.Lock()
 	defer containerInitLock.Unlock()
 
 	if containerInitOnce {
-		return nil
+		return containerInitErr
 	}
 	containerInitOnce = true
 
+	// later launches report why the first one failed
+	defer func() { containerInitErr = err }()
+
 	// create minimega freezer and memory cgroups
 	log.Debug("cgroup init: %v", *f_cgroup)
+
+	if cgroupUnified() {
+		if err := cgroupInitUnified(); err != nil {
+			return err
+		}
+
+		containerInitSuccess = true
+		return nil
+	}
 
 	cgroupFreezer := filepath.Join(*f_cgroup, "freezer", "minimega")
 	cgroupMemory := filepath.Join(*f_cgroup, "memory", "minimega")
@@ -351,14 +367,9 @@ func containerInit() error {
 }
 
 func containerTeardown() {
-	cgroupFreezer := filepath.Join(*f_cgroup, "freezer", "minimega")
-	cgroupMemory := filepath.Join(*f_cgroup, "memory", "minimega")
-	cgroupDevices := filepath.Join(*f_cgroup, "devices", "minimega")
-	cgroupCPU := filepath.Join(*f_cgroup, "cpu", "minimega")
-	cgroups := []string{cgroupFreezer, cgroupMemory, cgroupDevices, cgroupCPU}
-
-	for _, cgroup := range cgroups {
-		if err := os.Remove(cgroup); err != nil {
+	for _, cgroup := range cgroupDirs() {
+		// the nuke command removes the cgroups before the shutdown
+		if err := os.Remove(cgroup); err != nil && !os.IsNotExist(err) {
 			if containerInitSuccess {
 				log.Errorln(err)
 			}
@@ -403,6 +414,9 @@ func containerTeardown() {
 //	10+: source:target volumes, `--` signifies end
 //	11+ :  init program and args (relative to filesystem path)
 func containerShim() {
+	// capabilities are per thread, so init must exec on the thread that drops them
+	runtime.LockOSThread()
+
 	args := flag.Args()
 	if flag.NArg() < 11 { // 11 because init args can be nil
 		os.Exit(1)
@@ -572,14 +586,17 @@ func containerShim() {
 	}
 
 	// in order to synchronize freezing the container before we call init,
-	// we close fd(4) to signal the parent that we're ready to freeze. We
-	// then read fd(5) in order to block for the parent. The parent will
-	// freeze the child and close the other end of fd(5). Upon unfreezing,
-	// the read will fail and we can move on to exec.
+	// we write a byte to fd(4) and close it to signal the parent that we're
+	// ready to freeze. We then read fd(5) in order to block for the parent.
+	// The parent will freeze the child and close the other end of fd(5).
+	// Upon unfreezing, the read will fail and we can move on to exec.
 
 	sync1 := os.NewFile(uintptr(4), "")
 	sync2 := os.NewFile(uintptr(5), "")
 	log.Debug("vm %v waiting for parent to freeze", vmID)
+	if _, err := sync1.Write([]byte{1}); err != nil {
+		log.Fatal("sync: %v", err)
+	}
 	sync1.Close()
 	var buf = make([]byte, 1)
 	sync2.Read(buf)
@@ -840,11 +857,6 @@ func (vm *ContainerConfig) String() string {
 func (vm *ContainerVM) launch() error {
 	log.Info("launching vm: %v", vm.ID)
 
-	err := containerInit()
-	if err != nil || !containerInitSuccess {
-		return vm.setErrorf("cgroups are not initialized, cannot continue: %v", err)
-	}
-
 	// If this is the first time launching the VM, do the final configuration
 	// check, create a directory for it, and setup the FS.
 	if vm.State == VM_BUILDING {
@@ -863,6 +875,15 @@ func (vm *ContainerVM) launch() error {
 		if err := vm.createInstancePathAlias(); err != nil {
 			return vm.setErrorf("createInstancePathAlias: %v", err)
 		}
+	}
+
+	// after the VM has its directory and alias, so that vm flush can remove it
+	err := containerInit()
+	if err != nil || !containerInitSuccess {
+		if vm.Snapshot {
+			vm.overlayUnmount()
+		}
+		return vm.setErrorf("cgroups are not initialized, cannot continue: %v", err)
 	}
 
 	mustWrite(vm.path("name"), vm.Name)
@@ -918,6 +939,8 @@ func (vm *ContainerVM) launch() error {
 		os.Args[0],
 		"-base",
 		*f_base,
+		"-cgroup",
+		cgroupBase(),
 		CONTAINER_MAGIC,
 		vm.instancePath,
 		fmt.Sprintf("%v", vm.ID),
@@ -961,7 +984,7 @@ func (vm *ContainerVM) launch() error {
 	pseudotty, err := pty.Start(cmd)
 	if err != nil {
 		vm.overlayUnmount()
-		return vm.setErrorf("start container: %v", err)
+		return vm.setErrorf("start container: %w", err)
 	}
 
 	vm.Pid = cmd.Process.Pid
@@ -971,8 +994,7 @@ func (vm *ContainerVM) launch() error {
 	childLog.Close()
 	log.LogAll(parentLog, log.DEBUG, "containerShim")
 
-	// console only sets up listeners, so run it inline: teardown below must
-	// see the listeners it creates.
+	// not in a goroutine: a failed launch closes the listeners that this makes
 	vm.console(pseudotty)
 
 	// network creation for containers happens /after/ the container is
@@ -987,53 +1009,17 @@ func (vm *ContainerVM) launch() error {
 		log.Errorln(err)
 	}
 
+	// ready: the shim set up the cgroup of this launch, and not of another minimega
+	var ready bool
 	childSync1.Close()
 	if err == nil {
 		// wait for the freezer notification
-		var buf = make([]byte, 1)
-		parentSync1.Read(buf)
-
-		err = vm.freeze()
-
-		parentSync2.Close()
+		if err = containerShimReady(parentSync1); err == nil {
+			ready = true
+			err = vm.freeze()
+		}
 	} else {
 		parentSync1.Close()
-		parentSync2.Close()
-	}
-
-	cgroupFreezer := vm.cgroup("freezer")
-	cgroupMemory := vm.cgroup("memory")
-	cgroupDevices := vm.cgroup("devices")
-	cgroupCPU := vm.cgroup("cpu")
-	cgroups := []string{cgroupFreezer, cgroupMemory, cgroupDevices, cgroupCPU}
-
-	// teardown releases the listeners, netns, the taps of nics and the cgroups
-	// of this launch. The caller must hold vm.lock.
-	teardown := func(nics []NetConfig) {
-		if vm.ptyUnixListener != nil {
-			vm.ptyUnixListener.Close()
-		}
-		if vm.ptyTCPListener != nil {
-			vm.ptyTCPListener.Close()
-		}
-
-		vm.unlinkNetns()
-
-		for _, net := range nics {
-			br, err := getBridge(net.Bridge)
-			if err != nil {
-				log.Error("get bridge: %v", err)
-			} else {
-				br.DestroyTap(net.Tap)
-			}
-		}
-
-		// clean up the cgroup directory
-		for _, cgroup := range cgroups {
-			if err := os.Remove(cgroup); err != nil {
-				log.Errorln(err)
-			}
-		}
 	}
 
 	if err != nil {
@@ -1041,14 +1027,28 @@ func (vm *ContainerVM) launch() error {
 		// returning, while vm.lock is still held, so that a relaunch or flush
 		// cannot run until the cleanup is done.
 		cmd.Process.Kill()
+		// after the kill: the close lets a shim that is not frozen exec init
+		parentSync2.Close()
 		pseudotty.Close()
-		vm.thaw() // a frozen process cannot exit
+		if ready {
+			vm.thaw() // a frozen process cannot exit
+		}
 		cmd.Wait()
 
-		teardown(vm.Networks[:taps])
+		vm.launchCleanup(vm.Networks[:taps])
+
+		// a cgroup with processes stays: it belongs to another minimega
+		for _, cgroup := range cgroupDirs(strconv.Itoa(vm.ID)) {
+			if err := cgroupRemove(cgroup); err != nil && !os.IsNotExist(err) {
+				log.Debug("keep cgroup %v: %v", cgroup, err)
+			}
+		}
 
 		return vm.setErrorf("%v", err)
 	}
+
+	// the frozen shim execs init when it is thawed
+	parentSync2.Close()
 
 	// Channel to signal when the process has exited
 	errChan := make(chan error)
@@ -1062,6 +1062,9 @@ func (vm *ContainerVM) launch() error {
 
 	go func() {
 		defer vm.cond.Signal()
+
+		cgroupFreezer := vm.cgroup("freezer")
+		cgroups := cgroupDirs(strconv.Itoa(vm.ID))
 
 		select {
 		case err := <-errChan:
@@ -1091,7 +1094,7 @@ func (vm *ContainerVM) launch() error {
 			// wait for the taskset to actually exit (from uninterruptible
 			// sleep state).
 			for {
-				t, err := ioutil.ReadFile(filepath.Join(cgroupFreezer, "tasks"))
+				t, err := ioutil.ReadFile(filepath.Join(cgroupFreezer, "cgroup.procs"))
 				if err != nil {
 					vm.setErrorf("unable to read tasks: %v", err)
 					break
@@ -1111,7 +1114,14 @@ func (vm *ContainerVM) launch() error {
 			}
 		}
 
-		teardown(vm.Networks)
+		vm.launchCleanup(vm.Networks)
+
+		// clean up the cgroup directory
+		for _, cgroup := range cgroups {
+			if err := cgroupRemoveAll(cgroup); err != nil {
+				log.Errorln(err)
+			}
+		}
 
 		if vm.State != VM_ERROR {
 			// Set to QUIT unless we've already been put into the error state
@@ -1134,6 +1144,44 @@ func mkfifos(dir string, n uint64) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// launchCleanup closes the console listeners and removes the network namespace
+// link and the taps of nics, after the container exits or fails to start. The
+// caller must hold vm.lock.
+func (vm *ContainerVM) launchCleanup(nics []NetConfig) {
+	if vm.ptyUnixListener != nil {
+		vm.ptyUnixListener.Close()
+	}
+	if vm.ptyTCPListener != nil {
+		vm.ptyTCPListener.Close()
+	}
+
+	if err := vm.unlinkNetns(); err != nil {
+		log.Error("unlink network namespace: %v", err)
+	}
+
+	for _, net := range nics {
+		br, err := getBridge(net.Bridge)
+		if err != nil {
+			log.Error("get bridge: %v", err)
+		} else {
+			br.DestroyTap(net.Tap)
+		}
+	}
+}
+
+// containerShimReady waits for the container shim to finish its setup, and
+// closes r. The shim writes a byte when it is ready. It exits without one when
+// its setup fails, for example when another process holds the cgroup of the VM.
+func containerShimReady(r io.ReadCloser) error {
+	defer r.Close()
+
+	if _, err := io.ReadFull(r, make([]byte, 1)); err != nil {
+		return fmt.Errorf("container shim exited during setup, the debug log has the reason: %v", err)
+	}
+
 	return nil
 }
 
@@ -1273,20 +1321,56 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 	return nil
 }
 
+// containerNetnsDir holds the links to the network namespaces of containers,
+// where the ip command finds them. Tests replace it.
+var containerNetnsDir = "/var/run/netns"
+
+// symlinkNetns links the network namespace of the container into
+// containerNetnsDir. It replaces a link that has no target, which a container
+// that exited without cleanup leaves. It keeps a link with a target, which is
+// the namespace of a container that still runs, and returns an error.
 func (vm *ContainerVM) symlinkNetns() error {
-	err := os.MkdirAll("/var/run/netns", 0755)
+	err := os.MkdirAll(containerNetnsDir, 0755)
 	if err != nil {
 		return err
 	}
+
+	name := fmt.Sprintf("meganet_%v", vm.ID)
 	src := fmt.Sprintf("/proc/%v/ns/net", vm.Pid)
-	dst := fmt.Sprintf("/var/run/netns/meganet_%v", vm.ID)
-	vm.netns = fmt.Sprintf("meganet_%v", vm.ID)
-	return os.Symlink(src, dst)
+	dst := filepath.Join(containerNetnsDir, name)
+
+	if _, err := os.Lstat(dst); err == nil {
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			return fmt.Errorf("%v is the network namespace of a container with VM ID %v of another minimega, or of one that crashed, the nuke command removes it", dst, vm.ID)
+		}
+
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+	}
+
+	if err := os.Symlink(src, dst); err != nil {
+		return err
+	}
+	vm.netns = name
+
+	return nil
 }
 
+// unlinkNetns removes the link that symlinkNetns made, if any. It keeps the
+// name of a link that it cannot remove.
 func (vm *ContainerVM) unlinkNetns() error {
-	dst := fmt.Sprintf("/var/run/netns/%v", vm.netns)
-	return os.Remove(dst)
+	if vm.netns == "" {
+		return nil
+	}
+
+	dst := filepath.Join(containerNetnsDir, vm.netns)
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	vm.netns = ""
+
+	return nil
 }
 
 // create an overlay mount (linux 3.18 or greater) if snapshot mode is
@@ -1324,13 +1408,20 @@ func (vm *ContainerVM) overlayMount() error {
 		log.Error("overlay mount: %v %v", err, out)
 		return err
 	}
+	vm.overlay = true
 	return nil
 }
 
 func (vm *ContainerVM) overlayUnmount() error {
+	// a container without snapshot, or whose launch failed early, has no overlay
+	if !vm.overlay {
+		return nil
+	}
+
 	for i := 0; i < UnmountRetries; i++ {
 		err := syscall.Unmount(vm.effectivePath, 0)
 		if err == nil {
+			vm.overlay = false
 			return nil
 		}
 
@@ -1404,8 +1495,7 @@ func (vm *ContainerVM) console(pseudotty *os.File) {
 }
 
 func (vm *ContainerVM) freeze() error {
-	freezer := filepath.Join(vm.cgroup("freezer"), "freezer.state")
-	if err := ioutil.WriteFile(freezer, []byte("FROZEN"), 0644); err != nil {
+	if err := cgroupFreeze(strconv.Itoa(vm.ID), true); err != nil {
 		return fmt.Errorf("freezer: %v", err)
 	}
 
@@ -1413,8 +1503,7 @@ func (vm *ContainerVM) freeze() error {
 }
 
 func (vm *ContainerVM) thaw() error {
-	freezer := filepath.Join(vm.cgroup("freezer"), "freezer.state")
-	if err := ioutil.WriteFile(freezer, []byte("THAWED"), 0644); err != nil {
+	if err := cgroupFreeze(strconv.Itoa(vm.ID), false); err != nil {
 		return fmt.Errorf("freezer: %v", err)
 	}
 
@@ -1422,7 +1511,7 @@ func (vm *ContainerVM) thaw() error {
 }
 
 func (vm *ContainerVM) cgroup(s string) string {
-	return filepath.Join(*f_cgroup, s, "minimega", strconv.Itoa(vm.ID))
+	return cgroupDir(s, strconv.Itoa(vm.ID))
 }
 
 func (vm *ContainerVM) ProcStats() (map[int]*ProcStats, error) {
@@ -1463,7 +1552,8 @@ func (vm *ContainerVM) WriteConfig(w io.Writer) error {
 func containerSetCapabilities() error {
 	c := new(cap)
 	c.header.version = CAPV3
-	c.header.pid = os.Getpid()
+	// pid 0 is the calling thread, which containerShim keeps until exec
+	c.header.pid = 0
 
 	caps := DEFAULT_CAPS
 
@@ -1548,6 +1638,10 @@ func containerChroot(fsPath string) error {
 }
 
 func containerPopulateCgroups(vmID, vcpus, memory int) error {
+	if cgroupUnified() {
+		return cgroupPopulateUnified(vmID, vcpus, memory)
+	}
+
 	cgroupFreezer := filepath.Join(*f_cgroup, "freezer", "minimega", strconv.Itoa(vmID))
 	cgroupMemory := filepath.Join(*f_cgroup, "memory", "minimega", strconv.Itoa(vmID))
 	cgroupDevices := filepath.Join(*f_cgroup, "devices", "minimega", strconv.Itoa(vmID))
@@ -1764,15 +1858,12 @@ func containerMountVolumes(fsPath string, volumes []string) error {
 
 // aggressively cleanup container cruff, called by the nuke api
 func containerNuke() {
+	if cgroupUnified() {
+		cgroupNukeRoot()
+	}
+
 	// walk minimega cgroups for tasks, killing each one
-	cgroupFreezer := filepath.Join(*f_cgroup, "freezer", "minimega")
-	cgroupMemory := filepath.Join(*f_cgroup, "memory", "minimega")
-	cgroupDevices := filepath.Join(*f_cgroup, "devices", "minimega")
-	cgroupCPU := filepath.Join(*f_cgroup, "cpu", "minimega")
-
-	cgroups := []string{cgroupFreezer, cgroupMemory, cgroupDevices, cgroupCPU}
-
-	for _, cgroup := range cgroups {
+	for _, cgroup := range cgroupDirs() {
 		if _, err := os.Stat(cgroup); err == nil {
 			err := filepath.Walk(cgroup, containerNukeWalker)
 			if err != nil {
@@ -1828,7 +1919,7 @@ func containerNukeWalker(path string, info os.FileInfo, err error) error {
 	log.Debug("walking file: %v", path)
 
 	switch info.Name() {
-	case "tasks":
+	case "cgroup.procs":
 		d, err := ioutil.ReadFile(path)
 		if err != nil {
 			return nil
@@ -1842,8 +1933,7 @@ func containerNukeWalker(path string, info os.FileInfo, err error) error {
 			pathFields := strings.Split(path, string(os.PathSeparator))
 			vmID := pathFields[len(pathFields)-2]
 
-			freezer := filepath.Join(*f_cgroup, "freezer", "minimega", vmID, "freezer.state")
-			if err := ioutil.WriteFile(freezer, []byte("THAWED"), 0644); err != nil {
+			if err := cgroupFreeze(vmID, false); err != nil {
 				log.Debugln(err)
 			}
 
@@ -1863,45 +1953,8 @@ func containerNukeWalker(path string, info os.FileInfo, err error) error {
 
 // remove state across cgroup mounts
 func containerCleanCgroupDirs() {
-	paths := []string{
-		filepath.Join(*f_cgroup, "freezer", "minimega"),
-		filepath.Join(*f_cgroup, "memory", "minimega"),
-		filepath.Join(*f_cgroup, "devices", "minimega"),
-		filepath.Join(*f_cgroup, "cpu", "minimega"),
-	}
-	for _, d := range paths {
-		_, err := os.Stat(d)
-		if err != nil {
-			continue
-		}
-
-		err = filepath.Walk(d, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil
-			}
-
-			if path == d {
-				return nil
-			}
-
-			log.Debug("walking file: %v", path)
-
-			if info.IsDir() {
-				err = os.Remove(path)
-				if err != nil {
-					log.Errorln(err)
-					return err
-				}
-			}
-
-			return nil
-		})
-		if err != nil {
-			continue
-		}
-
-		err = os.Remove(d)
-		if err != nil {
+	for _, d := range cgroupDirs() {
+		if err := cgroupRemoveAll(d); err != nil && !os.IsNotExist(err) {
 			log.Errorln(err)
 		}
 	}
