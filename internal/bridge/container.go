@@ -19,7 +19,7 @@ func (b *Bridge) CreateContainerTap(tap, ns, mac string, vlan, index int) (strin
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	log.Info("creating veth tap on bridge %v: %v %v %v %v %v", b.Name, tap, ns, mac, vlan, index)
+	log.With("bridge", b.Name, "tap", tap).Debug("creating veth tap: %v %v %v %v", ns, mac, vlan, index)
 
 	// reap taps before creating to avoid someone killing/restarting a vm
 	// faster than the periodic tap reaper

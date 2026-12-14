@@ -318,6 +318,17 @@ func (vm *BaseVM) GetNamespace() string {
 	return vm.Namespace
 }
 
+// logger returns a logger that adds the vm and ns fields to every line. It
+// builds a new logger on each call, so it needs no lock.
+func (vm *BaseVM) logger() *log.Logger {
+	return log.With("vm", vm.Name, "ns", vm.Namespace, "id", vm.ID)
+}
+
+// vmLog returns a logger that adds the vm and ns fields of v.
+func vmLog(v VM) *log.Logger {
+	return log.With("vm", v.GetName(), "ns", v.GetNamespace(), "id", v.GetID())
+}
+
 func (vm *BaseVM) GetNetwork(i int) (NetConfig, error) {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -392,7 +403,7 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 		if bond.VLAN < 0 {
 			bond.VLAN = cfg.VLAN
 		} else if cfg.VLAN != bond.VLAN {
-			log.Warn("interface %d on vm %s is not on VLAN %d -- still defaulting to %d for bond", idx, vm.Name, bond.VLAN, bond.VLAN)
+			vm.logger().Warn("interface %d is not on VLAN %d -- still defaulting to %d for bond", idx, bond.VLAN, bond.VLAN)
 		}
 
 		bond.QinQ = bond.QinQ || cfg.QinQ
@@ -644,12 +655,12 @@ func (vm *BaseVM) ClearAllQos() error {
 	for _, nc := range vm.Networks {
 		b, err := getBridge(nc.Bridge)
 		if err != nil {
-			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
+			vm.logger().Error("failed to get bridge %s", nc.Bridge)
 			return err
 		}
 		err = b.RemoveQos(nc.Tap)
 		if err != nil {
-			log.Error("failed to remove qos from vm %s", vm.GetName())
+			vm.logger().Error("failed to remove qos")
 			return err
 		}
 	}
@@ -681,7 +692,7 @@ func (vm *BaseVM) GetQos() [][]bridge.QosOption {
 	for _, nc := range vm.Networks {
 		b, err := getBridge(nc.Bridge)
 		if err != nil {
-			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
+			vm.logger().Error("failed to get bridge %s", nc.Bridge)
 			continue
 		}
 
@@ -736,7 +747,7 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 		bridge = DefaultBridge
 	}
 
-	log.Info("moving network connection: %v %v %v:%v -> %v:%v", vm.ID, pos, nic.Bridge, nic.VLAN, bridge, vlan)
+	vm.logger().Info("moving network connection: %v %v:%v -> %v:%v", pos, nic.Bridge, nic.VLAN, bridge, vlan)
 
 	// Do this before disconnecting from the old bridge in case the new one was
 	// mistyped or invalid.
@@ -801,7 +812,7 @@ func (vm *BaseVM) networkDisconnect(pos int) error {
 		return nil
 	}
 
-	log.Debug("disconnect network connection: %v %v %v", vm.ID, pos, nic)
+	vm.logger().Debug("disconnect network connection: %v %v", pos, nic)
 
 	br, err := getBridge(nic.Bridge)
 	if err != nil {
@@ -927,7 +938,7 @@ func (vm *BaseVM) Info(field string) (string, error) {
 // setState updates the vm state, and write the state to file. Assumes that the
 // caller has locked the vm.
 func (vm *BaseVM) setState(s VMState) {
-	log.Debug("updating vm %v state: %v -> %v", vm.ID, vm.State, s)
+	vm.logger().Debug("updating state: %v -> %v", vm.State, s)
 	vm.State = s
 
 	mustWrite(vm.path("state"), s.String())
@@ -940,7 +951,7 @@ func (vm *BaseVM) setErrorf(format string, arg ...interface{}) error {
 	// create the error
 	err := fmt.Errorf(format, arg...)
 
-	log.Error("vm %v: %v", vm.ID, err)
+	vm.logger().Error("%v", err)
 	vm.Tags["error"] = err.Error()
 	vm.setState(VM_ERROR)
 
@@ -986,7 +997,7 @@ func (vm *BaseVM) conflicts(vm2 *BaseVM) error {
 	}
 
 	if vmNameKey(vm.Name) == vmNameKey(vm2.Name) {
-		log.Warn("%v", caseConflictWarning(fmt.Sprintf("vm name %s conflicts with %s", vm2.Name, vm.Name)))
+		vm.logger().Warn("%v", caseConflictWarning(fmt.Sprintf("vm name %s conflicts with %s", vm2.Name, vm.Name)))
 	}
 
 	if vm.UUID == vm2.UUID {
@@ -997,7 +1008,7 @@ func (vm *BaseVM) conflicts(vm2 *BaseVM) error {
 	for _, n := range vm.Networks {
 		for _, n2 := range vm2.Networks {
 			if n.MAC == n2.MAC && n.VLAN == n2.VLAN {
-				log.Warn("duplicate MAC/VLAN: %v/%v for %v and %v", n.MAC, n.VLAN, vm.ID, vm2.ID)
+				vm.logger().Warn("duplicate MAC/VLAN: %v/%v for %v and %v", n.MAC, n.VLAN, vm.ID, vm2.ID)
 			}
 		}
 	}

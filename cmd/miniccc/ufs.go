@@ -37,7 +37,7 @@ func ufsMessage(m *ron.Message) {
 		}
 
 		if rootFS.Server == nil {
-			log.Info("init rootFS")
+			log.Debug("init rootFS")
 			root := "/"
 			if runtime.GOOS == "windows" {
 				// TODO: what if there is more that one volume?
@@ -57,7 +57,7 @@ func ufsMessage(m *ron.Message) {
 			}
 			rootFS.Server = ps
 
-			log.Info("init'd rootFS")
+			log.Debug("init'd rootFS")
 		}
 
 		rootFS.running = true
@@ -66,7 +66,7 @@ func ufsMessage(m *ron.Message) {
 
 		go ron.Trunk(rootFS.remote, client.UUID, ufsSendMessage)
 
-		log.Info("accepting tunneled connection")
+		log.Debug("accepting tunneled connection")
 
 		if err := rootFS.Accept(rootFS.local); err != nil {
 			log.Error("ufs error: %v", err)

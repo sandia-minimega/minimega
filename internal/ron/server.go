@@ -252,7 +252,7 @@ func removeDirIfEmpty(dir string) error {
 // connections in a goroutine. Returns an error if the server is already
 // listening on that port or if there was another error.
 func (s *Server) Listen(port int) error {
-	log.Info("listening on :%v", port)
+	log.Debug("listening on :%v", port)
 
 	s.listenersLock.Lock()
 	defer s.listenersLock.Unlock()
@@ -279,7 +279,7 @@ func (s *Server) Listen(port int) error {
 // socket, and accepts connections in a goroutine. Returns an error if the
 // server is already listening on that path or if there was another error.
 func (s *Server) ListenUnix(path string) error {
-	log.Info("listening on `%v`", path)
+	log.Debug("listening on `%v`", path)
 
 	s.listenersLock.Lock()
 	defer s.listenersLock.Unlock()
@@ -308,7 +308,7 @@ func (s *Server) ListenUnix(path string) error {
 // client connects and then disconnects.
 func (s *Server) DialSerial(path, uuid string) error {
 	dial := func(path string) (net.Conn, error) {
-		log.Info("dial serial: %v", path)
+		log.With("uuid", uuid).Debug("dial serial: %v", path)
 
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
@@ -381,14 +381,14 @@ func (s *Server) DialSerial(path, uuid string) error {
 
 // CloseUnix closes a unix domain socket created via ListenUnix.
 func (s *Server) CloseUnix(path string) error {
-	log.Info("close UNIX: %v", path)
+	log.Debug("close UNIX: %v", path)
 
 	s.listenersLock.Lock()
 	defer s.listenersLock.Unlock()
 
 	l, ok := s.listeners[path]
 	if !ok {
-		log.Info("tried to close unknown path: %v", path)
+		log.Debug("tried to close unknown path: %v", path)
 		return nil
 	}
 
@@ -861,7 +861,7 @@ func (s *Server) serve(addr string, ln net.Listener) {
 		if s.listeners[addr] == ln {
 			delete(s.listeners, addr)
 		}
-		log.Info("closed listener: %v", addr)
+		log.Debug("closed listener: %v", addr)
 	}()
 
 	for {
@@ -990,7 +990,6 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 					t.Stop()
 					return
 				case <-t.C:
-					log.Debug("sending HEARTBEAT to client %s", m.Client.UUID)
 					m := Message{Type: MESSAGE_HEARTBEAT, Version: "v1"}
 					c.sendMessage(&m) // a loss of connection is detected elsewhere.
 				}
@@ -1043,7 +1042,7 @@ func bindClientUUID(m *Message, expectedUUID string) error {
 
 	m.Client.UUID = expectedUUID
 	m.UUID = expectedUUID
-	log.Info("bound serial client to VM UUID %s", expectedUUID)
+	log.With("uuid", expectedUUID).Debug("bound serial client to VM")
 	return nil
 }
 
@@ -1086,7 +1085,7 @@ func (s *Server) clientHandler(c *client) {
 
 		var m Message
 		if err = c.dec.Decode(&m); err == nil {
-			log.Debug("new message: %v", m.Type)
+			log.With("uuid", c.UUID).Debug("new message: %v", m.Type)
 
 			// unmangle the client uuid if necessary
 			if c.mangled {
@@ -1262,7 +1261,7 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 					return nil, err
 				}
 
-				log.Info("send %v, rel: %v", v, v2)
+				log.Debug("send %v, rel: %v", v, v2)
 
 				send[i] = v2
 			}
@@ -1354,7 +1353,7 @@ func (s *Server) route(m *Message) {
 
 		c, ok := s.clients[uuid]
 		if !ok {
-			log.Error("no such client %v", uuid)
+			log.With("uuid", uuid).Error("no such client")
 			return
 		}
 
@@ -1372,7 +1371,7 @@ func (s *Server) route(m *Message) {
 
 				if !s.loadVMTags(uuid, c, filters) {
 					// odd, someone must have unregistered the client...
-					log.Error("unregistered client %v", uuid)
+					log.With("uuid", uuid).Error("unregistered client")
 					return
 				}
 			}
@@ -1404,7 +1403,7 @@ func (s *Server) route(m *Message) {
 					}
 				}
 
-				log.Info("holding %v commands for %v during its update", len(m2.Commands), uuid)
+				log.With("uuid", uuid).Info("holding %v commands during its update", len(m2.Commands))
 				return
 			}
 
@@ -1417,7 +1416,7 @@ func (s *Server) route(m *Message) {
 			if strings.Contains(err.Error(), "broken pipe") {
 				log.Debug("client disconnected: %v", uuid)
 			} else {
-				log.Info("unable to send message to %v: %v", uuid, err)
+				log.With("uuid", uuid).Info("unable to send message: %v", err)
 			}
 		} else if m.Type == MESSAGE_COMMAND {
 			issuedLock.Lock()

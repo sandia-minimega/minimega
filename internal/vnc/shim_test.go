@@ -341,7 +341,7 @@ func TestProxyHandshake(t *testing.T) {
 				if len(warnings) != 0 {
 					t.Fatalf("got warnings: %q", warnings)
 				}
-				if len(logs.lines("INFO", name, "connected, RFB")) != 1 {
+				if len(logs.lines("DEBUG", name, "connected, RFB")) != 1 {
 					t.Fatalf("no connect log line")
 				}
 			} else {

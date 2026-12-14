@@ -109,12 +109,16 @@ func (q *Conn) read() (map[string]interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	log.Debug("qmp read: %#v", v)
+	if log.WillLog(log.DEBUG) {
+		log.Debug("qmp read: %#v", v)
+	}
 	return v, nil
 }
 
 func (q *Conn) write(v map[string]interface{}) error {
-	log.Debug("qmp write: %#v", v)
+	if log.WillLog(log.DEBUG) {
+		log.Debug("qmp write: %#v", v)
+	}
 	if !q.ready {
 		return ERR_READY
 	}

@@ -55,6 +55,7 @@ func main() {
 		os.Exit(0)
 	}
 
+	log.SetServiceVersion(version.Version)
 	log.Init()
 
 	// init client

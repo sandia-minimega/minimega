@@ -7,6 +7,7 @@ package minilog
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 )
 
 type Level int
@@ -59,4 +60,53 @@ func (l Level) String() string {
 	}
 
 	return fmt.Sprintf("Level(%d)", l)
+}
+
+// levelName is the upper case name used in text lines, the "level" key of
+// the JSON file and the OTel severityText. Unknown levels act as FATAL, as
+// the old text prologue did.
+func levelName(l Level) string {
+	switch l {
+	case DEBUG:
+		return "DEBUG"
+	case INFO:
+		return "INFO"
+	case WARN:
+		return "WARN"
+	case ERROR:
+		return "ERROR"
+	}
+	return "FATAL"
+}
+
+// slogLevel maps a minilog level to the slog numbers. FATAL has no slog
+// name: the JSON sink renames it, so "ERROR+4" never shows up.
+func slogLevel(l Level) slog.Level {
+	switch l {
+	case DEBUG:
+		return slog.LevelDebug
+	case INFO:
+		return slog.LevelInfo
+	case WARN:
+		return slog.LevelWarn
+	case ERROR:
+		return slog.LevelError
+	}
+	return slog.LevelError + 4
+}
+
+// otelSeverity gives the OTel SeverityNumber: the lowest number of the
+// DEBUG, INFO, WARN, ERROR and FATAL ranges.
+func otelSeverity(l Level) int {
+	switch l {
+	case DEBUG:
+		return 5
+	case INFO:
+		return 9
+	case WARN:
+		return 13
+	case ERROR:
+		return 17
+	}
+	return 21
 }

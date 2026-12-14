@@ -366,7 +366,7 @@ func cliLogClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 	}
 
-	return nil
+	return clearStructuredLogging(c.BoolArgs)
 }
 
 // stopFileLogger gets rid of the previous file logger

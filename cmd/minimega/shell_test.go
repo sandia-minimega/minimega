@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 func resetBackground() {
@@ -70,4 +73,20 @@ func TestBackgroundClearRace(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// Process output must reach a logger that only takes INFO, as the
+// background help text promises.
+func TestBackgroundWriterLogsAtInfo(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetDedup(0)
+	log.AddLogger("bgwriter", &buf, log.INFO, false)
+	t.Cleanup(func() { log.DelLogger("bgwriter"); log.SetDedup(log.DedupFlag) })
+
+	(&BackgroundWriter{ProcessID: 7}).Write([]byte("hello"))
+	log.Flush()
+
+	if !strings.Contains(buf.String(), "Background process 7: hello") {
+		t.Fatalf("INFO logger missed process output: %q", buf.String())
+	}
 }

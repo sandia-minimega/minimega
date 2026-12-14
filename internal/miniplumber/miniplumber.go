@@ -1016,9 +1016,9 @@ func (p *Pipe) Mode() string {
 	case MODE_RND:
 		return "random"
 	default:
-		log.Fatal("unknown mode: %v", p.mode)
+		log.Error("unknown mode: %v", p.mode)
+		return "unknown"
 	}
-	return ""
 }
 
 func (p *Pipe) NumReaders() int {

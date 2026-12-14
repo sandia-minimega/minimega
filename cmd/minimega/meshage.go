@@ -115,20 +115,9 @@ func meshageMux() {
 		case meshageLogMessage:
 			msg := m.Body.(meshageLogMessage)
 
-			// The mesh logger will never send debug logs, so don't take them into
-			// account here.
-
-			switch msg.Level {
-			case log.INFO:
-				log.Info("[node: %s] %s", msg.From, msg.Log)
-			case log.WARN:
-				log.Warn("[node: %s] %s", msg.From, msg.Log)
-			case log.ERROR:
-				log.Error("[node: %s] %s", msg.From, msg.Log)
-			case log.FATAL:
-				// don't let a fatal log on another node kill this node
-				log.Error("[node: %s] %s", msg.From, msg.Log)
-			}
+			// log.Forwarded drops DEBUG and invalid levels, and logs FATAL as
+			// ERROR so a fatal log on another node does not kill this node.
+			log.Forwarded(msg.Level, msg.From, msg.Log)
 		case meshageStatusMessage:
 			// defined in status.go
 			msg := m.Body.(meshageStatusMessage)

@@ -22,7 +22,7 @@ func (b *Bridge) CreateTap(tap, mac string, vlan int) (string, error) {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	log.Info("creating tap on bridge %v: %v %v", b.Name, mac, vlan)
+	log.With("bridge", b.Name).Debug("creating tap: %v %v", mac, vlan)
 
 	// reap taps before creating to avoid someone killing/restarting a vm
 	// faster than the periodic tap reaper
@@ -74,7 +74,7 @@ func (b *Bridge) CreateHostTap(tap string, lan int) (string, error) {
 }
 
 func (b *Bridge) createHostTap(tap string, lan int) error {
-	log.Info("creating host tap on bridge: %v %v", b.Name, tap)
+	log.With("bridge", b.Name, "tap", tap).Debug("creating host tap")
 
 	// reap taps before creating to avoid someone killing/restarting a vm
 	// faster than the periodic tap reaper
@@ -126,7 +126,7 @@ func (b *Bridge) AddTap(tap, mac string, lan int, host bool) error {
 }
 
 func (b *Bridge) addTap(tap, mac string, lan int, host bool) error {
-	log.Info("adding tap on bridge: %v %v %v %v %v", b.Name, tap, mac, lan, host)
+	log.With("bridge", b.Name, "tap", tap).Debug("adding tap: %v %v %v", mac, lan, host)
 
 	// reap taps before adding to avoid someone killing/restarting a vm faster
 	// than the periodic tap reaper
@@ -140,7 +140,7 @@ func (b *Bridge) addTap(tap, mac string, lan int, host bool) error {
 	if err == errAlreadyExists {
 		// Special case -- tap is already on bridge... try to remove it first
 		// and then add it again.
-		log.Info("tap %v is already on bridge, adding again", tap)
+		log.With("tap", tap).Debug("tap is already on bridge, adding again")
 		if err = ovsDelPort(b.Name, tap); err == nil {
 			err = ovsAddPort(b.Name, tap, lan, host)
 		}
@@ -197,7 +197,7 @@ func (b *Bridge) DestroyTap(tap string) error {
 // from the bridge, destroy the underlying device, and remove the tap from the
 // list of taps on the bridge.
 func (b *Bridge) destroyTap(t string) error {
-	log.Info("destroying tap on bridge: %v %v", b.Name, t)
+	log.With("bridge", b.Name, "tap", t).Debug("destroying tap")
 
 	tap, ok := b.taps[t]
 	if !ok {
@@ -237,7 +237,7 @@ func (b *Bridge) RemoveTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	log.Info("removing tap from bridge: %v %v", b.Name, tap)
+	log.With("bridge", b.Name, "tap", tap).Debug("removing tap from bridge")
 
 	t, ok := b.taps[tap]
 	if !ok {

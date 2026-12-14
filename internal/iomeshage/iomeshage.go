@@ -176,7 +176,7 @@ func (iom *IOMeshage) Info(file string) []string {
 	}
 	recipients, err := iom.node.Broadcast(m)
 	if err != nil {
-		log.Errorln(err)
+		log.With("file", file).Error("sending info request: %v", err)
 		return nil
 	}
 	if log.WillLog(log.DEBUG) {
@@ -269,11 +269,11 @@ func (iom *IOMeshage) Get(file string) error {
 			}
 
 			if use == nil {
-				log.Info("local file %s has the correct hash", v.Filename)
+				log.With("file", v.Filename).Debug("local file has the correct hash")
 				continue
 			}
 
-			log.Info("found file on node %v with %v parts", use.From, use.Part)
+			log.With("file", v.Filename).Debug("found file on node %v with %v parts", use.From, use.Part)
 
 			// create a transfer object
 			tdir, err := ioutil.TempDir(iom.base, "transfer_")
@@ -465,7 +465,7 @@ Outer:
 		iom.transferLock.RUnlock()
 	}
 
-	log.Info("got all parts for %v", msg.Filename)
+	log.With("file", msg.Filename).Info("got all parts")
 
 	// copy the parts into the whole file
 	iom.transferLock.RLock()
@@ -474,7 +474,8 @@ Outer:
 
 	tfile, err := ioutil.TempFile(t.Dir, "cat_")
 	if err != nil {
-		log.Errorln(err)
+		log.With("file", msg.Filename).Error("creating temp file: %v", err)
+		return
 	}
 
 	for i = 0; i < msg.Part; i++ {
@@ -482,7 +483,7 @@ Outer:
 
 		fpart, err := os.Open(fname)
 		if err != nil {
-			log.Errorln(err)
+			log.With("file", msg.Filename).Error("opening part: %v", err)
 			tfile.Close()
 			return
 		}
@@ -498,7 +499,7 @@ Outer:
 	fullPath := filepath.Join(iom.base, msg.Filename)
 
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
-		log.Errorln(err)
+		log.With("file", msg.Filename).Error("creating directory: %v", err)
 		return
 	}
 
@@ -510,7 +511,7 @@ Outer:
 	log.Debug("changing permissions: %v %v", fullPath, msg.Perm)
 
 	if err := os.Chmod(fullPath, msg.Perm); err != nil {
-		log.Errorln(err)
+		log.With("file", msg.Filename).Error("changing permissions: %v", err)
 	}
 }
 
@@ -520,7 +521,7 @@ func (iom *IOMeshage) destroyTempTransfer(filename string) {
 	t, ok := iom.transfers[filename]
 	iom.transferLock.RUnlock()
 	if !ok {
-		log.Errorln("could not access transfer object!")
+		log.With("file", filename).Error("could not access transfer object!")
 		return
 	}
 
@@ -528,7 +529,7 @@ func (iom *IOMeshage) destroyTempTransfer(filename string) {
 	defer iom.drainLock.Unlock()
 	err := os.RemoveAll(t.Dir)
 	if err != nil {
-		log.Errorln(err)
+		log.With("file", filename).Error("removing transfer directory: %v", err)
 	}
 	iom.transferLock.Lock()
 	delete(iom.transfers, filename)
@@ -680,7 +681,7 @@ func (iom *IOMeshage) MITM(m *Message) {
 			outfile := fmt.Sprintf("%v/%v.part_%v", f.Dir, filepath.Base(f.Filename), m.Part)
 			err := ioutil.WriteFile(outfile, m.Data, 0664)
 			if err != nil {
-				log.Errorln(err)
+				log.With("file", f.Filename).Error("writing snooped part %v: %v", m.Part, err)
 				return
 			}
 			f.Parts[m.Part] = true

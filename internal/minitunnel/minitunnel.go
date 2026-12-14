@@ -161,7 +161,10 @@ func (t *Tunnel) Forward(source int, host string, dest int) error {
 func (t *Tunnel) Reverse(source int, host string, dest int) error {
 	// create a temporary TID registration in order to get an ACK back
 	TID := rand.Int()
-	in := t.chans.add(TID)
+	in, err := t.chans.add(TID)
+	if err != nil {
+		return err
+	}
 	defer t.chans.remove(TID)
 
 	// send a message to invoke Forward() on the remote side
@@ -223,7 +226,11 @@ func (t *Tunnel) forward(ln net.Listener, source int, host string, dest int) {
 
 func (t *Tunnel) createTunnel(conn net.Conn, host string, dest int) {
 	TID := rand.Int()
-	in := t.chans.add(TID)
+	in, err := t.chans.add(TID)
+	if err != nil {
+		conn.Close()
+		return
+	}
 
 	log.Debug("create tunnel for %v:%v: %v", host, dest, TID)
 

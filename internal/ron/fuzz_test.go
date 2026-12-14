@@ -234,3 +234,16 @@ func FuzzUnmangleRoundTrip(f *testing.F) {
 		}
 	})
 }
+
+// A bad uuid must log an error and return "", not exit the process.
+func TestUnmangleBadUUID(t *testing.T) {
+	dump := captureWarnings(t)
+	for _, in := range []string{"", "not-a-uuid"} {
+		if got := unmangle(in); got != "" {
+			t.Errorf("unmangle(%q) = %q, want empty", in, got)
+		}
+	}
+	if n := len(dump()); n != 2 {
+		t.Errorf("got %d error lines, want 2", n)
+	}
+}

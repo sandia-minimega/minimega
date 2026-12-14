@@ -288,7 +288,7 @@ func (kb *kbRecorder) Record(msg ClientMessage) {
 	case *ExtendedPointerEvent:
 		e = &kbPointerEvent{Mask: msg.Mask(), XPosition: msg.XPosition, YPosition: msg.YPosition}
 	default:
-		log.Info("unexpected client-to-server message: %#v", msg)
+		log.Debug("unexpected client-to-server message: %#v", msg)
 		return
 	}
 

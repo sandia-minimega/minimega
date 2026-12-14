@@ -154,6 +154,7 @@ func main() {
 		}
 	}
 
+	log.SetServiceVersion(version.Version)
 	log.Init()
 	logLevel = log.LevelFlag
 
@@ -453,4 +454,7 @@ func teardown() {
 		pprof.StopCPUProfile()
 		cpuProfileOut.Close()
 	}
+
+	// print pending "repeated N more times" lines before we exit
+	log.Flush()
 }

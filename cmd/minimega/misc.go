@@ -79,18 +79,20 @@ func (errs errSlice) String() string {
 
 func (m *loggingMutex) Lock() {
 	_, file, line, _ := runtime.Caller(1)
+	l := log.With("component", "lock")
 
-	log.Info("locking: %v:%v", file, line)
+	l.Debug("locking: %v:%v", file, line)
 	m.Mutex.Lock()
-	log.Info("locked: %v:%v", file, line)
+	l.Debug("locked: %v:%v", file, line)
 }
 
 func (m *loggingMutex) Unlock() {
 	_, file, line, _ := runtime.Caller(1)
+	l := log.With("component", "lock")
 
-	log.Info("unlocking: %v:%v", file, line)
+	l.Debug("unlocking: %v:%v", file, line)
 	m.Mutex.Unlock()
-	log.Info("unlocked: %v:%v", file, line)
+	l.Debug("unlocked: %v:%v", file, line)
 }
 
 // unreachable returns an error when we reach a condition that should be
@@ -306,7 +308,8 @@ func hasWildcard(v map[string]bool) bool {
 }
 
 // mustWrite writes data to the provided file. If there is an error, calls
-// log.Fatal to kill minimega.
+// log.Fatal to kill minimega. Callers are runtime VM paths, so a write error
+// here ends minimega. A follow-up should return the error instead.
 func mustWrite(fpath, data string) {
 	log.Debug("writing to %v", fpath)
 

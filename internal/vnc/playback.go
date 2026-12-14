@@ -367,7 +367,7 @@ func (p *playback) playFile(f *os.File) error {
 
 		// Ignore comments
 		if strings.HasPrefix(s[0], "#") {
-			log.Info("playback: %s", scanner.Text())
+			log.Debug("playback: %s", scanner.Text())
 			continue
 		}
 
@@ -521,7 +521,7 @@ func (p *playback) runWaitForIt(e *WaitForItEvent) error {
 // within the timeout, returns a PointerEvent to click on the center of the
 // template image.
 func (p *playback) waitForIt(e *WaitForItEvent) (*PointerEvent, error) {
-	log.Info("playback %v, wait for %v, timeout = %v", p.ID, e.Source, e.Timeout)
+	log.Debug("playback %v, wait for %v, timeout = %v", p.ID, e.Source, e.Timeout)
 
 	deadline := time.After(e.Timeout)
 
@@ -547,7 +547,7 @@ func (p *playback) waitForIt(e *WaitForItEvent) (*PointerEvent, error) {
 
 		select {
 		case screenshot := <-p.screenshots:
-			log.Info("playback %v got screenshot after %v", p.ID, time.Since(start))
+			log.Debug("playback %v got screenshot after %v", p.ID, time.Since(start))
 
 			if e := matchTemplate(screenshot, e.Template, p.done); e != nil {
 				return e, nil

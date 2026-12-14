@@ -276,7 +276,7 @@ func kill(pid int) {
 
 	if pid == -1 {
 		// Wildcard
-		log.Info("killing all processes")
+		log.Debug("killing all processes")
 		for _, p := range client.Processes {
 			if err := p.process.Kill(); err != nil {
 				log.Errorln(err)
@@ -286,7 +286,7 @@ func kill(pid int) {
 		return
 	}
 
-	log.Info("killing PID %v", pid)
+	log.Debug("killing PID %v", pid)
 	if p, ok := client.Processes[pid]; ok {
 		if err := p.process.Kill(); err != nil {
 			log.Errorln(err)
@@ -302,11 +302,11 @@ func killAll(needle string) {
 	client.Lock()
 	defer client.Unlock()
 
-	log.Info("killing all processes matching `%v`", needle)
+	log.Debug("killing all processes matching `%v`", needle)
 
 	for _, p := range client.Processes {
 		if strings.Contains(strings.Join(p.Command, " "), needle) {
-			log.Info("killing matched process: %v", p.Command)
+			log.Debug("killing matched process: %v", p.Command)
 			if err := p.process.Kill(); err != nil {
 				log.Errorln(err)
 			}

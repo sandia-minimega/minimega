@@ -23,7 +23,7 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 		name = b.CreateBondName()
 	}
 
-	log.Info("adding bond %v on bridge %v", name, b.Name)
+	log.With("bridge", b.Name).Debug("adding bond %v", name)
 
 	if _, ok := b.bonds[name]; ok {
 		return name, fmt.Errorf("bond %v already exists on bridge %v", name, b.Name)
@@ -116,7 +116,7 @@ func (b *Bridge) DeleteBond(name string) error {
 }
 
 func (b *Bridge) deleteBond(name string) error {
-	log.Info("deleting bond %v on bridge %v", name, b.Name)
+	log.With("bridge", b.Name).Debug("deleting bond %v", name)
 
 	if _, ok := b.bonds[name]; !ok {
 		return fmt.Errorf("bond %v does not exist on bridge %v", name, b.Name)

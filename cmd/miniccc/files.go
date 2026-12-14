@@ -17,7 +17,7 @@ import (
 func sendFiles(ID int, files []string) {
 	// expand and try to read each of the files
 	for _, f := range files {
-		log.Info("sending file %v", f)
+		log.Debug("sending file %v", f)
 
 		names, err := filepath.Glob(f)
 		if err != nil {
@@ -48,13 +48,13 @@ func recvFiles(files []string) {
 	var size int64
 
 	for _, v := range files {
-		log.Info("requesting file %v", v)
+		log.Debug("requesting file %v", v)
 
 		dst := filepath.Join(*f_path, "files", v)
 
 		if _, err := os.Stat(dst); err == nil {
 			// file exists (TODO: overwrite?)
-			log.Info("skipping %v -- already exists", dst)
+			log.Debug("skipping %v -- already exists", dst)
 			continue
 		}
 
