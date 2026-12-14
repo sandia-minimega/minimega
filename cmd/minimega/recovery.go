@@ -31,6 +31,15 @@ func recover() error {
 		return fmt.Errorf("unable to recover previous vms: %w", err)
 	}
 
+	type liveVM struct {
+		kvm  *KvmVM
+		ns   *Namespace
+		name string
+		vm   recovery.MinimegaQemuKVM
+	}
+
+	var live []liveVM
+
 	for namespace, vms := range namespaces {
 		log.Info("recovering vms for namespace %s", namespace)
 
@@ -155,39 +164,55 @@ func recover() error {
 
 			kvm.State = state
 
+			if err := reserveVNCPort(kvm); err != nil {
+				if state == VM_RUNNING || state == VM_PAUSED {
+					return fmt.Errorf("unable to reserve VNC port for vm %s: %w", vm.VMID, err)
+				}
+
+				log.Warn("vm %s (ID: %s) recovered without a reservation of VNC port %d: %v", name, vm.VMID, kvm.VNCListenPort, err)
+			}
+
 			if state == VM_RUNNING || state == VM_PAUSED {
-				log.Info("finding process for vm %s (ID: %s)", name, vm.VMID)
-
-				proc, err := os.FindProcess(vm.PID)
-				if err != nil {
-					return fmt.Errorf("unable to find QEMU process for vm %s: %w", vm.VMID, err)
-				}
-
-				// Channel to signal when the process has exited
-				var wait = make(chan bool)
-
-				kvm.waitForExit(proc, wait)
-
-				log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
-
-				if err := kvm.connectQMP(); err != nil {
-					return fmt.Errorf("unable to connect QMP for vm %s: %w", vm.VMID, err)
-				}
-
-				go kvm.qmpLogger()
-
-				if !kvm.Baremetal {
-					log.Info("connecting to VNC for vm %s (ID: %s)", name, vm.VMID)
-				}
-
-				if err := kvm.connectVNC(); err != nil {
-					return fmt.Errorf("unable to connect VNC for vm %s: %w", vm.VMID, err)
-				}
-
-				kvm.waitToKill(proc, wait)
-				kvm.Connect(ns.ccServer, false)
+				live = append(live, liveVM{kvm: kvm, ns: ns, name: name, vm: vm})
 			}
 		}
+	}
+
+	// Connect only after all fixed VNC ports are reserved, so that an automatic
+	// VNC port cannot take the fixed port of a VM later in the walk.
+	for _, l := range live {
+		kvm, ns, name, vm := l.kvm, l.ns, l.name, l.vm
+
+		log.Info("finding process for vm %s (ID: %s)", name, vm.VMID)
+
+		proc, err := os.FindProcess(vm.PID)
+		if err != nil {
+			return fmt.Errorf("unable to find QEMU process for vm %s: %w", vm.VMID, err)
+		}
+
+		// Channel to signal when the process has exited
+		var wait = make(chan bool)
+
+		kvm.waitForExit(proc, wait)
+
+		log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
+
+		if err := kvm.connectQMP(); err != nil {
+			return fmt.Errorf("unable to connect QMP for vm %s: %w", vm.VMID, err)
+		}
+
+		go kvm.qmpLogger()
+
+		if !kvm.Baremetal {
+			log.Info("connecting to VNC for vm %s (ID: %s)", name, vm.VMID)
+		}
+
+		if err := kvm.connectVNC(); err != nil {
+			return fmt.Errorf("unable to connect VNC for vm %s: %w", vm.VMID, err)
+		}
+
+		kvm.waitToKill(proc, wait)
+		kvm.Connect(ns.ccServer, false)
 	}
 
 	recoverMirrors()
