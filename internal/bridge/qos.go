@@ -48,53 +48,94 @@ func (t *Tap) removeQos() error {
 }
 
 func (t *Tap) addQos(op QosOption) error {
-	if t.qos == nil {
-		t.qos = &qos{}
-	}
-
-	// Rate and Loss/Delay are mutually exclusive... warn if we previously had
-	// a rate qos and are replacing it with loss/delay (or vice versa).
-	switch op.Type {
-	case Loss, Delay:
-		if t.qos.Rate != "" {
-			log.Warn("replacing rate qos with loss/delay on %v", t.Name)
-			t.qos.Rate = ""
-		}
-	case Rate:
-		if t.qos.Loss != "" || t.qos.Delay != "" {
-			log.Warn("replacing loss/delay qos with rate on %v", t.Name)
-			t.qos.Loss = ""
-			t.qos.Delay = ""
-		}
+	var next qos
+	if t.qos != nil {
+		next = *t.qos
 	}
 
 	switch op.Type {
 	case Loss:
-		t.qos.Loss = op.Value
-		return t.qosNetem()
+		next.Loss = op.Value
 	case Delay:
-		t.qos.Delay = op.Value
-		return t.qosNetem()
+		next.Delay = op.Value
 	case Rate:
-		t.qos.Rate = op.Value
-		return t.qosTbf()
+		next.Rate = op.Value
+	default:
+		return errors.New("unreachable")
 	}
 
-	return errors.New("unreachable")
+	cmd, err := qosArgs(t.Name, next)
+	if err != nil {
+		return err
+	}
+
+	if t.qos == nil {
+		// The device can keep a qdisc that minimega has no state for, for
+		// example after "vm net disconnect" or a restart. Delete it first.
+		del := []string{"tc", "qdisc", "del", "dev", t.Name, "root"}
+		if out, err := processWrapper(del...); err != nil {
+			log.Debug("no old qdisc on %v: %v: %v", t.Name, err, out)
+		}
+	}
+
+	t.qos = &next
+	return t.qosCmd(cmd)
 }
 
-func (t *Tap) qosTbf() error {
+// qosArgs returns the tc command that applies q to the tap dev. A rate alone
+// uses a tbf qdisc. Delay or loss uses one netem qdisc, which also applies the
+// rate when q has one.
+//
+// A netem replace that omits rate keeps the rate of the netem qdisc that it
+// replaces. addQos deletes the root qdisc before the first replace on a tap
+// with no qos state, so an old rate cannot stay. After that, the rate is only
+// removed together with the qdisc.
+func qosArgs(dev string, q qos) ([]string, error) {
+	if q.Rate == "" && q.Delay == "" && q.Loss == "" {
+		return nil, errors.New("no qos constraints")
+	}
+
+	if q.Delay == "" && q.Loss == "" {
+		return tbfArgs(dev, q.Rate)
+	}
+
+	if q.Rate != "" {
+		if _, err := parseRate(q.Rate); err != nil {
+			return nil, err
+		}
+	}
+
+	cmd := []string{
+		"tc", "qdisc", "replace", "root", "dev", dev, "netem",
+	}
+
+	if q.Delay != "" {
+		cmd = append(cmd, "delay", q.Delay)
+	}
+	if q.Loss != "" {
+		cmd = append(cmd, "loss", q.Loss)
+	}
+	if q.Rate != "" {
+		cmd = append(cmd, "rate", q.Rate)
+	}
+
+	return cmd, nil
+}
+
+// parseRate returns the rate in bit/s for a rate such as 100kbit, 10mbit, or
+// 1gbit.
+func parseRate(s string) (int64, error) {
 	var rate int64
 	var unit string
-	for i := range t.qos.Rate {
-		c := t.qos.Rate[i]
+	for i := range s {
+		c := s[i]
 		if c < '0' || c > '9' {
-			unit = t.qos.Rate[i:]
+			unit = s[i:]
 			break
 		}
 		rate = rate*10 + int64(c) - '0'
 		if rate < 0 {
-			return errors.New("overflow")
+			return 0, errors.New("overflow")
 		}
 	}
 
@@ -110,35 +151,27 @@ func (t *Tap) qosTbf() error {
 	case "kbit":
 		rate *= 1000
 	default:
-		return errors.New("invalid rate unit")
+		return 0, errors.New("invalid rate unit")
+	}
+
+	return rate, nil
+}
+
+func tbfArgs(dev, r string) ([]string, error) {
+	rate, err := parseRate(r)
+	if err != nil {
+		return nil, err
 	}
 
 	// compute minimum burst by dividing rate by HZ, convert to kbit
 	burst := strconv.FormatFloat(float64(rate)/float64(clkTck)/1000.0, 'f', 3, 64) + "kbit"
 
-	log.Debug("computed burst for rate %v (%v): %v", t.qos.Rate, rate, burst)
+	log.Debug("computed burst for rate %v (%v): %v", r, rate, burst)
 
-	cmd := []string{
-		"tc", "qdisc", "replace", "root", "dev", t.Name, "tbf",
-		"rate", t.qos.Rate, "burst", burst, "latency", "20ms",
-	}
-
-	return t.qosCmd(cmd)
-}
-
-func (t *Tap) qosNetem() error {
-	cmd := []string{
-		"tc", "qdisc", "replace", "root", "dev", t.Name, "netem",
-	}
-
-	if t.qos.Delay != "" {
-		cmd = append(cmd, "delay", t.qos.Delay)
-	}
-	if t.qos.Loss != "" {
-		cmd = append(cmd, "loss", t.qos.Loss)
-	}
-
-	return t.qosCmd(cmd)
+	return []string{
+		"tc", "qdisc", "replace", "root", "dev", dev, "tbf",
+		"rate", r, "burst", burst, "latency", "20ms",
+	}, nil
 }
 
 // Execute a qos command string
