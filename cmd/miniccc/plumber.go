@@ -44,7 +44,8 @@ func pipeMessage(m *ron.Message) {
 	case ron.PIPE_DATA:
 		plumber.Write(m.Pipe, m.PipeData)
 	case ron.PIPE_CLOSE_READER:
-		err := plumber.PipeDelete(m.Pipe)
+		// the guest reader gets the values already sent before it closes
+		err := plumber.PipeDeleteAfterWrites(m.Pipe)
 		if err != nil {
 			log.Errorln(err)
 		}
