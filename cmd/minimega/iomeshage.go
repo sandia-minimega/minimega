@@ -271,12 +271,21 @@ outer:
 // a filename completer for goreadline that searches for the file: prefix,
 // attempts to find matching files, and returns an array of candidates.
 func iomCompleter(last string) []string {
+	return iomComplete(last, iom.Info)
+}
+
+// iomComplete is iomCompleter with the mesh search in info. It completes from
+// the matches that info returns, also when info returns an error.
+func iomComplete(last string, info func(string) ([]string, error)) []string {
 	if !strings.HasPrefix(last, IOM_HELPER_MATCH) {
 		return nil
 	}
 
 	fileprefix := strings.TrimPrefix(last, IOM_HELPER_MATCH)
-	matches := iom.Info(fileprefix + "*")
+	matches, err := info(fileprefix + "*")
+	if err != nil {
+		log.Errorln(err)
+	}
 	log.Debug("got raw matches: %v", matches)
 
 	// we need to clean up matches to collapse directories, unless
