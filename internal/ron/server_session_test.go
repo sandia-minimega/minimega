@@ -6,7 +6,9 @@ package ron
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -627,8 +629,12 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 			offset += int64(len(part))
 
 			if i == 0 {
-				waitFor(t, path+".partial", func() bool {
-					data, err := os.ReadFile(path + ".partial")
+				waitFor(t, "a temporary file", func() bool {
+					m := partials(t, filepath.Dir(path))
+					if len(m) != 1 {
+						return false
+					}
+					data, err := os.ReadFile(m[0])
 					return err == nil && string(data) == "first-"
 				})
 				mustNotExist(t, path)
@@ -639,7 +645,9 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 			data, err := os.ReadFile(path)
 			return err == nil && string(data) == "first-middle-last"
 		})
-		mustNotExist(t, path+".partial")
+		if m := partials(t, filepath.Dir(path)); len(m) != 0 {
+			t.Fatalf("temporary files remain: %v", m)
+		}
 		mustHaveMode(t, path, 0o700)
 	})
 
@@ -913,4 +921,121 @@ func TestRouteSkipsUnregisteredVM(t *testing.T) {
 		t.Fatalf("command for an unregistered VM was issued %d times", n)
 	}
 	p.noCommands(t, 100*time.Millisecond)
+}
+
+// A request with the size and hash of the client copy gets one Unchanged
+// message when the server copy matches. Otherwise the server sends the file.
+func TestClientHandlerFileRequestWithHash(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	s := newSessionServer(t, vm)
+
+	writeStaged(t, s.path, "f.txt", "hello")
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	sum := func(d string) string { h := sha256.Sum256([]byte(d)); return hex.EncodeToString(h[:]) }
+	request := func(size int64, hash string) []*Message {
+		t.Helper()
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{Name: "f.txt", Size: size, Hash: hash}})
+		return p.recvFile(t)
+	}
+
+	got := request(5, sum("hello"))
+	if len(got) == 1 && got[0].File.ID != 0 {
+		t.Errorf("same file: ID %d, want 0", got[0].File.ID)
+	}
+	if len(got) != 1 || !got[0].File.Unchanged || !got[0].File.EOF || len(got[0].File.Data) != 0 || got[0].File.Name != "f.txt" {
+		t.Fatalf("same file: got %d messages, first %+v", len(got), got[0].File)
+	}
+
+	for name, req := range map[string]*File{
+		"other size": {Size: 4, Hash: sum("hell")},
+		"other hash": {Size: 5, Hash: sum("world")},
+		"no hash":    {Size: 5},
+	} {
+		got := request(req.Size, req.Hash)
+		var data string
+		for _, m := range got {
+			if m.File.ID != 0 {
+				t.Errorf("%v: ID %d, want 0", name, m.File.ID)
+			}
+			if m.File.Unchanged {
+				t.Errorf("%v: got Unchanged", name)
+			}
+			data += string(m.File.Data)
+		}
+		if data != "hello" {
+			t.Errorf("%v: got %q", name, data)
+		}
+	}
+}
+
+func TestSameFile(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "f")
+	os.WriteFile(f, []byte("hello"), 0o644)
+	h := sha256.Sum256([]byte("hello"))
+	sum := hex.EncodeToString(h[:])
+	fi, _ := os.Stat(dir)
+	e := sha256.Sum256(nil) // hash of what a failed read of a directory gives
+	empty := hex.EncodeToString(e[:])
+
+	for name, tc := range map[string]struct {
+		path string
+		size int64
+		hash string
+		want bool
+	}{
+		"same":       {f, 5, sum, true},
+		"size":       {f, 4, sum, false},
+		"hash":       {f, 5, "00", false},
+		"missing":    {filepath.Join(dir, "x"), 5, sum, false},
+		"directory":  {dir, fi.Size(), empty, false},
+		"empty hash": {f, 5, "", false},
+	} {
+		if got := sameFile(tc.path, tc.size, tc.hash); got != tc.want {
+			t.Errorf("%v: got %v", name, got)
+		}
+	}
+}
+
+// partials returns the temporary files of transfers in dir. It reads dir by
+// its name, so the name can have characters that a glob pattern uses.
+func partials(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+
+	var m []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".partial-") {
+			m = append(m, filepath.Join(dir, e.Name()))
+		}
+	}
+	return m
+}
+
+// TestClientHandlerReadsUUIDWithoutRace feeds a session MESSAGE_CLIENT and
+// MESSAGE_FILE error pairs. The first replaces c.Client under clientLock. The
+// second logs the UUID. Run with -race.
+func TestClientHandlerReadsUUIDWithoutRace(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startSession(t, s, c)
+
+	for i := 0; i < 300; i++ {
+		p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: sessionUUID, Client: &Client{UUID: sessionUUID, Hostname: "guest"}})
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, Error: "no such file"})
+	}
 }

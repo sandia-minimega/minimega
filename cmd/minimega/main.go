@@ -37,6 +37,16 @@ const (
 	Localhost = "localhost"
 )
 
+// oneShotFlags holds the flags that make minimega print and exit, or act as
+// a client. deploy does not copy them to the remote minimega.
+var oneShotFlags = map[string]bool{}
+
+// oneShot marks the flag name as one-shot and returns it.
+func oneShot(name string) string {
+	oneShotFlags[name] = true
+	return name
+}
+
 var (
 	f_base        = flag.String("base", BASE_PATH, "base path for minimega data")
 	f_degree      = flag.Uint("degree", 0, "meshage starting degree")
@@ -47,21 +57,21 @@ var (
 	f_force       = flag.Bool("force", false, "force minimega to run even if it appears to already be running")
 	f_recover     = flag.Bool("recover", false, "attempt to recover from a previously running instance (only if -force is not set)")
 	f_nostdin     = flag.Bool("nostdin", false, "disable reading from stdin, useful for putting minimega in the background")
-	f_version     = flag.Bool("version", false, "print the version and exit")
+	f_version     = flag.Bool(oneShot("version"), false, "print the version and exit")
 	f_context     = flag.String("context", "minimega", "meshage context for discovery")
 	f_iomBase     = flag.String("filepath", IOM_PATH, "directory to serve files from")
-	f_cli         = flag.Bool("cli", false, "validate and print the minimega cli, in JSON, to stdout and exit")
-	f_completion  = flag.String("completion", "", "print a tab-completion script for the given shell (bash, zsh, fish) to stdout and exit")
-	f_suggest     = flag.String("suggest", "", "print minicli suggestions for a partial command, one per line, and exit (used by the bash completion script)")
+	f_cli         = flag.Bool(oneShot("cli"), false, "validate and print the minimega cli, in JSON, to stdout and exit")
+	f_completion  = flag.String(oneShot("completion"), "", "print a tab-completion script for the given shell (bash, zsh, fish) to stdout and exit")
+	f_suggest     = flag.String(oneShot("suggest"), "", "print minicli suggestions for a partial command, one per line, and exit (used by the bash completion script)")
 	f_panic       = flag.Bool("panic", false, "panic on quit, producing stack traces for debugging")
 	f_cgroup      = flag.String("cgroup", "/sys/fs/cgroup", "path to cgroup mount")
-	f_pipe        = flag.String("pipe", "", "read/write to or from a named pipe")
+	f_pipe        = flag.String(oneShot("pipe"), "", "read/write to or from a named pipe")
 	f_headnode    = flag.String("headnode", "", "mesh node to send all logs to and get all files from")
 	f_hashfiles   = flag.Bool("hashfiles", false, "hash files to be served by iomeshage")
 	f_absSnapshot = flag.Bool("abssnapshot", false, "use absolute paths to backing images when creating snapshots")
 
-	f_e         = flag.Bool("e", false, "execute command on running minimega")
-	f_attach    = flag.Bool("attach", false, "attach the minimega command line to a running instance of minimega")
+	f_e         = flag.Bool(oneShot("e"), false, "execute command on running minimega")
+	f_attach    = flag.Bool(oneShot("attach"), false, "attach the minimega command line to a running instance of minimega")
 	f_namespace = flag.String("namespace", "", "prepend namespace to all -attach and -e commands")
 
 	hostname string

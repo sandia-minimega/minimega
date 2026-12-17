@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sort"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 )
 
 // mux routes incoming messages from the server based on message type
-func mux(done chan struct{}) {
+func mux(s *session) {
 	// start piping data to minitunnel and trunking it over the ron
 	local, remote := net.Pipe()
 	defer local.Close()
@@ -53,8 +54,10 @@ func mux(done chan struct{}) {
 			return
 		})
 
-		if errors.Is(err, errTimeout) || errors.Is(err, io.EOF) {
+		if connLost(err) {
 			log.Warn("server connection lost: resetting client")
+
+			backoffIfRejected(tunnelStarted)
 
 			// server connection lost, so reset client
 			resetClient()
@@ -80,10 +83,16 @@ func mux(done chan struct{}) {
 			}
 			log.Debug("handshake complete")
 
-			go periodic(done)
-			go commandHandler(done)
+			// the server knows nothing of the old connection
+			ufsReset()
+			// replayPipes can block on a slow server. mux must go on reading
+			// and keep its timeout, or it cannot see a lost connection.
+			go replayPipes(s.done)
+
+			go periodic(s.done)
+			s.startHandler()
 		case ron.MESSAGE_COMMAND:
-			client.commandChan <- m.Commands
+			dispatchCommands(s, m.Commands)
 		case ron.MESSAGE_FILE:
 			if m.File != nil && m.File.Update {
 				if m.Error != "" {
@@ -93,7 +102,7 @@ func mux(done chan struct{}) {
 					log.Error("miniccc auto-update: %v", err)
 				}
 			} else {
-				client.fileChan <- &m
+				s.files <- &m
 			}
 		case ron.MESSAGE_TUNNEL:
 			_, err = remote.Write(m.Tunnel)
@@ -113,22 +122,133 @@ func mux(done chan struct{}) {
 	log.Info("mux exit: %v", err)
 }
 
-func commandHandler(done chan struct{}) {
-	for {
-		select {
-		case commands := <-client.commandChan:
-			var ids []int
-			for k, _ := range commands {
-				ids = append(ids, k)
-			}
-			sort.Ints(ids)
+// killOnly reports whether a command only kills processes. It does no other
+// work that must keep its place in the queue.
+func killOnly(c *ron.Command) bool {
+	return (c.PID != 0 || c.KillAll != "") &&
+		len(c.Command) == 0 && len(c.FilesSend) == 0 && len(c.FilesRecv) == 0 && c.ConnTest == nil
+}
 
-			for _, id := range ids {
-				processCommand(commands[id])
-			}
-		case <-done:
-			log.Debug("command handler exit")
-			return
+// startsProcess reports whether c can start a process that a kill in the same
+// message must find.
+func startsProcess(c *ron.Command) bool {
+	return len(c.Command) != 0
+}
+
+// killsTracked reports whether c kills one process that already runs. A
+// command of the same message cannot be the one that starts it. The process
+// table holds no PID 0 or -1.
+func killsTracked(c *ron.Command) bool {
+	client.Lock()
+	defer client.Unlock()
+
+	_, ok := client.Processes[c.PID]
+	return ok
+}
+
+// dispatchCommands queues the commands that the server sent. A command that
+// only kills processes runs at once, in its own goroutine, so that a command
+// that does not end cannot hold it back. A kill keeps its place in the queue
+// if the same message has a command with a lower ID that can start a process,
+// because that command can start the process that the kill must find. A kill
+// of a process that already runs never waits. The queued commands start after
+// the kills dispatched before them end, so a kill does not find a process
+// that a later command started. The other commands keep their order.
+func dispatchCommands(s *session, commands map[int]*ron.Command) {
+	// A copy of a command that waits in the queue does not run again, but a
+	// kill after it must still wait for the process that it starts.
+	copies := s.resentCopies(commands)
+
+	var ids []int
+	for id := range commands {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+
+	var kills, rest []*ron.Command
+	started := false // a command with a lower ID can start a process
+	for _, id := range ids {
+		c := commands[id]
+		started = started || startsProcess(c)
+
+		if copies[id] {
+			continue
 		}
+		if killOnly(c) && (!started || killsTracked(c)) {
+			kills = append(kills, c)
+		} else {
+			rest = append(rest, c)
+		}
+	}
+
+	if len(kills) != 0 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, c := range kills {
+				processCommand(c, s)
+			}
+		}()
+		s.kills = bothDone(s.kills, done)
+	}
+
+	var q []queued
+	for _, c := range rest {
+		q = append(q, queued{cmd: c, after: s.kills})
+	}
+	if len(q) != 0 {
+		s.queue(q...)
+	}
+}
+
+// bothDone returns a channel that is closed when a and b are closed. A nil a
+// counts as closed.
+func bothDone(a, b chan struct{}) chan struct{} {
+	if a == nil {
+		return b
+	}
+
+	c := make(chan struct{})
+	go func() {
+		<-a
+		<-b
+		close(c)
+	}()
+
+	return c
+}
+
+// connLost reports whether a read error means that the server connection is
+// gone. sendMessage closes the connection when a write times out, so a closed
+// connection counts too.
+func connLost(err error) bool {
+	return errors.Is(err, errTimeout) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || // closed inside a message
+		errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
+}
+
+// commandHandler runs the queued commands of s one at a time. It first waits
+// for the handlers of earlier sessions to stop, so the commands keep their
+// order across a lost connection. It takes no command after the connection is
+// lost. The handler of the next session runs the commands that did not start.
+func commandHandler(s *session) {
+	if s.prev != nil {
+		<-s.prev.idle
+		s.prev = nil // let the old sessions go
+	}
+
+	for {
+		q, ok := s.next()
+		if !ok {
+			select {
+			case <-s.ready:
+				continue
+			case <-s.done:
+				log.Debug("command handler exit")
+				return
+			}
+		}
+
+		processCommand(q.cmd, s)
 	}
 }

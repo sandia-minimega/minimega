@@ -6,6 +6,7 @@ package ron
 
 import (
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -68,6 +69,11 @@ type client struct {
 	*Client    // embed
 	sync.Mutex // embed
 
+	// uuid is the client UUID. The handshake sets it once, before the client
+	// joins the client list. Use it where clientLock is not held, because
+	// updateClient replaces the embedded Client under clientLock.
+	uuid string
+
 	checkin time.Time // when the client last checked in
 
 	tunnel *minitunnel.Tunnel
@@ -78,6 +84,9 @@ type client struct {
 
 	// writeMu serializes calls to enc.Encode
 	writeMu sync.Mutex
+
+	// writeTimeout limits one write to the client. Zero means sendTimeout.
+	writeTimeout time.Duration
 
 	conn io.ReadWriteCloser
 	enc  *gob.Encoder
@@ -112,11 +121,37 @@ type client struct {
 	updating bool
 }
 
+// sendTimeout is how long one write to a client can take.
+const sendTimeout = 30 * time.Second
+
 func (c *client) sendMessage(m *Message) error {
+	limit := c.writeTimeout
+	if limit == 0 {
+		limit = sendTimeout
+	}
+
+	return c.sendMessageWithin(m, limit)
+}
+
+// sendMessageWithin sends the message. The write fails after limit.
+func (c *client) sendMessageWithin(m *Message, limit time.Duration) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	return c.enc.Encode(m)
+	// A client that stops reading must not block the writer for ever, for
+	// example route, which holds clientLock. A timed out write leaves a
+	// partial message on the wire, so close the connection to drop the client.
+	if conn, ok := c.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		conn.SetWriteDeadline(time.Now().Add(limit))
+	}
+
+	err := c.enc.Encode(m)
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		c.conn.Close()
+	}
+
+	return err
 }
 
 // HasCapability reports whether the client advertises the capability.
@@ -216,8 +251,22 @@ func (c *Client) matchesMAC(f *Filter) bool {
 	return false
 }
 
-// closePipes closes the client's plumbing and ignores later pipe messages.
+// closePipes closes the client's plumbing and ignores later pipe messages. It
+// also closes the UFS listener and connection, so they do not outlive the
+// client.
 func (c *client) closePipes() {
+	c.Lock()
+	l, conn := c.ufsListener, c.ufsConn
+	c.ufsListener, c.ufsConn = nil, nil
+	c.Unlock()
+
+	if l != nil {
+		l.Close()
+	}
+	if conn != nil {
+		conn.Close()
+	}
+
 	c.pipeLock.Lock()
 	defer c.pipeLock.Unlock()
 

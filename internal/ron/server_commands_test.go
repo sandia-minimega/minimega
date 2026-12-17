@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewCommandAssignsIDs(t *testing.T) {
@@ -123,6 +124,39 @@ func TestClearCommandsResetsIDs(t *testing.T) {
 
 	if id := s.NewCommand(&Command{}); id != 1 {
 		t.Fatalf("first ID after clear = %d, want 1", id)
+	}
+}
+
+// cc clear commands sets the IDs back, but not the serials. A client can tell
+// a new command from an old one with the same ID, and Copy keeps the serial.
+func TestClearCommandsKeepsSerials(t *testing.T) {
+	s := newCCTestServer()
+	s.commandSerial = 100
+
+	old := &Command{Command: []string{"cat", "/tmp/value"}}
+	s.NewCommand(old)
+	s.ClearCommands()
+	again := &Command{Command: []string{"cat", "/tmp/value"}}
+	s.NewCommand(again)
+
+	if old.ID != again.ID {
+		t.Fatalf("IDs %v and %v, want the same ID after clear", old.ID, again.ID)
+	}
+	if old.Serial != 101 || again.Serial != 102 {
+		t.Fatalf("serials %v and %v, want 101 and 102", old.Serial, again.Serial)
+	}
+	if c := s.GetCommand(again.ID); c == nil || c.Serial != again.Serial {
+		t.Fatalf("Copy has serial %v, want %v", c.Serial, again.Serial)
+	}
+
+	// a new server does not reuse the serials of an old one
+	s2, err := newServer(t.TempDir(), "ns", nil, time.Hour, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Destroy()
+	if s2.commandSerial < uint64(time.Now().Add(-time.Hour).UnixNano()) {
+		t.Fatalf("new server starts at serial %v", s2.commandSerial)
 	}
 }
 

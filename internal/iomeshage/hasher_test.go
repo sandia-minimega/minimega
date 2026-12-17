@@ -213,24 +213,88 @@ func TestHashFile(t *testing.T) {
 	}
 }
 
-func TestIgnoreDirectory(t *testing.T) {
-	tests := map[string]bool{
-		"/files/transfer_123":          true,
-		"/files/transfer_123/foo.part": true,
-		"/files/foo.qc2":               false,
-		"/files/my_transfer_notes.txt": false,
-		"/files/images/file_transfer_": false,
+func TestIgnored(t *testing.T) {
+	base := t.TempDir()
+	_, h := newTestHasher(t, base)
 
-		// every component is matched, including the file name
-		"/files/transfer_notes.img":    true,
-		"/files/my_transfer_notes.img": false,
-		"/transfer_area/files/foo.img": true,
+	mustWrite(t, filepath.Join(base, "transfer_123", "foo.part"), []byte("p"))
+	mustWrite(t, filepath.Join(base, "transfer_disk.qcow2"), []byte("d"))
+	mustWrite(t, filepath.Join(base, "sub", "transfer_disk.qcow2"), []byte("d"))
+	mustWrite(t, filepath.Join(base, "sub", "transfer_dir", "f"), []byte("d"))
+	mustWrite(t, filepath.Join(base, "foo.qc2"), []byte("d"))
+	if err := os.Symlink(filepath.Join(base, "sub"), filepath.Join(base, "transfer_link")); err != nil {
+		t.Fatal(err)
 	}
 
-	for path, want := range tests {
-		if got := ignoreDirectory(path); got != want {
-			t.Errorf("ignoreDirectory(%q) = %v, want %v", path, got, want)
+	tests := map[string]bool{
+		"transfer_link":           false, // a link to a directory, see handleEvent
+		"transfer_123":            true,
+		"transfer_123/foo.part":   true,
+		"transfer_gone":           false, // does not exist, so not a directory
+		"transfer_disk.qcow2":     false, // user file at the top level
+		"sub/transfer_disk.qcow2": false,
+		"sub/transfer_dir":        false, // not directly below base
+		"sub/transfer_dir/f":      false,
+		"foo.qc2":                 false,
+		"my_transfer_notes.txt":   false,
+	}
+
+	for rel, want := range tests {
+		if got := h.ignored(filepath.Join(base, rel)); got != want {
+			t.Errorf("ignored(%q) = %v, want %v", rel, got, want)
 		}
+	}
+
+	// a base directory that has transfer_ in its own path is not special
+	base2 := filepath.Join(t.TempDir(), "transfer_base")
+	mustWrite(t, filepath.Join(base2, "foo.img"), []byte("d"))
+	_, h2 := newTestHasher(t, base2)
+	if h2.ignored(filepath.Join(base2, "foo.img")) {
+		t.Error("file below a base named transfer_base was ignored")
+	}
+
+	if h.ignored("transfer_1/f") {
+		t.Error("relative path was ignored")
+	}
+	if h.ignored("/elsewhere/transfer_1/f") {
+		t.Error("path outside the base was ignored")
+	}
+}
+
+// A Remove event forgets the hash, also when the path is now a transfer
+// directory.
+func TestHasherRemoveForgetsIgnoredPath(t *testing.T) {
+	base := t.TempDir()
+	iom, h := newTestHasher(t, base)
+
+	path := filepath.Join(base, "transfer_disk")
+	iom.updateHash(path, "old")
+
+	if err := os.Mkdir(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	h.handleEvent(fsnotify.Event{Name: path, Op: fsnotify.Remove})
+
+	if got := iom.getHash(path); got != "" {
+		t.Errorf("hash survived the Remove event: %q", got)
+	}
+}
+
+// A user file whose name starts with transfer_ is hashed, while the parts in a
+// real transfer directory are not.
+func TestHasherUserTransferFile(t *testing.T) {
+	base := t.TempDir()
+
+	mustWrite(t, filepath.Join(base, "transfer_disk.qcow2"), []byte("disk"))
+	mustWrite(t, filepath.Join(base, "transfer_1", "part"), []byte("part"))
+
+	iom, _ := testHasher(t, base)
+
+	waitHash(t, iom, filepath.Join(base, "transfer_disk.qcow2"), mustHash(t, []byte("disk")))
+
+	if got := iom.getHash("transfer_1/part"); got != "" {
+		t.Errorf("transfer part was hashed: %q", got)
 	}
 }
 

@@ -17,6 +17,7 @@ func TestCommandCopy(t *testing.T) {
 
 	c := &Command{
 		ID:         1,
+		Serial:     3,
 		Background: true,
 		Command:    []string{"echo", "hello"},
 		FilesSend:  []string{"send"},
@@ -35,6 +36,7 @@ func TestCommandCopy(t *testing.T) {
 		Stdout:     "out",
 		Stderr:     "err",
 		Session:    SessionUser,
+		Timeout:    time.Minute,
 	}
 
 	// every exported field must be set for the comparison below to cover it
