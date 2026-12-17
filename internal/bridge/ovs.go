@@ -14,10 +14,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var (
-	errAlreadyExists = errors.New("already exists")
-	errNoSuchPort    = errors.New("no such port")
-)
+var errAlreadyExists = errors.New("already exists")
 
 // CheckOVS runs a simple openvswitch command to test whether openvswitch is
 // running or not.
@@ -28,7 +25,8 @@ func CheckOVS() error {
 }
 
 // ovsAddBridge creates a new openvswitch bridge. Returns whether the bridge
-// was created or not, or any error that occurred.
+// was created or not, or any error that occurred. When add-br fails because
+// the bridge exists, the bridge was not created and there is no error.
 func ovsAddBridge(name string) (bool, error) {
 	args := []string{
 		"add-br",
@@ -43,18 +41,45 @@ func ovsAddBridge(name string) (bool, error) {
 		log.Warn("bridge name is longer than 15 characters.. dragons ahead")
 	}
 
-	if _, err := ovsCmdWrapper(args); err == errAlreadyExists {
-		return false, nil
-	} else if err != nil {
+	if _, err := ovsCmdWrapper(args); err != nil {
+		if ovsCommandError(err) {
+			if exists, err2 := ovsBridgeExists(name); err2 == nil && exists {
+				return false, nil
+			}
+		}
+
 		return false, fmt.Errorf("add bridge failed: %v", err)
 	}
 
 	return true, nil
 }
 
-// ovsBridgeExists reports whether an openvswitch bridge with this name exists.
-func ovsBridgeExists(name string) bool {
-	return exec.Command("ovs-vsctl", "br-exists", name).Run() == nil
+// ovsCommandError reports whether ovs-vsctl exited with status 1, which it uses
+// when a command fails, for example because a bridge or a port exists. Open
+// vSwitch 3.6 and later exit with status 65 when the transaction committed but
+// ovs-vswitchd failed to set up an interface, so that is not a command error.
+func ovsCommandError(err error) bool {
+	var exit interface{ ExitCode() int }
+	return errors.As(err, &exit) && exit.ExitCode() == 1
+}
+
+// ovsBridgeExists tests whether a real or fake openvswitch bridge exists
+// with `ovs-vsctl br-exists`. That command exits with status 2 when the
+// bridge does not exist.
+func ovsBridgeExists(name string) (bool, error) {
+	args := []string{"br-exists", name}
+
+	out, err := ovsExec(args)
+	if err == nil {
+		return true, nil
+	}
+
+	var exit interface{ ExitCode() int }
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return false, nil
+	}
+
+	return false, fmt.Errorf("ovs cmd failed: %v %v %v", args, err, out)
 }
 
 // ovsDelBridge deletes a openvswitch bridge. --if-exists lets a retry succeed
@@ -74,7 +99,8 @@ func ovsDelBridge(name string) error {
 }
 
 // ovsAddPort adds a port to an openvswitch bridge. If the vlan is 0, it will
-// not be vlan-tagged.
+// not be vlan-tagged. Returns errAlreadyExists when add-port fails and the
+// port is already on this bridge.
 func ovsAddPort(bridge, tap string, vlan int, host bool) error {
 	args := []string{
 		"add-port",
@@ -99,18 +125,35 @@ func ovsAddPort(bridge, tap string, vlan int, host bool) error {
 		args = append(args, "type=internal")
 	}
 
-	if _, err := ovsCmdWrapper(args); err == errAlreadyExists {
-		return err
-	} else if err != nil {
+	if _, err := ovsCmdWrapper(args); err != nil {
+		if ovsCommandError(err) {
+			if br, err2 := ovsPortBridge(tap); err2 == nil && br == bridge {
+				return errAlreadyExists
+			}
+		}
+
 		return fmt.Errorf("add port failed: %v", err)
 	}
 
 	return nil
 }
 
+// ovsPortBridge returns the name of the bridge that has the port, from
+// `ovs-vsctl port-to-br`. It returns an error when no bridge has the port.
+func ovsPortBridge(port string) (string, error) {
+	out, err := ovsCmdWrapper([]string{"port-to-br", port})
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(out), nil
+}
+
 // ovsDelPort removes a port from an openvswitch bridge.
 func ovsDelPort(bridge, tap string) error {
+	// --if-exists: a port that is already gone is not an error
 	args := []string{
+		"--if-exists",
 		"del-port",
 		bridge,
 		tap,
@@ -241,13 +284,7 @@ func ovsCmdWrapper(args []string) (string, error) {
 		return out, nil
 	}
 
-	if strings.Contains(out, "already exists") {
-		return "", errAlreadyExists
-	} else if strings.Contains(out, "no port named") {
-		return "", errNoSuchPort
-	}
-
-	return "", fmt.Errorf("ovs cmd failed: %v %v", args, out)
+	return "", fmt.Errorf("ovs cmd failed: %v %v: %w", args, out, err)
 }
 
 // ovsExec runs ovs-vsctl with args and returns its combined output. Tests
