@@ -8,6 +8,8 @@ name: Live Tests
 # (tests/live/containers/topology.mm), which runs containers next to a KVM VM.
 # The containers job also checks with tests/live/stop.sh that the containers
 # stop with minimega in Docker; the DEB Build workflow checks it for systemd.
+# The core job then runs the Python API smoke tests (tests/live/python) with
+# the same image, against a small topology of their own.
 #
 # Called by the Docker workflow: on master with the image it just pushed, on
 # pull requests with no image, so this job builds the checked-out code from
@@ -40,7 +42,8 @@ jobs:
   live:
     name: Live tests (${{ matrix.group }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # the core job also runs the Python API smoke tests
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
@@ -139,6 +142,37 @@ jobs:
           for mode in docker docker-host-cgroupns; do
             sudo LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" tests/live/stop.sh "$mode" "$IMAGE"
           done
+
+      - name: Set up Python for the Python API smoke tests
+        if: ${{ matrix.group == 'core' && !cancelled() }}
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run Python API smoke tests
+        # Runs even when the core group failed: it has its own topology and
+        # reuses the image and the guest image (the cached one, or the one
+        # the core run built).
+        if: ${{ matrix.group == 'core' && !cancelled() }}
+        run: |
+          python -m venv "${{ runner.temp }}/pysmoke"
+          # run.sh puts the checkout's package on PYTHONPATH; install only
+          # pytest and the package's dependencies.
+          "${{ runner.temp }}/pysmoke/bin/python" -m pip install -q pytest "pydantic>=2.6" "loguru>=0.7"
+          # sudo resets PATH; run.sh builds pyapigen with this Go
+          gobin="$(dirname "$(command -v go)")"
+          guest=()
+          if [ -z "${LIVE_GUEST_DIR:-}" ] && [ -f live-artifacts/guest/live.kernel ]; then
+            guest=(LIVE_GUEST_DIR="${{ github.workspace }}/live-artifacts/guest")
+          fi
+          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS \
+            PATH="${gobin}:${PATH}" \
+            LIVE_GROUP=python \
+            LIVE_PYTHON="${{ runner.temp }}/pysmoke/bin/python" \
+            LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts/python" \
+            LIVE_FORCE=1 \
+            "${guest[@]}" \
+            tests/live/run.sh "$IMAGE"
 
       - name: Fix artifact permissions
         if: always()

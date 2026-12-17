@@ -157,6 +157,11 @@ toggle.name = "Switch to light mode"
 
 [project.plugins.mkdocstrings.handlers.python]
 paths = ["lib"]
+# Links to Python's and pydantic's documentation; the build downloads them.
+inventories = [
+  "https://docs.python.org/3/objects.inv",
+  "https://docs.pydantic.dev/latest/objects.inv",
+]
 
 [project.plugins.mkdocstrings.handlers.python.options]
 docstring_style = "sphinx"
