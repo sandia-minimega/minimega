@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"io/ioutil"
 	"os"
 	"os/exec"
@@ -33,6 +34,8 @@ type dnsmasqServer struct {
 	Hostnames       map[string]string // map IP to hostname
 	DHCPopts        []string          // DHCP options
 	UpstreamServers []string          // upstream DNS servers to use
+
+	proc *os.Process // dnsmasq child process that minimega started
 }
 
 var (
@@ -42,6 +45,9 @@ var (
 	// dnsmasqLock guards dnsmasqServers: held by the CLI handlers and by the
 	// waiter goroutines that remove exited servers.
 	dnsmasqLock sync.Mutex
+
+	// dnsmasqSignal sends a signal to a dnsmasq process. Tests replace it.
+	dnsmasqSignal = func(p *os.Process, s os.Signal) error { return p.Signal(s) }
 )
 
 var dnsmasqCLIHandlers = []minicli.Handler{
@@ -75,7 +81,14 @@ additional argument.
 	dnsmasq start 10.0.0.1 10.0.0.2 10.0.254.254 /tmp/dnsmasq-extra.conf
 
 NOTE: If specifying an additional config file, you must provide the full path
-to the file.`,
+to the file.
+
+With dnsmasq 2.81 or newer and no user config file, minimega adds
+--dhcp-ignore-clid. dnsmasq then identifies each DHCP client by its MAC address
+only, and ignores dhcp-host=id: lines. Without a user config file, dnsmasq also
+reads its default config file, for example /etc/dnsmasq.conf. To use
+dhcp-host=id: lines, put them in a config file and give that file to minimega.
+You can add dhcp-ignore-clid to that file.`,
 		Patterns: []string{
 			"dnsmasq",
 			"dnsmasq start <listen address> <low dhcp range> <high dhcp range> [config]",
@@ -100,6 +113,9 @@ To set up a static IP allocation for a VM with the MAC address
 00:11:22:33:44:55:
 
 	dnsmasq configure 0 ip 00:11:22:33:44:55 172.17.0.50
+
+When you change static IP allocations or DHCP options, minimega sends SIGHUP to
+dnsmasq. dnsmasq then reads its DHCP files again and drops the old entries.
 
 To see DNS entries:
 
@@ -277,7 +293,12 @@ func (d *dnsmasqServer) writeDHCPhosts() {
 		contents = contents + fmt.Sprintf("%s,%s\n", mac, ip)
 	}
 
-	ioutil.WriteFile(filepath.Join(d.DHCPdir, "dhcp"), []byte(contents), 0755)
+	if err := ioutil.WriteFile(filepath.Join(d.DHCPdir, "dhcp"), []byte(contents), 0755); err != nil {
+		log.Error("write dnsmasq dhcp hosts: %v", err)
+		return
+	}
+
+	d.reload()
 }
 
 func (d *dnsmasqServer) writeDHCPopts() {
@@ -287,7 +308,12 @@ func (d *dnsmasqServer) writeDHCPopts() {
 		contents = contents + fmt.Sprintf("%s\n", opt)
 	}
 
-	ioutil.WriteFile(filepath.Join(d.DHCPoptsdir, "dhcp-options"), []byte(contents), 0755)
+	if err := ioutil.WriteFile(filepath.Join(d.DHCPoptsdir, "dhcp-options"), []byte(contents), 0755); err != nil {
+		log.Error("write dnsmasq dhcp options: %v", err)
+		return
+	}
+
+	d.reload()
 }
 
 func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -496,37 +522,12 @@ func dnsmasqStart(ip, min, max, config string) error {
 	var sErr bytes.Buffer
 
 	cmd := &exec.Cmd{
-		Path: p,
-		Args: []string{
-			p,
-			"--keep-in-foreground",
-			"--user=root",
-			fmt.Sprintf("--dhcp-hostsdir=%v", d.DHCPdir),
-			fmt.Sprintf("--dhcp-optsdir=%v", d.DHCPoptsdir),
-			fmt.Sprintf("--hostsdir=%v", d.Hostdir),
-			fmt.Sprintf("--pid-file=%v/dnsmasq.pid", d.Path),
-			fmt.Sprintf("--resolv-file=%v/resolv.conf", d.Path),
-		},
+		Path:   p,
+		Args:   d.args(p, config, dnsmasqVersion),
 		Env:    nil,
 		Dir:    "",
 		Stdout: &sOut,
 		Stderr: &sErr,
-	}
-
-	if ip != "" {
-		cmd.Args = append(cmd.Args, "--except-interface")
-		cmd.Args = append(cmd.Args, "lo")
-		cmd.Args = append(cmd.Args, "--listen-address")
-		cmd.Args = append(cmd.Args, ip)
-		cmd.Args = append(cmd.Args, "--bind-interfaces")
-		cmd.Args = append(cmd.Args, "--dhcp-range")
-		cmd.Args = append(cmd.Args, fmt.Sprintf("%v,%v", min, max))
-		cmd.Args = append(cmd.Args, fmt.Sprintf("--dhcp-leasefile=%v/dnsmasq.leases", d.Path))
-		cmd.Args = append(cmd.Args, "--dhcp-lease-max=4294967295")
-	}
-
-	if config != "" {
-		cmd.Args = append(cmd.Args, fmt.Sprintf("--conf-file=%v", config))
 	}
 
 	log.Debug("starting dnsmasq server with command: %v", cmd)
@@ -534,6 +535,10 @@ func dnsmasqStart(ip, min, max, config string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+
+	// --keep-in-foreground stops dnsmasq from forking, so this child process
+	// is also the process that writes the PID file.
+	d.proc = cmd.Process
 
 	id := dnsmasqID.Next()
 	dnsmasqServers[id] = d
@@ -561,6 +566,70 @@ func dnsmasqStart(ip, min, max, config string) error {
 	return nil
 }
 
+// args returns the command line for dnsmasq: p is the path of the dnsmasq
+// binary, config is the user configuration file or "", and versionFn probes
+// the dnsmasq version.
+func (d *dnsmasqServer) args(p, config string, versionFn func() ([]int, error)) []string {
+	args := []string{
+		p,
+		"--keep-in-foreground",
+		"--user=root",
+		fmt.Sprintf("--dhcp-hostsdir=%v", d.DHCPdir),
+		fmt.Sprintf("--dhcp-optsdir=%v", d.DHCPoptsdir),
+		fmt.Sprintf("--hostsdir=%v", d.Hostdir),
+		fmt.Sprintf("--pid-file=%v/dnsmasq.pid", d.Path),
+		fmt.Sprintf("--resolv-file=%v/resolv.conf", d.Path),
+	}
+
+	args = append(args, dnsmasqClientIDArgs(versionFn, config != "")...)
+
+	if d.Addr != "" {
+		args = append(args, "--except-interface")
+		args = append(args, "lo")
+		args = append(args, "--listen-address")
+		args = append(args, d.Addr)
+		args = append(args, "--bind-interfaces")
+		args = append(args, "--dhcp-range")
+		args = append(args, fmt.Sprintf("%v,%v", d.MinRange, d.MaxRange))
+		args = append(args, fmt.Sprintf("--dhcp-leasefile=%v/dnsmasq.leases", d.Path))
+		args = append(args, "--dhcp-lease-max=4294967295")
+	}
+
+	if config != "" {
+		args = append(args, fmt.Sprintf("--conf-file=%v", config))
+	}
+
+	return args
+}
+
+// dnsmasqClientIDArgs returns --dhcp-ignore-clid when there is no user
+// configuration file and versionFn reports dnsmasq 2.81 or newer. With this
+// option, dnsmasq identifies DHCP clients by MAC address only. VMs that boot
+// from one disk image can send the same client ID, and dnsmasq then gives
+// them the same address. minimega does not add the option with a user file:
+// dnsmasq then ignores dhcp-host=id:... lines, and no option undoes it.
+func dnsmasqClientIDArgs(versionFn func() ([]int, error), userConfig bool) []string {
+	if userConfig {
+		log.Debug("dnsmasq has a user configuration file, not adding --dhcp-ignore-clid")
+		return nil
+	}
+
+	version, err := versionFn()
+	if err != nil {
+		log.Warn("starting dnsmasq without --dhcp-ignore-clid: %v", err)
+		return nil
+	}
+
+	if !versionAtLeast(version, MIN_DNSMASQ_IGNORE_CLID) {
+		log.Warn("starting dnsmasq without --dhcp-ignore-clid: dnsmasq %v is older than %v",
+			printVersion(version), printVersion(MIN_DNSMASQ_IGNORE_CLID))
+		return nil
+	}
+
+	log.Debug("dnsmasq %v supports --dhcp-ignore-clid", printVersion(version))
+	return []string{"--dhcp-ignore-clid"}
+}
+
 func dnsmasqPath() (string, error) {
 	path, err := ioutil.TempDir(*f_base, "dnsmasq_")
 	os.Chmod(path, 0755)
@@ -573,21 +642,69 @@ func dnsmasqPID(id int) int {
 	if !ok {
 		return -1
 	}
-	path := c.Path
 
-	buf, err := ioutil.ReadFile(filepath.Join(path, "dnsmasq.pid"))
+	val, err := readDnsmasqPID(c.Path)
 	if err != nil {
-		log.Error("read dnsmasq pidfile: %v", err)
-		return -1
-	}
-
-	valString := strings.TrimSpace(string(buf))
-
-	val, err := strconv.Atoi(valString)
-	if err != nil {
-		log.Error("parse dnsmasq pid: %v", err)
+		log.Error("%v", err)
 		return -1
 	}
 
 	return val
+}
+
+// readDnsmasqPID reads the PID file that dnsmasq writes in path. A PID of 1 or
+// less is an error: kill(2) sends a signal to init, to the process group, or
+// to all processes for these values.
+func readDnsmasqPID(path string) (int, error) {
+	buf, err := ioutil.ReadFile(filepath.Join(path, "dnsmasq.pid"))
+	if err != nil {
+		return -1, fmt.Errorf("read dnsmasq pidfile: %w", err)
+	}
+
+	val, err := strconv.Atoi(strings.TrimSpace(string(buf)))
+	if err != nil {
+		return -1, fmt.Errorf("parse dnsmasq pid: %w", err)
+	}
+
+	if val <= 1 {
+		return -1, fmt.Errorf("invalid dnsmasq pid: %v", val)
+	}
+
+	return val, nil
+}
+
+// reload sends SIGHUP to the dnsmasq process so that it reads the DHCP host
+// and option files again. dnsmasq reads new and changed files in these
+// directories by itself, but it keeps the entries that were changed or
+// removed until it gets SIGHUP. Errors are logged and not returned because
+// the file write, which is the change that the user asked for, succeeded.
+//
+// SIGHUP ends a process that has no handler for it. reload sends it only when
+// the PID file exists, which shows that dnsmasq installed its handler, and
+// when the PID file names the child process that minimega started.
+func (d *dnsmasqServer) reload() {
+	pid, err := readDnsmasqPID(d.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		// dnsmasq writes its PID file before it reads these files for the
+		// first time, so a dnsmasq that is starting reads the new file.
+		log.Debug("dnsmasq in %v has no PID file yet, skipping reload", d.Path)
+		return
+	} else if err != nil {
+		log.Warn("cannot reload dnsmasq in %v: %v", d.Path, err)
+		return
+	}
+
+	if pid != d.proc.Pid {
+		log.Warn("cannot reload dnsmasq in %v: pid file has %v, minimega started %v", d.Path, pid, d.proc.Pid)
+		return
+	}
+
+	// os.Process sends nothing after Wait reaped the child, whose PID the OS
+	// can give to another process.
+	log.Debug("reloading dnsmasq pid %v", pid)
+	if err := dnsmasqSignal(d.proc, syscall.SIGHUP); errors.Is(err, os.ErrProcessDone) {
+		log.Debug("dnsmasq pid %v exited, skipping reload", pid)
+	} else if err != nil {
+		log.Warn("cannot reload dnsmasq pid %v: %v", pid, err)
+	}
 }
