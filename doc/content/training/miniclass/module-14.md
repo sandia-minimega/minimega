@@ -193,6 +193,8 @@ Description=miniccc
 
 [Service]
 ExecStart=/miniccc -v=false -serial /dev/virtio-ports/cc -logfile /var/log/miniccc.log
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -204,7 +206,7 @@ You may need to adjust the ExecStart command if you copied miniccc elsewhere. An
 systemctl enable miniccc.service
 ```
 
-This will start miniccc whenever the VM starts. If you are adding to a VM with snapshot=false, you should now shutdown the VM and save the disk image.
+This will start miniccc whenever the VM starts. If miniccc exits with an error, systemd starts it again after 5 seconds. If you are adding to a VM with snapshot=false, you should now shutdown the VM and save the disk image.
 
 #### Task Scheduler (Windows)
 
