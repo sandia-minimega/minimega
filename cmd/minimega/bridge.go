@@ -121,6 +121,11 @@ func bridgeInfo() string {
 	return o.String()
 }
 
+// writeHostTaps updates the host taps state file on disk.
+func writeHostTaps() {
+	mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+}
+
 // hostTapCreate creates a host tap based on the supplied arguments.
 func hostTapCreate(ns, b, tap string, v int) (string, error) {
 	if b == "" {
@@ -143,7 +148,7 @@ func hostTapCreate(ns, b, tap string, v int) (string, error) {
 	tap, err = br.CreateHostTap(tap, v)
 	if err == nil {
 		br.SetTapOwner(tap, ns, "")
-		mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+		writeHostTaps()
 	}
 
 	return tap, err
@@ -202,15 +207,21 @@ func hostTapDelete(ns *Namespace, s string) error {
 		// try every tap, so that one error does not keep the others
 		var errs []error
 		for tap := range ns.Taps {
+			if _, err := bridges.FindTap(tap); err != nil {
+				// tap went away with its bridge, nothing left to delete
+				delete(ns.Taps, tap)
+				continue
+			}
+
 			if err := delTap(tap); err != nil {
 				errs = append(errs, fmt.Errorf("%v: %w", tap, err))
 			}
 		}
 
 		err = errors.Join(errs...)
-		mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+		writeHostTaps()
 	} else if err = delTap(s); err == nil {
-		mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+		writeHostTaps()
 	}
 
 	// remove the deleted taps before the command returns
@@ -351,14 +362,11 @@ func mirrorDelete(ns *Namespace, name string) error {
 			return errors.New("not a valid mirror")
 		}
 
-		tap, err := bridges.FindTap(m)
-		if err != nil {
-			return err
-		}
-
-		br, err := getBridge(tap.Bridge)
-		if err != nil {
-			return err
+		br, ok := bridges.FindMirror(m)
+		if !ok {
+			// mirror went away with its bridge, nothing left to delete
+			delete(ns.Mirrors, m)
+			return nil
 		}
 
 		if err := br.DestroyMirror(m); err != nil {
