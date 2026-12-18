@@ -5,9 +5,7 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"sort"
@@ -52,14 +50,6 @@ func mux(done chan struct{}) {
 
 			return
 		})
-
-		if errors.Is(err, errTimeout) || errors.Is(err, io.EOF) {
-			log.Warn("server connection lost: resetting client")
-
-			// server connection lost, so reset client
-			resetClient()
-			return
-		}
 
 		if err != nil {
 			break
@@ -106,12 +96,24 @@ func mux(done chan struct{}) {
 			// server on a known frequency so the client can detect a loss of
 			// connection when using the virtual serial port.
 		default:
-			err = fmt.Errorf("unknown message type: %v", m.Type)
+			// a newer server can send types that this agent does not know
+			log.Warn("unknown message type: %v", m.Type)
 		}
 	}
 
-	log.Info("mux exit: %v", err)
+	// Any read or tunnel error means that the connection is lost. A mux that
+	// only returns leaves the agent connected to nothing.
+	log.Warn("server connection lost (%v): resetting client", err)
+
+	// A server that breaks each new connection must not make the agent dial
+	// at full speed.
+	time.Sleep(reconnectWait)
+	resetClient()
 }
+
+// reconnectWait is the wait before the agent dials again after a lost
+// connection.
+var reconnectWait = time.Second
 
 func commandHandler(done chan struct{}) {
 	for {
