@@ -185,7 +185,7 @@ func recover() error {
 				}
 
 				kvm.waitToKill(proc, wait)
-				kvm.Connect(ns.ccServer, false)
+				kvm.Connect(ns.ccServer)
 			}
 		}
 	}

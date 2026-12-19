@@ -30,6 +30,8 @@ const PART_SIZE = 1024 * 100
 
 var errClientTooOld = fmt.Errorf("miniccc client too old -- please update")
 
+var errSerialReplaced = errors.New("replaced by a newer serial connection")
+
 type Server struct {
 	// UseVMs controls whether ron uses VM callbacks or not (see ron.VM)
 	UseVMs bool
@@ -37,7 +39,10 @@ type Server struct {
 	// conns stores connected but not necessarily active connections. Includes
 	// serial connections.
 	conns map[string]net.Conn
-	// connsLock synchronizes access to conns
+	// serials holds the ID of the newest serial monitor for each path
+	serials  map[string]uint64
+	serialID uint64
+	// connsLock synchronizes access to conns, serials and serialID
 	connsLock sync.Mutex
 
 	// listeners stores listening sockets. Includes unix domain sockets and TCP
@@ -102,6 +107,7 @@ func newServer(path, subpath string, plumber *miniplumber.Plumber, reaperRate, c
 	s := &Server{
 		UseVMs:        true,
 		conns:         make(map[string]net.Conn),
+		serials:       make(map[string]uint64),
 		listeners:     make(map[string]net.Listener),
 		commands:      make(map[int]*Command),
 		clients:       make(map[string]*client),
@@ -305,13 +311,24 @@ func (s *Server) ListenUnix(path string) error {
 }
 
 // Dial a client serial port. The server will maintain this connection until a
-// client connects and then disconnects.
+// client connects and then disconnects. A later DialSerial on the same path
+// replaces this one.
 func (s *Server) DialSerial(path, uuid string) error {
+	s.connsLock.Lock()
+	s.serialID++
+	id := s.serialID
+	s.serials[path] = id
+	s.connsLock.Unlock()
+
 	dial := func(path string) (net.Conn, error) {
 		log.Info("dial serial: %v", path)
 
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
+
+		if s.serials[path] != id {
+			return nil, errSerialReplaced
+		}
 
 		// close any lingering connections to this client
 		if conn, ok := s.conns[path]; ok {
@@ -332,6 +349,14 @@ func (s *Server) DialSerial(path, uuid string) error {
 	// Monitor this client connection, reconnecting when the client handler
 	// completes if the VM still exists.
 	go func() {
+		defer func() {
+			s.connsLock.Lock()
+			if s.serials[path] == id {
+				delete(s.serials, path)
+			}
+			s.connsLock.Unlock()
+		}()
+
 		for {
 			s.clientLock.Lock()
 			_, exists := s.vms[uuid]
@@ -341,7 +366,7 @@ func (s *Server) DialSerial(path, uuid string) error {
 				log.Debug("vm %s (serial://%s) no longer exists -- closing serial connection", uuid, path)
 
 				s.connsLock.Lock()
-				if conn := s.conns[path]; conn != nil {
+				if conn := s.conns[path]; conn != nil && s.serials[path] == id {
 					conn.Close()
 					delete(s.conns, path)
 				}
@@ -351,7 +376,10 @@ func (s *Server) DialSerial(path, uuid string) error {
 			}
 
 			conn, err := dial(path)
-			if err != nil {
+			if errors.Is(err, errSerialReplaced) {
+				log.Debug("serial port %v: %v", path, err)
+				return
+			} else if err != nil {
 				log.Error("dialing serial port %v failed: %v", path, err)
 				return
 			}
