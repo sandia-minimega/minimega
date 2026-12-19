@@ -320,7 +320,7 @@ func (vm *AndroidVM) Screenshot(size int) ([]byte, error) {
 	return nil, errors.New("cannot take screenshot of android VM yet")
 }
 
-func (vm *AndroidVM) Connect(cc *ron.Server, reconnect bool) error {
+func (vm *AndroidVM) Connect(cc *ron.Server) error {
 	// Android guest-agent/backchannel support is intentionally deferred.
 	return nil
 }

@@ -192,3 +192,42 @@ func TestDialSerialReconnects(t *testing.T) {
 	goleak.VerifyNone(t, ignore)
 	vm.wantCalls(t, true, false, true, false)
 }
+
+// A VM killed and started again gets a new serial monitor. The old one, if it
+// was waiting to retry a handshake, must not dial the new QEMU and close the
+// connection of the new monitor.
+func TestDialSerialReplacesOldMonitor(t *testing.T) {
+	vm := &ccFakeVM{uuid: ccTestUUID}
+	s := newSessionServer(t, vm)
+	path := filepath.Join(socketDir(t), "serial")
+
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	if err := s.DialSerial(path, ccTestUUID); err != nil {
+		t.Fatalf("DialSerial: %v", err)
+	}
+
+	// the first QEMU exits before miniccc connects, so the old monitor waits
+	// to retry its handshake
+	acceptSerial(t, ln).Close()
+
+	if err := s.DialSerial(path, ccTestUUID); err != nil {
+		t.Fatalf("DialSerial: %v", err)
+	}
+
+	m := Message{Type: MESSAGE_CLIENT, Version: "v1", Client: &Client{Hostname: "guest"}}
+	p := startPeer(t, acceptSerial(t, ln), "", m)
+	p.waitReply(t)
+	waitCCCalls(t, vm, true)
+
+	ln.SetDeadline(time.Now().Add((CLIENT_RECONNECT_RATE + 1) * time.Second))
+	if conn, err := ln.Accept(); err == nil {
+		conn.Close()
+		t.Fatal("the old monitor dialed the serial port of the new QEMU")
+	}
+	vm.wantCalls(t, true)
+}

@@ -1063,14 +1063,8 @@ func (n *Namespace) Save(dir string) error {
 func (ns *Namespace) Start(target string) error {
 	// For each VM, start it if it's in a startable state.
 	return ns.VMs.Apply(target, func(vm VM, wild bool) (bool, error) {
-		// whether this is a reconnect for CC or not
-		reconnect := true
-
 		switch vm.GetState() {
 		case VM_BUILDING:
-			// always start building, first connect so reconnect=false
-			reconnect = false
-
 			// first launch, set affinity
 			if ns.affinityEnabled {
 				if err := ns.addAffinity(vm); err != nil {
@@ -1097,7 +1091,7 @@ func (ns *Namespace) Start(target string) error {
 			return true, err
 		}
 
-		if err := vm.Connect(ns.ccServer, reconnect); err != nil {
+		if err := vm.Connect(ns.ccServer); err != nil {
 			log.Warn("unable to connect to cc for vm %v: %v", vm.GetID(), err)
 		}
 

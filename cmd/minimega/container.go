@@ -297,6 +297,7 @@ type ContainerVM struct {
 	ptyUnixListener net.Listener
 	ptyTCPListener  net.Listener
 	netns           string
+	ccListening     bool // cc listens on the cc socket of the container
 
 	ConsolePort int
 
@@ -1185,8 +1186,9 @@ func containerShimReady(r io.ReadCloser) error {
 	return nil
 }
 
-func (vm *ContainerVM) Connect(cc *ron.Server, reconnect bool) error {
-	if !vm.Backchannel || reconnect {
+// Connect listens for cc once per container. The socket outlives a restart.
+func (vm *ContainerVM) Connect(cc *ron.Server) error {
+	if !vm.Backchannel || vm.ccListening {
 		return nil
 	}
 
@@ -1194,7 +1196,12 @@ func (vm *ContainerVM) Connect(cc *ron.Server, reconnect bool) error {
 
 	ccPath := filepath.Join(vm.effectivePath, "cc")
 
-	return cc.ListenUnix(ccPath)
+	if err := cc.ListenUnix(ccPath); err != nil {
+		return err
+	}
+
+	vm.ccListening = true
+	return nil
 }
 
 func (vm *ContainerVM) Disconnect(cc *ron.Server) error {

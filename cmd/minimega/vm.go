@@ -80,7 +80,7 @@ type VM interface {
 
 	SetCCActive(bool)
 	HasCC() bool
-	Connect(*ron.Server, bool) error
+	Connect(*ron.Server) error
 	Disconnect(*ron.Server) error
 
 	UpdateNetworks()
