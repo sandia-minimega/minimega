@@ -92,6 +92,36 @@ func TestBackoffIfRejected(t *testing.T) {
 	}
 }
 
+// waitToRedial ends the session before it waits, so the heartbeat of the
+// session cannot send on the failed connection during the wait. After an ack,
+// it still waits before the redial.
+func TestWaitToRedialEndsSessionFirst(t *testing.T) {
+	old := reconnectWait
+	reconnectWait = 300 * time.Millisecond
+	defer func() { reconnectWait = old }()
+
+	s := newSession(nil)
+	returned := make(chan struct{})
+	go func() {
+		waitToRedial(s, true)
+		close(returned)
+	}()
+
+	select {
+	case <-s.done:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("the session did not end before the wait")
+	}
+
+	select {
+	case <-returned:
+		t.Fatal("waitToRedial did not wait after an ack")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	<-returned
+}
+
 // A server that does not read must not block the magic bytes forever.
 func TestExchangeMagicServerDoesNotRead(t *testing.T) {
 	server, conn := net.Pipe()

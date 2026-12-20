@@ -54,16 +54,6 @@ func mux(s *session) {
 			return
 		})
 
-		if connLost(err) {
-			log.Warn("server connection lost: resetting client")
-
-			backoffIfRejected(tunnelStarted)
-
-			// server connection lost, so reset client
-			resetClient()
-			return
-		}
-
 		if err != nil {
 			break
 		}
@@ -115,12 +105,41 @@ func mux(s *session) {
 			// server on a known frequency so the client can detect a loss of
 			// connection when using the virtual serial port.
 		default:
-			err = fmt.Errorf("unknown message type: %v", m.Type)
+			// a newer server can send types that this agent does not know
+			log.Warn("unknown message type: %v", m.Type)
 		}
 	}
 
-	log.Info("mux exit: %v", err)
+	// Any read or tunnel error ends this connection. A mux that only returns
+	// leaves the agent connected to nothing, so reset the client in all cases.
+	if connLost(err) {
+		log.Warn("server connection lost: resetting client")
+	} else {
+		log.Warn("server connection failed (%v): resetting client", err)
+	}
+
+	waitToRedial(s, tunnelStarted)
+	resetClient()
 }
+
+// waitToRedial ends s, then waits before the agent dials again. acked is true
+// when the server accepted the connection.
+func waitToRedial(s *session, acked bool) {
+	// Stop the heartbeat and the command handler of this session before the
+	// wait, so they cannot send on the failed connection.
+	s.close()
+
+	backoffIfRejected(acked)
+	if acked {
+		// A server that breaks each new connection must not make the agent
+		// dial at full speed.
+		time.Sleep(reconnectWait)
+	}
+}
+
+// reconnectWait is the wait before the agent dials again after a connection
+// that the server accepted fails.
+var reconnectWait = time.Second
 
 // killOnly reports whether a command only kills processes. It does no other
 // work that must keep its place in the queue.
