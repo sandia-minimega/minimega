@@ -6,8 +6,10 @@ package main
 
 import (
 	"encoding/gob"
+	"errors"
 	"io"
 	"net"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -17,16 +19,31 @@ const (
 	MODE_PIPE
 )
 
+// acceptRetry is how long to wait after an Accept error. It is a variable so
+// that tests can replace it.
+var acceptRetry = 100 * time.Millisecond
+
 func commandSocketStart(path string) {
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		log.Fatalln(err)
 	}
 
+	commandSocketServe(l)
+}
+
+// commandSocketServe handles the clients that connect to l until l is closed.
+func commandSocketServe(l net.Listener) {
 	for {
 		conn, err := l.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
 			log.Error("command socket: %v", err)
+			// do not use all of the CPU when the error stays
+			time.Sleep(acceptRetry)
+			continue
 		}
 		log.Debugln("client connected")
 		go commandSocketHandle(conn)

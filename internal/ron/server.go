@@ -5,7 +5,9 @@
 package ron
 
 import (
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -42,7 +44,8 @@ type Server struct {
 	// serials holds the ID of the newest serial monitor for each path
 	serials  map[string]uint64
 	serialID uint64
-	// connsLock synchronizes access to conns, serials and serialID
+	// connsLock synchronizes access to conns, serials and serialID. Lock
+	// order: connsLock before clientLock, never the reverse.
 	connsLock sync.Mutex
 
 	// listeners stores listening sockets. Includes unix domain sockets and TCP
@@ -55,8 +58,16 @@ type Server struct {
 	commands map[int]*Command // map of active commands
 	// commandCounter is the next available command ID
 	commandCounter int
+	// commandSerial is the Serial of the last command. ClearCommands does
+	// not reset it. It starts at the time the server started, so a new
+	// server does not reuse the serials of an old one.
+	commandSerial uint64
 	// commandLock synchronizes access to commands and commandCounter
 	commandLock sync.Mutex
+	// routeLock keeps the command messages to one client in order, because
+	// sendCommands writes them after it releases commandLock. Lock order:
+	// routeLock before commandLock.
+	routeLock sync.Mutex
 
 	clients    map[string]*client // map of active clients, each of which have a running handler
 	vms        map[string]VM      // map of uuid -> VM
@@ -66,6 +77,15 @@ type Server struct {
 	// updateTimeout limits how long the server holds commands for a client
 	// after it sends an update. Zero means UPDATE_TIMEOUT.
 	updateTimeout time.Duration
+
+	// handshakeTimeout limits the reads and the reply write of the handshake
+	// of a new connection. Zero means CLIENT_EXPIRED seconds for the reads and
+	// HEARTBEAT_RATE seconds for the write.
+	handshakeTimeout time.Duration
+
+	// redialDelay is how long DialSerial waits before it tries a serial port
+	// again. Zero means CLIENT_RECONNECT_RATE seconds.
+	redialDelay time.Duration
 
 	// hashes caches the SHA-256 hashes of staged update binaries
 	hashes   map[string]stagedHash
@@ -121,6 +141,7 @@ func newServer(path, subpath string, plumber *miniplumber.Plumber, reaperRate, c
 		reaperRate:    reaperRate,
 		clientExpiry:  clientExpiry,
 		plumber:       plumber,
+		commandSerial: uint64(time.Now().UnixNano()),
 	}
 
 	// the response folder is created when the first response or file arrives
@@ -310,9 +331,36 @@ func (s *Server) ListenUnix(path string) error {
 	return nil
 }
 
-// Dial a client serial port. The server will maintain this connection until a
-// client connects and then disconnects. A later DialSerial on the same path
-// replaces this one.
+func (s *Server) redialInterval() time.Duration {
+	if s.redialDelay > 0 {
+		return s.redialDelay
+	}
+	return CLIENT_RECONNECT_RATE * time.Second
+}
+
+// handshakeReadLimit is how long a new connection has to send its part of the
+// handshake. A slow guest hashes its binary between the magic bytes and its
+// first message, so the limit is long.
+func (s *Server) handshakeReadLimit() time.Duration {
+	if s.handshakeTimeout > 0 {
+		return s.handshakeTimeout
+	}
+	return CLIENT_EXPIRED * time.Second
+}
+
+// handshakeWriteLimit is how long the write of the handshake reply can take.
+// handshake holds clientLock during that write, so the limit is short.
+func (s *Server) handshakeWriteLimit() time.Duration {
+	if s.handshakeTimeout > 0 {
+		return s.handshakeTimeout
+	}
+	return HEARTBEAT_RATE * time.Second
+}
+
+// Dial a client serial port. The server will maintain this connection until
+// the VM is unregistered, the server is destroyed or a later DialSerial on the
+// same path replaces this one. A VM that quit has no serial port, so the
+// monitor keeps dialing until the VM starts again or a new QEMU replaces it.
 func (s *Server) DialSerial(path, uuid string) error {
 	s.connsLock.Lock()
 	s.serialID++
@@ -328,6 +376,11 @@ func (s *Server) DialSerial(path, uuid string) error {
 
 		if s.serials[path] != id {
 			return nil, errSerialReplaced
+		}
+
+		// Destroy closed the connections already. A new one would stay open.
+		if s.destroyed() {
+			return nil, errors.New("server is destroyed")
 		}
 
 		// close any lingering connections to this client
@@ -349,50 +402,71 @@ func (s *Server) DialSerial(path, uuid string) error {
 	// Monitor this client connection, reconnecting when the client handler
 	// completes if the VM still exists.
 	go func() {
-		defer func() {
-			s.connsLock.Lock()
-			if s.serials[path] == id {
-				delete(s.serials, path)
+		var failed bool
+
+		// stop ends the monitor. A newer monitor for this path owns the
+		// connection, so stop leaves it alone. Caller must hold connsLock.
+		stop := func() {
+			if s.serials[path] != id {
+				return
 			}
-			s.connsLock.Unlock()
-		}()
+			if conn := s.conns[path]; conn != nil {
+				conn.Close()
+				delete(s.conns, path)
+			}
+			delete(s.serials, path)
+		}
 
 		for {
+			// Check under connsLock, so stop and a new DialSerial for this
+			// path do not interleave.
+			s.connsLock.Lock()
 			s.clientLock.Lock()
 			_, exists := s.vms[uuid]
 			s.clientLock.Unlock()
 
-			if !exists {
+			if !exists || s.destroyed() {
 				log.Debug("vm %s (serial://%s) no longer exists -- closing serial connection", uuid, path)
-
-				s.connsLock.Lock()
-				if conn := s.conns[path]; conn != nil && s.serials[path] == id {
-					conn.Close()
-					delete(s.conns, path)
-				}
+				stop()
 				s.connsLock.Unlock()
 
 				return
 			}
+			s.connsLock.Unlock()
 
 			conn, err := dial(path)
 			if errors.Is(err, errSerialReplaced) {
 				log.Debug("serial port %v: %v", path, err)
 				return
 			} else if err != nil {
-				log.Error("dialing serial port %v failed: %v", path, err)
-				return
+				// A VM that quit has no serial port until it starts again.
+				// Log only the first error in a row as an error.
+				if failed {
+					log.Debug("dialing serial port %v failed: %v", path, err)
+				} else {
+					log.Error("dialing serial port %v failed: %v", path, err)
+				}
+				failed = true
+				time.Sleep(s.redialInterval())
+
+				continue
 			}
+			failed = false
 
 			cli, err := s.handshake(conn, uuid)
 			if err != nil {
 				if errors.Is(err, errClientTooOld) {
 					log.Error("%v", err.Error())
+
+					s.connsLock.Lock()
+					stop()
+					s.connsLock.Unlock()
+
 					return
 				}
 
 				log.Debug("handshake failed (due to %v) - retrying", err)
-				time.Sleep(CLIENT_RECONNECT_RATE * time.Second)
+				time.Sleep(s.redialInterval())
 
 				continue
 			}
@@ -438,6 +512,8 @@ func (s *Server) NewCommand(c *Command) int {
 
 	s.commandCounter++
 	c.ID = s.commandCounter
+	s.commandSerial++
+	c.Serial = s.commandSerial
 
 	s.commands[c.ID] = c
 
@@ -866,7 +942,8 @@ func (s *Server) makeResponseDir() error {
 }
 
 // recvFile writes part of a file that a client sent to the response folder.
-func (s *Server) recvFile(uuid string, f *File) error {
+// tmps holds the temporary file of each transfer that is in progress.
+func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	if err := s.makeResponseDir(); err != nil {
 		return err
 	}
@@ -877,7 +954,15 @@ func (s *Server) recvFile(uuid string, f *File) error {
 	}
 
 	fpath := filepath.Join(s.responsePath(&f.ID), uuid, f.Name)
-	return f.Recv(fpath)
+	tmp := tmps[fpath]
+	err := f.Recv(fpath, &tmp)
+	if tmp == "" {
+		delete(tmps, fpath)
+	} else {
+		tmps[fpath] = tmp
+	}
+
+	return err
 }
 
 // serve
@@ -908,17 +993,22 @@ func (s *Server) serve(addr string, ln net.Listener) {
 		remote := conn.RemoteAddr()
 
 		log.Debug("client connected: %v -> %v", remote, addr)
-		c, err := s.handshake(conn, "")
-		if err != nil {
-			if err != io.EOF {
-				// suppress these, VM was probably never started
-				log.Error("handshake failed: %v", err)
-			}
-			conn.Close()
-			continue
-		}
 
+		// handshake reads from the client, so run it apart from the accept
+		// loop and do not let a silent client hold it for ever.
 		go func() {
+			conn.SetReadDeadline(time.Now().Add(s.handshakeReadLimit()))
+			c, err := s.handshake(conn, "")
+			if err != nil {
+				if err != io.EOF {
+					// suppress these, VM was probably never started
+					log.Error("handshake failed: %v", err)
+				}
+				conn.Close()
+				return
+			}
+			conn.SetReadDeadline(time.Time{})
+
 			s.clientHandler(c)
 			log.Debug("client disconnected: %v -> %v", remote, addr)
 		}()
@@ -974,6 +1064,12 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
 
+	// Destroy waits for the clients to go. A handshake that ends after
+	// Destroy started must not add a client.
+	if s.destroyed() {
+		return nil, errors.New("server is destroyed")
+	}
+
 	if _, ok := s.clients[m.Client.UUID]; ok {
 		return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
 	}
@@ -990,6 +1086,13 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		}
 		if !ok {
 			return nil, fmt.Errorf("unregistered client %v", m.Client.UUID)
+		}
+
+		// the client registers under the unmangled UUID, so check that one
+		if c.mangled {
+			if _, ok := s.clients[unmangle(m.Client.UUID)]; ok {
+				return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
+			}
 		}
 
 		namespace = vm.GetNamespace()
@@ -1028,9 +1131,8 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, fmt.Errorf("client %s: %w", m.Client.UUID, errClientTooOld)
 	}
 
-	// set write deadline to prevent ron from hanging
-	conn.SetWriteDeadline(time.Now().Add(HEARTBEAT_RATE * time.Second))
-	if err := c.sendMessage(&m); err != nil {
+	// limit the write, so a client that does not read cannot hold clientLock
+	if err := c.sendMessageWithin(&m, s.handshakeWriteLimit()); err != nil {
 		// client disconnected before it read the full handshake
 		close(c.cancelHeartbeat)
 		if err != io.EOF {
@@ -1038,12 +1140,12 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		}
 		return nil, err
 	}
-	conn.SetWriteDeadline(time.Time{})
 
 	c.Client = m.Client
 	if c.mangled {
 		c.UUID = unmangle(m.Client.UUID)
 	}
+	c.uuid = c.UUID
 	log.Debug("new client: %v", m.Client)
 
 	c.checkin = time.Now()
@@ -1086,7 +1188,7 @@ func (s *Server) clientHandler(c *client) {
 	defer local.Close()
 	defer remote.Close()
 
-	go Trunk(remote, c.UUID, c.sendMessage)
+	go Trunk(remote, c.uuid, c.sendMessage)
 
 	go func() {
 		tunnel, err := minitunnel.Dial(local)
@@ -1098,12 +1200,20 @@ func (s *Server) clientHandler(c *client) {
 		s.clientLock.Lock()
 		defer s.clientLock.Unlock()
 
-		log.Debug("minitunnel created for %v", c.UUID)
+		log.Debug("minitunnel created for %v", c.uuid)
 		c.tunnel = tunnel
 	}()
 
 	// send the commands to our new client
-	go s.sendCommands(c.UUID)
+	go s.sendCommands(c.uuid)
+
+	// A transfer that the client does not finish leaves its temporary file.
+	tmps := make(map[string]string)
+	defer func() {
+		for _, tmp := range tmps {
+			os.Remove(tmp)
+		}
+	}()
 
 	var err error
 
@@ -1126,23 +1236,23 @@ func (s *Server) clientHandler(c *client) {
 				_, err = remote.Write(m.Tunnel)
 			case MESSAGE_FILE:
 				if m.Error != "" {
-					log.Error("file error from %v: %v", c.UUID, m.Error)
+					log.Error("file error from %v: %v", c.uuid, m.Error)
 					continue
 				}
 				if m.File == nil {
-					err = fmt.Errorf("file message from %v without a file", c.UUID)
+					err = fmt.Errorf("file message from %v without a file", c.uuid)
 					break
 				}
 				if m.File.Data == nil && m.File.Offset == 0 {
 					// client requested file
-					err = s.sendFile(c, m.File.Name)
+					err = s.sendFile(c, m.File)
 				} else {
 					// client sent file
-					err = s.recvFile(c.UUID, m.File)
+					err = s.recvFile(c.uuid, m.File, tmps)
 				}
 			case MESSAGE_CLIENT:
 				if m.Client == nil {
-					err = fmt.Errorf("client message from %v without a client", c.UUID)
+					err = fmt.Errorf("client message from %v without a client", c.uuid)
 					break
 				}
 				if c.mangled {
@@ -1235,8 +1345,10 @@ func (s *Server) dropClient(c *client) {
 // sendCommands send a commands message to the specified UUID. If UUID is not
 // specified, the message is sent to all active clients.
 func (s *Server) sendCommands(uuid string) {
+	s.routeLock.Lock()
+	defer s.routeLock.Unlock()
+
 	s.commandLock.Lock()
-	defer s.commandLock.Unlock()
 
 	m := &Message{
 		Type:     MESSAGE_COMMAND,
@@ -1251,7 +1363,11 @@ func (s *Server) sendCommands(uuid string) {
 		}
 	}
 
-	s.route(m)
+	write := s.route(m)
+
+	// do not hold commandLock during the network writes
+	s.commandLock.Unlock()
+	write()
 }
 
 // NewFilesSendCommand creates a command to send to clients to read the listed
@@ -1306,16 +1422,33 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 	return cmd, nil
 }
 
-// sendFile reads the file and sends it in multiple chunks to the client.
-func (s *Server) sendFile(c *client, filename string) error {
-	log.Debug("sendFile: %v to %v", filename, c.UUID)
+// sendFile reads the requested file and sends it in multiple chunks to the
+// client. If the request has the size and hash of the client copy and the
+// server file matches, it sends one Unchanged message instead.
+func (s *Server) sendFile(c *client, req *File) error {
+	filename := req.Name
+	log.Debug("sendFile: %v to %v", filename, c.uuid)
+
+	send := func(dir, fpath string) error {
+		if req.Hash != "" && sameFile(fpath, req.Size, req.Hash) {
+			rel, err := filepath.Rel(dir, fpath)
+			if err != nil {
+				return err
+			}
+			return c.sendMessage(&Message{
+				Type: MESSAGE_FILE,
+				File: &File{Name: rel, Unchanged: true, EOF: true},
+			})
+		}
+		return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
+	}
 
 	// the name comes from the guest, keep it inside the files dir, links
 	// included. Names can leave the subpath: NewFilesSendCommand sends
 	// "../shared" for a file in the files dir.
 	root, err := filepath.EvalSymlinks(s.path)
 	if err != nil {
-		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
+		return fmt.Errorf("invalid file request from client %q: %q", c.uuid, filename)
 	}
 	inFiles := func(p string) bool { return inFilesDir(s.path, root, p) }
 
@@ -1324,15 +1457,36 @@ func (s *Server) sendFile(c *client, filename string) error {
 	fpath := filepath.Join(dir, filename)
 	if _, err := os.Stat(fpath); err == nil && inFiles(fpath) {
 		// found file in subpath
-		return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
+		return send(dir, fpath)
 	}
 
 	dir = s.path
 	fpath = filepath.Join(dir, filename)
 	if !inFiles(fpath) {
-		return fmt.Errorf("invalid file request from client %q: %q", c.UUID, filename)
+		return fmt.Errorf("invalid file request from client %q: %q", c.uuid, filename)
 	}
-	return SendFile(dir, fpath, 0, PART_SIZE, c.sendMessage)
+	return send(dir, fpath)
+}
+
+// sameFile reports whether the regular file at fpath has the given size and
+// sha256 hash (hex). It hashes the file only when the size matches.
+func sameFile(fpath string, size int64, hash string) bool {
+	f, err := os.Open(fpath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
+		return false
+	}
+
+	// a failed read gives a partial hash, which does not match
+	h := sha256.New()
+	io.Copy(h, f)
+
+	return hex.EncodeToString(h.Sum(nil)) == hash
 }
 
 // inFilesDir reports whether p, a path under dir, stays inside dir once its
@@ -1366,29 +1520,42 @@ func inFilesDir(dir, root, p string) bool {
 	return true
 }
 
-// route an outgoing message to one or all clients, according to UUID
-func (s *Server) route(m *Message) {
+// route an outgoing message to one or all clients, according to UUID. route
+// picks the clients and their messages while it holds clientLock. It returns a
+// function that writes them. The caller must hold commandLock when it calls
+// route. It calls the returned function after it releases commandLock and
+// clientLock, so a client that does not read cannot block their other users.
+// The caller must hold routeLock until the function returns, which keeps the
+// messages to one client in order.
+func (s *Server) route(m *Message) func() {
 	var maxCommandID int
-	var issuedLock sync.Mutex
 	for i := range m.Commands {
 		if i > maxCommandID {
 			maxCommandID = i
 		}
 	}
 
-	handleUUID := func(uuid string) {
+	type outgoing struct {
+		uuid string
+		c    *client
+		m    *Message
+	}
+
+	// prepare returns the message to send to the client, or nil if there is
+	// nothing to send. The caller must hold clientLock.
+	prepare := func(uuid string) *outgoing {
 		// create locally scoped pointer to message
 		m := m
 
 		c, ok := s.clients[uuid]
 		if !ok {
 			log.Error("no such client %v", uuid)
-			return
+			return nil
 		}
 
 		if c.maxCommandID == maxCommandID {
 			log.Debug("no commands for %v", uuid)
-			return
+			return nil
 		}
 
 		if m.Type == MESSAGE_COMMAND {
@@ -1401,7 +1568,7 @@ func (s *Server) route(m *Message) {
 				if !s.loadVMTags(uuid, c, filters) {
 					// odd, someone must have unregistered the client...
 					log.Error("unregistered client %v", uuid)
-					return
+					return nil
 				}
 			}
 
@@ -1419,13 +1586,11 @@ func (s *Server) route(m *Message) {
 			if len(m2.Commands) == 0 {
 				c.maxCommandID = maxCommandID
 				log.Debug("no commands for %v", uuid)
-				return
+				return nil
 			}
 
 			// keep maxCommandID so that the commands are sent after the update
 			if c.updating {
-				issuedLock.Lock()
-				defer issuedLock.Unlock()
 				for id, cmd := range m2.Commands {
 					if cmd.Once {
 						s.commands[id].holdFor(uuid)
@@ -1433,7 +1598,7 @@ func (s *Server) route(m *Message) {
 				}
 
 				log.Info("holding %v commands for %v during its update", len(m2.Commands), uuid)
-				return
+				return nil
 			}
 
 			c.maxCommandID = maxCommandID
@@ -1441,45 +1606,61 @@ func (s *Server) route(m *Message) {
 			m = &m2
 		}
 
-		if err := c.sendMessage(m); err != nil {
+		return &outgoing{uuid, c, m}
+	}
+
+	send := func(o *outgoing) {
+		if err := o.c.sendMessage(o.m); err != nil {
 			if strings.Contains(err.Error(), "broken pipe") {
-				log.Debug("client disconnected: %v", uuid)
+				log.Debug("client disconnected: %v", o.uuid)
 			} else {
-				log.Info("unable to send message to %v: %v", uuid, err)
+				log.Info("unable to send message to %v: %v", o.uuid, err)
 			}
-		} else if m.Type == MESSAGE_COMMAND {
-			issuedLock.Lock()
-			defer issuedLock.Unlock()
-			for id := range m.Commands {
-				s.commands[id].Issued++
-				delete(s.commands[id].heldFor, uuid)
+		} else if o.m.Type == MESSAGE_COMMAND {
+			s.commandLock.Lock()
+			defer s.commandLock.Unlock()
+			for id, sent := range o.m.Commands {
+				// During the write, the command can be deleted, and a new
+				// command can get its ID. Serial tells them apart.
+				if cmd, ok := s.commands[id]; ok && cmd.Serial == sent.Serial {
+					cmd.Issued++
+					delete(cmd.heldFor, o.uuid)
+				}
 			}
 		}
 	}
 
-	// handleUUID doesn't modify the clients map so we can allow parallel reads
+	var out []*outgoing
+
 	s.clientLock.Lock()
-	defer s.clientLock.Unlock()
-
 	if m.UUID != "" {
-		handleUUID(m.UUID)
-		return
+		if o := prepare(m.UUID); o != nil {
+			out = append(out, o)
+		}
+	} else {
+		for uuid := range s.clients {
+			if o := prepare(uuid); o != nil {
+				out = append(out, o)
+			}
+		}
 	}
+	s.clientLock.Unlock()
 
-	var wg sync.WaitGroup
+	// send to all clients in parallel
+	return func() {
+		var wg sync.WaitGroup
+		for _, o := range out {
+			wg.Add(1)
 
-	// send commands to all clients, in parallel
-	for uuid := range s.clients {
-		wg.Add(1)
+			go func(o *outgoing) {
+				defer wg.Done()
 
-		go func(uuid string) {
-			defer wg.Done()
+				send(o)
+			}(o)
+		}
 
-			handleUUID(uuid)
-		}(uuid)
+		wg.Wait()
 	}
-
-	wg.Wait()
 }
 
 // loadVMTags sets c.Tags from the tags of the VM registered for uuid, then

@@ -16,9 +16,10 @@ import (
 // the UUID. Returns the TCP port or an error.
 func (s *Server) ListenUFS(uuid string) (int, error) {
 	s.clientLock.Lock()
-	defer s.clientLock.Unlock()
-
 	c, ok := s.clients[uuid]
+	s.clientLock.Unlock()
+
+	// the send can block, so it runs without clientLock
 	if !ok {
 		return 0, fmt.Errorf("no such client: %v", uuid)
 	}
@@ -61,28 +62,47 @@ func (s *Server) ListenUFS(uuid string) (int, error) {
 				c.Lock()
 				defer c.Unlock()
 
-				c.ufsListener = nil
+				// a newer ListenUFS may have replaced this listener
+				if c.ufsListener == l {
+					c.ufsListener = nil
+				}
 				return
 			}
 
 			log.Info("new connection from %v", conn.RemoteAddr())
 			c.Lock()
+			if c.ufsListener != l {
+				// The session ended during Accept. Nothing would close a
+				// tunnel on conn. The closed listener ends the loop.
+				c.Unlock()
+				conn.Close()
+				continue
+			}
 			c.ufsConn = conn
 			c.Unlock()
 
 			// blocks until connection is done
-			Trunk(conn, c.UUID, func(m *Message) error {
+			Trunk(conn, c.uuid, func(m *Message) error {
 				m.Type = MESSAGE_UFS
 				m.UfsMode = UFS_DATA
 
 				return c.sendMessage(m)
 			})
 
+			// DisconnectUFS or a newer session may have replaced conn. Then
+			// they already told the guest, so do not send UFS_CLOSE again.
 			c.Lock()
-			c.ufsConn = nil
+			current := c.ufsConn == conn
+			if current {
+				c.ufsConn = nil
+			}
 			c.Unlock()
 
 			conn.Close()
+
+			if !current {
+				continue
+			}
 
 			m := &Message{
 				Type:    MESSAGE_UFS,
@@ -145,7 +165,7 @@ func (c *client) ufsMessage(m *Message) {
 	c.Unlock()
 
 	if conn == nil {
-		log.Debug("dropping ufs message for %v: no active connection", c.UUID)
+		log.Debug("dropping ufs message for %v: no active connection", c.uuid)
 		return
 	}
 

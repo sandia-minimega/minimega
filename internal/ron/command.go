@@ -39,6 +39,12 @@ var ValidSessions = []Session{SessionUser, SessionElevated}
 type Command struct {
 	ID int
 
+	// Serial is unique for each command of a server. cc clear commands sets
+	// the ID counter back to zero, but not Serial, so a client can tell a
+	// command that the server sends again from a new command with the same
+	// ID. It is zero from an older server.
+	Serial uint64
+
 	// run command in the background and return immediately
 	Background bool
 
@@ -100,6 +106,10 @@ type Command struct {
 	// Session runs the command in the logged-in user's desktop session
 	// instead of the client's own. Empty or one of the Session values.
 	Session Session
+
+	// Timeout limits how long the command runs. The client kills the command
+	// when the time is up. Zero means no limit.
+	Timeout time.Duration
 }
 
 type Response struct {
@@ -166,6 +176,7 @@ func (f *Filter) String() string {
 func (c *Command) Copy() *Command {
 	c2 := &Command{
 		ID:         c.ID,
+		Serial:     c.Serial,
 		Background: c.Background,
 		PID:        c.PID,
 		KillAll:    c.KillAll,
@@ -177,6 +188,7 @@ func (c *Command) Copy() *Command {
 		Stdout:     c.Stdout,
 		Stderr:     c.Stderr,
 		Session:    c.Session,
+		Timeout:    c.Timeout,
 	}
 
 	// make deep copies

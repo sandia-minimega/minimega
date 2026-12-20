@@ -24,8 +24,10 @@ var deployCLIHandlers = []minicli.Handler{
 deploy copies and runs minimega on remote nodes, facilitating the deployment of
 minimega to a cluster. By default, deploy will launch minimega with the same
 flags used when starting this minimega, and add the -nostdin flag so that the
-remote minimega can be backgrounded. For example, to launch minimega on nodes
-kn1 and kn2:
+remote minimega can be backgrounded. deploy leaves out the flags that make
+minimega print and exit or act as a client: -suggest, -completion, -e,
+-version, -attach, -pipe and -cli. Flags set with "deploy flags" replace the
+default flags. For example, to launch minimega on nodes kn1 and kn2:
 
 	deploy launch kn[1-2]
 
@@ -60,7 +62,8 @@ By default, stdout and stderr are written to /dev/null.
 		HelpShort: "reset deploy flags",
 		HelpLong: `
 Reset the deploy flags to their default value, which is equal to the launch
-flags used when launching minimega.`,
+flags used when launching minimega, less the flags that make minimega print and
+exit or act as a client.`,
 		Patterns: []string{
 			"clear deploy flags",
 		},
@@ -209,11 +212,24 @@ func deployGetFlags() string {
 
 	// Default to having all mesh nodes using this node as the head node for
 	// logging and file transfer purposes.
-	flags := []string{fmt.Sprintf("-headnode=%s", hostname)}
+	return strings.Join(deployFlagArgs(flag.CommandLine, hostname), " ")
+}
 
-	flag.VisitAll(func(f *flag.Flag) {
+// deployFlagArgs returns the flags of fs as arguments for a remote minimega,
+// with headnode as its head node.
+func deployFlagArgs(fs *flag.FlagSet, headnode string) []string {
+	flags := []string{fmt.Sprintf("-headnode=%s", headnode)}
+
+	fs.VisitAll(func(f *flag.Flag) {
 		// ignore headnode setting for this node (will likely be empty)
 		if f.Name == "headnode" {
+			return
+		}
+
+		// A one-shot flag makes the remote minimega print and exit, or act
+		// as a client, and not run as a node. An empty -suggest= counts as
+		// set.
+		if oneShotFlags[f.Name] {
 			return
 		}
 
@@ -224,7 +240,7 @@ func deployGetFlags() string {
 		}
 	})
 
-	return strings.Join(flags, " ")
+	return flags
 }
 
 func cliDeployClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
