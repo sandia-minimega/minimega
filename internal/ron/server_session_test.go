@@ -127,6 +127,7 @@ func newSessionServer(t *testing.T, vms ...VM) *Server {
 	s := newCCTestServer(vms...)
 	s.path = t.TempDir()
 	s.conns = map[string]net.Conn{}
+	s.serials = map[string]uint64{}
 	s.listeners = map[string]net.Listener{}
 	s.handlerDone = make(chan struct{})
 

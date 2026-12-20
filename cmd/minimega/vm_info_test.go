@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"reflect"
 	"strconv"
 	"testing"
@@ -351,6 +352,62 @@ func TestKVMDisconnectClearsCCActive(t *testing.T) {
 				t.Errorf("cc_active = %q after Disconnect, want %v", got, want)
 			}
 		})
+	}
+}
+
+// A VM whose first launch failed was never connected to cc, so cc must dial
+// its serial port when vm start launches it again. Starting the same QEMU
+// again, as after vm stop, must not dial a second time.
+func TestKVMConnectDialsOncePerQEMU(t *testing.T) {
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	cc, err := ron.NewServer(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cc.Destroy)
+
+	vm := testFlushableKVM(t, 1, "vm-1", "test", VM_RUNNING)
+	vm.Backchannel = true
+
+	// stands in for the serial port of QEMU
+	ln, err := net.Listen("unix", vm.path("cc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	dials := make(chan net.Conn, 2)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dials <- conn
+		}
+	}()
+
+	for i := 0; i < 2; i++ {
+		if err := vm.Connect(cc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	select {
+	case conn := <-dials:
+		t.Cleanup(func() { conn.Close() })
+	case <-time.After(5 * time.Second):
+		t.Fatal("cc did not dial the serial port")
+	}
+
+	select {
+	case conn := <-dials:
+		conn.Close()
+		t.Fatal("cc dialed the serial port twice")
+	case <-time.After(time.Second):
 	}
 }
 

@@ -266,6 +266,9 @@ type KvmVM struct {
 
 	// onExit, if set, receives the VM name when QEMU exits.
 	onExit *exitHook
+
+	// ccDialed is set once cc dials the serial port of the current QEMU.
+	ccDialed bool
 }
 
 type BlockDevice struct {
@@ -968,6 +971,9 @@ func (vm *KvmVM) createBonds() error {
 func (vm *KvmVM) launch() error {
 	log.Info("launching vm: %v", vm.ID)
 
+	// a new QEMU has a new serial port for cc to dial
+	vm.ccDialed = false
+
 	// If this is the first time launching the VM, do the final configuration
 	// check and create directories for it.
 	if vm.State == VM_BUILDING {
@@ -1167,17 +1173,20 @@ func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
 	}()
 }
 
-func (vm *KvmVM) Connect(cc *ron.Server, reconnect bool) error {
-	if !vm.Backchannel {
+// Connect dials cc once per QEMU. ron keeps that serial connection until QEMU
+// exits, also across a pause.
+func (vm *KvmVM) Connect(cc *ron.Server) error {
+	if !vm.Backchannel || vm.ccDialed {
 		return nil
 	}
 
-	if !reconnect {
-		cc.RegisterVM(vm)
+	cc.RegisterVM(vm)
 
-		return cc.DialSerial(vm.path("cc"), vm.GetUUID())
+	if err := cc.DialSerial(vm.path("cc"), vm.GetUUID()); err != nil {
+		return err
 	}
 
+	vm.ccDialed = true
 	return nil
 }
 
