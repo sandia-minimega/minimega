@@ -58,7 +58,7 @@ type Response struct {
 type Conn struct {
 	url string
 
-	// first error encountered
+	// last error encountered
 	err error
 
 	conn net.Conn
@@ -111,40 +111,56 @@ func (mm *Conn) Close() error {
 	return mm.conn.Close()
 }
 
-// Read or write to a named pipe.
+// Read or write to a named pipe. The caller owns both returned ends and closes
+// them. When the setup fails, Pipe returns nil, nil and Error returns the cause.
+// A later failure ends the read end with io.EOF, and Error then returns the
+// cause.
 func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 	err := mm.enc.Encode(Request{
 		PlumbPipe: pipe,
 	})
 	if err != nil {
-		mm.err = fmt.Errorf("local pipe gob encode: %v", err)
+		mm.setErr(fmt.Errorf("local pipe gob encode: %v", err))
 		return nil, nil
 	}
 
 	rr, rw, err := os.Pipe()
 	if err != nil {
-		log.Fatalln(err)
+		mm.setErr(fmt.Errorf("local pipe: %v", err))
+		return nil, nil
 	}
 	wr, ww, err := os.Pipe()
 	if err != nil {
-		log.Fatalln(err)
+		rr.Close()
+		rw.Close()
+		mm.setErr(fmt.Errorf("local pipe: %v", err))
+		return nil, nil
 	}
 
+	// done means that the write side ended, so the reader must not store an error.
 	var done atomic.Bool
+
+	// fail stores the first error of the two goroutines and drops a later one.
+	// It returns after the first error is stored.
+	var once sync.Once
+	fail := func(err error) {
+		once.Do(func() { mm.setErr(err) })
+	}
 
 	go func() {
 		var buf string
-		defer rr.Close()
+		// The caller owns rr: it reads the lines left in the pipe, then io.EOF.
+		defer rw.Close()
 		for {
 			err := mm.dec.Decode(&buf)
 			if done.Load() {
 				return
 			}
 			if err == io.EOF {
-				mm.setErr(errors.New("server disconnected"))
+				fail(errors.New("server disconnected"))
 				return
 			} else if err != nil {
-				mm.setErr(fmt.Errorf("local command gob decode: %v", err))
+				fail(fmt.Errorf("local command gob decode: %v", err))
 				return
 			}
 
@@ -153,7 +169,7 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 				return
 			}
 			if err != nil {
-				mm.setErr(fmt.Errorf("write: %v", err))
+				fail(fmt.Errorf("write: %v", err))
 				return
 			}
 		}
@@ -168,15 +184,18 @@ func (mm *Conn) Pipe(pipe string) (io.Reader, io.WriteCloser) {
 			buf := make([]byte, 0, TOKEN_MAX)
 			scanner.Buffer(buf, TOKEN_MAX)
 			for scanner.Scan() {
-				err = mm.enc.Encode(scanner.Text() + "\n")
-				if err != nil {
-					log.Fatal("local command gob encode: %v", err)
+				if err := mm.enc.Encode(scanner.Text() + "\n"); err != nil {
+					fail(fmt.Errorf("local command gob encode: %v", err))
+					done.Store(true)
+					return
 				}
 			}
 
 			// scanners don't return EOF errors
 			if err := scanner.Err(); err != nil {
-				log.Fatal("read: %v", err)
+				fail(fmt.Errorf("read: %v", err))
+				done.Store(true)
+				return
 			}
 
 			log.Debugln("client closed stdin")

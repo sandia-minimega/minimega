@@ -12,8 +12,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -201,14 +204,121 @@ func newPipes(t *testing.T, before map[string]bool) []string {
 	return added
 }
 
-// fileClosed reports whether the *os.File behind r is closed. Goroutine 1 of
-// Pipe closes rr only when it returns. A read of zero bytes neither blocks nor
-// consumes data, and it is the os.File call that reports a closed file as
-// os.ErrClosed.
-func fileClosed(r io.Reader) bool {
-	_, err := r.(*os.File).Read(nil)
+// pipeStacks returns the stack of each goroutine that runs a closure of Pipe.
+// The tests do not run in parallel, so each one belongs to the current test.
+func pipeStacks() []string {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			var stacks []string
+			for _, s := range strings.Split(string(buf[:n]), "\n\n") {
+				if strings.Contains(s, "miniclient.(*Conn).Pipe.func") {
+					stacks = append(stacks, s)
+				}
+			}
 
-	return errors.Is(err, os.ErrClosed)
+			return stacks
+		}
+
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// waitPipeDone waits until both goroutines of Pipe have returned.
+func waitPipeDone(t *testing.T) {
+	t.Helper()
+
+	polltest.Until(t, "the Pipe goroutines to end", func() bool { return len(pipeStacks()) == 0 })
+}
+
+// drain reads r, the read end that Pipe returns, to io.EOF and closes it.
+func drain(t *testing.T, r io.Reader) string {
+	t.Helper()
+
+	b, err := io.ReadAll(r)
+	if err != nil {
+		t.Errorf("read the pipe to the end: %v", err)
+	}
+
+	if err := r.(*os.File).Close(); err != nil {
+		t.Errorf("close the read end: %v", err)
+	}
+
+	return string(b)
+}
+
+// fillFDs lowers the soft limit of open files and opens fds until no fd under
+// the limit is free, except for free of them. release closes those fds and
+// restores the limit. The cleanup calls release if the test did not.
+func fillFDs(t *testing.T, free int) (release func()) {
+	t.Helper()
+
+	var old syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &old); err != nil {
+		t.Fatalf("getrlimit: %v", err)
+	}
+
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+
+	maxFD := 0
+	for _, e := range ents {
+		if fd, err := strconv.Atoi(e.Name()); err == nil && fd > maxFD {
+			maxFD = fd
+		}
+	}
+
+	src, err := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open /dev/null: %v", err)
+	}
+
+	fds := []int{src}
+
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			for _, fd := range fds {
+				syscall.Close(fd)
+			}
+
+			if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &old); err != nil {
+				t.Errorf("restore the open file limit: %v", err)
+			}
+		})
+	}
+	t.Cleanup(release)
+
+	lim := old
+	lim.Cur = uint64(maxFD + 16)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatalf("setrlimit: %v", err)
+	}
+
+	for {
+		fd, err := syscall.Dup(src)
+		if errors.Is(err, syscall.EMFILE) {
+			break
+		} else if err != nil {
+			t.Fatalf("dup: %v", err)
+		}
+
+		fds = append(fds, fd)
+	}
+
+	if len(fds) <= free {
+		t.Fatalf("filled %d fds, want more than %d", len(fds), free)
+	}
+
+	for _, fd := range fds[len(fds)-free:] {
+		syscall.Close(fd)
+	}
+	fds = fds[:len(fds)-free]
+
+	return release
 }
 
 func echoReply(cmd string) Response {

@@ -276,6 +276,9 @@ func pipeMMHandler() {
 	}
 
 	r, w := mm.Pipe(pipe)
+	if r == nil {
+		log.Fatalln(mm.Error())
+	}
 	wait := make(chan struct{})
 
 	go func() {
@@ -289,6 +292,9 @@ func pipeMMHandler() {
 			}
 		}
 		if err := scanner.Err(); err != nil {
+			log.Fatalln(err)
+		}
+		if err := mm.Error(); err != nil {
 			log.Fatalln(err)
 		}
 		close(wait)

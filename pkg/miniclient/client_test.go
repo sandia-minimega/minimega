@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -26,6 +27,9 @@ const testPipe = "ns//p"
 // checkPipeRequest fails t unless the server got exactly one pipe request.
 func checkPipeRequest(t *testing.T, fs *fakeServer) {
 	t.Helper()
+
+	// Pipe can end before the server reads the request.
+	polltest.Until(t, "the pipe request", func() bool { return len(fs.requests()) > 0 })
 
 	want := []Request{{PlumbPipe: testPipe}}
 	if diff := cmp.Diff(want, fs.requests()); diff != "" {
@@ -55,7 +59,11 @@ func TestPipeReadsLines(t *testing.T) {
 		t.Fatalf("close the write end: %v", err)
 	}
 
-	polltest.Until(t, "the pipe reader to stop", func() bool { return fileClosed(rr) })
+	waitPipeDone(t)
+
+	if got := drain(t, rr); got != "" {
+		t.Errorf("pipe read %q after the lines, want nothing", got)
+	}
 
 	if err := mm.Error(); err != nil {
 		t.Errorf("Error() = %v, want nil", err)
@@ -101,7 +109,8 @@ func TestPipeErrors(t *testing.T) {
 				t.Fatalf("close the write end: %v", err)
 			}
 
-			polltest.Until(t, "the pipe reader to stop", func() bool { return fileClosed(rr) })
+			waitPipeDone(t)
+			drain(t, rr)
 
 			checkErr(t, mm.Error(), tc.wantErr, tc.wantErrPrefix)
 			checkPipeRequest(t, fs)
@@ -148,7 +157,11 @@ func TestPipeWritesLines(t *testing.T) {
 	polltest.Until(t, "the server to get both lines", func() bool {
 		return cmp.Equal(want, fs.pipeLines())
 	})
-	polltest.Until(t, "the pipe reader to stop", func() bool { return fileClosed(rr) })
+	waitPipeDone(t)
+
+	if got := drain(t, rr); got != "" {
+		t.Errorf("pipe read %q, want nothing", got)
+	}
 
 	if err := mm.Error(); err != nil {
 		t.Errorf("Error() = %v, want nil", err)
@@ -180,6 +193,8 @@ func TestPipeWriteError(t *testing.T) {
 		t.Fatalf("close the write end: %v", err)
 	}
 
+	waitPipeDone(t)
+
 	err := mm.Error()
 	if !strings.HasPrefix(err.Error(), "write: ") || !strings.Contains(err.Error(), "broken pipe") {
 		t.Errorf("Error() = %q, want a write error with broken pipe", err)
@@ -204,7 +219,9 @@ func TestPipeClosesItsFiles(t *testing.T) {
 		t.Fatalf("close the write end: %v", err)
 	}
 
-	polltest.Until(t, "the pipe reader to stop", func() bool { return fileClosed(rr) })
+	waitPipeDone(t)
+	drain(t, rr)
+
 	polltest.Until(t, "Pipe to close its pipe fds", func() bool {
 		return len(newPipes(t, before)) == 0
 	})
@@ -230,6 +247,334 @@ func TestPipeClosedConn(t *testing.T) {
 	}
 
 	checkErr(t, mm.Error(), "", "local pipe gob encode: ")
+}
+
+// Bug: the Pipe reader goroutine closed rr on a disconnect, so the caller lost the unread lines.
+func TestPipeKeepsLinesAfterDisconnect(t *testing.T) {
+	fs := newFakeServer(t, pipeServer(func(enc *json.Encoder) bool {
+		for _, s := range []string{"a\n", "b\n", "c\n"} {
+			if enc.Encode(s) != nil {
+				return false
+			}
+		}
+
+		return false
+	}))
+	mm := dial(t, fs)
+
+	rr, ww := mm.Pipe(testPipe)
+
+	polltest.Until(t, "the pipe error", func() bool { return mm.Error() != nil })
+
+	got, err := io.ReadAll(rr)
+	if err != nil {
+		t.Errorf("read the pipe after the disconnect: %v", err)
+	}
+
+	if want := "a\nb\nc\n"; string(got) != want {
+		t.Errorf("pipe read %q, want %q", got, want)
+	}
+
+	if err := ww.Close(); err != nil {
+		t.Fatalf("close the write end: %v", err)
+	}
+
+	waitPipeDone(t)
+	drain(t, rr)
+
+	checkErr(t, mm.Error(), "server disconnected", "")
+	checkPipeRequest(t, fs)
+}
+
+// Bug: the Pipe reader goroutine closed rr in the normal end, so the caller's last reads failed.
+func TestPipeReadEndOpenAfterClose(t *testing.T) {
+	fs := newFakeServer(t, pipeServer(func(enc *json.Encoder) bool {
+		return enc.Encode("x\n") == nil
+	}))
+	mm := dial(t, fs)
+
+	rr, ww := mm.Pipe(testPipe)
+
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(rr, buf); err != nil {
+		t.Fatalf("read the pipe: %v", err)
+	}
+
+	if err := ww.Close(); err != nil {
+		t.Fatalf("close the write end: %v", err)
+	}
+
+	waitPipeDone(t)
+
+	if got := drain(t, rr); got != "" {
+		t.Errorf("pipe read %q after the close, want nothing", got)
+	}
+
+	if err := mm.Error(); err != nil {
+		t.Errorf("Error() = %v, want nil", err)
+	}
+
+	checkPipeRequest(t, fs)
+}
+
+// Bug: the Pipe writer goroutine ended the process with log.Fatal on a gob encode error.
+func TestPipeEncodeError(t *testing.T) {
+	fs := newFakeServer(t, pipeServer(func(*json.Encoder) bool { return false }))
+	mm := dial(t, fs)
+
+	rr, ww := mm.Pipe(testPipe)
+
+	polltest.Until(t, "the disconnect", func() bool { return mm.Error() != nil })
+
+	if _, err := io.WriteString(ww, "x\n"); err != nil {
+		t.Fatalf("write the pipe: %v", err)
+	}
+
+	waitPipeDone(t)
+
+	// The first error stays.
+	checkErr(t, mm.Error(), "server disconnected", "")
+
+	if err := ww.Close(); err != nil {
+		t.Fatalf("close the write end: %v", err)
+	}
+
+	drain(t, rr)
+	checkPipeRequest(t, fs)
+}
+
+// Bug: the Pipe writer goroutine ended the process with log.Fatal on a scanner error.
+func TestPipeLineTooLong(t *testing.T) {
+	fs := newFakeServer(t, pipeServer(func(*json.Encoder) bool { return false }))
+	mm := dial(t, fs)
+
+	rr, ww := mm.Pipe(testPipe)
+
+	polltest.Until(t, "the disconnect", func() bool { return mm.Error() != nil })
+
+	// The write fails with a broken pipe when the scanner stops before the end.
+	_, _ = io.WriteString(ww, strings.Repeat("x", 2*TOKEN_MAX))
+
+	waitPipeDone(t)
+
+	// The first error stays.
+	checkErr(t, mm.Error(), "server disconnected", "")
+
+	if err := ww.Close(); err != nil {
+		t.Fatalf("close the write end: %v", err)
+	}
+
+	drain(t, rr)
+	checkPipeRequest(t, fs)
+}
+
+// Guard: Error keeps the scanner error. The reader must not replace it with the decode error of the connection that Pipe then closes.
+func TestPipeLineTooLongConnected(t *testing.T) {
+	fs := newFakeServer(t, pipeServer(nil))
+	mm := dial(t, fs)
+
+	rr, ww := mm.Pipe(testPipe)
+
+	// The write fails with a broken pipe when the scanner stops before the end.
+	_, _ = io.WriteString(ww, strings.Repeat("x", 2*TOKEN_MAX))
+
+	waitPipeDone(t)
+
+	checkErr(t, mm.Error(), "read: bufio.Scanner: token too long", "")
+
+	if err := ww.Close(); err != nil {
+		t.Fatalf("close the write end: %v", err)
+	}
+
+	drain(t, rr)
+	checkPipeRequest(t, fs)
+}
+
+// Guard: Error keeps the encode error. The reader must not replace it with the decode error of the connection that Pipe then closes.
+func TestPipeEncodeErrorConnected(t *testing.T) {
+	shut := make(chan struct{})
+	stop := make(chan struct{})
+	fs := newFakeServer(t, func(fs *fakeServer, c net.Conn, _ *json.Encoder, dec *json.Decoder) {
+		var req Request
+		if dec.Decode(&req) != nil {
+			return
+		}
+
+		fs.record(req)
+
+		// A shut read side makes each client write fail, and the client reads still block.
+		if err := c.(*net.UnixConn).CloseRead(); err != nil {
+			t.Errorf("close the server read side: %v", err)
+		}
+		close(shut)
+
+		<-stop
+	})
+	t.Cleanup(func() { close(stop) })
+	mm := dial(t, fs)
+
+	rr, ww := mm.Pipe(testPipe)
+
+	polltest.Within(t, "the server to shut its read side", func() { <-shut })
+
+	if _, err := io.WriteString(ww, "x\n"); err != nil {
+		t.Fatalf("write the pipe: %v", err)
+	}
+
+	waitPipeDone(t)
+
+	checkErr(t, mm.Error(), "", "local command gob encode: ")
+
+	if err := ww.Close(); err != nil {
+		t.Fatalf("close the write end: %v", err)
+	}
+
+	drain(t, rr)
+	checkPipeRequest(t, fs)
+}
+
+// Bug: when the writer failed, the caller could read io.EOF before Error returned the cause.
+func TestPipeStoresErrorBeforeEOF(t *testing.T) {
+	tests := []struct {
+		name          string
+		closeRead     bool   // the server shuts its read side, so that a send fails
+		input         string // makes the writer fail
+		wantErr       string
+		wantErrPrefix string
+	}{
+		{name: "encode error", closeRead: true, input: "x\n", wantErrPrefix: "local command gob encode: "},
+		{name: "line too long", input: strings.Repeat("x", TOKEN_MAX), wantErr: "read: bufio.Scanner: token too long"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ready := make(chan struct{})
+			hangUp := make(chan struct{})
+			stop := sync.OnceFunc(func() { close(hangUp) })
+			fs := newFakeServer(t, func(fs *fakeServer, c net.Conn, _ *json.Encoder, dec *json.Decoder) {
+				var req Request
+				if dec.Decode(&req) != nil {
+					return
+				}
+
+				fs.record(req)
+
+				if tc.closeRead {
+					if err := c.(*net.UnixConn).CloseRead(); err != nil {
+						t.Errorf("close the server read side: %v", err)
+					}
+				}
+				close(ready)
+
+				<-hangUp
+			})
+			t.Cleanup(stop)
+			mm := dial(t, fs)
+
+			rr, ww := mm.Pipe(testPipe)
+
+			polltest.Within(t, "the server to get the request", func() { <-ready })
+
+			// With the lock held, the writer stops at the point where it stores its error.
+			mm.lock.Lock()
+			unlock := sync.OnceFunc(mm.lock.Unlock)
+			t.Cleanup(unlock)
+
+			if _, err := io.WriteString(ww, tc.input); err != nil {
+				t.Fatalf("write the pipe: %v", err)
+			}
+
+			// waiting counts the Pipe goroutines that wait for a lock in a call of fn.
+			waiting := func(fn string) (n int) {
+				for _, s := range pipeStacks() {
+					if strings.Contains(s, fn) && strings.Contains(s, "sync.(*Mutex).Lock") {
+						n++
+					}
+				}
+
+				return n
+			}
+
+			polltest.Until(t, "the writer to store its error", func() bool { return waiting("miniclient.(*Conn).setErr(") == 1 })
+
+			stop()
+
+			// The reader must also wait. If it ends, the caller reads io.EOF.
+			ended := false
+			polltest.Until(t, "the reader to see the hang-up", func() bool {
+				ended = len(pipeStacks()) < 2
+
+				return ended || waiting("sync.(*Once).Do(") == 2
+			})
+
+			if ended {
+				t.Errorf("the reader ended with the error %v in the client, want it to wait for the error of the writer", mm.err)
+			}
+
+			unlock()
+			waitPipeDone(t)
+
+			checkErr(t, mm.Error(), tc.wantErr, tc.wantErrPrefix)
+
+			if err := ww.Close(); err != nil {
+				t.Fatalf("close the write end: %v", err)
+			}
+
+			drain(t, rr)
+			checkPipeRequest(t, fs)
+		})
+	}
+}
+
+// Bug: Pipe ended the process with log.Fatalln when os.Pipe failed.
+func TestPipeNoFreeFDs(t *testing.T) {
+	tests := []struct {
+		name string
+		free int // fds that are free when Pipe runs
+	}{
+		{name: "first pipe", free: 0},
+		{name: "second pipe", free: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newFakeServer(t, pipeServer(nil))
+			mm := dial(t, fs)
+			before := openPipes(t)
+
+			// The server must hold its fd for the connection before the fds run out.
+			polltest.Until(t, "the server to accept", func() bool {
+				fs.mu.Lock()
+				defer fs.mu.Unlock()
+
+				return len(fs.conns) == 1
+			})
+
+			release := fillFDs(t, tc.free)
+			r, w := mm.Pipe(testPipe)
+			release()
+
+			if r != nil || w != nil {
+				t.Errorf("Pipe() = %v, %v, want nil, nil", r, w)
+				w.Close()
+				waitPipeDone(t)
+				drain(t, r)
+			}
+
+			err := mm.Error()
+			checkErr(t, err, "", "local pipe: ")
+
+			if err != nil && !strings.Contains(err.Error(), "too many open files") {
+				t.Errorf("Error() = %q, want too many open files", err)
+			}
+
+			if added := newPipes(t, before); len(added) != 0 {
+				t.Errorf("Pipe left the pipe fds %v open", added)
+			}
+
+			checkPipeRequest(t, fs)
+		})
+	}
 }
 
 func TestDial(t *testing.T) {
