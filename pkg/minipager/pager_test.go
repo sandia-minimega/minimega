@@ -300,6 +300,8 @@ func TestRunPager(t *testing.T) {
 	tests := []struct {
 		name    string
 		pager   string
+		notExec bool
+		noShell bool
 		output  string
 		want    string
 		wantLog string
@@ -317,12 +319,71 @@ func TestRunPager(t *testing.T) {
 			want:    "hello\n\n",
 			wantLog: "problem paging: exit status 127",
 		},
+		{
+			name:    "pager that is not executable falls back",
+			notExec: true,
+			output:  "hello\n",
+			want:    "hello\n\n",
+			wantLog: "problem paging: exit status 126",
+		},
+		{
+			name:    "shell that does not start falls back",
+			noShell: true,
+			output:  "hello\n",
+			want:    "hello\n\n",
+			wantLog: "problem paging: exec: \"sh\"",
+		},
+		{
+			// Defect: sh ran no pager, and the output was lost.
+			name:    "pager with a syntax error falls back",
+			pager:   "cat '",
+			output:  "hello\n",
+			want:    "hello\n\n",
+			wantLog: "problem paging: exit status 2",
+		},
+		{
+			name:    "pager that exits with status 2 after it shows the output",
+			pager:   "cat; exit 2",
+			output:  "hello\n",
+			want:    "hello\n",
+			wantLog: "problem paging: exit status 2",
+		},
+		{
+			// Defect: a pager that showed the output and then failed got the output printed again.
+			name:    "pager that fails after it shows the output",
+			pager:   "cat; exit 1",
+			output:  "hello\n",
+			want:    "hello\n",
+			wantLog: "problem paging: exit status 1",
+		},
+		{
+			name:    "pager that a signal ends after it shows the output",
+			pager:   "cat; kill -TERM $$",
+			output:  "hello\n",
+			want:    "hello\n",
+			wantLog: "problem paging: signal: terminated",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			testenv.RequireCommands(t, "sh", "tr")
-			t.Setenv("PAGER", tc.pager)
+			testenv.RequireCommands(t, "sh", "tr", "cat")
+
+			pager := tc.pager
+
+			if tc.notExec {
+				pager = filepath.Join(t.TempDir(), "pager")
+
+				if err := os.WriteFile(pager, []byte("#!/bin/sh\ncat\n"), 0o644); err != nil {
+					t.Fatalf("write pager: %v", err)
+				}
+			}
+
+			if tc.noShell {
+				t.Setenv("PATH", t.TempDir())
+			}
+
+			t.Setenv("PAGER", pager)
 
 			logs := logErrors(t)
 
