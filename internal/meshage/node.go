@@ -286,6 +286,8 @@ func (n *Node) newConnection(conn net.Conn) {
 	// 2b. If the connection is unsolicited or solicited and we are still soliciting connections, the remote node responds with its name
 	// 3.  The connection is valid, add it to our client list and broadcast a MSA announcing the new connection.
 	// 4.  The remote node does the same as 3.
+	conn.SetDeadline(time.Now().Add(n.timeout))
+
 	err := c.enc.Encode(n.name)
 	if err != nil {
 		log.Error("newConnection encode name: %v: %v", n.name, err)
@@ -332,6 +334,8 @@ func (n *Node) newConnection(conn net.Conn) {
 
 	c.name = remoteHost
 	log.Debug("handshake from: %v", c.name)
+
+	conn.SetDeadline(time.Time{})
 
 	n.clientLock.Lock()
 	n.clients[remoteHost] = c
@@ -453,6 +457,7 @@ func (n *Node) dial(host string, solicited bool) error {
 		}
 		return fmt.Errorf("dial %v: %v", host, err)
 	}
+	conn.SetDeadline(time.Now().Add(n.timeout))
 
 	c := &client{
 		conn: conn,
@@ -532,6 +537,8 @@ func (n *Node) dial(host string, solicited bool) error {
 
 	c.name = remoteHost
 	log.Debug("handshake from: %v", remoteHost)
+
+	conn.SetDeadline(time.Time{})
 
 	n.clientLock.Lock()
 	n.clients[remoteHost] = c
