@@ -139,6 +139,72 @@ func captureLog(t *testing.T) *lockedBuffer {
 	return b
 }
 
+// goodProcs holds the QEMU processes of the VMs that addGoodVMs adds.
+var goodProcs = map[string]string{
+	"200/stat":    qemuStat(200),
+	"200/cmdline": cmdline("qemu-system-x86_64", "-name", "20", "-uuid", "u-same"),
+	"300/stat":    qemuStat(300),
+	"300/cmdline": cmdline("qemu-system-x86_64", "-name", "30", "-uuid", "u-other"),
+}
+
+// goodVMs is what RecoverVMs finds for the VMs that addGoodVMs adds.
+var goodVMs = map[string][]MinimegaQemuKVM{
+	"a": {{
+		QemuProcess: QemuProcess{PID: 200, UUID: "u-same", VMID: "20"},
+		Namespace:   "a",
+		State:       "RUNNING",
+	}},
+	"b": {{
+		QemuProcess: QemuProcess{PID: 300, UUID: "u-other", VMID: "30"},
+		Namespace:   "b",
+		State:       "RUNNING",
+	}},
+}
+
+// addGoodVMs adds one running VM to namespace a and one to namespace b, which
+// a test puts next to a VM or a path that RecoverVMs skips.
+func addGoodVMs(t *testing.T, root string) {
+	t.Helper()
+
+	addVM(t, root, "a", "u-same", "20", ptr("RUNNING"))
+	addVM(t, root, "b", "u-other", "30", ptr("RUNNING"))
+}
+
+// deepDir makes depth nested folders under parent, with a full path longer
+// than PATH_MAX, so that the walk gets an error even when the test runs as root.
+func deepDir(t *testing.T, parent string, depth int) {
+	t.Helper()
+
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := os.OpenRoot(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := strings.Repeat("d", 200)
+
+	for i := 0; i < depth; i++ {
+		if err := r.Mkdir(name, 0o755); err != nil {
+			r.Close()
+			t.Fatal(err)
+		}
+
+		next, err := r.OpenRoot(name)
+		r.Close()
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		r = next
+	}
+
+	r.Close()
+}
+
 // fakeProcess returns a new proc folder that holds one process.
 func fakeProcess(t *testing.T, pid, comm, cmdline string) string {
 	t.Helper()
@@ -202,7 +268,6 @@ func TestRecoverVMsErrors(t *testing.T) {
 		name      string
 		setup     func(t *testing.T) string
 		want      map[string][]MinimegaQemuKVM
-		errText   string
 		errPrefix string
 		errIs     error
 		wantLog   string
@@ -271,22 +336,30 @@ func TestRecoverVMsErrors(t *testing.T) {
 			errIs:     fs.ErrNotExist,
 		},
 		{
+			// Bug: a VM whose QEMU process had another VM ID stopped the recovery of all VMs.
 			name: "VMID mismatch",
 			setup: func(t *testing.T) string {
 				t.Helper()
 
 				root := newRoot(t)
 				addVM(t, root, "a", "u-run", "1", ptr("RUNNING"))
+				addGoodVMs(t, root)
 				fakeProc(t, map[string]string{
 					"100/stat":    qemuStat(100),
 					"100/cmdline": cmdline("qemu-system-x86_64", "-name", "9", "-uuid", "u-run"),
+					"200/stat":    qemuStat(200),
+					"200/cmdline": cmdline("qemu-system-x86_64", "-name", "20", "-uuid", "u-same"),
+					"300/stat":    qemuStat(300),
+					"300/cmdline": cmdline("qemu-system-x86_64", "-name", "30", "-uuid", "u-other"),
 				})
 
 				return root
 			},
-			errText: "recovering vms: unknown mismatch between vm with UUID u-run and ID 9",
+			want:    goodVMs,
+			wantLog: "vm u-run in namespace a has ID 1, but its QEMU process 100 has ID 9 -- skipping",
 		},
 		{
+			// Bug: a state file that could not be read stopped the recovery of all VMs.
 			name: "state read error",
 			setup: func(t *testing.T) string {
 				t.Helper()
@@ -297,12 +370,29 @@ func TestRecoverVMsErrors(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				fakeProc(t, nil)
+				addGoodVMs(t, root)
+				fakeProc(t, goodProcs)
 
 				return root
 			},
-			errPrefix: "recovering vms: reading state file for vm 1:",
-			errIs:     syscall.EISDIR,
+			want:    goodVMs,
+			wantLog: "vm u-run in namespace a has a state file that cannot be read: read %ROOT%/1/state: is a directory -- skipping",
+		},
+		{
+			// Bug: a walk error under a namespace folder stopped the recovery of all VMs.
+			name: "path too long under a namespace",
+			setup: func(t *testing.T) string {
+				t.Helper()
+
+				root := newRoot(t)
+				addGoodVMs(t, root)
+				deepDir(t, filepath.Join(root, "namespaces", "a"), 25)
+				fakeProc(t, goodProcs)
+
+				return root
+			},
+			want:    goodVMs,
+			wantLog: ": file name too long -- skipping",
 		},
 		{
 			// Bug R1: a regular file directly under namespaces/ panicked.
@@ -366,17 +456,13 @@ func TestRecoverVMsErrors(t *testing.T) {
 
 			got, err := RecoverVMs(root)
 
-			if tt.errText == "" && tt.errPrefix == "" {
+			if tt.errPrefix == "" {
 				if err != nil {
 					t.Fatalf("RecoverVMs() error = %v, want nil", err)
 				}
 			} else {
 				if err == nil {
 					t.Fatalf("RecoverVMs() error = nil, want an error")
-				}
-
-				if tt.errText != "" && err.Error() != tt.errText {
-					t.Errorf("RecoverVMs() error = %q, want %q", err, tt.errText)
 				}
 
 				if !strings.HasPrefix(err.Error(), tt.errPrefix) {
@@ -392,8 +478,9 @@ func TestRecoverVMsErrors(t *testing.T) {
 				t.Errorf("RecoverVMs() mismatch (-want +got):\n%s", diff)
 			}
 
-			if tt.wantLog != "" && !strings.Contains(logs.String(), tt.wantLog) {
-				t.Errorf("log = %q, want it to contain %q", logs.String(), tt.wantLog)
+			wantLog := strings.ReplaceAll(tt.wantLog, "%ROOT%", root)
+			if wantLog != "" && !strings.Contains(logs.String(), wantLog) {
+				t.Errorf("log = %q, want it to contain %q", logs.String(), wantLog)
 			}
 		})
 	}
@@ -821,14 +908,18 @@ func TestRecoverVMs(t *testing.T) {
 	}
 }
 
+// Bug: a namespace folder that could not be read stopped the recovery of all VMs.
 func TestRecoverVMsWalkError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads a folder with mode 000")
 	}
 
-	fakeProc(t, nil)
+	logs := captureLog(t)
+	fakeProc(t, goodProcs)
 
 	root := newRoot(t)
+	addVM(t, root, "b", "u-other", "30", ptr("RUNNING"))
+
 	dir := filepath.Join(root, "namespaces", "a")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -840,8 +931,49 @@ func TestRecoverVMsWalkError(t *testing.T) {
 
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 
-	_, err := RecoverVMs(root)
+	got, err := RecoverVMs(root)
+	if err != nil {
+		t.Fatalf("RecoverVMs() error = %v, want nil", err)
+	}
+
+	want := map[string][]MinimegaQemuKVM{"b": goodVMs["b"]}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RecoverVMs() mismatch (-want +got):\n%s", diff)
+	}
+
+	wantLog := fmt.Sprintf("cannot read a in namespaces: open %s: permission denied -- skipping", dir)
+	if !strings.Contains(logs.String(), wantLog) {
+		t.Errorf("log = %q, want it to contain %q", logs.String(), wantLog)
+	}
+}
+
+func TestRecoverVMsNamespacesWalkError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a folder with mode 000")
+	}
+
+	fakeProc(t, nil)
+
+	root := newRoot(t)
+	addVM(t, root, "b", "u-other", "30", ptr("RUNNING"))
+
+	dir := filepath.Join(root, "namespaces")
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	got, err := RecoverVMs(root)
 	if !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("RecoverVMs() error = %v, want errors.Is %v", err, fs.ErrPermission)
+	}
+
+	if !strings.HasPrefix(err.Error(), "recovering vms: ") {
+		t.Errorf("RecoverVMs() error = %q, want the prefix %q", err, "recovering vms: ")
+	}
+
+	if got != nil {
+		t.Errorf("RecoverVMs() = %v, want nil", got)
 	}
 }
