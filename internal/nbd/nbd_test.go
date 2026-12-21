@@ -648,9 +648,10 @@ func TestConnectImage(t *testing.T) {
 			wantIs:  errFake,
 		},
 		{
+			// Bug: connectImage slept after the last attempt before it returned the error.
 			name:    "no device on any attempt",
 			setup:   func(*testing.T, *fakeEnv) {},
-			sleeps:  []time.Duration{10 * time.Second, 10 * time.Second, 10 * time.Second},
+			sleeps:  []time.Duration{10 * time.Second, 10 * time.Second},
 			wantErr: ErrNoDeviceAvailable.Error(),
 			wantIs:  ErrNoDeviceAvailable,
 		},

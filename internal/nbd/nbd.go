@@ -39,7 +39,8 @@ const (
 	// currently in use.
 	maxConnectRetries = 3
 
-	// How long to sleep after an attempt that finds all devices in use.
+	// How long to sleep before the next attempt when an attempt finds all
+	// devices in use.
 	retryDelay = 10 * time.Second
 )
 
@@ -144,6 +145,10 @@ func connectImage(image string, readOnly bool) (string, error) {
 
 			if err != ErrNoDeviceAvailable {
 				return "", err
+			}
+
+			if i == maxConnectRetries-1 {
+				break
 			}
 
 			log.Debug("all nbds in use, sleeping before retrying")
