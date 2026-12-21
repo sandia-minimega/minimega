@@ -109,6 +109,32 @@ func TestSendCommandsTracksIssuedCommands(t *testing.T) {
 	}
 }
 
+func TestOnceCommandReachesLateClient(t *testing.T) {
+	s := &Server{commands: map[int]*Command{
+		1: {ID: 1, Command: []string{"once"}, Once: true},
+		2: {ID: 2, Command: []string{"always"}},
+	}}
+
+	// posted with no client connected
+	s.sendCommands("")
+
+	c, dec := testClient(t, s, "client")
+	done := make(chan map[int]*Command)
+	go func() { done <- readCommands(dec) }()
+	s.sendCommands("client")
+	if got := <-done; len(got) != 2 {
+		t.Fatalf("client got %v when it connected, want commands 1 and 2", got)
+	}
+
+	// the client reconnects and must not run the once command again
+	c.maxCommandID = 0
+	go func() { done <- readCommands(dec) }()
+	s.sendCommands("client")
+	if got := <-done; len(got) != 1 || got[2] == nil {
+		t.Fatalf("client got %v after a reconnect, want only command 2", got)
+	}
+}
+
 func TestDestroyStopsServerGoroutines(t *testing.T) {
 	ignore := goleak.IgnoreCurrent()
 

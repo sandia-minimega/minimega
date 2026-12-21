@@ -90,13 +90,9 @@ type Command struct {
 	// once, or if it should be sent after client reconnections.
 	Once bool
 
-	// Sent tracks whether or not this command has been sent already. Only used
-	// when Once is enabled.
-	Sent bool
-
-	// heldFor lists the UUIDs of updating clients that have not yet received
-	// this Once command. Protected by Server.commandLock.
-	heldFor map[string]bool
+	// sentTo lists the UUIDs of the clients that have received this Once
+	// command. Protected by Server.commandLock.
+	sentTo map[string]bool
 
 	// plumber connections
 	Stdin  string
@@ -183,7 +179,6 @@ func (c *Command) Copy() *Command {
 		Prefix:     c.Prefix,
 		Issued:     c.Issued,
 		Once:       c.Once,
-		Sent:       c.Sent,
 		Stdin:      c.Stdin,
 		Stdout:     c.Stdout,
 		Stderr:     c.Stderr,
