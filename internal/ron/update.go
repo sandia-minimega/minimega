@@ -233,12 +233,3 @@ func (s *Server) sendUpdateFile(c *client, fpath string) error {
 
 	return nil
 }
-
-// holdFor records that the updating client has not received this command.
-func (c *Command) holdFor(uuid string) {
-	if c.heldFor == nil {
-		c.heldFor = make(map[string]bool)
-	}
-
-	c.heldFor[uuid] = true
-}

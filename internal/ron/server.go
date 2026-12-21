@@ -1357,10 +1357,7 @@ func (s *Server) sendCommands(uuid string) {
 	}
 
 	for k, v := range s.commands {
-		if !v.Once || !v.Sent || (uuid != "" && v.heldFor[uuid]) {
-			m.Commands[k] = v.Copy()
-			v.Sent = true
-		}
+		m.Commands[k] = v.Copy()
 	}
 
 	write := s.route(m)
@@ -1578,7 +1575,7 @@ func (s *Server) route(m *Message) func() {
 
 			// filter the commands to relevant ones
 			for i, cmd := range m.Commands {
-				if c.Matches(cmd.Filter) && i > c.maxCommandID {
+				if c.Matches(cmd.Filter) && i > c.maxCommandID && !(cmd.Once && s.commands[i].sentTo[uuid]) {
 					m2.Commands[i] = cmd
 				}
 			}
@@ -1591,12 +1588,6 @@ func (s *Server) route(m *Message) func() {
 
 			// keep maxCommandID so that the commands are sent after the update
 			if c.updating {
-				for id, cmd := range m2.Commands {
-					if cmd.Once {
-						s.commands[id].holdFor(uuid)
-					}
-				}
-
 				log.Info("holding %v commands for %v during its update", len(m2.Commands), uuid)
 				return nil
 			}
@@ -1624,7 +1615,12 @@ func (s *Server) route(m *Message) func() {
 				// command can get its ID. Serial tells them apart.
 				if cmd, ok := s.commands[id]; ok && cmd.Serial == sent.Serial {
 					cmd.Issued++
-					delete(cmd.heldFor, o.uuid)
+					if cmd.Once {
+						if cmd.sentTo == nil {
+							cmd.sentTo = make(map[string]bool)
+						}
+						cmd.sentTo[o.uuid] = true
+					}
 				}
 			}
 		}

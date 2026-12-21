@@ -64,8 +64,9 @@ key=value pair. For example:
 	cc background stdin=foo stdout=bar /usr/bin/program
 
 Executed commands can also be marked to be sent to miniccc clients only once.
-This will prevent the command from being sent again if the client restarts (for
-example, after a reboot).
+Each client gets the command once, including clients that connect after it was
+posted. It is not sent again if the client restarts (for example, after a
+reboot).
 
 	cc exec-once shutdown -r now
 

@@ -31,7 +31,6 @@ func TestCommandCopy(t *testing.T) {
 		Issued:     3,
 		Prefix:     "prefix",
 		Once:       true,
-		Sent:       true,
 		Stdin:      "in",
 		Stdout:     "out",
 		Stderr:     "err",

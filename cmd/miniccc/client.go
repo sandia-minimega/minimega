@@ -238,7 +238,6 @@ func sameCommand(a, b *ron.Command) bool {
 	x, y := *a, *b
 	x.CheckedIn, y.CheckedIn = nil, nil
 	x.Issued, y.Issued = 0, 0
-	x.Sent, y.Sent = false, false
 	x.Filter, y.Filter = nil, nil
 
 	return reflect.DeepEqual(&x, &y)

@@ -1311,7 +1311,6 @@ func TestDispatchDropsResentCopy(t *testing.T) {
 	first := deliver(t, cmd)
 
 	// what the server changes when it sends the command
-	cmd.Sent = true
 	cmd.Issued++
 	cmd.CheckedIn = append(cmd.CheckedIn, "other")
 	cmd.Filter = &ron.Filter{UUID: "a", Tags: map[string]string{"k": "v"}}
@@ -1356,8 +1355,8 @@ func TestDispatchUsesSerial(t *testing.T) {
 	s.takeCommands(old)
 
 	dispatchCommands(s, map[int]*ron.Command{
-		2: deliver(t, &ron.Command{ID: 2, Serial: 7, Command: read, Sent: true}), // resent
-		3: deliver(t, &ron.Command{ID: 3, Serial: 9, Command: read}),             // made again
+		2: deliver(t, &ron.Command{ID: 2, Serial: 7, Command: read}), // resent
+		3: deliver(t, &ron.Command{ID: 3, Serial: 9, Command: read}), // made again
 	})
 
 	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{2, 3, 3}) {
