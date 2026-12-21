@@ -1216,7 +1216,12 @@ func (vm *ContainerVM) Disconnect(cc *ron.Server) error {
 
 	ccPath := filepath.Join(vm.effectivePath, "cc")
 
-	return cc.CloseUnix(ccPath)
+	if err := cc.CloseUnix(ccPath); err != nil {
+		return err
+	}
+
+	vm.ccListening = false
+	return nil
 }
 
 // launchNetwork creates the taps of the VM's NICs. It returns how many NICs,

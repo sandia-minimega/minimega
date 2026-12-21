@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"net"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
@@ -390,12 +391,12 @@ func TestKVMConnectDialsOncePerQEMU(t *testing.T) {
 		}
 	}()
 
-	for i := 0; i < 2; i++ {
-		if err := vm.Connect(cc); err != nil {
-			t.Fatal(err)
-		}
+	if err := vm.Connect(cc); err != nil {
+		t.Fatal(err)
 	}
 
+	// Connect again only after the first dial: a second DialSerial before it
+	// would replace the first monitor, and the test would see one dial anyway.
 	select {
 	case conn := <-dials:
 		t.Cleanup(func() { conn.Close() })
@@ -403,11 +404,47 @@ func TestKVMConnectDialsOncePerQEMU(t *testing.T) {
 		t.Fatal("cc did not dial the serial port")
 	}
 
+	if err := vm.Connect(cc); err != nil {
+		t.Fatal(err)
+	}
+
 	select {
 	case conn := <-dials:
 		conn.Close()
 		t.Fatal("cc dialed the serial port twice")
 	case <-time.After(time.Second):
+	}
+}
+
+// A container that Flush disconnected but could not clean up stays, and vm
+// start must listen for cc on its socket again.
+func TestContainerConnectAfterDisconnect(t *testing.T) {
+	cc, err := ron.NewServer(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cc.Destroy)
+
+	vm := &ContainerVM{
+		BaseVM:        &BaseVM{ID: 1, Name: "ct1", Type: CONTAINER, BaseConfig: BaseConfig{UUID: "uuid-ct1", Backchannel: true}},
+		effectivePath: shortTempDir(t),
+	}
+	ccPath := filepath.Join(vm.effectivePath, "cc")
+
+	for i := 0; i < 2; i++ {
+		if err := vm.Connect(cc); err != nil {
+			t.Fatal(err)
+		}
+
+		conn, err := net.Dial("unix", ccPath)
+		if err != nil {
+			t.Fatalf("connect %d: cc is not listening: %v", i+1, err)
+		}
+		conn.Close()
+
+		if err := vm.Disconnect(cc); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
