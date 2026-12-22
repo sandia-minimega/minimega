@@ -9,9 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,9 +22,11 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// newTestHasher makes a hasher over base, but does not start it. Change its hash function before startTestHasher, not after.
+// newTestHasher makes a hasher over base, but does not start it. Change its
+// hash function before startTestHasher, not after.
 func newTestHasher(t *testing.T, base string) (*IOMeshage, *hasher) {
 	t.Helper()
 
@@ -135,7 +139,7 @@ func mustHash(t *testing.T, data []byte) string {
 	return hash
 }
 
-func mustWrite(t *testing.T, path string, data []byte) {
+func mustWrite(t testing.TB, path string, data []byte) {
 	t.Helper()
 
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -954,5 +958,108 @@ func TestNewRelativeBase(t *testing.T) {
 	}
 	if got := iom.getHash("foo.qc2"); got != "abc" {
 		t.Errorf("deleting a directory dropped an unrelated hash")
+	}
+}
+
+// An error of the watcher is logged, and the watch goes on until the watcher
+// closes one of its channels.
+func TestHasherWatchError(t *testing.T) {
+	for _, closed := range []string{"Events", "Errors"} {
+		t.Run(closed, func(t *testing.T) {
+			logs := logRing(t, log.ERROR)
+			iom, h := newTestHasher(t, t.TempDir())
+			h.watcher = &fsnotify.Watcher{Events: make(chan fsnotify.Event, 1), Errors: make(chan error, 1)}
+
+			path := filepath.Join(iom.base, "file")
+			iom.updateHash(path, "old")
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.watch()
+			}()
+
+			h.watcher.Errors <- errors.New("queue overflow")
+			polltest.Until(t, "the error is in the log", func() bool {
+				return strings.Contains(logs(), "watching for file events: queue overflow")
+			})
+
+			h.watcher.Events <- fsnotify.Event{Name: path, Op: fsnotify.Remove}
+			waitHash(t, iom, path, "")
+
+			if closed == "Events" {
+				close(h.watcher.Events)
+			} else {
+				close(h.watcher.Errors)
+			}
+			waitChan(t, done, "the end of the watch")
+		})
+	}
+}
+
+// Nothing is hashed for a part of a transfer, or for a path that is gone.
+func TestHasherNoJob(t *testing.T) {
+	logs := logRing(t, log.ERROR)
+	iom, h := newTestHasher(t, t.TempDir())
+
+	part := filepath.Join(iom.base, "transfer_1", "part")
+	mustWrite(t, part, []byte("part"))
+	h.handleEvent(fsnotify.Event{Name: part, Op: fsnotify.Create | fsnotify.Write})
+	if got := logs(); got != "" {
+		t.Errorf("event of a part: log %q", got)
+	}
+
+	gone := filepath.Join(iom.base, "gone")
+	h.handleEvent(fsnotify.Event{Name: gone, Op: fsnotify.Create})
+	if got := logs(); !strings.Contains(got, "getting stats for newly created file "+gone) {
+		t.Errorf("event of a missing file: log %q", got)
+	}
+	h.addDir(gone)
+	if got := logs(); !strings.Contains(got, "listing directory "+gone) {
+		t.Errorf("missing directory: log %q", got)
+	}
+
+	if len(h.jobs) != 0 {
+		t.Errorf("hash jobs: %v", h.jobs)
+	}
+}
+
+// A file that cannot be hashed has no hash and no job.
+func TestHasherHashError(t *testing.T) {
+	logs := logRing(t, log.ERROR)
+	iom, h := newTestHasher(t, t.TempDir())
+	h.hash = func(context.Context, string) (string, error) { return "partial", errors.New("read error") }
+
+	path := filepath.Join(iom.base, "file")
+	mustWrite(t, path, []byte("data"))
+	h.schedule(path)
+
+	polltest.Until(t, "the error is in the log", func() bool {
+		return strings.Contains(logs(), "getting hash for file "+path+": read error")
+	})
+	waitIdle(t, h)
+
+	if got := iom.getHash(path); got != "" {
+		t.Errorf("hash = %q, want none", got)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.jobs) != 0 {
+		t.Errorf("hash jobs: %v", h.jobs)
+	}
+}
+
+// hashFile gives an error for a path that it cannot open.
+func TestHashFileSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	if hash, err := hashFile(context.Background(), path); err == nil || !strings.Contains(err.Error(), "opening file") {
+		t.Errorf("got %q, %v, want an error", hash, err)
 	}
 }

@@ -19,5 +19,9 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m,
 		// New starts handleMessages, which runs for the life of the process and has no stop
 		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/iomeshage.(*IOMeshage).handleMessages"),
+		// nor does the hasher of New
+		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/iomeshage.(*IOMeshage).startHasher"),
+		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/iomeshage.(*hasher).watch"),
+		goleak.IgnoreAnyFunction("github.com/fsnotify/fsnotify.(*inotify).readEvents"),
 	)
 }
