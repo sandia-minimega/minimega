@@ -7,6 +7,7 @@ package ron
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -759,4 +760,58 @@ func TestDialSerialReplacesOldMonitor(t *testing.T) {
 		t.Fatal("the old monitor dialed the serial port of the new QEMU")
 	}
 	vm.wantCalls(t, true)
+}
+
+// flakyListener is a net.Listener whose first Accept fails. The second Accept
+// returns conn, and each later one blocks until Close.
+type flakyListener struct {
+	conn    net.Conn
+	accepts int
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	l.accepts++
+	switch l.accepts {
+	case 1:
+		return nil, errors.New("too many open files")
+	case 2:
+		return l.conn, nil
+	}
+
+	<-l.closed
+	return nil, &net.OpError{Op: "accept", Net: "tcp", Err: net.ErrClosed}
+}
+
+func (l *flakyListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *flakyListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// Bug: one failed Accept stopped the listener, and no later guest could connect.
+func TestServeRetriesAccept(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { serverConn.Close() })
+	ln := &flakyListener{conn: serverConn, closed: make(chan struct{})}
+	t.Cleanup(func() { ln.Close() })
+
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		s.serve("flaky", "", ln)
+	}()
+
+	startPeer(t, clientConn, "", clientHello(sessionUUID)).waitReply(t)
+
+	ln.Close()
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return after the listener closed")
+	}
 }

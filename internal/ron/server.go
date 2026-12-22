@@ -978,8 +978,14 @@ func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	return err
 }
 
-// serve accepts connections on ln. uuid is the UUID of the VM that owns ln, or ""
-// for any VM.
+// nextAcceptDelay returns the wait after one more failed Accept: 5 ms at first,
+// and then two times the last wait, up to 1 s.
+func nextAcceptDelay(delay time.Duration) time.Duration {
+	return min(max(2*delay, 5*time.Millisecond), time.Second)
+}
+
+// serve accepts connections on ln until ln is closed. It retries a failed Accept
+// with backoff. uuid is the UUID of the VM that owns ln, or "" for any VM.
 func (s *Server) serve(addr, uuid string, ln net.Listener) {
 	defer func() {
 		s.listenersLock.Lock()
@@ -991,18 +997,23 @@ func (s *Server) serve(addr, uuid string, ln net.Listener) {
 		log.Info("closed listener: %v", addr)
 	}()
 
+	var delay time.Duration
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			// filter out errors caused by closed network connection --
-			// probably means the server is being destroyed or CloseUnix
-			// was called.
-			if !strings.Contains(err.Error(), "use of closed network connection") {
-				log.Error("serving %v: %v", addr, err)
+			// the server is being destroyed or CloseUnix was called
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
 
-			return
+			// the error can be temporary, for example too many open files
+			delay = nextAcceptDelay(delay)
+			log.Error("serving %v: %v", addr, err)
+			time.Sleep(delay)
+			continue
 		}
+		delay = 0
 
 		remote := conn.RemoteAddr()
 
