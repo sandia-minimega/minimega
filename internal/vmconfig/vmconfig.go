@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/scanner"
 
@@ -34,25 +35,21 @@ type Config struct {
 	Constraints []string // constraints used when parsing file
 }
 
-// matches tests whether c matches the constraints.
+// matches tests whether c matches all the constraints. A constraint "!x" matches
+// when x is not a constraint of c.
 func (c *Config) matches(constraints []string) bool {
-outer:
 	for _, v := range constraints {
-		for _, v2 := range c.Constraints {
-			if strings.HasPrefix(v, "!") && v[1:] == v2 {
-				// explicitly matched a ! rule -- return immediately
-				return false
-			} else if v == v2 {
-				// matched this constraint, check the next one
-				continue outer
-			}
+		name, negated := strings.CutPrefix(v, "!")
+		if negated && (name == "" || strings.ContainsAny(name, "!,")) {
+			// not the name of one constraint
+			return false
 		}
 
-		// didn't match this constraint
-		return false
+		if slices.Contains(c.Constraints, name) == negated {
+			return false
+		}
 	}
 
-	// must have matched all constraints
 	return true
 }
 

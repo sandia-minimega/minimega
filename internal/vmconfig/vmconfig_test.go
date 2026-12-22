@@ -169,9 +169,51 @@ packages = "bash"`},
 			want:        Config{Packages: []string{"a"}},
 		},
 		{
-			name:        "negated constraint",
+			name:        "negated constraint that is set",
 			files:       map[string]string{"head.conf": "// +build !debian\npackages = \"a\""},
 			constraints: []string{"debian", "!debian"},
+		},
+		{
+			name:        "negated constraint that is not set",
+			files:       map[string]string{"head.conf": "// +build !ubuntu\npackages = \"a\""},
+			constraints: []string{"debian", "amd64"},
+			want:        Config{Packages: []string{"a"}},
+		},
+		{
+			name:  "negated constraint with no constraints set",
+			files: map[string]string{"head.conf": "// +build !ubuntu\npackages = \"a\""},
+			want:  Config{Packages: []string{"a"}},
+		},
+		{
+			name: "negated constraint with a different one",
+			files: map[string]string{"head.conf": `
+// +build !ubuntu amd64
+packages = "a"
+// +build amd64 !ubuntu
+packages = "b"
+// +build !ubuntu arm64
+packages = "c"
+// +build !debian amd64
+packages = "d"
+// +build amd64 !debian
+packages = "e"
+// +build !ubuntu !arm64
+packages = "f"`},
+			constraints: []string{"debian", "amd64"},
+			want:        Config{Packages: []string{"a", "b", "f"}},
+		},
+		{
+			name: "words that are not one constraint",
+			files: map[string]string{"head.conf": `
+// +build !
+packages = "a"
+// +build !!debian
+packages = "b"
+// +build !ubuntu,amd64
+packages = "c"
+// +build debian,amd64
+packages = "d"`},
+			constraints: []string{"debian", "amd64"},
 		},
 	}
 
