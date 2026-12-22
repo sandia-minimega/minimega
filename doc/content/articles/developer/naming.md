@@ -10,7 +10,6 @@ The various components of the project use a specific naming convention: the name
 - minimega
 - miniccc
 - protonuke
-- igor
 - vmbetter
 - powerbot
 

@@ -42,8 +42,8 @@ startup, although the usage line shows `[file]...`. Run one after startup with
   `-namespace` go before `-e`.
 - When `-base` changes and `-filepath` is still `/tmp/minimega/files`, the file
   path becomes `<base>/files`. A `MM_FILEPATH` value counts as `-filepath`.
-- `-recover=true` runs recovery also when `-force=true`. The `-h` text for
-  `-recover` says "only if -force is not set"; that text is wrong.
+- `-recover=true` runs recovery with or without `-force`. A `-h` text that
+  says "only if -force is not set" is wrong.
 - `-degree 0` stops this node from soliciting peers. It still joins when other
   nodes solicit.
 - `minimega -cli` prints the runtime commands as JSON. `minimega -completion

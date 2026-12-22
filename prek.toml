@@ -201,11 +201,15 @@ stages = ["commit-msg"]
 args = [
   "feat",
   "fix",
+  "perf",
   "docs",
   "style",
   "refactor",
   "test",
-  "chore"
+  "build",
+  "ci",
+  "chore",
+  "revert"
 ]
 priority = "format"
 
