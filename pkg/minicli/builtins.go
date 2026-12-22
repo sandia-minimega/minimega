@@ -493,7 +493,6 @@ func cliModeHelper(c *Command, out chan<- Responses, newMode int) {
 		}
 
 		flagsLock.Lock()
-		defer flagsLock.Unlock()
 
 		if c.BoolArgs["true"] {
 			defaultFlags.Mode = newMode
@@ -502,6 +501,7 @@ func cliModeHelper(c *Command, out chan<- Responses, newMode int) {
 		} else {
 			resp.Response = strconv.FormatBool(defaultFlags.Mode == newMode)
 		}
+		flagsLock.Unlock()
 
 		out <- Responses{resp}
 		return
@@ -533,7 +533,6 @@ func cliFlagHelper(c *Command, out chan<- Responses, get func(*Flags) *bool) {
 		}
 
 		flagsLock.Lock()
-		defer flagsLock.Unlock()
 
 		if c.BoolArgs["true"] || c.BoolArgs["false"] {
 			// Update the flag, can just get value for "true" since the default
@@ -542,6 +541,7 @@ func cliFlagHelper(c *Command, out chan<- Responses, get func(*Flags) *bool) {
 		} else {
 			resp.Response = strconv.FormatBool(*get(&defaultFlags))
 		}
+		flagsLock.Unlock()
 
 		out <- Responses{resp}
 		return
@@ -613,7 +613,6 @@ func cliWidth(c *Command, out chan<- Responses) {
 
 func cliAlias(c *Command, out chan<- Responses) {
 	aliasesLock.Lock()
-	defer aliasesLock.Unlock()
 
 	resp := &Response{Host: hostname}
 
@@ -631,6 +630,7 @@ func cliAlias(c *Command, out chan<- Responses) {
 	} else {
 		aliases[parts[0]] = parts[1]
 	}
+	aliasesLock.Unlock()
 
 	out <- Responses{resp}
 	return
@@ -638,10 +638,9 @@ func cliAlias(c *Command, out chan<- Responses) {
 
 func cliUnalias(c *Command, out chan<- Responses) {
 	aliasesLock.Lock()
-	defer aliasesLock.Unlock()
-
 	// don't care if doesn't exist
 	delete(aliases, c.StringArgs["alias"])
+	aliasesLock.Unlock()
 
 	resp := &Response{Host: hostname}
 
