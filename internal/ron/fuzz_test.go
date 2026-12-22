@@ -176,7 +176,7 @@ func FuzzClientMatches(f *testing.F) {
 func TestClientMatchesAddresses(t *testing.T) {
 	c := &Client{
 		IPs:  []string{"10.0.0.5", "fd00::5"},
-		MACs: []string{"00:11:22:33:44:55", "00:11:22:33:44:66"},
+		MACs: []string{"00:11:22:33:44:55", "00:11:22:33:44:66", "AA:BB:CC:DD:EE:FF"},
 		Tags: map[string]string{"role": "web"},
 	}
 
@@ -194,6 +194,9 @@ func TestClientMatchesAddresses(t *testing.T) {
 		{Filter{IP: "fd01::/64"}, false},
 		{Filter{MAC: "00:11:22:33:44:66"}, true},
 		{Filter{MAC: "00:11:22:33:44:77"}, false},
+		{Filter{MAC: "aa:bb:cc:dd:ee:ff"}, true},
+		{Filter{MAC: "Aa:bB:cC:Dd:EE:ff"}, true},
+		{Filter{MAC: "AA:BB:CC:DD:EE:00"}, false},
 		{Filter{IP: "10.0.0.5", MAC: "00:11:22:33:44:55"}, true},
 		{Filter{IP: "10.0.0.5", MAC: "00:11:22:33:44:77"}, false},
 		{Filter{IP: "10.0.0.6", MAC: "00:11:22:33:44:55"}, false},

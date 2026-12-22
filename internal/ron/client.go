@@ -234,14 +234,14 @@ func (c *Client) matchesIP(f *Filter) bool {
 }
 
 // matchesMAC tests whether the MAC specified in the filter matches at least
-// one of the client's MACs.
+// one of the client's MACs. Letter case does not matter.
 func (c *Client) matchesMAC(f *Filter) bool {
 	if f.MAC == "" {
 		return true
 	}
 
 	for _, mac := range c.MACs {
-		if f.MAC == mac {
+		if strings.EqualFold(f.MAC, mac) {
 			return true
 		}
 
