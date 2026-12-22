@@ -1420,7 +1420,7 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 	for _, f := range files {
 		f = filepath.Clean(f)
 
-		if filepath.IsAbs(f) && !strings.HasPrefix(f, s.path) {
+		if filepath.IsAbs(f) && !isSubdir(s.path, f) {
 			return nil, fmt.Errorf("can only send files from %v", s.path)
 		}
 
@@ -1443,6 +1443,10 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 
 			// make all files relative, won't do anything if there was an error
 			for i, v := range send {
+				if rel, err := filepath.Rel(s.path, v); err != nil || !filepath.IsLocal(rel) {
+					return nil, fmt.Errorf("can only send files from %v", s.path)
+				}
+
 				v2, err := filepath.Rel(dir, v)
 				if err != nil {
 					return nil, err

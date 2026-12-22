@@ -361,6 +361,8 @@ func TestNewFilesSendCommand(t *testing.T) {
 		{"base.txt", []string{"base.txt"}},
 		{"*.cfg", []string{"a.cfg"}},
 		{"*.log", []string{"g1.log", "g2.log"}},
+		{"../b.cfg", []string{"../b.cfg"}},
+		{"..", []string{".."}},
 		{filepath.Join(s.path, "ns", "sub.txt"), []string{filepath.Join(s.path, "ns", "sub.txt")}},
 	} {
 		cmd, err := s.NewFilesSendCommand([]string{tc.file})
@@ -381,11 +383,19 @@ func TestNewFilesSendCommandErrors(t *testing.T) {
 	if err := os.WriteFile(outside, []byte("data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// the name of this folder starts with the name of the files folder
+	writeStaged(t, s.path+"2", "sibling.txt", "data")
 
+	sibling := filepath.Base(s.path) + "2/sibling.txt"
+	onlyFrom := "can only send files from " + s.path
 	for file, want := range map[string]string{
-		outside:       "can only send files from",
-		"missing.txt": "no such file",
-		"*.missing":   "no such file",
+		outside:                  onlyFrom,
+		s.path + "2/sibling.txt": onlyFrom,
+		s.path + "*/sibling.txt": onlyFrom,
+		"../" + sibling:          onlyFrom, // from the files folder
+		"../../" + sibling:       onlyFrom, // from the subpath
+		"missing.txt":            "no such file",
+		"*.missing":              "no such file",
 	} {
 		if _, err := s.NewFilesSendCommand([]string{file}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("NewFilesSendCommand(%v) error = %v, want %q", file, err, want)
