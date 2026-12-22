@@ -6,6 +6,7 @@ package minicli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -119,6 +120,10 @@ func MustRegister(h *Handler) {
 // Register a new API based on pattern. See package documentation for details
 // about supported patterns.
 func Register(h *Handler) error {
+	if len(h.Patterns) == 0 {
+		return errors.New("handler has no patterns")
+	}
+
 	if err := h.parsePatterns(); err != nil {
 		return err
 	}
