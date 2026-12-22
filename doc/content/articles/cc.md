@@ -55,8 +55,9 @@ miniccc is a single static binary for Linux and Windows:
 |---|---|
 | `-serial <device>` | Connect over the virtio-serial port instead of TCP. |
 | `-parent <host or path>` | Host running minimega (TCP) or socket path (`-family unix`). |
-| `-port <n>` | TCP port to connect to (default 9002). |
-| `-family tcp\|unix` | Dial family for `-parent` (default `tcp`). |
+| `-port <n>` | TCP or vsock port to connect to (default 9002). |
+| `-family tcp\|unix\|vsock` | Dial family (default `tcp`). `tcp` and `unix` connect to `-parent`, and `vsock` connects to `-vsock-cid` (Linux only). |
+| `-vsock-cid <n>` | vsock CID to connect to with `-family vsock` (default 2, the host. Linux only). |
 | `-path <dir>` | Where miniccc keeps its state, received files and, on Linux, its PID file (default `/tmp/miniccc`). |
 | `-uuid <uuid>` | Override the UUID that the client reports. On the virtio-serial port, minimega accepts only the UUID of the VM. |
 | `-pipe <name>` | Attach standard input and output to a minimega named pipe, then exit (Linux only). |
@@ -74,6 +75,9 @@ The stock miniccc image starts the agent from its init script:
 
 If miniccc cannot connect, it tries again every 15 seconds for up to two hours,
 and then it exits with an error.
+
+Without `-uuid`, a Linux miniccc sends no UUID over the virtio-serial port.
+minimega gives it the UUID of the VM at each connection.
 
 ### UNIX socket (containers)
 

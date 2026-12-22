@@ -27,6 +27,11 @@ var client struct {
 	ron.Client // embed
 	sync.Mutex // embed
 
+	// claim is the UUID in the handshake: the -uuid flag or the guest's own
+	// UUID. It is empty on a host-bound channel, so that the host sets the
+	// UUID of the VM that the channel is bound to on every connection.
+	claim string
+
 	Processes map[int]*Process
 
 	lastHeartbeat time.Time
@@ -286,7 +291,8 @@ func NewClient() {
 	client.Lock()
 	defer client.Unlock()
 
-	client.UUID = resolveClientUUID(*f_uuid, getUUID)
+	client.claim = resolveClientUUID(*f_uuid, getUUID)
+	client.UUID = client.claim
 	client.Arch = runtime.GOARCH
 	client.OS = runtime.GOOS
 	client.Version = version.Revision
@@ -301,6 +307,34 @@ func resolveClientUUID(configured string, discover func() string) string {
 	}
 
 	return discover()
+}
+
+// ackHandshake returns the client UUID after the server acknowledged the
+// handshake. A client that claimed no UUID takes the one in the ack. That UUID
+// can change between connections, for example when a VM snapshot is restored
+// into another VM.
+func ackHandshake(ack *ron.Client) string {
+	client.Lock()
+	defer client.Unlock()
+
+	if client.claim == "" && ack != nil && ack.UUID != "" && ack.UUID != client.UUID {
+		if client.UUID == "" {
+			log.Debug("adopted host-bound UUID: %v", ack.UUID)
+		} else {
+			log.Info("cc channel now bound to %v", ack.UUID)
+		}
+		client.UUID = ack.UUID
+	}
+
+	return client.UUID
+}
+
+// clientUUID returns the client UUID.
+func clientUUID() string {
+	client.Lock()
+	defer client.Unlock()
+
+	return client.UUID
 }
 
 // writeTimeout is the time limit to write one piece of a message to the

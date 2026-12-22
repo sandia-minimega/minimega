@@ -166,9 +166,10 @@ saved, and point `vm config state` at the file. The memory, vCPUs, machine
 type, serial ports, and interfaces must match, because QEMU restores the
 device state into them.
 
-The miniccc agent in the saved memory keeps the UUID of the old VM. minimega
-accepts an agent only when a VM has its UUID. So read the UUID before you kill
-the VM, and give it to the new VM with `vm config uuid`:
+The miniccc agent in the saved memory can keep the UUID of the old VM: a Windows
+agent does, and so does a Linux agent from minimega 3.4.0 or earlier. minimega
+accepts such an agent only when the VM has its UUID. So read the UUID before you
+kill the VM, and give it to the new VM with `vm config uuid`:
 
 ```minimega
 minimega$ .annotate false .columns name,uuid .filter name=vm-left vm info

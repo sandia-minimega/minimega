@@ -59,7 +59,7 @@ cross-compiles `miniccc` and `protonuke` for Windows.
 
 | Tool | What it does | Key flags | Guide |
 |---|---|---|---|
-| `miniccc` | Command-and-control agent. Connects to minimega over a virtio-serial device, TCP, or a UNIX socket to run commands, transfer files, and set tags. Built for Linux and Windows. | `-parent <host>`, `-port 9002`, `-serial <device>`, `-family tcp` or `unix`, `-path /tmp/miniccc`, `-uuid`, `-pipe`, `-tag` (Linux), `-install manual-start` or `auto-start` (Windows service), `-version` | [Command and Control (cc)](../articles/cc.md) |
+| `miniccc` | Command-and-control agent. Connects to minimega over a virtio-serial device, TCP, a UNIX socket, or vsock to run commands, transfer files, and set tags. Built for Linux and Windows. | `-parent <host>`, `-port 9002`, `-serial <device>`, `-family tcp`, `unix`, or `vsock` (Linux), `-vsock-cid 2` (Linux), `-path /tmp/miniccc`, `-uuid`, `-pipe`, `-tag` (Linux), `-install manual-start` or `auto-start` (Windows service), `-version` | [Command and Control (cc)](../articles/cc.md) |
 | `minirouter` | Router agent driven by minimega's `router` API. Configures interfaces, DHCP and DNS through dnsmasq, static routes, dynamic routing through BIRD, and firewall rules inside a router VM. It reports back through miniccc. | `-miniccc /miniccc`, `-path /tmp/minirouter`, `-force`, `-u <file>` (update), `-cli` | [Routing with minirouter](../articles/router.md) |
 
 ## Developer tools

@@ -92,9 +92,11 @@ vm launch kvm web1
 vm start web1
 ```
 
-To use `cc` with the restored VM, also set `vm config uuid` to the UUID of the
-saved VM, which the `uuid` column of `vm info` shows. The miniccc agent in the
-saved memory keeps that UUID. The script that `ns save` writes sets it for you.
+A Linux miniccc agent in the saved memory gets the UUID of the restored VM when
+it connects. A Windows agent, or a Linux agent from minimega 3.4.0 or earlier,
+keeps the UUID of the saved VM. To use `cc` with such an agent, also set
+`vm config uuid` to that UUID, which the `uuid` column of `vm info` shows. The
+script that `ns save` writes sets it for you.
 
 With snapshot mode on (the default), the new VM writes to an overlay and the
 saved `.hdd` stays intact, so you can restore the same save as often as you
