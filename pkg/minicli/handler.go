@@ -42,6 +42,11 @@ func (h *Handler) parsePatterns() error {
 			return err
 		}
 
+		// Compile and Suggest start over at a nested command, so they never end when it comes first
+		if len(items) > 0 && items[0].IsCommand() {
+			return fmt.Errorf("pattern starts with a nested command: `%s`", pattern)
+		}
+
 		h.PatternItems = append(h.PatternItems, items)
 	}
 

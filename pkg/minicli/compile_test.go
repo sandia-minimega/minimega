@@ -6,7 +6,7 @@ package minicli
 
 import "testing"
 
-// Register panicked on a handler with no patterns.
+// Register panicked on a handler with no patterns, and accepted a pattern that made Compile recurse with no end.
 func TestRegisterRejects(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -14,6 +14,7 @@ func TestRegisterRejects(t *testing.T) {
 		want     string
 	}{
 		{"no patterns", nil, "handler has no patterns"},
+		{"nested command first", []string{"ok", "(command)"}, "pattern starts with a nested command: `(command)`"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolate(t)
