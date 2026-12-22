@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -232,6 +233,65 @@ func TestListAndDeleteLinks(t *testing.T) {
 				t.Errorf("List (-want +got):\n%v", diff)
 			}
 		})
+	}
+}
+
+// Bug: one link with no target ended the list of each glob that it matched.
+func TestListLinkWithoutTarget(t *testing.T) {
+	net := meshtest.New()
+	a, b := join(t, net, "a"), join(t, net, "b")
+	mustWrite(t, filepath.Join(b.base, "a1"), []byte("1"))
+	mustWrite(t, filepath.Join(b.base, "a3"), []byte("3"))
+	for name, target := range map[string]string{
+		"a*":   "missing",
+		"a2":   "missing",
+		"a4":   "a4",
+		"a5":   "a1/x",
+		"gone": "missing",
+		"long": strings.Repeat("x", 300),
+	} {
+		if err := os.Symlink(target, filepath.Join(b.base, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		path    string
+		want    []string
+		wantErr error
+	}{
+		{"a*", []string{"a1", "a3"}, nil},
+		{"g*", nil, nil},
+		{"a2", nil, os.ErrNotExist},
+		{"/a2", nil, os.ErrNotExist},
+		{"a4", nil, syscall.ELOOP},
+		{"a5", nil, syscall.ENOTDIR},
+		// any other error still ends the list
+		{"l*", nil, syscall.ENAMETOOLONG},
+	}
+
+	for _, tt := range tests {
+		for _, recurse := range []bool{false, true} {
+			files, err := b.List(tt.path, recurse)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("%v, recurse %v: got error %v, want %v", tt.path, recurse, err, tt.wantErr)
+			}
+
+			var got []string
+			for _, f := range files {
+				got = append(got, b.Rel(f))
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("%v, recurse %v (-want +got):\n%v", tt.path, recurse, diff)
+			}
+		}
+	}
+
+	if err := getAndWait(t, a, "a*"); err != nil {
+		t.Errorf("Get from another node: %v", err)
+	}
+	if diff := cmp.Diff(map[string]string{"a1": "-rw-r--r-- 1", "a3": "-rw-r--r-- 3"}, tree(t, a.base)); diff != "" {
+		t.Errorf("files after Get (-want +got):\n%v", diff)
 	}
 }
 

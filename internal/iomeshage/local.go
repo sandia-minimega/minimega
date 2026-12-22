@@ -5,12 +5,14 @@
 package iomeshage
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -65,21 +67,29 @@ func (iom *IOMeshage) Rel(info FileInfo) string {
 
 // List files and directories on the local node. List on a file returns the
 // info for that file only. List on a directory returns the contents of that
-// directory. Supports expanding globs. When recursive is true, reports all
-// files and directories below the specified path(s). A link to a directory acts
-// as a directory if path names it. Below path, it is one entry. When recursive
-// is true, a link that leads back to a parent directory is also one entry.
+// directory. Supports expanding globs, and skips a match that is a link with no
+// target. When recursive is true, reports all files and directories below the
+// specified path(s). A link to a directory acts as a directory if path names it.
+// Below path, it is one entry. When recursive is true, a link that leads back to
+// a parent directory is also one entry.
 func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
-	glob, err := filepath.Glob(iom.cleanPath(path))
+	pattern := iom.cleanPath(path)
+	glob, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, err
 	}
+
+	// the only match is the file that the caller named
+	exact := len(glob) == 1 && glob[0] == pattern
 
 	var res []FileInfo
 
 	for _, f := range glob {
 		info, err := os.Stat(f)
-		if err != nil {
+		if !exact && (os.IsNotExist(err) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR)) {
+			log.Info("skipping %v, a link with no target", f)
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 
