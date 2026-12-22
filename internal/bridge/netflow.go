@@ -46,6 +46,7 @@ func (b *Bridge) NewNetflow(timeout int) (*gonetflow.Netflow, error) {
 	}
 
 	if _, err := ovsCmdWrapper(args); err != nil {
+		nf.Stop()
 		return nil, fmt.Errorf("enable netflow failed: %v", err)
 	}
 
