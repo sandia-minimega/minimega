@@ -232,6 +232,13 @@ func (b *Bridge) destroyTap(t string) error {
 	if tap.Bond != "" {
 		bond, ok := b.bonds[tap.Bond]
 		if ok {
+			if len(bond) > 1 {
+				// the bond keeps its other taps
+				if err := ovsDelBondTap(tap.Bond, tap.Name); err != nil {
+					log.Error("failed to remove tap %v from bond %v on bridge %v: %v", tap.Name, tap.Bond, b.Name, err)
+				}
+			}
+
 			delete(bond, tap.Name)
 
 			if len(bond) == 0 {
@@ -267,11 +274,20 @@ func (b *Bridge) RemoveTap(tap string) error {
 	} else {
 		bond, ok := b.bonds[t.Bond]
 		if ok {
+			if len(bond) > 1 {
+				// the bond keeps its other taps
+				if err := ovsDelBondTap(t.Bond, tap); err != nil {
+					return err
+				}
+			}
+
+			vlan := bond[t.Name]
 			delete(bond, t.Name)
 
 			if len(bond) == 0 {
 				if err := b.deleteBond(t.Bond); err != nil {
-					log.Error("failed to delete empty bond port %v on bridge %v: %v", t.Bond, b.Name, err)
+					bond[t.Name] = vlan
+					return err
 				}
 			}
 		}

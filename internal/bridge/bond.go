@@ -60,6 +60,16 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 		bond = append(bond, iface)
 	}
 
+	if len(interfaces) == 1 {
+		// add-bond wants two interfaces or more, and a bond can lose all but one
+		iface := bond[len(bond)-1]
+		bond = []string{
+			"--", "--id=@i", "create", "interface", "name=" + iface,
+			"--", "--id=@p", "create", "port", "name=" + name, "interfaces=@i",
+			"--", "add", "bridge", b.Name, "ports", "@p",
+		}
+	}
+
 	args = append(args, bond...)
 	args = append(args, "--", "set", "port", name, fmt.Sprintf("tag=%v", vlan))
 	args = append(args, opts...)

@@ -1307,7 +1307,7 @@ func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 		nic.Bridge = DefaultBridge
 	}
 
-	return nil
+	return vm.leaveBonds(pos)
 }
 
 // NetworkDisconnect mirrors the behavior of NetworkConnect.
@@ -1330,7 +1330,7 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 	nic.Bridge = ""
 	nic.VLAN = DisconnectedVLAN
 
-	return nil
+	return vm.leaveBonds(pos)
 }
 
 // containerNetnsDir holds the links to the network namespaces of containers,

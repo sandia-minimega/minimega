@@ -4,6 +4,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -150,5 +151,42 @@ func TestDeleteBondRetry(t *testing.T) {
 	}
 	if err := b.DeleteBond("bond0"); err == nil {
 		t.Error("DeleteBond of a bond that is gone did not fail")
+	}
+}
+
+// RemoveTap left the tap in the bond port of Open vSwitch.
+func TestRemoveTapFromBond(t *testing.T) {
+	b, m, _ := bondModel(t)
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 10, "t1": 20}, 40); err != nil {
+		t.Fatal(err)
+	}
+
+	m.fail = func(cmd []string) bool { return cmd[0] == "remove" && strings.EqualFold(cmd[1], "port") }
+	if err := b.RemoveTap("t0"); err == nil {
+		t.Error("RemoveTap did not return the error of ovs-vsctl")
+	}
+	if _, ok := b.bonds["bond0"]["t0"]; !ok || b.taps["t0"] == nil {
+		t.Errorf("after a failed RemoveTap: bonds %v, taps %v, want t0 in both", b.bonds, tapNames(b))
+	}
+
+	m.fail = nil
+	if err := b.RemoveTap("t0"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := m.port("bond0"); !reflect.DeepEqual(p.ifaces, []string{"t1"}) {
+		t.Errorf("interfaces of bond0: %v, want [t1]", p.ifaces)
+	}
+	if err := b.AddTap("t0", "", 5, false); err != nil {
+		t.Fatalf("AddTap after RemoveTap: %v", err)
+	}
+	checkTags(t, m, map[string]int{"bond0": 40, "t0": 5, "t2": 30})
+
+	// the last tap takes the bond with it
+	if err := b.RemoveTap("t1"); err != nil {
+		t.Fatal(err)
+	}
+	checkTags(t, m, map[string]int{"t0": 5, "t2": 30})
+	if len(b.bonds) != 0 {
+		t.Errorf("bonds after the last tap left: %v", b.bonds)
 	}
 }

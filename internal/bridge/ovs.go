@@ -123,6 +123,20 @@ func ovsDelPort(bridge, tap string) error {
 	return nil
 }
 
+// ovsDelBondTap removes a tap from a bond port that has other taps.
+func ovsDelBondTap(bond, tap string) error {
+	args := []string{
+		"--", "--id=@tap", "get", "Interface", tap,
+		"--", "remove", "Port", bond, "interfaces", "@tap",
+	}
+
+	if _, err := ovsCmdWrapper(args); err != nil {
+		return fmt.Errorf("remove tap from bond failed: %w", err)
+	}
+
+	return nil
+}
+
 // ovsSetPortQinQ sets VLAN mode to dot1q-tunnel for OVS port.
 func ovsSetPortQinQ(tap string, outer int) error {
 	args := []string{

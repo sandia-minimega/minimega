@@ -327,7 +327,8 @@ func (b BondConfig) String() string {
 
 	if !b.Fallback {
 		parts = append(parts, b.LACP, "no-lacp-fallback")
-	} else if b.LACP != defaultLACP {
+	} else if b.LACP != defaultLACP || len(b.Interfaces) == 1 {
+		// ParseBondConfig wants three fields, also for one interface
 		parts = append(parts, b.LACP)
 	}
 

@@ -341,7 +341,10 @@ Bonds can also be configured in "dot1q-tunnel" mode (QinQ) in OVS with the
 set to the VLAN the bonded interfaces originally belonged to. Note that a bond
 will also be configured in "dot1q-tunnel" mode if at least one of the bonded
 interfaces was configured in "dot1q-tunnel" mode, even without the "qinq"
-option.`,
+option.
+
+'vm net connect' and 'vm net disconnect' take an interface out of its bond. A
+bond with no interface left is deleted.`,
 		Patterns: []string{
 			"vm net <add,> <vm target> [netspec]...",
 			"vm net <connect,> <vm target> <tap position> <vlan> [bridge]",
@@ -1172,9 +1175,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		bridge := c.StringArgs["bridge"]
 
 		fn = func(vm VM, _ bool) (bool, error) {
-			if err := vm.NetworkConnect(pos, vlan, bridge); err != nil {
-				return true, err
-			}
+			// write the config also after an error: the interface can have left
+			// its bond before it
+			err := vm.NetworkConnect(pos, vlan, bridge)
 
 			log.Debug("vm networks: %v", vm.GetNetworks())
 
@@ -1183,7 +1186,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	} else if c.BoolArgs["disconnect"] {
 		pos, err := strconv.Atoi(c.StringArgs["tap"])
@@ -1192,9 +1195,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 
 		fn = func(vm VM, _ bool) (bool, error) {
-			if err := vm.NetworkDisconnect(pos); err != nil {
-				return true, err
-			}
+			// write the config also after an error: the interface can be
+			// disconnected before it
+			err := vm.NetworkDisconnect(pos)
 
 			log.Debug("vm networks: %v", vm.GetNetworks())
 
@@ -1203,7 +1206,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	} else if c.BoolArgs["bond"] {
 		log.Debug("adding bond for VM %s", target)
