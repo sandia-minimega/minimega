@@ -1137,6 +1137,10 @@ func (pl *pipeline) exec(production []string, in <-chan string, write bool) (<-c
 
 	// command is running
 
+	// reap the process when it exits. cmd.Wait would also close the pipes that
+	// the goroutines above still read.
+	go cmd.Process.Wait()
+
 	go func() {
 		<-pl.done
 		cmd.Process.Kill()

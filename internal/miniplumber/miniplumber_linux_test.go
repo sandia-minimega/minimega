@@ -6,10 +6,15 @@ package miniplumber
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // TestPlumbFileTerminalFinishesBeforeRemoval uses a full FIFO to hold the
@@ -80,4 +85,88 @@ func TestPlumbFileTerminalFinishesBeforeRemoval(t *testing.T) {
 	}
 
 	waitForPipeline(t, plumber)
+}
+
+// gone reports whether no process has pid. A zombie still has its PID.
+func gone(pid int) bool {
+	return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+}
+
+// plumbSleep makes a pipeline from a process that sleeps to the pipe out, waits
+// for each of its elements to start, and returns the PID of the process.
+func plumbSleep(t *testing.T, plumber *Plumber) int {
+	t.Helper()
+
+	r := plumber.NewReader("out")
+	t.Cleanup(r.Close)
+
+	if err := plumber.Plumb(`sh -c "echo $$; exec sleep 60"`, "out"); err != nil {
+		t.Fatalf("Plumb returned error: %v", err)
+	}
+
+	var line string
+	polltest.Within(t, "the PID of the process", func() { line = <-r.C })
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return pid
+}
+
+// Bug: nothing waited for the processes of a pipeline, so they stayed zombies.
+func TestPipelineProcessIsReaped(t *testing.T) {
+	plumber := New(nil)
+	pid := plumbSleep(t, plumber)
+
+	if err := plumber.PipelineDeleteAll(); err != nil {
+		t.Fatalf("PipelineDeleteAll returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
+	polltest.Until(t, "the process is reaped", func() bool { return gone(pid) })
+}
+
+// Bug: a process in the last stage that exited stayed a zombie until the delete
+// of its pipeline.
+func TestLastProcessIsReapedAtExit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pid")
+	plumber := New(nil)
+
+	if err := plumber.Plumb("foo", `sh -c "echo $$ > `+path+`"`); err != nil {
+		t.Fatalf("Plumb returned error: %v", err)
+	}
+
+	var pid int
+	polltest.Until(t, "the process writes its PID", func() bool {
+		data, _ := os.ReadFile(path)
+		line, ok := strings.CutSuffix(string(data), "\n")
+		pid, _ = strconv.Atoi(line)
+		return ok
+	})
+	polltest.Until(t, "the process is reaped", func() bool { return gone(pid) })
+
+	if got := len(plumber.Pipelines()); got != 1 {
+		t.Errorf("%d pipelines after the exit of the last process, want 1", got)
+	}
+	if err := plumber.PipelineDeleteAll(); err != nil {
+		t.Fatalf("PipelineDeleteAll returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
+}
+
+// TestPipelineRemovalSkipsProcesses checks that the removal of a pipeline does
+// not wait for a process, because its name stays in use until the removal.
+func TestPipelineRemovalSkipsProcesses(t *testing.T) {
+	plumber := New(nil)
+	plumbSleep(t, plumber)
+	t.Cleanup(func() {
+		plumber.PipelineDeleteAll()
+		waitForPipeline(t, plumber)
+	})
+
+	plumber.lock.Lock()
+	defer plumber.lock.Unlock()
+	for _, pl := range plumber.pipelines {
+		polltest.Within(t, "the wait of the removal", pl.wg.Wait)
+	}
 }
