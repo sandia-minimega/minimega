@@ -48,10 +48,10 @@ func TestListenUnixTwiceFails(t *testing.T) {
 	s := newSessionServer(t)
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
-	if err := s.ListenUnix(path); err == nil || !strings.Contains(err.Error(), "already listening") {
+	if err := s.ListenUnix(path, ""); err == nil || !strings.Contains(err.Error(), "already listening") {
 		t.Fatalf("second ListenUnix error = %v, want already listening", err)
 	}
 }
@@ -61,7 +61,7 @@ func TestListenUnixClientSetsCCActive(t *testing.T) {
 	s := newSessionServer(t, vm)
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -97,7 +97,7 @@ func TestCloseUnix(t *testing.T) {
 
 	ignore := goleak.IgnoreCurrent()
 
-	if err := s.ListenUnix(first); err != nil {
+	if err := s.ListenUnix(first, ""); err != nil {
 		t.Fatalf("ListenUnix(first): %v", err)
 	}
 	if err := s.CloseUnix(first); err != nil {
@@ -109,7 +109,7 @@ func TestCloseUnix(t *testing.T) {
 	}
 	goleak.VerifyNone(t, ignore)
 
-	if err := s.ListenUnix(second); err != nil {
+	if err := s.ListenUnix(second, ""); err != nil {
 		t.Fatalf("ListenUnix(second): %v", err)
 	}
 	if !hasListener(s, second) {
@@ -208,7 +208,7 @@ func TestSilentConnDoesNotBlockAccept(t *testing.T) {
 	s := newSessionServer(t, vm)
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -238,7 +238,7 @@ func TestHandshakeTimeout(t *testing.T) {
 	s.handshakeTimeout = 200 * time.Millisecond
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -510,7 +510,7 @@ func TestHandshakeEOFIsNotLogged(t *testing.T) {
 
 	s := newSessionServer(t)
 	path := filepath.Join(socketDir(t), "cc")
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -689,38 +689,33 @@ func TestDialSerialClosesConnOfOldClient(t *testing.T) {
 	}
 }
 
-// A mangled UUID and the UUID it maps to are the same client.
+// A mangled UUID and the UUID it maps to are the same client, on a listener and
+// on the serial port of the VM.
 func TestHandshakeMangledDuplicate(t *testing.T) {
-	s := newCCTestServer(&ccFakeVM{uuid: ccTestUUID})
+	for name, expectedUUID := range map[string]string{"listener": "", "serial": ccTestUUID} {
+		for _, uuid := range []string{ccTestUUID, unmangle(ccTestUUID)} {
+			t.Run(name+" "+uuid, func(t *testing.T) {
+				s := newCCTestServer(&ccFakeVM{uuid: ccTestUUID})
 
-	first, firstConn := connectCCClient(t, s, unmangle(ccTestUUID))
+				first, _, err := handshakePipe(t, s, "", clientHello(uuid), "")
+				if err != nil {
+					t.Fatalf("first handshake: %v", err)
+				}
 
-	serverConn, peer := net.Pipe()
-	t.Cleanup(func() { serverConn.Close(); peer.Close() })
+				_, _, err = handshakePipe(t, s, "", clientHello(unmangle(ccTestUUID)), expectedUUID)
+				if err == nil || !strings.Contains(err.Error(), "already exists") {
+					t.Fatalf("second handshake error = %v, want already exists", err)
+				}
 
-	go func() {
-		io.WriteString(peer, "RON")
-		io.ReadFull(peer, make([]byte, 3))
-		m := clientHello(unmangle(ccTestUUID))
-		gob.NewEncoder(peer).Encode(&m)
-		io.Copy(io.Discard, peer)
-	}()
-
-	serverConn.SetDeadline(time.Now().Add(5 * time.Second))
-	if c, err := s.handshake(serverConn, ""); err == nil {
-		close(c.cancelHeartbeat)
-		t.Fatal("a second mangled handshake replaced the first client")
+				s.clientLock.Lock()
+				got := s.clients[ccTestUUID]
+				s.clientLock.Unlock()
+				if got != first {
+					t.Fatal("the first client is no longer registered")
+				}
+			})
+		}
 	}
-
-	s.clientLock.Lock()
-	got := s.clients[ccTestUUID]
-	s.clientLock.Unlock()
-	if got != first {
-		t.Fatal("the first client is no longer registered")
-	}
-
-	startClientHandler(s, first)
-	firstConn.Close()
 }
 
 // A VM killed and started again gets a new serial monitor. The old one, if it

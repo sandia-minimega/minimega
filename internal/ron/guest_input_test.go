@@ -65,3 +65,34 @@ func TestMangledClientMessageWithoutUUID(t *testing.T) {
 		return err == nil && string(data) == "data"
 	})
 }
+
+// Bug: a guest on the serial port of one VM connected as another VM.
+func TestBindClientUUIDRejectsOtherVMOnSerial(t *testing.T) {
+	m := &Message{Client: &Client{UUID: otherUUID}}
+
+	err := bindClientUUID(m, sessionUUID)
+	if err == nil || !strings.Contains(err.Error(), "does not match VM") {
+		t.Fatalf("guest on the serial port of %v connected as %v: error = %v", sessionUUID, m.Client.UUID, err)
+	}
+}
+
+// Bug: a guest on the serial port of one VM connected as the VM whose UUID is
+// the mangled UUID of the first.
+func TestSerialHandshakeKeepsBoundVMForAliasUUID(t *testing.T) {
+	alias := unmangle(sessionUUID)
+
+	for _, reported := range []string{sessionUUID, alias} {
+		s := newCCTestServer(newSessionVM(sessionUUID), newSessionVM(alias))
+
+		c, _, err := handshakePipe(t, s, "", clientHello(reported), sessionUUID)
+		if err != nil {
+			t.Fatalf("handshake on the serial port of %v as %v: %v", sessionUUID, reported, err)
+		}
+		if c.UUID != sessionUUID || c.uuid != sessionUUID {
+			t.Errorf("guest on the serial port of %v reported %v and connected as %v", sessionUUID, reported, c.UUID)
+		}
+		if s.HasClient(alias) {
+			t.Errorf("guest on the serial port of %v connected as the VM %v", sessionUUID, alias)
+		}
+	}
+}

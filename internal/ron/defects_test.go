@@ -116,13 +116,13 @@ func TestListenUnixAfterCloseUnixKeepsListener(t *testing.T) {
 	// the order of the old serve goroutine and the new listener changes from
 	// run to run, so repeat the sequence
 	for i := 0; i < 10; i++ {
-		if err := s.ListenUnix(path); err != nil {
+		if err := s.ListenUnix(path, ""); err != nil {
 			t.Fatalf("first ListenUnix: %v", err)
 		}
 		if err := s.CloseUnix(path); err != nil {
 			t.Fatalf("first CloseUnix: %v", err)
 		}
-		if err := s.ListenUnix(path); err != nil {
+		if err := s.ListenUnix(path, ""); err != nil {
 			t.Fatalf("second ListenUnix: %v", err)
 		}
 

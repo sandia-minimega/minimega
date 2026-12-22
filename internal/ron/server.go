@@ -300,16 +300,17 @@ func (s *Server) Listen(port int) error {
 	}
 
 	s.listeners[addr] = ln
-	go s.serve(addr, ln)
+	go s.serve(addr, "", ln)
 
 	return nil
 }
 
 // ListenUnix creates a unix domain socket at the given path and listens for
 // incoming connections. ListenUnix returns on the successful creation of the
-// socket, and accepts connections in a goroutine. Returns an error if the
+// socket, and accepts connections in a goroutine. If uuid is not empty, each
+// client on the socket belongs to the VM with that UUID. Returns an error if the
 // server is already listening on that path or if there was another error.
-func (s *Server) ListenUnix(path string) error {
+func (s *Server) ListenUnix(path, uuid string) error {
 	log.Info("listening on `%v`", path)
 
 	s.listenersLock.Lock()
@@ -330,7 +331,7 @@ func (s *Server) ListenUnix(path string) error {
 	}
 
 	s.listeners[path] = ln
-	go s.serve(path, ln)
+	go s.serve(path, uuid, ln)
 
 	return nil
 }
@@ -976,8 +977,9 @@ func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	return err
 }
 
-// serve
-func (s *Server) serve(addr string, ln net.Listener) {
+// serve accepts connections on ln. uuid is the UUID of the VM that owns ln, or ""
+// for any VM.
+func (s *Server) serve(addr, uuid string, ln net.Listener) {
 	defer func() {
 		s.listenersLock.Lock()
 		defer s.listenersLock.Unlock()
@@ -1009,7 +1011,7 @@ func (s *Server) serve(addr string, ln net.Listener) {
 		// loop and do not let a silent client hold it for ever.
 		go func() {
 			conn.SetReadDeadline(time.Now().Add(s.handshakeReadLimit()))
-			c, err := s.handshake(conn, "")
+			c, err := s.handshake(conn, uuid)
 			if err != nil {
 				if err != io.EOF {
 					// suppress these, VM was probably never started
@@ -1062,10 +1064,10 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, err
 	}
 
-	// A serial connection is created for one specific VM, so its expected UUID
-	// is host-controlled. Guests without DMI can leave their UUID empty and
-	// adopt this trusted identity from the handshake response. Unbound clients
-	// must provide an identity of their own.
+	// A serial port or the cc socket of a container belongs to one specific VM,
+	// so its expected UUID is host-controlled. Guests without DMI can leave
+	// their UUID empty and adopt this trusted identity from the handshake
+	// response. Unbound clients must provide an identity of their own.
 	if err := bindClientUUID(&m, expectedUUID); err != nil {
 		return nil, err
 	}
@@ -1081,35 +1083,36 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, errors.New("server is destroyed")
 	}
 
-	if _, ok := s.clients[m.Client.UUID]; ok {
-		return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
+	// a bound connection keeps the UUID of its VM, also when the mangled
+	// UUID that the guest reports is the UUID of another VM
+	uuid := m.Client.UUID
+	if expectedUUID != "" {
+		uuid = expectedUUID
 	}
 
 	var namespace string
 
 	if s.UseVMs {
-		vm, ok := s.vms[m.Client.UUID]
-		if !ok {
+		vm, ok := s.vms[uuid]
+		if !ok && expectedUUID == "" {
 			// try again after unmangling the uuid, which qemu does in certain
 			// versions
-			vm, ok = s.vms[unmangle(m.Client.UUID)]
-			c.mangled = true
+			uuid = unmangle(uuid)
+			vm, ok = s.vms[uuid]
 		}
 		if !ok {
 			return nil, fmt.Errorf("unregistered client %v", m.Client.UUID)
 		}
 
-		// the client registers under the unmangled UUID, so check that one
-		if c.mangled {
-			if _, ok := s.clients[unmangle(m.Client.UUID)]; ok {
-				return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
-			}
-		}
-
 		namespace = vm.GetNamespace()
 	}
 
+	if _, ok := s.clients[uuid]; ok {
+		return nil, fmt.Errorf("client %v already exists!", uuid)
+	}
+
 	c.Namespace = namespace
+	c.mangled = uuid != m.Client.UUID
 
 	if m.Client.Version != version.Revision {
 		log.Warn("mismatched miniccc version on %v: %v", m.Client.Hostname, m.Client.Version)
@@ -1155,10 +1158,8 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 	}
 
 	c.Client = m.Client
-	if c.mangled {
-		c.UUID = unmangle(m.Client.UUID)
-	}
-	c.uuid = c.UUID
+	c.UUID = uuid
+	c.uuid = uuid
 	log.Debug("new client: %v", m.Client)
 
 	c.checkin = time.Now()
@@ -1178,15 +1179,20 @@ func bindClientUUID(m *Message, expectedUUID string) error {
 		return fmt.Errorf("client handshake missing client metadata")
 	}
 	if m.Client.UUID != "" {
+		// qemu can mangle the UUID that the guest reports
+		if expectedUUID != "" && m.Client.UUID != expectedUUID && unmangle(m.Client.UUID) != expectedUUID {
+			return fmt.Errorf("client UUID %v does not match VM %v", m.Client.UUID, expectedUUID)
+		}
+
 		return nil
 	}
 	if expectedUUID == "" {
-		return fmt.Errorf("client handshake missing UUID without serial binding")
+		return fmt.Errorf("client handshake missing UUID without VM binding")
 	}
 
 	m.Client.UUID = expectedUUID
 	m.UUID = expectedUUID
-	log.Info("bound serial client to VM UUID %s", expectedUUID)
+	log.Info("bound client to VM UUID %s", expectedUUID)
 	return nil
 }
 
