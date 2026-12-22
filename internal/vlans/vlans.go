@@ -17,9 +17,6 @@ import (
 // BlacklistedVLAN is used to track manually reserved VLANs
 const BlacklistedVLAN = "BLACKLISTED"
 
-// DisconnectedVLAN always resolves to VLAN -1
-const DisconnectedVLAN = "DISCONNECTED"
-
 // VLANStart and VLANEnd are the default ranges for VLAN allocation
 const VLANStart, VLANEnd = 101, 4096
 
@@ -324,9 +321,6 @@ func (v *VLANs) HoldBlacklisted(vlan int) (release func(), err error) {
 		return nil, fmt.Errorf("VLAN %v is already being removed from the blacklist", vlan)
 	}
 
-	if v.held == nil {
-		v.held = make(map[int]uint64)
-	}
 	v.holdID++
 	id := v.holdID
 	v.held[vlan] = id
@@ -513,9 +507,6 @@ func GetRanges() map[string]Range {
 }
 func Blacklist(vlan int) {
 	Default.Blacklist(vlan)
-}
-func HoldBlacklisted(vlan int) (func(), error) {
-	return Default.HoldBlacklisted(vlan)
 }
 func GetBlacklist() []int {
 	return Default.GetBlacklist()
