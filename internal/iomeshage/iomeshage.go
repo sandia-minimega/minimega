@@ -467,6 +467,9 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 
 		for i := int64(0); i < use.Part; i++ {
 			data, err := iom.xfer(use, i)
+			if err == nil {
+				err = checkPart(i, data, use.Part)
+			}
 			if err != nil {
 				log.Error("stream failed: %v", err)
 				return
@@ -803,6 +806,9 @@ func (iom *IOMeshage) getPart(msg *Message, p int64) error {
 	if err != nil {
 		return err
 	}
+	if err := checkPart(p, data, msg.Part); err != nil {
+		return err
+	}
 
 	iom.transferLock.Lock()
 	defer iom.transferLock.Unlock()
@@ -819,6 +825,23 @@ func (iom *IOMeshage) getPart(msg *Message, p int64) error {
 	}
 
 	t.Parts[p] = true
+
+	return nil
+}
+
+// checkPart returns an error if data cannot be part p of a file with numParts
+// parts. Every part but the last is exactly PART_SIZE bytes long.
+func checkPart(p int64, data []byte, numParts int64) error {
+	n := len(data)
+
+	switch {
+	case p < 0 || p >= numParts:
+		return fmt.Errorf("part %v out of range [0, %v)", p, numParts)
+	case n == 0 || n > PART_SIZE:
+		return fmt.Errorf("part %v has invalid length %v", p, n)
+	case p < numParts-1 && n != PART_SIZE:
+		return fmt.Errorf("part %v is %v bytes, expected %v", p, n, PART_SIZE)
+	}
 
 	return nil
 }
@@ -871,6 +894,10 @@ func (iom *IOMeshage) MITM(m *Message) {
 	defer iom.transferLock.Unlock()
 	if f, ok := iom.transfers[m.Filename]; ok {
 		if f.Inflight == m.Part {
+			return
+		}
+		if err := checkPart(m.Part, m.Data, int64(f.NumParts)); err != nil {
+			log.Error("snooped filepart %v:%v: %v", f.Filename, m.Part, err)
 			return
 		}
 		if !f.Parts[m.Part] {

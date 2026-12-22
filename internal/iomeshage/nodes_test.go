@@ -421,3 +421,56 @@ func TestPartOutOfRange(t *testing.T) {
 		}
 	}
 }
+
+// Bug: a part with a wrong size went into the file.
+func TestGetShortPart(t *testing.T) {
+	net := meshtest.New()
+	a := join(t, net, "a")
+	playPeer(t, net, "evil", offer(Message{Part: 2, Perm: 0600}, []byte("bad")))
+
+	if err := getAndWait(t, a, "f"); err == nil || !strings.Contains(err.Error(), "failed after 3 attempts") {
+		t.Errorf("got %v, want an error about the attempts", err)
+	}
+	if diff := cmp.Diff(map[string]string{".": "directory"}, tree(t, a.base)); diff != "" {
+		t.Errorf("files (-want +got):\n%v", diff)
+	}
+
+	c, err := a.Stream("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readStream(c); got != "" {
+		t.Errorf("streamed %q", got)
+	}
+}
+
+// Bug: a snooped part with a wrong number or size counted as complete.
+func TestSnoopInvalidPart(t *testing.T) {
+	tests := []struct {
+		name     string
+		numParts int
+		inflight int64
+		part     int64
+		data     string
+		want     map[int64]bool
+	}{
+		{"good", 2, 0, 1, "end", map[int64]bool{1: true}},
+		{"negative", 1, 0, -1, "bad", map[int64]bool{}},
+		{"after the last", 1, 0, 1, "bad", map[int64]bool{}},
+		{"far after the last", 1, 0, 7, "bad", map[int64]bool{}},
+		{"short", 2, 1, 0, "bad", map[int64]bool{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := join(t, meshtest.New(), "a")
+			addTransfer(t, a, "f", tt.numParts, tt.inflight)
+
+			a.MITM(&Message{Type: TYPE_RESPONSE, ACK: true, Filename: "f", Part: tt.part, Data: []byte(tt.data)})
+
+			if diff := cmp.Diff(tt.want, a.Status()[0].Parts); diff != "" {
+				t.Errorf("complete parts (-want +got):\n%v", diff)
+			}
+		})
+	}
+}
