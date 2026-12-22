@@ -144,7 +144,14 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 	TID := m.TID
 
 	// attempt to connect to the host/port
-	conn, err := net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
+	var conn net.Conn
+	var err error
+
+	if t.dialed && !t.reverseRequested(host, port) {
+		err = fmt.Errorf("no reverse tunnel to %v:%v", host, port)
+	} else {
+		conn, err = net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
+	}
 	if err == nil {
 		in := t.chans.add(TID)
 		go t.transfer(in, conn, TID)
@@ -171,7 +178,10 @@ func (t *Tunnel) handleReverse(m *tunnelMessage) {
 		TID:  m.TID,
 		Ack:  true,
 	}
-	if err := t.Forward(m.Source, m.Host, m.Port); err != nil {
+	if t.dialed {
+		// only the end that called Dial can ask for a reverse tunnel
+		resp.Error = "reverse tunnel request not allowed"
+	} else if err := t.Forward(m.Source, m.Host, m.Port); err != nil {
 		resp.Error = err.Error()
 	}
 
