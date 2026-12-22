@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -366,8 +367,8 @@ func TestProbeErrors(t *testing.T) {
 		qemu  string
 		want  string
 	}{
-		{"cpus, exit status", cpus, failing, "try configuring machine first"},
-		{"cpus, missing", cpus, missing, "try configuring machine first"},
+		{"cpus, exit status", cpus, failing, "try configuring machine first: exit status 1"},
+		{"cpus, missing", cpus, missing, `try configuring machine first: exec: "` + missing + `": ` + notFound},
 		{"cpus with machine, exit status", cpusMachine, failing, "exit status 1"},
 		{"cpus with machine, missing", cpusMachine, missing, notFound},
 		{"machines, exit status", Machines, failing, "exit status 1"},
@@ -386,6 +387,13 @@ func TestProbeErrors(t *testing.T) {
 				t.Errorf("got %v with an error, want a nil map", res)
 			}
 		})
+	}
+}
+
+// A caller can find the cause of a CPUs error with no machine set.
+func TestCPUsErrorCause(t *testing.T) {
+	if _, err := CPUs("minimega-no-such-qemu", ""); !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("got error %v, want one that wraps %q", err, exec.ErrNotFound)
 	}
 }
 

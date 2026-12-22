@@ -47,7 +47,7 @@ func CPUs(qemu, machine string) (map[string]bool, error) {
 
 	res, err := caps(name, cmd, parseCPUs)
 	if err != nil && machine == "" {
-		return nil, errors.New("unable to determine valid QEMU CPUs, try configuring machine first")
+		return nil, fmt.Errorf("unable to determine valid QEMU CPUs, try configuring machine first: %w", err)
 	} else if err != nil {
 		return nil, fmt.Errorf("unable to determine valid QEMU CPUs -- %v", err)
 	}
