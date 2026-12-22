@@ -262,6 +262,9 @@ func TestDestroyDuringHeartbeat(t *testing.T) {
 		<-destroyed
 	})
 	waitHandler(t, done)
+
+	// the handler can also get to the queue after Destroy closed it
+	s.queueResponse(&Client{UUID: sessionUUID})
 }
 
 // A client that sees a command's response count go up must be able to read
@@ -379,6 +382,24 @@ func TestGuestFileUploadCannotEscapeResponseDir(t *testing.T) {
 
 	waitClosed(conn)
 	mustNotExist(t, filepath.Join(outer, "pwned"))
+}
+
+// Bug: a name for the folder of the guest put a file in the place of that
+// folder, or a temporary file next to the folders of the guests.
+func TestRecvFileRejectsNameOfClientFolder(t *testing.T) {
+	for _, name := range []string{".", "./", "x/.."} {
+		for _, eof := range []bool{true, false} {
+			s := newTestServer(t, t.TempDir(), "ns")
+			t.Cleanup(s.Destroy)
+
+			f := &File{ID: 1, Name: name, Perm: 0o644, Data: []byte("x"), EOF: eof}
+			err := s.recvFile(sessionUUID, f, map[string]string{})
+			if err == nil || !strings.Contains(err.Error(), "invalid file name") {
+				t.Errorf("recvFile of %q with EOF %v: error = %v, want invalid file name", name, eof, err)
+			}
+			mustNotExist(t, filepath.Join(s.responsePath(nil), "1"))
+		}
+	}
 }
 
 // A guest must not be able to make the server read files outside its files

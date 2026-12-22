@@ -968,7 +968,7 @@ func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	}
 
 	// the name and uuid come from the guest, keep them inside the response dir
-	if !filepath.IsLocal(f.Name) || !filepath.IsLocal(uuid) {
+	if !filepath.IsLocal(f.Name) || !filepath.IsLocal(uuid) || filepath.Clean(f.Name) == "." {
 		return fmt.Errorf("invalid file name from client %q: %q", uuid, f.Name)
 	}
 
