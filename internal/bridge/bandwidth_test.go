@@ -42,6 +42,15 @@ func TestTapBandwidthStats(t *testing.T) {
 		}
 	}
 
+	// three intervals of 5 s, with the weights 1, 2, and 3
+	changing := constantStats(3, 0, 0)
+	for i, mb := range [][2]int{{0, 0}, {0, 60}, {15, 60}, {45, 90}} {
+		changing[i].RxBytes, changing[i].TxBytes = mb[0]<<20, mb[1]<<20
+	}
+	if rx, tx := (Tap{stats: changing}).BandwidthStats(); !near(rx, 4) || !near(tx, 5) {
+		t.Errorf("rates that change: %v, %v, want 4, 5", rx, tx)
+	}
+
 	b0, b1 := newTestBridge(&fakeReaper{}), newTestBridge(&fakeReaper{})
 	b1.Name = "other"
 	b0.taps["a"] = &Tap{Name: "a", stats: constantStats(2, 3, 4)}
