@@ -258,8 +258,8 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 	}
 
 	// Warn if we detect any holes in the range
-	for i := min; i < max; i++ {
-		if _, ok := v.byVLAN[i]; ok {
+	for i := range v.byVLAN {
+		if min <= i && i < max {
 			log.Warn("detected hole in VLAN range %v -> %v: %v", min, max, i)
 		}
 	}

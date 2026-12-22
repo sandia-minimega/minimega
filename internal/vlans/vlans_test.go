@@ -5,9 +5,12 @@
 package vlans
 
 import (
+	"math"
 	"strconv"
 	"sync"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func TestAllocate(t *testing.T) {
@@ -462,4 +465,11 @@ func TestTabularConcurrent(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// SetRange looped over each number of the range with the lock held, so a large max stopped all VLAN calls.
+func TestSetRangeLarge(t *testing.T) {
+	v := NewVLANs()
+
+	polltest.Within(t, "SetRange", func() { v.SetRange("foo", 200, math.MaxInt) })
 }
