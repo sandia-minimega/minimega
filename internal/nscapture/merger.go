@@ -113,7 +113,7 @@ type mstream struct {
 	portIfaces   map[uint32]uint32
 	startTime    time.Time
 	finalSeq     uint64 // from the host-level final batch; 0 when unknown
-	idle         bool   // no batch since resetHost
+	idle         bool   // no batch since resetHost; Finish clears it to show an error
 }
 
 // complete reports whether the head has every batch up to the final batch
@@ -666,6 +666,7 @@ func (m *Merger) Finish(hosts []string) error {
 	for _, s := range m.order {
 		if !s.complete() && s.err == "" {
 			s.err = fmt.Sprintf("batches %v to %v did not arrive", s.nextSeq, s.finalSeq)
+			s.idle = false // show the error in the status
 		}
 	}
 

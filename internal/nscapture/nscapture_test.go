@@ -1138,3 +1138,26 @@ func TestStreamAckNotSent(t *testing.T) {
 	s.Flush()
 	polltest.Until(t, "a batch after the ack", func() bool { return len(sender.get()) == 1 })
 }
+
+// TestMergerAddHostLostStream checks that the status shows the stream of a host
+// that was added again when no batch of its new member arrives. Bug: the stream
+// did not show, so the capture looked complete.
+func TestMergerAddHostLostStream(t *testing.T) {
+	clock := newFakeClock()
+	m, _ := newTestMerger(t, clock, 0)
+
+	now := clock.Now()
+	m.Add(batch("c1", "br", 1, now, now.Add(-time.Second)))
+	m.ForgetHost("c1")
+	m.AddHost("c1", 1)
+	m.Add(&Batch{Host: "c1", Final: true, Token: 7, Gen: 1, Finals: map[string]uint64{"br": 2}})
+	if err := m.Finish([]string{"c1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	streams, _ := m.Status()
+	if len(streams) != 1 || streams[0].Host != "c1" || streams[0].Bridge != "br" ||
+		streams[0].State != StateFailed || !strings.Contains(streams[0].Error, "batches 1 to 2 did not arrive") {
+		t.Errorf("streams %+v, want c1/br failed with an error for batches 1 to 2", streams)
+	}
+}
