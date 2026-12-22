@@ -1,10 +1,13 @@
 package bridge
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // fakeOVS puts a fake ovs-vsctl on PATH that records its arguments, and
@@ -44,5 +47,74 @@ func TestAddBondInvalidKeepsTaps(t *testing.T) {
 				t.Errorf("%v/%v: taps removed from OVS despite error: %q", tc.mode, tc.lacp, c)
 			}
 		}
+	}
+}
+
+// bondModel returns a bridge with the taps t0, t1, and t2, each with its own
+// VLAN, on an ovsModel.
+func bondModel(t *testing.T) (*Bridge, *ovsModel, map[string]int) {
+	t.Helper()
+
+	m := useOVSModel(t, "test_bridge")
+	b := newTestBridge(ovsReaper{})
+	vlans := map[string]int{"t0": 10, "t1": 20, "t2": 30}
+	for tap, vlan := range vlans {
+		if err := b.AddTap(tap, "", vlan, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return b, m, vlans
+}
+
+// checkTags fails the test unless the ports of m are the taps in vlans, each
+// with its VLAN as the tag.
+func checkTags(t *testing.T, m *ovsModel, vlans map[string]int) {
+	t.Helper()
+
+	got := map[string]int{}
+	for _, name := range m.portNames() {
+		p, _ := m.port(name)
+		got[name] = p.tag
+	}
+	if d := cmp.Diff(vlans, got); d != "" {
+		t.Errorf("tags of the ports (-want +got):\n%s", d)
+	}
+}
+
+// AddBond left taps off the bridge when it failed after the first del-port.
+func TestAddBondFailureKeepsTaps(t *testing.T) {
+	for name, newFail := range map[string]func() func([]string) bool{
+		"second del-port": func() func([]string) bool {
+			var n int
+			return func(cmd []string) bool {
+				if cmd[0] == "del-port" {
+					n++
+				}
+				return cmd[0] == "del-port" && n == 2
+			}
+		},
+		"add-bond and the roll-back": func() func([]string) bool {
+			return func(cmd []string) bool { return cmd[0] == "add-bond" || cmd[0] == "add-port" }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, m, vlans := bondModel(t)
+
+			m.fail = newFail()
+			if _, err := b.AddBond("bond0", "active-backup", "off", false, maps.Clone(vlans), 40); err == nil {
+				t.Fatal("AddBond did not fail")
+			}
+			checkTags(t, m, vlans)
+			if len(b.bonds) != 0 {
+				t.Errorf("bonds after a failed AddBond: %v", b.bonds)
+			}
+
+			m.fail = nil
+			if _, err := b.AddBond("bond0", "active-backup", "off", false, maps.Clone(vlans), 40); err != nil {
+				t.Fatal(err)
+			}
+			checkTags(t, m, map[string]int{"bond0": 40})
+		})
 	}
 }

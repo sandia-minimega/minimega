@@ -50,28 +50,21 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 		return name, fmt.Errorf("unsupported bond mode provided: %s", mode)
 	}
 
-	// ovs-vsctl add-bond <bridge name> <bond name> <list of interfaces>
-	args := []string{"add-bond", b.Name, name}
+	// Remove the taps and add the bond in one transaction, so that a failure
+	// leaves the taps on the bridge.
+	var args []string
+	bond := []string{"--", "add-bond", b.Name, name}
 
 	for iface := range interfaces {
-		args = append(args, iface)
-
-		// need to remove the taps from ovs first before we can bond
-		if err := ovsDelPort(b.Name, iface); err != nil {
-			return name, fmt.Errorf("failed to delete tap %v from ovs with error: %v", iface, err)
-		}
+		args = append(args, "--", "del-port", b.Name, iface)
+		bond = append(bond, iface)
 	}
 
+	args = append(args, bond...)
 	args = append(args, "--", "set", "port", name, fmt.Sprintf("tag=%v", vlan))
 	args = append(args, opts...)
 
 	if _, err := ovsCmdWrapper(args); err != nil {
-		// add taps back to ovs since bond wasn't created
-		for iface, vid := range interfaces {
-			ovsAddPort(b.Name, iface, vid, false)
-			b.forgetEdgePort(iface)
-		}
-
 		return name, fmt.Errorf("add bond failed: %v", err)
 	}
 
