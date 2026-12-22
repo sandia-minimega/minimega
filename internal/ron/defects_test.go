@@ -73,12 +73,13 @@ func TestUnknownPrefixAfterNewCommand(t *testing.T) {
 	}
 }
 
-// serveGoroutines returns the number of goroutines that run Server.serve.
-func serveGoroutines() int {
+// goroutinesIn returns the number of goroutines that run the ron function fn,
+// for example "(*Server).serve".
+func goroutinesIn(fn string) int {
 	buf := make([]byte, 1<<20)
 	buf = buf[:runtime.Stack(buf, true)]
 
-	return strings.Count(string(buf), "ron.(*Server).serve(")
+	return strings.Count(string(buf), "ron."+fn+"(")
 }
 
 func waitServeGoroutines(t *testing.T, want int) {
@@ -91,7 +92,7 @@ func waitServeGoroutines(t *testing.T, want int) {
 		}
 	}()
 	polltest.Until(t, fmt.Sprintf("%d serve goroutines", want), func() bool {
-		got = serveGoroutines()
+		got = goroutinesIn("(*Server).serve")
 		return got == want
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -711,6 +712,56 @@ func TestPipeReaderReopenedAfterClose(t *testing.T) {
 	case <-r.Done:
 		t.Fatal("reopened reader is closed")
 	default:
+	}
+}
+
+// Bug: when the host deleted a pipe during a write to the guest, the guest got
+// empty values from the closed channel of the reader.
+func TestDeletedPipeSendsNoEmptyValue(t *testing.T) {
+	// one reader selects between two ready channels, so it can hide the bug
+	const pipes = 40
+
+	local, remote := net.Pipe()
+	t.Cleanup(func() { local.Close(); remote.Close() })
+
+	c := newGuestClient("c1", local)
+	t.Cleanup(c.closePipes)
+	p := miniplumber.New(nil)
+
+	for i := range pipes {
+		name := strconv.Itoa(i)
+		c.pipeHandler(p, &Message{Pipe: name, PipeMode: PIPE_NEW_READER})
+		p.Write(name, "value")
+	}
+	all := p.Pipes()
+
+	polltest.Until(t, "each reader waits in sendMessage", func() bool {
+		return goroutinesIn("(*client).sendMessage") == pipes
+	})
+
+	for _, pipe := range all {
+		if err := p.PipeDelete(pipe.Name()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	polltest.Until(t, "each pipe has no reader", func() bool {
+		return !slices.ContainsFunc(all, func(pipe *miniplumber.Pipe) bool { return pipe.NumReaders() != 0 })
+	})
+
+	remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	dec := gob.NewDecoder(remote)
+	for closed := 0; closed < pipes; {
+		var m Message
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("read after %d closed pipes: %v", closed, err)
+		}
+
+		switch {
+		case m.PipeMode == PIPE_CLOSE_READER:
+			closed++
+		case m.PipeData == "":
+			t.Fatalf("the guest got an empty value for pipe %v", m.Pipe)
+		}
 	}
 }
 
