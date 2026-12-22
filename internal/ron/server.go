@@ -966,6 +966,7 @@ func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	}
 
 	fpath := filepath.Join(s.responsePath(&f.ID), uuid, f.Name)
+	f.Perm &= os.ModePerm // the guest sets the mode, do not let it make a setuid file
 	tmp := tmps[fpath]
 	err := f.Recv(fpath, &tmp)
 	if tmp == "" {

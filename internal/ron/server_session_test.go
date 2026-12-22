@@ -686,6 +686,22 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 		}
 		mustHaveMode(t, path, 0o700)
 	})
+
+	// Bug: the guest set the setuid bit on a file that the host user owns.
+	t.Run("mode bits", func(t *testing.T) {
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{
+			ID: 4, Name: "tool", Perm: 0o755 | os.ModeSetuid | os.ModeSetgid | os.ModeSticky, Data: []byte("x"), EOF: true,
+		}})
+
+		path := filepath.Join(dir, "tool")
+		polltest.Until(t, path, func() bool {
+			_, err := os.Stat(path)
+			return err == nil
+		})
+		if got := mustExist(t, path).Mode(); got != 0o755 {
+			t.Errorf("mode = %v, want %v", got, os.FileMode(0o755))
+		}
+	})
 }
 
 func mustHaveMode(t *testing.T, path string, want os.FileMode) {
