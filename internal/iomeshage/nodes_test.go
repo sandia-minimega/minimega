@@ -556,3 +556,28 @@ func TestLateAnswer(t *testing.T) {
 		waitChan(t, done, "the end of the late answer")
 	}
 }
+
+// Bug: a transfer waited after the last attempt to get a part.
+func TestNoWaitAfterLastAttempt(t *testing.T) {
+	old := retrySleep
+	t.Cleanup(func() { retrySleep = old })
+
+	var waits atomic.Int64
+	retrySleep = func() { waits.Add(1) }
+
+	net := meshtest.New()
+	a := join(t, net, "a")
+	playPeer(t, net, "b", func(m Message) *Message {
+		if m.Type == TYPE_INFO {
+			return &Message{ACK: true, Filename: m.Filename, Part: 1, Perm: 0600}
+		}
+		return &Message{Filename: m.Filename}
+	})
+
+	if err := getAndWait(t, a, "f"); err == nil || !strings.Contains(err.Error(), "failed after 3 attempts") {
+		t.Errorf("got %v, want an error about the attempts", err)
+	}
+	if n := waits.Load(); n != 1 {
+		t.Errorf("waited %v times in 3 attempts, want 1", n)
+	}
+}

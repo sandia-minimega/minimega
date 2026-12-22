@@ -547,7 +547,7 @@ Outer:
 				log.Error("get filepart %v:%v failed: %v", msg.Filename, p, err)
 				lastErr = err
 
-				if attempt > 0 {
+				if attempt > 0 && attempt < MAX_ATTEMPTS-1 {
 					// we're most likely issuing multiple attempts because of
 					// heavy traffic, wait a bit for things to calm down
 					retrySleep()
