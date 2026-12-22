@@ -266,7 +266,7 @@ func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r int64, ca
 		}
 
 		for _, k := range pp.readerCache {
-			d, err := pp.via(data)
+			d, err := pp.via(withNewline(data))
 			if err != nil {
 				return nil, false, err
 			}
@@ -1421,6 +1421,15 @@ func (p *Pipe) via(value string) (string, error) {
 	return stdout.String(), nil
 }
 
+// messages must end in a newline, because things like scanners depend
+// on them. Add a newline if it doesn't already exist.
+func withNewline(value string) string {
+	if !strings.HasSuffix(value, "\n") {
+		value += "\n"
+	}
+	return value
+}
+
 // don't assume the plumber lock is held
 func (p *Pipe) write(value string, r int64) {
 	// values are sent after the pipe lock is released, so a reader that is
@@ -1439,11 +1448,7 @@ func (p *Pipe) write(value string, r int64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	// messages must end in a newline, because things like scanners depend
-	// on them. Add a newline if it doesn't already exist.
-	if !strings.HasSuffix(value, "\n") {
-		value += "\n"
-	}
+	value = withNewline(value)
 
 	if r == SCHEDULE_ALL {
 		p.last = value
