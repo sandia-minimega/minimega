@@ -73,7 +73,12 @@ func (p *snoopParser) parse(data []byte) (string, net.IP) {
 			if len(p.arp.SourceProtAddress) != net.IPv4len {
 				return "", nil
 			}
-			return p.eth.SrcMAC.String(), net.IP(p.arp.SourceProtAddress)
+			// an ARP probe has the sender address 0.0.0.0
+			ip := net.IP(p.arp.SourceProtAddress)
+			if ip.IsUnspecified() {
+				return "", nil
+			}
+			return p.eth.SrcMAC.String(), ip
 		}
 	}
 

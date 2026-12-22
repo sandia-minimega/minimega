@@ -105,6 +105,8 @@ func TestSnoopParser(t *testing.T) {
 	}{
 		{"arp", arpFrame(t, snoopMAC, []byte{10, 0, 0, 7}), "10.0.0.7"},
 		{"tagged arp", arpFrame(t, snoopMAC, []byte{10, 0, 0, 8}, 101), "10.0.0.8"},
+		// a guest sends an ARP probe before it uses an address
+		{"arp probe", arpFrame(t, snoopMAC, make([]byte, 4)), ""},
 		// parse took a sender address of any length as an IP
 		{"arp address of 0 bytes", arpFrame(t, snoopMAC, nil), ""},
 		{"arp address of 3 bytes", arpFrame(t, snoopMAC, make([]byte, 3)), ""},
@@ -162,6 +164,7 @@ func TestSnooper(t *testing.T) {
 	}
 	for _, frame := range [][]byte{
 		arpFrame(t, snoopMAC, []byte{10, 0, 0, 7}, 101),
+		arpFrame(t, snoopMAC, make([]byte, 4), 101),
 		neighborFrame(t, snoopMAC, net.ParseIP("fd00::7")),
 		{1, 2, 3},
 		tcp6Frame(t, snoopMAC, net.ParseIP("fd00::9")),
@@ -204,6 +207,7 @@ func FuzzSnoopParser(f *testing.F) {
 		arp[:len(arp)-9],
 		arpFrame(f, snoopMAC, []byte{10, 0, 0, 7}, 101),
 		arpFrame(f, snoopMAC, []byte{10, 0, 0, 7}, 101, 102),
+		arpFrame(f, snoopMAC, make([]byte, 4)),
 		arpFrame(f, snoopMAC, nil),
 		arpFrame(f, snoopMAC, make([]byte, 3)),
 		arpFrame(f, snoopMAC, net.ParseIP("fd00::7")),
@@ -219,6 +223,9 @@ func FuzzSnoopParser(f *testing.F) {
 		mac, ip := newSnoopParser().parse(data)
 		if ip != nil && len(ip) != net.IPv4len && len(ip) != net.IPv6len {
 			t.Fatalf("IP %v has %d bytes", ip, len(ip))
+		}
+		if ip.IsUnspecified() {
+			t.Fatalf("the unspecified address %v", ip)
 		}
 
 		b := newTestBridge(&fakeReaper{})
