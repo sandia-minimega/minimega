@@ -261,7 +261,7 @@ func ovsCmdWrapper(args []string) (string, error) {
 		return "", errNoSuchPort
 	}
 
-	return "", fmt.Errorf("ovs cmd failed: %v %v", args, out)
+	return "", fmt.Errorf("ovs cmd failed: %v %v: %w", args, out, err)
 }
 
 // ovsExec runs ovs-vsctl with args and returns its combined output. Tests
