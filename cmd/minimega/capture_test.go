@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -471,5 +474,74 @@ func TestPcapCaptureStopReportsError(t *testing.T) {
 	}
 	if err := c.Stop(); err != nil {
 		t.Errorf("Stop() of a capture that ended = %v, want nil", err)
+	}
+}
+
+// tap create wrote the tap of a running capture to the taps file.
+func TestTapsFileWithoutCaptureTap(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl")
+
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	const name = "mmtaps_br"
+	t.Cleanup(func() {
+		if _, ok := bridges.Lookup(name); !ok {
+			return
+		}
+		if err := bridges.DestroyBridge(name); err != nil {
+			t.Errorf("destroy %v: %v", name, err)
+		}
+	})
+
+	br, err := bridges.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := br.Capture(filepath.Join(*f_base, "all.pcap"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// taps returns the names of the taps on the bridge in the taps file.
+	taps := func() []string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(*f_base, "taps"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res []string
+		for _, line := range strings.Split(string(data), "\n") {
+			if f := strings.Fields(line); len(f) > 1 && f[0] == name {
+				res = append(res, f[1])
+			}
+		}
+		return res
+	}
+
+	ns := &Namespace{Name: "exp", Taps: map[string]bool{}}
+	want := []string{"mmtaps_tap0", "mmtaps_tap1"}
+	for _, tap := range want {
+		if _, err := hostTapCreate(ns.Name, name, tap, 101); err != nil {
+			t.Fatal(err)
+		}
+		ns.Taps[tap] = true
+	}
+	got := taps()
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("taps file after tap create: %v, want %v", got, want)
+	}
+
+	if err := hostTapDelete(ns, want[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := taps(); !slices.Equal(got, want[1:]) {
+		t.Errorf("taps file after tap delete: %v, want %v", got, want[1:])
+	}
+
+	if err := br.StopCapture(id); err != nil {
+		t.Fatal(err)
 	}
 }

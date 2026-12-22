@@ -160,6 +160,7 @@ type Tap struct {
 
 	portReaped bool // Set when reapTaps removed the OVS port
 	deleteLink bool // Set when reapTaps must destroy the device
+	capture    bool // Set when a capture made the host tap for its mirror
 
 	IP4 string // Snooped IPv4 address
 	IP6 string // Snooped IPv6 address
