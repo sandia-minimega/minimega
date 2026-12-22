@@ -16,12 +16,17 @@
 
 ## Type of Change ##
 <!-- Select the types that apply. -->
-- [ ] Bugfix (`fix`)
 - [ ] Feature (`feat`)
+- [ ] Bugfix (`fix`)
+- [ ] Performance (`perf`)
 - [ ] Documentation (`docs`)
+- [ ] Style or formatting (`style`)
 - [ ] Refactor (`refactor`)
-- [ ] Chore (CI, build, dependencies, etc.) (`chore`)
-- [ ] Other (please describe):
+- [ ] Tests (`test`)
+- [ ] Build system or dependencies (`build`)
+- [ ] CI workflows (`ci`)
+- [ ] Chore (`chore`)
+- [ ] Revert (`revert`)
 
 ## Testing ##
 <!-- How did you test your changes? How could someone else test this PR? -->

@@ -79,8 +79,8 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 
 ## Gotchas
 
-- **`-force` takes a base directory that looks in use.** Make sure that no
-  daemon owns it first.
+- **`-force` and `-recover` each take a base directory that looks in use.**
+  Make sure that no daemon owns it first.
 - **`clear vlans all` clears the VLAN state of every namespace.** To remove one
   blacklisted VLAN, use `clear vlans blacklist <vlan>`. The blacklist is local
   to each node.

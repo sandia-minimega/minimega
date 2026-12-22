@@ -78,11 +78,15 @@ We welcome suggestions for improvements! Please open an issue to discuss your id
     Where `type` can be one of the following:
     - `feat`: A new feature
     - `fix`: A bug fix
+    - `perf`: A code change that improves performance
     - `docs`: Documentation only changes
     - `style`: Changes that do not affect the meaning of the code (white-space, formatting, etc.)
     - `refactor`: A code change that neither fixes a bug nor adds a feature
     - `test`: Adding missing tests or correcting existing tests
-    - `chore`: Changes to the build process or auxiliary tools and libraries
+    - `build`: Changes to the build system or dependencies
+    - `ci`: Changes to the CI workflows and their scripts
+    - `chore`: Other changes that do not modify source or test files
+    - `revert`: A revert of an earlier commit
 
     Example:
     ```bash
