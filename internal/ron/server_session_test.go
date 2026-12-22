@@ -1106,3 +1106,24 @@ func TestRefusedTunnelEndsHandler(t *testing.T) {
 		t.Fatal("client is still in the client list")
 	}
 }
+
+// Bug: after a send to the guest failed, nobody read the end of the tunnel that
+// the server writes to, and the next tunnel message blocked the handler for
+// ever.
+func TestTunnelMessageAfterFailedSendEndsHandler(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	c.writeMu.Lock()
+	c.enc = gob.NewEncoder(writerFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe }))
+	c.writeMu.Unlock()
+
+	done := startSession(t, s, c)
+	p.send(t, &Message{Type: MESSAGE_TUNNEL, UUID: sessionUUID, Tunnel: []byte("data")})
+	p.conn.Close()
+	waitHandler(t, done)
+}

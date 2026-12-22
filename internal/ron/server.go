@@ -1231,7 +1231,11 @@ func (s *Server) clientHandler(c *client) {
 	defer local.Close()
 	defer remote.Close()
 
-	go Trunk(remote, c.uuid, c.sendMessage)
+	go func() {
+		Trunk(remote, c.uuid, c.sendMessage)
+		// nobody reads remote now, so end the writes to both ends
+		remote.Close()
+	}()
 
 	go func() {
 		tunnel, err := minitunnel.Dial(local)
