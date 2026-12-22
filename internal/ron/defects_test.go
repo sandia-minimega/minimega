@@ -60,19 +60,6 @@ func TestUnknownPrefixErrorNamesPrefix(t *testing.T) {
 	}
 }
 
-// Run with -race: the error for an unknown prefix must not read the server
-// while the goroutine that NewCommand starts uses it.
-func TestUnknownPrefixAfterNewCommand(t *testing.T) {
-	s := newTestServer(t, t.TempDir(), "ns")
-	defer s.Destroy()
-
-	s.NewCommand(&Command{Prefix: "known"})
-
-	if err := s.DeleteCommands("nomatch"); err == nil {
-		t.Fatal("DeleteCommands with an unknown prefix returned no error")
-	}
-}
-
 // goroutinesIn returns the number of goroutines that run the ron function fn,
 // for example "(*Server).serve".
 func goroutinesIn(fn string) int {

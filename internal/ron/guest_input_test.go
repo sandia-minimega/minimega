@@ -17,7 +17,8 @@ import (
 )
 
 // The tests in this file act as a guest that does not run miniccc, but that
-// speaks the ron protocol to send the server values that miniccc never sends.
+// speaks the ron protocol to send the server the values of each test, some of
+// which miniccc never sends.
 
 // otherUUID is the UUID of a VM that is not the VM of the guest.
 const otherUUID = "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
@@ -96,6 +97,21 @@ func TestSerialHandshakeKeepsBoundVMForAliasUUID(t *testing.T) {
 		}
 		if s.HasClient(alias) {
 			t.Errorf("guest on the serial port of %v connected as the VM %v", sessionUUID, alias)
+		}
+	}
+}
+
+// The VM of a serial port can go away before the handshake ends. The guest must
+// not connect as the VM whose UUID is the mangled UUID of the first.
+func TestSerialHandshakeDoesNotUnmangleBoundUUID(t *testing.T) {
+	alias := unmangle(sessionUUID)
+
+	for _, reported := range []string{sessionUUID, alias} {
+		s := newCCTestServer(newSessionVM(alias))
+
+		_, _, err := handshakePipe(t, s, "", clientHello(reported), sessionUUID)
+		if err == nil || !strings.Contains(err.Error(), "unregistered client") {
+			t.Errorf("handshake on the serial port of %v as %v: error = %v, want unregistered client", sessionUUID, reported, err)
 		}
 	}
 }

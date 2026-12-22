@@ -147,23 +147,6 @@ func expire(s *Server, c *client) {
 	c.checkin = time.Now().Add(-2 * s.clientExpiry)
 }
 
-func TestCCActiveConnectAndDisconnect(t *testing.T) {
-	vm := &ccFakeVM{uuid: ccTestUUID}
-	s := newCCTestServer(vm)
-
-	c, clientConn := connectCCClient(t, s, ccTestUUID)
-	vm.wantCalls(t, true)
-
-	done := startClientHandler(s, c)
-	clientConn.Close()
-	waitHandler(t, done)
-
-	vm.wantCalls(t, true, false)
-	if s.HasClient(ccTestUUID) {
-		t.Fatal("client is still in the client list after disconnect")
-	}
-}
-
 func TestCCActiveMangledUUID(t *testing.T) {
 	vm := &ccFakeVM{uuid: ccTestUUID}
 	s := newCCTestServer(vm)

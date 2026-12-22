@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
@@ -617,7 +618,7 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
-	startSession(t, s, c)
+	done := startSession(t, s, c)
 
 	dir := filepath.Join(s.path, "ns", RESPONSE_PATH, "4", sessionUUID)
 
@@ -702,6 +703,26 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 			t.Errorf("mode = %v, want %v", got, os.FileMode(0o755))
 		}
 	})
+
+	// this ends the session, so it is the last case
+	t.Run("parent is a file", func(t *testing.T) {
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{
+			ID: 4, Name: "unfinished", Perm: 0o700, Data: []byte("part"),
+		}})
+		polltest.Until(t, "a temporary file", func() bool { return len(partials(t, dir)) == 1 })
+
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{
+			ID: 4, Name: "single.txt/x", Perm: 0o700, Data: []byte("x"), EOF: true,
+		}})
+		waitHandler(t, done)
+
+		if m := partials(t, dir); len(m) != 0 {
+			t.Errorf("temporary files remain: %v", m)
+		}
+		if got := mustReadFile(t, filepath.Join(dir, "single.txt")); got != "whole" {
+			t.Errorf("single.txt = %q, want whole", got)
+		}
+	})
 }
 
 func mustHaveMode(t *testing.T, path string, want os.FileMode) {
@@ -771,6 +792,11 @@ func TestClientHandlerServesFileRequests(t *testing.T) {
 		t.Fatalf("request for a missing file = %+v with error %q, want a file error", got[0].File, got[0].Error)
 	}
 
+	got = request("ns")
+	if len(got) != 1 || got[0].Error != "cannot send directory" {
+		t.Fatalf("request for a folder = %+v with error %q, want cannot send directory", got[0].File, got[0].Error)
+	}
+
 	got = request("big.bin")
 	if n := len(got); n < 3 {
 		t.Fatalf("big file arrived in %d chunks, want more than two", n)
@@ -780,7 +806,118 @@ func TestClientHandlerServesFileRequests(t *testing.T) {
 	}
 }
 
-func TestClientHandlerEndsOnUnknownMessageType(t *testing.T) {
+func TestClientHandlerEndsOnBadMessage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		m       *Message
+		wantLog string
+	}{
+		"unknown type":   {&Message{Type: Type(99)}, "unknown message type: UNKNOWN"},
+		"file missing":   {&Message{Type: MESSAGE_FILE}, "file message from " + sessionUUID + " without a file"},
+		"client missing": {&Message{Type: MESSAGE_CLIENT}, "client message from " + sessionUUID + " without a client"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			vm := newSessionVM(sessionUUID)
+			s := newSessionServer(t, vm)
+			warnings := captureWarnings(t)
+
+			c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			done := startSession(t, s, c)
+
+			p.send(t, tc.m)
+			waitHandler(t, done)
+
+			if s.HasClient(sessionUUID) {
+				t.Error("client is still in the client list")
+			}
+			vm.wantCalls(t, true, false)
+			if w := strings.Join(warnings(), "\n"); !strings.Contains(w, tc.wantLog) {
+				t.Errorf("log = %q, want %q", w, tc.wantLog)
+			}
+		})
+	}
+}
+
+// A connection that ends is not an error, also when it ends with a reset or
+// when the server closes it.
+func TestClientHandlerClosedConnIsNotLogged(t *testing.T) {
+	for name, end := range map[string]func(s *Server, c *client, peer *net.TCPConn){
+		"reset": func(_ *Server, _ *client, peer *net.TCPConn) {
+			peer.SetLinger(0)
+			peer.Close()
+		},
+		"reaped": func(s *Server, c *client, _ *net.TCPConn) {
+			expire(s, c)
+			s.reapClients()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSessionServer(t, newSessionVM(sessionUUID))
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			peer, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			p := startPeer(t, peer, "", clientHello(sessionUUID))
+			c, err := s.handshake(conn, "")
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			p.waitReply(t)
+
+			warnings := captureWarnings(t)
+			done := startSession(t, s, c)
+			end(s, c, peer.(*net.TCPConn))
+			waitHandler(t, done)
+
+			for _, w := range warnings() {
+				// a send of the trunk can fail at the same time
+				if strings.Contains(w, "trunk failed") {
+					continue
+				}
+				if strings.Contains(w, "connection reset") || strings.Contains(w, "closed network connection") {
+					t.Errorf("the server logged %q", w)
+				}
+			}
+		})
+	}
+}
+
+func TestClientHandlerFileError(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+	warnings := captureWarnings(t)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, Error: "no such file on the guest"})
+	p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{Name: "missing"}})
+
+	// the answer to the second message shows that the session goes on
+	if m := p.nextOf(t, MESSAGE_FILE); m.File.Name != "missing" {
+		t.Fatalf("answer = %+v, want one for missing", m.File)
+	}
+	if w := strings.Join(warnings(), "\n"); !strings.Contains(w, "file error from "+sessionUUID+": no such file on the guest") {
+		t.Errorf("log = %q, want the error of the guest", w)
+	}
+}
+
+func TestHeartbeatOfUnregisteredVM(t *testing.T) {
 	vm := newSessionVM(sessionUUID)
 	s := newSessionServer(t, vm)
 
@@ -788,15 +925,106 @@ func TestClientHandlerEndsOnUnknownMessageType(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
-	done := startSession(t, s, c)
+	startSession(t, s, c)
+	s.UnregisterVM(vm)
 
-	p.send(t, &Message{Type: Type(99), UUID: sessionUUID})
-	waitHandler(t, done)
+	p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: sessionUUID, Client: &Client{
+		UUID:     sessionUUID,
+		Hostname: "renamed",
+		Tags:     map[string]string{"role": "web"},
+	}})
 
-	if s.HasClient(sessionUUID) {
-		t.Fatal("client is still in the client list")
+	// updateClient sets the client and the tags in one step
+	polltest.Until(t, "the client has the new host name", func() bool {
+		c := s.GetClients()[sessionUUID]
+		return c != nil && c.Hostname == "renamed"
+	})
+	if tags := vm.setTags(); len(tags) != 0 {
+		t.Errorf("tags of the unregistered VM = %v, want none", tags)
 	}
-	vm.wantCalls(t, true, false)
+}
+
+// A peer that closes the connection before it reads the magic bytes of the
+// server is not a client.
+func TestHandshakeWriteError(t *testing.T) {
+	s := newCCTestServer(newSessionVM(sessionUUID))
+
+	serverConn, peer := net.Pipe()
+	t.Cleanup(func() { serverConn.Close() })
+	go func() {
+		io.WriteString(peer, "RON")
+		peer.Close()
+	}()
+
+	if _, err := s.handshake(serverConn, ""); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("handshake error = %v, want %v", err, io.ErrClosedPipe)
+	}
+	if n := s.Clients(); n != 0 {
+		t.Fatalf("clients = %d, want 0", n)
+	}
+}
+
+func TestPipeMessages(t *testing.T) {
+	vm := newSessionVM(sessionUUID)
+	vm.namespace = "exp1"
+	s := newSessionServer(t, vm)
+	s.plumber = miniplumber.New(nil)
+	warnings := captureWarnings(t)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	send := func(pipe string, mode int, data string) {
+		t.Helper()
+		p.send(t, &Message{Type: MESSAGE_PIPE, UUID: sessionUUID, Pipe: pipe, PipeMode: mode, PipeData: data})
+	}
+
+	// the rest of the test shows that the session goes on after these errors
+	send("unknown", PIPE_DATA, "lost")
+	send("p", 99, "")
+
+	host := s.plumber.NewReader("exp1//p")
+	t.Cleanup(host.Close)
+	pipe := s.plumber.Pipes()[0]
+
+	send("p", PIPE_NEW_WRITER, "")
+	send("p", PIPE_NEW_WRITER, "")
+	send("p", PIPE_DATA, "from the guest")
+	select {
+	case v := <-host.C:
+		if v != "from the guest\n" {
+			t.Fatalf("host reader got %q", v)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("host reader got no value")
+	}
+	if n := pipe.NumWriters(); n != 1 {
+		t.Errorf("writers after two PIPE_NEW_WRITER = %d, want 1", n)
+	}
+	for _, want := range []string{"no such pipe: exp1//unknown", "unknown message type: 99"} {
+		if w := strings.Join(warnings(), "\n"); !strings.Contains(w, want) {
+			t.Errorf("log = %q, want %q", w, want)
+		}
+	}
+
+	send("p", PIPE_CLOSE_WRITER, "")
+	polltest.Until(t, "the pipe has no writer", func() bool { return pipe.NumWriters() == 0 })
+
+	host.Close()
+	polltest.Until(t, "the pipe has no reader", func() bool { return pipe.NumReaders() == 0 })
+	send("p", PIPE_NEW_READER, "")
+	polltest.Until(t, "the guest reads the pipe", func() bool { return pipe.NumReaders() == 1 })
+
+	s.plumber.Write("exp1//p", "from the host")
+	if m := p.nextOf(t, MESSAGE_PIPE); m.Pipe != "p" || m.PipeMode != PIPE_DATA || m.PipeData != "from the host\n" {
+		t.Fatalf("guest got pipe %q, mode %d, data %q", m.Pipe, m.PipeMode, m.PipeData)
+	}
+
+	send("p", PIPE_CLOSE_READER, "")
+	polltest.Until(t, "the guest closed its reader", func() bool { return pipe.NumReaders() == 0 })
 }
 
 func TestClientHandlerIgnoresCommandMessages(t *testing.T) {
@@ -826,24 +1054,6 @@ func TestClientHandlerIgnoresCommandMessages(t *testing.T) {
 	}
 	if cmds := s.GetCommands(); len(cmds) != 0 {
 		t.Fatalf("server stored client commands %v", commandIDs(cmds))
-	}
-}
-
-func TestNewCommandReachesConnectedClient(t *testing.T) {
-	vm := newSessionVM(sessionUUID)
-	s := newSessionServer(t, vm)
-
-	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
-	if err != nil {
-		t.Fatalf("handshake: %v", err)
-	}
-	startSession(t, s, c)
-
-	id := s.NewCommand(&Command{Command: []string{"hostname"}})
-
-	got := p.nextOf(t, MESSAGE_COMMAND).Commands
-	if len(got) != 1 || got[id] == nil || !reflect.DeepEqual(got[id].Command, []string{"hostname"}) {
-		t.Fatalf("got commands %v, want only command %d", commandIDs(got), id)
 	}
 }
 
@@ -925,14 +1135,13 @@ func TestRouteSendsOnlyNewCommands(t *testing.T) {
 	}
 	startSession(t, s, c)
 
-	first := s.NewCommand(&Command{Command: []string{"first"}})
-	if got := commandIDs(p.nextOf(t, MESSAGE_COMMAND).Commands); !reflect.DeepEqual(got, []int{first}) {
-		t.Fatalf("got commands %v, want [%d]", got, first)
-	}
+	for _, args := range [][]string{{"first", "-a"}, {"second", "-b"}} {
+		id := s.NewCommand(&Command{Command: args})
 
-	second := s.NewCommand(&Command{Command: []string{"second"}})
-	if got := commandIDs(p.nextOf(t, MESSAGE_COMMAND).Commands); !reflect.DeepEqual(got, []int{second}) {
-		t.Fatalf("got commands %v, want [%d]", got, second)
+		got := p.nextOf(t, MESSAGE_COMMAND).Commands
+		if len(got) != 1 || got[id] == nil || !slices.Equal(got[id].Command, args) {
+			t.Fatalf("got commands %v, want only command %d with the arguments %q", commandIDs(got), id, args)
+		}
 	}
 }
 

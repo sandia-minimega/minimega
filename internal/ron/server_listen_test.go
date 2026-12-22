@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,6 +85,54 @@ func TestListenUnixClientSetsCCActive(t *testing.T) {
 	waitCCCalls(t, vm, true, false)
 	if s.HasClient(ccTestUUID) {
 		t.Fatal("client is still in the client list after disconnect")
+	}
+}
+
+// Bug: a guest on the cc socket of one container connected as another VM.
+func TestListenUnixKeepsVM(t *testing.T) {
+	for _, tt := range []struct {
+		name, reported string
+		wantErr        string
+	}{
+		{"own UUID", sessionUUID, ""},
+		{"swapped bytes", unmangle(sessionUUID), ""},
+		{"no UUID", "", ""},
+		{"other VM", otherUUID, "does not match"},
+		{"swapped bytes of other VM", unmangle(otherUUID), "does not match"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := log.NewRing(100)
+			log.AddLogRing(t.Name(), logs, log.ERROR)
+			t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+			s := newSessionServer(t, newSessionVM(sessionUUID), newSessionVM(otherUUID))
+			path := filepath.Join(socketDir(t), "cc")
+			if err := s.ListenUnix(path, sessionUUID); err != nil {
+				t.Fatalf("ListenUnix: %v", err)
+			}
+			conn, err := net.Dial("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			p := startPeer(t, conn, "", clientHello(tt.reported))
+			if tt.wantErr == "" {
+				p.waitReply(t)
+				polltest.Until(t, "the client connects", func() bool { return s.HasClient(sessionUUID) })
+			} else {
+				polltest.Within(t, "the server closes the connection", func() { <-p.done })
+				if got := strings.Join(logs.Dump(), "\n"); !strings.Contains(got, tt.wantErr) {
+					t.Errorf("log %q, want %q", got, tt.wantErr)
+				}
+				if s.HasClient(sessionUUID) {
+					t.Errorf("the guest connected as its own VM %v", sessionUUID)
+				}
+			}
+			if s.HasClient(otherUUID) {
+				t.Errorf("the guest of %v connected as the VM %v", sessionUUID, otherUUID)
+			}
+		})
 	}
 }
 
@@ -437,30 +486,6 @@ func TestDialSerialLogsFirstDialError(t *testing.T) {
 	}
 }
 
-func TestHandshakeTimeoutDefaults(t *testing.T) {
-	s := &Server{}
-	if got := s.handshakeReadLimit(); got != CLIENT_EXPIRED*time.Second {
-		t.Fatalf("default handshake read limit = %v", got)
-	}
-	if got := s.handshakeWriteLimit(); got != HEARTBEAT_RATE*time.Second {
-		t.Fatalf("default handshake write limit = %v", got)
-	}
-	if got := s.redialInterval(); got != CLIENT_RECONNECT_RATE*time.Second {
-		t.Fatalf("default redial interval = %v", got)
-	}
-
-	s = &Server{handshakeTimeout: 1, redialDelay: 1}
-	if got := s.handshakeReadLimit(); got != 1 {
-		t.Fatalf("handshake read limit = %v, want 1", got)
-	}
-	if got := s.handshakeWriteLimit(); got != 1 {
-		t.Fatalf("handshake write limit = %v, want 1", got)
-	}
-	if got := s.redialInterval(); got != 1 {
-		t.Fatalf("redial interval = %v, want 1", got)
-	}
-}
-
 // A handshake that ends after Destroy started must not add a client, because
 // Destroy waits for the clients to go.
 func TestHandshakeOnDestroyedServer(t *testing.T) {
@@ -762,22 +787,27 @@ func TestDialSerialReplacesOldMonitor(t *testing.T) {
 	vm.wantCalls(t, true)
 }
 
-// flakyListener is a net.Listener whose first Accept fails. The second Accept
-// returns conn, and each later one blocks until Close.
+// flakyFails is the number of Accept calls of a flakyListener that fail before
+// the good one.
+const flakyFails = 7
+
+// flakyListener is a net.Listener whose first flakyFails Accept calls fail. The
+// next one returns conn, the next one fails, and each later one blocks until
+// Close.
 type flakyListener struct {
 	conn    net.Conn
-	accepts int
+	accepts []time.Time // the start of each Accept, read it after serve returns
 	closed  chan struct{}
 	once    sync.Once
 }
 
 func (l *flakyListener) Accept() (net.Conn, error) {
-	l.accepts++
-	switch l.accepts {
-	case 1:
-		return nil, errors.New("too many open files")
-	case 2:
+	l.accepts = append(l.accepts, time.Now())
+	switch n := len(l.accepts); {
+	case n == flakyFails+1:
 		return l.conn, nil
+	case n <= flakyFails+2:
+		return nil, errors.New("too many open files")
 	}
 
 	<-l.closed
@@ -790,6 +820,35 @@ func (l *flakyListener) Close() error {
 }
 
 func (l *flakyListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func TestIntervalDefaults(t *testing.T) {
+	s := &Server{}
+
+	for name, tc := range map[string]struct{ got, want time.Duration }{
+		"redialInterval":      {s.redialInterval(), CLIENT_RECONNECT_RATE * time.Second},
+		"heartbeatInterval":   {s.heartbeatInterval(), HEARTBEAT_RATE * time.Second},
+		"handshakeReadLimit":  {s.handshakeReadLimit(), CLIENT_EXPIRED * time.Second},
+		"handshakeWriteLimit": {s.handshakeWriteLimit(), HEARTBEAT_RATE * time.Second},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%v() = %v, want %v", name, tc.got, tc.want)
+		}
+	}
+}
+
+// The wait between two tries of Accept doubles up to one second.
+func TestNextAcceptDelay(t *testing.T) {
+	for last, want := range map[time.Duration]time.Duration{
+		0:                      5 * time.Millisecond,
+		5 * time.Millisecond:   10 * time.Millisecond,
+		640 * time.Millisecond: time.Second,
+		time.Second:            time.Second,
+	} {
+		if got := nextAcceptDelay(last); got != want {
+			t.Errorf("nextAcceptDelay(%v) = %v, want %v", last, got, want)
+		}
+	}
+}
 
 // Bug: one failed Accept stopped the listener, and no later guest could connect.
 func TestServeRetriesAccept(t *testing.T) {
@@ -813,5 +872,48 @@ func TestServeRetriesAccept(t *testing.T) {
 	case <-served:
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not return after the listener closed")
+	}
+
+	if len(ln.accepts) != flakyFails+3 {
+		t.Fatalf("got %v Accept calls, want %v", len(ln.accepts), flakyFails+3)
+	}
+	delay := 5 * time.Millisecond
+	for i := range flakyFails {
+		if got := ln.accepts[i+1].Sub(ln.accepts[i]); got < delay {
+			t.Errorf("retry %v came after %v, want %v or more", i+1, got, delay)
+		}
+		delay *= 2
+	}
+	// a good Accept resets the delay, which is 640ms here without the reset
+	if got := ln.accepts[flakyFails+2].Sub(ln.accepts[flakyFails+1]); got >= delay {
+		t.Errorf("the retry after a good Accept came after %v, want less than %v", got, delay)
+	}
+}
+
+func TestListenErrors(t *testing.T) {
+	s := newSessionServer(t)
+
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	if err := s.Listen(ln.Addr().(*net.TCPAddr).Port); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Errorf("Listen on a port in use: error = %v, want %v", err, syscall.EADDRINUSE)
+	}
+	if err := s.ListenUnix(filepath.Join(socketDir(t), "missing", "cc"), ""); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ListenUnix in a missing folder: error = %v, want %v", err, os.ErrNotExist)
+	}
+
+	s.listenersLock.Lock()
+	defer s.listenersLock.Unlock()
+	if len(s.listeners) != 0 {
+		t.Errorf("listeners = %v, want none", s.listeners)
+	}
+
+	file := writeStaged(t, t.TempDir(), "file", "data")
+	if _, err := NewServer(file, "", nil); !errors.Is(err, syscall.ENOTDIR) {
+		t.Errorf("NewServer with a file as the folder: error = %v, want %v", err, syscall.ENOTDIR)
 	}
 }

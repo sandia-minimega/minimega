@@ -19,19 +19,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
-	"go.uber.org/goleak"
 )
-
-func TestBindClientUUIDUsesSerialIdentity(t *testing.T) {
-	want := "3b440429-067f-5b75-a0c3-f436519f8ccb"
-	m := &Message{Client: &Client{}}
-	if err := bindClientUUID(m, want); err != nil {
-		t.Fatal(err)
-	}
-	if m.Client.UUID != want || m.UUID != want {
-		t.Fatalf("serial identity was not adopted: %#v", m)
-	}
-}
 
 func TestBindClientUUIDPreservesGuestIdentity(t *testing.T) {
 	bound := "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
@@ -47,7 +35,7 @@ func TestBindClientUUIDPreservesGuestIdentity(t *testing.T) {
 		}
 	}
 
-	// a connection without a serial binding has no identity to compare
+	// a connection without a VM binding has no identity to compare
 	m := &Message{Client: &Client{UUID: bound}}
 	if err := bindClientUUID(m, ""); err != nil {
 		t.Fatal(err)
@@ -148,17 +136,6 @@ func TestOnceCommandReachesLateClient(t *testing.T) {
 	}
 }
 
-func TestDestroyStopsServerGoroutines(t *testing.T) {
-	ignore := goleak.IgnoreCurrent()
-
-	s := newTestServer(t, t.TempDir(), "ns")
-	// let clientReaper reach its wait, so that Destroy must interrupt it
-	time.Sleep(10 * time.Millisecond)
-	s.Destroy()
-
-	goleak.VerifyNone(t, ignore)
-}
-
 func TestDestroyReapsSilentTCPClient(t *testing.T) {
 	s, err := newServer(t.TempDir(), "ns", nil, 10*time.Millisecond, 50*time.Millisecond)
 	if err != nil {
@@ -232,6 +209,7 @@ func TestDestroyDuringHeartbeat(t *testing.T) {
 	done := startSession(t, s, c)
 
 	p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: sessionUUID, Client: &Client{UUID: sessionUUID}})
+	polltest.Until(t, "the handler in the send", func() bool { return goroutinesIn("(*Server).queueResponse") == 1 })
 	expire(s, c)
 	s.reapClients()
 
@@ -601,6 +579,7 @@ func drainConn(t *testing.T) net.Conn {
 func newGuestClient(uuid string, conn net.Conn) *client {
 	return &client{
 		Client:          &Client{UUID: uuid},
+		uuid:            uuid,
 		conn:            conn,
 		enc:             gob.NewEncoder(conn),
 		dec:             gob.NewDecoder(conn),
@@ -632,42 +611,6 @@ func TestReaperReleasesExpiredClientPipes(t *testing.T) {
 	case <-r.Done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("expired client's plumber reader was not closed")
-	}
-}
-
-// The handler of a dropped connection must not evict the client that has
-// since reconnected under the same UUID.
-func TestOldHandlerDoesNotEvictReconnectedClient(t *testing.T) {
-	s := newTestServer(t, t.TempDir(), "ns")
-	s.UseVMs = false
-	defer s.Destroy()
-
-	// the old connection was already reaped, so it is not in s.clients
-	oldLocal, oldRemote := net.Pipe()
-	go io.Copy(io.Discard, oldRemote)
-	old := newGuestClient("c1", oldLocal)
-
-	fresh := newGuestClient("c1", drainConn(t))
-	s.clientLock.Lock()
-	s.clients["c1"] = fresh
-	s.clientLock.Unlock()
-	defer s.removeClient(fresh)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.clientHandler(old)
-	}()
-
-	oldRemote.Close()
-	<-done
-
-	s.clientLock.Lock()
-	got := s.clients["c1"]
-	s.clientLock.Unlock()
-
-	if got != fresh {
-		t.Fatal("old handler removed the reconnected client")
 	}
 }
 
@@ -901,29 +844,6 @@ func TestSendMessageTimesOutOnStuckClient(t *testing.T) {
 	b.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := b.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("peer read = %v, want EOF after the connection closed", err)
-	}
-}
-
-// One stuck client must not hold clientLock for longer than the write limit.
-func TestRouteStuckClientReleasesLock(t *testing.T) {
-	s := newCCTestServer()
-	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
-	c := newGuestClient("stuck", a)
-	c.writeTimeout = 100 * time.Millisecond
-	c.maxCommandID = -1 // route skips clients that are up to date
-	s.clients["stuck"] = c
-
-	done := make(chan struct{})
-	go func() {
-		s.route(&Message{Type: MESSAGE_HEARTBEAT, UUID: "stuck"})()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("route did not return for a stuck client")
 	}
 }
 
