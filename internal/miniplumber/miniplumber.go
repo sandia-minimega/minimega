@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
@@ -48,6 +49,9 @@ var queryTimeout = TIMEOUT
 // errPipeReplaced reports that a value was sent with a pipe that has since
 // been deleted, and possibly made again under the same name.
 var errPipeReplaced = errors.New("pipe was deleted or replaced")
+
+// errPipelineDone reports that a pipeline ended before its FIFO had a reader.
+var errPipelineDone = errors.New("pipeline is done")
 
 const (
 	MESSAGE_FORWARD = iota
@@ -1188,8 +1192,10 @@ func (pl *pipeline) cancel() {
 func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 	log.Debug("fileTerminal: %v", path)
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
+	f, err := openTerminal(path, pl.done)
+	if errors.Is(err, errPipelineDone) {
+		return nil
+	} else if err != nil {
 		pl.cancel()
 		log.Errorln(err)
 		return nil
@@ -1218,6 +1224,34 @@ func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 	}()
 
 	return nil
+}
+
+// openTerminal opens the file of a file terminal
+func openTerminal(path string, done <-chan bool) (*os.File, error) {
+	if fi, err := os.Stat(path); err == nil && fi.Mode()&os.ModeNamedPipe != 0 {
+		return openFIFO(path, done)
+	}
+
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+}
+
+// openFIFO opens a FIFO for writing. The open of a FIFO blocks until the FIFO
+// has a reader, so openFIFO polls it, to return errPipelineDone when done
+// closes.
+func openFIFO(path string, done <-chan bool) (*os.File, error) {
+	for {
+		// no O_CREATE: a FIFO that goes away must not become a regular file
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
+		if !errors.Is(err, syscall.ENXIO) {
+			return f, err
+		}
+
+		select {
+		case <-done:
+			return nil, errPipelineDone
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (p *Pipe) Name() string {

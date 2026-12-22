@@ -6,6 +6,7 @@ package miniplumber
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -169,4 +170,92 @@ func TestPipelineRemovalSkipsProcesses(t *testing.T) {
 	for _, pl := range plumber.pipelines {
 		polltest.Within(t, "the wait of the removal", pl.wg.Wait)
 	}
+}
+
+// plumbFIFO makes a FIFO and a pipeline from the pipe foo to it, and waits for
+// the pipeline to read foo.
+func plumbFIFO(t *testing.T) (*Plumber, string) {
+	t.Helper()
+
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	plumber := New(nil)
+	plumbAndWait(t, plumber, "foo", "file://"+fifo)
+
+	return plumber, fifo
+}
+
+// Bug: the open of a FIFO with no reader blocked, so the pipeline never went
+// away.
+func TestPipelineDeleteFIFOWithoutReader(t *testing.T) {
+	plumber, fifo := plumbFIFO(t)
+	t.Cleanup(func() {
+		if len(plumber.Pipelines()) == 0 {
+			return
+		}
+
+		// a reader ends the blocked open
+		fd, err := syscall.Open(fifo, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(fd)
+		waitForPipeline(t, plumber)
+	})
+
+	if err := plumber.PipelineDeleteAll(); err != nil {
+		t.Fatalf("PipelineDeleteAll returned error: %v", err)
+	}
+	polltest.Until(t, "the pipeline goes away", func() bool { return len(plumber.Pipelines()) == 0 })
+}
+
+// TestOpenRemovedFIFO checks that a FIFO that goes away before it has a reader
+// does not become a regular file.
+func TestOpenRemovedFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fifo")
+
+	f, err := openFIFO(path, make(chan bool))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("openFIFO returned %v, want %v", err, os.ErrNotExist)
+	}
+	if err == nil {
+		f.Close()
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Lstat after openFIFO returned %v, want %v", err, os.ErrNotExist)
+	}
+}
+
+// TestPlumbFIFOLateReader checks that a value waits for the first reader of a
+// FIFO.
+func TestPlumbFIFOLateReader(t *testing.T) {
+	plumber, fifo := plumbFIFO(t)
+	plumber.Write("foo", "late")
+
+	var got string
+	polltest.Within(t, "the read of the FIFO", func() {
+		f, err := os.Open(fifo)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+
+		buf := make([]byte, len("late\n"))
+		if _, err := io.ReadFull(f, buf); err != nil {
+			t.Error(err)
+		}
+		got = string(buf)
+	})
+	if got != "late\n" {
+		t.Errorf("read %q from the FIFO, want %q", got, "late\n")
+	}
+
+	if err := plumber.PipelineDeleteAll(); err != nil {
+		t.Fatalf("PipelineDeleteAll returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
 }
