@@ -262,3 +262,24 @@ func TestDecodeUpdatePixelLimit(t *testing.T) {
 		})
 	}
 }
+
+// The decoder took a Tight rectangle as read and left its pixels in the
+// stream.
+func TestReadMessageErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		in   []byte
+		want string
+	}{
+		{"tight", fbUpdate(rect(0, 0, 2, 2, TightEncoding)), "unaccepted encoding: 7"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg, err := bytesConn(tt.in, 4, 4).ReadMessage()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("ReadMessage = %#v, %v; want an error with %q", msg, err, tt.want)
+			}
+		})
+	}
+}
