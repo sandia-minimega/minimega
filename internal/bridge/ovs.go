@@ -5,6 +5,7 @@
 package bridge
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -247,8 +248,8 @@ func ovsDelMirror(bridge, tap string) error {
 	return nil
 }
 
-// ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, stderr, and any
-// error produced running the command.
+// ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, or an error that
+// holds the output of the failed command.
 func ovsCmdWrapper(args []string) (string, error) {
 	out, err := ovsExec(args)
 	if err == nil {
@@ -264,12 +265,22 @@ func ovsCmdWrapper(args []string) (string, error) {
 	return "", fmt.Errorf("ovs cmd failed: %v %v: %w", args, out, err)
 }
 
-// ovsExec runs ovs-vsctl with args and returns its combined output. Tests
-// replace it.
+// ovsExec runs ovs-vsctl with args and returns its stdout, and logs its stderr.
+// When ovs-vsctl fails, it returns both outputs and the error. Tests replace it.
 var ovsExec = func(args []string) (string, error) {
 	cmd := exec.Command("ovs-vsctl", args...)
 	log.Debug("running ovs cmd: %v", cmd)
 
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	if err := cmd.Run(); err != nil {
+		return stdout.String() + stderr.String(), err
+	}
+
+	if stderr.Len() > 0 {
+		log.Warn("ovs-vsctl %v: %v", args, strings.TrimSpace(stderr.String()))
+	}
+
+	return stdout.String(), nil
 }
