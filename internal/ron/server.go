@@ -1072,6 +1072,11 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, err
 	}
 
+	// the UUID is the name of the folder for the responses of the client
+	if u := m.Client.UUID; u == "." || u == ".." || strings.ContainsRune(u, filepath.Separator) {
+		return nil, fmt.Errorf("invalid client UUID %q", u)
+	}
+
 	update := s.updateFileFor(m.Client)
 
 	s.clientLock.Lock()

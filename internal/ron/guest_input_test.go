@@ -5,6 +5,7 @@
 package ron
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -186,5 +187,19 @@ func TestGuestHeartbeatCannotChangeOtherVM(t *testing.T) {
 	}
 	if tags := guest.setTags(); tags["owner"] != "guest" {
 		t.Errorf("tags of the VM of the guest = %v, want owner=guest", tags)
+	}
+}
+
+// Bug: a UUID that is a path moved the response folder of the client, on a
+// server without VMs such as rond.
+func TestHandshakeRejectsUUIDThatIsNotAFileName(t *testing.T) {
+	for _, uuid := range []string{"..", ".", "/", "../../../../escaped", "a/b", "/etc"} {
+		s := newCCTestServer()
+		s.UseVMs = false
+
+		_, _, err := handshakePipe(t, s, "", clientHello(uuid), "")
+		if want := fmt.Sprintf("invalid client UUID %q", uuid); err == nil || err.Error() != want {
+			t.Errorf("handshake with the UUID %q: error = %v, want %v", uuid, err, want)
+		}
 	}
 }
