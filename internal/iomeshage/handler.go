@@ -187,7 +187,12 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 		resp.Part = m.Part
 
 		if xfer {
-			resp.Data = iom.readPart(files[0].Path, m.Part)
+			data, err := iom.readPart(files[0].Path, m.Part)
+			if err != nil {
+				log.Error("reading %v part %v: %v", m.Filename, m.Part, err)
+				resp.ACK = false
+			}
+			resp.Data = data
 		} else {
 			resp.ModTime = files[0].ModTime
 			resp.Hash = iom.getHash(files[0].Path)
@@ -214,17 +219,16 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 	if t, ok := iom.transfers[m.Filename]; ok && t.Parts[m.Part] {
 		// we are currently transferring parts of the file
 		partname := fmt.Sprintf("%v/%v.part_%v", t.Dir, filepath.Base(t.Filename), m.Part)
-		_, err := iom.List(partname, false)
-		if err == nil {
-			// we have it
-			resp.ACK = true
-			resp.Part = m.Part
-			if xfer {
-				resp.Data = iom.readPart(partname, 0)
-				log.Debug("sending partial %v", partname)
+		resp.ACK = true
+		resp.Part = m.Part
+		if xfer {
+			data, err := iom.readPart(partname, 0)
+			if err != nil {
+				log.Error("reading in-flight %v part %v: %v", m.Filename, m.Part, err)
+				resp.ACK = false
 			}
-		} else {
-			resp.ACK = false
+			resp.Data = data
+			log.Debug("sending partial %v", partname)
 		}
 	}
 	iom.transferLock.RUnlock()

@@ -108,6 +108,46 @@ func getAndWait(t *testing.T, iom *IOMeshage, file string) error {
 	return w.Err()
 }
 
+// sentMessage returns the message that a hook of the mesh sees. iomeshage sends
+// a request as a pointer, and an answer as a value.
+func sentMessage(body interface{}) Message {
+	if m, ok := body.(*Message); ok {
+		return *m
+	}
+
+	return body.(Message)
+}
+
+// ask sends a request to a node and returns the answer.
+func ask(t *testing.T, node *meshtest.Node, to string, m Message) Message {
+	t.Helper()
+
+	m.From = node.Name()
+	if _, err := node.Set([]string{to}, m); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, "the answer arrives", func() bool { return len(node.Receive()) > 0 })
+
+	return (<-node.Receive()).Body.(Message)
+}
+
+// addTransfer makes a transfer of file in iom, in which the part inflight is
+// on its way.
+func addTransfer(t *testing.T, iom *IOMeshage, file string, numParts int, inflight int64) *Transfer {
+	t.Helper()
+
+	dir, err := os.MkdirTemp(iom.base, transferPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transfer := &Transfer{Dir: dir, Filename: file, Parts: make(map[int64]bool), NumParts: numParts, Inflight: inflight}
+	if !iom.startTransfer(transfer) {
+		t.Fatalf("%v is already in flight", file)
+	}
+
+	return transfer
+}
+
 // tree returns the mode and the content of each file below dir. A directory
 // that is empty, or that a transfer left, is in it too.
 func tree(t *testing.T, dir string) map[string]string {
@@ -327,5 +367,57 @@ func TestGetPatternName(t *testing.T) {
 	}
 	if n := n.Load(); n >= limit {
 		t.Errorf("sent %v messages", n)
+	}
+}
+
+// Bug: a node that could not read a part sent it empty, so the other node made
+// a short file with no error.
+func TestGetTruncatedFile(t *testing.T) {
+	net := meshtest.New()
+	a, b := join(t, net, "a"), join(t, net, "b")
+	path := filepath.Join(b.base, "f")
+	mustWrite(t, path, []byte("data"))
+
+	net.SetHook(func(from, to string, body interface{}) (bool, error) {
+		if sentMessage(body).Type == TYPE_XFER {
+			return true, os.Truncate(path, 0)
+		}
+		return true, nil
+	})
+
+	if err := getAndWait(t, a, "f"); err == nil || !strings.Contains(err.Error(), "received NACK") {
+		t.Errorf("got %v, want an error about a NACK", err)
+	}
+	if diff := cmp.Diff(map[string]string{".": "directory"}, tree(t, a.base)); diff != "" {
+		t.Errorf("files (-want +got):\n%v", diff)
+	}
+}
+
+// Bug: a node sent an ACK with no data for a part that it does not have.
+func TestPartOutOfRange(t *testing.T) {
+	net := meshtest.New()
+	b, c := join(t, net, "b"), net.Join("c", nil)
+	mustWrite(t, filepath.Join(b.base, "one"), []byte("data"))
+	mustWrite(t, filepath.Join(b.base, "empty"), nil)
+	// part 0 is complete, but it is no longer on the disk
+	addTransfer(t, b, "lost", 1, -1).Parts[0] = true
+
+	tests := []struct {
+		file string
+		part int64
+		want string
+	}{
+		{"one", 0, "data"},
+		{"one", -1, ""},
+		{"one", 1, ""},
+		{"empty", 0, ""},
+		{"lost", 0, ""},
+	}
+
+	for _, tt := range tests {
+		got := ask(t, c, "b", Message{Type: TYPE_XFER, Filename: tt.file, Part: tt.part})
+		if got.ACK != (tt.want != "") || string(got.Data) != tt.want {
+			t.Errorf("part %v of %v: ACK %v, data %q, want data %q", tt.part, tt.file, got.ACK, got.Data, tt.want)
+		}
 	}
 }
