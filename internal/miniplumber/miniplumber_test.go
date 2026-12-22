@@ -839,23 +839,16 @@ func TestPlumbDuplicate(t *testing.T) {
 func TestPipelineErrors(t *testing.T) {
 	dir := t.TempDir()
 
-	script := filepath.Join(dir, "script")
-	if err := os.WriteFile(script, []byte("#!/no/such/interpreter\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
 	long := filepath.Join(dir, "long")
 	if err := os.WriteFile(long, []byte(strings.Repeat("x", TOKEN_MAX+1)), 0644); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(dir, "missing", "output")
 
 	for _, tt := range []struct {
 		name       string
 		production []string
 		want       string
 	}{
-		{"process does not start", []string{"foo", script}, "fork/exec " + script + ": "},
-		{"missing folder", []string{"foo", "file://" + missing}, "open " + missing + ": no such file or directory"},
 		{"line too long", []string{"cat " + long, "bar"}, "bufio.Scanner: token too long"},
 		{"process exits early", []string{"yes", "true"}, "broken pipe"},
 	} {

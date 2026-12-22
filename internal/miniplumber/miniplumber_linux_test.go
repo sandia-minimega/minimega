@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -282,16 +283,107 @@ func TestOpenRemovedFIFO(t *testing.T) {
 	}
 }
 
-// TestFileTerminalErrorAfterDone checks that the log gets an open error also when
-// the pipeline is done before the open.
-func TestFileTerminalErrorAfterDone(t *testing.T) {
+// TestPlumbRemovedFIFO checks that the log gets the error of a FIFO, because
+// Plumb does not wait for its open.
+func TestPlumbRemovedFIFO(t *testing.T) {
 	count := logged(t)
-	pl := &pipeline{done: make(chan bool)}
-	pl.cancel()
+	plumber, fifo := plumbFIFO(t)
 
-	path := filepath.Join(t.TempDir(), "missing", "output")
-	pl.fileTerminal(path, nil)
-	untilLogged(t, count, "open "+path+": no such file or directory")
+	if err := os.Remove(fifo); err != nil {
+		t.Fatal(err)
+	}
+	untilLogged(t, count, "open "+fifo+": no such file or directory")
+	waitForPipeline(t, plumber)
+}
+
+// running reports whether a process has arg in its command line. A zombie has
+// no command line.
+func running(t *testing.T, arg string) bool {
+	t.Helper()
+
+	files, err := filepath.Glob("/proc/[0-9]*/cmdline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		// a process that is gone has no file
+		data, _ := os.ReadFile(file)
+		if slices.Contains(strings.Split(string(data), "\x00"), arg) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Bug: Plumb returned no error for a process that did not start or a file that
+// did not open.
+func TestPlumbStartErrors(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "script")
+	if err := os.WriteFile(script, []byte("#!/no/such/interpreter\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing", "output")
+
+	for _, tt := range []struct {
+		name       string
+		production []string
+		want       string
+	}{
+		{"process", []string{"foo", script}, "fork/exec " + script + ": no such file or directory"},
+		{"process after a process", []string{"sleep 61.5", script, "foo"}, "fork/exec " + script + ": no such file or directory"},
+		{"file in a missing folder", []string{"foo", "file://" + missing}, "open " + missing + ": no such file or directory"},
+		{"file after processes", []string{"sleep 61.5", "cat", "file://" + dir}, "open " + dir + ": is a directory"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			others := goleak.IgnoreCurrent()
+			plumber := New(nil)
+
+			if err := plumber.Plumb(tt.production...); err == nil || err.Error() != tt.want {
+				t.Errorf("Plumb returned %v, want %q", err, tt.want)
+			}
+			if got := plumber.Pipelines(); len(got) != 0 {
+				t.Errorf("pipelines after the error: %q, want none", got)
+			}
+			if got := plumber.Pipes(); len(got) != 0 {
+				t.Errorf("%d pipes after the error, want none", len(got))
+			}
+			polltest.Until(t, "the processes end", func() bool { return !running(t, "61.5") })
+			// the goroutine that reaps a process also ends
+			polltest.Until(t, "the goroutines end", func() bool { return goleak.Find(others) == nil })
+		})
+	}
+}
+
+// TestPipelineDeleteDuringPlumb deletes pipelines while they start.
+func TestPipelineDeleteDuringPlumb(t *testing.T) {
+	plumber := New(nil)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				plumber.PipelineDeleteAll()
+			}
+		}
+	}()
+
+	for i := 0; i < 50; i++ {
+		if err := plumber.Plumb("sleep 61.6", "cat", fmt.Sprintf("dst%d", i)); err != nil {
+			t.Errorf("Plumb returned error: %v", err)
+		}
+	}
+	waitForPipeline(t, plumber)
+	close(stop)
+	<-done
+
+	polltest.Until(t, "the processes end", func() bool { return !running(t, "61.6") })
 }
 
 // TestPlumbFIFOLateReader checks that a value waits for the first reader of a

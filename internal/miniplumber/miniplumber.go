@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -379,6 +380,9 @@ func (p *Plumber) sendReaders(m *Message) {
 	}
 }
 
+// Plumb starts a pipeline of the elements in production. It returns an error if
+// a process does not start or a file does not open. The open of a FIFO waits for
+// a reader of the FIFO, so Plumb does not wait for it and only logs its error.
 func (p *Plumber) Plumb(production ...string) error {
 	for i, element := range production {
 		if strings.HasPrefix(element, "file://") {
@@ -395,30 +399,42 @@ func (p *Plumber) Plumb(production ...string) error {
 		}
 	}
 
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
 	// pipelines are unique by their string name, which may be an issue
 	// down the road
 	name := strings.Join(production, " ")
 
 	log.Debug("got production: %v", name)
 
-	if _, ok := p.pipelines[name]; ok {
-		return fmt.Errorf("pipeline already exists: %v", production)
-	}
-
 	// done must exist before the pipeline can be found and deleted
-	p.pipelines[name] = &pipeline{
+	pl := &pipeline{
 		name:       name,
 		production: production,
 		done:       make(chan bool),
 		deleted:    make(chan struct{}),
 	}
 
-	go p.startPipeline(p.pipelines[name])
+	p.lock.Lock()
+	if _, ok := p.pipelines[name]; ok {
+		p.lock.Unlock()
+		return fmt.Errorf("pipeline already exists: %v", production)
+	}
+	p.pipelines[name] = pl
+	p.lock.Unlock()
+
+	if err := p.startPipeline(pl); err != nil {
+		pl.cancel()
+		p.removePipeline(pl)
+		return err
+	}
 
 	return nil
+}
+
+func (p *Plumber) removePipeline(pl *pipeline) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	delete(p.pipelines, pl.name)
 }
 
 func (p *Plumber) Via(pipe string, command []string) {
@@ -1009,16 +1025,29 @@ func (p *Plumber) writeNoForward(pipe string, data map[int64]string) {
 	}
 }
 
-// started in a goroutine, don't assume the lock is held
-func (p *Plumber) startPipeline(pl *pipeline) {
-	var b <-chan string
+// startPipeline starts the elements of pl. The plumber lock must not be held.
+func (p *Plumber) startPipeline(pl *pipeline) error {
+	// Each link connects a started element to the output of the element before
+	// it, and returns the output of the element. The links run after each process
+	// and file, so an error leaves no new pipe behind.
+	var links []func(in <-chan string) <-chan string
+
 	for i, e := range pl.production {
 		log.Debug("starting pipeline production element: %v", e)
+
+		first, last := i == 0, i == len(pl.production)-1
 
 		// looks like a file terminal
 		if strings.HasPrefix(e, "file://") {
 			path := strings.TrimPrefix(e, "file://")
-			b = pl.fileTerminal(path, b)
+			f, err := openTerminal(path)
+			if err != nil {
+				return err
+			}
+			links = append(links, func(in <-chan string) <-chan string {
+				pl.fileTerminal(path, f, in)
+				return nil
+			})
 			continue
 		}
 
@@ -1030,114 +1059,89 @@ func (p *Plumber) startPipeline(pl *pipeline) {
 			f[0] = process
 
 			// don't write data on stdout/err if this is the last stage
-			var write bool
-			if i != len(pl.production)-1 {
-				write = true
-			}
-
-			b, err = pl.exec(f, b, write)
+			stdin, out, err := pl.exec(f, !first, !last)
 			if err != nil {
-				pl.cancel()
-				log.Errorln(err)
-				break
+				return err
 			}
+			links = append(links, func(in <-chan string) <-chan string {
+				if in != nil {
+					go pl.feed(stdin, in)
+				}
+				return out
+			})
 			continue
 		}
 
 		// looks like a named pipe
-		var in *Reader
+		links = append(links, func(in <-chan string) <-chan string {
+			var r *Reader
 
-		// don't produce output if this is the final stage
-		if i != len(pl.production)-1 {
-			in = p.NewReader(e)
-		}
+			// don't produce output if this is the final stage
+			if !last {
+				r = p.NewReader(e)
+			}
 
-		var out chan<- string
+			var w chan<- string
 
-		// don't produce input if this is the first stage
-		if i != 0 {
-			out = p.NewWriter(e)
-		}
-		b = pl.pipe(in, out, b)
+			// don't produce input if this is the first stage
+			if !first {
+				w = p.NewWriter(e)
+			}
+			return pl.pipe(r, w, in)
+		})
 	}
 
-	// start after the loop so that every pl.wg.Add happens before pl.wg.Wait
+	var b <-chan string
+	for _, link := range links {
+		b = link(b)
+	}
+
+	// start after the links so that every pl.wg.Add happens before pl.wg.Wait
 	go func() {
 		<-pl.done
 		pl.wg.Wait()
 
-		p.lock.Lock()
-		delete(p.pipelines, pl.name)
-		p.lock.Unlock()
+		p.removePipeline(pl)
 	}()
+
+	return nil
 }
 
-func (pl *pipeline) exec(production []string, in <-chan string, write bool) (<-chan string, error) {
+// exec starts a process. It returns the stdin of the process if read is set,
+// and the lines of its stdout if write is set.
+func (pl *pipeline) exec(production []string, read, write bool) (io.WriteCloser, <-chan string, error) {
 	log.Debug("exec: %v, %v", production, write)
-
-	var out chan string
 
 	cmd := &exec.Cmd{
 		Path: production[0],
 		Args: production,
 	}
 
-	if in != nil {
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, err
+	var stdin io.WriteCloser
+	var stdout io.ReadCloser
+	var err error
+
+	if read {
+		if stdin, err = cmd.StdinPipe(); err != nil {
+			return nil, nil, err
 		}
-
-		go func() {
-			defer pl.cancel()
-
-			for {
-				select {
-				case v := <-in:
-					_, err := stdin.Write([]byte(v))
-					if err != nil {
-						log.Errorln(err)
-						return
-					}
-				case <-pl.done:
-					return
-				}
-			}
-		}()
 	}
-
 	if write {
-		out = make(chan string)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, err
+		if stdout, err = cmd.StdoutPipe(); err != nil {
+			return nil, nil, err
 		}
-
-		go func() {
-			defer pl.cancel()
-
-			scanner := bufio.NewScanner(stdout)
-			buf := make([]byte, 0, TOKEN_MAX)
-			scanner.Buffer(buf, TOKEN_MAX)
-			for scanner.Scan() {
-				select {
-				case out <- scanner.Text() + "\n":
-				case <-pl.done:
-					return
-				}
-				log.Debug("exec got: %v", scanner.Text())
-			}
-			if err := scanner.Err(); err != nil {
-				log.Errorln(err)
-				return
-			}
-		}()
 	}
-
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+
+	// command is running
+
 	go func() {
 		r := bufio.NewReader(stderr)
 		for {
@@ -1151,12 +1155,11 @@ func (pl *pipeline) exec(production []string, in <-chan string, write bool) (<-c
 		}
 	}()
 
-	err = cmd.Start()
-	if err != nil {
-		return nil, err
+	var out chan string
+	if write {
+		out = make(chan string)
+		go pl.scan(stdout, out)
 	}
-
-	// command is running
 
 	// reap the process when it exits. cmd.Wait would also close the pipes that
 	// the goroutines above still read.
@@ -1167,8 +1170,47 @@ func (pl *pipeline) exec(production []string, in <-chan string, write bool) (<-c
 		cmd.Process.Kill()
 	}()
 
-	return out, nil
+	return stdin, out, nil
 }
+
+// feed writes in to the stdin of a process
+func (pl *pipeline) feed(stdin io.Writer, in <-chan string) {
+	defer pl.cancel()
+
+	for {
+		select {
+		case v := <-in:
+			_, err := stdin.Write([]byte(v))
+			if err != nil {
+				log.Errorln(err)
+				return
+			}
+		case <-pl.done:
+			return
+		}
+	}
+}
+
+// scan sends each line of the stdout of a process to out
+func (pl *pipeline) scan(stdout io.Reader, out chan<- string) {
+	defer pl.cancel()
+
+	scanner := bufio.NewScanner(stdout)
+	buf := make([]byte, 0, TOKEN_MAX)
+	scanner.Buffer(buf, TOKEN_MAX)
+	for scanner.Scan() {
+		select {
+		case out <- scanner.Text() + "\n":
+		case <-pl.done:
+			return
+		}
+		log.Debug("exec got: %v", scanner.Text())
+	}
+	if err := scanner.Err(); err != nil {
+		log.Errorln(err)
+	}
+}
+
 func (pl *pipeline) pipe(pin *Reader, pout chan<- string, in <-chan string) <-chan string {
 	log.Debug("pipe")
 
@@ -1223,25 +1265,26 @@ func (pl *pipeline) delete() {
 	pl.cancel()
 }
 
-// fileTerminal writes all incoming data to the file at path. If the file
-// exists it is appended to; otherwise it is created. The returned channel is
-// always nil because a file terminal consumes data and produces no output.
-func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
+// fileTerminal writes all incoming data to f. If f is nil, path is a FIFO and
+// fileTerminal opens it in the background.
+func (pl *pipeline) fileTerminal(path string, f *os.File, in <-chan string) {
 	log.Debug("fileTerminal: %v", path)
-
-	f, err := openTerminal(path, pl.deleted)
-	if errors.Is(err, errPipelineDeleted) {
-		return nil
-	} else if err != nil {
-		pl.cancel()
-		log.Errorln(err)
-		return nil
-	}
 
 	pl.wg.Add(1)
 	go func() {
 		defer pl.wg.Done()
 		defer pl.cancel()
+
+		if f == nil {
+			var err error
+			f, err = openFIFO(path, pl.deleted)
+			if errors.Is(err, errPipelineDeleted) {
+				return
+			} else if err != nil {
+				log.Errorln(err)
+				return
+			}
+		}
 		defer f.Close()
 
 		ended := make(chan struct{})
@@ -1274,14 +1317,14 @@ func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 			}
 		}
 	}()
-
-	return nil
 }
 
-// openTerminal opens the file of a file terminal
-func openTerminal(path string, deleted <-chan struct{}) (*os.File, error) {
+// openTerminal opens the file of a file terminal. If the file exists it is
+// appended to; otherwise it is created. It returns nil for a FIFO, because the
+// open of a FIFO waits for a reader.
+func openTerminal(path string) (*os.File, error) {
 	if fi, err := os.Stat(path); err == nil && fi.Mode()&os.ModeNamedPipe != 0 {
-		return openFIFO(path, deleted)
+		return nil, nil
 	}
 
 	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)

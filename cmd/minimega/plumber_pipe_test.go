@@ -316,6 +316,25 @@ func TestPipeMMHandlerPipeFails(t *testing.T) {
 	h.stdin.Close()
 }
 
+// Bug: plumb reported success when a file did not open.
+func TestPlumbReportsStartError(t *testing.T) {
+	old := plumber
+	plumber = miniplumber.New(nil)
+	t.Cleanup(func() { plumber = old })
+
+	ns := &Namespace{Name: "plumb-test", Hosts: map[string]bool{}, Bridges: map[string]uint32{}}
+	addTestNamespace(t, ns)
+
+	path := filepath.Join(t.TempDir(), "missing", "output")
+	got := runCmdErr(t, ns, "plumb foo file://"+path)
+	if want := "open " + path + ": no such file or directory"; !strings.Contains(got, want) {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if got := plumber.Pipelines(); len(got) != 0 {
+		t.Errorf("pipelines after the error: %q, want none", got)
+	}
+}
+
 // Bug: a plumb element with no fields panicked and ended minimega, and a quote
 // with no end dropped the rest of its element.
 func TestPlumbRejectsInvalidElement(t *testing.T) {
