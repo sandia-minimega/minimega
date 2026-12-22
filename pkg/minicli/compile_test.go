@@ -19,7 +19,7 @@ import (
 
 func TestCompileAmbiguous(t *testing.T) {
 	var hs []*Handler
-	for _, p := range []string{"x foo", "x <a>", "y foo", "y fob", "z foo", "z fool", "w <foo,x>", "w food"} {
+	for _, p := range []string{"x foo", "x <a>", "y foo", "y fob", "z foo", "z fool", "w <foo,x>", "w food", "v <on,off>", "sa pq ab", "sa pq ac", "sb pr ad", "sb pr ae", "t ab <x>...", "t ac <x>..."} {
 		hs = append(hs, canned(p, func() []Responses { return []Responses{{{Response: p}}} }))
 	}
 
@@ -36,11 +36,22 @@ func TestCompileAmbiguous(t *testing.T) {
 	}
 
 	for line, want := range map[string]string{
-		"x foo":            "invalid command: `x foo`",
-		"y fo":             "invalid command: `y fo`",
-		"z fo":             "invalid command: `z fo`",
-		"w fo":             "invalid command: `w fo`",
+		// both patterns match all the words in full
+		"x foo": "invalid command: `x foo` is ambiguous: `x <a>`, `x foo`",
+		"y fo":  "invalid command: `y fo` is ambiguous: `y fob`, `y foo`",
+		"z fo":  "invalid command: `z fo` is ambiguous: `z foo`, `z fool`",
+		"w fo":  "invalid command: `w fo` is ambiguous: `w <foo,x>`, `w food`",
+		// two choices of one pattern
+		"v o": "invalid command: `v o` is ambiguous: `v <on,off>`",
+		// each branch is ambiguous below its first word
+		"s p a":            "invalid command: `s p a` is ambiguous: `sa pq ab`, `sa pq ac`, `sb pr ad`, `sb pr ae`",
+		"t a v":            "invalid command: `t a v` is ambiguous: `t ab <x>...`, `t ac <x>...`",
+		".csv true y fo":   "invalid command: `.csv true y fo` is ambiguous: `y fob`, `y foo`",
+		".c true y foo":    "invalid command: `.c true y foo` is ambiguous: `.columns <columns as csv> (command)`, `.compress <true,false> (command)`, `.csv <true,false> (command)`",
+		".c":               "invalid command: `.c` is ambiguous: `.compress [true,false]`, `.csv [true,false]`",
 		".csv true nosuch": "invalid command: `.csv true nosuch`",
+		".c true nosuch":   "invalid command: `.c true nosuch`",
+		"nosuch":           "invalid command: `nosuch`",
 		"x 'foo":           "missing terminal '",
 	} {
 		if c, err := Compile(line); c != nil || err == nil || err.Error() != want {
