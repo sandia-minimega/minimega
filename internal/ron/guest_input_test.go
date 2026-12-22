@@ -203,3 +203,51 @@ func TestHandshakeRejectsUUIDThatIsNotAFileName(t *testing.T) {
 		}
 	}
 }
+
+// pipeSession connects a guest to a server without a plumber, such as rond,
+// sends it one message for each mode, and waits until the server handled them.
+func pipeSession(t *testing.T, s *Server, uuid string, modes ...int) {
+	t.Helper()
+
+	c, p, err := handshakePipe(t, s, "", clientHello(uuid), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	done := startSession(t, s, c)
+
+	for _, mode := range modes {
+		p.send(t, &Message{Type: MESSAGE_PIPE, Pipe: "pipe", PipeMode: mode, PipeData: "data"})
+	}
+	p.conn.Close()
+	waitHandler(t, done)
+}
+
+// Bug: a pipe message to a server without a plumber stopped the process.
+func TestGuestPipeMessageWithoutPlumberDoesNotPanic(t *testing.T) {
+	for _, mode := range []int{PIPE_NEW_READER, PIPE_NEW_WRITER, PIPE_CLOSE_READER, PIPE_CLOSE_WRITER, PIPE_DATA} {
+		s := newSessionServer(t)
+		s.UseVMs = false
+		pipeSession(t, s, "guest", mode)
+	}
+}
+
+func TestGuestPipeMessagesWithoutPlumberWarnOncePerConnection(t *testing.T) {
+	s := newSessionServer(t)
+	s.UseVMs = false
+	warnings := captureWarnings(t)
+
+	pipeSession(t, s, "first", PIPE_NEW_WRITER, PIPE_DATA)
+	pipeSession(t, s, "second", PIPE_NEW_WRITER)
+
+	for _, uuid := range []string{"first", "second"} {
+		var n int
+		for _, w := range warnings() {
+			if strings.Contains(w, "no plumber") && strings.Contains(w, "from "+uuid) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("got %d warnings for the connection of %v, want 1: %q", n, uuid, warnings())
+		}
+	}
+}

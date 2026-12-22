@@ -1239,6 +1239,9 @@ func (s *Server) clientHandler(c *client) {
 		}
 	}()
 
+	// warn once for each connection: the guest sets how often this occurs
+	var warnedNoPlumber bool
+
 	var err error
 
 	for err == nil {
@@ -1286,6 +1289,15 @@ func (s *Server) clientHandler(c *client) {
 			case MESSAGE_COMMAND:
 				// this shouldn't be sent via the client...
 			case MESSAGE_PIPE:
+				if s.plumber == nil {
+					if !warnedNoPlumber {
+						warnedNoPlumber = true
+						log.Warn("dropping pipe messages from %v: this server has no plumber, so pipes do not work (for example with rond)", c.uuid)
+					} else {
+						log.Debug("dropping pipe message for %v: no plumber", c.uuid)
+					}
+					continue
+				}
 				c.pipeHandler(s.plumber, &m)
 			case MESSAGE_UFS:
 				c.ufsMessage(&m)
