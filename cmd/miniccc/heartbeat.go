@@ -5,7 +5,6 @@
 package main
 
 import (
-	"maps"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -59,7 +58,8 @@ func heartbeat(done <-chan struct{}) {
 // the responses in it, so it carries none. They wait for the next heartbeat.
 // The server can use the tags to filter the commands that it sends at once.
 // They stay in the queue, because the server records them at the next
-// heartbeat.
+// heartbeat. The handshake leaves out the tags that the server refuses. It
+// sends the claimed UUID, not one that the host set on an earlier connection.
 func handshake(done <-chan struct{}) {
 	sendClient(false, done)
 }
@@ -99,7 +99,8 @@ func sendClient(withState bool, done <-chan struct{}) {
 		c.Tags = client.Tags
 		client.Tags = make(map[string]string)
 	} else {
-		c.Tags = maps.Clone(client.Tags)
+		c.UUID = client.claim
+		c.Tags = ron.HandshakeTags(client.Tags)
 	}
 
 	m := &ron.Message{

@@ -64,7 +64,7 @@ func ufsMessage(m *ron.Message) {
 
 		rootFS.remote, rootFS.local = net.Pipe()
 
-		go ron.Trunk(rootFS.remote, client.UUID, ufsSendMessage)
+		go ron.Trunk(rootFS.remote, clientUUID(), ufsSendMessage)
 
 		log.Info("accepting tunneled connection")
 
