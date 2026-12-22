@@ -38,3 +38,23 @@ func TestShortRow(t *testing.T) {
 		t.Errorf("a column that each row has (-want +got):\n%s", diff)
 	}
 }
+
+// .columns wrote the header of the next batch into a batch that the reader already had.
+func TestColumnsKeepsSentHeader(t *testing.T) {
+	isolate(t, canned("two", func() []Responses {
+		return []Responses{
+			{{Host: "h1", Header: []string{"name"}, Tabular: [][]string{{"a"}}}},
+			{{Host: "h2", Header: []string{"names"}, Tabular: [][]string{{"b"}}}},
+		}
+	}))
+
+	// runLine reads both batches before the first one is rendered
+	var got []string
+	for _, r := range runLine(t, ".columns na two") {
+		got = append(got, r.String())
+	}
+
+	if diff := cmp.Diff([]string{"host | name\nh1   | a", "host | names\nh2   | b"}, got); diff != "" {
+		t.Errorf("batches (-want +got):\n%s", diff)
+	}
+}

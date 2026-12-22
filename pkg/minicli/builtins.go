@@ -444,6 +444,9 @@ func cliColumns(c *Command, out chan<- Responses) {
 
 outer:
 	for resps := range ProcessCommand(c.Subcommand) {
+		// The reader can still hold the header of the last batch, so do not write to it
+		columns = append([]string(nil), columns...)
+
 		for _, r := range resps {
 			if r.Header == nil {
 				continue
