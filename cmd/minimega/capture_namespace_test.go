@@ -27,6 +27,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/gopacket/gopacket/pcapgo"
 )
@@ -822,6 +823,35 @@ func headBatch(hc *headCapture, gen, seq uint64, through time.Time, times ...tim
 	}
 
 	return b
+}
+
+// TestNSCaptureLogsID checks that the warning about malformed batches has the
+// id of the capture.
+func TestNSCaptureLogsID(t *testing.T) {
+	ring := log.NewRing(256)
+	log.AddLogRing(t.Name(), ring, log.WARN)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	setTestHostname()
+	ns := "nscapture-logs-id"
+	hc := newTestHead(t, ns, 4, []string{hostname})
+
+	now := time.Now()
+	b := headBatch(hc, 0, 1, now, now)
+	b.Data = b.Data[:20]
+	hc.inbox <- b
+	endTestHead(hc, hostname)
+	hc.signalStop()
+	select {
+	case <-hc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the capture did not stop")
+	}
+
+	want := "namespace capture 4 of " + ns + ": malformed or skipped batches of " + hostname + "/br_a: 1"
+	if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, want) {
+		t.Errorf("warnings in the log: %q, want %q", got, want)
+	}
 }
 
 // TestNSCaptureReAddHost checks that a host that ns del-hosts removed and ns

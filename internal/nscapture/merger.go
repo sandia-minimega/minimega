@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // Default values for the head.
@@ -62,6 +63,7 @@ var RealClock Clock = realClock{}
 // MergerConfig holds the settings of a merger.
 type MergerConfig struct {
 	Namespace string
+	ID        int
 	Window    time.Duration
 	SnapLen   uint32
 	MaxSize   int64
@@ -106,7 +108,7 @@ type mstream struct {
 	recv         uint64
 	bytes        uint64
 	late, dup    uint64
-	lostBatches  uint64
+	lostBatches  uint64 // malformed, or skipped in a gap; Finish logs it
 	lastStats    time.Time
 	ifaceStream  uint32
 	hasIface     bool
@@ -706,6 +708,9 @@ func (m *Merger) Finish(hosts []string) error {
 		if missing := m.skipGaps(s); missing != "" && s.err == "" {
 			s.err = missing
 			s.idle = false // show the error in the status
+		}
+		if s.lostBatches > 0 {
+			log.Warn("namespace capture %v of %v: malformed or skipped batches of %v/%v: %v", m.cfg.ID, m.cfg.Namespace, s.host, s.bridge, s.lostBatches)
 		}
 	}
 

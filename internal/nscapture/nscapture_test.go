@@ -18,6 +18,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/pcapgo"
@@ -2151,6 +2152,71 @@ func TestMergerMalformedBatch(t *testing.T) {
 	}
 	if got := readTimes(t, buf.Bytes()); !slices.Equal(got, []int64{clock.Now().UnixNano()}) {
 		t.Errorf("record times %v, want the record of the good batch", got)
+	}
+}
+
+// logBuffer collects log lines.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.DeleteFunc(strings.Split(l.b.String(), "\n"), func(s string) bool { return s == "" })
+}
+
+// TestMergerLogsLostBatches checks that Finish logs one line for each stream
+// with malformed or skipped batches, and that many bad batches log no more.
+func TestMergerLogsLostBatches(t *testing.T) {
+	logs := &logBuffer{}
+	log.AddLogger(t.Name(), logs, log.DEBUG, false)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	clock := newFakeClock()
+	w, _ := newWriter(t, pcapfile.FormatPcap)
+	m := NewMerger(MergerConfig{Namespace: "exp", ID: 3, Token: 7, SnapLen: 1600}, w, clock)
+
+	now := clock.Now()
+	const bad = 1000
+	for seq := uint64(1); seq <= bad; seq++ {
+		b := batch("c1", "br", seq, now, now)
+		b.Data = b.Data[:20]
+		m.Add(b)
+	}
+	m.Add(batch("c1", "br", bad+3, now, now))
+	clock.Advance(DefaultWindow)
+	m.Tick()
+	m.Add(batch("c2", "br", 1, now, now))
+	m.Add(batch("c2", "br", 3, now, now))
+	m.Add(batch("c3", "br", 1, now, now))
+	if got := logs.lines(); len(got) != 0 {
+		t.Errorf("%d log lines before Finish, want none: %q", len(got), got[0])
+	}
+
+	if err := m.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	got := logs.lines()
+	want := []string{
+		"namespace capture 3 of exp: malformed or skipped batches of c1/br: 1002",
+		"namespace capture 3 of exp: malformed or skipped batches of c2/br: 1",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("log lines %q, want %d", got, len(want))
+	}
+	for i := range want {
+		if !strings.Contains(got[i], " WARN ") || !strings.HasSuffix(got[i], want[i]) {
+			t.Errorf("log line %q, want the level WARN and %q", got[i], want[i])
+		}
 	}
 }
 
