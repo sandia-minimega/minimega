@@ -41,6 +41,10 @@ const (
 	MODE_RND
 )
 
+// queryTimeout is how long a query for the readers of a pipe waits for each
+// host. It is a variable only so that tests can shorten it.
+var queryTimeout = TIMEOUT
+
 // errPipeReplaced reports that a value was sent with a pipe that has since
 // been deleted, and possibly made again under the same name.
 var errPipeReplaced = errors.New("pipe was deleted or replaced")
@@ -53,8 +57,16 @@ const (
 	MESSAGE_VIA_HOST
 )
 
+// mesh is what the plumber needs from a meshage node to talk to the plumbers
+// on the other hosts of a distributed environment.
+type mesh interface {
+	Name() string
+	Set(recipients []string, body interface{}) ([]string, error)
+	Broadcast(body interface{}) ([]string, error)
+}
+
 type Plumber struct {
-	node      *meshage.Node         // meshage node to use for distributed environments
+	node      mesh                  // meshage node to use for distributed environments
 	Messages  chan *meshage.Message // incoming messages from meshage
 	pipes     map[string]*Pipe
 	pipelines map[string]*pipeline
@@ -153,6 +165,15 @@ func (r *Reader) send(v string) {
 
 // New returns a new Plumber object over meshage node n
 func New(n *meshage.Node) *Plumber {
+	// a nil node must not become a mesh that is not nil
+	if n == nil {
+		return newPlumber(nil)
+	}
+
+	return newPlumber(n)
+}
+
+func newPlumber(n mesh) *Plumber {
 	p := &Plumber{
 		node:      n,
 		Messages:  make(chan *meshage.Message, 1024),
@@ -915,7 +936,7 @@ func (p *Plumber) updateReaderCache(pipe string) error {
 				log.Debugln("got response: ", resp)
 			}
 			readers = append(readers, resp.Readers...)
-		case <-time.After(TIMEOUT):
+		case <-time.After(queryTimeout):
 			return fmt.Errorf("timeout")
 		}
 	}
