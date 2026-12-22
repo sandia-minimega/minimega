@@ -216,6 +216,54 @@ func TestDestroyReapsSilentTCPClient(t *testing.T) {
 	}
 }
 
+// Bug: Destroy closed the response queue while the handler of a reaped client
+// sent to it, and that stopped the process.
+func TestDestroyDuringHeartbeat(t *testing.T) {
+	s := newCCTestServer()
+	s.UseVMs = false
+	s.path = t.TempDir()
+	// no response handler reads the queue, so the handler waits in the send
+	s.responses = make(chan *Client)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	done := startSession(t, s, c)
+
+	p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: sessionUUID, Client: &Client{UUID: sessionUUID}})
+	expire(s, c)
+	s.reapClients()
+
+	destroyed := make(chan struct{})
+	go func() {
+		defer close(destroyed)
+		s.Destroy()
+	}()
+
+	// do not take the message before Destroy gets to the queue
+	polltest.Until(t, "Destroy returns or waits for the send", func() bool {
+		select {
+		case <-destroyed:
+			return true
+		default:
+		}
+		if s.responsesLock.TryRLock() {
+			s.responsesLock.RUnlock()
+			return false
+		}
+		return true
+	})
+
+	polltest.Within(t, "Destroy", func() {
+		// Destroy closes the queue
+		for range s.responses {
+		}
+		<-destroyed
+	})
+	waitHandler(t, done)
+}
+
 // A client that sees a command's response count go up must be able to read
 // that response from disk: cc users poll "cc commands" and then read the
 // response files. A large stdout widens the window between the two.

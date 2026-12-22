@@ -105,6 +105,11 @@ type Server struct {
 	lastBroadcast time.Time // watchdog time of last command list broadcast
 
 	responses chan *Client // queue of incoming responses, consumed by the response processor
+	// responsesClosed is true after Destroy closed responses. responsesLock is
+	// held for reading during a send, so that Destroy does not close responses
+	// at that time.
+	responsesClosed bool
+	responsesLock   sync.RWMutex
 
 	handlerDone chan struct{} // closed when responseHandler returns
 
@@ -216,13 +221,15 @@ func (s *Server) Destroy() {
 	}
 
 	// close channel for responses, killing responseHandler. Have to wait until
-	// all the clients disconnect, otherwise we could try to send on a closed
-	// channel.
+	// all the clients disconnect, otherwise we could lose their last responses.
 	for v := s.Clients(); v > 0; v = s.Clients() {
 		log.Info("waiting on %v clients to disconnect", v)
 		time.Sleep(5 * time.Second)
 	}
+	s.responsesLock.Lock()
+	s.responsesClosed = true
 	close(s.responses)
+	s.responsesLock.Unlock()
 
 	// wait for queued responses to be written before removing empty folders
 	if s.handlerDone != nil {
@@ -1299,7 +1306,7 @@ func (s *Server) clientHandler(c *client) {
 				// the handshake set the UUID of this connection, so do not
 				// let the client report for another UUID
 				m.Client.UUID = c.uuid
-				s.responses <- m.Client
+				s.queueResponse(m.Client)
 			case MESSAGE_COMMAND:
 				// this shouldn't be sent via the client...
 			case MESSAGE_PIPE:
@@ -1718,6 +1725,20 @@ func (s *Server) loadVMTags(uuid string, c *client, filters []*Filter) bool {
 	}
 
 	return true
+}
+
+// queueResponse queues c for responseHandler. It drops c after Destroy closed
+// the queue.
+func (s *Server) queueResponse(c *Client) {
+	s.responsesLock.RLock()
+	defer s.responsesLock.RUnlock()
+
+	if s.responsesClosed {
+		log.Debug("dropping response of %v: server is destroyed", c.UUID)
+		return
+	}
+
+	s.responses <- c
 }
 
 // process responses, writing files when necessary
