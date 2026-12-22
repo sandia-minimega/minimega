@@ -354,6 +354,23 @@ func findColumn(headers []string, column string) (int, error) {
 	return 0, fmt.Errorf("no such column `%s`", column)
 }
 
+// findRespColumn is findColumn for the header of r. It returns an error if a
+// row of r is too short to have the column.
+func findRespColumn(r *Response, column string) (int, error) {
+	i, err := findColumn(r.Header, column)
+	if err != nil {
+		return 0, err
+	}
+
+	for j, row := range r.Tabular {
+		if i >= len(row) {
+			return 0, fmt.Errorf("tabular width mismatch, host: %s, row: %d", r.Host, j)
+		}
+	}
+
+	return i, nil
+}
+
 // filterResp filters Response r based on the filter f. Returns bool for
 // whether to keep the response or not or an error.
 func filterResp(f filter, r *Response) (bool, error) {
@@ -368,7 +385,7 @@ func filterResp(f filter, r *Response) (bool, error) {
 		return true, nil
 	}
 
-	columnI, err := findColumn(r.Header, f.Col)
+	columnI, err := findRespColumn(r, f.Col)
 	if err != nil {
 		return false, err
 	}
@@ -439,7 +456,7 @@ outer:
 
 			tabular := make([][]string, len(r.Tabular))
 			for i, col := range columns {
-				foundJ, err := findColumn(r.Header, col)
+				foundJ, err := findRespColumn(r, col)
 
 				if err != nil {
 					resp := &Response{
