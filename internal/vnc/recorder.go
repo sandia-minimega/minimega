@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"sync"
 	"time"
@@ -52,6 +53,8 @@ type fbRecorder struct {
 	readDone chan struct{} // closed when the reader goroutine ends
 	readErr  error         // error that the reader gives, valid after readDone
 
+	stopping bool // a stop has the recording, guarded by Recorder.mu
+
 	stopOnce sync.Once
 	stopErr  error
 }
@@ -66,8 +69,14 @@ func NewRecorder() *Recorder {
 }
 
 // newRecorder creates filename for a recording of c. It closes c if that
-// fails.
-func newRecorder(c *Conn, filename string) (*recorder, error) {
+// fails, or if a recording that stops still writes to filename. LOCK: Assumes
+// r.mu is held.
+func (r *Recorder) newRecorder(c *Conn, filename string) (*recorder, error) {
+	if id, ok := r.stoppingFile(filename); ok {
+		c.Close()
+		return nil, fmt.Errorf("the fb recording of %v still writes to %v", id, filename)
+	}
+
 	f, err := os.Create(filename)
 	if err != nil {
 		c.Close()
@@ -79,6 +88,27 @@ func newRecorder(c *Conn, filename string) (*recorder, error) {
 		file:  f,
 		start: time.Now(),
 	}, nil
+}
+
+// stoppingFile returns the id of the fb recording that stops and still has
+// filename open. LOCK: Assumes r.mu is held.
+func (r *Recorder) stoppingFile(filename string) (string, bool) {
+	info, err := os.Stat(filename)
+	if err != nil {
+		return "", false
+	}
+
+	for id, fb := range r.fb {
+		if !fb.stopping {
+			continue
+		}
+		// Stat fails after the reader closes the file
+		if open, err := fb.file.Stat(); err == nil && os.SameFile(info, open) {
+			return id, true
+		}
+	}
+
+	return "", false
 }
 
 // close closes the connection and then the file. It closes both, even if
@@ -105,7 +135,7 @@ func (r *Recorder) RecordKB(id, rhost, filename string) error {
 	running := func() bool { return r.kb[id] != nil }
 
 	return r.record("kb", id, rhost, r.kbStarting, running, func(c *Conn) error {
-		rc, err := newRecorder(c, filename)
+		rc, err := r.newRecorder(c, filename)
 		if err != nil {
 			return err
 		}
@@ -123,7 +153,7 @@ func (r *Recorder) RecordFB(id, rhost, filename string) error {
 	running := func() bool { return r.fb[id] != nil }
 
 	return r.record("fb", id, rhost, r.fbStarting, running, func(c *Conn) error {
-		rc, err := newRecorder(c, filename)
+		rc, err := r.newRecorder(c, filename)
 		if err != nil {
 			return err
 		}
@@ -193,18 +223,19 @@ func (r *Recorder) Route(id string, msg ClientMessage) {
 // start.
 func (r *Recorder) StopKB(id string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	cancelled := cancelStart(r.kbStarting, id)
 	kb, ok := r.kb[id]
-	if !ok {
-		if cancelStart(r.kbStarting, id) {
-			return nil
-		}
-		return fmt.Errorf("kb recording %v not found", id)
+	delete(r.kb, id)
+	r.mu.Unlock()
+
+	if ok {
+		return kb.Stop()
+	}
+	if cancelled {
+		return nil
 	}
 
-	delete(r.kb, id)
-	return kb.Stop()
+	return fmt.Errorf("kb recording %v not found", id)
 }
 
 // StopFB stops the fb recording of id. It always removes the recording, and
@@ -212,41 +243,64 @@ func (r *Recorder) StopKB(id string) error {
 // start.
 func (r *Recorder) StopFB(id string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	cancelled := cancelStart(r.fbStarting, id)
 	fb, ok := r.fb[id]
-	if !ok {
-		if cancelStart(r.fbStarting, id) {
-			return nil
-		}
-		return fmt.Errorf("fb recording %v not found", id)
+	if ok {
+		fb.stopping = true
+	}
+	r.mu.Unlock()
+
+	if ok {
+		return r.finishFB(id, fb)
+	}
+	if cancelled {
+		return nil
 	}
 
-	delete(r.fb, id)
-	return fb.Stop()
+	return fmt.Errorf("fb recording %v not found", id)
+}
+
+// finishFB stops fb, and then removes it. It waits for the last writes to the
+// file without r.mu, so that a slow file does not block the other calls. Until
+// then fb stays in r.fb, so that each other stop also waits. LOCK: Assumes
+// r.mu is not held.
+func (r *Recorder) finishFB(id string, fb *fbRecorder) error {
+	err := fb.Stop()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.fb[id] == fb {
+		delete(r.fb, id)
+	}
+
+	return err
 }
 
 // StopVM stops the kb and fb recordings of id, if there are any. Use it when
 // the VM is killed or flushed.
 func (r *Recorder) StopVM(id string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	cancelStart(r.kbStarting, id)
 	cancelStart(r.fbStarting, id)
+	kb, okKB := r.kb[id]
+	delete(r.kb, id)
+	fb, okFB := r.fb[id]
+	if okFB {
+		fb.stopping = true
+	}
+	r.mu.Unlock()
 
 	var errs []error
 
-	if kb, ok := r.kb[id]; ok {
+	if okKB {
 		log.Debug("stopping kb recording for %v", id)
-		delete(r.kb, id)
 		errs = append(errs, kb.Stop())
 	}
 
-	if fb, ok := r.fb[id]; ok {
+	if okFB {
 		log.Debug("stopping fb recording for %v", id)
-		delete(r.fb, id)
-		errs = append(errs, fb.Stop())
+		errs = append(errs, r.finishFB(id, fb))
 	}
 
 	return errors.Join(errs...)
@@ -255,28 +309,29 @@ func (r *Recorder) StopVM(id string) error {
 // Clear stops all recordings
 func (r *Recorder) Clear() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	for id := range r.kbStarting {
 		cancelStart(r.kbStarting, id)
 	}
-
 	for id := range r.fbStarting {
 		cancelStart(r.fbStarting, id)
 	}
+	kbs, fbs := r.kb, maps.Clone(r.fb)
+	r.kb = make(map[string]*kbRecorder)
+	for _, fb := range fbs {
+		fb.stopping = true
+	}
+	r.mu.Unlock()
 
-	for k, kb := range r.kb {
+	for k, kb := range kbs {
 		log.Debug("stopping kb recording for %v", k)
-		delete(r.kb, k)
 		if err := kb.Stop(); err != nil {
 			log.Error("%v", err)
 		}
 	}
 
-	for k, fb := range r.fb {
+	for k, fb := range fbs {
 		log.Debug("stopping fb recording for %v", k)
-		delete(r.fb, k)
-		if err := fb.Stop(); err != nil {
+		if err := r.finishFB(k, fb); err != nil {
 			log.Error("%v", err)
 		}
 	}
