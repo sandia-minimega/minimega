@@ -11,6 +11,7 @@ package vmconfig
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +64,21 @@ func ReadConfig(path string, constraints ...string) (c Config, err error) {
 	return
 }
 
+// errReader reads from r and keeps the first error that is not io.EOF.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF && e.err == nil {
+		e.err = err
+	}
+
+	return n, err
+}
+
 // reentrant read routine. Will be called recursively if a 'parents' key exists in the config file
 func read(path, prev string, c *Config) error {
 	f, err := os.Open(path)
@@ -85,8 +101,11 @@ func read(path, prev string, c *Config) error {
 	}
 	defer f.Close()
 
+	// the scanner only prints a read error
+	r := &errReader{r: f}
+
 	var s scanner.Scanner
-	s.Init(f)
+	s.Init(r)
 	s.Filename = path
 	s.Mode ^= scanner.SkipComments // don't skip comments
 
@@ -161,5 +180,5 @@ func read(path, prev string, c *Config) error {
 			return fmt.Errorf("invalid key %s", k)
 		}
 	}
-	return nil
+	return r.err
 }

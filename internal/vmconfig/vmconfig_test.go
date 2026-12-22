@@ -9,8 +9,27 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+// writeConfigs writes files, by their path below it, to a new folder.
+func writeConfigs(t *testing.T, files map[string]string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return dir
+}
 
 func create_config(input string) (string, error) {
 	f, err := ioutil.TempFile("", "vmconfig_test_")
@@ -246,5 +265,32 @@ func TestReadConfigUnreadable(t *testing.T) {
 	}
 	if _, err := ReadConfig(p); err == nil {
 		t.Fatal("expected error for unreadable config file, got nil")
+	}
+}
+
+// Bug: a config that opens but cannot be read, such as a folder, gave an empty
+// config and no error.
+func TestReadConfigReadError(t *testing.T) {
+	dir := writeConfigs(t, map[string]string{
+		"head.conf":     `parents = "folder"`,
+		"folder/a.conf": `packages = "a"`,
+	})
+	folder := filepath.Join(dir, "folder")
+
+	tests := []struct {
+		name string
+		path string
+	}{
+		{"head config", folder},
+		{"parent", filepath.Join(dir, "head.conf")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ReadConfig(tt.path)
+			if err == nil || !strings.Contains(err.Error(), folder) {
+				t.Errorf("got error %v, want one that contains %q", err, folder)
+			}
+		})
 	}
 }
