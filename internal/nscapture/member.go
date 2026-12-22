@@ -89,12 +89,13 @@ type Stream struct {
 	portByMAC               map[string]uint32
 	portsChanged            bool
 
-	closed   bool
-	closeErr string
-	unknown  bool
-	done     chan struct{}
-	drained  chan struct{} // closed when Close stops waiting for the sender
-	drainErr error
+	closed    bool
+	closeErr  string
+	unknown   bool
+	finalSent bool
+	done      chan struct{}
+	drained   chan struct{} // closed when Close stops waiting for the sender
+	drainErr  error
 
 	// OnUnknown runs when the head does not know the capture.
 	OnUnknown func()
@@ -260,8 +261,9 @@ func (s *Stream) Flush() error {
 }
 
 // Close sends the final batch and waits until the queue is sent, at most
-// DrainLimit. It returns an error when the queue is not sent by then. Later
-// calls wait for the first one and return the same error.
+// DrainLimit. It returns an error when the queue is not sent by then, or when
+// the head does not know the capture before that. Later calls wait for the
+// first one and return the same error.
 func (s *Stream) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -277,6 +279,11 @@ func (s *Stream) Close() error {
 
 	select {
 	case <-s.done:
+		s.mu.Lock()
+		if s.unknown && !s.finalSent {
+			s.drainErr = fmt.Errorf("stream %v did not send all its batches: %v does not know the capture", s.cfg.Bridge, s.cfg.Head)
+		}
+		s.mu.Unlock()
 	case <-time.After(drainLimit):
 		s.drainErr = fmt.Errorf("stream %v did not send all its batches in %v", s.cfg.Bridge, drainLimit)
 		log.Warn("capture %v: %v", s.cfg.ID, s.drainErr)
@@ -481,15 +488,19 @@ func (s *Stream) sendLoop() {
 			return
 		}
 
-		if !s.send(b) {
-			s.mu.Lock()
+		sent := s.send(b)
+
+		s.mu.Lock()
+		if sent {
+			s.finalSent = b.Final
+		} else {
 			s.sendDrops += uint64(b.Packets)
 			if b.PortTable != nil {
 				// send the port table again in the next batch
 				s.portsChanged = true
 			}
-			s.mu.Unlock()
 		}
+		s.mu.Unlock()
 	}
 }
 

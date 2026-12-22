@@ -295,6 +295,11 @@ func TestNSCaptureInProcess(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("member did not stop on OpStop")
 	}
+	for br, s := range m.streams {
+		if err := s.stream.Close(); err != nil {
+			t.Errorf("stream of %v after a normal stop: %v", br, err)
+		}
+	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {

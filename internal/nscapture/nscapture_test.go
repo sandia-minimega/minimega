@@ -691,6 +691,7 @@ type fakeSender struct {
 	batches []Batch
 	fail    bool
 	calls   int
+	onFinal func() // if set, called in the send of a final batch
 }
 
 func (f *fakeSender) Send(host string, body interface{}) error {
@@ -701,7 +702,11 @@ func (f *fakeSender) Send(host string, body interface{}) error {
 	if f.fail {
 		return errors.New("no route")
 	}
-	f.batches = append(f.batches, body.(Batch))
+	b := body.(Batch)
+	f.batches = append(f.batches, b)
+	if b.Final && f.onFinal != nil {
+		f.onFinal()
+	}
 	return nil
 }
 
@@ -943,6 +948,85 @@ func TestStreamUnknownEndsRetry(t *testing.T) {
 		t.Errorf("send drops %v, want 1", drops)
 	}
 	s.Close()
+}
+
+// TestStreamCloseUnknown checks that Close returns an error when the head does
+// not know the capture before the stream sent all its batches, and only then.
+func TestStreamCloseUnknown(t *testing.T) {
+	const want = "stream br did not send all its batches: head does not know the capture"
+
+	unknown := Control{Op: OpAck, Unknown: true}
+
+	for name, tc := range map[string]struct {
+		fail     bool // the sender fails
+		flush    bool // the stream sends a batch that is not final before run
+		ackFinal bool // the ack arrives during the send of the final batch
+		run      func(s *Stream, sending func()) error
+		want     string
+	}{
+		"before the close": {false, false, false, func(s *Stream, _ func()) error {
+			s.Ack(unknown)
+			return s.Close()
+		}, want},
+		"after a batch": {false, true, false, func(s *Stream, _ func()) error {
+			s.Ack(unknown)
+			return s.Close()
+		}, want},
+		"during a send": {true, false, false, func(s *Stream, sending func()) error {
+			res := make(chan error, 1)
+			go func() { res <- s.Close() }()
+			sending()
+			s.Ack(unknown)
+			return <-res
+		}, want},
+		"during the final send": {false, false, true, func(s *Stream, _ func()) error {
+			return s.Close()
+		}, ""},
+		"after the final batch": {false, false, false, func(s *Stream, _ func()) error {
+			err := s.Close()
+			s.Ack(unknown)
+			return err
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			sender := &fakeSender{fail: tc.fail}
+			s := NewStream(StreamConfig{Head: "head", Host: "c1", Bridge: "br", Token: 7}, sender, clock)
+			if tc.ackFinal {
+				sender.onFinal = func() { s.Ack(unknown) }
+			}
+			if err := s.WriteRecord(0, rec(clock.Now(), make([]byte, 60)), pcapfile.RecordOptions{}); err != nil {
+				t.Fatal(err)
+			}
+
+			sending := func() {
+				polltest.Until(t, "a send", func() bool {
+					sender.mu.Lock()
+					defer sender.mu.Unlock()
+					return sender.calls > 0
+				})
+			}
+			if tc.flush {
+				clock.Advance(BatchAge)
+				s.Flush()
+				sending()
+			}
+
+			err := tc.run(s, sending)
+			for i, err := range []error{err, s.Close()} {
+				if got := errString(err); got != tc.want {
+					t.Errorf("Close() %d = %q, want %q", i+1, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // TestStreamSharedMAC checks that the packets of a MAC that two ports have
