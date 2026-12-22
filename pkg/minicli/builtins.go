@@ -154,7 +154,11 @@ If the column value is a list or an object (i.e. "[...]", "{...}"), then
 Substring matching can be specified explicitly:
 
 	.filter state~run vm info
-	.filter state!~run vm info`,
+	.filter state!~run vm info
+
+The first operator ends the column name, so the value can contain "=" and "~":
+
+	.filter filter~os=linux cc commands`,
 		Patterns: []string{
 			".filter <filter> (command)",
 		},
@@ -302,28 +306,24 @@ func hasPrefixSuffix(s, prefix, suffix string) bool {
 	return strings.HasPrefix(s, prefix) && strings.HasSuffix(s, suffix)
 }
 
+// parseFilter splits s at its first operator: =, !=, ~, or !~.
 func parseFilter(s string) (filter, error) {
-	filters := []struct {
-		Sep    string
-		Filter filter
-	}{
-		// Important that negate versions come first for proper Split
-		{"!~", filter{Fuzzy: true, Negate: true}},
-		{"~", filter{Fuzzy: true}},
-		{"!=", filter{Negate: true}},
-		{"=", filter{}},
+	i := strings.IndexAny(s, "=~")
+	if i < 0 {
+		return filter{}, errors.New("invalid filter, see help")
 	}
 
-	for _, f := range filters {
-		parts := strings.Split(s, f.Sep)
-		if len(parts) == 2 {
-			f.Filter.Col = strings.ToLower(parts[0])
-			f.Filter.Val = strings.ToLower(parts[1])
-			return f.Filter, nil
-		}
+	col, negate := strings.CutSuffix(s[:i], "!")
+	if col == "" {
+		return filter{}, errors.New("invalid filter, see help")
 	}
 
-	return filter{}, errors.New("invalid filter, see help")
+	return filter{
+		Col:    strings.ToLower(col),
+		Val:    strings.ToLower(s[i+1:]),
+		Negate: negate,
+		Fuzzy:  s[i] == '~',
+	}, nil
 }
 
 func findColumn(headers []string, column string) (int, error) {

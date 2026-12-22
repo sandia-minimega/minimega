@@ -87,9 +87,14 @@ func tabTable(rows ...string) string {
 }
 
 func TestFilter(t *testing.T) {
-	isolate(t, responseHandlers()...)
+	isolate(t, append(responseHandlers(), canned("one", func() []Responses {
+		return []Responses{{{Host: "h1", Header: []string{"tag"}, Tabular: [][]string{{"a=b"}, {"a~b"}, {"a!=b"}, {"x"}}}}}
+	}))...)
 
 	invalid := []batch{{1, "", "Error (local): invalid filter, see help"}}
+	one := func(tags ...string) []batch {
+		return []batch{{1, "host | tag\nh1   | " + strings.Join(tags, "\nh1   | "), ""}}
+	}
 
 	for _, tc := range []struct {
 		line string
@@ -115,7 +120,19 @@ func TestFilter(t *testing.T) {
 		{".filter ho=h1 tab", []batch{{1, "", "Error (local): no such column `ho`"}}},
 		{".filter n=a tab", []batch{{1, "", "Error (local): ambiguous column `n`"}}},
 		{".filter id tab", invalid},
-		{".filter a=b=c tab", invalid},
+		{".filter =a one", invalid},
+		{".filter !=a one", invalid},
+		{".filter ~a one", invalid},
+		{".filter !~a one", invalid},
+		{".filter tag=a=b one", one("a=b")},
+		{".filter tag=a~b one", one("a~b")},
+		{".filter tag=a!=b one", one("a!=b")},
+		{".filter tag~=b one", one("a!=b", "a=b")},
+		{".filter tag~a~ one", one("a~b")},
+		{".filter tag!=a=b one", one("a!=b", "a~b", "x")},
+		{".filter tag!~a!= one", one("a=b", "a~b", "x")},
+		{".filter tag= one", []batch{{1, "", ""}}},
+		{".filter a=b=c one", []batch{{1, "", "Error (local): no such column `a`"}}},
 	} {
 		t.Run(tc.line, func(t *testing.T) {
 			if diff := cmp.Diff(tc.want, runBatches(t, tc.line)); diff != "" {
@@ -498,7 +515,7 @@ func TestNoLockWhileSending(t *testing.T) {
 }
 
 func FuzzParseFilter(f *testing.F) {
-	for _, s := range []string{"state=running", "state!=running", "State~Run", "state!~run", "a=b=c", "", "=", "a=b~c", "é=É"} {
+	for _, s := range []string{"state=running", "state!=running", "State~Run", "state!~run", "a=b=c", "", "=", "a=b~c", "a~b!=c", "!=a", "é=É"} {
 		f.Add(s, "[x running]")
 	}
 
@@ -522,6 +539,10 @@ func FuzzParseFilter(f *testing.F) {
 
 		inverse := flt
 		inverse.Negate = !flt.Negate
+
+		if flt.Col == "" || strings.ContainsAny(flt.Col, "=~") {
+			t.Fatalf("parseFilter(%q) has the column %q", s, flt.Col)
+		}
 
 		if flt.Match(cell) == inverse.Match(cell) {
 			t.Fatalf("%+v and its inverse agree on %q", flt, cell)
