@@ -1805,6 +1805,46 @@ func TestStreamDrops(t *testing.T) {
 	}
 }
 
+// TestStreamFinalStats checks that the kernel drops after the last SetDrops
+// are in the final batch, the status and the file, also when an older count
+// arrives after the final counters.
+func TestStreamFinalStats(t *testing.T) {
+	clock := newFakeClock()
+	sender := &fakeSender{}
+	s := NewStream(StreamConfig{Head: "head", Host: "c1", Bridge: "br", Token: 7}, sender, clock)
+
+	s.SetDrops(5, 0, 0)
+	if err := s.WriteRecord(0, rec(clock.Now(), make([]byte, 60)), pcapfile.RecordOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteStats(0, pcapfile.Stats{Received: 10, IfDrop: 9, Delivered: 1}, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.SetDrops(6, 0, 0)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got := sender.get()
+	if len(got) != 1 || !got[0].Final || got[0].KernelDrops != 9 {
+		t.Fatalf("batches %+v, want a final batch with 9 kernel drops", got)
+	}
+
+	ng, _ := newWriter(t, pcapfile.FormatPcapng)
+	w := &statsWriter{Writer: ng}
+	m := NewMerger(MergerConfig{Namespace: "exp", Token: 7, SnapLen: 1600}, w, clock)
+	m.Add(&got[0])
+	if err := m.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, sum := m.Status(); sum.KDrops != 9 {
+		t.Errorf("status %+v, want KDrops 9", sum)
+	}
+	if len(w.stats) != 1 || w.stats[0].IfDrop != 9 {
+		t.Errorf("statistics of the file %+v, want IfDrop 9", w.stats)
+	}
+}
+
 // TestDefaultClock checks that a stream and a merger with no clock use the
 // system clock.
 func TestDefaultClock(t *testing.T) {
