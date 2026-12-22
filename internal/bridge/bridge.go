@@ -256,7 +256,10 @@ func (b *Bridge) finishDestroy() error {
 		// del-br removed every port and the netflow of the bridge
 		clear(b.trunks)
 		clear(b.tunnels)
-		b.nf = nil
+		if b.nf != nil {
+			b.nf.Stop()
+			b.nf = nil
+		}
 
 		for _, tap := range b.taps {
 			tap.portReaped = true

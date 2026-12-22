@@ -6,8 +6,16 @@ package bridge
 
 import (
 	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/gonetflow"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 
 	"go.uber.org/goleak"
 )
@@ -25,6 +33,79 @@ func TestNewNetflowFailure(t *testing.T) {
 	}
 	if _, err := b.GetNetflow(); !errors.Is(err, ErrNoNetflow) {
 		t.Errorf("GetNetflow after a failed NewNetflow: %v, want %v", err, ErrNoNetflow)
+	}
+
+	goleak.VerifyNone(t, opt)
+}
+
+// A failed destroyNetflow stopped the reader but kept the netflow object, so a
+// later capture recorded nothing.
+func TestDestroyNetflowFailure(t *testing.T) {
+	var fail bool
+	failOVS(t, &fail, "ovs down")
+
+	b := newTestBridge(&fakeReaper{})
+	if _, err := b.NewNetflow(10); err != nil {
+		t.Fatal(err)
+	}
+
+	fail = true
+	if err := b.DestroyNetflow(); err == nil || !strings.Contains(err.Error(), "ovs down") {
+		t.Errorf("DestroyNetflow: %v, want the error of ovs-vsctl", err)
+	}
+
+	nf, err := b.GetNetflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "nf")
+	if err := nf.NewFileWriter(path, gonetflow.RAW, false); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", nf.GetPort()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// one version 5 packet with one record
+	packet := make([]byte, 72)
+	packet[1], packet[3] = 5, 1
+	polltest.UntilWithin(t, "the netflow file has data", 5*time.Second, func() bool {
+		conn.Write(packet)
+		fi, err := os.Stat(path)
+		return err == nil && fi.Size() > 0
+	})
+
+	fail = false
+	if err := b.DestroyNetflow(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.GetNetflow(); !errors.Is(err, ErrNoNetflow) {
+		t.Errorf("GetNetflow after DestroyNetflow: %v, want %v", err, ErrNoNetflow)
+	}
+}
+
+// del-br removes the netflow of Open vSwitch, so destroy must stop its reader.
+func TestDestroyStopsNetflow(t *testing.T) {
+	var fail bool
+	failOVS(t, &fail, "ovs down")
+
+	opt := goleak.IgnoreCurrent()
+	r := &fakeReaper{}
+	b := newTestBridge(r)
+	b.preExist = false
+	if _, err := b.NewNetflow(10); err != nil {
+		t.Fatal(err)
+	}
+
+	fail = true
+	if err := bridgesWith(b).DestroyBridge(b.Name); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.bridges) != 1 {
+		t.Errorf("delBridge calls: %v, want one", r.bridges)
 	}
 
 	goleak.VerifyNone(t, opt)

@@ -82,8 +82,6 @@ func (b *Bridge) destroyNetflow() error {
 		return ErrNoNetflow
 	}
 
-	b.nf.Stop()
-
 	// disconnect openvswitch from netflow object
 	args := []string{
 		"clear",
@@ -96,6 +94,7 @@ func (b *Bridge) destroyNetflow() error {
 		return fmt.Errorf("destroy netflow failed: %v", err)
 	}
 
+	b.nf.Stop()
 	b.nf = nil
 
 	return nil
