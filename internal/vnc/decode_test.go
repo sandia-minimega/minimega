@@ -5,6 +5,8 @@
 package vnc
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -210,5 +212,53 @@ func TestDecodeServerCutTextLimit(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("read cut text above the limit = %v, want a limit error", err)
+	}
+}
+
+// bytesConn returns a Conn that reads the server stream b, with a desktop of
+// w x h.
+func bytesConn(b []byte, w, h uint16) *Conn {
+	return &Conn{
+		r:  bufio.NewReader(bytes.NewReader(b)),
+		s:  Server{Width: w, Height: h},
+		pf: clientFormat,
+	}
+}
+
+// The decoder allocated each Raw rectangle that fits the desktop, so a server
+// with a large desktop could make it allocate 17 GB.
+func TestDecodeUpdatePixelLimit(t *testing.T) {
+	tests := []struct {
+		name  string
+		limit int
+		rects [][]byte
+		want  string // empty means no error
+	}{
+		{"8K limit", maxUpdatePixels, [][]byte{rect(0, 0, 8192, 8193, RawEncoding)}, "raw rectangle 8192 x 8193 is above the limit of 67108864 pixels"},
+		{"largest QEMU screen", maxUpdatePixels, [][]byte{rect(0, 0, 5120, 2160, RawEncoding)}, "error reading pixel row 0"},
+		{"at the limit", 12, [][]byte{rawRect(0, 0, 3, 4, 0)}, ""},
+		{"sum above the limit", 12, [][]byte{rawRect(0, 0, 2, 4, 0), rawRect(2, 0, 2, 4, 0)}, "raw rectangle 2 x 4 is above the limit of 12 pixels"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			old := maxUpdatePixels
+			maxUpdatePixels = tt.limit
+			t.Cleanup(func() { maxUpdatePixels = old })
+
+			msg, err := bytesConn(fbUpdate(tt.rects...), 0xffff, 0xffff).ReadMessage()
+			if tt.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Fatalf("ReadMessage error = %v, want %q", err, tt.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u, ok := msg.(*FramebufferUpdate); !ok || len(u.Rectangles) != len(tt.rects) {
+				t.Fatalf("message = %#v, want %d rectangles", msg, len(tt.rects))
+			}
+		})
 	}
 }

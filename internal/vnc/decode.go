@@ -15,6 +15,10 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// maxUpdatePixels is the most pixels that the Raw rectangles of one update
+// can have. It allows an 8K screen. Tests change it.
+var maxUpdatePixels = 8192 * 8192
+
 // ReadMessage reads the next server-to-client message
 func (c *Conn) ReadMessage() (any, error) {
 	var msgType uint8
@@ -39,10 +43,14 @@ func (c *Conn) ReadMessage() (any, error) {
 		log.Debugln("number of rectangles:", msg.NumRectangles)
 
 		// Read all the rectangles
+		left := maxUpdatePixels
 		for len(msg.Rectangles) < int(msg.NumRectangles) {
-			rect, err := c.readRectangle()
+			rect, err := c.readRectangle(left)
 			if err != nil {
 				return nil, err
+			}
+			if rect.RGBA != nil {
+				left -= int(rect.Width) * int(rect.Height)
 			}
 
 			msg.Rectangles = append(msg.Rectangles, rect)
@@ -106,7 +114,9 @@ func (c *Conn) ReadMessage() (any, error) {
 	return nil, fmt.Errorf("unhandled message type: %v", msgType)
 }
 
-func (c *Conn) readRectangle() (*Rectangle, error) {
+// readRectangle reads one rectangle. A Raw rectangle can have at most limit
+// pixels.
+func (c *Conn) readRectangle(limit int) (*Rectangle, error) {
 	r := &Rectangle{}
 
 	if err := binary.Read(c, binary.BigEndian, &r.X); err != nil {
@@ -130,6 +140,9 @@ func (c *Conn) readRectangle() (*Rectangle, error) {
 	case RawEncoding:
 		if w, h := c.size(); int(r.X)+int(r.Width) > int(w) || int(r.Y)+int(r.Height) > int(h) {
 			return nil, fmt.Errorf("raw rectangle %d x %d at (%d, %d) is outside the %d x %d desktop", r.Width, r.Height, r.X, r.Y, w, h)
+		}
+		if int(r.Width)*int(r.Height) > limit {
+			return nil, fmt.Errorf("raw rectangle %d x %d is above the limit of %d pixels for one update", r.Width, r.Height, maxUpdatePixels)
 		}
 
 		r.RGBA = image.NewRGBA(image.Rect(int(r.X), int(r.Y), int(r.X)+int(r.Width), int(r.Y)+int(r.Height)))
