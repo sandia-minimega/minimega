@@ -82,5 +82,11 @@ func meshageExec(mCmd meshageCommand) meshageResponse {
 		log.Error("unsure how to process multiple responses!!")
 	}
 
-	return meshageResponse{Response: *resps[0][0], TID: mCmd.TID}
+	resp := *resps[0][0]
+	if resp.Host == "" {
+		// A failed preprocessor gives no host, and the source matches responses by host
+		resp.Host = hostname
+	}
+
+	return meshageResponse{Response: resp, TID: mCmd.TID}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -42,5 +43,20 @@ func TestMeshageExecNoResponse(t *testing.T) {
 				t.Errorf("got TID %d, host %q, and error %q, want 42, %q, and %q", resp.TID, resp.Host, resp.Error, hostname, tc.want)
 			}
 		})
+	}
+}
+
+// The response of a failed preprocessor had no host, so the source of the command did not find it.
+func TestMeshageExecPreprocessError(t *testing.T) {
+	setTestHostname()
+
+	orig := minicli.Preprocessor
+	t.Cleanup(func() { minicli.Preprocessor = orig })
+
+	minicli.Preprocessor = func(*minicli.Command) error { return errors.New("no such file") }
+
+	resp := meshageExec(meshageCommand{Command: minicli.Command{Original: "echo x", Preprocess: true}, TID: 42})
+	if resp.TID != 42 || resp.Host != hostname || resp.Error != "no such file" {
+		t.Errorf("got TID %d, host %q, and error %q, want 42, %q, and %q", resp.TID, resp.Host, resp.Error, hostname, "no such file")
 	}
 }
