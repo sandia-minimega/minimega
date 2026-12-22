@@ -60,6 +60,15 @@ func (c *chans) remove(ID int) {
 	}
 }
 
+// has returns true if ID is registered.
+func (c *chans) has(ID int) bool {
+	c.Lock()
+	defer c.Unlock()
+
+	_, ok := c.chans[ID]
+	return ok
+}
+
 // send routes m to ID's channel, giving up if ID is removed while the
 // channel is full. Returns false if ID is not registered.
 func (c *chans) send(ID int, m *tunnelMessage) bool {
@@ -149,6 +158,9 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 
 	if t.dialed && !t.reverseRequested(host, port) {
 		err = fmt.Errorf("no reverse tunnel to %v:%v", host, port)
+	} else if t.chans.has(TID) {
+		// chans.add stops the process when the TID is in use
+		err = fmt.Errorf("TID %v is in use", TID)
 	} else {
 		conn, err = net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
 	}

@@ -314,3 +314,32 @@ func TestRemoteCannotRequestForward(t *testing.T) {
 		t.Fatalf("local end listens on port %v for the remote end", source)
 	}
 }
+
+// A second CONNECT with a TID that is in use must not stop the process.
+func TestRemoteConnectWithTIDInUse(t *testing.T) {
+	tun, r := dialRemote(t)
+
+	port, conns := listen(t)
+
+	r.reverse(tun, freePort(t), "127.0.0.1", port)
+
+	r.send(message{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: port})
+
+	select {
+	case <-conns:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no connection for the first CONNECT")
+	}
+
+	r.send(message{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: port})
+
+	if m := r.recv(); m.Type != CLOSED || m.TID != 1 || m.Error == "" {
+		t.Fatalf("answer to the second CONNECT = %+v, want CLOSED with an error", m)
+	}
+
+	select {
+	case <-conns:
+		t.Fatal("local end connected for the second CONNECT")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
