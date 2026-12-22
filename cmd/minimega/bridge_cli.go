@@ -427,6 +427,8 @@ func cliBridge(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			bonds = append(bonds, fmt.Sprintf("%s (%s)", k, strings.Join(v, " ")))
 		}
 
+		sort.Strings(bonds)
+
 		row := []string{
 			info.Name,
 			strconv.FormatBool(info.PreExist),

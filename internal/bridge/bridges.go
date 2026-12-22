@@ -320,6 +320,7 @@ func (b Bridges) Info() []BridgeInfo {
 			for i := range v {
 				ifaces = append(ifaces, i)
 			}
+			sort.Strings(ifaces)
 
 			info.Bonds[k] = ifaces
 		}

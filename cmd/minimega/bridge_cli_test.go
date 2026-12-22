@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,5 +77,57 @@ func TestTapCreateIPFailureIsReported(t *testing.T) {
 	}
 	if ns.Taps["mmtap0"] {
 		t.Error("failed tap recorded in namespace")
+	}
+}
+
+// The bonds of a bridge were in a different order in each call.
+func TestBridgeBondsSorted(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl")
+
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	const name = "mmbonds_br"
+	t.Cleanup(func() {
+		if _, ok := bridges.Lookup(name); !ok {
+			return
+		}
+		if err := bridges.DestroyBridge(name); err != nil {
+			t.Errorf("destroy %v: %v", name, err)
+		}
+	})
+
+	br, err := bridges.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var bonds []string
+	for i := range 9 {
+		bond := fmt.Sprintf("mega_bond%d", i)
+		if err := br.RecoverBond(bond, map[string]int{}); err != nil {
+			t.Fatal(err)
+		}
+		bonds = append(bonds, bond+" ()")
+	}
+	want := fmt.Sprintf("%v", bonds)
+
+	c := &minicli.Command{StringArgs: map[string]string{"bridge": name}}
+	for range 10 {
+		resp := &minicli.Response{}
+		if err := cliBridge(&Namespace{Name: "ns"}, c, resp); err != nil {
+			t.Fatal(err)
+		}
+
+		var got string
+		for _, row := range resp.Tabular {
+			if row[0] == name {
+				got = row[5]
+			}
+		}
+		if got != want {
+			t.Fatalf("bonds of %v: %v, want %v", name, got, want)
+		}
 	}
 }
