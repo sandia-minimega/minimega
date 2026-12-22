@@ -77,17 +77,39 @@ func (b *Bridge) createCaptureTap(tap string, tags MirrorTags, mirror func(port 
 // removeCaptureTap removes a capture tap and its mirror after a failed start.
 // Assumes bridgeLock is held.
 func (b *Bridge) removeCaptureTap(tap string) {
-	if b.mirrors[tap] {
-		if err := b.destroyMirror(tap); err != nil {
-			log.Error("unable to remove mirror of %v: %v", tap, err)
-		}
-	}
+	b.dropMirror(tap)
 
 	if err := b.destroyTap(tap); err != nil {
 		log.Error("zombie tap -- %v %v", tap, err)
 	}
 
 	b.reapTaps()
+}
+
+// dropMirror removes the mirror of tap, if it has one. When Open vSwitch does
+// not remove it, reapTaps calls dropMirror again. Assumes bridgeLock is held.
+func (b *Bridge) dropMirror(tap string) error {
+	if b.mirrors[tap] {
+		err := b.destroyMirror(tap)
+		if err != nil && !strings.Contains(err.Error(), "no row") {
+			if !b.leftMirrors[tap] {
+				log.Error("unable to remove mirror of %v: %v", tap, err)
+			}
+			if b.leftMirrors == nil {
+				b.leftMirrors = map[string]bool{}
+			}
+			b.leftMirrors[tap] = true
+			return err
+		}
+
+		// the mirror row can be gone already
+		b.forgetEdgeMirror(tap)
+		delete(b.mirrors, tap)
+	}
+
+	delete(b.leftMirrors, tap)
+
+	return nil
 }
 
 // startCapture opens tap, creates the file and starts the engine. mirror is
@@ -157,11 +179,7 @@ func (b *Bridge) release(c *capture) {
 
 	c.released = true
 
-	if b.mirrors[c.tap] {
-		if err := b.destroyMirror(c.tap); err != nil {
-			log.Error("stop capture %v %v: %v", c.tap, c.id, err)
-		}
-	}
+	b.dropMirror(c.tap)
 
 	if _, ok := b.taps[c.tap]; ok {
 		if err := b.destroyTap(c.tap); err != nil {

@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1052,6 +1053,85 @@ func TestCaptureTapSetupFails(t *testing.T) {
 				if !cmds.has(want) {
 					t.Errorf("missing command %q in %q", want, cmds.cmds)
 				}
+			}
+		})
+	}
+}
+
+// Nothing removed the mirror of a capture when ovs-vsctl failed at the stop.
+func TestStopCaptureRetriesMirror(t *testing.T) {
+	const row = "mega_tap42"
+
+	for name, tc := range map[string]struct {
+		text  string // what ovs-vsctl prints when it cannot delete the mirror
+		start bool   // the start of the capture fails, not the stop
+		gone  bool   // the mirror is gone without a retry
+	}{
+		"stop":          {text: "ovs-vsctl: timeout"},
+		"row is gone":   {text: `ovs-vsctl: no row "mirror-mega_tap42" in table Mirror`, gone: true},
+		"start failure": {text: "ovs-vsctl: timeout", start: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useFakeCommands(t)
+			useFakeSources(t, newFakeSource())
+
+			b := edgeBridge()
+			b.tapChan = testTapChan()
+			brs := bridgesWith(b)
+
+			// the reconcile loop runs ovs-vsctl with bridgeLock held
+			setFail := func(fail bool) {
+				bridgeLock.Lock()
+				defer bridgeLock.Unlock()
+
+				ovsExec = func(args []string) (string, error) {
+					if fail && strings.Contains(strings.Join(args, " "), "get mirror") {
+						return tc.text, errors.New("exit status 1")
+					}
+					return "", nil
+				}
+			}
+
+			setFail(tc.start)
+			if tc.start {
+				openCaptureSource = func(string, CaptureConfig) (packetSource, error) {
+					return nil, errors.New("no such device")
+				}
+			}
+
+			id, err := b.Capture(filepath.Join(t.TempDir(), "a.pcap"), CaptureConfig{Namespace: "exp", Ports: PortsEdge})
+			if (err != nil) != tc.start {
+				t.Fatalf("Capture error: %v", err)
+			}
+
+			if !tc.start {
+				setFail(true)
+				if err := b.StopCapture(id); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if gone := !slices.Contains(brs.Info()[0].Mirrors, row); gone != tc.gone {
+				t.Errorf("mirror is gone after the failure: %v, want %v", gone, tc.gone)
+			}
+
+			// a retry that fails keeps the mirror for the next one
+			if err := brs.ReapTaps(); err != nil {
+				t.Fatal(err)
+			}
+
+			setFail(false)
+			if err := brs.ReapTaps(); err != nil {
+				t.Fatal(err)
+			}
+			if got := brs.Info()[0].Mirrors; slices.Contains(got, row) {
+				t.Errorf("mirrors after the retry: %v", got)
+			}
+
+			bridgeLock.Lock()
+			defer bridgeLock.Unlock()
+			if len(b.edgeCaptures) != 0 || len(b.leftMirrors) != 0 {
+				t.Errorf("after the retry: edge captures %v, left mirrors %v", b.edgeCaptures, b.leftMirrors)
 			}
 		})
 	}

@@ -196,10 +196,7 @@ func (b *Bridge) DestroyTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	var mirrorErr error
-	if b.mirrors[tap] {
-		mirrorErr = b.destroyMirror(tap)
-	}
+	mirrorErr := b.dropMirror(tap)
 
 	// always destroy the tap, even if removing the mirror failed
 	if err := b.destroyTap(tap); err != nil {
