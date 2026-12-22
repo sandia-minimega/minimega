@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type filter struct {
@@ -234,8 +235,11 @@ only to the beginning of a command. For example:
 
  .alias vmr=.filter state=running vm info
 
-The alias is interpreted as the text up to the first "=". Running .alias without
-any argument will list the existing aliases.
+The alias is interpreted as the text up to the first "=". The text after it is
+the expansion, and it keeps its quotes and spaces. Quotes around the whole
+expansion are removed. If another command comes before .alias, or if .alias is
+in a file for the read command, the quotes and spaces can change. Running .alias
+without any argument will list the existing aliases.
 
 This alias allows the user to type "vmr" rather than the using a filter to list
 the running VMs.
@@ -623,13 +627,48 @@ func cliWidth(c *Command, out chan<- Responses) {
 	}
 }
 
+// rawExpansion returns the text of an .alias line after the first "=", with its
+// quotes and without a comment. Returns false if the "=" is inside quotes, such
+// as in `.alias "x=echo a"`, because that text has only one of the two quotes.
+// Also returns false if quotes are around the whole text, as in `.alias x="echo a"`,
+// because the text with its quotes is one word and not a command.
+func rawExpansion(line string) (string, bool) {
+	in, err := lexInput(line)
+	if err != nil {
+		return "", false
+	}
+
+	head, expansion, ok := strings.Cut(line[:in.end], "=")
+	if !ok {
+		return "", false
+	}
+
+	if _, err := lexInput(head); err != nil {
+		return "", false
+	}
+
+	expansion = strings.TrimRightFunc(expansion, unicode.IsSpace)
+
+	if strings.IndexAny(strings.TrimSpace(expansion), `"'`) == 0 {
+		if in, err := lexInput(expansion); err == nil && len(in.items) == 1 {
+			return "", false
+		}
+	}
+
+	return expansion, true
+}
+
 func cliAlias(c *Command, out chan<- Responses) {
-	aliasesLock.Lock()
+	alias := strings.Join(c.ListArgs["alias"], " ")
+	name, expansion, ok := strings.Cut(alias, "=")
+
+	if raw, isRaw := rawExpansion(c.Original); isRaw {
+		expansion = raw
+	}
 
 	resp := &Response{Host: hostname}
 
-	alias := strings.Join(c.ListArgs["alias"], " ")
-	parts := strings.SplitN(alias, "=", 2)
+	aliasesLock.Lock()
 
 	if alias == "" {
 		resp.Header = []string{"alias", "expansion"}
@@ -637,10 +676,10 @@ func cliAlias(c *Command, out chan<- Responses) {
 		for k, v := range aliases {
 			resp.Tabular = append(resp.Tabular, []string{k, v})
 		}
-	} else if len(parts) != 2 {
+	} else if !ok {
 		resp.Error = "expected alias of format `alias=expansion`"
 	} else {
-		aliases[parts[0]] = parts[1]
+		aliases[name] = expansion
 	}
 	aliasesLock.Unlock()
 

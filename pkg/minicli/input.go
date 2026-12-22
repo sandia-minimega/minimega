@@ -21,6 +21,9 @@ type inputLexer struct {
 
 	emit bool // force emit, even if content is empty (e.g. "" as input)
 
+	pos int // bytes of the input that s has read
+	end int // offset of the comment, or the length of the input
+
 	prevState stateFn
 }
 
@@ -33,6 +36,7 @@ type inputItems []inputItem
 type Input struct {
 	Original string
 	items    inputItems
+	end      int // offset of the comment in Original, or its length
 
 	// suggested holds the suggestions for each nested command by its number of
 	// items, so that Suggest looks at each part of the input once.
@@ -77,14 +81,19 @@ func needsQuote(s string) bool {
 
 func lexInput(input string) (*Input, error) {
 	s := bufio.NewScanner(strings.NewReader(input))
-	s.Split(bufio.ScanRunes)
-	l := inputLexer{s: s, items: make([]inputItem, 0)}
+	l := inputLexer{s: s, items: make([]inputItem, 0), end: len(input)}
+	s.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		n, token, err := bufio.ScanRunes(data, atEOF)
+		l.pos += n
+
+		return n, token, err
+	})
 
 	if err := l.Run(); err != nil {
 		return nil, err
 	}
 
-	return &Input{Original: input, items: l.items, suggested: map[int][]string{}}, nil
+	return &Input{Original: input, items: l.items, end: l.end, suggested: map[int][]string{}}, nil
 }
 
 func (l *inputLexer) Run() (err error) {
@@ -118,6 +127,7 @@ outer:
 			l.terminal = token
 			return l.lexQuote, nil
 		case CommentLeader:
+			l.end = l.pos - len(CommentLeader)
 			break outer
 		default:
 			// Found the end of a string literal

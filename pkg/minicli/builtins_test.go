@@ -412,11 +412,13 @@ func TestAliasBuiltin(t *testing.T) {
 	list([]string{"x", "tab"}, []string{"y", "a=b"})
 
 	for in, want := range map[string]string{
-		"x":      "tab",
-		"x -a b": "tab -a b",
-		"y x":    "a=b x",
-		"xy":     "xy",
-		"":       "",
+		"x":       "tab",
+		"x -a b":  "tab -a b",
+		"y x":     "a=b x",
+		" \tx b ": "tab b",
+		"xy":      "xy",
+		" xy ":    " xy ",
+		"":        "",
 	} {
 		if got := ExpandAliases(in); got != want {
 			t.Errorf("ExpandAliases(%q) = %q, want %q", in, got, want)
@@ -426,6 +428,67 @@ func TestAliasBuiltin(t *testing.T) {
 	change(".unalias x", "")
 	change(".unalias nosuch", "")
 	list([]string{"y", "a=b"})
+}
+
+// An alias lost the quotes, so its expansion had other arguments than the text of the user.
+func TestAliasKeepsRawText(t *testing.T) {
+	for line, want := range map[string]string{
+		`.alias x=echo "a  b"`:               `echo "a  b"`,
+		`.alias x=echo 'a  b'  c`:            `echo 'a  b'  c`,
+		`.alias x=echo "" \\ a=b`:            `echo "" \\ a=b`,
+		` .al  x=echo "#a" # c "="`:          `echo "#a"`,
+		`.alias x=echo "a  b"#c`:             `echo "a  b"`,
+		"\t.alias x=echo é\u00a0\"\u00a0\" ": "echo é\u00a0\"\u00a0\"",
+		"\t.alias x=echo \xff \"a  b\" # c":  "echo \xff \"a  b\"",
+		`.record false .alias x=echo "a  b"`: `echo "a  b"`,
+		`.alias "x"=echo "a  b"`:             `echo "a  b"`,
+		`.alias x=.filter "note=u v" tab`:    `.filter "note=u v" tab`,
+
+		// one pair of quotes around the whole alias, as in minimega -e .alias "x=echo a"
+		`.alias "x=echo a"`: "echo a",
+		`.alias 'x=echo a'`: "echo a",
+
+		// one pair of quotes around the whole expansion, as in bash
+		`.alias x="echo a"`:               "echo a",
+		`.alias x='echo a' # c`:           "echo a",
+		`.alias x="echo \"a  b\""`:        `echo "a  b"`,
+		`.record false .alias x="echo a"`: "echo a",
+		`.alias x="echo" "a  b"`:          `"echo" "a  b"`,
+		".alias x=echo a\t# note":         "echo a",
+	} {
+		isolate(t, responseHandlers()...)
+
+		if got := runLine(t, line)[0].Error(); got != "" {
+			t.Errorf("%s: %s", line, got)
+		}
+
+		if got := ExpandAliases("x"); got != want {
+			t.Errorf("after %q, x expands to %q, want %q", line, got, want)
+		}
+
+		if diff := cmp.Diff([][]string{{"x", want}}, runLine(t, ".alias")[0][0].Tabular); diff != "" {
+			t.Errorf("the list after %q (-want +got):\n%s", line, diff)
+		}
+	}
+
+	isolate(t, responseHandlers()...)
+	runLine(t, `.alias x=.filter "note=u v" tab`)
+
+	if diff := cmp.Diff([]batch{{2, tabTable(tabRow9), ""}}, runBatches(t, ExpandAliases(" x "))); diff != "" {
+		t.Errorf("batches of the alias (-want +got):\n%s", diff)
+	}
+}
+
+// An alias expands one time, also when its expansion starts with an alias.
+func TestAliasExpandsOnce(t *testing.T) {
+	isolate(t)
+
+	runLine(t, ".alias x=y a")
+	runLine(t, ".alias y=x b")
+
+	if got, want := ExpandAliases("x c"), "y a c"; got != want {
+		t.Errorf("x c expands to %q, want %q", got, want)
+	}
 }
 
 // A row that is shorter than the header made .filter and .columns panic.
@@ -504,6 +567,22 @@ func TestColumnsResolvesEachBatch(t *testing.T) {
 
 	want := []batch{{1, "host | names\nh1   | a", ""}, {1, "host | name\nh2   | b", ""}, {1, "", "Error (local): no such column `na`"}}
 	if diff := cmp.Diff(want, runBatches(t, ".columns na two")); diff != "" {
+		t.Errorf("batches (-want +got):\n%s", diff)
+	}
+}
+
+// Hosts of one batch share a header, so a host without the resolved column is an error.
+func TestColumnsOneBatch(t *testing.T) {
+	isolate(t, canned("mixed", func() []Responses {
+		return []Responses{{
+			{Host: "h0", Response: "ok"},
+			{Host: "h1", Header: []string{"id"}, Tabular: [][]string{{"7"}}},
+			{Host: "h2", Header: []string{"ip"}, Tabular: [][]string{{"8"}}},
+		}}
+	}))
+
+	want := []batch{{1, "", "Error (local): no such column `id`"}}
+	if diff := cmp.Diff(want, runBatches(t, ".columns i mixed")); diff != "" {
 		t.Errorf("batches (-want +got):\n%s", diff)
 	}
 }

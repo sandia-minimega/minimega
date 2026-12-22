@@ -275,10 +275,9 @@ func ExpandAliases(input string) string {
 	defer aliasesLock.Unlock()
 
 	// find the first word in the input
-	i := strings.IndexFunc(input, unicode.IsSpace)
-	car, cdr := input, ""
-	if i > 0 {
-		car, cdr = input[:i], input[i:]
+	car, cdr := strings.TrimSpace(input), ""
+	if i := strings.IndexFunc(car, unicode.IsSpace); i > 0 {
+		car, cdr = car[:i], car[i:]
 	}
 
 	for k, v := range aliases {
