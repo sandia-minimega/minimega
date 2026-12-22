@@ -70,9 +70,15 @@ func TestUpdateQosBadRate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, rate := range []string{"18446744073709551615mbit", "5mb", "5", ""} {
-		if err := b.UpdateQos("vm", QosOption{Rate, rate}); err == nil {
-			t.Errorf("rate %q did not fail", rate)
+	for rate, want := range map[string]string{
+		"18446744073709551615mbit": "rate overflows",
+		"18446744073709551gbit":    "rate overflows",
+		"5mb":                      "invalid rate unit",
+		"5":                        "invalid rate unit",
+		"":                         "invalid rate unit",
+	} {
+		if err := b.UpdateQos("vm", QosOption{Rate, rate}); err == nil || err.Error() != want {
+			t.Errorf("error of rate %q: %v, want %v", rate, err, want)
 		}
 		if got, want := b.GetQos("vm"), []QosOption{{Loss, "5"}}; !reflect.DeepEqual(got, want) {
 			t.Errorf("GetQos after rate %q: %v, want %v", rate, got, want)
@@ -85,9 +91,21 @@ func TestUpdateQosBadRate(t *testing.T) {
 
 func TestParseRate(t *testing.T) {
 	// tc refuses a rate of 0 with its own text
-	for in, want := range map[string]int64{"0mbit": 0, "9kbit": 9000, "190mbit": 190e6, "1gbit": 1e9} {
+	for in, want := range map[string]int64{
+		"0mbit": 0, "9kbit": 9000, "190mbit": 190e6, "1gbit": 1e9,
+		"9223372036gbit": 9223372036e9, "9223372036854775kbit": 9223372036854775e3,
+	} {
 		if got, err := parseRate(in); err != nil || got != want {
 			t.Errorf("parseRate(%q) = %v, %v, want %v", in, got, err, want)
+		}
+	}
+
+	for _, in := range []string{
+		"9223372036854776kbit", "9223372036855mbit", "9223372037gbit",
+		"9223372036854775808kbit", "36893488147419103232kbit",
+	} {
+		if got, err := parseRate(in); err == nil || err.Error() != "rate overflows" {
+			t.Errorf("parseRate(%q) = %v, %v, want an overflow", in, got, err)
 		}
 	}
 }

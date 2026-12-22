@@ -7,6 +7,7 @@ package bridge
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -89,6 +90,8 @@ func (t *Tap) addQos(op QosOption) error {
 	return errors.New("unreachable")
 }
 
+var errRateOverflow = errors.New("rate overflows")
+
 // parseRate returns the rate in bit/s for a rate such as 100kbit, 10mbit, or
 // 1gbit.
 func parseRate(s string) (int64, error) {
@@ -100,28 +103,34 @@ func parseRate(s string) (int64, error) {
 			unit = s[i:]
 			break
 		}
-		rate = rate*10 + int64(c) - '0'
-		if rate < 0 {
-			return 0, errors.New("overflow")
+		digit := int64(c) - '0'
+		if rate > (math.MaxInt64-digit)/10 {
+			return 0, errRateOverflow
 		}
+		rate = rate*10 + digit
 	}
 
 	log.Debug("parsed rate: %v, unit: %v", rate, unit)
 
+	factor := int64(1)
 	switch unit {
 	case "gbit":
-		rate *= 1000
+		factor *= 1000
 		fallthrough
 	case "mbit":
-		rate *= 1000
+		factor *= 1000
 		fallthrough
 	case "kbit":
-		rate *= 1000
+		factor *= 1000
 	default:
 		return 0, errors.New("invalid rate unit")
 	}
 
-	return rate, nil
+	if rate > math.MaxInt64/factor {
+		return 0, errRateOverflow
+	}
+
+	return rate * factor, nil
 }
 
 func (t *Tap) qosTbf() error {
