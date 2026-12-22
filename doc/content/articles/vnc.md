@@ -92,6 +92,9 @@ To stop recording:
 
 [Download this example](vnc/vnc4.mm){ download="vnc4.mm" }
 
+If minimega could not write a part of the recording, for example because the
+disk is full, the `stop` command returns the first write error.
+
 The recorded file format uses the following schema:
 
 ```text

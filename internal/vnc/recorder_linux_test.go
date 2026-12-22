@@ -264,8 +264,8 @@ func TestFBRecordStopKeepsFile(t *testing.T) {
 	}
 }
 
-// A write error of a recording is reported: a stop returns the one of an fb
-// recording, and the log has the one of a kb recording.
+// A stop returns the write error of a recording, and Clear logs it. Each write
+// error of a kb recording is also logged when it occurs.
 func TestRecordDiskFull(t *testing.T) {
 	// the frames are larger than the buffers of the gzip writer
 	noise := fbUpdate(imageRect(noiseImage(200, 200, 1)))
@@ -321,20 +321,53 @@ func TestRecordDiskFull(t *testing.T) {
 		}
 	})
 
-	t.Run("kb", func(t *testing.T) {
-		logs := captureLog(t)
-		f := &fakeRFB{width: 4, height: 4, pf: clientFormat}
-		rec := NewRecorder()
-		t.Cleanup(rec.Clear)
-		if err := rec.RecordKB("vm", f.listen(t), "/dev/full"); err != nil {
-			t.Fatal(err)
-		}
+	for name, stop := range map[string]func(*Recorder) error{
+		"kb StopKB": func(rec *Recorder) error { return rec.StopKB("vm") },
+		"kb StopVM": func(rec *Recorder) error { return rec.StopVM("vm") },
+		"kb Clear":  func(rec *Recorder) error { rec.Clear(); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLog(t)
+			f := &fakeRFB{width: 4, height: 4, pf: clientFormat}
+			rec := NewRecorder()
+			t.Cleanup(rec.Clear)
+			if err := rec.RecordKB("vm", f.listen(t), "/dev/full"); err != nil {
+				t.Fatal(err)
+			}
 
-		rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
-		if l := logs.lines("ERROR", "unable to write kb recording /dev/full", "no space left"); len(l) != 1 {
-			t.Errorf("got %d error lines, want 1: %q", len(l), logs.lines("ERROR"))
-		}
-	})
+			rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
+
+			// a write to a read-only file gives a different error
+			readOnly, err := os.Open("/dev/full")
+			if err != nil {
+				t.Fatal(err)
+			}
+			kb := rec.kb["vm"]
+			kb.file.Close()
+			kb.file = readOnly
+			rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
+
+			l := logs.lines("ERROR", "unable to write kb recording /dev/full")
+			if len(l) != 2 || !strings.Contains(l[0], "no space left") || !strings.Contains(l[1], "bad file descriptor") {
+				t.Errorf("error lines %q, want one for each write", logs.lines("ERROR"))
+			}
+
+			// the stop gives only the first write error
+			const want = "write /dev/full: no space left on device"
+			err = within(t, name, func() error { return stop(rec) })
+			if name == "kb Clear" {
+				if l := logs.lines("ERROR"); len(l) != 3 || !strings.HasSuffix(l[2], want) || strings.Contains(l[2], "unable to write") {
+					t.Errorf("error lines after Clear = %q, want a third one with %q", l, want)
+				}
+			} else if err == nil || err.Error() != want {
+				t.Errorf("%v = %v, want %q", name, err, want)
+			}
+			if info := rec.Info(); len(info) != 0 {
+				t.Errorf("recordings after the stop: %q", info)
+			}
+			polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
+		})
+	}
 }
 
 // checkDiskFull stops the fb recording of vm with the named call of fbStops,

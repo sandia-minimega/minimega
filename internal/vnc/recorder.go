@@ -42,8 +42,9 @@ type recorder struct {
 type kbRecorder struct {
 	*recorder // embed
 
-	mu   sync.Mutex // guards last and the writes to file
-	last time.Time
+	mu       sync.Mutex // guards below and the writes to file
+	last     time.Time
+	writeErr error // first write error
 }
 
 type fbRecorder struct {
@@ -219,8 +220,8 @@ func (r *Recorder) Route(id string, msg ClientMessage) {
 }
 
 // StopKB stops the kb recording of id. It always removes the recording, and
-// returns the errors from the Close calls. A recording that dials does not
-// start.
+// returns the first write error and the errors from the Close calls. A
+// recording that dials does not start.
 func (r *Recorder) StopKB(id string) error {
 	r.mu.Lock()
 	cancelled := cancelStart(r.kbStarting, id)
@@ -364,12 +365,13 @@ func (r *Recorder) Info() [][]string {
 	return res
 }
 
-// Stop closes the connection and the file.
+// Stop closes the connection and the file. It returns the first write error
+// and the errors from the Close calls.
 func (kb *kbRecorder) Stop() error {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
 
-	return kb.close()
+	return errors.Join(kb.writeErr, kb.close())
 }
 
 // Record records a client-to-server message in plaintext
@@ -406,6 +408,9 @@ func (kb *kbRecorder) Record(msg ClientMessage) {
 	now := time.Now()
 	if _, err := fmt.Fprintf(kb.file, "%d:%s\n", now.Sub(kb.last).Nanoseconds(), e); err != nil {
 		log.Error("unable to write kb recording %v: %v", kb.file.Name(), err)
+		if kb.writeErr == nil {
+			kb.writeErr = err
+		}
 	}
 	kb.last = now
 }
