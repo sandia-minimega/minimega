@@ -510,3 +510,28 @@ func TestSlowReceiver(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Bug: two calls of Get used one random source with no lock.
+func TestGetConcurrent(t *testing.T) {
+	net := meshtest.New()
+	a, b := join(t, net, "a"), join(t, net, "b")
+	for i := 0; i < 50; i++ {
+		mustWrite(t, filepath.Join(a.base, "d", fmt.Sprint(i)), nil)
+		mustWrite(t, filepath.Join(b.base, "d", fmt.Sprint(i)), nil)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			for j := 0; j < 20; j++ {
+				if err := a.Get("d"); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

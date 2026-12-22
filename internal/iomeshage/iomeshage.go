@@ -390,7 +390,7 @@ func (iom *IOMeshage) get(file string, listed bool) error {
 
 			// fisher-yates shuffle
 			for i := int64(len(v.Glob)) - 1; i > 0; i-- {
-				j := iom.rand.Int63n(i + 1)
+				j := rand.Int63n(i + 1)
 				t := v.Glob[j]
 				v.Glob[j] = v.Glob[i]
 				v.Glob[i] = t
@@ -512,7 +512,7 @@ func (iom *IOMeshage) getParts(msg *Message) {
 
 	// fisher-yates shuffle
 	for i = msg.Part - 1; i > 0; i-- {
-		j := iom.rand.Int63n(i + 1)
+		j := rand.Int63n(i + 1)
 		t := parts[j]
 		parts[j] = parts[i]
 		parts[i] = t
