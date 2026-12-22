@@ -719,3 +719,32 @@ func TestPipelineDeleteAfterPlumb(t *testing.T) {
 
 	waitForPipeline(t, plumber)
 }
+
+// Bug: an element with no fields panicked in the goroutine of the pipeline.
+func TestPlumbRejectsEmptyElement(t *testing.T) {
+	for _, tt := range []struct {
+		production []string
+		want       string
+	}{
+		{[]string{"foo", ""}, `invalid pipeline element: ""`},
+		{[]string{"", "foo"}, `invalid pipeline element: ""`},
+		{[]string{"foo", " \t"}, `invalid pipeline element: " \t"`},
+		{[]string{"foo", `"abc`, "bar"}, `invalid pipeline element: "\"abc"`},
+	} {
+		t.Run(strings.Join(tt.production, "|"), func(t *testing.T) {
+			plumber := New(nil)
+
+			err := plumber.Plumb(tt.production...)
+			if err == nil {
+				waitForPipeline(t, plumber)
+				t.Fatalf("Plumb(%q) returned no error", tt.production)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("Plumb(%q) returned %q, want %q", tt.production, err, tt.want)
+			}
+			if got := plumber.Pipelines(); len(got) != 0 {
+				t.Errorf("pipelines after the error: %q, want none", got)
+			}
+		})
+	}
+}

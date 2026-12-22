@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -313,4 +314,30 @@ func TestPipeMMHandlerPipeFails(t *testing.T) {
 	}
 
 	h.stdin.Close()
+}
+
+// Bug: a plumb element with no fields panicked and ended minimega.
+func TestPlumbRejectsEmptyElement(t *testing.T) {
+	old := plumber
+	plumber = miniplumber.New(nil)
+	t.Cleanup(func() { plumber = old })
+
+	ns := &Namespace{Name: "plumb-test", Hosts: map[string]bool{}, Bridges: map[string]uint32{}}
+	addTestNamespace(t, ns)
+
+	for _, cmd := range []string{
+		`plumb foo ""`,
+		`plumb foo " "`,
+		`plumb "" foo`,
+		`plumb foo '"abc'`,
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			if got := runCmdErr(t, ns, cmd); !strings.Contains(got, "invalid pipeline element: ") {
+				t.Errorf("error = %q, want an invalid pipeline element", got)
+			}
+			if got := plumber.Pipelines(); len(got) != 0 {
+				t.Errorf("pipelines after the error: %q, want none", got)
+			}
+		})
+	}
 }

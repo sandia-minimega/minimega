@@ -374,6 +374,8 @@ func (p *Plumber) Plumb(production ...string) error {
 			if i != len(production)-1 {
 				return fmt.Errorf("file terminal must be the final pipeline element: %v", element)
 			}
+		} else if len(fieldsQuoteEscape("\"", element)) == 0 {
+			return fmt.Errorf("invalid pipeline element: %q", element)
 		}
 	}
 

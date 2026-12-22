@@ -141,6 +141,9 @@ func cliPlumbLocal(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		// in this namespace.
 		if fqnsPipe(ns, e) != e {
 			f := fieldsQuoteEscape("\"", e)
+			if len(f) == 0 {
+				continue // Plumb rejects it
+			}
 			_, err := exec.LookPath(f[0])
 			if err != nil {
 				args[i] = fqnsPipe(ns, e)
