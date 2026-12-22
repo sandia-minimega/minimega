@@ -3,6 +3,8 @@
 # Runs each native Go fuzz target in cmd/, internal/, and pkg/ for FUZZTIME
 # (default 2m), one after another, and fails after the last one if any failed.
 # Go saves each failing input in testdata/fuzz/ of the package of the target.
+# By default, Go works up to 60s to make each new input smaller, which can use
+# most of FUZZTIME. -fuzzminimizetime limits that work to 10 runs.
 
 set -eo pipefail
 
@@ -25,7 +27,7 @@ while IFS= read -r file; do
     while IFS= read -r target; do
         count=$((count + 1))
         echo "::group::$target ($pkg, $FUZZTIME)"
-        if ! go test -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" "$pkg"; then
+        if ! go test -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" -fuzzminimizetime 10x "$pkg"; then
             failed+=("$target ($pkg)")
         fi
         echo "::endgroup::"
