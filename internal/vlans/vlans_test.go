@@ -249,6 +249,35 @@ func TestSetRangeWarnsOfUsedVLANs(t *testing.T) {
 	}
 }
 
+func TestSetRangeOverlap(t *testing.T) {
+	tests := []struct {
+		name     string
+		min, max int
+		wantErr  bool
+	}{
+		{"ends where foo starts", 200, 300, false},
+		{"starts where foo ends", 400, 500, false},
+		{"shares the first VLAN of foo", 200, 301, true},
+		{"shares the last VLAN of foo", 399, 500, true},
+		{"in foo", 310, 320, true},
+		{"same as foo", 300, 400, true},
+		{"around foo", 200, 500, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := NewVLANs()
+			if err := v.SetRange("foo", 300, 400); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := v.SetRange("bar", tt.min, tt.max); (err != nil) != tt.wantErr {
+				t.Errorf("SetRange(%q, %v, %v) = %v, want an error: %v", "bar", tt.min, tt.max, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestParseVLANLimits(t *testing.T) {
 	tests := []struct {
 		input   string

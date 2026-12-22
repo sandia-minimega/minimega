@@ -365,21 +365,16 @@ func TestVLANsStateMachine(t *testing.T) {
 				ns, lo := namespaces.Draw(t, "namespace"), vlans.Draw(t, "min")
 				hi := lo + rapid.IntRange(1, 4).Draw(t, "size")
 
-				var overlap, adjacent bool
+				var overlap bool
 				for ns2, r := range m.ranges {
 					if ns2 != ns && ns2 != "" {
 						overlap = overlap || (lo < r[1] && r[0] < hi)
-						adjacent = adjacent || hi == r[0]
 					}
 				}
 
 				err := v.SetRange(ns, lo, hi)
-				if err == nil && overlap {
-					t.Fatalf("SetRange(%q, %v, %v) = nil, want an error for the overlap with %v", ns, lo, hi, m.ranges)
-				}
-				// SetRange rejects a range that ends where a different one starts: accept both results
-				if err != nil && !overlap && !adjacent {
-					t.Fatalf("SetRange(%q, %v, %v) = %v, want nil", ns, lo, hi, err)
+				if (err != nil) != overlap {
+					t.Fatalf("SetRange(%q, %v, %v) = %v with the ranges %v, want an error: %v", ns, lo, hi, err, m.ranges, overlap)
 				}
 				if err == nil {
 					m.setRange(ns, lo, hi)

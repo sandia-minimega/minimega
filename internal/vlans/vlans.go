@@ -249,7 +249,7 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 			continue
 		}
 
-		if min < r.Max && r.Min <= max {
+		if min < r.Max && r.Min < max {
 			return fmt.Errorf("range overlaps with another namespace: %v", namespace2)
 		}
 	}
