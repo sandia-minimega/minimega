@@ -1270,7 +1270,7 @@ func (s *Server) clientHandler(c *client) {
 					err = fmt.Errorf("file message from %v without a file", c.uuid)
 					break
 				}
-				if m.File.Data == nil && m.File.Offset == 0 {
+				if m.File.Data == nil && m.File.Offset == 0 && !m.File.EOF {
 					// client requested file
 					err = s.sendFile(c, m.File)
 				} else {

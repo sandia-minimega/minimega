@@ -667,6 +667,25 @@ func TestClientHandlerReceivesFiles(t *testing.T) {
 		mustNotExist(t, path+".partial")
 		mustHaveMode(t, path, 0o700)
 	})
+
+	// Bug: the server took the only chunk of an empty file as a request.
+	t.Run("empty file", func(t *testing.T) {
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{
+			ID: 4, Name: "empty.txt", Perm: 0o700, Data: []byte{}, EOF: true,
+		}})
+
+		// the first file message must be the answer to this request
+		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, File: &File{Name: "missing"}})
+		if m := p.nextOf(t, MESSAGE_FILE); m.File.Name != "missing" {
+			t.Fatalf("the server answered the upload with %+v and error %q", m.File, m.Error)
+		}
+
+		path := filepath.Join(dir, "empty.txt")
+		if got := mustReadFile(t, path); got != "" {
+			t.Errorf("empty file = %q", got)
+		}
+		mustHaveMode(t, path, 0o700)
+	})
 }
 
 func mustHaveMode(t *testing.T, path string, want os.FileMode) {
