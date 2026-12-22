@@ -89,6 +89,106 @@ func TestUpdateQosBadRate(t *testing.T) {
 	}
 }
 
+// A failed tc removed the stored QoS, so a second RemoveQos did nothing.
+func TestRemoveQosRetries(t *testing.T) {
+	const del = "tc qdisc del dev vm root"
+	out, denied := "RTNETLINK answers: Operation not permitted", errors.New("exit status 2")
+	want := []QosOption{{Loss, "5"}}
+
+	var fail error
+	b, cmds := qosBridge(t, &out, &fail)
+	if err := b.UpdateQos("vm", want[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	fail = denied
+	for i := range 2 {
+		cmds.cmds = nil
+		if err := b.RemoveQos("vm"); err == nil || err.Error() != out {
+			t.Errorf("RemoveQos %d = %v, want %v", i, err, out)
+		}
+		if !slices.Equal(cmds.cmds, []string{del}) {
+			t.Errorf("commands of RemoveQos %d: %q, want %q", i, cmds.cmds, del)
+		}
+		if got := b.GetQos("vm"); !slices.Equal(got, want) {
+			t.Errorf("GetQos after failed RemoveQos %d: %v, want %v", i, got, want)
+		}
+	}
+
+	// an update that fails cannot remove the old QoS either
+	if err := b.UpdateQos("vm", QosOption{Rate, "1mbit"}); err == nil || err.Error() != out {
+		t.Errorf("UpdateQos = %v, want %v", err, out)
+	}
+	if got := b.GetQos("vm"); !slices.Equal(got, want) {
+		t.Errorf("GetQos after a failed UpdateQos: %v, want %v", got, want)
+	}
+
+	fail, cmds.cmds = nil, nil
+	for range 2 {
+		if err := b.RemoveQos("vm"); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.GetQos("vm"); got != nil {
+			t.Errorf("GetQos after RemoveQos: %v, want none", got)
+		}
+	}
+	if !slices.Equal(cmds.cmds, []string{del}) {
+		t.Errorf("commands after tc works again: %q, want one %q", cmds.cmds, del)
+	}
+}
+
+// An update that fails leaves no QoS when the cleanup removes the old one.
+func TestUpdateQosErrorRemovesOld(t *testing.T) {
+	var out string
+	var fail error
+	b, cmds := qosBridge(t, &out, &fail)
+	if err := b.UpdateQos("vm", QosOption{Loss, "5"}); err != nil {
+		t.Fatal(err)
+	}
+
+	run := processExec
+	processExec = func(args []string) (string, error) {
+		if slices.Contains(args, "replace") {
+			return "refused", errors.New("exit status 2")
+		}
+		return run(args)
+	}
+
+	cmds.cmds = nil
+	if err := b.UpdateQos("vm", QosOption{Rate, "1mbit"}); err == nil || err.Error() != "refused" {
+		t.Errorf("UpdateQos = %v, want refused", err)
+	}
+	if want := []string{"tc qdisc del dev vm root"}; !slices.Equal(cmds.cmds, want) {
+		t.Errorf("commands after the refused one: %q, want %q", cmds.cmds, want)
+	}
+	if got := b.GetQos("vm"); got != nil {
+		t.Errorf("GetQos after a failed UpdateQos: %v, want none", got)
+	}
+}
+
+func TestRemoveQosGone(t *testing.T) {
+	for _, out := range []string{
+		"Cannot find device \"vm\"\n",
+		"RTNETLINK answers: No such device\n",
+		"Error: Cannot delete qdisc with handle of zero.\n",
+		"RTNETLINK answers: No such file or directory\n",
+	} {
+		var fail error
+		b, _ := qosBridge(t, &out, &fail)
+		if err := b.UpdateQos("vm", QosOption{Loss, "5"}); err != nil {
+			t.Fatal(err)
+		}
+
+		fail = errors.New("exit status 1")
+		if err := b.RemoveQos("vm"); err != nil {
+			t.Errorf("RemoveQos with %q = %v, want nil", out, err)
+		}
+		if got := b.GetQos("vm"); got != nil {
+			t.Errorf("GetQos after %q: %v, want none", out, got)
+		}
+	}
+}
+
 func TestParseRate(t *testing.T) {
 	// tc refuses a rate of 0 with its own text
 	for in, want := range map[string]int64{

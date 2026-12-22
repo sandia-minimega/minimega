@@ -15,7 +15,7 @@ import (
 // TestQosOnDevice checks the queue discipline that the kernel has after each
 // change.
 func TestQosOnDevice(t *testing.T) {
-	testenv.RequirePrivileged(t, "tc")
+	testenv.RequirePrivileged(t, "tc", "ip")
 	testenv.NetNS(t)
 
 	const name = "mmtqos"
@@ -72,5 +72,22 @@ func TestQosOnDevice(t *testing.T) {
 	}
 	if got := b.GetQos(name); got != nil {
 		t.Errorf("GetQos after a rate that tc refuses: %v", got)
+	}
+
+	// a qdisc or a device that is gone counts as removed, the device goes last
+	for _, args := range [][]string{
+		{"tc", "qdisc", "del", "dev", name, "root"},
+		{"ip", "link", "del", name},
+	} {
+		update(Loss, "5", "netem", "loss 5%")
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v: %s", args, err, out)
+		}
+		if err := b.RemoveQos(name); err != nil {
+			t.Errorf("RemoveQos after %v: %v", args, err)
+		}
+		if got := b.GetQos(name); got != nil {
+			t.Errorf("GetQos after %v: %v", args, got)
+		}
 	}
 }

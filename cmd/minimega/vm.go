@@ -642,19 +642,23 @@ func (vm *BaseVM) ClearAllQos() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	var errs []error
+
 	for _, nc := range vm.Networks {
 		b, err := getBridge(nc.Bridge)
 		if err != nil {
 			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		err = b.RemoveQos(nc.Tap)
 		if err != nil {
 			log.Error("failed to remove qos from vm %s", vm.GetName())
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+
+	return makeErrSlice(errs)
 }
 
 func (vm *BaseVM) ClearQos(tap uint) error {
