@@ -226,7 +226,7 @@ func (b *Bridge) Capture(fname string, config ...CaptureConfig) (int, error) {
 	// the capture tap only receives frames
 	c.Direction = DirectionIn
 
-	tap := <-b.tapChan
+	tap := b.nextTapName()
 	tags := MirrorTags{Namespace: c.Namespace, Kind: MirrorKindBridge}
 	mirror := func(port []string) error {
 		if c.Ports == PortsEdge {
@@ -345,7 +345,7 @@ func (b *Bridge) StartEdgeStream(sel EdgeSelector, c CaptureConfig, w pcapfile.W
 	c.Direction = DirectionIn
 	c.Format = w.Format()
 
-	tap := <-b.tapChan
+	tap := b.nextTapName()
 	mirror := func(port []string) error {
 		return b.createEdgeMirror(tap, sel, tags, port)
 	}

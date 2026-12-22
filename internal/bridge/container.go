@@ -30,7 +30,7 @@ func (b *Bridge) CreateContainerTap(tap, ns, mac string, vlan, index int) (strin
 	}
 
 	if tap == "" {
-		tap = <-b.tapChan
+		tap = b.nextTapName()
 	}
 
 	// name of the interface inside the container

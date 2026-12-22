@@ -92,3 +92,27 @@ func TestCreateContainerTapFails(t *testing.T) {
 		})
 	}
 }
+
+// A device that took a name after NewBridges made it broke the create.
+func TestTapNameSkipsDevice(t *testing.T) {
+	useFakeCommands(t)
+
+	names := func() chan string {
+		ch := make(chan string, 2)
+		ch <- "lo"
+		ch <- "mega_tap42"
+		return ch
+	}
+
+	b := newTestBridge(ovsReaper{})
+
+	b.tapChan = names()
+	if got := b.CreateTapName(); got != "mega_tap42" {
+		t.Errorf("CreateTapName() = %v, want mega_tap42", got)
+	}
+
+	b.tapChan = names()
+	if got, err := b.CreateHostTap("", 5); err != nil || got != "mega_tap42" {
+		t.Errorf("CreateHostTap() = %v, %v, want mega_tap42", got, err)
+	}
+}

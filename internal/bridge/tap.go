@@ -6,13 +6,27 @@ package bridge
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // CreateTapName will return the next created tap name from the name channel
 func (b *Bridge) CreateTapName() string {
-	return <-b.tapChan
+	return b.nextTapName()
+}
+
+// nextTapName returns the next name that no device has. NewBridges checks a
+// name when it makes it, and a device can take the name after that.
+func (b *Bridge) nextTapName() string {
+	for {
+		name := <-b.tapChan
+
+		if _, err := os.Lstat(filepath.Join("/sys/class/net", name)); err != nil {
+			return name
+		}
+	}
 }
 
 // CreateTap creates a new tap and adds it to the bridge. mac is the MAC
@@ -29,7 +43,7 @@ func (b *Bridge) CreateTap(tap, mac string, vlan int) (string, error) {
 	b.reapTaps()
 
 	if tap == "" {
-		tap = <-b.tapChan
+		tap = b.nextTapName()
 	}
 
 	var created bool
@@ -65,7 +79,7 @@ func (b *Bridge) CreateHostTap(tap string, lan int) (string, error) {
 	defer bridgeLock.Unlock()
 
 	if tap == "" {
-		tap = <-b.tapChan
+		tap = b.nextTapName()
 	}
 
 	if err := b.createHostTap(tap, lan); err != nil {
