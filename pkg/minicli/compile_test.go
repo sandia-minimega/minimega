@@ -72,6 +72,61 @@ func TestCompileChoicePrefix(t *testing.T) {
 	}
 }
 
+// An empty argument matched each literal and each choice as a prefix.
+func TestEmptyArgument(t *testing.T) {
+	isolate(t,
+		canned("lone", nil),
+		canned("vm info", nil),
+		canned("pick <only,>", nil),
+		canned("maybe [only,]", nil),
+		canned("exec <command>...", nil),
+		canned("name <name>", nil),
+		canned("wrap (command)", nil),
+	)
+
+	for _, line := range []string{`""`, `''`, `"" info`, `vm ""`, `pick ""`, `maybe ""`, `wrap ""`, `wrap vm ""`} {
+		if c, err := Compile(line); c != nil || err == nil || err.Error() != "invalid command: `"+line+"`" {
+			t.Errorf("Compile(%q) = %v, %v, want an invalid command", line, c, err)
+		}
+	}
+
+	for _, line := range []string{`""`, `vm ""`, `pick ""`} {
+		if got, want := Help(line), "no help entry for `"+line+"`"; got != want {
+			t.Errorf("Help(%q) = %q, want %q", line, got, want)
+		}
+	}
+
+	if got := MustCompile(`name ""`).StringArgs; !cmp.Equal(got, map[string]string{"name": ""}) {
+		t.Errorf("the arguments of an empty name are %q", got)
+	}
+
+	if got := MustCompile(`exec "" a ""`).ListArgs; !cmp.Equal(got, map[string][]string{"command": {"", "a", ""}}) {
+		t.Errorf("the arguments of a list with empty items are %q", got)
+	}
+
+	for line, want := range map[string][]string{
+		"vm ":   {"info"},
+		`vm ""`: {"info"},
+		"pick ": {"only"},
+
+		// the empty word is complete, so no line that starts with it compiles
+		`"" in`:      {},
+		`"" `:        {},
+		`wrap "" in`: {},
+		`pick "" `:   {},
+		`name "" `:   {},
+		`wrap vm ""`: {"info"},
+	} {
+		if got := Suggest(line); !slices.Equal(got, want) {
+			t.Errorf("Suggest(%q) = %q, want %q", line, got, want)
+		}
+	}
+
+	if got, want := len(Suggest("")), len(builtinCLIHandlers)+7; got != want {
+		t.Errorf("Suggest of an empty line gives %d words, want %d", got, want)
+	}
+}
+
 func TestMustCompilef(t *testing.T) {
 	isolate(t, canned("echo <text>", nil))
 

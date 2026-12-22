@@ -70,6 +70,13 @@ outer:
 
 			val := input.items[i].Value
 
+			// Compile matches no literal and no choice to an empty item, so only
+			// complete one that the user still types
+			typing := len(input.items) == i+1 && !strings.HasSuffix(input.Original, " ")
+			if val == "" && !typing && (item.IsLiteral() || item.IsChoice()) {
+				continue outer
+			}
+
 			// Test whether we should keep matching this pattern or not
 			switch {
 			case item.Type == literalItem:
@@ -104,7 +111,7 @@ outer:
 			// by a space. If the input is not complete, and we are consuming
 			// the last input element, we should suggest for the current
 			// pattern item and not the next one.
-			if len(input.items) == i+1 && !strings.HasSuffix(input.Original, " ") {
+			if typing {
 				break
 			}
 		}

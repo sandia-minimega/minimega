@@ -93,6 +93,11 @@ func (p *patternTrie) setHandler(h *Handler) error {
 	return nil
 }
 
+// matchesWord reports whether typed is a prefix of word that is not empty.
+func matchesWord(word, typed string) bool {
+	return typed != "" && strings.HasPrefix(word, typed)
+}
+
 // compile an input into a Command. nested holds the result for each nested
 // command by its number of items, so that no part of the input compiles twice.
 func (p *patternTrie) compile(input inputItems, nested map[int]*Command) *Command {
@@ -115,7 +120,7 @@ func (p *patternTrie) compile(input inputItems, nested map[int]*Command) *Comman
 		switch k.Type & ^optionalItem {
 		case literalItem:
 			// must match literal for current item
-			if !strings.HasPrefix(k.Value, input[0].Value) {
+			if !matchesWord(k.Value, input[0].Value) {
 				continue
 			}
 
@@ -131,7 +136,7 @@ func (p *patternTrie) compile(input inputItems, nested map[int]*Command) *Comman
 			}
 		case choiceItem:
 			// must match literal for current item
-			if !strings.HasPrefix(k.Value, input[0].Value) {
+			if !matchesWord(k.Value, input[0].Value) {
 				continue
 			}
 
@@ -248,7 +253,7 @@ func (p *patternTrie) help(input inputItems) []*Handler {
 		switch k.Type {
 		case literalItem, choiceItem:
 			// must match literal for current item
-			if !strings.HasPrefix(k.Value, input[0].Value) {
+			if !matchesWord(k.Value, input[0].Value) {
 				continue
 			}
 
