@@ -26,6 +26,9 @@ type Recorder struct {
 
 	kb map[string]*kbRecorder
 	fb map[string]*fbRecorder
+
+	kbStarting map[string]*pendingStart
+	fbStarting map[string]*pendingStart
 }
 
 type recorder struct {
@@ -55,17 +58,16 @@ type fbRecorder struct {
 
 func NewRecorder() *Recorder {
 	return &Recorder{
-		kb: make(map[string]*kbRecorder),
-		fb: make(map[string]*fbRecorder),
+		kb:         make(map[string]*kbRecorder),
+		fb:         make(map[string]*fbRecorder),
+		kbStarting: make(map[string]*pendingStart),
+		fbStarting: make(map[string]*pendingStart),
 	}
 }
 
-func newRecorder(rhost, filename string) (*recorder, error) {
-	c, err := Dial(rhost)
-	if err != nil {
-		return nil, err
-	}
-
+// newRecorder creates filename for a recording of c. It closes c if that
+// fails.
+func newRecorder(c *Conn, filename string) (*recorder, error) {
 	f, err := os.Create(filename)
 	if err != nil {
 		c.Close()
@@ -100,53 +102,80 @@ func (r *recorder) close() error {
 }
 
 func (r *Recorder) RecordKB(id, rhost, filename string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	running := func() bool { return r.kb[id] != nil }
 
-	// is this ID already being recorded?
-	if _, ok := r.kb[id]; ok {
-		return fmt.Errorf("kb recording for %v already running", id)
-	}
+	return r.record("kb", id, rhost, r.kbStarting, running, func(c *Conn) error {
+		rc, err := newRecorder(c, filename)
+		if err != nil {
+			return err
+		}
 
-	rc, err := newRecorder(rhost, filename)
-	if err != nil {
-		return err
-	}
+		r.kb[id] = &kbRecorder{
+			recorder: rc,
+			last:     time.Now(),
+		}
 
-	kb := &kbRecorder{
-		recorder: rc,
-		last:     time.Now(),
-	}
-	r.kb[id] = kb
-
-	return nil
+		return nil
+	})
 }
 
 func (r *Recorder) RecordFB(id, rhost, filename string) error {
+	running := func() bool { return r.fb[id] != nil }
+
+	return r.record("fb", id, rhost, r.fbStarting, running, func(c *Conn) error {
+		rc, err := newRecorder(c, filename)
+		if err != nil {
+			return err
+		}
+
+		fb := &fbRecorder{
+			recorder: rc,
+			done:     make(chan struct{}),
+			readDone: make(chan struct{}),
+		}
+		r.fb[id] = fb
+
+		go fb.read()
+		go fb.request()
+
+		return nil
+	})
+}
+
+// record dials rhost and calls start with the connection. It dials without
+// r.mu, so that a slow dial does not block the other calls. During the dial, a
+// pending start in starting refuses other recordings of the same kind and id,
+// and a stop cancels it. record calls running and start with r.mu held. LOCK:
+// Assumes r.mu is not held.
+func (r *Recorder) record(kind, id, rhost string, starting map[string]*pendingStart, running func() bool, start func(*Conn) error) error {
+	r.mu.Lock()
+	if running() || starting[id] != nil {
+		r.mu.Unlock()
+		return fmt.Errorf("%v recording for %v already running", kind, id)
+	}
+	pending := &pendingStart{}
+	starting[id] = pending
+	r.mu.Unlock()
+
+	c, err := Dial(rhost)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// is this vm already being recorded?
-	if _, ok := r.fb[id]; ok {
-		return fmt.Errorf("fb recording for %v already running", id)
+	if starting[id] == pending {
+		delete(starting, id)
 	}
 
-	rc, err := newRecorder(rhost, filename)
 	if err != nil {
 		return err
 	}
 
-	fb := &fbRecorder{
-		recorder: rc,
-		done:     make(chan struct{}),
-		readDone: make(chan struct{}),
+	if pending.cancelled {
+		c.Close()
+		return fmt.Errorf("%v recording for %v stopped before it started", kind, id)
 	}
-	r.fb[id] = fb
 
-	go fb.read()
-	go fb.request()
-
-	return nil
+	return start(c)
 }
 
 // Route records a message for the correct recording based on the VM
@@ -160,13 +189,17 @@ func (r *Recorder) Route(id string, msg ClientMessage) {
 }
 
 // StopKB stops the kb recording of id. It always removes the recording, and
-// returns the errors from the Close calls.
+// returns the errors from the Close calls. A recording that dials does not
+// start.
 func (r *Recorder) StopKB(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	kb, ok := r.kb[id]
 	if !ok {
+		if cancelStart(r.kbStarting, id) {
+			return nil
+		}
 		return fmt.Errorf("kb recording %v not found", id)
 	}
 
@@ -175,13 +208,17 @@ func (r *Recorder) StopKB(id string) error {
 }
 
 // StopFB stops the fb recording of id. It always removes the recording, and
-// returns the errors from the Close calls.
+// returns the errors from the Close calls. A recording that dials does not
+// start.
 func (r *Recorder) StopFB(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	fb, ok := r.fb[id]
 	if !ok {
+		if cancelStart(r.fbStarting, id) {
+			return nil
+		}
 		return fmt.Errorf("fb recording %v not found", id)
 	}
 
@@ -194,6 +231,9 @@ func (r *Recorder) StopFB(id string) error {
 func (r *Recorder) StopVM(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	cancelStart(r.kbStarting, id)
+	cancelStart(r.fbStarting, id)
 
 	var errs []error
 
@@ -216,6 +256,14 @@ func (r *Recorder) StopVM(id string) error {
 func (r *Recorder) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	for id := range r.kbStarting {
+		cancelStart(r.kbStarting, id)
+	}
+
+	for id := range r.fbStarting {
+		cancelStart(r.fbStarting, id)
+	}
 
 	for k, kb := range r.kb {
 		log.Debug("stopping kb recording for %v", k)

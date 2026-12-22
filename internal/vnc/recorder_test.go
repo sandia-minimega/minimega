@@ -8,8 +8,10 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -432,5 +434,63 @@ func TestFBRecordStop(t *testing.T) {
 	}
 	if info := rec.Info(); len(info) != 0 {
 		t.Errorf("recordings after StopFB: %q", info)
+	}
+}
+
+// A Recorder held its lock while it dialed, so a slow dial stopped the VNC
+// clients of all VMs. A stop during the dial cancels the recording.
+func TestRecordSlowDial(t *testing.T) {
+	stops := map[string]func(rec *Recorder, kind string) error{
+		"StopVM": func(rec *Recorder, _ string) error { return rec.StopVM("vm-1") },
+		"Clear":  func(rec *Recorder, _ string) error { rec.Clear(); return nil },
+		"Stop": func(rec *Recorder, kind string) error {
+			if kind == "kb" {
+				return rec.StopKB("vm-1")
+			}
+			return rec.StopFB("vm-1")
+		},
+	}
+
+	for _, kind := range []string{"kb", "fb"} {
+		for name, stop := range stops {
+			t.Run(kind+" "+name, func(t *testing.T) {
+				f := &fakeRFB{width: 4, height: 4, pf: clientFormat}
+				addr, accepted, open := gatedRFB(t, f, 1)
+				path := filepath.Join(t.TempDir(), "recording")
+
+				rec, _ := newTestKBRecorder(t, "vm-2")
+				t.Cleanup(rec.Clear)
+				record := rec.RecordKB
+				if kind == "fb" {
+					record = rec.RecordFB
+				}
+
+				res := make(chan error, 1)
+				go func() { res <- record("vm-1", addr, path) }()
+				recv(t, accepted, "dial")
+
+				within(t, "Route", func() error { rec.Route("vm-2", &KeyEvent{DownFlag: 1, Key: 'a'}); return nil })
+				within(t, "Info", func() error { rec.Info(); return nil })
+				err := within(t, "second recording", func() error { return record("vm-1", addr, path) })
+				if err == nil || !strings.Contains(err.Error(), "already running") {
+					t.Errorf("second recording during the dial = %v, want an already running error", err)
+				}
+
+				if err := within(t, name, func() error { return stop(rec, kind) }); err != nil {
+					t.Errorf("%v during the dial: %v", name, err)
+				}
+
+				open()
+
+				err = recv(t, res, "recording")
+				if err == nil || !strings.Contains(err.Error(), "stopped before it started") {
+					t.Errorf("recording stopped during the dial = %v, want a stopped before it started error", err)
+				}
+				if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("file of the stopped recording: %v, want no file", err)
+				}
+				polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
+			})
+		}
 	}
 }
