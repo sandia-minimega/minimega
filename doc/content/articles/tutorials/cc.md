@@ -382,6 +382,11 @@ minimega$ cc send somedirectory/*
 Files will appear in the `files` subdirectory in the client's base directory.
 By default, this is `/tmp/miniccc/files`.
 
+**WARNING:** A VM that runs miniccc can request any file below the minimega
+`files` subdirectory by name, not only the files that you send. This includes
+the command responses of other VMs, which minimega stores there. Do not keep a
+file in this directory that a VM must not read.
+
 At this point we can both send and execute a file on the client. Let's execute
 the script we sent a moment ago:
 
