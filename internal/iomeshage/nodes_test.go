@@ -535,3 +535,24 @@ func TestGetConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Bug: the channel of a request was closed while an answer went into it.
+func TestLateAnswer(t *testing.T) {
+	a := join(t, meshtest.New(), "a")
+
+	for i := 0; i < 100; i++ {
+		tid, _ := a.newTID()
+
+		running, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+
+			close(running)
+			a.handleResponse(&Message{TID: tid})
+		}()
+
+		<-running
+		a.unregisterTID(tid)
+		waitChan(t, done, "the end of the late answer")
+	}
+}

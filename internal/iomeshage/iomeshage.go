@@ -60,11 +60,18 @@ type IOMeshage struct {
 
 	// tidLock guards TIDs
 	tidLock sync.Mutex
-	TIDs    map[int64]chan *Message // transfer ID -> channel
+	TIDs    map[int64]*transaction // transfer ID -> transaction
 
 	// hashLock guards hashes
 	hashLock sync.RWMutex
 	hashes   map[string]string
+}
+
+// transaction carries the responses to one request. The requester closes done
+// when it takes no more of them.
+type transaction struct {
+	c    chan *Message
+	done chan struct{}
 }
 
 // Transfer describes an in-flight transfer.
@@ -131,7 +138,7 @@ func newIOMeshage(base string, node mesh, head string, hash bool) (*IOMeshage, e
 		base:      base,
 		node:      node,
 		Messages:  make(chan *meshage.Message, 1024),
-		TIDs:      make(map[int64]chan *Message),
+		TIDs:      make(map[int64]*transaction),
 		transfers: make(map[string]*Transfer),
 		waiters:   make(map[*Waiter]struct{}),
 		queue:     make(chan bool, QUEUE_LEN),
