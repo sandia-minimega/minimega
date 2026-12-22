@@ -5,8 +5,10 @@
 package ron
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -94,5 +96,95 @@ func TestSerialHandshakeKeepsBoundVMForAliasUUID(t *testing.T) {
 		if s.HasClient(alias) {
 			t.Errorf("guest on the serial port of %v connected as the VM %v", sessionUUID, alias)
 		}
+	}
+}
+
+// Bug: a heartbeat with the UUID of another client, or with a path as the UUID,
+// wrote the response there.
+func TestGuestHeartbeatCannotNameOtherUUID(t *testing.T) {
+	for name, uuid := range map[string]string{
+		// <tmp>/files/ns/miniccc_responses/1/<uuid>/stdout
+		"outside the files folder": "../../../../escaped",
+		"other client":             otherUUID,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			s := newSessionServer(t)
+			s.UseVMs = false
+			s.path = filepath.Join(tmp, "files")
+			s.subpath = "ns"
+			s.commands[1] = &Command{ID: 1}
+
+			c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			startSession(t, s, c)
+
+			p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: uuid, Client: &Client{
+				UUID:      uuid,
+				Responses: []*Response{{ID: 1, Stdout: "from the guest"}},
+			}})
+			polltest.Until(t, "the response is counted", func() bool { return len(s.GetCommand(1).CheckedIn) > 0 })
+
+			if got := s.GetCommand(1).CheckedIn; !slices.Equal(got, []string{sessionUUID}) {
+				t.Errorf("clients that responded = %v, want [%v]", got, sessionUUID)
+			}
+
+			var files []string
+			err = filepath.WalkDir(tmp, func(path string, d fs.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					files = append(files, path)
+				}
+				return err
+			})
+			want := []string{filepath.Join(s.responsePath(nil), "1", sessionUUID, "stdout")}
+			if err != nil || !slices.Equal(files, want) {
+				t.Errorf("files = %v, %v; want %v", files, err, want)
+			}
+		})
+	}
+}
+
+// Bug: a heartbeat with the UUID of another VM changed the client and the tags
+// of that VM.
+func TestGuestHeartbeatCannotChangeOtherVM(t *testing.T) {
+	guest, victim := newSessionVM(sessionUUID), newSessionVM(otherUUID)
+	s := newSessionServer(t, guest, victim)
+
+	peers := map[string]*cccPeer{}
+	for _, uuid := range []string{sessionUUID, otherUUID} {
+		c, p, err := handshakePipe(t, s, "", clientHello(uuid), "")
+		if err != nil {
+			t.Fatalf("handshake: %v", err)
+		}
+		startSession(t, s, c)
+		peers[uuid] = p
+	}
+
+	peers[sessionUUID].send(t, &Message{Type: MESSAGE_CLIENT, UUID: otherUUID, Client: &Client{
+		UUID:     otherUUID,
+		Hostname: "changed",
+		Tags:     map[string]string{"owner": "guest"},
+	}})
+
+	var changed []string
+	polltest.Until(t, "the server handles the heartbeat", func() bool {
+		for uuid, c := range s.GetClients() {
+			if c.Hostname == "changed" {
+				changed = append(changed, uuid)
+			}
+		}
+		return len(changed) > 0
+	})
+	if !slices.Equal(changed, []string{sessionUUID}) {
+		t.Errorf("the heartbeat changed the clients %v, want only %v", changed, sessionUUID)
+	}
+
+	if tags := victim.setTags(); len(tags) != 0 {
+		t.Errorf("the guest set tags on the other VM: %v", tags)
+	}
+	if tags := guest.setTags(); tags["owner"] != "guest" {
+		t.Errorf("tags of the VM of the guest = %v, want owner=guest", tags)
 	}
 }

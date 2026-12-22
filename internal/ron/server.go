@@ -1274,9 +1274,9 @@ func (s *Server) clientHandler(c *client) {
 					err = fmt.Errorf("client message from %v without a client", c.uuid)
 					break
 				}
-				if c.mangled {
-					m.Client.UUID = unmangle(m.Client.UUID)
-				}
+				// the handshake set the UUID of this connection, so do not
+				// let the client report for another UUID
+				m.Client.UUID = c.uuid
 				s.responses <- m.Client
 			case MESSAGE_COMMAND:
 				// this shouldn't be sent via the client...
