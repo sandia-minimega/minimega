@@ -218,6 +218,11 @@ func TestHelp(t *testing.T) {
 		&Handler{Patterns: []string{"one b"}, HelpShort: "one with b"},
 		&Handler{Patterns: []string{"two a"}, HelpShort: "two with a"},
 		&Handler{Patterns: []string{"two b"}, HelpShort: "two with b"},
+		&Handler{Patterns: []string{"pick [red,blue]"}, HelpShort: "a pick"},
+		&Handler{Patterns: []string{"need <a>..."}, HelpShort: "a need"},
+		&Handler{Patterns: []string{"run"}, HelpShort: "a run"},
+		&Handler{Patterns: []string{"run <a>..."}, HelpShort: "a run with arguments"},
+		&Handler{Patterns: []string{"wrap <x> (command)"}, HelpShort: "a wrap"},
 	)
 
 	all := map[string]string{}
@@ -251,15 +256,34 @@ func TestHelp(t *testing.T) {
 		"leaf v e": "Usage:\n\tleaf <x> end\n\nAll about leaves.",
 		"list a":   "Usage:\n\tlist [a]...\n\na list",
 		"nosuch":   "no help entry for `nosuch`",
-		"'":        "unable to parse `'`: missing terminal '",
+
+		"pick red":       "Usage:\n\tpick [red,blue]\n\na pick",
+		"pick b":         "Usage:\n\tpick [red,blue]\n\na pick",
+		"pick green":     "no help entry for `pick green`",
+		"pick red x":     "no help entry for `pick red x`",
+		"need":           "Usage:\n\tneed <a>...\n\na need",
+		"need b c":       "Usage:\n\tneed <a>...\n\na need",
+		"run b":          "Usage:\n\trun <a>...\n\na run with arguments",
+		"wrap v":         "Usage:\n\twrap <x> (command)\n\na wrap",
+		"wrap v two a":   "Usage:\n\twrap <x> (command)\n\na wrap",
+		"wrap v wrap v ": "Usage:\n\twrap <x> (command)\n\na wrap",
+
+		"'": "unable to parse `'`: missing terminal '",
 	} {
 		if got := Help(line); got != want {
 			t.Errorf("Help(%q) = %q, want %q", line, got, want)
 		}
 	}
 
-	if got, want := Help(".csv true"), "Usage:\n\t.csv [true,false]\n\t.csv <true,false> (command)\n"; !strings.HasPrefix(got, want) {
-		t.Errorf("Help(%q) = %q, want it to start with %q", ".csv true", got, want)
+	for line, want := range map[string]string{
+		".csv true":          "Usage:\n\t.csv [true,false]\n\t.csv <true,false> (command)\n",
+		".csv true two a":    "Usage:\n\t.csv [true,false]\n\t.csv <true,false> (command)\n",
+		".filter x=y two a":  "Usage:\n\t.filter <filter> (command)\n",
+		".columns x .csv t ": "Usage:\n\t.columns <columns as csv> (command)\n",
+	} {
+		if got := Help(line); !strings.HasPrefix(got, want) {
+			t.Errorf("Help(%q) = %q, want it to start with %q", line, got, want)
+		}
 	}
 }
 

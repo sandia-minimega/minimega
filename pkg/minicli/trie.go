@@ -277,7 +277,8 @@ func (p *patternTrie) help(input inputItems) []*Handler {
 	}
 
 	for k, p2 := range p.Children {
-		switch k.Type {
+		// ignore optional flag since we have input to consume
+		switch k.Type & ^optionalItem {
 		case literalItem, choiceItem:
 			// must match literal for current item
 			if !matchesWord(k.Value, input[0].Value) {
@@ -285,16 +286,17 @@ func (p *patternTrie) help(input inputItems) []*Handler {
 			}
 
 			add(p2.help(input[1:])...)
-		case stringItem, stringItem | optionalItem:
+		case stringItem:
 			// ignore the item itself
 			add(p2.help(input[1:])...)
-		case listItem, listItem | optionalItem, commandItem, commandItem | optionalItem:
-			if p.Handler == nil {
-				log.Warn("found list item without handler... odd")
+		case listItem, commandItem:
+			// the item takes the rest of the input
+			if p2.Handler == nil {
+				log.Warn("found list or command item without handler... odd")
 				continue
 			}
 
-			add(p.Handler)
+			add(p2.Handler)
 		default:
 			log.Warn("found unknown pattern item: %v", k.Type)
 		}
