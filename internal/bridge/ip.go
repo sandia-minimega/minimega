@@ -48,8 +48,9 @@ func createTap(name string) error {
 
 	err := addTuntap(name)
 	if errors.Is(err, unix.EBUSY) {
-		return errAlreadyExists
-	} else if err != nil {
+		err = errAlreadyExists
+	}
+	if err != nil {
 		return fmt.Errorf("create tap failed: %v: %w", name, err)
 	}
 
