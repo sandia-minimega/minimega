@@ -329,6 +329,42 @@ func TestCSVRoundTrip(t *testing.T) {
 	})
 }
 
+// Compressed output kept one text, at random, of the texts from the same hosts.
+func TestCompressSameHosts(t *testing.T) {
+	flags := &Flags{Annotate: true, Compress: true}
+
+	for _, tc := range []struct {
+		name string
+		r    Responses
+		want string
+	}{
+		{"one host", Responses{
+			{Host: "h1", Response: "z", Flags: flags}, {Host: "h1", Response: "a"}, {Host: "h1", Response: "m"},
+		}, "h1: z\nh1: a\nh1: m"},
+		{"two hosts", Responses{
+			{Host: "h2", Response: "z", Flags: flags}, {Host: "h1", Response: "a"},
+			{Host: "h1", Response: "z"}, {Host: "h2", Response: "a"},
+			{Host: "h0", Response: "last"},
+		}, "h0: last\nh[1-2]: a\nh[1-2]: z"},
+		{"two hosts, the other one first", Responses{
+			{Host: "h1", Response: "a", Flags: flags}, {Host: "h1", Response: "z"},
+			{Host: "h0", Response: "last"},
+			{Host: "h2", Response: "z"}, {Host: "h2", Response: "a"},
+		}, "h0: last\nh[1-2]: a\nh[1-2]: z"},
+		{"no host names", Responses{
+			{Host: "h1", Response: "z", Flags: &Flags{Compress: true}}, {Host: "h1", Response: "a"}, {Host: "h2", Error: "bad"},
+		}, "z\na"},
+	} {
+		// The order was random, so look more than one time
+		for range 10 {
+			if got := tc.r.String(); got != tc.want {
+				t.Errorf("%s: String() = %q, want %q", tc.name, got, tc.want)
+				break
+			}
+		}
+	}
+}
+
 // Exact property: compressed output names each host one time, next to its own text.
 func TestCompressNamesEachHost(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
