@@ -13,12 +13,17 @@
 #   3. unpack the initrd as the filesystem of the containers, if the group has any
 #   4. start minimega from the image exactly as docker/README.md documents
 #   5. load tests/live/$LIVE_GROUP/topology.mm with "mm read" (the CLI path)
-#   6. run the Go tests in tests/live/$LIVE_GROUP over the command socket (the phenix path)
+#   6. run the tests in tests/live/$LIVE_GROUP over the command socket: Go
+#      tests (the phenix path), or pytest for a group with a conftest.py (the
+#      Python API: the checkout's lib/minimega, with bindings generated from
+#      the image's command definitions)
 #   7. collect diagnostics, tear the experiment down, and stop the container
 #
 # Requirements: Linux, root, Docker, /dev/kvm (not with LIVE_QEMU), the
 # openvswitch kernel module, and Go (unless LIVE_TEST_BIN points at a prebuilt test binary).
-# A group with containers also needs cpio and gzip.
+# A group with containers also needs cpio and gzip. A Python group also needs
+# Python 3.10 or newer with pytest, pydantic and loguru (the package's
+# dependencies).
 #
 # Environment:
 #   LIVE_GROUP            test group, a directory under tests/live with a
@@ -31,9 +36,11 @@
 #                         container (default: /tmp/minimega)
 #   LIVE_ARTIFACTS        output directory (default: ./live-artifacts)
 #   LIVE_TEST_BIN         prebuilt "go test -c -tags live" binary
-#   LIVE_TEST_ARGS        extra arguments for the test binary (e.g. -test.run)
+#   LIVE_TEST_ARGS        extra arguments for the test binary (e.g. -test.run),
+#                         or for pytest in a Python group (e.g. -k exec)
 #   LIVE_LOGLEVEL         minimega log level (default: info, or debug for a
 #                         group with containers)
+#   LIVE_PYTHON           Python with pytest for a Python group (default: python3)
 #   LIVE_KEEP=1           leave the experiment and container running
 #   LIVE_FORCE=1          replace an existing container and delete a non-empty
 #                         base directory
@@ -183,8 +190,40 @@ cp "${STAGE}/topology.mm" "${ARTIFACTS}/topology.mm"
 
 # --- test binary -------------------------------------------------------------
 
+# A group with a conftest.py is a pytest suite for the Python API; the others
+# are Go tests.
+PY_GROUP=0
+[[ -f "${SCRIPT_DIR}/${GROUP}/conftest.py" ]] && PY_GROUP=1
+PYTHON="${LIVE_PYTHON:-python3}"
+
 TEST_BIN="${LIVE_TEST_BIN:-}"
-if [[ -z "${TEST_BIN}" ]]; then
+if [[ "${PY_GROUP}" == "1" ]]; then
+    # The package's own requirements, read from lib/pyproject.toml.
+    requires="$(sed -n '/^dependencies = \[/,/^\]/p' "${ROOT_DIR}/lib/pyproject.toml" \
+        | grep -o '"[^"]*"' | tr -d '"' | paste -sd' ')"
+    # shellcheck disable=SC2086
+    "${PYTHON}" - ${requires} <<'PY' \
+        || die "${PYTHON} needs Python 3.10 or newer with pytest and ${requires}; set LIVE_PYTHON"
+import re, sys
+from importlib.metadata import PackageNotFoundError, version
+
+assert sys.version_info >= (3, 10), "Python 3.10 or newer"
+import pytest  # noqa: F401
+
+def ints(text):
+    return tuple(int(n) for n in re.findall(r"\d+", text)[:3])
+
+for req in sys.argv[1:]:
+    name, _, minimum = req.partition(">=")
+    try:
+        have = version(name)
+    except PackageNotFoundError:
+        sys.exit(f"{name} is not installed (need {req})")
+    if minimum and ints(have) < ints(minimum):
+        sys.exit(f"{name} {have} is installed (need {req})")
+PY
+    command -v go >/dev/null || die "go not found; the Python group builds pyapigen"
+elif [[ -z "${TEST_BIN}" ]]; then
     command -v go >/dev/null || die "go not found; set LIVE_TEST_BIN"
     TEST_BIN="$(mktemp -d)/live.test"
     log "compiling tests"
@@ -193,7 +232,11 @@ fi
 
 # --- start minimega ----------------------------------------------------------
 
+PY_DIR=""
 cleanup() {
+    # the Python group's staging copy, whatever LIVE_KEEP says (it keeps the
+    # container, not this)
+    [[ -n "${PY_DIR}" ]] && rm -rf "${PY_DIR}"
     if [[ "${LIVE_KEEP:-0}" == "1" ]]; then
         log "LIVE_KEEP=1: leaving ${CONTAINER} running"
         return
@@ -255,10 +298,44 @@ export LIVE_MM_BASE="${MM_BASE}" LIVE_MM_FILES="${MM_FILES}" LIVE_CONTAINER="${C
 export LIVE_NAMESPACE="${NAMESPACE}" LIVE_ARTIFACTS="${ARTIFACTS}"
 
 log "running tests"
-# shellcheck disable=SC2086
-"${TEST_BIN}" -test.v -test.timeout 60m -test.skip 'TestLive/ClearNamespace$' ${LIVE_TEST_ARGS:-} \
-    2>&1 | tee "${ARTIFACTS}/live-test.log"
-status=${PIPESTATUS[0]}
+if [[ "${PY_GROUP}" == "1" ]]; then
+    # Test the checkout's Python package, never code taken from the image:
+    # this runs as root on the host. The bindings are generated here by
+    # pyapigen from the "minimega -cli" command definitions of the minimega
+    # under test (JSON, read as data), so they match it. The minimega binary
+    # is reached through the container.
+    PY_DIR="$(mktemp -d)"
+    cp -r "${ROOT_DIR}/lib/minimega" "${PY_DIR}/minimega"
+    rm -f "${PY_DIR}/minimega/_bindings.py"
+    printf '#!/bin/sh\nexec docker exec -i %s minimega "$@"\n' "${CONTAINER}" > "${PY_DIR}/minimega-bin"
+    chmod +x "${PY_DIR}/minimega-bin"
+    # pyapigen imports internal/version, which is generated (not checked in)
+    "${ROOT_DIR}/scripts/version.bash" >/dev/null || die "unable to generate internal/version"
+    # This runs as root: give the files version.bash wrote to the checkout's
+    # owner, so they do not stay root-owned in the checkout.
+    chown "$(stat -c %u:%g "${ROOT_DIR}")" "${ROOT_DIR}/internal/version" \
+        "${ROOT_DIR}/internal/version/version.go" "${ROOT_DIR}/lib/VERSION" \
+        || die "unable to give internal/version back to the checkout's owner"
+    (cd "${ROOT_DIR}" && go build -o "${PY_DIR}/pyapigen" ./cmd/pyapigen) || die "unable to build pyapigen"
+    # "minimega 3.4.0 <revision> <date>": the bindings report the image's revision
+    revision="$(docker exec "${CONTAINER}" minimega -version 2>/dev/null | awk '{print $3}')"
+    [[ -n "${revision}" ]] || die "unable to read the image's minimega revision"
+    (cd "${PY_DIR}/minimega" && "${PY_DIR}/pyapigen" -revision "${revision}" "${PY_DIR}/minimega-bin") \
+        || die "unable to generate the Python bindings from the image's minimega"
+    # The summary reads this report: never one left by an earlier run.
+    rm -f "${ARTIFACTS}/live-test.xml"
+    # shellcheck disable=SC2086
+    PYTHONPATH="${PY_DIR}" \
+        timeout 60m "${PYTHON}" -m pytest -v -rs "${SCRIPT_DIR}/${GROUP}" \
+        --junitxml="${ARTIFACTS}/live-test.xml" ${LIVE_TEST_ARGS:-} \
+        2>&1 | tee "${ARTIFACTS}/live-test.log"
+    status=${PIPESTATUS[0]}
+else
+    # shellcheck disable=SC2086
+    "${TEST_BIN}" -test.v -test.timeout 60m -test.skip 'TestLive/ClearNamespace$' ${LIVE_TEST_ARGS:-} \
+        2>&1 | tee "${ARTIFACTS}/live-test.log"
+    status=${PIPESTATUS[0]}
+fi
 
 # --- diagnostics -------------------------------------------------------------
 
@@ -285,8 +362,27 @@ cp -r "${MM_FILES}/${NAMESPACE}/miniccc_responses" "${ARTIFACTS}/" 2>/dev/null |
 
 if [[ "${LIVE_KEEP:-0}" != "1" ]]; then
     log "tearing down"
-    "${TEST_BIN}" -test.v -test.run 'TestLive/ClearNamespace$' 2>&1 | tee -a "${ARTIFACTS}/live-test.log"
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || status=1
+    if [[ "${PY_GROUP}" == "1" ]]; then
+        # The Python bindings have no "clear namespace"; use the CLI. minimega
+        # -e exits 0 even when the command fails, so check that the
+        # namespace is gone too.
+        mm clear namespace "${NAMESPACE}" 2>&1 | tee -a "${ARTIFACTS}/live-test.log"
+        [[ ${PIPESTATUS[0]} -eq 0 ]] || status=1
+        # Only a valid listing (with its header) that lacks the namespace
+        # counts as a clean teardown; a failed query is a failed teardown.
+        if ! listing="$(mm .columns namespace namespace 2>&1)" \
+            || ! head -n1 <<<"${listing}" | grep -qw namespace; then
+            { echo "teardown failed: could not list namespaces:"; echo "${listing}"; } \
+                | tee -a "${ARTIFACTS}/live-test.log"
+            status=1
+        elif awk -F'|' 'NR > 1 { gsub(/ /, "", $2); print $2 }' <<<"${listing}" | grep -qx "${NAMESPACE}"; then
+            echo "teardown failed: namespace ${NAMESPACE} still exists" | tee -a "${ARTIFACTS}/live-test.log"
+            status=1
+        fi
+    else
+        "${TEST_BIN}" -test.v -test.run 'TestLive/ClearNamespace$' 2>&1 | tee -a "${ARTIFACTS}/live-test.log"
+        [[ ${PIPESTATUS[0]} -eq 0 ]] || status=1
+    fi
 fi
 
 # Markdown summary of every test (and the GitHub job summary in CI)
@@ -295,15 +391,45 @@ fi
     echo
     echo "Image: \`${IMAGE}\`"
     echo
-    echo "| result | test | time |"
-    echo "|---|---|---|"
-    grep -E '^\s*--- (PASS|FAIL|SKIP): TestLive/' "${ARTIFACTS}/live-test.log" |
-        sed -E 's/^\s*--- (PASS|FAIL|SKIP): TestLive\/(\S+) \(([^)]*)\).*/| \1 | \2 | \3 |/' |
-        sed -e 's/^| PASS/| ✅ pass/' -e 's/^| FAIL/| ❌ fail/' -e 's/^| SKIP/| ⏭️ skip/'
-    echo
-    echo "Totals: $(grep -cE '^\s*--- PASS: TestLive/' "${ARTIFACTS}/live-test.log") passed," \
-        "$(grep -cE '^\s*--- FAIL: TestLive/' "${ARTIFACTS}/live-test.log") failed," \
-        "$(grep -cE '^\s*--- SKIP: TestLive/' "${ARTIFACTS}/live-test.log") skipped"
+    if [[ "${PY_GROUP}" == "1" ]]; then
+        # From the JUnit report, not the console: LIVE_TEST_ARGS may change
+        # pytest's output (-q), but not the report.
+        "${PYTHON}" - "${ARTIFACTS}/live-test.xml" <<'PY' || echo "(no test report: pytest did not finish)"
+import sys
+import xml.etree.ElementTree as ET
+
+counts = {"pass": 0, "fail": 0, "skip": 0}
+print("| result | test |")
+print("|---|---|")
+for case in ET.parse(sys.argv[1]).iter("testcase"):
+    if case.find("failure") is not None:
+        mark, key = "❌ fail", "fail"
+    elif case.find("error") is not None:
+        mark, key = "❌ error", "fail"
+    elif case.find("skipped") is not None:
+        mark, key = "⏭️ skip", "skip"
+    else:
+        mark, key = "✅ pass", "pass"
+    counts[key] += 1
+    name = case.get("name", "").replace("|", "\\|")
+    print(f"| {mark} | {name} |")
+print()
+print(
+    f"Totals: {counts['pass']} passed, {counts['fail']} failed, "
+    f"{counts['skip']} skipped"
+)
+PY
+    else
+        echo "| result | test | time |"
+        echo "|---|---|---|"
+        grep -E '^\s*--- (PASS|FAIL|SKIP): TestLive/' "${ARTIFACTS}/live-test.log" |
+            sed -E 's/^\s*--- (PASS|FAIL|SKIP): TestLive\/(\S+) \(([^)]*)\).*/| \1 | \2 | \3 |/' |
+            sed -e 's/^| PASS/| ✅ pass/' -e 's/^| FAIL/| ❌ fail/' -e 's/^| SKIP/| ⏭️ skip/'
+        echo
+        echo "Totals: $(grep -cE '^\s*--- PASS: TestLive/' "${ARTIFACTS}/live-test.log") passed," \
+            "$(grep -cE '^\s*--- FAIL: TestLive/' "${ARTIFACTS}/live-test.log") failed," \
+            "$(grep -cE '^\s*--- SKIP: TestLive/' "${ARTIFACTS}/live-test.log") skipped"
+    fi
 } > "${ARTIFACTS}/summary.md"
 [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && cat "${ARTIFACTS}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
 

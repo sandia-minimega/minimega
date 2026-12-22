@@ -6,11 +6,13 @@ DST = debian/minimega
 %:
 	dh $@
 
-# Copy the license files that LICENSES/ links to, drop the xterm.js development files,
-# and generate the bash completion file, so that the package owns it.
+# Copy the license files that LICENSES/ links to, drop the xterm.js development files
+# and what building the Python package leaves in lib/, and generate the bash
+# completion file, so that the package owns it.
 execute_after_dh_install:
 	cp -rL ../LICENSES $(DST)/usr/share/doc/minimega/
 	rm -rf $(DST)/opt/minimega/web/xterm.js/.[!.]*
+	rm -rf $(DST)/opt/minimega/lib/build $(DST)/opt/minimega/lib/*.egg-info
 	mkdir -p $(DST)/usr/share/bash-completion/completions
 	../bin/minimega -completion bash > $(DST)/usr/share/bash-completion/completions/minimega
 
