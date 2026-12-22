@@ -294,3 +294,28 @@ func TestReadConfigReadError(t *testing.T) {
 		})
 	}
 }
+
+// Bug: a loop of parents was read until the process ended.
+func TestReadConfigParentLoop(t *testing.T) {
+	tests := []struct {
+		name  string
+		files map[string]string
+	}{
+		{"itself", map[string]string{
+			"head.conf": `parents = "head.conf"`,
+		}},
+		{"two files", map[string]string{
+			"head.conf": `parents = "b.conf"`,
+			"b.conf":    `parents = "head.conf"`,
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ReadConfig(filepath.Join(writeConfigs(t, tt.files), "head.conf"))
+			if err == nil || !strings.Contains(err.Error(), "is its own parent") {
+				t.Errorf("got error %v, want one that contains %q", err, "is its own parent")
+			}
+		})
+	}
+}

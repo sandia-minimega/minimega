@@ -10,6 +10,7 @@
 package vmconfig
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -60,7 +61,7 @@ outer:
 func ReadConfig(path string, constraints ...string) (c Config, err error) {
 	c.Path = path
 	c.Constraints = constraints
-	err = read(path, "", &c)
+	err = read(path, "", nil, &c)
 	return
 }
 
@@ -79,8 +80,15 @@ func (e *errReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// source is a config file and the folder that it is read from. Through a link, a
+// file can be in two folders and have different parents in each one.
+type source struct {
+	file, dir os.FileInfo
+}
+
 // reentrant read routine. Will be called recursively if a 'parents' key exists in the config file
-func read(path, prev string, c *Config) error {
+// chain has the files that are being read, from the head config to prev.
+func read(path, prev string, chain []source, c *Config) error {
 	f, err := os.Open(path)
 	if err != nil {
 		// file doesn't exist, let's try some path magic
@@ -100,6 +108,18 @@ func read(path, prev string, c *Config) error {
 		}
 	}
 	defer f.Close()
+
+	file, err := f.Stat()
+	dir, dirErr := os.Stat(filepath.Dir(path))
+	if err := errors.Join(err, dirErr); err != nil {
+		return err
+	}
+	for _, p := range chain {
+		if os.SameFile(p.file, file) && os.SameFile(p.dir, dir) {
+			return fmt.Errorf("config %v is its own parent", path)
+		}
+	}
+	chain = append(chain, source{file, dir})
 
 	// the scanner only prints a read error
 	r := &errReader{r: f}
@@ -154,7 +174,7 @@ func read(path, prev string, c *Config) error {
 		case "parents":
 			for _, i := range d {
 				log.Infoln("reading config:", i)
-				err = read(i, path, c)
+				err = read(i, path, chain, c)
 				c.Parents = append(c.Parents, i)
 				if err != nil {
 					return err
