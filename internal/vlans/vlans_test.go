@@ -34,6 +34,49 @@ func TestAllocateOutOfVLANs(t *testing.T) {
 	}
 }
 
+// A VLAN that is free again is found, also when the search went past it.
+func TestAllocateFreedVLAN(t *testing.T) {
+	tests := []struct {
+		name string
+		free func(v *VLANs) error
+		want int
+	}{
+		{"delete with a prefix", func(v *VLANs) error { v.Delete("", "a"); return nil }, 103},
+		{"move a range", func(v *VLANs) error { return v.SetRange("foo", 200, 202) }, 101},
+		{"move the start of a range", func(v *VLANs) error { return v.SetRange("foo", 102, 103) }, 101},
+		{"move the end of a range", func(v *VLANs) error { return v.SetRange("foo", 100, 102) }, 102},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := NewVLANs()
+			if err := v.SetRange("", 101, 105); err != nil {
+				t.Fatal(err)
+			}
+			// foo starts below the default range
+			if err := v.SetRange("foo", 100, 103); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"a", "b"} {
+				if _, _, err := v.Allocate("", name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, _, err := v.Allocate("", "c"); err != ErrOutOfVLANs {
+				t.Fatalf("Allocate(%q, %q) = %v, %v, want %v", "", "c", got, err, ErrOutOfVLANs)
+			}
+
+			if err := tt.free(v); err != nil {
+				t.Fatal(err)
+			}
+
+			if got, _, err := v.Allocate("", "c"); got != tt.want || err != nil {
+				t.Errorf("Allocate(%q, %q) = %v, %v, want %v, nil", "", "c", got, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestParallel(t *testing.T) {
 	v := NewVLANs()
 

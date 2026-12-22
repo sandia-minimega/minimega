@@ -214,6 +214,7 @@ func (v *VLANs) Delete(namespace, prefix string) {
 		if a.Namespace == namespace {
 			delete(v.byVLAN, vlan)
 			delete(v.byAlias, a)
+			v.rewind(vlan, vlan+1)
 		}
 	}
 
@@ -261,10 +262,16 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 		}
 	}
 
+	old := v.ranges[namespace]
 	v.ranges[namespace] = &Range{
 		Min:  min,
 		Max:  max,
 		Next: min,
+	}
+
+	// the default range can use the VLANs of the old range again
+	if old != nil && namespace != "" {
+		v.rewind(old.Min, old.Max)
 	}
 
 	return nil
@@ -351,14 +358,20 @@ func (v *VLANs) Unblacklist(vlan int) error {
 	delete(v.byVLAN, vlan)
 	delete(v.held, vlan)
 
-	// Move next counters back so that we can find the freed VLAN
-	for _, r := range v.ranges {
-		if r.Min <= vlan && vlan < r.Next {
-			r.Next = vlan
-		}
-	}
+	v.rewind(vlan, vlan+1)
 
 	return nil
+}
+
+// rewind moves the next counters back so that we can find the freed VLANs in
+// [start, end). This should only be invoked if the caller has acquired the lock
+// for v.
+func (v *VLANs) rewind(start, end int) {
+	for _, r := range v.ranges {
+		if first := max(start, r.Min); first < end && first < r.Next {
+			r.Next = first
+		}
+	}
 }
 
 // blacklisted returns true if the VLAN is blacklisted. This should only be
