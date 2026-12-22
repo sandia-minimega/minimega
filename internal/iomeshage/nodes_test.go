@@ -7,6 +7,7 @@ package iomeshage
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -226,5 +227,31 @@ func TestGetPeerPicksName(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// checkRefused checks that Get refuses the info that a peer sends.
+func checkRefused(t *testing.T, info Message) {
+	t.Helper()
+
+	net := meshtest.New()
+	a := join(t, net, "a")
+	playPeer(t, net, "evil", offer(info, []byte("evil")))
+
+	if err := getAndWait(t, a, "f"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("got %v, want ErrNotFound", err)
+	}
+	if diff := cmp.Diff(map[string]string{".": "directory"}, tree(t, a.base)); diff != "" {
+		t.Errorf("files (-want +got):\n%v", diff)
+	}
+}
+
+// Bug: the number of parts that a peer reports had no limit. A large one used
+// all the memory, and a negative one made an empty file or a panic.
+func TestGetInvalidPartCount(t *testing.T) {
+	for _, parts := range []int64{-1, maxParts + 1, math.MinInt64} {
+		t.Run(fmt.Sprint(parts), func(t *testing.T) {
+			checkRefused(t, Message{Part: parts, Perm: 0600})
+		})
 	}
 }

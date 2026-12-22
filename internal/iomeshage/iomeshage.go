@@ -24,6 +24,9 @@ import (
 const (
 	MAX_ATTEMPTS = 3
 	QUEUE_LEN    = 3
+
+	// maxParts is the most parts that a node can report for a file: 40 TiB
+	maxParts = 1 << 22
 )
 
 // mesh is what iomeshage needs from a meshage node.
@@ -192,6 +195,9 @@ func (iom *IOMeshage) info(file string) (*Files, error) {
 func checkInfo(file string, resp *Message) error {
 	if resp.Filename != file {
 		return fmt.Errorf("the answer is about %q", resp.Filename)
+	}
+	if resp.Part < 0 || resp.Part > maxParts {
+		return fmt.Errorf("invalid number of parts: %v", resp.Part)
 	}
 
 	return nil
