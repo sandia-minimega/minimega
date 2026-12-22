@@ -20,8 +20,12 @@ const BlacklistedVLAN = "BLACKLISTED"
 // VLANStart and VLANEnd are the default ranges for VLAN allocation
 const VLANStart, VLANEnd = 101, 4096
 
+// maxVLAN is the highest VLAN that exists
+const maxVLAN = 4095
+
 var ErrUnallocated = errors.New("unallocated")
 var ErrOutOfVLANs = errors.New("out of VLANs")
+var ErrInvalidVLAN = errors.New("invalid VLAN (0 <= vlan < 4096)")
 
 var Default = NewVLANs()
 
@@ -57,6 +61,11 @@ func NewVLANs() *VLANs {
 			},
 		},
 	}
+}
+
+// valid returns true if the VLAN exists.
+func valid(vlan int) bool {
+	return 0 <= vlan && vlan <= maxVLAN
 }
 
 // Allocate looks up the VLAN for the provided alias. If one has not already
@@ -134,8 +143,13 @@ outer:
 	return r.Next, nil
 }
 
-// AddAlias sets the VLAN for the provided alias.
+// AddAlias sets the VLAN for the provided alias. Returns ErrInvalidVLAN if the
+// VLAN does not exist.
 func (v *VLANs) AddAlias(namespace, alias string, vlan int) error {
+	if !valid(vlan) {
+		return ErrInvalidVLAN
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -239,6 +253,10 @@ func (v *VLANs) Delete(namespace, prefix string) {
 // SetRange reserves a range of VLANs for a particular namespace. VLANs are
 // allocated in the range [min, max).
 func (v *VLANs) SetRange(namespace string, min, max int) error {
+	if min < 0 || max > maxVLAN+1 {
+		return fmt.Errorf("invalid VLAN range (0 <= min, max <= %v)", maxVLAN+1)
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -293,12 +311,19 @@ func (v *VLANs) GetRanges() map[string]Range {
 
 // Blacklist marks a VLAN as manually configured which removes it from the
 // allocation pool. For instance, if a user runs `vm config net 100`, VLAN 100
-// would be marked as blacklisted.
-func (v *VLANs) Blacklist(vlan int) {
+// would be marked as blacklisted. Returns ErrInvalidVLAN if the VLAN does not
+// exist.
+func (v *VLANs) Blacklist(vlan int) error {
+	if !valid(vlan) {
+		return ErrInvalidVLAN
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
 	v.blacklist(vlan)
+
+	return nil
 }
 
 // blacklist the VLAN. This should only be invoked if the caller has acquired
@@ -416,8 +441,8 @@ func (v *VLANs) ParseVLAN(namespace, s string) (int, error) {
 	vlan, err := strconv.Atoi(a.Value)
 	if err == nil {
 		// Check to ensure that VLAN is sane
-		if vlan < 0 || vlan >= 4096 {
-			return 0, errors.New("invalid VLAN (0 <= vlan < 4096)")
+		if !valid(vlan) {
+			return 0, ErrInvalidVLAN
 		}
 
 		if _, ok := v.held[vlan]; ok {
@@ -518,8 +543,8 @@ func SetRange(prefix string, min, max int) error {
 func GetRanges() map[string]Range {
 	return Default.GetRanges()
 }
-func Blacklist(vlan int) {
-	Default.Blacklist(vlan)
+func Blacklist(vlan int) error {
+	return Default.Blacklist(vlan)
 }
 func GetBlacklist() []int {
 	return Default.GetBlacklist()

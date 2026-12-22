@@ -37,6 +37,9 @@ func newVLANsModel() *vlansModel {
 	}
 }
 
+// exists returns true for a VLAN from 0 to 4095.
+func exists(vlan int) bool { return 0 <= vlan && vlan <= 4095 }
+
 func (m *vlansModel) used(vlan int) bool {
 	for _, n := range m.aliases {
 		if n == vlan {
@@ -192,6 +195,8 @@ func TestVLANsStateMachine(t *testing.T) {
 	namespaces := rapid.SampledFrom([]string{"", "foo", "bar"})
 	names := rapid.SampledFrom([]string{"a", "ab", "b", "foo//a"})
 	vlans := rapid.IntRange(100, 105)
+	// mostly the small set, and the limits on both sides
+	anyVLAN := rapid.OneOf(vlans, vlans, vlans, rapid.SampledFrom([]int{-1, 0, 4095, 4096}))
 
 	rapid.Check(t, func(t *rapid.T) {
 		v := NewVLANs()
@@ -226,11 +231,11 @@ func TestVLANsStateMachine(t *testing.T) {
 				m.aliases[a] = got
 			},
 			"add alias": func(t *rapid.T) {
-				ns, name, vlan := namespaces.Draw(t, "namespace"), names.Draw(t, "name"), vlans.Draw(t, "vlan")
+				ns, name, vlan := namespaces.Draw(t, "namespace"), names.Draw(t, "name"), anyVLAN.Draw(t, "vlan")
 				a := ParseAlias(ns, name)
 
 				_, known := m.aliases[a]
-				wantErr := known || m.used(vlan)
+				wantErr := known || m.used(vlan) || !exists(vlan)
 
 				err := v.AddAlias(ns, name, vlan)
 				if (err != nil) != wantErr {
@@ -241,9 +246,14 @@ func TestVLANsStateMachine(t *testing.T) {
 				}
 			},
 			"blacklist": func(t *rapid.T) {
-				vlan := vlans.Draw(t, "vlan")
+				vlan := anyVLAN.Draw(t, "vlan")
 
-				v.Blacklist(vlan)
+				if err := v.Blacklist(vlan); (err != nil) != !exists(vlan) {
+					t.Fatalf("Blacklist(%v) error = %v, want an error: %v", vlan, err, !exists(vlan))
+				}
+				if !exists(vlan) {
+					return
+				}
 
 				maps.DeleteFunc(m.aliases, func(_ Alias, n int) bool { return n == vlan })
 				m.black[vlan] = true
@@ -290,14 +300,14 @@ func TestVLANsStateMachine(t *testing.T) {
 				m.stale[rapid.IntRange(0, len(m.stale)-1).Draw(t, "hold")]()
 			},
 			"parse number": func(t *rapid.T) {
-				ns, vlan := namespaces.Draw(t, "namespace"), vlans.Draw(t, "vlan")
+				ns, vlan := namespaces.Draw(t, "namespace"), anyVLAN.Draw(t, "vlan")
 				s := rapid.SampledFrom([]string{"", "bar//"}).Draw(t, "prefix") + strconv.Itoa(vlan)
 
 				got, err := v.ParseVLAN(ns, s)
 
-				if _, held := m.held[vlan]; held {
+				if _, held := m.held[vlan]; held || !exists(vlan) {
 					if err == nil {
-						t.Fatalf("ParseVLAN(%q, %q) = %v, nil, want an error for a held VLAN", ns, s, got)
+						t.Fatalf("ParseVLAN(%q, %q) = %v, nil, want an error for a held or invalid VLAN", ns, s, got)
 					}
 					return
 				}
@@ -329,19 +339,19 @@ func TestVLANsStateMachine(t *testing.T) {
 				m.delete(ns, prefix)
 			},
 			"set range": func(t *rapid.T) {
-				ns, lo := namespaces.Draw(t, "namespace"), vlans.Draw(t, "min")
+				ns, lo := namespaces.Draw(t, "namespace"), anyVLAN.Draw(t, "min")
 				hi := lo + rapid.IntRange(1, 4).Draw(t, "size")
 
-				var overlap bool
+				wantErr := !exists(lo) || !exists(hi-1)
 				for ns2, r := range m.ranges {
 					if ns2 != ns && ns2 != "" {
-						overlap = overlap || (lo < r[1] && r[0] < hi)
+						wantErr = wantErr || (lo < r[1] && r[0] < hi)
 					}
 				}
 
 				err := v.SetRange(ns, lo, hi)
-				if (err != nil) != overlap {
-					t.Fatalf("SetRange(%q, %v, %v) = %v with the ranges %v, want an error: %v", ns, lo, hi, err, m.ranges, overlap)
+				if (err != nil) != wantErr {
+					t.Fatalf("SetRange(%q, %v, %v) = %v with the ranges %v, want an error: %v", ns, lo, hi, err, m.ranges, wantErr)
 				}
 				if err == nil {
 					m.ranges[ns] = [2]int{lo, hi}

@@ -60,6 +60,75 @@ func TestVLANsAddMeshageSourceDoesNotBroadcast(t *testing.T) {
 	}
 }
 
+// The commands reject a VLAN that does not exist.
+func TestVLANsCLILimits(t *testing.T) {
+	ns := &Namespace{Name: "vlan-limits"}
+	setupClearVLANsBlacklist(t, ns)
+
+	tests := []struct {
+		cmd  string
+		want string
+	}{
+		{"vlans add foo 4096", "invalid VLAN (0 <= vlan < 4096)"},
+		{"vlans blacklist 4096", "invalid VLAN (0 <= vlan < 4096)"},
+		{"vlans range 200 4097", "invalid VLAN range (0 <= min, max <= 4096)"},
+	}
+
+	for _, tt := range tests {
+		if got := runCmdErr(t, ns, tt.cmd); got != tt.want {
+			t.Errorf("%q error = %q, want %q", tt.cmd, got, tt.want)
+		}
+	}
+
+	runCmdOK(t, ns, "vlans blacklist 4095")
+	runCmdOK(t, ns, "vlans range 200 4096")
+}
+
+func TestRecoverVLANs(t *testing.T) {
+	tests := []struct {
+		name    string
+		rows    string
+		want    map[string]int // by alias, 0 for an alias that is not recovered
+		wantErr string
+	}{
+		{
+			name: "VLANs that do not exist",
+			rows: "foo//a 101\nfoo//old 5000\nfoo//b 102\nfoo//neg -1\nbar//c 4095\n",
+			want: map[string]int{"foo//a": 101, "foo//old": 0, "foo//b": 102, "foo//neg": 0, "bar//c": 4095},
+		},
+		{
+			name:    "VLAN with two aliases",
+			rows:    "foo//a 101\nfoo//b 101\n",
+			want:    map[string]int{"foo//a": 101, "foo//b": 0},
+			wantErr: "unable to add VLAN alias foo//b (ID 101): vlan already in use",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupClearVLANsBlacklist(t)
+
+			if err := os.WriteFile(filepath.Join(*f_base, "vlans"), []byte("Alias VLAN\n"+tt.rows), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			got := ""
+			if err := recoverVLANs(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("recoverVLANs() error = %q, want %q", got, tt.wantErr)
+			}
+
+			for alias, want := range tt.want {
+				if got, _ := vlans.GetVLAN("", alias); got != want {
+					t.Errorf("VLAN of %v = %v, want %v", alias, got, want)
+				}
+			}
+		})
+	}
+}
+
 // setupClearVLANsBlacklist replaces the global VLAN, base directory, and
 // namespace state with fresh state for the test and restores it afterward.
 func setupClearVLANsBlacklist(t *testing.T, nss ...*Namespace) {

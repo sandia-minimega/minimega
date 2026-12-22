@@ -5,6 +5,7 @@
 package vlans
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
-	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -257,11 +257,77 @@ func TestTabularConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// SetRange looped over each number of the range with the lock held, so a large max stopped all VLAN calls.
-func TestSetRangeLarge(t *testing.T) {
-	v := NewVLANs()
+// A call with a VLAN that does not exist gives an error with the limits, and changes nothing.
+func TestVLANLimits(t *testing.T) {
+	tests := []struct {
+		vlan    int
+		wantErr bool
+	}{
+		{math.MinInt, true},
+		{-1, true},
+		{0, false},
+		{4095, false},
+		{4096, true},
+		{math.MaxInt, true},
+	}
 
-	polltest.Within(t, "SetRange", func() { v.SetRange("foo", 200, math.MaxInt) })
+	const want = "invalid VLAN (0 <= vlan < 4096)"
+
+	for _, tt := range tests {
+		v := NewVLANs()
+
+		calls := []struct {
+			name string
+			err  error
+		}{
+			{"AddAlias", v.AddAlias("foo", "a", tt.vlan)},
+			{"Blacklist", v.Blacklist(tt.vlan)},
+		}
+		for _, c := range calls {
+			if !tt.wantErr && c.err != nil {
+				t.Errorf("%v of VLAN %v = %v, want nil", c.name, tt.vlan, c.err)
+			}
+			if tt.wantErr && (!errors.Is(c.err, ErrInvalidVLAN) || c.err.Error() != want) {
+				t.Errorf("%v of VLAN %v = %v, want %q", c.name, tt.vlan, c.err, want)
+			}
+		}
+
+		if _, err := v.GetAlias(tt.vlan); (err != nil) != tt.wantErr {
+			t.Errorf("GetAlias(%v) error = %v, want an error: %v", tt.vlan, err, tt.wantErr)
+		}
+	}
+}
+
+// The upper end of a range is not part of it.
+func TestSetRangeLimits(t *testing.T) {
+	tests := []struct {
+		min, max int
+		wantErr  bool
+	}{
+		{-1, 200, true},
+		{0, 200, false},
+		{4095, 4096, false},
+		{4095, 4097, true},
+		{4096, 4097, true},
+		{200, math.MaxInt, true},
+	}
+
+	const want = "invalid VLAN range (0 <= min, max <= 4096)"
+
+	for _, tt := range tests {
+		v := NewVLANs()
+
+		err := v.SetRange("foo", tt.min, tt.max)
+		if !tt.wantErr && err != nil {
+			t.Errorf("SetRange(%q, %v, %v) = %v, want nil", "foo", tt.min, tt.max, err)
+		}
+		if tt.wantErr && (err == nil || err.Error() != want) {
+			t.Errorf("SetRange(%q, %v, %v) = %v, want %q", "foo", tt.min, tt.max, err, want)
+		}
+		if _, ok := v.GetRanges()["foo"]; ok == tt.wantErr {
+			t.Errorf("GetRanges() has a range after SetRange(%q, %v, %v): %v, want %v", "foo", tt.min, tt.max, ok, !tt.wantErr)
+		}
+	}
 }
 
 func TestSetRangeWarnsOfUsedVLANs(t *testing.T) {
