@@ -167,8 +167,11 @@ type cccPeer struct {
 
 	reply chan *Message // the handshake reply, closed when the peer stops
 	msgs  chan *Message // later messages except TUNNEL and HEARTBEAT
-	stop  chan struct{}
-	done  chan struct{}
+	// heartbeats gets a value for a HEARTBEAT when it is empty
+	heartbeats chan struct{}
+
+	stop chan struct{}
+	done chan struct{}
 }
 
 // startPeer writes prefix, the magic bytes, and m to conn, reads the
@@ -178,12 +181,13 @@ func startPeer(t *testing.T, conn net.Conn, prefix string, m Message) *cccPeer {
 	t.Helper()
 
 	p := &cccPeer{
-		conn:  conn,
-		enc:   gob.NewEncoder(conn),
-		reply: make(chan *Message, 1),
-		msgs:  make(chan *Message, 256),
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
+		conn:       conn,
+		enc:        gob.NewEncoder(conn),
+		reply:      make(chan *Message, 1),
+		msgs:       make(chan *Message, 256),
+		heartbeats: make(chan struct{}, 1),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 
 	t.Cleanup(func() {
@@ -222,6 +226,12 @@ func startPeer(t *testing.T, conn net.Conn, prefix string, m Message) *cccPeer {
 			var m Message
 			if err := dec.Decode(&m); err != nil {
 				return
+			}
+			if m.Type == MESSAGE_HEARTBEAT {
+				select {
+				case p.heartbeats <- struct{}{}:
+				default:
+				}
 			}
 			if m.Type == MESSAGE_TUNNEL || m.Type == MESSAGE_HEARTBEAT {
 				continue

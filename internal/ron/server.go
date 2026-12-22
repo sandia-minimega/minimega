@@ -1122,17 +1122,19 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		// older clients from failing against this version of the server (sending a
 		// message to a client that doesn't recognize the message type will cause
 		// the client to fail).
+		// copy the UUID: the handshake unmangles m.Client.UUID after this
+		hbUUID := m.Client.UUID
 		go func() {
 			t := time.NewTicker(s.heartbeatInterval())
 
 			for {
 				select {
 				case <-c.cancelHeartbeat:
-					log.Debug("stopping heartbeats to client %s", m.Client.UUID)
+					log.Debug("stopping heartbeats to client %s", hbUUID)
 					t.Stop()
 					return
 				case <-t.C:
-					log.Debug("sending HEARTBEAT to client %s", m.Client.UUID)
+					log.Debug("sending HEARTBEAT to client %s", hbUUID)
 					m := Message{Type: MESSAGE_HEARTBEAT, Version: "v1"}
 					c.sendMessage(&m) // a loss of connection is detected elsewhere.
 				}
