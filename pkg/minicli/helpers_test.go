@@ -6,6 +6,9 @@ package minicli
 
 import "testing"
 
+// startFlags are the default flags of the package, from before any test.
+var startFlags = defaultFlags
+
 // isolate gives the test a minicli of its own: the builtins and hs, the
 // default flags, no aliases, no history, and the hostname "local". The state
 // from before the test comes back in the cleanup.
@@ -23,6 +26,7 @@ func isolate(tb testing.TB, hs ...*Handler) {
 	})
 
 	Reset()
+	defaultFlags = startFlags
 	aliases = map[string]string{}
 	hostname = "local"
 

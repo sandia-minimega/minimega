@@ -5,11 +5,19 @@
 package minicli
 
 import (
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
+
+	"github.com/sandia-minimega/minimega/v2/pkg/ranges"
 )
 
 // sortData is in a random order and the third column is the correct order.
@@ -20,16 +28,6 @@ var sortData = [][]string{
 	[]string{"a", "b", "1"},
 	[]string{"e", "a", "5"},
 	[]string{"c", "a", "3"},
-}
-
-// sortDataInts is in a random order and the third column is the correct order.
-var sortDataInts = [][]string{
-	[]string{"2", "b", "2"},
-	[]string{"0", "a", "0"},
-	[]string{"4", "a", "4"},
-	[]string{"1", "b", "1"},
-	[]string{"5", "a", "5"},
-	[]string{"3", "a", "3"},
 }
 
 func TestSort(t *testing.T) {
@@ -46,17 +44,12 @@ func TestSort(t *testing.T) {
 	}
 }
 
-func TestSortInts(t *testing.T) {
-	data := make([][]string, len(sortDataInts))
-	copy(data, sortData)
+func TestSortEqualRows(t *testing.T) {
+	data := table{{"b", "1"}, {"a", "2"}, {"b", "1"}, {"a", "2"}}
+	sort.Sort(data)
 
-	sort.Sort(table(data))
-
-	for i := 0; i < len(data); i++ {
-		v, _ := strconv.Atoi(data[i][2])
-		if i != v {
-			t.Errorf("out of order, %v: %v", i, data)
-		}
+	if diff := cmp.Diff(table{{"a", "2"}, {"a", "2"}, {"b", "1"}, {"b", "1"}}, data); diff != "" {
+		t.Errorf("sorted rows (-want +got):\n%s", diff)
 	}
 }
 
@@ -124,6 +117,8 @@ func TestFullString(t *testing.T) {
 }
 
 func TestRenderWithoutFlags(t *testing.T) {
+	isolate(t)
+
 	r := widthResponses(0, defaultMode)
 	r[0].Flags = nil
 	first := r[0]
@@ -143,7 +138,8 @@ func TestRenderWithoutFlags(t *testing.T) {
 	}
 }
 
-func TestRenderModes(t *testing.T) {
+// The width limit applies only to tables, so String and FullString agree in the other modes.
+func TestFullStringModes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode int
@@ -172,6 +168,8 @@ func TestEmptyResponses(t *testing.T) {
 }
 
 func TestRenderConcurrent(t *testing.T) {
+	isolate(t)
+
 	for _, defaults := range []bool{false, true} {
 		r := widthResponses(12, defaultMode)
 		if defaults {
@@ -191,64 +189,182 @@ func TestRenderConcurrent(t *testing.T) {
 	}
 }
 
-func TestWidthBuiltin(t *testing.T) {
-	Reset()
+func TestRenderModes(t *testing.T) {
+	isolate(t, responseHandlers()...)
 
-	orig := defaultFlags
-	defer func() { defaultFlags = orig }()
+	table := tabTable(tabRow1, tabRow9, tabRow10)
+	csvRows := "h1,1,c,\nh2,9,a,[u v]\nh2,10,b,\"x,y\""
 
-	MustRegister(&Handler{
-		Patterns: []string{".width [width]", ".width <width> (command)"},
-		Call:     cliWidth,
-	})
-	MustRegister(&Handler{
-		Patterns: []string{"tab"},
-		Call: func(c *Command, out chan<- Responses) {
-			out <- Responses{&Response{
-				Host:    "h",
-				Header:  []string{"col"},
-				Tabular: [][]string{{"abcdefghij"}},
-			}}
+	for _, tc := range []struct{ line, want, wantErr string }{
+		{"tab", table, ""},
+		{".compress false tab", table, ""},
+		{".headers false tab", "h1   | 1  | c  | \nh2   | 9  | a  | [u v]\nh2   | 10 | b  | x,y", ""},
+		{".annotate false tab", "id   | name | note\n1    | c    | \n9    | a    | [u v]\n10   | b    | x,y", ""},
+		{".annotate false .headers false .columns name tab", "a\nb\nc", ""},
+		{".sort false tab", tabTable(tabRow10, tabRow9, tabRow1), ""},
+		{".width 4 tab", strings.Replace(table, "[u v]", "[...", 1), ""},
+		{".csv true tab", "host,id,name,note\n" + csvRows, ""},
+		{".csv true .headers false tab", csvRows, ""},
+		{"simple", "h3: other\nh[1-2]: ok", "Error (h4): bad"},
+		{".annotate false simple", "other\nok", "Error (h4): bad"},
+		{".compress false simple", "h1: ok\nh2: ok\nh3: other", "Error (h4): bad"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			if diff := cmp.Diff([]string{tc.want, tc.wantErr}, renderLine(t, tc.line)); diff != "" {
+				t.Errorf("output and errors (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// renderLine runs line, which must give one batch, and returns its String and its Error.
+func renderLine(t *testing.T, line string) []string {
+	t.Helper()
+
+	got := runBatches(t, line)
+	if len(got) != 1 {
+		t.Fatalf("%s gives %d batches, want 1", line, len(got))
+	}
+
+	return []string{got[0].Out, got[0].Err}
+}
+
+func TestRenderJSON(t *testing.T) {
+	isolate(t, responseHandlers()...)
+
+	var got []map[string]any
+	if err := json.Unmarshal([]byte(renderLine(t, ".json true tab")[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+
+	header := []any{"id", "name", "note"}
+	want := []map[string]any{
+		{
+			"Host": "h2", "Response": "", "Header": header, "Error": "", "Data": nil,
+			"Tabular": []any{[]any{"10", "b", "x,y"}, []any{"9", "a", "[u v]"}},
 		},
-	})
+		{
+			"Host": "h1", "Response": "", "Header": header, "Error": "", "Data": nil,
+			"Tabular": []any{[]any{"1", "c", ""}},
+		},
+	}
 
-	run := func(cmd string) Responses {
-		t.Helper()
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("JSON of tab (-want +got):\n%s", diff)
+	}
 
-		out, err := ProcessString(cmd, false)
+	if got := renderLine(t, ".json true simple")[1]; got != "Error (h4): bad" {
+		t.Errorf("Error() in JSON mode = %q", got)
+	}
+
+	r := Responses{{Data: make(chan int), Flags: &Flags{Mode: jsonMode}}}
+	if got, want := r.String(), "json: unsupported type: chan int"; got != want {
+		t.Errorf("a response that JSON cannot hold gives %q, want %q", got, want)
+	}
+}
+
+func TestErrorLines(t *testing.T) {
+	r := Responses{{Host: "h1", Error: "one"}, {Host: "h2", Response: "ok"}, {Host: "h3", Error: "two"}, {Host: "h4", Response: "ok"}}
+
+	if got, want := r.Error(), "Error (h1): one\nError (h3): two"; got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
+	}
+}
+
+func TestRenderMismatch(t *testing.T) {
+	isolate(t)
+
+	id := []string{"id"}
+	row := [][]string{{"1"}}
+	table := "host | id\nh1   | 1"
+
+	for _, tc := range []struct {
+		name string
+		r    Responses
+		want string
+	}{
+		{"table and simple", Responses{{Host: "h1", Header: id, Tabular: row}, {Host: "h2", Response: "ok"}}, "header mismatch, hosts: h1, h2"},
+		{"two headers", Responses{{Host: "h1", Header: id, Tabular: row}, {Host: "h2", Header: []string{"idx"}, Tabular: row}}, "header mismatch, hosts: h1, h2"},
+		{"table with no header and simple", Responses{{Host: "h1", Tabular: row}, {Host: "h2", Response: "ok"}}, "responses mix simple and tabular data"},
+		{"long row", Responses{{Host: "h1", Header: id, Tabular: [][]string{{"1", "2"}}}}, "tabular width mismatch, host: h1, row: 0"},
+		{"table and error", Responses{{Host: "h1", Header: id, Tabular: row}, {Host: "h2", Error: "bad"}}, table},
+		{"table and no rows", Responses{{Host: "h1", Header: id, Tabular: row}, {Host: "h2", Header: id}}, table},
+		{"one error", Responses{{Host: "h1", Error: "bad"}}, ""},
+		{"two errors", Responses{{Host: "h1", Error: "bad"}, {Host: "h2", Error: "bad"}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.r.String(); got != tc.want {
+				t.Errorf("String() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Exact property: encoding/csv reads the CSV output back to the header and the
+// rows. The first and the last cell have no space at the edge, because String
+// trims its output.
+func TestCSVRoundTrip(t *testing.T) {
+	cell := rapid.StringOf(rapid.SampledFrom([]rune("ab,\"' |é\n")))
+
+	rapid.Check(t, func(t *rapid.T) {
+		want := [][]string{{"first", "middle", "last"}}
+		r := &Response{Header: want[0], Flags: &Flags{Headers: true, Mode: csvMode}}
+
+		for i, v := range rapid.SliceOfN(cell, 1, 6).Draw(t, "cells") {
+			row := []string{strconv.Itoa(i), v, "end"}
+			want = append(want, row)
+			r.Tabular = append(r.Tabular, row)
+		}
+
+		out := Responses{r}.String()
+
+		got, err := csv.NewReader(strings.NewReader(out)).ReadAll()
 		if err != nil {
-			t.Fatalf("%v: %v", cmd, err)
+			t.Fatalf("reading %q: %v", out, err)
 		}
 
-		var res Responses
-		for r := range out {
-			res = append(res, r...)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("rows of %q (-want +got):\n%s", out, diff)
 		}
-		return res
-	}
+	})
+}
 
-	if got := run(".width")[0].Response; got != strconv.Itoa(DefaultWidth) {
-		t.Errorf("default width = %v, want %v", got, DefaultWidth)
-	}
+// Exact property: compressed output names each host one time, next to its own text.
+func TestCompressNamesEachHost(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		want := map[string]string{}
 
-	if got := run(".width 5 tab").String(); got != "host | col\nh    | ab..." {
-		t.Errorf("per-command width: got %q", got)
-	}
+		var r Responses
 
-	if defaultFlags.Width != DefaultWidth {
-		t.Errorf("per-command width changed default: %v", defaultFlags.Width)
-	}
+		for _, n := range rapid.SliceOfNDistinct(rapid.IntRange(1, 40), 2, 12, rapid.ID).Draw(t, "hosts") {
+			host := fmt.Sprintf("kn%d", n)
+			want[host] = rapid.SampledFrom([]string{"up", "down", "a: b"}).Draw(t, "text")
+			r = append(r, &Response{Host: host, Response: want[host]})
+		}
 
-	run(".width 0")
-	if defaultFlags.Width != 0 {
-		t.Errorf("global width = %v, want 0", defaultFlags.Width)
-	}
+		r[0].Flags = &Flags{Annotate: true, Compress: true}
+		out := r.String()
+		got := map[string]string{}
 
-	if r := run(".width -1"); r[0].Error == "" {
-		t.Errorf("expected error for negative width")
-	}
+		for _, line := range strings.Split(out, "\n") {
+			hosts, text, _ := strings.Cut(line, ": ")
 
-	if r := run(".width foo tab"); r[0].Error == "" {
-		t.Errorf("expected error for invalid width")
-	}
+			names, err := ranges.SplitList(hosts)
+			if err != nil {
+				t.Fatalf("SplitList(%q): %v", hosts, err)
+			}
+
+			for _, host := range names {
+				if _, ok := got[host]; ok {
+					t.Fatalf("%s is two times in\n%s", host, out)
+				}
+
+				got[host] = text
+			}
+		}
+
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("hosts (-want +got):\n%s\nin\n%s", diff, out)
+		}
+	})
 }
