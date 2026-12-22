@@ -326,15 +326,19 @@ func parseFilter(s string) (filter, error) {
 	}, nil
 }
 
+// findColumn returns the index of the header that is column, or that is the
+// only one with the prefix column. It ignores letter case.
 func findColumn(headers []string, column string) (int, error) {
+	lower := strings.ToLower(column)
+
 	foundI := -1
 	for i, header := range headers {
 		// if it's an exact match, don't check any further for collisions
-		if strings.ToLower(header) == column {
+		if strings.ToLower(header) == lower {
 			return i, nil
 		}
 
-		if !strings.HasPrefix(strings.ToLower(header), column) {
+		if !strings.HasPrefix(strings.ToLower(header), lower) {
 			continue
 		}
 
@@ -438,7 +442,8 @@ outer:
 }
 
 func cliColumns(c *Command, out chan<- Responses) {
-	columns := strings.Split(c.StringArgs["columns"], ",")
+	requested := strings.Split(c.StringArgs["columns"], ",")
+	columns := requested
 
 	c.Subcommand.SetRecord(false)
 
@@ -446,6 +451,7 @@ outer:
 	for resps := range ProcessCommand(c.Subcommand) {
 		// The reader can still hold the header of the last batch, so do not write to it
 		columns = append([]string(nil), columns...)
+		resolved := false // a response of this batch has set columns
 
 		for _, r := range resps {
 			if r.Header == nil {
@@ -459,6 +465,11 @@ outer:
 
 			tabular := make([][]string, len(r.Tabular))
 			for i, col := range columns {
+				// Prefer the column of the last response, so that a prefix keeps its meaning
+				if _, err := findColumn(r.Header, col); err != nil && !resolved {
+					col = requested[i]
+				}
+
 				foundJ, err := findRespColumn(r, col)
 
 				if err != nil {
@@ -480,6 +491,7 @@ outer:
 
 			r.Tabular = tabular
 			r.Header = columns
+			resolved = true
 		}
 
 		out <- resps

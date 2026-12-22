@@ -150,7 +150,18 @@ func TestFilter(t *testing.T) {
 }
 
 func TestColumns(t *testing.T) {
-	isolate(t, responseHandlers()...)
+	// Two batches, and the first one is from two hosts
+	isolate(t, append(responseHandlers(), canned("upper", func() []Responses {
+		id := func(host string) *Response {
+			return &Response{Host: host, Header: []string{"ID", "Name"}, Tabular: [][]string{{host + "-id", "x"}}}
+		}
+
+		return []Responses{{id("h1"), id("h2")}, {id("h3")}}
+	}), canned("nn", func() []Responses {
+		return []Responses{{{Host: "h1", Header: []string{"name", "names"}, Tabular: [][]string{{"a", "b"}}}}}
+	}))...)
+
+	upper := []batch{{2, "host | ID\nh1   | h1-id\nh2   | h2-id", ""}, {1, "host | ID\nh3   | h3-id", ""}}
 
 	for _, tc := range []struct {
 		line string
@@ -162,6 +173,14 @@ func TestColumns(t *testing.T) {
 		{".columns na half", []batch{{2, "host | name\nh1   | a", ""}}},
 		{".columns name .filter id=10 tab", []batch{{2, "host | name\nh2   | b", ""}}},
 		{".filter id=10 .columns name tab", []batch{{1, "", "Error (local): no such column `id`"}}},
+		{".columns NAME,Id tab", []batch{{2, "host | name | id\nh1   | c    | 1\nh2   | a    | 9\nh2   | b    | 10", ""}}},
+		{".columns NA tab", []batch{{2, "host | name\nh1   | c\nh2   | a\nh2   | b", ""}}},
+		{".columns NAME nn", []batch{{1, "host | name\nh1   | a", ""}}},
+		{".columns N tab", []batch{{1, "", "Error (local): ambiguous column `N`"}}},
+		{".columns Bogus tab", []batch{{1, "", "Error (local): no such column `Bogus`"}}},
+		{".columns id upper", upper},
+		{".columns ID upper", upper},
+		{".columns i upper", upper},
 		{".columns bogus tab", []batch{{1, "", "Error (local): no such column `bogus`"}}},
 		{".columns n tab", []batch{{1, "", "Error (local): ambiguous column `n`"}}},
 		{".columns id ok", []batch{{1, "h1: ok", ""}}},
@@ -468,6 +487,22 @@ func TestColumnsKeepsResolvedName(t *testing.T) {
 	}))
 
 	want := []batch{{1, "host | name\nh1   | a", ""}, {1, "host | name\nh2   | b", ""}}
+	if diff := cmp.Diff(want, runBatches(t, ".columns na two")); diff != "" {
+		t.Errorf("batches (-want +got):\n%s", diff)
+	}
+}
+
+// A name that the first batch resolves is not in the next batch, so the text of the user decides.
+func TestColumnsResolvesEachBatch(t *testing.T) {
+	isolate(t, canned("two", func() []Responses {
+		return []Responses{
+			{{Host: "h1", Header: []string{"names"}, Tabular: [][]string{{"a"}}}},
+			{{Host: "h2", Header: []string{"name"}, Tabular: [][]string{{"b"}}}},
+			{{Host: "h3", Header: []string{"id"}, Tabular: [][]string{{"c"}}}},
+		}
+	}))
+
+	want := []batch{{1, "host | names\nh1   | a", ""}, {1, "host | name\nh2   | b", ""}, {1, "", "Error (local): no such column `na`"}}
 	if diff := cmp.Diff(want, runBatches(t, ".columns na two")); diff != "" {
 		t.Errorf("batches (-want +got):\n%s", diff)
 	}
