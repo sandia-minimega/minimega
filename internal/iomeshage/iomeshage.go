@@ -199,6 +199,10 @@ func checkInfo(file string, resp *Message) error {
 	if resp.Part < 0 || resp.Part > maxParts {
 		return fmt.Errorf("invalid number of parts: %v", resp.Part)
 	}
+	// a node sends only the permission bits: refuse setuid and the like
+	if resp.Perm != resp.Perm.Perm() {
+		return fmt.Errorf("invalid permissions: %v", resp.Perm)
+	}
 
 	return nil
 }

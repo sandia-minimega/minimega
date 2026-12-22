@@ -255,3 +255,8 @@ func TestGetInvalidPartCount(t *testing.T) {
 		})
 	}
 }
+
+// Bug: a peer could make a file setuid.
+func TestGetInvalidPerm(t *testing.T) {
+	checkRefused(t, Message{Part: 1, Perm: 0755 | os.ModeSetuid})
+}
