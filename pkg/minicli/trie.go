@@ -270,15 +270,3 @@ func (p *patternTrie) help(input inputItems) []*Handler {
 
 	return flatten()
 }
-
-func (p *patternTrie) dump(depth int) {
-	indent := strings.Repeat("  ", depth)
-	if p.Handler != nil {
-		log.Info("%vHandler: %v", indent, p.Handler.HelpShort)
-	}
-	log.Info("%vChildren:", indent)
-	for k, v := range p.Children {
-		log.Info("%v Pattern: %v", indent, k)
-		v.dump(depth + 1)
-	}
-}
