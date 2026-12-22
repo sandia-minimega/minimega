@@ -134,3 +134,18 @@ func TestSnoopParser(t *testing.T) {
 		}
 	}
 }
+
+// updateIP stored "<nil>" for each IPv6 address.
+func TestUpdateIP(t *testing.T) {
+	mac := net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}.String()
+
+	b := newTestBridge(&fakeReaper{})
+	b.taps["vm"] = &Tap{Name: "vm", MAC: mac}
+
+	for _, ip := range []string{"10.0.0.7", "fd00::7", "fe80::7"} {
+		b.updateIP(mac, net.ParseIP(ip))
+	}
+	if tap := b.taps["vm"]; tap.IP4 != "10.0.0.7" || tap.IP6 != "fd00::7" {
+		t.Errorf("IP4 %q and IP6 %q, want 10.0.0.7 and fd00::7", tap.IP4, tap.IP6)
+	}
+}
