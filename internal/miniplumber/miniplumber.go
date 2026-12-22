@@ -50,8 +50,9 @@ var queryTimeout = TIMEOUT
 // been deleted, and possibly made again under the same name.
 var errPipeReplaced = errors.New("pipe was deleted or replaced")
 
-// errPipelineDone reports that a pipeline ended before its FIFO had a reader.
-var errPipelineDone = errors.New("pipeline is done")
+// errPipelineDeleted reports the delete of a pipeline that waits for a reader
+// of its FIFO.
+var errPipelineDeleted = errors.New("pipeline was deleted")
 
 const (
 	MESSAGE_FORWARD = iota
@@ -119,6 +120,11 @@ type pipeline struct {
 	production []string
 	done       chan bool
 	canceler   sync.Once
+
+	// deleted closes when the user deletes the pipeline. done also closes when
+	// a stage ends, and then the file terminal must still open and write.
+	deleted chan struct{}
+	deleter sync.Once
 
 	// wg tracks terminal I/O that must finish before the pipeline is removed
 	wg sync.WaitGroup
@@ -401,6 +407,7 @@ func (p *Plumber) Plumb(production ...string) error {
 		name:       name,
 		production: production,
 		done:       make(chan bool),
+		deleted:    make(chan struct{}),
 	}
 
 	go p.startPipeline(p.pipelines[name])
@@ -493,7 +500,7 @@ func (p *Plumber) PipelineDelete(production ...string) error {
 	if pp, ok := p.pipelines[name]; !ok {
 		return fmt.Errorf("no such pipeline: %v", production)
 	} else {
-		pp.cancel()
+		pp.delete()
 		return nil
 	}
 }
@@ -503,7 +510,7 @@ func (p *Plumber) PipelineDeleteAll() error {
 	defer p.lock.Unlock()
 
 	for _, pl := range p.pipelines {
-		pl.cancel()
+		pl.delete()
 	}
 	return nil
 }
@@ -1191,14 +1198,22 @@ func (pl *pipeline) cancel() {
 	})
 }
 
+// delete cancels the pipeline and ends a file write that is in progress
+func (pl *pipeline) delete() {
+	pl.deleter.Do(func() {
+		close(pl.deleted)
+	})
+	pl.cancel()
+}
+
 // fileTerminal writes all incoming data to the file at path. If the file
 // exists it is appended to; otherwise it is created. The returned channel is
 // always nil because a file terminal consumes data and produces no output.
 func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 	log.Debug("fileTerminal: %v", path)
 
-	f, err := openTerminal(path, pl.done)
-	if errors.Is(err, errPipelineDone) {
+	f, err := openTerminal(path, pl.deleted)
+	if errors.Is(err, errPipelineDeleted) {
 		return nil
 	} else if err != nil {
 		pl.cancel()
@@ -1212,13 +1227,28 @@ func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 		defer pl.cancel()
 		defer f.Close()
 
+		ended := make(chan struct{})
+		defer close(ended)
+		go func() {
+			select {
+			case <-pl.deleted:
+				// ends a write to a FIFO whose reader does not read. A
+				// regular file has no deadline and needs none.
+				f.SetWriteDeadline(time.Now())
+			case <-ended:
+			}
+		}()
+
 		for {
 			select {
 			case v, ok := <-in:
 				if !ok {
 					return
 				}
-				if _, err := f.WriteString(v); err != nil {
+				if _, err := f.WriteString(v); errors.Is(err, os.ErrDeadlineExceeded) {
+					log.Debug("dropping value for deleted pipeline %v", pl.name)
+					return
+				} else if err != nil {
 					log.Errorln(err)
 					return
 				}
@@ -1232,18 +1262,18 @@ func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 }
 
 // openTerminal opens the file of a file terminal
-func openTerminal(path string, done <-chan bool) (*os.File, error) {
+func openTerminal(path string, deleted <-chan struct{}) (*os.File, error) {
 	if fi, err := os.Stat(path); err == nil && fi.Mode()&os.ModeNamedPipe != 0 {
-		return openFIFO(path, done)
+		return openFIFO(path, deleted)
 	}
 
 	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 }
 
 // openFIFO opens a FIFO for writing. The open of a FIFO blocks until the FIFO
-// has a reader, so openFIFO polls it, to return errPipelineDone when done
-// closes.
-func openFIFO(path string, done <-chan bool) (*os.File, error) {
+// has a reader, so openFIFO polls it, to return errPipelineDeleted when
+// deleted closes.
+func openFIFO(path string, deleted <-chan struct{}) (*os.File, error) {
 	for {
 		// no O_CREATE: a FIFO that goes away must not become a regular file
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
@@ -1252,8 +1282,8 @@ func openFIFO(path string, done <-chan bool) (*os.File, error) {
 		}
 
 		select {
-		case <-done:
-			return nil, errPipelineDone
+		case <-deleted:
+			return nil, errPipelineDeleted
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

@@ -260,7 +260,7 @@ func TestPipelineDeleteFIFOWithoutReader(t *testing.T) {
 	polltest.Until(t, "the pipeline goes away", func() bool { return len(plumber.Pipelines()) == 0 })
 
 	// the delete is not an error of the FIFO
-	if got := count("no such device or address"); got != 0 {
+	if got := count(errPipelineDeleted.Error()); got != 0 {
 		t.Errorf("%d log lines for the open of the FIFO, want 0", got)
 	}
 }
@@ -270,7 +270,7 @@ func TestPipelineDeleteFIFOWithoutReader(t *testing.T) {
 func TestOpenRemovedFIFO(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fifo")
 
-	f, err := openFIFO(path, make(chan bool))
+	f, err := openFIFO(path, make(chan struct{}))
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("openFIFO returned %v, want %v", err, os.ErrNotExist)
 	}
@@ -323,6 +323,115 @@ func TestPlumbFIFOLateReader(t *testing.T) {
 		t.Fatalf("PipelineDeleteAll returned error: %v", err)
 	}
 	waitForPipeline(t, plumber)
+}
+
+// TestPlumbFIFOReaderAfterEnd checks that a pipeline that ended with no value
+// waits for the first reader of its FIFO, which then gets the end of the file,
+// and that a delete ends the wait.
+func TestPlumbFIFOReaderAfterEnd(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		source string
+		end    func(t *testing.T, plumber *Plumber)
+	}{
+		{"process", "true", func(*testing.T, *Plumber) {}},
+		{"pipe", "foo", func(t *testing.T, plumber *Plumber) {
+			polltest.Until(t, "the pipeline reads foo", func() bool { return plumber.PipeDelete("foo") == nil })
+		}},
+	} {
+		start := func(t *testing.T) (*Plumber, string) {
+			fifo := filepath.Join(t.TempDir(), "fifo")
+			if err := syscall.Mkfifo(fifo, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			plumber := New(nil)
+			if err := plumber.Plumb(tt.source, "file://"+fifo); err != nil {
+				t.Fatalf("Plumb returned error: %v", err)
+			}
+			plumber.lock.Lock()
+			pl := plumber.pipelines[tt.source+" file://"+fifo]
+			plumber.lock.Unlock()
+
+			tt.end(t, plumber)
+			polltest.Within(t, "the end of the source", func() { <-pl.done })
+
+			return plumber, fifo
+		}
+
+		t.Run(tt.name+", read", func(t *testing.T) {
+			plumber, fifo := start(t)
+
+			polltest.Within(t, "the read of the FIFO", func() {
+				if got, err := os.ReadFile(fifo); err != nil || len(got) != 0 {
+					t.Errorf("read %q and error %v from the FIFO, want the end of the file", got, err)
+				}
+			})
+			waitForPipeline(t, plumber)
+		})
+
+		t.Run(tt.name+", delete", func(t *testing.T) {
+			plumber, _ := start(t)
+
+			if err := plumber.PipelineDeleteAll(); err != nil {
+				t.Fatalf("PipelineDeleteAll returned error: %v", err)
+			}
+			waitForPipeline(t, plumber)
+		})
+	}
+}
+
+// Bug: a write to a FIFO whose reader does not read blocked, so the pipeline
+// never went away.
+func TestPipelineDeleteBlockedFIFO(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		remove func(t *testing.T, plumber *Plumber, fifo string) error
+	}{
+		{"by name", func(_ *testing.T, plumber *Plumber, fifo string) error {
+			return plumber.PipelineDelete("foo", "file://"+fifo)
+		}},
+		{"all, after the source ended", func(t *testing.T, plumber *Plumber, fifo string) error {
+			plumber.lock.Lock()
+			pl := plumber.pipelines["foo file://"+fifo]
+			plumber.lock.Unlock()
+
+			if err := plumber.PipeDelete("foo"); err != nil {
+				return err
+			}
+			polltest.Within(t, "the end of the source", func() { <-pl.done })
+
+			return plumber.PipelineDeleteAll()
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			count := logged(t)
+			plumber, fifo := plumbFIFO(t)
+
+			fd, err := syscall.Open(fifo, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// the close also ends a blocked write
+			defer syscall.Close(fd)
+
+			// more than a FIFO holds, so the write blocks after its first bytes
+			plumber.Write("foo", strings.Repeat("x", 2*TOKEN_MAX))
+			polltest.Until(t, "the write starts", func() bool {
+				n, _ := syscall.Read(fd, make([]byte, 1))
+				return n == 1
+			})
+
+			if err := tt.remove(t, plumber, fifo); err != nil {
+				t.Fatalf("delete returned error: %v", err)
+			}
+			polltest.Until(t, "the pipeline goes away", func() bool { return len(plumber.Pipelines()) == 0 })
+
+			if got := count("i/o timeout"); got != 0 {
+				t.Errorf("%d log lines for the end of the write, want 0", got)
+			}
+		})
+	}
 }
 
 func TestPlumbFullDevice(t *testing.T) {

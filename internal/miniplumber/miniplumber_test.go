@@ -742,29 +742,53 @@ func TestPipelineDeleteAllDuringDelete(t *testing.T) {
 // Bug: PipeDeleteAll failed, and kept the other pipes, when a pipe went away
 // while it ran.
 func TestPipeDeleteAllDuringDelete(t *testing.T) {
-	const pipes = 50
+	const pipes = 20
 	plumber := New(nil)
 
-	for i := 0; i < 20; i++ {
-		for j := 0; j < pipes; j++ {
-			plumber.Mode(strconv.Itoa(j), MODE_RR)
+	// a round misses the bug if PipeDeleteAll starts with the pipe that is free last
+	for range 5 {
+		for i := range pipes {
+			plumber.Mode(strconv.Itoa(i), MODE_RR)
 		}
 
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for j := 0; j < pipes; j++ {
-				plumber.PipeDelete(strconv.Itoa(j))
-			}
-		}()
+		// a delete of a pipe waits for the lock of the pipe
+		held := plumber.Pipes()
+		for _, pp := range held {
+			pp.lock.Lock()
+		}
 
-		err := plumber.PipeDeleteAll()
-		got := len(plumber.Pipes())
-		<-done
+		deleted := make(chan error, 1)
+		go func() { deleted <- plumber.PipeDeleteAll() }()
+		polltest.Until(t, "PipeDeleteAll holds the lock of the plumber", func() bool {
+			if plumber.lock.TryLock() {
+				plumber.lock.Unlock()
+				return false
+			}
+			return true
+		})
+
+		var wg sync.WaitGroup
+		for i := range pipes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				plumber.PipeDelete(strconv.Itoa(i))
+			}()
+		}
+
+		// free the pipes slowly, so that a PipeDelete can run between two steps of PipeDeleteAll
+		for _, pp := range held {
+			time.Sleep(time.Millisecond)
+			pp.lock.Unlock()
+		}
+
+		var err error
+		polltest.Within(t, "PipeDeleteAll", func() { err = <-deleted })
+		wg.Wait()
 		if err != nil {
 			t.Fatalf("PipeDeleteAll returned error: %v", err)
 		}
-		if got != 0 {
+		if got := len(plumber.Pipes()); got != 0 {
 			t.Fatalf("%d pipes after PipeDeleteAll, want 0", got)
 		}
 	}
