@@ -286,6 +286,10 @@ func ExpandAliases(input string) string {
 }
 
 func suggest(raw string, input *Input) []string {
+	if res, ok := input.suggested[len(input.items)]; ok {
+		return res
+	}
+
 	vals := map[string]bool{}
 	for _, h := range handlers {
 		for _, v := range h.suggest(raw, input) {
@@ -297,6 +301,7 @@ func suggest(raw string, input *Input) []string {
 	for k := range vals {
 		res = append(res, k)
 	}
+	input.suggested[len(input.items)] = res
 
 	return res
 }

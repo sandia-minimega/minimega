@@ -93,8 +93,9 @@ outer:
 				// This is fun, need to recurse to complete the subcommand
 				log.Debug("recursing to find suggestions for %q", input.items[i:])
 				suggestions = append(suggestions, suggest(raw, &Input{
-					Original: input.Original,
-					items:    input.items[i:],
+					Original:  input.Original,
+					items:     input.items[i:],
+					suggested: input.suggested,
 				})...)
 			}
 
@@ -141,8 +142,9 @@ outer:
 		case commandItem, commandItem | optionalItem:
 			log.Debug("recursing to find suggestions for %q", input.items[i:])
 			suggestions = append(suggestions, suggest(raw, &Input{
-				Original: input.Original,
-				items:    input.items[i:],
+				Original:  input.Original,
+				items:     input.items[i:],
+				suggested: input.suggested,
 			})...)
 		}
 	}

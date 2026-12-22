@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
@@ -64,4 +65,26 @@ func TestNestedCompileEnds(t *testing.T) {
 			t.Errorf("Compile(%q) = %v, want an error", line, c)
 		}
 	})
+}
+
+// Suggest looked at each nested command two times at each level.
+func TestNestedSuggestOnce(t *testing.T) {
+	calls := 0
+
+	isolate(t, canned("wrap (command)", nil), &Handler{
+		Patterns: []string{"leaf <x>"},
+		Suggest: func(_, _, prefix string) []string {
+			calls++
+			return []string{prefix + "bc"}
+		},
+	})
+
+	line := strings.Repeat("wrap ", 10) + "leaf a"
+	if diff := cmp.Diff([]string{"abc"}, Suggest(line)); diff != "" {
+		t.Errorf("Suggest(%q) (-want +got):\n%s", line, diff)
+	}
+
+	if calls != 1 {
+		t.Errorf("Suggest(%q) called the handler %d times, want 1", line, calls)
+	}
 }
