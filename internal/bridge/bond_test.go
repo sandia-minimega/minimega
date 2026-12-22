@@ -118,3 +118,37 @@ func TestAddBondFailureKeepsTaps(t *testing.T) {
 		})
 	}
 }
+
+// A DeleteBond that failed after del-port lost the taps, and a retry failed.
+func TestDeleteBondRetry(t *testing.T) {
+	b, m, vlans := bondModel(t)
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, maps.Clone(vlans), 40); err != nil {
+		t.Fatal(err)
+	}
+
+	var n int
+	m.fail = func(cmd []string) bool {
+		if cmd[0] == "add-port" {
+			n++
+		}
+		return cmd[0] == "add-port" && n == 2
+	}
+	if err := b.DeleteBond("bond0"); err == nil {
+		t.Fatal("DeleteBond did not fail")
+	}
+	checkTags(t, m, map[string]int{"bond0": 40})
+
+	m.fail = nil
+	if err := b.DeleteBond("bond0"); err != nil {
+		t.Fatalf("second DeleteBond: %v", err)
+	}
+	checkTags(t, m, vlans)
+	for name, tap := range b.taps {
+		if tap.Bond != "" {
+			t.Errorf("tap %v still names the bond %v", name, tap.Bond)
+		}
+	}
+	if err := b.DeleteBond("bond0"); err == nil {
+		t.Error("DeleteBond of a bond that is gone did not fail")
+	}
+}

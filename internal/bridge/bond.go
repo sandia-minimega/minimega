@@ -115,20 +115,25 @@ func (b *Bridge) deleteBond(name string) error {
 		return fmt.Errorf("bond %v does not exist on bridge %v", name, b.Name)
 	}
 
-	if err := ovsDelPort(b.Name, name); err != nil {
-		return fmt.Errorf("failed to delete bond %v from ovs with error: %v", name, err)
+	// Remove the bond and add its taps in one transaction, so that a failure
+	// leaves the bond as it is.
+	args := []string{"del-port", b.Name, name}
+	for iface, vlan := range b.bonds[name] {
+		args = append(args, "--", "add-port", b.Name, iface)
+		if vlan != 0 {
+			args = append(args, fmt.Sprintf("tag=%v", vlan))
+		}
 	}
 
-	for iface, vlan := range b.bonds[name] {
-		if err := ovsAddPort(b.Name, iface, vlan, false); err != nil {
-			return fmt.Errorf("failed to recreate tap %v on bridge %v: %v", iface, b.Name, err)
-		}
+	if _, err := ovsCmdWrapper(args); err != nil {
+		return fmt.Errorf("failed to delete bond %v on bridge %v: %w", name, b.Name, err)
+	}
+
+	for iface := range b.bonds[name] {
 		b.forgetEdgePort(iface)
 
-		tap, ok := b.taps[iface]
-		if ok {
+		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = ""
-			b.taps[iface] = tap
 		} else {
 			// not really ever expected to happen...
 			log.Error("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)
