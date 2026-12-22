@@ -260,3 +260,16 @@ func TestGetInvalidPartCount(t *testing.T) {
 func TestGetInvalidPerm(t *testing.T) {
 	checkRefused(t, Message{Part: 1, Perm: 0755 | os.ModeSetuid})
 }
+
+// Bug: a stream of a directory that only a peer has was empty, with no error.
+func TestStreamDirectory(t *testing.T) {
+	net := meshtest.New()
+	a, b := join(t, net, "a"), join(t, net, "b")
+	mustWrite(t, filepath.Join(b.base, "d", "f"), []byte("data"))
+
+	if c, err := a.Stream("d"); err == nil {
+		t.Errorf("no error, streamed %q", readStream(c))
+	} else if err.Error() != "cannot stream a glob" {
+		t.Error(err)
+	}
+}

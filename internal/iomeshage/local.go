@@ -65,7 +65,9 @@ func (iom *IOMeshage) Rel(info FileInfo) string {
 // List files and directories on the local node. List on a file returns the
 // info for that file only. List on a directory returns the contents of that
 // directory. Supports expanding globs. When recursive is true, reports all
-// files and directories below the specified path(s).
+// files and directories below the specified path(s). A link to a directory acts
+// as a directory if path names it. Below path, it is one entry. When recursive
+// is true, a link that leads back to a parent directory is also one entry.
 func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 	glob, err := filepath.Glob(iom.cleanPath(path))
 	if err != nil {
@@ -99,8 +101,13 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 			continue
 		}
 
-		// recurse on a directory
-		err = filepath.Walk(f, func(path string, info os.FileInfo, err error) error {
+		// Recurse on a directory. The slash makes Walk follow f itself if it is a
+		// link. Walk does not follow the links below f.
+		root := f + string(filepath.Separator)
+		if iom.leadsBack(f) {
+			root = f
+		}
+		err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
@@ -118,6 +125,35 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 	}
 
 	return res, nil
+}
+
+// leadsBack reports whether f is a link to a directory that the path f goes
+// through, or to a parent of one. A node that follows each list that it gets
+// would ask for the files below such a link again and again.
+func (iom *IOMeshage) leadsBack(f string) bool {
+	if f == iom.base || !isLink(f) {
+		return false
+	}
+
+	target, err := filepath.EvalSymlinks(f)
+	if err != nil {
+		return true
+	}
+
+	for dir := filepath.Dir(f); ; dir = filepath.Dir(dir) {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return true
+		}
+		if rel, err := filepath.Rel(target, resolved); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+
+		// a base directory whose name is a pattern can match another directory
+		if dir == iom.base || dir == filepath.Dir(dir) {
+			return false
+		}
+	}
 }
 
 // Delete a file or directory on the local node. Supports Globs.
