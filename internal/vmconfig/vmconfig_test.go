@@ -6,11 +6,13 @@ package vmconfig
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -65,6 +67,16 @@ packages = "bash"`},
 				Packages:   []string{"a", "b"},
 				Postbuilds: []string{"\ntest \"testing\"\ntest2", "echo  hi"},
 			},
+		},
+		{
+			name:  "unknown escape in a string",
+			files: map[string]string{"head.conf": `postbuild = "grep \d"`},
+			want:  Config{Postbuilds: []string{`grep \d`}},
+		},
+		{
+			name:  "line comment with no line break",
+			files: map[string]string{"head.conf": "packages = \"a\" // /* b"},
+			want:  Config{Packages: []string{"a"}},
 		},
 		{
 			name:  "overlays",
@@ -244,6 +256,39 @@ func TestReadConfigErrors(t *testing.T) {
 			},
 			want: "invalid key boo",
 		},
+		{
+			name:  "string with no end",
+			files: map[string]string{"head.conf": "packages = \"a\"\npackages = \"b\npackages = \"c\""},
+			want:  "{dir}/head.conf:2:12 malformed config: literal not terminated",
+		},
+		{
+			name:  "string with no end in the last line",
+			files: map[string]string{"head.conf": `packages = "a`},
+			want:  "{dir}/head.conf:1:12 malformed config: literal not terminated",
+		},
+		{
+			name:  "raw string with no end",
+			files: map[string]string{"head.conf": "packages = \"a\"\npostbuild = `\necho\npackages = \"b\"\n"},
+			want:  "{dir}/head.conf:2:13 malformed config: literal not terminated",
+		},
+		{
+			name:  "comment with no end",
+			files: map[string]string{"head.conf": "packages = \"a\"\n\n/* b\npackages = \"c\"\n"},
+			want:  "{dir}/head.conf:3:1 malformed config: comment not terminated",
+		},
+		{
+			name:  "string with no end under a constraint that does not match",
+			files: map[string]string{"head.conf": "// +build x86\npackages = \"a\n"},
+			want:  "{dir}/head.conf:2:12 malformed config: literal not terminated",
+		},
+		{
+			name: "raw string with no end in a parent",
+			files: map[string]string{
+				"head.conf": `parents = "a.conf"`,
+				"a.conf":    "postbuild = `echo",
+			},
+			want: "{dir}/a.conf:1:13 malformed config: literal not terminated",
+		},
 	}
 
 	for _, tt := range tests {
@@ -329,6 +374,29 @@ func TestErrReaderKeepsFirstError(t *testing.T) {
 
 	if r.err != first {
 		t.Errorf("got error %v, want %v", r.err, first)
+	}
+}
+
+// A read error in a string or a comment is the error, not the missing end.
+func TestParseReadErrorBeforeEnd(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+	}{
+		{"string", `packages = "a`},
+		{"raw string", "packages = `a"},
+		{"comment", "/* a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := errors.New("read failed")
+			f := io.MultiReader(strings.NewReader(tt.in), iotest.ErrReader(want))
+
+			if err := parse(f, "head.conf", nil, &Config{}); !errors.Is(err, want) {
+				t.Errorf("got error %v, want %v", err, want)
+			}
+		})
 	}
 }
 

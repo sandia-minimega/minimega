@@ -121,6 +121,12 @@ func read(path, prev string, chain []source, c *Config) error {
 	}
 	chain = append(chain, source{file, dir})
 
+	return parse(f, path, chain, c)
+}
+
+// parse adds the config that it reads from f to c. path is the path of the config,
+// and chain has the files that are being read, this config included.
+func parse(f io.Reader, path string, chain []source, c *Config) error {
 	// the scanner only prints a read error
 	r := &errReader{r: f}
 
@@ -129,9 +135,28 @@ func read(path, prev string, chain []source, c *Config) error {
 	s.Filename = path
 	s.Mode ^= scanner.SkipComments // don't skip comments
 
+	// the scanner gives a string or a comment with no end as a normal token
+	var noEnd error
+	s.Error = func(s *scanner.Scanner, msg string) {
+		pos := s.Position
+		if !pos.IsValid() {
+			pos = s.Pos()
+		}
+
+		if r.err == nil && strings.HasSuffix(msg, "not terminated") {
+			noEnd = fmt.Errorf("%v malformed config: %s", pos, msg)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "%s: %s\n", pos, msg)
+	}
+
 	var constraints []string
 
 	for tok := s.Scan(); tok != scanner.EOF; tok = s.Scan() {
+		if noEnd != nil {
+			return noEnd
+		}
+
 		if tok == scanner.Comment {
 			// look for +build tags
 			txt := s.TokenText()
@@ -157,6 +182,9 @@ func read(path, prev string, chain []source, c *Config) error {
 		}
 
 		tok = s.Scan()
+		if noEnd != nil {
+			return noEnd
+		}
 		if tok != scanner.String && tok != scanner.RawString {
 			return fmt.Errorf("%v malformed config %s, expected string, got %s", s.Pos(), s.TokenText(), scanner.TokenString(tok))
 		}
@@ -174,7 +202,7 @@ func read(path, prev string, chain []source, c *Config) error {
 		case "parents":
 			for _, i := range d {
 				log.Infoln("reading config:", i)
-				err = read(i, path, chain, c)
+				err := read(i, path, chain, c)
 				c.Parents = append(c.Parents, i)
 				if err != nil {
 					return err
