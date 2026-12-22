@@ -21,3 +21,26 @@ func TestMeshageExecRepliesOnInvalid(t *testing.T) {
 		}
 	}
 }
+
+// A command with no response, and an empty command line, ended the remote with a panic.
+func TestMeshageExecNoResponse(t *testing.T) {
+	setTestHostname()
+
+	for _, tc := range []struct {
+		name string
+		line string
+		want string
+	}{
+		{"empty batch", ".filter host=nomatch echo x", "no response to command from mesh: `.filter host=nomatch echo x`"},
+		{"no batch", ".csv true .filter host=nomatch echo x", "no response to command from mesh: `.csv true .filter host=nomatch echo x`"},
+		{"comment", "# x", "no response to command from mesh: `# x`"},
+		{"empty line", "", "invalid command from mesh: ``"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := meshageExec(meshageCommand{Command: minicli.Command{Original: tc.line}, TID: 42})
+			if resp.TID != 42 || resp.Host != hostname || resp.Error != tc.want {
+				t.Errorf("got TID %d, host %q, and error %q, want 42, %q, and %q", resp.TID, resp.Host, resp.Error, hostname, tc.want)
+			}
+		})
+	}
+}

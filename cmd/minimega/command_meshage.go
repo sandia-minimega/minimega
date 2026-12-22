@@ -48,7 +48,7 @@ func meshageExec(mCmd meshageCommand) meshageResponse {
 	}
 
 	cmd, err := minicli.Compile(mCmd.Original)
-	if err != nil {
+	if err != nil || cmd == nil {
 		return fail("invalid command from mesh: `%s`", mCmd.Original)
 	}
 
@@ -69,6 +69,10 @@ func meshageExec(mCmd meshageCommand) meshageResponse {
 	resps := []minicli.Responses{}
 	for resp := range runCommands(cmd) {
 		resps = append(resps, resp)
+	}
+
+	if len(resps) == 0 || len(resps[0]) == 0 {
+		return fail("no response to command from mesh: `%s`", mCmd.Original)
 	}
 
 	if len(resps) > 1 || len(resps[0]) > 1 {
