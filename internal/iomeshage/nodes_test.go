@@ -1035,7 +1035,7 @@ func TestLinkLoop(t *testing.T) {
 				if n++; n > limit {
 					return
 				}
-				info, err := a.info(file)
+				info, err := a.info(file, make(map[string]bool))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1146,6 +1146,253 @@ func TestSilentPeer(t *testing.T) {
 	})
 	if got := readStream(c); got != "" {
 		t.Errorf("streamed %q", got)
+	}
+}
+
+// Bug: one node that did not answer made Get and Stream fail, although another
+// node had the file.
+func TestSilentPeerAndOtherNode(t *testing.T) {
+	setTimeout(t, 300*time.Millisecond)
+
+	const data = "-rw-r--r-- data"
+	tests := []struct {
+		name, file, head string
+		wantErr          string
+		want             map[string]string
+	}{
+		{"file", "f", "", "", map[string]string{"f": data}},
+		{"directory", "d", "", "", map[string]string{"d/1": data, "d/2": data, "d/3": data, "d/4": data}},
+		{"no node that answers has it", "missing", "", "timeout", nil},
+		{"the head node answers", "f", "b", "", map[string]string{"f": data}},
+		{"the head node is silent", "f", "silent1", "timeout", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := logRing(t, log.WARN)
+			net := meshtest.New()
+			a, b := join(t, net, "a"), join(t, net, "b")
+			a.head, a.hash = tt.head, tt.head != ""
+			for _, file := range []string{"f", "d/1", "d/2", "d/3", "d/4"} {
+				mustWrite(t, filepath.Join(b.base, file), []byte("data"))
+			}
+			for _, name := range []string{"silent2", "silent1"} {
+				playPeer(t, net, name, func(m Message) *Message { return nil })
+			}
+
+			// Get waits one time, also for a directory, so it warns one time
+			warnings := 0
+			check := func(what string, err error) {
+				t.Helper()
+
+				got := ""
+				if err != nil {
+					got = err.Error()
+				} else {
+					warnings++
+				}
+				if got != tt.wantErr {
+					t.Errorf("%v: got error %q, want %q", what, got, tt.wantErr)
+				}
+				if n := strings.Count(logs(), "no answer about "+tt.file+" from silent1, silent2"); n != warnings {
+					t.Errorf("%v: %v warnings, want %v, log %q", what, n, warnings, logs())
+				}
+				if n := strings.Count(logs(), "no answer"); n != warnings {
+					t.Errorf("%v: %v warnings about any file, want %v, log %q", what, n, warnings, logs())
+				}
+			}
+
+			if tt.file != "d" {
+				c, err := a.Stream(tt.file)
+				check("Stream", err)
+				if err == nil {
+					if got := readStream(c); got != "data" {
+						t.Errorf("streamed %q", got)
+					}
+				}
+			}
+
+			check("Get", getAndWait(t, a, tt.file))
+			want := tt.want
+			if want == nil {
+				want = map[string]string{".": "directory"}
+			}
+			if diff := cmp.Diff(want, tree(t, a.base)); diff != "" {
+				t.Errorf("files (-want +got):\n%v", diff)
+			}
+		})
+	}
+}
+
+// A node that misses one answer of a directory can be the only one with a later
+// file. Get asks it again, and does not report that the file is not found.
+func TestSilentPeerHasLaterFile(t *testing.T) {
+	setTimeout(t, 300*time.Millisecond)
+
+	for _, tt := range []struct {
+		name    string
+		answers bool
+		wantErr string
+	}{
+		{"the node answers again", true, ""},
+		{"the node stays silent", false, "timeout"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			net := meshtest.New()
+			a := join(t, net, "a")
+
+			var (
+				mu    sync.Mutex
+				first string // the file that Get asks for first
+				asked int    // requests that the owner of the later file got
+			)
+			for name, own := range map[string]string{"b": "d/1", "c": "d/2"} {
+				playPeer(t, net, name, func(m Message) *Message {
+					if m.Type != TYPE_INFO {
+						return offer(Message{}, []byte("data"))(m)
+					} else if m.Filename == "d" {
+						return offer(Message{Glob: []string{own}}, nil)(m)
+					}
+
+					mu.Lock()
+					defer mu.Unlock()
+
+					if first == "" {
+						first = m.Filename
+					}
+
+					switch {
+					case m.Filename != own && m.Filename == first:
+						return nil
+					case m.Filename != own:
+						return &Message{Filename: m.Filename}
+					case m.Filename != first:
+						// too late for the first request, the other node ends it
+						if asked++; asked == 1 || !tt.answers {
+							return nil
+						}
+					}
+
+					return offer(Message{Part: 1, Perm: 0644}, nil)(m)
+				})
+			}
+
+			got := ""
+			if err := getAndWait(t, a, "d"); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("Get: got error %q, want %q", got, tt.wantErr)
+			}
+
+			const data = "-rw-r--r-- data"
+			mu.Lock()
+			want := map[string]string{first: data}
+			mu.Unlock()
+			if tt.answers {
+				want = map[string]string{"d/1": data, "d/2": data}
+			}
+			if diff := cmp.Diff(want, tree(t, a.base)); diff != "" {
+				t.Errorf("files (-want +got):\n%v", diff)
+			}
+		})
+	}
+}
+
+// A listed file that stays without an answer when Get asks again does not stop
+// the request for the next one, which a node can answer now.
+func TestSilentPeerAgainThenLaterFile(t *testing.T) {
+	setTimeout(t, 300*time.Millisecond)
+
+	net := meshtest.New()
+	a := join(t, net, "a")
+
+	var (
+		mu    sync.Mutex
+		first string // the file that Get asks for first, in both passes
+		later string
+	)
+	playPeer(t, net, "silent", func(m Message) *Message { return nil })
+	playPeer(t, net, "b", func(m Message) *Message {
+		if m.Type != TYPE_INFO {
+			return offer(Message{}, []byte("data"))(m)
+		} else if m.Filename == "d" {
+			return offer(Message{Glob: []string{"d/1", "d/2"}}, nil)(m)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch {
+		case first == "" || m.Filename == first:
+			// b does not have it, so only the silent node can
+			first = m.Filename
+			return &Message{Filename: m.Filename}
+		case later == "":
+			later = m.Filename
+			return nil
+		}
+
+		return offer(Message{Part: 1, Perm: 0644}, nil)(m)
+	})
+
+	if err := getAndWait(t, a, "d"); err == nil || err.Error() != "timeout" {
+		t.Errorf("Get: got %v, want a timeout", err)
+	}
+
+	mu.Lock()
+	want := map[string]string{later: "-rw-r--r-- data"}
+	mu.Unlock()
+	if diff := cmp.Diff(want, tree(t, a.base)); diff != "" {
+		t.Errorf("files (-want +got):\n%v", diff)
+	}
+}
+
+// With a silent node, a listed file that no other node can send does not stop
+// the transfer of the other files, and Get does not wait again for each of them.
+func TestSilentPeerAndMissingFiles(t *testing.T) {
+	const missing = 40
+	setTimeout(t, 300*time.Millisecond)
+
+	for _, tt := range []struct {
+		name  string
+		lists bool // the silent node answers the request for the directory
+	}{
+		{"silent for each request", false},
+		{"silent after the list", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			net := meshtest.New()
+			a, b := join(t, net, "a"), join(t, net, "b")
+			want := make(map[string]string)
+			for i := range 4 {
+				file := fmt.Sprintf("d/f%v", i)
+				want[file] = "-rw-r--r-- data"
+				mustWrite(t, filepath.Join(b.base, file), []byte("data"))
+			}
+			for i := range missing {
+				if err := os.Symlink("missing", filepath.Join(b.base, fmt.Sprintf("d/link%v", i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			playPeer(t, net, "silent", func(m Message) *Message {
+				if tt.lists && m.Filename == "d" {
+					return offer(Message{Glob: []string{"d/other"}}, nil)(m)
+				}
+				return nil
+			})
+
+			start := time.Now()
+			if err := getAndWait(t, a, "d"); err == nil || err.Error() != "timeout" {
+				t.Errorf("Get: got %v, want a timeout", err)
+			}
+			if d := time.Since(start); d > missing*timeout/2 {
+				t.Errorf("Get took %v, so it waited for the silent node again and again", d)
+			}
+			if diff := cmp.Diff(want, tree(t, a.base)); diff != "" {
+				t.Errorf("files (-want +got):\n%v", diff)
+			}
+		})
 	}
 }
 
