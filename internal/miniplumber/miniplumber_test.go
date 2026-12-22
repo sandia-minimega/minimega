@@ -812,3 +812,19 @@ func TestPipeDeleteAllDuringDelete(t *testing.T) {
 		}
 	}
 }
+
+// Bug: Via panicked on a plumber with no mesh.
+func TestViaWithoutMesh(t *testing.T) {
+	plumber := New(nil)
+	r := plumber.NewReader("foo")
+	t.Cleanup(r.Close)
+
+	plumber.Via("foo", []string{"tr", "a-z", "A-Z"})
+	plumber.Write("foo", "x")
+
+	var got string
+	polltest.Within(t, "the read of the value", func() { got = <-r.C })
+	if got != "X\n" {
+		t.Errorf("read %q, want %q", got, "X\n")
+	}
+}

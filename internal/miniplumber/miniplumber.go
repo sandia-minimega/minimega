@@ -425,6 +425,11 @@ func (p *Plumber) Via(pipe string, command []string) {
 
 	pp.viaCommand = command
 
+	// a plumber without a mesh has no other hosts to tell
+	if p.node == nil {
+		return
+	}
+
 	m := &Message{
 		From:  p.node.Name(),
 		Type:  MESSAGE_VIA_HOST,
