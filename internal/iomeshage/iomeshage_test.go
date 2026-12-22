@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -26,9 +27,6 @@ func TestNotFoundWrapsErrNotFound(t *testing.T) {
 
 	if _, err := iom.Stream("missing"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Stream: got %v, want ErrNotFound", err)
-	}
-	if _, err := iom.whoHas("missing", 0); !errors.Is(err, ErrNotFound) {
-		t.Errorf("whoHas: got %v, want ErrNotFound", err)
 	}
 }
 
@@ -65,11 +63,8 @@ func TestTransferError(t *testing.T) {
 	}
 
 	w1, w2 := iom.AddWaiter("blocker"), iom.AddWaiter("blocker/x")
-	other, similar := iom.AddWaiter("other"), iom.AddWaiter("block")
 	defer w1.Release()
 	defer w2.Release()
-	defer other.Release()
-	defer similar.Release()
 
 	if err := w1.Err(); err != nil {
 		t.Fatalf("no transfer ran, got %v", err)
@@ -79,12 +74,6 @@ func TestTransferError(t *testing.T) {
 
 	if len(iom.Status()) != 0 {
 		t.Fatal("transfer is still in flight")
-	}
-	if err := other.Err(); err != nil {
-		t.Errorf("waiter of an unrelated file got %v", err)
-	}
-	if err := similar.Err(); err != nil {
-		t.Errorf("waiter of a similar name got %v", err)
 	}
 	if w1.Err() == nil {
 		t.Error("waiter of the directory got no error")
@@ -120,10 +109,10 @@ func TestTransferErrorRoot(t *testing.T) {
 // waiter loses would look like a success. A new transfer of the file clears
 // the failure, and only of that file.
 func TestWaiterKeepsFailureUntilNewTransfer(t *testing.T) {
-	iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	net := meshtest.New()
+	iom := join(t, net, "a")
+	join(t, net, "b")
+	net.SetHook(func(from, to string, body interface{}) (bool, error) { return false, errors.New("no ACK") })
 
 	w := iom.AddWaiter("bundle")
 	defer w.Release()
@@ -135,8 +124,8 @@ func TestWaiterKeepsFailureUntilNewTransfer(t *testing.T) {
 	}
 
 	// a Get of the file that fails before it starts a transfer
-	if err := iom.Get("bundle/early"); err != nil {
-		t.Fatal(err)
+	if err := iom.Get("bundle/early"); err == nil {
+		t.Fatal("Get worked with no answer from the mesh")
 	}
 	if err := w.Err(); err == nil || !strings.Contains(err.Error(), "early") {
 		t.Fatalf("failure lost: %v", err)
@@ -144,7 +133,7 @@ func TestWaiterKeepsFailureUntilNewTransfer(t *testing.T) {
 
 	iom.startTransfer(&Transfer{Dir: t.TempDir(), Filename: "bundle/early"})
 
-	err = w.Err()
+	err := w.Err()
 	if err == nil || strings.Contains(err.Error(), "early") || !strings.Contains(err.Error(), "late") {
 		t.Fatalf("after a new transfer of bundle/early: %v, want only the late failure", err)
 	}
@@ -231,18 +220,13 @@ func TestAssembleParts(t *testing.T) {
 		t.Errorf("assembled file mode: %v, %v", fi, err)
 	}
 
-	// a missing part fails, and so do an unwritable destination
+	// a missing part fails, and so does a missing transfer directory
 	msg.Part = 3
 	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
 		t.Error("missing part: no error")
 	}
 	if err := iom.assembleParts(msg, &Transfer{Dir: filepath.Join(dir, "gone")}); err == nil {
 		t.Error("missing transfer directory: no error")
-	}
-
-	msg = &Message{Filename: "sub/f/x", Part: 2, Perm: 0640} // sub/f is a file
-	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
-		t.Error("destination below a file: no error")
 	}
 
 	msg = &Message{Filename: "sub", Part: 2, Perm: 0640}

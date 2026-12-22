@@ -50,9 +50,8 @@ func (iom *IOMeshage) handleResponse(m *Message) {
 	iom.tidLock.Unlock()
 
 	if !ok {
-		// This will happen when, for example, the `whoHas` function sends a
-		// TYPE_WHOAS message to multiple nodes and multiple nodes respond but the
-		// `whoHas` function only cares about the first response.
+		// This will happen when, for example, the answer of a slow node arrives
+		// after the request timed out.
 		if log.WillLog(log.DEBUG) {
 			log.Debugln("dropping message for invalid TID: ", m.TID)
 		}

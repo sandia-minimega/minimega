@@ -743,50 +743,6 @@ func (w *Waiter) Err() error {
 	return errors.Join(errs...)
 }
 
-func (iom *IOMeshage) whoHas(filename string, p int64) (string, error) {
-	TID, c := iom.newTID()
-	defer iom.unregisterTID(TID)
-
-	m := &Message{
-		From:     iom.node.Name(),
-		Type:     TYPE_WHOHAS,
-		Filename: filename,
-		TID:      TID,
-		Part:     p,
-	}
-
-	recipients, err := iom.node.Broadcast(m)
-	if err != nil {
-		return "", err
-	}
-	log.Debug("sent info request to %v nodes", len(recipients))
-
-	var timeoutCount int
-
-	// wait for a response, or too many timeouts
-	for i := 0; i < len(recipients); i++ {
-		select {
-		case resp := <-c:
-			if log.WillLog(log.DEBUG) {
-				log.Debugln("got response: ", resp)
-			}
-			if resp.ACK {
-				log.Debug("%v has %v", resp.From, filename)
-
-				return resp.From, nil
-			}
-		case <-time.After(timeout):
-			timeoutCount++
-
-			if timeoutCount == MAX_ATTEMPTS {
-				return "", errors.New("too many timeouts")
-			}
-		}
-	}
-
-	return "", fmt.Errorf("who has %v: %w", filename, ErrNotFound)
-}
-
 func (iom *IOMeshage) getPart(msg *Message, p int64) error {
 	// did I already get this part via another node's request?
 	iom.transferLock.Lock()
@@ -796,17 +752,6 @@ func (iom *IOMeshage) getPart(msg *Message, p int64) error {
 	}
 	iom.transfers[msg.Filename].Inflight = p
 	iom.transferLock.Unlock()
-
-	/*
-		who, err := iom.whoHas(filename, p)
-		if err != nil {
-			return err
-		}
-
-		if log.WillLog(log.DEBUG) {
-			log.Debug("found part %v on node %v", p, who)
-		}
-	*/
 
 	// transfer the part from a specific node
 	data, err := iom.xfer(msg, p)
