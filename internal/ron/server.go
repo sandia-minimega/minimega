@@ -1219,6 +1219,8 @@ func (s *Server) clientHandler(c *client) {
 		tunnel, err := minitunnel.Dial(local)
 		if err != nil {
 			log.Error("dial: %v", err)
+			// nobody reads local now, so end a write to remote
+			local.Close()
 			return
 		}
 

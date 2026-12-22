@@ -1077,3 +1077,32 @@ func TestClientHandlerReadsUUIDWithoutRace(t *testing.T) {
 		p.send(t, &Message{Type: MESSAGE_FILE, UUID: sessionUUID, Error: "no such file"})
 	}
 }
+
+// Bug: after a guest refused the tunnel, the next tunnel message blocked the
+// handler for ever.
+func TestRefusedTunnelEndsHandler(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	done := startSession(t, s, c)
+
+	// gob matches the field names of the minitunnel handshake message
+	var refusal bytes.Buffer
+	if err := gob.NewEncoder(&refusal).Encode(struct {
+		Ack   bool
+		Error string
+	}{Error: "no"}); err != nil {
+		t.Fatal(err)
+	}
+
+	p.send(t, &Message{Type: MESSAGE_TUNNEL, UUID: sessionUUID, Tunnel: refusal.Bytes()})
+	p.send(t, &Message{Type: MESSAGE_TUNNEL, UUID: sessionUUID, Tunnel: []byte("more")})
+	waitHandler(t, done)
+
+	if s.HasClient(sessionUUID) {
+		t.Fatal("client is still in the client list")
+	}
+}
