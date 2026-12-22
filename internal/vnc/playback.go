@@ -28,6 +28,10 @@ const maxKBLine = 16 << 20
 // connection open longer.
 const stopWriteTimeout = 5 * time.Second
 
+// waitForItRetry is the time between two screenshots of a WaitForIt. Tests
+// change it.
+var waitForItRetry = time.Second
+
 // errStopped tells the playback goroutine that the playback stopped.
 var errStopped = errors.New("playback stopped")
 
@@ -560,7 +564,7 @@ func (p *playback) waitForIt(e *WaitForItEvent) (*PointerEvent, error) {
 
 		// sleep and try again
 		select {
-		case <-time.After(time.Second):
+		case <-time.After(waitForItRetry):
 		case <-deadline:
 			return nil, fmt.Errorf("timeout waiting for %v", e.Source)
 		case <-p.done:
