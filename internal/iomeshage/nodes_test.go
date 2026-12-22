@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -472,5 +473,40 @@ func TestSnoopInvalidPart(t *testing.T) {
 				t.Errorf("complete parts (-want +got):\n%v", diff)
 			}
 		})
+	}
+}
+
+// Bug: a node that sent a part held drainLock, so a slow receiver blocked the
+// end of the transfers of the sender, and then all its answers.
+func TestSlowReceiver(t *testing.T) {
+	net := meshtest.New()
+	a, b := join(t, net, "a"), join(t, net, "b")
+	mustWrite(t, filepath.Join(b.base, "f"), []byte("data"))
+
+	sending, release := make(chan struct{}), make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	defer free()
+
+	net.SetHook(func(from, to string, body interface{}) (bool, error) {
+		if m := sentMessage(body); m.Type == TYPE_RESPONSE && len(m.Data) > 0 {
+			close(sending)
+			<-release
+		}
+		return true, nil
+	})
+
+	w := a.AddWaiter("f")
+	defer w.Release()
+	if err := a.Get("f"); err != nil {
+		t.Fatal(err)
+	}
+	waitChan(t, sending, "the answer with the part")
+
+	polltest.Within(t, "the end of a transfer of the sender", func() { fail(b, t, "other", errors.New("x")) })
+
+	free()
+	waitTransfers(t, a)
+	if err := w.Err(); err != nil {
+		t.Error(err)
 	}
 }

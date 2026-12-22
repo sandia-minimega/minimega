@@ -162,6 +162,15 @@ func (iom *IOMeshage) handleXfer(m *Message) {
 // Respond to message m with an ACK if a filepart exists, and optionally the
 // contents of that filepart.
 func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
+	resp := iom.partResponse(m, xfer)
+
+	if _, err := iom.node.Set([]string{m.From}, resp); err != nil {
+		log.Errorln("handlePart: sending message: ", err)
+	}
+}
+
+// partResponse builds the reply to a part request.
+func (iom *IOMeshage) partResponse(m *Message, xfer bool) Message {
 	// do we have this file, rooted at iom.base?
 	resp := Message{
 		From:     iom.node.Name(),
@@ -204,11 +213,7 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 	}
 
 	if resp.ACK {
-		_, err = iom.node.Set([]string{m.From}, resp)
-		if err != nil {
-			log.Errorln("handlePart: sending message: ", err)
-		}
-		return
+		return resp
 	}
 
 	// we don't have the file in a complete state at least, do we have that
@@ -233,8 +238,5 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 	}
 	iom.transferLock.RUnlock()
 
-	_, err = iom.node.Set([]string{m.From}, resp)
-	if err != nil {
-		log.Errorln("handlePart: sending message: ", err)
-	}
+	return resp
 }
