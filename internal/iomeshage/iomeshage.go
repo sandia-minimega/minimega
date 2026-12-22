@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -83,6 +84,14 @@ var (
 
 	// ErrNotFound is the error returned when no node on the mesh has a file.
 	ErrNotFound = errors.New("file not found")
+
+	// errPatternName is the error for a listed file that cannot be named,
+	// because its name is a pattern that matches other files.
+	errPatternName = errors.New("the name is a pattern that matches other files")
+
+	// errLinkedDir is the error for a listed file that is a link to a directory.
+	// get does not follow a second list.
+	errLinkedDir = errors.New("the name is a link to a directory")
 
 	timeout = time.Duration(30 * time.Second)
 
@@ -271,6 +280,13 @@ func (iom *IOMeshage) Info(file string) []string {
 // directory, the entire directory will be recursively transferred. If the file
 // already exists on this node, Get will return immediately with no error.
 func (iom *IOMeshage) Get(file string) error {
+	return iom.get(file, false)
+}
+
+// get is Get. listed is true for a name from the list that a node sent for a
+// glob or a directory. It names one file, so get does not follow a second list:
+// a file named "a*" would ask for itself with no end.
+func (iom *IOMeshage) get(file string, listed bool) error {
 	// Short-circuit this entire process if there's only one node in the mesh,
 	// since the only node in the mesh will always have all the files.
 	if len(iom.node.Mesh()) == 1 {
@@ -312,6 +328,7 @@ func (iom *IOMeshage) Get(file string) error {
 	}
 
 	inflight := make(map[string]bool)
+	var missing error // of a listed file that no node can send
 
 	for _, v := range info.messages() {
 		// is this a single file or a directory/blob?
@@ -356,6 +373,18 @@ func (iom *IOMeshage) Get(file string) error {
 
 			go iom.getParts(use)
 			inflight[use.Filename] = true
+		} else if listed {
+			// this list matters only if no node sent the file
+			if len(info.msgMap[file]) > 0 {
+				continue
+			}
+
+			below := file + string(filepath.Separator)
+			if slices.ContainsFunc(v.Glob, func(x string) bool { return strings.HasPrefix(x, below) }) {
+				return fmt.Errorf("get %v: %w", file, errLinkedDir)
+			}
+
+			return fmt.Errorf("get %v: %w", file, errPatternName)
 		} else {
 			// call Get on each of the constituent files, queued in a random order
 
@@ -372,16 +401,18 @@ func (iom *IOMeshage) Get(file string) error {
 					continue
 				}
 
-				if err := iom.Get(x); err != nil {
-					if !errors.Is(err, ErrInFlight) {
-						return err
-					}
+				err := iom.get(x, true)
+				if errors.Is(err, errPatternName) || errors.Is(err, errLinkedDir) || errors.Is(err, ErrNotFound) {
+					// the other files can still arrive
+					missing = err
+				} else if err != nil && !errors.Is(err, ErrInFlight) {
+					return err
 				}
 			}
 		}
 	}
 
-	return nil
+	return missing
 }
 
 // Stream requests each part of the file in order, returning a channel to read

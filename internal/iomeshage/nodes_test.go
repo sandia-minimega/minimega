@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,5 +272,60 @@ func TestStreamDirectory(t *testing.T) {
 		t.Errorf("no error, streamed %q", readStream(c))
 	} else if err.Error() != "cannot stream a glob" {
 		t.Error(err)
+	}
+}
+
+// Bug: a file name that is a pattern ended or blocked Get of its directory.
+// Get must still ask for the other files, and return an error for that name.
+func TestGetDirectoryPatternName(t *testing.T) {
+	for file, want := range map[string]string{
+		"d/a*":   "get d/a*: the name is a pattern", // also matches d/ab
+		"d/x[1]": "get d/x[1]: file not found",      // does not match itself
+	} {
+		t.Run(file, func(t *testing.T) {
+			net := meshtest.New()
+			a, b := join(t, net, "a"), join(t, net, "b")
+
+			files := map[string]string{"d/ab": "-rw-r--r-- data"}
+			for i := range 40 {
+				files[fmt.Sprintf("d/f%v", i)] = "-rw-r--r-- data"
+			}
+			for file := range files {
+				mustWrite(t, filepath.Join(b.base, file), []byte("data"))
+			}
+			mustWrite(t, filepath.Join(b.base, file), []byte("data"))
+
+			if err := getAndWait(t, a, "d"); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("got %v, want %q", err, want)
+			}
+			if diff := cmp.Diff(files, tree(t, a.base)); diff != "" {
+				t.Errorf("files (-want +got):\n%v", diff)
+			}
+		})
+	}
+}
+
+// Bug: Get of a file named "a*" had no end when "a*" also matched another file.
+func TestGetPatternName(t *testing.T) {
+	const limit = 100
+
+	net := meshtest.New()
+	a, b := join(t, net, "a"), join(t, net, "b")
+	mustWrite(t, filepath.Join(b.base, "a*"), []byte("data"))
+	mustWrite(t, filepath.Join(b.base, "ab"), []byte("data"))
+
+	var n atomic.Int64
+	net.SetHook(func(from, to string, body interface{}) (bool, error) {
+		if n.Add(1) > limit {
+			return false, errors.New("too many messages")
+		}
+		return true, nil
+	})
+
+	if err := getAndWait(t, a, "a*"); err == nil || !strings.Contains(err.Error(), "get a*: the name is a pattern") {
+		t.Errorf("got %v, want an error that names a*", err)
+	}
+	if n := n.Load(); n >= limit {
+		t.Errorf("sent %v messages", n)
 	}
 }
