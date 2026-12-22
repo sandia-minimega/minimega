@@ -116,25 +116,49 @@ func TestPlayerInjectLoadFileRunning(t *testing.T) {
 	if err := within(t, "Inject", func() error { return p.Inject("vm", addr, "LoadFile,missing.kb") }); err == nil {
 		t.Error("Inject of a missing file gave no error")
 	}
+
+	// The inject of a folder gave no error, and it ended the playback.
+	err := within(t, "Inject", func() error { return p.Inject("vm", addr, "LoadFile,"+base) })
+	if err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("Inject of a folder = %v, want an is a directory error", err)
+	}
+	if err := within(t, "Inject", func() error { return p.Inject("vm", addr, "LoadFile,nested.kb") }); err != nil {
+		t.Fatal(err)
+	}
+	if k := nextKey(t, f); k.Key != 'b' {
+		t.Fatalf("server got %v, want b", k)
+	}
+	if len(p.Info()) != 1 {
+		t.Fatalf("info after the inject of a folder = %q, want the running playback", p.Info())
+	}
 }
 
 // A failed Start leaves no playback and no open connection. A missing
-// file gives an error.
+// file gives an error. The playback of a folder gave no error.
 func TestPlayerPlaybackMissingFile(t *testing.T) {
-	f := &fakeRFB{width: 640, height: 480, pf: clientFormat}
-	addr := f.listen(t)
+	dir := t.TempDir()
 
-	p := newTestPlayer(t, "")
-	err := within(t, "Playback", func() error {
-		return p.Playback("vm", addr, filepath.Join(t.TempDir(), "missing.kb"))
-	})
-	if err == nil {
-		t.Fatal("Playback of a missing file gave no error")
+	for _, tt := range []struct {
+		name, path, want string
+	}{
+		{"missing file", filepath.Join(dir, "missing.kb"), "no such file"},
+		{"folder", dir, "is a directory"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeRFB{width: 640, height: 480, pf: clientFormat}
+			addr := f.listen(t)
+
+			p := newTestPlayer(t, "")
+			err := within(t, "Playback", func() error { return p.Playback("vm", addr, tt.path) })
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Playback = %v, want an error with %q", err, tt.want)
+			}
+			if info := p.Info(); len(info) != 0 {
+				t.Errorf("info = %q, want no playback", info)
+			}
+			polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
+		})
 	}
-	if info := p.Info(); len(info) != 0 {
-		t.Errorf("info = %q, want no playback", info)
-	}
-	polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
 }
 
 // Paste types printable ASCII, Tab, and Enter, skips other characters,

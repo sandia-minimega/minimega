@@ -136,6 +136,14 @@ func (p *playback) Start(filename string) error {
 		return err
 	}
 
+	if fi, err := f.Stat(); err != nil {
+		f.Close()
+		return err
+	} else if fi.IsDir() {
+		f.Close()
+		return fmt.Errorf("%v is a directory", filename)
+	}
+
 	// Keep the encodings from the handshake: Raw and DesktopSize, no cursor.
 
 	p.Lock()
@@ -273,8 +281,10 @@ func (p *playback) InjectEvent(e any) error {
 
 	switch e := e.(type) {
 	case *LoadFileEvent:
-		if _, err := os.Stat(e.File); err != nil {
+		if fi, err := os.Stat(e.File); err != nil {
 			return err
+		} else if fi.IsDir() {
+			return fmt.Errorf("%v is a directory", e.File)
 		}
 
 		return p.queue(e)
