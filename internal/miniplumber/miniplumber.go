@@ -54,6 +54,10 @@ var errPipeReplaced = errors.New("pipe was deleted or replaced")
 // of its FIFO.
 var errPipelineDeleted = errors.New("pipeline was deleted")
 
+// errOpenField reports a quoted field that has no end, or that ends inside its
+// first word.
+var errOpenField = errors.New("a quoted field does not end at the end of a word")
+
 const (
 	MESSAGE_FORWARD = iota
 	MESSAGE_QUERY
@@ -384,7 +388,9 @@ func (p *Plumber) Plumb(production ...string) error {
 			if i != len(production)-1 {
 				return fmt.Errorf("file terminal must be the final pipeline element: %v", element)
 			}
-		} else if len(fieldsQuoteEscape("\"", element)) == 0 {
+		} else if f, err := fieldsQuoteEscape("\"", element); err != nil {
+			return fmt.Errorf("invalid pipeline element: %q: %w", element, err)
+		} else if len(f) == 0 {
 			return fmt.Errorf("invalid pipeline element: %q", element)
 		}
 	}
@@ -1007,7 +1013,7 @@ func (p *Plumber) startPipeline(pl *pipeline) {
 
 		// start a process if it looks like a process, otherwise create
 		// a pipe
-		f := fieldsQuoteEscape("\"", e)
+		f, _ := fieldsQuoteEscape("\"", e) // Plumb rejected an error
 		process, err := exec.LookPath(f[0])
 		if err == nil {
 			f[0] = process
@@ -1465,7 +1471,11 @@ func (p *Pipe) write(value string, r int64) {
 //
 //	Example: a b "c d"
 //	will return: ["a", "b", "c d"]
-func fieldsQuoteEscape(c string, input string) []string {
+//
+// It returns errOpenField, and the fields before the quote, for a quoted field
+// that no later quote ends, or that ends inside its first word. The next word
+// with a quote ends an open field.
+func fieldsQuoteEscape(c string, input string) ([]string, error) {
 	log.Debug("fieldsQuoteEscape splitting on %v: %v", c, input)
 	f := strings.Fields(input)
 	var ret []string
@@ -1483,18 +1493,23 @@ func fieldsQuoteEscape(c string, input string) []string {
 			}
 		} else if strings.Contains(v, c) {
 			temp = trimQuote(c, v)
-			if strings.HasSuffix(v, c) {
+			if strings.Count(v, c)%2 != 0 {
+				trace = true
+			} else if strings.HasSuffix(v, c) {
 				// special case, single word like 'foo'
 				ret = append(ret, temp)
 			} else {
-				trace = true
+				return ret, errOpenField
 			}
 		} else {
 			ret = append(ret, v)
 		}
 	}
 	log.Debug("generated: %#v", ret)
-	return ret
+	if trace {
+		return ret, errOpenField
+	}
+	return ret, nil
 }
 
 func trimQuote(c string, input string) string {

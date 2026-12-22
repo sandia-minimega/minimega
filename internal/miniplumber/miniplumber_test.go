@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -677,8 +678,9 @@ func TestPipelineDeleteAfterPlumb(t *testing.T) {
 	waitForPipeline(t, plumber)
 }
 
-// Bug: an element with no fields panicked in the goroutine of the pipeline.
-func TestPlumbRejectsEmptyElement(t *testing.T) {
+// Bug: an element with no fields panicked in the goroutine of the pipeline, and
+// a quote with no end dropped the rest of its element.
+func TestPlumbRejectsInvalidElement(t *testing.T) {
 	for _, tt := range []struct {
 		production []string
 		want       string
@@ -686,7 +688,11 @@ func TestPlumbRejectsEmptyElement(t *testing.T) {
 		{[]string{"foo", ""}, `invalid pipeline element: ""`},
 		{[]string{"", "foo"}, `invalid pipeline element: ""`},
 		{[]string{"foo", " \t"}, `invalid pipeline element: " \t"`},
-		{[]string{"foo", `"abc`, "bar"}, `invalid pipeline element: "\"abc"`},
+		{[]string{"foo", `"abc`, "bar"}, `invalid pipeline element: "\"abc": a quoted field does not end at the end of a word`},
+		{[]string{"foo", `cat "abc def`}, `invalid pipeline element: "cat \"abc def": a quoted field does not end at the end of a word`},
+		{[]string{`cat "a b" "c`, "foo"}, `invalid pipeline element: "cat \"a b\" \"c": a quoted field does not end at the end of a word`},
+		{[]string{"foo", `cat " abc def`}, `invalid pipeline element: "cat \" abc def": a quoted field does not end at the end of a word`},
+		{[]string{"foo", `sed s/"a"/b/`}, `invalid pipeline element: "sed s/\"a\"/b/": a quoted field does not end at the end of a word`},
 	} {
 		t.Run(strings.Join(tt.production, "|"), func(t *testing.T) {
 			plumber := New(nil)
@@ -955,34 +961,65 @@ func TestQuotedFields(t *testing.T) {
 	for _, tt := range []struct {
 		input string
 		want  []string
+		err   error
 	}{
-		{`a b "c d"`, []string{"a", "b", "c d"}},
-		{`"abc"`, []string{"abc"}},
-		{`""`, []string{""}},
-		{`"a b c" d`, []string{"a b c", "d"}},
-		{`a"b c"d`, []string{"ab cd"}},
-		{"a\t\tb", []string{"a", "b"}},
-		{"", nil},
-		{" \t", nil},
-		{`"abc`, nil},
-		{`a "b c`, []string{"a"}},
+		{`a b "c d"`, []string{"a", "b", "c d"}, nil},
+		{`"abc"`, []string{"abc"}, nil},
+		{`""`, []string{""}, nil},
+		{`"a b c" d`, []string{"a b c", "d"}, nil},
+		{`a"b c"d`, []string{"ab cd"}, nil},
+		{"a\t\tb", []string{"a", "b"}, nil},
+		{"", nil, nil},
+		{" \t", nil, nil},
+		{`"abc`, nil, errOpenField},
+		{`a "b c`, []string{"a"}, errOpenField},
+		{`"a b" "c`, []string{"a b"}, errOpenField},
+		{`a " b c "`, []string{"a", " b c "}, nil},
+		{`a b" c"`, []string{"a", "b c"}, nil},
+		{`"`, nil, errOpenField},
+		{`a " b`, []string{"a"}, errOpenField},
+		{`a b" c`, []string{"a"}, errOpenField},
+		{`a b"c"d`, []string{"a"}, errOpenField},
+		{`sed s/"a"/b/ -e "s/c/d/"`, []string{"sed"}, errOpenField},
+		{`a b"c"d "e`, []string{"a"}, errOpenField},
 	} {
-		if diff := cmp.Diff(tt.want, fieldsQuoteEscape(`"`, tt.input)); diff != "" {
+		got, err := fieldsQuoteEscape(`"`, tt.input)
+		if diff := cmp.Diff(tt.want, got); diff != "" {
 			t.Errorf("fields of %q mismatch (-want +got):\n%s", tt.input, diff)
+		}
+		if err != tt.err {
+			t.Errorf("fields of %q returned the error %v, want %v", tt.input, err, tt.err)
 		}
 	}
 }
 
 func FuzzFieldsQuoteEscape(f *testing.F) {
-	for _, s := range []string{`a b "c d"`, `"`, `"abc`, "", " \t", `a"b c"d`, "é \"ü x\""} {
+	for _, s := range []string{`a b "c d"`, `"`, `"abc`, "", " \t", `a"b c"d`, `a b"c"d "e"`, "é \"ü x\""} {
 		f.Add(s)
 	}
 
 	f.Fuzz(func(t *testing.T, s string) {
-		got := fieldsQuoteEscape(`"`, s)
+		got, err := fieldsQuoteEscape(`"`, s)
 
-		if want := strings.Fields(s); !strings.Contains(s, `"`) && !slices.Equal(got, want) {
-			t.Errorf("fields of %q = %q, want %q", s, got, want)
+		if want := strings.Fields(s); !strings.Contains(s, `"`) && (err != nil || !slices.Equal(got, want)) {
+			t.Errorf("fields of %q = %q, %v, want %q", s, got, err, want)
+		}
+
+		// the first word with a quote opens a field, which must not end inside it
+		words := strings.Fields(s)
+		if i := slices.IndexFunc(words, func(v string) bool { return strings.Contains(v, `"`) }); i >= 0 {
+			v := words[i]
+			if strings.Count(v, `"`)%2 == 0 && !strings.HasSuffix(v, `"`) && (err != errOpenField || !slices.Equal(got, words[:i])) {
+				t.Errorf("fields of %q = %q, %v, want %q, %v", s, got, err, words[:i], errOpenField)
+			}
+		}
+
+		// without an error, only quotes and spaces go away
+		text := func(fields []string) string {
+			return strings.ReplaceAll(strings.Join(strings.Fields(strings.Join(fields, " ")), ""), `"`, "")
+		}
+		if want := text([]string{s}); err == nil && utf8.ValidString(s) && text(got) != want {
+			t.Errorf("fields of %q = %q, want the text %q", s, got, want)
 		}
 		for _, v := range got {
 			if strings.Contains(v, `"`) {

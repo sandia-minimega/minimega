@@ -316,8 +316,9 @@ func TestPipeMMHandlerPipeFails(t *testing.T) {
 	h.stdin.Close()
 }
 
-// Bug: a plumb element with no fields panicked and ended minimega.
-func TestPlumbRejectsEmptyElement(t *testing.T) {
+// Bug: a plumb element with no fields panicked and ended minimega, and a quote
+// with no end dropped the rest of its element.
+func TestPlumbRejectsInvalidElement(t *testing.T) {
 	old := plumber
 	plumber = miniplumber.New(nil)
 	t.Cleanup(func() { plumber = old })
@@ -330,6 +331,8 @@ func TestPlumbRejectsEmptyElement(t *testing.T) {
 		`plumb foo " "`,
 		`plumb "" foo`,
 		`plumb foo '"abc'`,
+		`plumb foo 'cat "abc def'`,
+		`plumb 'foo "abc' bar`,
 	} {
 		t.Run(cmd, func(t *testing.T) {
 			if got := runCmdErr(t, ns, cmd); !strings.Contains(got, "invalid pipeline element: ") {
