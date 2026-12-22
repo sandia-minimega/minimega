@@ -18,13 +18,13 @@ printf '%s\n' "$VERSION" > "$ROOT_DIR/lib/VERSION"
 
 # The generated Go code is indented with tabs, as gofmt requires.
 # editorconfig-checker-disable
-cat > "$ROOT_DIR/internal/version/version.go" <<EOF
+cat > "$ROOT_DIR/internal/version/version_generated.go" <<EOF
 package version
 
-var (
-	Version  = "$VERSION"
+func init() {
+	Version = "$VERSION"
 	Revision = "$REVISION"
-	Date     = "$DATE"
-)
+	Date = "$DATE"
+}
 EOF
 # editorconfig-checker-enable
