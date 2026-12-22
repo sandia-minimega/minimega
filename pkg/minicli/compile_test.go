@@ -4,7 +4,12 @@
 
 package minicli
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+)
 
 // Register panicked on a handler with no patterns, and accepted a pattern that made Compile recurse with no end.
 func TestRegisterRejects(t *testing.T) {
@@ -46,4 +51,17 @@ func TestHelpKeepsHandlerOrder(t *testing.T) {
 	if before != after {
 		t.Errorf("Help changed the order of the handlers from\n%s\nto\n%s", before, after)
 	}
+}
+
+// The time to compile nested commands with short prefixes grew three times with each level.
+func TestNestedCompileEnds(t *testing.T) {
+	isolate(t)
+
+	line := strings.Repeat(".c true ", 16) + "nosuch"
+
+	polltest.Within(t, "Compile of 16 nested commands", func() {
+		if c, err := Compile(line); err == nil {
+			t.Errorf("Compile(%q) = %v, want an error", line, c)
+		}
+	})
 }

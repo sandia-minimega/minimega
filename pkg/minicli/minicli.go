@@ -245,7 +245,7 @@ func Compile(input string) (*Command, error) {
 		return &Command{Original: input, Nop: true, Record: defaultFlags.Record}, nil
 	}
 
-	cmd := trie.compile(in.items)
+	cmd := trie.compile(in.items, map[int]*Command{})
 	if cmd == nil {
 		return nil, fmt.Errorf("invalid command: `%s`", input)
 	}
