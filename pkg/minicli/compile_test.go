@@ -26,3 +26,24 @@ func TestRegisterRejects(t *testing.T) {
 		})
 	}
 }
+
+// Help("") sorted the shared slice of handlers while other goroutines could read it.
+func TestHelpKeepsHandlerOrder(t *testing.T) {
+	isolate(t, canned("zz", nil), canned("aa", nil))
+
+	before, err := Doc()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	Help("")
+
+	after, err := Doc()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if before != after {
+		t.Errorf("Help changed the order of the handlers from\n%s\nto\n%s", before, after)
+	}
+}

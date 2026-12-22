@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
-	"strings"
 	"text/tabwriter"
 )
 
@@ -26,9 +25,6 @@ func identicalHelp(handlers []*Handler) bool {
 }
 
 func printHelpShort(handlers []*Handler) string {
-	sort.Slice(handlers, func(i, j int) bool {
-		return strings.Compare(handlers[i].SharedPrefix, handlers[j].SharedPrefix) <= 0
-	})
 	keys := []string{}
 	vals := map[string]string{}
 	for _, h := range handlers {
