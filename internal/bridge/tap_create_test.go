@@ -6,6 +6,7 @@ package bridge
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
@@ -56,5 +57,38 @@ func TestCreateTapTakenName(t *testing.T) {
 	}
 	if !linkExists(t, name) {
 		t.Error("CreateTap deleted a device that it did not make")
+	}
+}
+
+// CreateContainerTap returned the name and no error when ip link add failed.
+func TestCreateContainerTapFails(t *testing.T) {
+	const name = "mmtnolink"
+
+	for step, cmd := range map[string]string{
+		"veth": "ip link add " + name,
+		"MAC":  "ip netns exec",
+		"port": "add-port test_bridge " + name,
+	} {
+		t.Run(step, func(t *testing.T) {
+			useFakeCommands(t)
+
+			exec := func(args []string) (string, error) {
+				if strings.HasPrefix(strings.Join(args, " "), cmd) {
+					return step + " is broken", errors.New("exit status 1")
+				}
+				return "", nil
+			}
+			ovsExec, processExec = exec, exec
+
+			b := newTestBridge(ovsReaper{})
+
+			got, err := b.CreateContainerTap(name, "ns", "00:11:22:33:44:55", 5, 0)
+			if err == nil || !strings.Contains(err.Error(), step+" is broken") || got != "" {
+				t.Errorf("CreateContainerTap = %q, %v, want no name and the output of the command", got, err)
+			}
+			if len(b.taps) != 0 {
+				t.Errorf("taps after a failed create: %v", tapNames(b))
+			}
+		})
 	}
 }

@@ -50,11 +50,13 @@ func (b *Bridge) CreateContainerTap(tap, ns, mac string, vlan, index int) (strin
 		err = b.addTap(tap, mac, vlan, false)
 	}
 
-	// clean up the tap we created
-	if err != nil && created {
-		if err := destroyTap(tap); err != nil {
-			// Welp, we're boned
-			log.Error("zombie tap -- %v %v", tap, err)
+	if err != nil {
+		// clean up the tap we created
+		if created {
+			if err := destroyTap(tap); err != nil {
+				// Welp, we're boned
+				log.Error("zombie tap -- %v %v", tap, err)
+			}
 		}
 
 		return "", err
