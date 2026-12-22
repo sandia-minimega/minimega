@@ -17,7 +17,7 @@ type inputLexer struct {
 	s        *bufio.Scanner
 	items    []inputItem
 	terminal string
-	content  string
+	content  strings.Builder
 
 	emit bool // force emit, even if content is empty (e.g. "" as input)
 
@@ -102,9 +102,9 @@ func (l *inputLexer) Run() (err error) {
 func (l *inputLexer) lexOutside() (stateFn, error) {
 	emitContent := func() {
 		// Emit item from processed content, if non-empty
-		if len(l.content) > 0 || l.emit {
-			l.items = append(l.items, inputItem{Value: l.content})
-			l.content = ""
+		if l.content.Len() > 0 || l.emit {
+			l.items = append(l.items, inputItem{Value: l.content.String()})
+			l.content.Reset()
 			l.emit = false
 		}
 	}
@@ -127,7 +127,7 @@ outer:
 				return l.lexOutside, nil
 			}
 
-			l.content += token
+			l.content.WriteString(token)
 		}
 	}
 
@@ -149,7 +149,7 @@ func (l *inputLexer) lexQuote() (stateFn, error) {
 			l.emit = true
 			return l.lexOutside, nil
 		default:
-			l.content += token
+			l.content.WriteString(token)
 		}
 	}
 
@@ -165,7 +165,7 @@ func (l *inputLexer) lexEscape() (stateFn, error) {
 
 	token := l.s.Text()
 	if v, ok := escapedChars[token]; ok {
-		l.content += v
+		l.content.WriteString(v)
 		return l.prevState, nil
 	}
 
