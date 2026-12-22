@@ -24,11 +24,11 @@ func messageCases() []messageCase {
 		{
 			"SetPixelFormat",
 			&SetPixelFormat{PixelFormat: PixelFormat{
-				BitsPerPixel: 32, Depth: 24, TrueColorFlag: 1,
-				RedMax: 255, GreenMax: 255, BlueMax: 255,
-				RedShift: 0, GreenShift: 8, BlueShift: 16,
+				BitsPerPixel: 1, Depth: 2, BigEndianFlag: 3, TrueColorFlag: 4,
+				RedMax: 5, GreenMax: 6, BlueMax: 7,
+				RedShift: 8, GreenShift: 9, BlueShift: 10,
 			}},
-			"00 000000 20 18 00 01 00ff 00ff 00ff 00 08 10 000000",
+			"00 000000 01 02 03 04 0005 0006 0007 08 09 0a 000000",
 		},
 		{
 			"SetEncodings",
@@ -252,19 +252,53 @@ func TestReaderReusesBuffer(t *testing.T) {
 	}
 }
 
-// An ExtendedClientCutText above maxCutText gives an error and writes
-// nothing. One at the limit is written.
-func TestExtendedClientCutTextLimit(t *testing.T) {
-	w := &writeCounter{limit: 1}
-	err := (&ExtendedClientCutText{Data: make([]byte, maxCutText+1)}).Write(w)
-	if err == nil || !strings.Contains(err.Error(), "limit") {
-		t.Errorf("write above the limit = %v, want a limit error", err)
-	}
-	if w.writes != 0 {
-		t.Errorf("write above the limit made %d Write calls, want 0", w.writes)
+// A message that its length field or the reader cannot hold gives an error
+// and writes nothing. One at the limit is written.
+func TestMessageWriteLimits(t *testing.T) {
+	tests := []struct {
+		name  string
+		above ClientMessage
+		want  string
+		at    ClientMessage // nil when there is no limit
+	}{
+		{
+			"extended cut text",
+			&ExtendedClientCutText{Data: make([]byte, maxCutText+1)}, "limit is 1048576",
+			&ExtendedClientCutText{Data: make([]byte, maxCutText)},
+		},
+		{
+			"fence payload",
+			&ClientFence{Payload: make([]byte, 65)}, "limit is 64",
+			&ClientFence{Payload: make([]byte, 64)},
+		},
+		{
+			"screens",
+			&SetDesktopSize{Screens: make([]Screen, 256)}, "limit is 255",
+			&SetDesktopSize{Screens: make([]Screen, 255)},
+		},
+		{
+			"audio operation",
+			&QEMUAudioMessage{Operation: 3}, "unknown QEMU audio operation",
+			nil,
+		},
 	}
 
-	if err := (&ExtendedClientCutText{Data: make([]byte, maxCutText)}).Write(&writeCounter{limit: 1}); err != nil {
-		t.Errorf("write at the limit: %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := &writeCounter{limit: 1}
+			if err := tt.above.Write(w); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("write above the limit = %v, want an error with %q", err, tt.want)
+			}
+			if w.writes != 0 {
+				t.Errorf("write above the limit made %d Write calls, want 0", w.writes)
+			}
+
+			if tt.at == nil {
+				return
+			}
+			if err := tt.at.Write(w); err != nil || w.writes != 1 {
+				t.Errorf("write at the limit = %v with %d Write calls, want 1 call", err, w.writes)
+			}
+		})
 	}
 }
