@@ -177,18 +177,6 @@ func TestCreateUpDestroyTap(t *testing.T) {
 		t.Errorf("after upInterface: flags %v promisc %v, want up and promisc", attrs.Flags, attrs.Promisc)
 	}
 
-	if err := downInterface(name); err != nil {
-		t.Fatalf("downInterface: %v", err)
-	}
-
-	link, err = netlink.LinkByName(name)
-	if err != nil {
-		t.Fatalf("LinkByName: %v", err)
-	}
-	if link.Attrs().Flags&net.FlagUp != 0 {
-		t.Errorf("after downInterface: flags %v, want down", link.Attrs().Flags)
-	}
-
 	if err := destroyTap(name); err != nil {
 		t.Fatalf("destroyTap: %v", err)
 	}

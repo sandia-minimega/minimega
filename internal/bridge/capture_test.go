@@ -293,9 +293,10 @@ func TestCaptureIDsNotReused(t *testing.T) {
 		t.Errorf("IDs %v, want 0 1 2", ids)
 	}
 
-	infos := b.CaptureInfos()
-	if len(infos) != 2 || infos[0].ID != 1 || infos[1].ID != 2 {
-		t.Errorf("CaptureInfos() = %+v", infos)
+	for id, want := range []bool{false, true, true} {
+		if info, ok := b.CaptureInfo(id); ok != want || ok && info.ID != id {
+			t.Errorf("CaptureInfo(%d) = %+v, %v, want found %v", id, info, ok, want)
+		}
 	}
 
 	for _, id := range ids[1:] {

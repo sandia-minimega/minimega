@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -319,22 +318,6 @@ func (b *Bridge) CaptureInfo(id int) (CaptureInfo, bool) {
 	}
 
 	return c.info(), true
-}
-
-// CaptureInfos returns information about all the captures on the bridge,
-// sorted by ID.
-func (b *Bridge) CaptureInfos() []CaptureInfo {
-	bridgeLock.Lock()
-	defer bridgeLock.Unlock()
-
-	var res []CaptureInfo
-	for _, c := range b.captures {
-		res = append(res, c.info())
-	}
-
-	sort.Slice(res, func(i, j int) bool { return res[i].ID < res[j].ID })
-
-	return res
 }
 
 // failTapCaptures marks the captures that read tap as failed, because tap is

@@ -37,8 +37,10 @@ const (
 	captureBufferSize = 32 << 20
 	flushInterval     = 100 * time.Millisecond
 	statsInterval     = time.Second
-	drainLimit        = 2 * time.Second
 )
+
+// drainLimit is how long a stopped engine reads queued frames. Tests replace it.
+var drainLimit = 2 * time.Second
 
 // Capture directions for CaptureConfig.Direction.
 const (
