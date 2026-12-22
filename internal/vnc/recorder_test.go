@@ -389,28 +389,42 @@ func stopFB(t *testing.T, rec *Recorder, id string) {
 	}
 }
 
-// An fb recording of a server that sends a fixed number of frames holds
-// every frame and is a complete gzip stream.
-func TestFBRecordAllFrames(t *testing.T) {
+// When the server closes the connection, an fb recording ends without a stop.
+// Its file holds every frame and is a complete gzip stream.
+func TestFBRecordServerClose(t *testing.T) {
 	const frames = 5
 
 	s, addr := newFBServer(t, frames)
 	path := filepath.Join(t.TempDir(), "fb")
+	logs := captureLog(t)
 
 	rec := NewRecorder()
+	t.Cleanup(rec.Clear)
 	if err := rec.RecordFB("vm", addr, path); err != nil {
 		t.Fatal(err)
 	}
-
-	recv(t, s.ended, "server end")
-
-	// the reader ends at EOF from the server, after it writes the last chunk
 	rec.mu.RLock()
 	fb := rec.fb["vm"]
 	rec.mu.RUnlock()
-	recv(t, fb.readDone, "fb reader end")
 
-	stopFB(t, rec, "vm")
+	recv(t, s.ended, "server end")
+	polltest.Until(t, "no recording", func() bool { return len(rec.Info()) == 0 })
+
+	if err := fb.Conn.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("use of the connection = %v, want %v", err, net.ErrClosed)
+	}
+	if _, err := fb.file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("use of the file = %v, want %v", err, os.ErrClosed)
+	}
+	if l := logs.lines(" WARN ", "fb recording of vm to "+path+" ended", "the VNC server closed the connection"); len(l) != 1 {
+		t.Errorf("got %d warnings for the end, want 1: %q", len(l), logs.lines("fb recording"))
+	}
+	if err := rec.StopFB("vm"); err == nil || err.Error() != "fb recording vm not found" {
+		t.Errorf("StopFB after the end = %v, want a not found error", err)
+	}
+	if err := rec.StopVM("vm"); err != nil {
+		t.Errorf("StopVM after the end: %v", err)
+	}
 
 	sent, reqs := s.state()
 	if got := readFBFile(t, path); !bytes.Equal(got, sent) {
@@ -424,13 +438,19 @@ func TestFBRecordAllFrames(t *testing.T) {
 			t.Errorf("request %d = %+v, want 0,0,65535,65535", i, req)
 		}
 	}
+
+	_, addr = newFBServer(t, 0)
+	if err := rec.RecordFB("vm", addr, path); err != nil {
+		t.Errorf("recording after the end: %v", err)
+	}
 }
 
 // Vnc stop fb ends at once while the server sends frames, and the file
-// is complete.
+// is complete. The log does not say that the server closed the connection.
 func TestFBRecordStop(t *testing.T) {
 	s, addr := newFBServer(t, 0)
 	path := filepath.Join(t.TempDir(), "fb")
+	logs := captureLog(t)
 
 	rec := NewRecorder()
 	if err := rec.RecordFB("vm", addr, path); err != nil {
@@ -452,6 +472,9 @@ func TestFBRecordStop(t *testing.T) {
 	}
 	if info := rec.Info(); len(info) != 0 {
 		t.Errorf("recordings after StopFB: %q", info)
+	}
+	if l := logs.lines("the VNC server closed the connection"); len(l) != 0 {
+		t.Errorf("log lines for a server close after StopFB: %q", l)
 	}
 }
 

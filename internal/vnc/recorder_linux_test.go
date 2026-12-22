@@ -21,9 +21,9 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
-// fullFIFO makes a FIFO that has no free space. It returns the path, a
-// descriptor that reads it, and the count of bytes in it.
-func fullFIFO(t *testing.T) (string, int, int) {
+// newFIFO makes an empty FIFO. It returns the path and a descriptor that reads
+// and writes it.
+func newFIFO(t *testing.T) (string, int) {
 	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "fb")
@@ -35,6 +35,14 @@ func fullFIFO(t *testing.T) (string, int, int) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { unix.Close(fd) })
+
+	return path, fd
+}
+
+// fillFIFO writes to the FIFO until it has no free space. It returns the count
+// of bytes that it wrote.
+func fillFIFO(t *testing.T, fd int) int {
+	t.Helper()
 
 	// fill each page of the FIFO, and then each byte that is free
 	var filled int
@@ -50,7 +58,16 @@ func fullFIFO(t *testing.T) (string, int, int) {
 		}
 	}
 
-	return path, fd, filled
+	return filled
+}
+
+// fullFIFO makes a FIFO that has no free space. It returns the path, a
+// descriptor that reads it, and the count of bytes in it.
+func fullFIFO(t *testing.T) (string, int, int) {
+	t.Helper()
+
+	path, fd := newFIFO(t)
+	return path, fd, fillFIFO(t, fd)
 }
 
 // drainFIFO reads the FIFO until stopped gives a value and the FIFO is
@@ -264,46 +281,130 @@ func TestFBRecordStopKeepsFile(t *testing.T) {
 	}
 }
 
+// After the server closes the connection, the recording stays in the list until
+// its file is closed. Until then, a stop waits, no recording can truncate the
+// file, and other VMs do not wait.
+func TestFBRecordServerCloseSlowFile(t *testing.T) {
+	for name, stop := range fbStops {
+		t.Run(name, func(t *testing.T) {
+			s, addr := newFBServer(t, 0)
+			_, addr2 := newFBServer(t, 0)
+			path, fd := newFIFO(t)
+			logs := captureLog(t)
+
+			rec, _ := newTestKBRecorder(t, "vm-2")
+			if err := rec.RecordFB("vm", addr, path); err != nil {
+				t.Fatal(err)
+			}
+
+			// the gzip writer writes its header with the first frame, and keeps the
+			// small frames in its buffer until the end
+			polltest.Until(t, "gzip header", func() bool {
+				n, err := unix.Read(fd, make([]byte, 64))
+				return err == nil && n > 0
+			})
+			fillFIFO(t, fd)
+			s.closeConns()
+
+			polltest.Until(t, "end of the recording", func() bool {
+				rec.mu.RLock()
+				defer rec.mu.RUnlock()
+				return rec.fb["vm"].stopping
+			})
+
+			within(t, "Route", func() error { rec.Route("vm-2", &KeyEvent{DownFlag: 1, Key: 'a'}); return nil })
+			for id, want := range map[string]string{"vm": "already running", "vm-3": "still writes to"} {
+				err := within(t, "RecordFB", func() error { return rec.RecordFB(id, addr2, path) })
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("recording of %v to the same file = %v, want an error with %q", id, err, want)
+				}
+			}
+
+			stopped := make(chan error, 1)
+			go func() { stopped <- stop(rec) }()
+			drain := sync.OnceFunc(func() {
+				if _, err := drainFIFO(t, fd, stopped); err != nil {
+					t.Errorf("%v: %v", name, err)
+				}
+			})
+			t.Cleanup(drain)
+
+			select {
+			case err := <-stopped:
+				t.Fatalf("%v returned %v before the reader closed the file", name, err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			if l := logs.lines("fb recording of vm to"); len(l) != 0 {
+				t.Errorf("log lines before the file is closed: %q", l)
+			}
+
+			drain()
+
+			if err := rec.StopFB("vm"); err == nil || !strings.Contains(err.Error(), "not found") {
+				t.Errorf("StopFB after the end = %v, want a not found error", err)
+			}
+			if l := logs.lines("fb recording of vm to"); len(l) != 1 {
+				t.Errorf("got %d log lines for the end, want 1: %q", len(l), l)
+			}
+			rec.Clear()
+		})
+	}
+}
+
 // A stop returns the write error of a recording, and Clear logs it. Each write
 // error of a kb recording is also logged when it occurs.
 func TestRecordDiskFull(t *testing.T) {
 	// the frames are larger than the buffers of the gzip writer
 	noise := fbUpdate(imageRect(noiseImage(200, 200, 1)))
-	large := &fakeRFB{width: 200, height: 200, pf: clientFormat}
-	large.handle = func(c net.Conn, m ClientMessage) error {
-		if _, ok := m.(*FramebufferUpdateRequest); ok {
-			_, err := c.Write(noise)
-			return err
-		}
-		return nil
+
+	for _, stop := range []string{"StopFB", "StopVM"} {
+		t.Run("fb large frames, "+stop, func(t *testing.T) {
+			large := &fakeRFB{width: 200, height: 200, pf: clientFormat}
+			large.handle = func(c net.Conn, m ClientMessage) error {
+				if _, ok := m.(*FramebufferUpdateRequest); ok {
+					_, err := c.Write(noise)
+					return err
+				}
+				return nil
+			}
+
+			rec := NewRecorder()
+			t.Cleanup(rec.Clear)
+			if err := rec.RecordFB("vm", large.listen(t), "/dev/full"); err != nil {
+				t.Fatal(err)
+			}
+
+			rec.mu.RLock()
+			fb := rec.fb["vm"]
+			rec.mu.RUnlock()
+			recv(t, fb.fileDone, "file close")
+			if info := rec.Info(); len(info) != 1 {
+				t.Errorf("recordings after the write error: %q, want one until the stop", info)
+			}
+			polltest.Until(t, "the end of the update requests", func() bool {
+				n := len(large.msgs)
+				time.Sleep(3 * fbRequestInterval)
+				return len(large.msgs) == n
+			})
+
+			checkDiskFull(t, rec, stop)
+		})
 	}
 
-	t.Run("fb large frames", func(t *testing.T) {
+	t.Run("fb server close", func(t *testing.T) {
+		logs := captureLog(t)
+		_, addr := newFBServer(t, 1)
 		rec := NewRecorder()
 		t.Cleanup(rec.Clear)
-		if err := rec.RecordFB("vm", large.listen(t), "/dev/full"); err != nil {
+		if err := rec.RecordFB("vm", addr, "/dev/full"); err != nil {
 			t.Fatal(err)
 		}
 
-		rec.mu.RLock()
-		fb := rec.fb["vm"]
-		rec.mu.RUnlock()
-		recv(t, fb.readDone, "fb reader end")
-
-		checkDiskFull(t, rec, "StopFB")
-	})
-
-	t.Run("fb end of the stream", func(t *testing.T) {
-		for _, stop := range []string{"StopFB", "StopVM"} {
-			s, addr := newFBServer(t, 1)
-			rec := NewRecorder()
-			t.Cleanup(rec.Clear)
-			if err := rec.RecordFB("vm", addr, "/dev/full"); err != nil {
-				t.Fatal(err)
-			}
-			recv(t, s.ended, "server end")
-
-			checkDiskFull(t, rec, stop)
+		polltest.Until(t, "no recording", func() bool { return len(rec.Info()) == 0 })
+		// the write and the end of the gzip stream each give an error
+		l := logs.lines("fb recording of vm to /dev/full ended", "closed the connection: EOF", "no space left")
+		if len(l) != 1 || strings.Count(l[0], "no space left") != 2 {
+			t.Errorf("log lines %q, want one with the cause and the two write errors", logs.lines("fb recording"))
 		}
 	})
 

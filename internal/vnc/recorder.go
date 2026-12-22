@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,10 +53,13 @@ type fbRecorder struct {
 	*recorder // embed
 
 	done     chan struct{} // closed by Stop, ends the request loop
+	fileDone chan struct{} // closed when the file is closed, ends the request loop
 	readDone chan struct{} // closed when the reader goroutine ends
 	readErr  error         // error that the reader gives, valid after readDone
 
-	stopping bool // a stop has the recording, guarded by Recorder.mu
+	// stopping is true after a stop, or after the server closed the
+	// connection. The file can still be open. Guarded by Recorder.mu.
+	stopping bool
 
 	stopOnce sync.Once
 	stopErr  error
@@ -162,11 +167,12 @@ func (r *Recorder) RecordFB(id, rhost, filename string) error {
 		fb := &fbRecorder{
 			recorder: rc,
 			done:     make(chan struct{}),
+			fileDone: make(chan struct{}),
 			readDone: make(chan struct{}),
 		}
 		r.fb[id] = fb
 
-		go fb.read()
+		go r.readFB(id, fb)
 		go fb.request()
 
 		return nil
@@ -423,7 +429,8 @@ func (fb *fbRecorder) Stop() error {
 		close(fb.done)
 
 		var errs []error
-		if err := fb.Conn.Close(); err != nil {
+		// the reader closes the connection when the server closed it
+		if err := fb.Conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			errs = append(errs, fmt.Errorf("close vnc connection: %v", err))
 		}
 
@@ -434,34 +441,75 @@ func (fb *fbRecorder) Stop() error {
 	return fb.stopErr
 }
 
-// read copies the server bytes to the gzip file in chunks until the
-// connection ends. Then it closes the gzip writer and the file.
-func (fb *fbRecorder) read() {
+// readFB copies the server bytes to the file of fb, and closes the file at the
+// end of the connection or at the first write error. When the server closes the
+// connection, readFB logs the cause and removes fb. LOCK: Assumes r.mu is not
+// held.
+func (r *Recorder) readFB(id string, fb *fbRecorder) {
 	defer close(fb.readDone)
 
 	writer := gzip.NewWriter(fb.file)
-	prev := time.Now()
-	buf := make([]byte, 4096)
+	readErr, writeErr := fb.copyChunks(writer)
 
-	var werr error
-	for werr == nil {
-		n, err := fb.Conn.Read(buf)
-		if n > 0 {
-			offset := time.Since(prev).Nanoseconds()
-			prev = time.Now()
+	var serverClosed bool
+	if writeErr != nil {
+		writeErr = fmt.Errorf("write %v: %v", fb.file.Name(), writeErr)
+		fb.readErr = errors.Join(writeErr, fb.closeFile(writer))
 
-			werr = fb.writeChunk(writer, offset, buf[:n])
+		// a stop returns the write error, so keep fb until the connection ends
+		if _, readErr = io.Copy(io.Discard, fb.Conn); readErr == nil {
+			readErr = io.EOF
 		}
-		if err != nil {
-			log.Debug("fb response read failed: %v", err)
-			break
-		}
+		serverClosed = r.endFB(fb)
+	} else {
+		serverClosed = r.endFB(fb)
+		fb.readErr = fb.closeFile(writer)
 	}
+	log.Debug("fb response read failed: %v", readErr)
+
+	if !serverClosed {
+		return
+	}
+
+	cause := fmt.Sprintf("the VNC server closed the connection: %v", readErr)
+	if fb.readErr != nil {
+		cause += "; " + strings.ReplaceAll(fb.readErr.Error(), "\n", "; ")
+	}
+	log.Warn("fb recording of %v to %v ended: %v", id, fb.file.Name(), cause)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.fb[id] == fb {
+		delete(r.fb, id)
+	}
+}
+
+// endFB marks fb as stopping after its connection ended. It returns false when
+// a stop ended the connection. If not, it closes the connection. LOCK: Assumes
+// r.mu is not held.
+func (r *Recorder) endFB(fb *fbRecorder) bool {
+	r.mu.Lock()
+	stopped := fb.stopping
+	fb.stopping = true
+	r.mu.Unlock()
+
+	if stopped {
+		return false
+	}
+
+	if err := fb.Conn.Close(); err != nil {
+		log.Debug("close vnc connection: %v", err)
+	}
+
+	return true
+}
+
+// closeFile writes the end of the gzip stream and closes the file.
+func (fb *fbRecorder) closeFile(writer *gzip.Writer) error {
+	defer close(fb.fileDone)
 
 	var errs []error
-	if werr != nil {
-		errs = append(errs, fmt.Errorf("write %v: %v", fb.file.Name(), werr))
-	}
 	if err := writer.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("write %v: %v", fb.file.Name(), err))
 	}
@@ -469,7 +517,27 @@ func (fb *fbRecorder) read() {
 		errs = append(errs, fmt.Errorf("close %v: %v", fb.file.Name(), err))
 	}
 
-	fb.readErr = errors.Join(errs...)
+	return errors.Join(errs...)
+}
+
+// copyChunks copies the server bytes to w in chunks until a read or a write
+// fails.
+func (fb *fbRecorder) copyChunks(w io.Writer) (readErr, writeErr error) {
+	prev := time.Now()
+	buf := make([]byte, 4096)
+
+	for readErr == nil && writeErr == nil {
+		var n int
+		n, readErr = fb.Conn.Read(buf)
+		if n > 0 {
+			offset := time.Since(prev).Nanoseconds()
+			prev = time.Now()
+
+			writeErr = fb.writeChunk(w, offset, buf[:n])
+		}
+	}
+
+	return readErr, writeErr
 }
 
 func (fb *fbRecorder) writeChunk(w io.Writer, offset int64, b []byte) error {
@@ -484,7 +552,7 @@ func (fb *fbRecorder) writeChunk(w io.Writer, offset int64, b []byte) error {
 }
 
 // request asks for the whole screen every fbRequestInterval until Stop or the
-// end of the reader. QEMU clamps the rectangle to the current screen size, so
+// end of the file. QEMU clamps the rectangle to the current screen size, so
 // the frames follow a guest resize.
 func (fb *fbRecorder) request() {
 	req := &FramebufferUpdateRequest{Width: 0xffff, Height: 0xffff}
@@ -501,7 +569,7 @@ func (fb *fbRecorder) request() {
 		select {
 		case <-fb.done:
 			return
-		case <-fb.readDone:
+		case <-fb.fileDone:
 			return
 		case <-ticker.C:
 		}

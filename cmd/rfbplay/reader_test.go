@@ -137,9 +137,9 @@ func TestReadFBRecording(t *testing.T) {
 	}
 
 	// the recorder reads to EOF after the server closes, then ends the file
-	polltest.Until(t, "a complete fb file", func() bool { return gzipComplete(path) })
-	if err := rec.StopFB("vm"); err != nil {
-		t.Fatalf("StopFB: %v", err)
+	polltest.Until(t, "the end of the recording", func() bool { return len(rec.Info()) == 0 })
+	if !gzipComplete(path) {
+		t.Fatal("the fb file is not a complete gzip stream")
 	}
 
 	f, err := os.Open(path)
