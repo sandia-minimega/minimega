@@ -6,6 +6,7 @@ package miniplumber
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"go.uber.org/goleak"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
@@ -172,6 +175,50 @@ func TestPipelineRemovalSkipsProcesses(t *testing.T) {
 	}
 }
 
+// TestPipelineKeepsStderr checks that the log gets the stderr of a child that
+// outlives the process of its pipeline.
+func TestPipelineKeepsStderr(t *testing.T) {
+	count := logged(t)
+	gate := filepath.Join(t.TempDir(), "gate")
+	if err := syscall.Mkfifo(gate, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	plumber := New(nil)
+	if err := plumber.Plumb(`sh -c "(read x < `+gate+`; echo oops >&2) > /dev/null & exit 0"`, "bar"); err != nil {
+		t.Fatalf("Plumb returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
+
+	polltest.Within(t, "the write to the gate", func() {
+		if err := os.WriteFile(gate, []byte("go\n"), 0600); err != nil {
+			t.Error(err)
+		}
+	})
+	untilLogged(t, count, "/sh: oops")
+}
+
+// TestPipelineDeleteKeepsStdoutOpen checks that a delete does not close the
+// stdout of a process while the pipeline reads it.
+func TestPipelineDeleteKeepsStdoutOpen(t *testing.T) {
+	count := logged(t)
+	others := goleak.IgnoreCurrent()
+	plumber := New(nil)
+
+	for i := 0; i < 50; i++ {
+		plumbAndWait(t, plumber, fmt.Sprintf("src%d", i), "sleep 60", "dst")
+	}
+	if err := plumber.PipelineDeleteAll(); err != nil {
+		t.Fatalf("PipelineDeleteAll returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
+	polltest.Until(t, "the goroutines of the pipelines end", func() bool { return goleak.Find(others) == nil })
+
+	if got := count("file already closed"); got != 0 {
+		t.Errorf("%d log lines for a closed stdout, want 0", got)
+	}
+}
+
 // plumbFIFO makes a FIFO and a pipeline from the pipe foo to it, and waits for
 // the pipeline to read foo.
 func plumbFIFO(t *testing.T) (*Plumber, string) {
@@ -191,6 +238,7 @@ func plumbFIFO(t *testing.T) (*Plumber, string) {
 // Bug: the open of a FIFO with no reader blocked, so the pipeline never went
 // away.
 func TestPipelineDeleteFIFOWithoutReader(t *testing.T) {
+	count := logged(t)
 	plumber, fifo := plumbFIFO(t)
 	t.Cleanup(func() {
 		if len(plumber.Pipelines()) == 0 {
@@ -210,6 +258,11 @@ func TestPipelineDeleteFIFOWithoutReader(t *testing.T) {
 		t.Fatalf("PipelineDeleteAll returned error: %v", err)
 	}
 	polltest.Until(t, "the pipeline goes away", func() bool { return len(plumber.Pipelines()) == 0 })
+
+	// the delete is not an error of the FIFO
+	if got := count("no such device or address"); got != 0 {
+		t.Errorf("%d log lines for the open of the FIFO, want 0", got)
+	}
 }
 
 // TestOpenRemovedFIFO checks that a FIFO that goes away before it has a reader
@@ -227,6 +280,18 @@ func TestOpenRemovedFIFO(t *testing.T) {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("Lstat after openFIFO returned %v, want %v", err, os.ErrNotExist)
 	}
+}
+
+// TestFileTerminalErrorAfterDone checks that the log gets an open error also when
+// the pipeline is done before the open.
+func TestFileTerminalErrorAfterDone(t *testing.T) {
+	count := logged(t)
+	pl := &pipeline{done: make(chan bool)}
+	pl.cancel()
+
+	path := filepath.Join(t.TempDir(), "missing", "output")
+	pl.fileTerminal(path, nil)
+	untilLogged(t, count, "open "+path+": no such file or directory")
 }
 
 // TestPlumbFIFOLateReader checks that a value waits for the first reader of a
@@ -258,4 +323,15 @@ func TestPlumbFIFOLateReader(t *testing.T) {
 		t.Fatalf("PipelineDeleteAll returned error: %v", err)
 	}
 	waitForPipeline(t, plumber)
+}
+
+func TestPlumbFullDevice(t *testing.T) {
+	count := logged(t)
+	plumber := New(nil)
+
+	if err := plumber.Plumb("printf hello", "file:///dev/full"); err != nil {
+		t.Fatalf("Plumb returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
+	untilLogged(t, count, "write /dev/full: no space left on device")
 }

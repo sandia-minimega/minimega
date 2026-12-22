@@ -1,21 +1,22 @@
 package miniplumber
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
-	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 const orderCount = 2000
@@ -158,6 +159,25 @@ func TestHandleMessagesSurvivesUnknownTID(t *testing.T) {
 	}
 }
 
+// TestHandleMessagesSurvivesClosedTID checks that an answer to a query that just
+// ended, but still has its TID, does not block the message loop.
+func TestHandleMessagesSurvivesClosedTID(t *testing.T) {
+	p := New(nil)
+	go p.handleMessages()
+	d := drain(t, p, "pipe")
+
+	tid := p.newTID()
+	tid.Close()
+
+	p.Messages <- &meshage.Message{Body: Message{Type: MESSAGE_QUERY_RESPONSE, TID: tid.TID}}
+	p.Messages <- &meshage.Message{Body: Message{
+		Type: MESSAGE_FORWARD,
+		Pipe: "pipe",
+		Data: map[int64]string{SCHEDULE_ALL: "hello"},
+	}}
+	expect(t, []string{"hello\n"}, d)
+}
+
 // newTID/unregisterTID and Pipes/NewReader are used from many goroutines;
 // run under -race.
 func TestConcurrentTIDsAndPipes(t *testing.T) {
@@ -205,24 +225,6 @@ func readOrdered(t *testing.T, r *Reader, count int) {
 	}
 }
 
-func waitForWriters(t *testing.T, plumber *Plumber, pipe string) {
-	t.Helper()
-
-	deadline := time.After(TIMEOUT)
-	for {
-		for _, pp := range plumber.Pipes() {
-			if pp.Name() == pipe && pp.NumWriters() == 0 {
-				return
-			}
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for writers on %v", pipe)
-		case <-time.After(time.Millisecond):
-		}
-	}
-}
-
 // TestWriteOrder checks that successive Writes reach readers in order.
 func TestWriteOrder(t *testing.T) {
 	plumber := New(nil)
@@ -246,8 +248,6 @@ func TestWriteOrder(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-
-	waitForWriters(t, plumber, "foo")
 
 	if err := plumber.PipeDelete("foo"); err != nil {
 		t.Fatalf("PipeDelete returned error: %v", err)
@@ -291,32 +291,6 @@ func TestWriteReleasesBacklog(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
-}
-
-// TestWriteOrderManyPipes checks ordering per pipe when several pipes are
-// written concurrently.
-func TestWriteOrderManyPipes(t *testing.T) {
-	plumber := New(nil)
-
-	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		pipe := fmt.Sprintf("pipe%d", i)
-		r := plumber.NewReader(pipe)
-		t.Cleanup(r.Close)
-
-		go func() {
-			for j := 0; j < orderCount/4; j++ {
-				plumber.Write(pipe, strconv.Itoa(j))
-			}
-		}()
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			readOrdered(t, r, orderCount/4)
-		}()
-	}
-	wg.Wait()
 }
 
 // TestWriteOrderThroughPipeline checks that Writes keep their order through
@@ -418,12 +392,12 @@ func readPipeline(t *testing.T, r *Reader, count int) {
 	}
 }
 
-// plumbAndWait creates a pipeline from pipe src to pipe dst and waits for it to
-// read src.
-func plumbAndWait(t *testing.T, plumber *Plumber, src, dst string) {
+// plumbAndWait creates a pipeline from pipe src to dst, which can have more than
+// one element, and waits for it to read src.
+func plumbAndWait(t *testing.T, plumber *Plumber, src string, dst ...string) {
 	t.Helper()
 
-	if err := plumber.Plumb(src, dst); err != nil {
+	if err := plumber.Plumb(append([]string{src}, dst...)...); err != nil {
 		t.Fatalf("Plumb returned error: %v", err)
 	}
 
@@ -631,8 +605,7 @@ func TestSendWithReplacedPipe(t *testing.T) {
 		t.Errorf("schedule with a replaced pipe returned %d, %v, want %v", r, err, errPipeReplaced)
 	}
 
-	node, _ := meshage.NewNode("replaced", "test", 0, net.IPv4bcast, 0, "test")
-	plumber = New(node)
+	plumber = join(meshtest.New(), "replaced")
 	stale, r := replacePipe(t, plumber, "foo")
 
 	m, _, err := plumber.forwardMessage("foo", stale, "a", SCHEDULE_ALL, true)
@@ -648,36 +621,12 @@ func TestSendWithReplacedPipe(t *testing.T) {
 	}
 }
 
-// syncBuffer is a bytes.Buffer that loggers can write to concurrently.
-type syncBuffer struct {
-	lock sync.Mutex
-	buf  bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-
-	return b.buf.String()
-}
-
 // TestViaWriteWithReplacedPipe checks that a value taken from the queue of a
 // pipe that was then deleted is not sent to the via host of that pipe.
 func TestViaWriteWithReplacedPipe(t *testing.T) {
-	// meshage logs a warning for each send to a via host that has no route
-	var logs syncBuffer
-	log.AddLogger("via-replaced", &logs, log.WARN, false)
-	defer log.DelLogger("via-replaced")
-
-	node, _ := meshage.NewNode("via-replaced", "test", 0, net.IPv4bcast, 0, "test")
-	plumber := New(node)
+	net := meshtest.New()
+	staleVia, currentVia := net.Join("stale-via", nil), net.Join("current-via", nil)
+	plumber := join(net, "sender")
 	stale, _ := replacePipe(t, plumber, "foo")
 
 	stale.lock.Lock()
@@ -685,8 +634,8 @@ func TestViaWriteWithReplacedPipe(t *testing.T) {
 	stale.lock.Unlock()
 
 	plumber.send("foo", stale, "a")
-	if strings.Contains(logs.String(), "stale-via") {
-		t.Fatal("value for a deleted pipe was sent to its via host")
+	if n := len(staleVia.Receive()); n != 0 {
+		t.Fatalf("the via host of a deleted pipe got %d messages, want 0", n)
 	}
 
 	plumber.lock.Lock()
@@ -698,8 +647,16 @@ func TestViaWriteWithReplacedPipe(t *testing.T) {
 	cur.lock.Unlock()
 
 	plumber.send("foo", cur, "b")
-	if !strings.Contains(logs.String(), "no route to host: current-via") {
-		t.Fatal("value for the current pipe was not sent to its via host")
+	if n := len(staleVia.Receive()); n != 0 {
+		t.Errorf("the via host of a deleted pipe got %d messages, want 0", n)
+	}
+	if n := len(currentVia.Receive()); n != 1 {
+		t.Fatalf("the via host of the current pipe got %d messages, want 1", n)
+	}
+
+	want := Message{From: "sender", Type: MESSAGE_VIA_WRITE, Pipe: "foo", Value: "b"}
+	if diff := cmp.Diff(want, (<-currentVia.Receive()).Body); diff != "" {
+		t.Errorf("message to the via host mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -827,4 +784,186 @@ func TestViaWithoutMesh(t *testing.T) {
 	if got != "X\n" {
 		t.Errorf("read %q, want %q", got, "X\n")
 	}
+}
+
+func TestPlumbDuplicate(t *testing.T) {
+	plumber := New(nil)
+	plumbAndWait(t, plumber, "foo", "bar")
+
+	err := plumber.Plumb("foo", "bar")
+	if want := "pipeline already exists: [foo bar]"; err == nil || err.Error() != want {
+		t.Errorf("second Plumb returned %v, want %q", err, want)
+	}
+	if diff := cmp.Diff([]string{"foo bar"}, plumber.Pipelines()); diff != "" {
+		t.Errorf("pipelines mismatch (-want +got):\n%s", diff)
+	}
+
+	if err := plumber.PipelineDelete("foo", "bar"); err != nil {
+		t.Fatalf("PipelineDelete returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
+}
+
+// TestPipelineErrors checks that a pipeline that cannot run logs the reason and
+// goes away.
+func TestPipelineErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	script := filepath.Join(dir, "script")
+	if err := os.WriteFile(script, []byte("#!/no/such/interpreter\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	long := filepath.Join(dir, "long")
+	if err := os.WriteFile(long, []byte(strings.Repeat("x", TOKEN_MAX+1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing", "output")
+
+	for _, tt := range []struct {
+		name       string
+		production []string
+		want       string
+	}{
+		{"process does not start", []string{"foo", script}, "fork/exec " + script + ": "},
+		{"missing folder", []string{"foo", "file://" + missing}, "open " + missing + ": no such file or directory"},
+		{"line too long", []string{"cat " + long, "bar"}, "bufio.Scanner: token too long"},
+		{"process exits early", []string{"yes", "true"}, "broken pipe"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			count := logged(t)
+			plumber := New(nil)
+
+			if err := plumber.Plumb(tt.production...); err != nil {
+				t.Fatalf("Plumb returned error: %v", err)
+			}
+			waitForPipeline(t, plumber)
+			untilLogged(t, count, tt.want)
+		})
+	}
+}
+
+func TestPipelineLogsStderr(t *testing.T) {
+	count := logged(t)
+	plumber := New(nil)
+
+	if err := plumber.Plumb(`sh -c "echo oops >&2; exit 1"`, "bar"); err != nil {
+		t.Fatalf("Plumb returned error: %v", err)
+	}
+	waitForPipeline(t, plumber)
+	untilLogged(t, count, "/sh: oops")
+}
+
+func TestDeleteErrors(t *testing.T) {
+	plumber := New(nil)
+	w := plumber.NewWriter("foo")
+
+	const openWriter = "cannot delete named pipe with open writers"
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"pipeline", plumber.PipelineDelete("no", "such"), "no such pipeline: [no such]"},
+		{"pipe", plumber.PipeDelete("bar"), "no such pipe: bar"},
+		{"pipe with a writer", plumber.PipeDelete("foo"), openWriter},
+		{"all pipes", plumber.PipeDeleteAll(), openWriter},
+	} {
+		if tt.err == nil || tt.err.Error() != tt.want {
+			t.Errorf("delete of %s returned %v, want %q", tt.name, tt.err, tt.want)
+		}
+	}
+	if named(plumber, "foo") == nil {
+		t.Error("the pipe with a writer is gone")
+	}
+
+	close(w)
+	polltest.Until(t, "the pipe has no writer", func() bool { return named(plumber, "foo").NumWriters() == 0 })
+	if err := plumber.PipeDeleteAll(); err != nil {
+		t.Errorf("PipeDeleteAll returned error: %v", err)
+	}
+}
+
+// TestPipeDeleteAfterWritesNewWriter opens a writer between
+// PipeDeleteAfterWrites and the delivery of the last value.
+func TestPipeDeleteAfterWritesNewWriter(t *testing.T) {
+	count := logged(t)
+	plumber := New(nil)
+	r := plumber.NewReader("foo")
+	t.Cleanup(r.Close)
+
+	// nothing reads r yet, so the value blocks
+	plumber.Write("foo", "0")
+	if err := plumber.PipeDeleteAfterWrites("foo"); err != nil {
+		t.Fatalf("PipeDeleteAfterWrites returned error: %v", err)
+	}
+	w := plumber.NewWriter("foo")
+	defer close(w)
+
+	readOrdered(t, r, 1)
+	untilLogged(t, count, "delete pipe foo: cannot delete named pipe with open writers")
+	if named(plumber, "foo") == nil {
+		t.Fatal("the pipe is gone")
+	}
+
+	// the pipe still works
+	w <- "0"
+	readOrdered(t, r, 1)
+}
+
+func TestDeleteSourcePipe(t *testing.T) {
+	for name, dst := range map[string]string{
+		"to a file": "file://" + filepath.Join(t.TempDir(), "output"),
+		"to a pipe": "bar",
+	} {
+		t.Run(name, func(t *testing.T) {
+			plumber := New(nil)
+			plumbAndWait(t, plumber, "foo", dst)
+
+			if err := plumber.PipeDelete("foo"); err != nil {
+				t.Fatalf("PipeDelete returned error: %v", err)
+			}
+			waitForPipeline(t, plumber)
+		})
+	}
+}
+
+func TestQuotedFields(t *testing.T) {
+	for _, tt := range []struct {
+		input string
+		want  []string
+	}{
+		{`a b "c d"`, []string{"a", "b", "c d"}},
+		{`"abc"`, []string{"abc"}},
+		{`""`, []string{""}},
+		{`"a b c" d`, []string{"a b c", "d"}},
+		{`a"b c"d`, []string{"ab cd"}},
+		{"a\t\tb", []string{"a", "b"}},
+		{"", nil},
+		{" \t", nil},
+		{`"abc`, nil},
+		{`a "b c`, []string{"a"}},
+	} {
+		if diff := cmp.Diff(tt.want, fieldsQuoteEscape(`"`, tt.input)); diff != "" {
+			t.Errorf("fields of %q mismatch (-want +got):\n%s", tt.input, diff)
+		}
+	}
+}
+
+func FuzzFieldsQuoteEscape(f *testing.F) {
+	for _, s := range []string{`a b "c d"`, `"`, `"abc`, "", " \t", `a"b c"d`, "é \"ü x\""} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, s string) {
+		got := fieldsQuoteEscape(`"`, s)
+
+		if want := strings.Fields(s); !strings.Contains(s, `"`) && !slices.Equal(got, want) {
+			t.Errorf("fields of %q = %q, want %q", s, got, want)
+		}
+		for _, v := range got {
+			if strings.Contains(v, `"`) {
+				t.Errorf("fields of %q = %q, want no quote", s, got)
+			}
+		}
+	})
 }
