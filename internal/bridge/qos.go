@@ -48,6 +48,12 @@ func (t *Tap) removeQos() error {
 }
 
 func (t *Tap) addQos(op QosOption) error {
+	if op.Type == Rate {
+		if _, err := parseRate(op.Value); err != nil {
+			return err
+		}
+	}
+
 	if t.qos == nil {
 		t.qos = &qos{}
 	}
@@ -83,18 +89,20 @@ func (t *Tap) addQos(op QosOption) error {
 	return errors.New("unreachable")
 }
 
-func (t *Tap) qosTbf() error {
+// parseRate returns the rate in bit/s for a rate such as 100kbit, 10mbit, or
+// 1gbit.
+func parseRate(s string) (int64, error) {
 	var rate int64
 	var unit string
-	for i := range t.qos.Rate {
-		c := t.qos.Rate[i]
+	for i := range s {
+		c := s[i]
 		if c < '0' || c > '9' {
-			unit = t.qos.Rate[i:]
+			unit = s[i:]
 			break
 		}
 		rate = rate*10 + int64(c) - '0'
 		if rate < 0 {
-			return errors.New("overflow")
+			return 0, errors.New("overflow")
 		}
 	}
 
@@ -110,7 +118,16 @@ func (t *Tap) qosTbf() error {
 	case "kbit":
 		rate *= 1000
 	default:
-		return errors.New("invalid rate unit")
+		return 0, errors.New("invalid rate unit")
+	}
+
+	return rate, nil
+}
+
+func (t *Tap) qosTbf() error {
+	rate, err := parseRate(t.qos.Rate)
+	if err != nil {
+		return err
 	}
 
 	// compute minimum burst by dividing rate by HZ, convert to kbit

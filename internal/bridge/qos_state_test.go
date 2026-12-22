@@ -6,6 +6,7 @@ package bridge
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -55,5 +56,28 @@ func TestUpdateQosError(t *testing.T) {
 				t.Errorf("GetQos after a failed tc: %v, want none", got)
 			}
 		})
+	}
+}
+
+// A rate that the parser refuses replaced the stored QoS, and tc did not run.
+func TestUpdateQosBadRate(t *testing.T) {
+	var out string
+	var fail error
+	b, cmds := qosBridge(t, &out, &fail)
+
+	if err := b.UpdateQos("vm", QosOption{Loss, "5"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rate := range []string{"18446744073709551615mbit", "5mb", "5", ""} {
+		if err := b.UpdateQos("vm", QosOption{Rate, rate}); err == nil {
+			t.Errorf("rate %q did not fail", rate)
+		}
+		if got, want := b.GetQos("vm"), []QosOption{{Loss, "5"}}; !reflect.DeepEqual(got, want) {
+			t.Errorf("GetQos after rate %q: %v, want %v", rate, got, want)
+		}
+	}
+	if cmds.has("tbf") {
+		t.Errorf("tc ran for a bad rate: %q", cmds.cmds)
 	}
 }
