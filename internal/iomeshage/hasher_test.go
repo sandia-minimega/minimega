@@ -22,14 +22,9 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
-// newTestHasher makes a hasher over base with a short hashDelay, but does not
-// start it. Change its hash function before startTestHasher, not after.
+// newTestHasher makes a hasher over base, but does not start it. Change its hash function before startTestHasher, not after.
 func newTestHasher(t *testing.T, base string) (*IOMeshage, *hasher) {
 	t.Helper()
-
-	old := hashDelay
-	hashDelay = 100 * time.Millisecond
-	t.Cleanup(func() { hashDelay = old })
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -64,7 +59,7 @@ func startTestHasher(t *testing.T, h *hasher) {
 	})
 }
 
-// testHasher runs a hasher over base with a short hashDelay.
+// testHasher runs a hasher over base.
 func testHasher(t *testing.T, base string) (*IOMeshage, *hasher) {
 	t.Helper()
 
@@ -829,7 +824,9 @@ func TestHasherReplacedJob(t *testing.T) {
 	waitChan(t, started, "the hash to start")
 
 	// the new job must not be hashed while the test runs
+	old := hashDelay
 	hashDelay = time.Hour
+	t.Cleanup(func() { hashDelay = old })
 
 	h.forget(path)
 	h.schedule(path)

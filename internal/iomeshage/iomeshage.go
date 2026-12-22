@@ -26,11 +26,19 @@ const (
 	QUEUE_LEN    = 3
 )
 
+// mesh is what iomeshage needs from a meshage node.
+type mesh interface {
+	Name() string
+	Mesh() map[string][]string
+	Set(recipients []string, body interface{}) ([]string, error)
+	Broadcast(body interface{}) ([]string, error)
+}
+
 // IOMeshage object, which must have a base path to serve files on and a
 // meshage node.
 type IOMeshage struct {
 	base      string                // base path for serving files
-	node      *meshage.Node         // meshage node to use
+	node      mesh                  // meshage node to use
 	Messages  chan *meshage.Message // Incoming messages from meshage
 	drainLock sync.RWMutex
 	queue     chan bool
@@ -74,6 +82,14 @@ var (
 	ErrNotFound = errors.New("file not found")
 
 	timeout = time.Duration(30 * time.Second)
+
+	// retrySleep waits before another attempt to get a part. It is a variable
+	// only so that tests can replace it.
+	retrySleep = func() { time.Sleep(timeout) }
+
+	// watchDelay is how long assembleParts waits before it moves a file into
+	// place. It is a variable only so that tests can shorten it.
+	watchDelay = 500 * time.Millisecond
 )
 
 // transferPrefix is the name prefix of the temporary directories, directly
@@ -82,6 +98,10 @@ const transferPrefix = "transfer_"
 
 // New returns a new iomeshage object service base directory via meshage
 func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, error) {
+	return newIOMeshage(base, node, head, hash)
+}
+
+func newIOMeshage(base string, node mesh, head string, hash bool) (*IOMeshage, error) {
 	base = filepath.Clean(base)
 
 	// hashes are keyed by absolute path, which a relative base would break
@@ -459,7 +479,7 @@ Outer:
 				if attempt > 0 {
 					// we're most likely issuing multiple attempts because of
 					// heavy traffic, wait a bit for things to calm down
-					time.Sleep(timeout)
+					retrySleep()
 				}
 				continue
 			}
@@ -525,7 +545,7 @@ func (iom *IOMeshage) assembleParts(msg *Message, t *Transfer) error {
 
 	// Give the file system watcher time to start watching the directory (if it's
 	// not already) before moving the file into it.
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(watchDelay)
 
 	// Set the permissions first. If Chmod fails, no file reaches fullPath.
 	log.Debug("changing permissions: %v %v", name, msg.Perm)
