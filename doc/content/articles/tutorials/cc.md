@@ -150,9 +150,9 @@ binaries over the mesh, as `cc send` gets files. Put the binaries in the files
 directory of one host before you run the command. If no host has a miniccc
 binary, the command fails and the setting does not change.
 
-A host keeps its existing copy of a binary when no `-headnode` is set. To
-change the binaries, first remove the old copies from the files directory on
-the other hosts. Then run `cc auto-update true` again.
+A host keeps its existing copy of a binary unless `-headnode` and `-hashfiles`
+are both set. To change the binaries, first remove the old copies from the
+files directory on the other hosts. Then run `cc auto-update true` again.
 
 When you add hosts with `ns add-hosts`, the new hosts also get the setting.
 This occurs only when you run `ns add-hosts` on the node that ran

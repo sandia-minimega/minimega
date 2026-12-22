@@ -1330,6 +1330,47 @@ func TestHeadNode(t *testing.T) {
 	}
 }
 
+// Bug: with a head node and no file hashes, Get replaced the local file, or did
+// not find it when no other node had it.
+func TestHeadNodeWithoutHashes(t *testing.T) {
+	for file, want := range map[string]string{
+		"both":  "local",
+		"local": "local",
+		"head":  "head",
+	} {
+		t.Run(file, func(t *testing.T) {
+			net := meshtest.New()
+			node := net.Join("a", nil)
+			a, err := newIOMeshage(t.TempDir(), node, "head", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node.Deliver(a.Messages)
+			head := join(t, net, "head")
+
+			for _, name := range []string{"both", "local"} {
+				mustWrite(t, filepath.Join(a.base, name), []byte("local"))
+			}
+			for _, name := range []string{"both", "head"} {
+				mustWrite(t, filepath.Join(head.base, name), []byte("head"))
+			}
+
+			if c, err := a.Stream(file); err != nil {
+				t.Errorf("Stream: %v", err)
+			} else if got := readStream(c); got != want {
+				t.Errorf("streamed %q, want %q", got, want)
+			}
+
+			if err := getAndWait(t, a, file); err != nil {
+				t.Errorf("Get: %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(a.base, file)); err != nil || string(got) != want {
+				t.Errorf("after Get: got %q, %v, want %q", got, err, want)
+			}
+		})
+	}
+}
+
 // When the nodes have different copies, Get uses the newest.
 func TestNewestCopy(t *testing.T) {
 	for _, newest := range []string{"b", "c"} {

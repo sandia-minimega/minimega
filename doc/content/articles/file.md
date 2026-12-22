@@ -52,7 +52,8 @@ files transferred to other nodes in the mesh. However, having a file requested
 using `file get` not present on the head node will still lead to undefined
 behavior if there are multiple versions of the file, so any new or updated files
 should always be added to the defined head node when using the `-headnode`
-setting.
+setting. The head node is only used to select files when `-hashfiles` is also
+enabled. Without `-hashfiles`, a node keeps its own copy of a file.
 
 Combining these two options is highly recommended. With `-headnode` set and
 `-hashfiles` enabled, nodes on the mesh will automatically be able to detect

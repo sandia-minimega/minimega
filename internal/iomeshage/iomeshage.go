@@ -48,7 +48,7 @@ type IOMeshage struct {
 	queue     chan bool
 	rand      *rand.Rand
 
-	head string // node to prioritize getting files from (if set)
+	head string // node to prioritize getting files from (if set), needs hash
 	hash bool   // file hashing enabled
 
 	// transferLock guards transfers
@@ -126,6 +126,11 @@ func newIOMeshage(base string, node mesh, head string, hash bool) (*IOMeshage, e
 	// hashes are keyed by absolute path, which a relative base would break
 	if abs, err := filepath.Abs(base); err == nil {
 		base = abs
+	}
+
+	// without hashes, a node cannot compare its files with those of the head node
+	if !hash {
+		head = ""
 	}
 
 	log.Debug("new iomeshage node on base %v", base)
