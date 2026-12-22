@@ -98,13 +98,17 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 }
 
 func (b *Bridge) RecoverBond(name string, interfaces map[string]int) error {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
 	for iface := range interfaces {
-		if tap, ok := b.taps[iface]; ok {
-			tap.Bond = name
-			b.taps[iface] = tap
-		} else {
+		if _, ok := b.taps[iface]; !ok {
 			return fmt.Errorf("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)
 		}
+	}
+
+	for iface := range interfaces {
+		b.taps[iface].Bond = name
 	}
 
 	b.bonds[name] = interfaces

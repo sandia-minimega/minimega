@@ -1,12 +1,16 @@
 package bridge
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -188,5 +192,69 @@ func TestRemoveTapFromBond(t *testing.T) {
 	checkTags(t, m, map[string]int{"t0": 5, "t2": 30})
 	if len(b.bonds) != 0 {
 		t.Errorf("bonds after the last tap left: %v", b.bonds)
+	}
+}
+
+// RecoverBond changed the bridge without bridgeLock.
+func TestRecoverBondLocks(t *testing.T) {
+	b := newTestBridge(&fakeReaper{})
+	b.taps["t0"] = &Tap{Name: "t0"}
+
+	done := make(chan error, 1)
+
+	bridgeLock.Lock()
+	go func() { done <- b.RecoverBond("bond0", map[string]int{"t0": 10}) }()
+
+	select {
+	case <-done:
+		bridgeLock.Unlock()
+		t.Fatal("RecoverBond returned while the test held bridgeLock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	bridgeLock.Unlock()
+
+	polltest.Within(t, "RecoverBond", func() {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// RecoverBond marked some taps before it found an unknown one.
+func TestRecoverBond(t *testing.T) {
+	b := newTestBridge(&fakeReaper{})
+	vlans := map[string]int{}
+	for i := range 8 {
+		name := fmt.Sprintf("t%d", i)
+		b.taps[name] = &Tap{Name: name}
+		vlans[name] = i
+	}
+	brs := bridgesWith(b)
+
+	bad := maps.Clone(vlans)
+	bad["missing"] = 1
+	// the order of a map is random: one call can find the unknown tap first
+	for range 50 {
+		if err := b.RecoverBond("bond0", bad); err == nil || !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("RecoverBond with an unknown tap: %v", err)
+		}
+	}
+	if bonds := brs.Info()[0].Bonds; len(bonds) != 0 {
+		t.Errorf("bonds after a failed RecoverBond: %v", bonds)
+	}
+	for name, tap := range b.taps {
+		if tap.Bond != "" {
+			t.Errorf("tap %v is in bond %v after a failed RecoverBond", name, tap.Bond)
+		}
+	}
+
+	if err := b.RecoverBond("bond0", vlans); err != nil {
+		t.Fatal(err)
+	}
+	if got := brs.Info()[0].Bonds["bond0"]; len(got) != len(vlans) {
+		t.Errorf("taps of bond0: %v, want the taps in %v", got, vlans)
+	}
+	if tap, err := brs.FindTap("t0"); err != nil || tap.Bond != "bond0" {
+		t.Errorf("t0 = %+v, %v, want bond0", tap, err)
 	}
 }
