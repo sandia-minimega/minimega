@@ -1,0 +1,7 @@
+# Configuration of agnix, the linter of the agent instruction files.
+# https://agent-sh.github.io/agnix/docs/configuration
+
+[rules]
+# CDX-AG-005 (AGENTS.md names a file that does not exist): AGENTS.md lists
+# the generated files that git ignores, which a new checkout does not have.
+disabled_rules = ["CDX-AG-005"]
