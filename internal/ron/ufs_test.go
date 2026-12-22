@@ -299,3 +299,58 @@ func TestListenUFSDropsConnOfEndedSession(t *testing.T) {
 		t.Fatal("connection of the ended session was recorded")
 	}
 }
+
+// writerFunc is a function that acts as an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Bug: when the server dropped the client during the send of UFS_OPEN, nothing
+// closed the new listener.
+func TestListenUFSClosesListenerOfDroppedClient(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+
+	c := newGuestClient("client", a)
+	s := &Server{clients: map[string]*client{"client": c}}
+
+	var once sync.Once
+	c.enc = gob.NewEncoder(writerFunc(func(p []byte) (int, error) {
+		once.Do(func() { s.removeClient(c) })
+		return len(p), nil
+	}))
+
+	if port, err := s.ListenUFS("client"); err == nil || err.Error() != "client disconnected: client" {
+		t.Errorf("ListenUFS = %d, %v; want client disconnected", port, err)
+	}
+	if l, _ := ufsState(c); l != nil {
+		l.Close()
+		t.Error("the dropped client has a UFS listener")
+	}
+}
+
+// Bug: a second ListenUFS left the listener of the first one open.
+func TestListenUFSClosesReplacedListener(t *testing.T) {
+	s, c, _ := ufsTestClient(t)
+	t.Cleanup(c.closePipes)
+
+	first, err := s.ListenUFS("client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.ListenUFS("client")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if conn, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(first))); err == nil {
+		conn.Close()
+		t.Error("the replaced listener is still open")
+	}
+
+	conn, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(second)))
+	if err != nil {
+		t.Fatalf("dial the new listener: %v", err)
+	}
+	conn.Close()
+}
