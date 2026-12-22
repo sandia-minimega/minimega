@@ -13,17 +13,22 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/pcap"
 	"github.com/gopacket/gopacket/pcapgo"
+	"github.com/vishvananda/netlink"
 )
 
 // fakeSource gives the frames sent on ch, a timeout when none is ready, and
@@ -200,8 +205,8 @@ func TestCaptureTapStopFlushes(t *testing.T) {
 		t.Errorf("file has %d frames, want 10", len(got))
 	}
 
-	if err := b.StopCapture(id); err == nil {
-		t.Error("second stop did not fail")
+	if err := b.StopCapture(id); !errors.Is(err, ErrUnknownCapture) || err.Error() != "unknown capture ID: 0" {
+		t.Errorf("second stop: got error %v, want unknown capture ID: 0", err)
 	}
 }
 
@@ -384,7 +389,7 @@ func TestCaptureTapRemovedFails(t *testing.T) {
 
 	b := testBridge()
 
-	id, err := b.CaptureTap("tap0", filepath.Join(t.TempDir(), "t.pcap"), CaptureConfig{})
+	id, err := b.CaptureTap("tap0", filepath.Join(t.TempDir(), "t.pcap"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,9 +443,16 @@ func TestStopCaptureReleasesLock(t *testing.T) {
 	src.block = make(chan struct{})
 	useFakeSources(t, src)
 
-	b := testBridge()
+	// frames that are in the queue at the stop
+	const queued = 10
+	for range queued {
+		src.ch <- make([]byte, 60)
+	}
 
-	id, err := b.CaptureTap("tap0", filepath.Join(t.TempDir(), "l.pcap"), CaptureConfig{})
+	b := testBridge()
+	path := filepath.Join(t.TempDir(), "l.pcap")
+
+	id, err := b.CaptureTap("tap0", path, CaptureConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,6 +481,43 @@ func TestStopCaptureReleasesLock(t *testing.T) {
 
 	close(src.block)
 	<-done
+
+	if got := readFrames(t, path); len(got) != queued {
+		t.Errorf("file has %d frames, want the %d queued frames", len(got), queued)
+	}
+}
+
+// TestCaptureFlushesWhileRunning checks that the frames get to the file before
+// the stop, also after a read that takes longer than flushInterval.
+func TestCaptureFlushesWhileRunning(t *testing.T) {
+	src := newFakeSource()
+	src.block = make(chan struct{})
+	useFakeSources(t, src)
+
+	const frames = 10
+	for range frames {
+		src.ch <- make([]byte, 60)
+	}
+
+	b := testBridge()
+	path := filepath.Join(t.TempDir(), "live.pcap")
+	id, err := b.CaptureTap("tap0", path, CaptureConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(2 * flushInterval)
+	close(src.block)
+
+	// header (24) + records of 16+60 bytes
+	polltest.Until(t, "the frames are in the file", func() bool {
+		fi, err := os.Stat(path)
+		return err == nil && fi.Size() == 24+frames*76
+	})
+
+	if err := b.StopCapture(id); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCaptureConfigValidate(t *testing.T) {
@@ -484,6 +533,13 @@ func TestCaptureConfigValidate(t *testing.T) {
 		{CaptureConfig{Filter: "tcp port eighty"}, false},
 		{CaptureConfig{Direction: "sideways"}, false},
 		{CaptureConfig{MaxSize: -1}, false},
+		{CaptureConfig{Ports: PortsAll}, true},
+		{CaptureConfig{Ports: "some"}, false},
+		{CaptureConfig{Ports: PortsEdge, Namespace: "exp", VMs: []string{"web"}}, true},
+		{CaptureConfig{Namespace: "exp", VMs: []string{"web"}}, false},
+		{CaptureConfig{Ports: PortsEdge}, false},
+		{CaptureConfig{Format: "pcapng"}, true},
+		{CaptureConfig{Format: "txt"}, false},
 	}
 
 	for _, tc := range tests {
@@ -500,6 +556,10 @@ func TestParseSize(t *testing.T) {
 		"2K":     2048,
 		"10240M": 10240 << 20,
 		"1g":     1 << 30,
+
+		// the largest size
+		"4611686018427387904": 1 << 62,
+		"4294967296G":         1 << 62,
 	}
 
 	for in, want := range tests {
@@ -508,7 +568,7 @@ func TestParseSize(t *testing.T) {
 		}
 	}
 
-	for _, in := range []string{"", "M", "-1", "1T", "1.5G", "99999999999G"} {
+	for _, in := range []string{"", "M", "-1", "1T", "1.5G", "99999999999G", "4611686018427387905", "4294967297G"} {
 		if _, err := ParseSize(in); err == nil {
 			t.Errorf("ParseSize(%q) did not fail", in)
 		}
@@ -563,6 +623,20 @@ func (f *fakeCommands) has(sub string) bool {
 	return false
 }
 
+// recordLog records the log from now on. The function that it returns gives the
+// lines that contain sub.
+func recordLog(t *testing.T, level log.Level) func(sub string) []string {
+	t.Helper()
+
+	ring := log.NewRing(64)
+	log.AddLogRing(t.Name(), ring, level)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	return func(sub string) []string {
+		return slices.DeleteFunc(ring.Dump(), func(s string) bool { return !strings.Contains(s, sub) })
+	}
+}
+
 func testTapChan() chan string {
 	ch := make(chan string, 4)
 	for _, v := range []string{"mega_tap42", "mega_tap43", "mega_tap44", "mega_tap45"} {
@@ -602,6 +676,13 @@ func TestBridgeCaptureRemovesTap(t *testing.T) {
 	} {
 		if !cmds.has(want) {
 			t.Errorf("missing command %q in %q", want, cmds.cmds)
+		}
+	}
+
+	// the capture has no VLANs and no ID of a namespace capture
+	for _, bad := range []string{"select-vlan", "minimega-capture"} {
+		if cmds.has(bad) {
+			t.Errorf("%q in the commands %q", bad, cmds.cmds)
 		}
 	}
 
@@ -680,12 +761,14 @@ func TestDestroyStopsCapturesTogether(t *testing.T) {
 	b := testBridge()
 	b.preExist = true
 
+	var ids []int
 	var engines []*engine
 	for i := 0; i < 3; i++ {
 		id, err := b.CaptureTap("tap0", os.DevNull, CaptureConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
+		ids = append(ids, id)
 		engines = append(engines, b.captures[id].engine)
 	}
 
@@ -713,6 +796,12 @@ func TestDestroyStopsCapturesTogether(t *testing.T) {
 	unblock()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+
+	for _, id := range ids {
+		if err := b.StopCapture(id); !errors.Is(err, ErrUnknownCapture) {
+			t.Errorf("StopCapture(%v) after destroy: got error %v, want %v", id, err, ErrUnknownCapture)
+		}
 	}
 }
 
@@ -794,13 +883,15 @@ func TestCapturePcapng(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	if name := "\x0a\x00\x00\x07web01\x00"; !bytes.Contains(data, []byte(name)) {
+		t.Errorf("no name record %q in the file", name)
+	}
 
-	r, err := pcapgo.NewNgReader(f, pcapgo.DefaultNgReaderOptions)
+	r, err := pcapgo.NewNgReader(bytes.NewReader(data), pcapgo.DefaultNgReaderOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -829,6 +920,52 @@ func TestCapturePcapng(t *testing.T) {
 	}
 	if intf.Name != "tap0" || intf.Description != "web01 interface 0, VLAN EXP_1 (101)" || intf.Filter != "tcp" {
 		t.Errorf("interface %+v", intf)
+	}
+	// fakeSource drops 3 frames
+	if s := intf.Statistics; s.PacketsReceived != 6 || s.PacketsDropped != 3 {
+		t.Errorf("statistics %+v, want 6 received and 3 dropped", s)
+	}
+}
+
+func TestCapturePcapngDirection(t *testing.T) {
+	for direction, want := range map[string]pcapgo.NgEpbFlag{
+		DirectionIn:   pcapgo.NgEpbFlagDirectionInbound,
+		DirectionOut:  pcapgo.NgEpbFlagDirectionOutbound,
+		DirectionBoth: 0,
+	} {
+		src := newFakeSource()
+		useFakeSources(t, src)
+		src.ch <- make([]byte, 60)
+
+		b := testBridge()
+		path := filepath.Join(t.TempDir(), "d.pcapng")
+		id, err := b.CaptureTap("tap0", path, CaptureConfig{Format: pcapfile.FormatPcapng, Direction: direction})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.StopCapture(id); err != nil {
+			t.Fatal(err)
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := pcapgo.NewNgReader(bytes.NewReader(data), pcapgo.DefaultNgReaderOptions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, opts, err := r.ReadPacketDataWithOptions()
+		if err != nil {
+			t.Fatalf("direction %v: %v", direction, err)
+		}
+		var got pcapgo.NgEpbFlag
+		if opts.Flags != nil {
+			got = opts.Flags.Direction
+		}
+		if got != want {
+			t.Errorf("direction %v: the frame has the direction flag %v, want %v", direction, got, want)
+		}
 	}
 }
 
@@ -887,6 +1024,30 @@ func TestCreateFileSinkReleasesPath(t *testing.T) {
 		t.Fatalf("path is still claimed after close: %v", err)
 	}
 	release()
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }
+
+// TestFileSinkCloseError checks that close returns the first error of the
+// writer and the file.
+func TestFileSinkCloseError(t *testing.T) {
+	writer, file := errors.New("writer"), errors.New("file")
+
+	for _, tc := range []struct{ writer, file, want error }{
+		{nil, nil, nil},
+		{writer, nil, writer},
+		{nil, file, file},
+		{writer, file, writer},
+	} {
+		w := newFailWriter(t)
+		w.close = tc.writer
+		s := &fileSink{w: w, f: closerFunc(func() error { return tc.file })}
+		if err := s.close(); err != tc.want {
+			t.Errorf("close with the errors %v and %v = %v, want %v", tc.writer, tc.file, err, tc.want)
+		}
+	}
 }
 
 // TestCaptureMaxSizePcapng checks that a pcapng capture stays within maxsize,
@@ -1060,40 +1221,46 @@ func TestCaptureTapSetupFails(t *testing.T) {
 
 // Nothing removed the mirror of a capture when ovs-vsctl failed at the stop.
 func TestStopCaptureRetriesMirror(t *testing.T) {
-	const row = "mega_tap42"
+	const (
+		row   = "mega_tap42"
+		noRow = `ovs-vsctl: no row "mirror-mega_tap42" in table Mirror`
+	)
 
 	for name, tc := range map[string]struct {
 		text  string // what ovs-vsctl prints when it cannot delete the mirror
+		last  string // what it prints at the last retry, or "" when it deletes the mirror
 		start bool   // the start of the capture fails, not the stop
 		gone  bool   // the mirror is gone without a retry
 	}{
-		"stop":          {text: "ovs-vsctl: timeout"},
-		"row is gone":   {text: `ovs-vsctl: no row "mirror-mega_tap42" in table Mirror`, gone: true},
-		"start failure": {text: "ovs-vsctl: timeout", start: true},
+		"stop":                     {text: "ovs-vsctl: timeout"},
+		"row is gone":              {text: noRow, gone: true},
+		"row is gone at the retry": {text: "ovs-vsctl: timeout", last: noRow},
+		"start failure":            {text: "ovs-vsctl: timeout", start: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			useFakeCommands(t)
 			useFakeSources(t, newFakeSource())
+			lines := recordLog(t, log.ERROR)
 
 			b := edgeBridge()
 			b.tapChan = testTapChan()
 			brs := bridgesWith(b)
 
 			// the reconcile loop runs ovs-vsctl with bridgeLock held
-			setFail := func(fail bool) {
+			setFail := func(text string) {
 				bridgeLock.Lock()
 				defer bridgeLock.Unlock()
 
 				ovsExec = func(args []string) (string, error) {
-					if fail && strings.Contains(strings.Join(args, " "), "get mirror") {
-						return tc.text, errors.New("exit status 1")
+					if text != "" && strings.Contains(strings.Join(args, " "), "get mirror") {
+						return text, errors.New("exit status 1")
 					}
 					return "", nil
 				}
 			}
 
-			setFail(tc.start)
 			if tc.start {
+				setFail(tc.text)
 				openCaptureSource = func(string, CaptureConfig) (packetSource, error) {
 					return nil, errors.New("no such device")
 				}
@@ -1105,7 +1272,7 @@ func TestStopCaptureRetriesMirror(t *testing.T) {
 			}
 
 			if !tc.start {
-				setFail(true)
+				setFail(tc.text)
 				if err := b.StopCapture(id); err != nil {
 					t.Fatal(err)
 				}
@@ -1115,12 +1282,22 @@ func TestStopCaptureRetriesMirror(t *testing.T) {
 				t.Errorf("mirror is gone after the failure: %v, want %v", gone, tc.gone)
 			}
 
-			// a retry that fails keeps the mirror for the next one
-			if err := brs.ReapTaps(); err != nil {
-				t.Fatal(err)
+			// a retry that fails keeps the mirror for the next one, and is not in
+			// the log again
+			for range 2 {
+				if err := brs.ReapTaps(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 1
+			if tc.gone {
+				want = 0
+			}
+			if got := lines("unable to remove mirror"); len(got) != want {
+				t.Errorf("lines about the mirror in the log: %q, want %d", got, want)
 			}
 
-			setFail(false)
+			setFail(tc.last)
 			if err := brs.ReapTaps(); err != nil {
 				t.Fatal(err)
 			}
@@ -1143,6 +1320,8 @@ type failWriter struct {
 	pcapfile.Writer
 
 	record, flush, stats, close error
+
+	block chan struct{} // when set, Close waits until it is closed
 
 	mu     sync.Mutex
 	failed string
@@ -1181,6 +1360,9 @@ func (w *failWriter) WriteStats(iface uint32, s pcapfile.Stats, comment string) 
 }
 
 func (w *failWriter) Close() error {
+	if w.block != nil {
+		<-w.block
+	}
 	if w.close != nil {
 		return w.close
 	}
@@ -1222,5 +1404,358 @@ func TestStopCaptureReportsCloseError(t *testing.T) {
 	// the failed stop still removes the capture, its tap, and its mirror
 	if _, ok := b.CaptureInfo(id); ok || b.taps["mega_tap42"] != nil || b.mirrors["mega_tap42"] {
 		t.Errorf("left after the stop: capture %v, taps %v, mirrors %v", ok, tapNames(b), b.mirrors)
+	}
+}
+
+// A full capture hid the error of its last write or its close.
+func TestFullCaptureReportsWriteError(t *testing.T) {
+	fail := errors.New("no space left")
+
+	for name, tc := range map[string]struct {
+		set      func(*failWriter)
+		told     string // the text that Fail gets before the close
+		stopping bool   // StopCapture runs between the last frame and the close
+	}{
+		"stats":               {set: func(w *failWriter) { w.stats, w.close = fail, errors.New("a later error") }, told: fail.Error()},
+		"close":               {set: func(w *failWriter) { w.close = fail }, told: "file reached maxsize"},
+		"close during a stop": {set: func(w *failWriter) { w.close, w.block = fail, make(chan struct{}) }, told: "file reached maxsize", stopping: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useFakeCommands(t)
+			src := newFakeSource()
+			useFakeSources(t, src)
+
+			b := edgeBridge()
+			b.tapChan = testTapChan()
+			w := newFailWriter(t)
+			tc.set(w)
+
+			defer func() {
+				if got := w.failText(); !strings.Contains(got, tc.told) {
+					t.Errorf("the writer got Fail(%q), want %q", got, tc.told)
+				}
+			}()
+
+			c := CaptureConfig{MaxSize: w.Size() + 1}
+			id, err := b.StartEdgeStream(EdgeSelector{Namespace: "exp"}, c, w, MirrorTags{Namespace: "exp"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := b.captures[id].engine
+			src.ch <- make([]byte, 60)
+
+			if !tc.stopping {
+				polltest.Until(t, "the capture fails", func() bool {
+					info, _ := b.CaptureInfo(id)
+					return info.State == CaptureFailed && info.Error == fail.Error()
+				})
+				// CaptureInfo gave the error already
+				if err := b.StopCapture(id); err != nil {
+					t.Errorf("StopCapture = %v, want nil", err)
+				}
+				return
+			}
+
+			polltest.Until(t, "the capture is full", func() bool {
+				state, _ := e.status()
+				return state == CaptureFull
+			})
+			stopped := make(chan error, 1)
+			go func() { stopped <- b.StopCapture(id) }()
+			polltest.Until(t, "the stop", e.stopped)
+			close(w.block)
+			if err := <-stopped; err == nil || !strings.Contains(err.Error(), fail.Error()) {
+				t.Errorf("StopCapture = %v, want %v", err, fail)
+			}
+		})
+	}
+}
+
+func TestCaptureWriterErrors(t *testing.T) {
+	fail := errors.New("disk is broken")
+
+	for step, tc := range map[string]struct {
+		set    func(*failWriter)
+		atStop bool // the write is the last one, so StopCapture returns the error
+	}{
+		"record": {set: func(w *failWriter) { w.record = fail }},
+		"flush":  {set: func(w *failWriter) { w.flush = fail }},
+		"stats":  {set: func(w *failWriter) { w.stats = fail }, atStop: true},
+	} {
+		t.Run(step, func(t *testing.T) {
+			useFakeCommands(t)
+			src := newFakeSource()
+			useFakeSources(t, src)
+			src.ch <- make([]byte, 60)
+
+			b := edgeBridge()
+			b.tapChan = testTapChan()
+			w := newFailWriter(t)
+			tc.set(w)
+
+			id, err := b.StartEdgeStream(EdgeSelector{Namespace: "exp"}, CaptureConfig{}, w, MirrorTags{Namespace: "exp"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !tc.atStop {
+				polltest.Until(t, "the capture fails", func() bool {
+					info, _ := b.CaptureInfo(id)
+					return info.State == CaptureFailed && strings.Contains(info.Error, fail.Error())
+				})
+				// the capture ended on its own, so it gives back its tap
+				polltest.Until(t, "the capture tap is gone", func() bool {
+					_, err := bridgesWith(b).FindTap("mega_tap42")
+					return err != nil
+				})
+			}
+
+			err = b.StopCapture(id)
+			if tc.atStop != (err != nil) || tc.atStop && !strings.Contains(err.Error(), fail.Error()) {
+				t.Errorf("StopCapture = %v, want an error: %v", err, tc.atStop)
+			}
+			if got := w.failText(); got != fail.Error() {
+				t.Errorf("the writer got Fail(%q), want %q", got, fail)
+			}
+		})
+	}
+}
+
+// endlessSource gives an old frame on every read, like a queue that never ends.
+type endlessSource struct{ fakeSource }
+
+func (s *endlessSource) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
+	time.Sleep(100 * time.Microsecond)
+
+	return make([]byte, 60), gopacket.CaptureInfo{Timestamp: time.Unix(1, 0), CaptureLength: 60, Length: 60}, nil
+}
+
+func TestCaptureDrainLimit(t *testing.T) {
+	oldLimit, oldSource := drainLimit, openCaptureSource
+	t.Cleanup(func() { drainLimit, openCaptureSource = oldLimit, oldSource })
+	drainLimit = 50 * time.Millisecond
+	openCaptureSource = func(string, CaptureConfig) (packetSource, error) { return &endlessSource{}, nil }
+
+	b := testBridge()
+	id, err := b.CaptureTap("tap0", os.DevNull, CaptureConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	polltest.Within(t, "the stop of a capture with an endless queue", func() {
+		if err := b.StopCapture(id); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestCreateFileSinkErrors(t *testing.T) {
+	names := []pcapfile.Name{{Addr: "10.0.0.7", Names: []string{"web01"}}}
+
+	for name, tc := range map[string]struct {
+		path string
+		want error
+	}{
+		"folder":  {t.TempDir(), syscall.EISDIR},
+		"no room": {"/dev/full", syscall.ENOSPC},
+
+		// only a regular file can stay claimed
+		"long name":    {filepath.Join(t.TempDir(), strings.Repeat("a", 256)), syscall.ENAMETOOLONG},
+		"failed write": {"/proc/self/oom_score_adj", syscall.EINVAL},
+	} {
+		sink, err := createFileSink(tc.path, "tap0", CaptureConfig{Format: pcapfile.FormatPcapng, Names: names})
+		if !errors.Is(err, tc.want) || sink != nil {
+			t.Errorf("%v: createFileSink = %v, %v, want %v", name, sink, err, tc.want)
+		}
+
+		release, err := ClaimCapturePath(tc.path)
+		if err != nil {
+			t.Fatalf("%v: the path is still claimed: %v", name, err)
+		}
+		release()
+	}
+}
+
+func TestCaptureStartErrors(t *testing.T) {
+	edge := func(b *Bridge, c CaptureConfig) (int, error) {
+		return b.StartEdgeStream(EdgeSelector{Namespace: "exp"}, c, newFailWriter(t), MirrorTags{Namespace: "exp"})
+	}
+	bridge := func(b *Bridge, c CaptureConfig) (int, error) { return b.Capture(os.DevNull, c) }
+	tap := func(name string) func(*Bridge, CaptureConfig) (int, error) {
+		return func(b *Bridge, c CaptureConfig) (int, error) { return b.CaptureTap(name, os.DevNull, c) }
+	}
+
+	for name, tc := range map[string]struct {
+		start  func(*Bridge, CaptureConfig) (int, error)
+		config CaptureConfig
+		port   string // the next generated tap name
+		want   string
+	}{
+		"unknown tap":        {start: tap("none"), want: "unknown tap"},
+		"defunct tap":        {start: tap("t4"), want: "unknown tap"},
+		"bridge, taken name": {start: bridge, port: "t1", want: "already on bridge"},
+		"stream, taken name": {start: edge, port: "t1", want: "already on bridge"},
+		"bridge, bad config": {start: bridge, config: CaptureConfig{SnapLen: 5}, port: "mega_tap42", want: "snaplen"},
+		"stream, bad config": {start: edge, config: CaptureConfig{SnapLen: 5}, port: "mega_tap42", want: "snaplen"},
+		"tap, bad config":    {start: tap("t1"), config: CaptureConfig{SnapLen: 5}, want: "snaplen"},
+	} {
+		m := useOVSModel(t, "test_bridge")
+		b := edgeBridge()
+		for _, port := range b.edgePorts(EdgeSelector{Namespace: "exp"}) {
+			m.ports[port] = modelPort{ifaces: []string{port}}
+		}
+		ports := m.portNames()
+		b.tapChan = make(chan string, 1)
+		b.tapChan <- tc.port
+
+		if _, err := tc.start(b, tc.config); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: got %v, want %q", name, err, tc.want)
+		}
+		if got := m.portNames(); !slices.Equal(got, ports) || len(m.mirrorNames()) != 0 {
+			t.Errorf("%v: ports %v and mirrors %v after the failure, want ports %v", name, got, m.mirrorNames(), ports)
+		}
+		if len(b.mirrors) != 1 || len(b.captures) != 0 || b.taps["mega_tap42"] != nil {
+			t.Errorf("%v: mirrors %v, captures %v, taps %v after the failure", name, b.mirrors, b.captures, tapNames(b))
+		}
+	}
+}
+
+// TestCaptureEndsDuringDestroy checks that a capture that ended on its own
+// leaves its tap and mirror to destroy.
+func TestCaptureEndsDuringDestroy(t *testing.T) {
+	useFakeCommands(t)
+	useFakeSources(t, newFakeSource())
+
+	b := testBridge()
+	b.tapChan = testTapChan()
+	id, err := b.Capture(os.DevNull, CaptureConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := b.captures[id]
+
+	b.setDestroyed()
+	b.captureEnded(c)
+	if c.released || !b.mirrors["mega_tap42"] || b.taps["mega_tap42"].Defunct {
+		t.Errorf("captureEnded released the tap or the mirror of a destroyed bridge: %v, %+v", b.mirrors, b.taps["mega_tap42"])
+	}
+
+	bridgeLock.Lock()
+	b.stopCapturesLocked()
+	bridgeLock.Unlock()
+	if !c.released || b.mirrors["mega_tap42"] {
+		t.Errorf("mirrors after the stop: %v", b.mirrors)
+	}
+}
+
+// FuzzParseSize checks that a size is in range and reads back as itself.
+func FuzzParseSize(f *testing.F) {
+	for _, s := range []string{"0", "1000", "2K", "10240M", "1g", "", "M", "-1", "1T", "1.5G", "99999999999G", "1\u212a", "4611686018427387904"} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, s string) {
+		n, err := ParseSize(s)
+		if err != nil {
+			return
+		}
+		if n < 0 || n > 1<<62 {
+			t.Fatalf("ParseSize(%q) = %d", s, n)
+		}
+		if again, err := ParseSize(strconv.FormatInt(n, 10)); err != nil || again != n {
+			t.Fatalf("ParseSize of the result %d of %q = %d, %v", n, s, again, err)
+		}
+	})
+}
+
+func TestBridgeCaptureVLANs(t *testing.T) {
+	cmds := useFakeCommands(t)
+	useFakeSources(t, newFakeSource())
+
+	b := testBridge()
+	b.tapChan = testTapChan()
+	id, err := b.Capture(os.DevNull, CaptureConfig{VLANs: []int{101, 102}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.StopCapture(id)
+
+	if want := "create mirror name=mirror-mega_tap42 output-port=@dst select-all=true select-vlan=101,102"; !cmds.has(want) {
+		t.Errorf("missing %q in %q", want, cmds.cmds)
+	}
+}
+
+func TestOpenSourceMissingDevice(t *testing.T) {
+	if src, err := openSource("mmtmissing", CaptureConfig{}); err == nil {
+		src.Close()
+		t.Error("openSource of a missing device did not fail")
+	}
+}
+
+func TestOpenSourceDirections(t *testing.T) {
+	testenv.RequirePrivileged(t)
+	testenv.NetNS(t)
+
+	const name, peer = "mmtdir0", "mmtdir1"
+	cleanupLinks(t, name)
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}, PeerName: peer}); err != nil {
+		t.Fatal(err)
+	}
+
+	// send sends a frame out of link, with v as the last byte of its source
+	send := func(link string, v byte) {
+		t.Helper()
+		h, err := pcap.OpenLive(link, 1600, false, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		frame := make([]byte, 60)
+		copy(frame, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, v, 0x88, 0xb5})
+		if err := h.WritePacketData(frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, link := range []string{name, peer} {
+		if err := upInterface(link, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const in, out = 1, 2
+	for direction, want := range map[string][]byte{DirectionIn: {in}, DirectionOut: {out}, DirectionBoth: {in, out}} {
+		src, err := openSource(name, CaptureConfig{Direction: direction, Filter: "ether proto 0x88b5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		send(peer, in)
+		send(name, out)
+
+		// a read that times out when all the frames are here ends the capture
+		var got []byte
+		for timeouts := 0; timeouts < 20; {
+			data, _, err := src.ReadPacketData()
+			if err == errSourceTimeout {
+				if timeouts++; len(got) >= len(want) {
+					break
+				}
+				continue
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, data[11])
+		}
+		src.Close()
+
+		slices.Sort(got)
+		if !bytes.Equal(got, want) {
+			t.Errorf("direction %v: frames %v, want %v", direction, got, want)
+		}
+	}
+
+	if src, err := openSource(name, CaptureConfig{Filter: "tcp port eighty"}); err == nil {
+		src.Close()
+		t.Error("openSource with a bad filter did not fail")
 	}
 }

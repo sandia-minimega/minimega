@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -124,9 +126,61 @@ func TestAddBondFailureKeepsTaps(t *testing.T) {
 	}
 }
 
+// Bug: AddBond of one tap failed, so a VM did not launch with a bond whose
+// other interfaces left it before the save of its configuration.
+func TestAddBondOneTap(t *testing.T) {
+	b, m, vlans := bondModel(t)
+	add := func() error {
+		_, err := b.AddBond("bond0", "active-backup", "active", true, map[string]int{"t0": 10}, 40)
+		return err
+	}
+
+	m.fail = func(cmd []string) bool { return cmd[0] == "set" }
+	if err := add(); err == nil {
+		t.Fatal("AddBond did not fail")
+	}
+	checkTags(t, m, vlans)
+	if len(b.bonds) != 0 || b.taps["t0"].Bond != "" {
+		t.Errorf("after a failed AddBond: bonds %v, t0 %+v", b.bonds, b.taps["t0"])
+	}
+	m.fail = nil
+
+	if err := add(); err != nil {
+		t.Fatal(err)
+	}
+	checkTags(t, m, map[string]int{"bond0": 40, "t1": 20, "t2": 30})
+	if p, _ := m.port("bond0"); !slices.Equal(p.ifaces, []string{"t0"}) || b.taps["t0"].Bond != "bond0" {
+		t.Errorf("interfaces of bond0: %v, t0 %+v, want t0 in bond0", p.ifaces, b.taps["t0"])
+	}
+	if want := "-- set port bond0 tag=40 lacp=active other_config:lacp-fallback-ab=true bond_mode=active-backup"; !m.cmds.has(want) {
+		t.Errorf("missing %q in %q", want, m.cmds.cmds)
+	}
+
+	if err := b.DeleteBond("bond0"); err != nil {
+		t.Fatal(err)
+	}
+	checkTags(t, m, vlans)
+
+	// the tap takes the bond with it
+	if err := add(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RemoveTap("t0"); err != nil {
+		t.Fatal(err)
+	}
+	checkTags(t, m, map[string]int{"t1": 20, "t2": 30})
+	if len(b.bonds) != 0 {
+		t.Errorf("bonds after the last tap left: %v", b.bonds)
+	}
+}
+
 // A DeleteBond that failed after del-port lost the taps, and a retry failed.
 func TestDeleteBondRetry(t *testing.T) {
 	b, m, vlans := bondModel(t)
+	if err := b.AddTap("t3", "", 0, false); err != nil {
+		t.Fatal(err)
+	}
+	vlans["t3"] = 0
 	if _, err := b.AddBond("bond0", "active-backup", "off", false, maps.Clone(vlans), 40); err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +202,9 @@ func TestDeleteBondRetry(t *testing.T) {
 		t.Fatalf("second DeleteBond: %v", err)
 	}
 	checkTags(t, m, vlans)
+	if m.cmds.has("tag=0") {
+		t.Errorf("a tap with VLAN 0 got a tag: %q", m.cmds.cmds)
+	}
 	for name, tap := range b.taps {
 		if tap.Bond != "" {
 			t.Errorf("tap %v still names the bond %v", name, tap.Bond)
@@ -193,6 +250,34 @@ func TestRemoveTapFromBond(t *testing.T) {
 	if len(b.bonds) != 0 {
 		t.Errorf("bonds after the last tap left: %v", b.bonds)
 	}
+}
+
+// RemoveTap of the last tap forgot the tap when the delete of the bond failed.
+func TestRemoveLastBondedTapFails(t *testing.T) {
+	b, m, _ := bondModel(t)
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 10, "t1": 20}, 40); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RemoveTap("t0"); err != nil {
+		t.Fatal(err)
+	}
+
+	m.fail = func(cmd []string) bool { return cmd[0] == "del-port" }
+	if err := b.RemoveTap("t1"); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Errorf("RemoveTap = %v, want the error of ovs-vsctl", err)
+	}
+	if vlan, ok := b.bonds["bond0"]["t1"]; !ok || vlan != 20 || b.taps["t1"] == nil {
+		t.Errorf("after a failed RemoveTap: bonds %v, taps %v, want t1 with VLAN 20 in both", b.bonds, tapNames(b))
+	}
+
+	m.fail = nil
+	if err := b.RemoveTap("t1"); err != nil {
+		t.Fatalf("second RemoveTap: %v", err)
+	}
+	if err := b.AddTap("t1", "", 5, false); err != nil {
+		t.Fatalf("AddTap after RemoveTap: %v", err)
+	}
+	checkTags(t, m, map[string]int{"t1": 5, "t2": 30})
 }
 
 // RecoverBond changed the bridge without bridgeLock.
@@ -257,4 +342,118 @@ func TestRecoverBond(t *testing.T) {
 	if tap, err := brs.FindTap("t0"); err != nil || tap.Bond != "bond0" {
 		t.Errorf("t0 = %+v, %v, want bond0", tap, err)
 	}
+}
+
+func TestAddBondOptions(t *testing.T) {
+	b, m, vlans := bondModel(t)
+	b.bondChan = make(chan string, 1)
+	b.bondChan <- "mega_bond7"
+
+	name, err := b.AddBond("", "balance-tcp", "active", true, vlans, 40)
+	if err != nil || name != "mega_bond7" {
+		t.Fatalf("AddBond = %q, %v, want mega_bond7", name, err)
+	}
+	if want := "-- set port mega_bond7 tag=40 lacp=active other_config:lacp-fallback-ab=true bond_mode=balance-tcp"; !m.cmds.has(want) {
+		t.Errorf("missing %q in %q", want, m.cmds.cmds)
+	}
+	for _, tap := range b.taps {
+		if tap.Bond != name {
+			t.Errorf("tap %v is in bond %q, want %v", tap.Name, tap.Bond, name)
+		}
+	}
+
+	if _, err := b.AddBond(name, "active-backup", "off", false, map[string]int{}, 1); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("AddBond with a taken name: %v", err)
+	}
+}
+
+// Destroy of a bond member keeps the bond until its last tap goes.
+func TestDestroyBondedTaps(t *testing.T) {
+	b, m, _ := bondModel(t)
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 10, "t1": 20}, 40); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := recordLog(t, log.ERROR)
+	for i, want := range []map[string]int{{"bond0": 40, "t2": 30}, {"t2": 30}} {
+		if err := b.DestroyTap(fmt.Sprintf("t%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.ReapTaps(); err != nil {
+			t.Fatal(err)
+		}
+		checkTags(t, m, want)
+	}
+	if len(b.bonds) != 0 {
+		t.Errorf("bonds after the last tap: %v", b.bonds)
+	}
+	if got := lines(""); len(got) != 0 {
+		t.Errorf("errors in the log: %q", got)
+	}
+}
+
+// DestroyTap left the interface of the tap in the bond port of Open vSwitch.
+func TestDestroyTapLeavesBond(t *testing.T) {
+	b, m, vlans := bondModel(t)
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, vlans, 40); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.DestroyTap("t0"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := m.port("bond0"); len(p.ifaces) != 2 || slices.Contains(p.ifaces, "t0") {
+		t.Errorf("interfaces of bond0: %v, want t1 and t2", p.ifaces)
+	}
+	if err := b.AddTap("t0", "", 5, false); err != nil {
+		t.Errorf("AddTap of a new tap with the same name: %v", err)
+	}
+
+	// the tap goes away even when Open vSwitch fails
+	m.fail = func(cmd []string) bool { return cmd[0] == "remove" }
+	if err := b.DestroyTap("t1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.bonds["bond0"]["t1"]; ok || !b.taps["t1"].Defunct {
+		t.Errorf("after DestroyTap: bonds %v, t1 %+v", b.bonds, b.taps["t1"])
+	}
+}
+
+// A bond whose delete fails when its last tap goes stays, and DeleteBond works.
+func TestDestroyLastBondedTapFails(t *testing.T) {
+	b, m, _ := bondModel(t)
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 10, "t1": 20}, 40); err != nil {
+		t.Fatal(err)
+	}
+
+	m.fail = func(cmd []string) bool { return cmd[0] == "del-port" && cmd[2] == "bond0" }
+	for _, tap := range []string{"t0", "t1"} {
+		if err := b.DestroyTap(tap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := bridgesWith(b).Info()[0].Bonds["bond0"]; !ok {
+		t.Error("the bridge forgot a bond that Open vSwitch still has")
+	}
+
+	m.fail = nil
+	if err := b.DeleteBond("bond0"); err != nil {
+		t.Fatal(err)
+	}
+	checkTags(t, m, map[string]int{"t2": 30})
+}
+
+// A port that the bridge does not know as a tap can join and leave a bond.
+func TestBondWithUnknownTap(t *testing.T) {
+	b, m, _ := bondModel(t)
+	m.ports["stray"] = modelPort{tag: 3, ifaces: []string{"stray"}}
+
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 10, "stray": 3}, 40); err != nil {
+		t.Fatal(err)
+	}
+	checkTags(t, m, map[string]int{"bond0": 40, "t1": 20, "t2": 30})
+	if err := b.DeleteBond("bond0"); err != nil {
+		t.Fatal(err)
+	}
+	checkTags(t, m, map[string]int{"t0": 10, "t1": 20, "t2": 30, "stray": 3})
 }

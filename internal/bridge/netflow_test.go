@@ -110,3 +110,48 @@ func TestDestroyStopsNetflow(t *testing.T) {
 
 	goleak.VerifyNone(t, opt)
 }
+
+func TestNetflowErrors(t *testing.T) {
+	var fail bool
+	cmds := failOVS(t, &fail, "ovs down")
+	b := newTestBridge(&fakeReaper{})
+
+	for name, fn := range map[string]func() error{
+		"SetNetflowTimeout": func() error { return b.SetNetflowTimeout(20) },
+		"DestroyNetflow":    b.DestroyNetflow,
+	} {
+		if err := fn(); !errors.Is(err, ErrNoNetflow) {
+			t.Errorf("%v without a netflow: %v, want %v", name, err, ErrNoNetflow)
+		}
+	}
+
+	nf, err := b.NewNetflow(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf(`targets="127.0.0.1:%d" active-timeout=10`, nf.GetPort()); !cmds.has(want) {
+		t.Errorf("missing %q in %q", want, cmds.cmds)
+	}
+	if _, err := b.NewNetflow(10); err == nil {
+		t.Error("a second NewNetflow did not fail")
+	}
+	if got, err := b.GetNetflow(); err != nil || got != nf {
+		t.Errorf("GetNetflow = %p, %v, want %p", got, err, nf)
+	}
+
+	if err := b.SetNetflowTimeout(20); err != nil {
+		t.Fatal(err)
+	}
+	if want := "set NetFlow test_bridge active_timeout=20"; !cmds.has(want) {
+		t.Errorf("missing %q in %q", want, cmds.cmds)
+	}
+	fail = true
+	if err := b.SetNetflowTimeout(30); err == nil || !strings.Contains(err.Error(), "ovs down") {
+		t.Errorf("SetNetflowTimeout = %v, want the error of ovs-vsctl", err)
+	}
+
+	fail = false
+	if err := b.DestroyNetflow(); err != nil {
+		t.Fatal(err)
+	}
+}

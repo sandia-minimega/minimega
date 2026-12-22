@@ -11,8 +11,11 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	"github.com/sandia-minimega/minimega/v2/internal/vnc"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 type stopTestCapture struct {
@@ -383,6 +386,40 @@ func TestCaptureBridgeRefusesMissingBridge(t *testing.T) {
 	}
 	if _, ok := bridges.Lookup(name); ok {
 		t.Fatal("bridge was created")
+	}
+}
+
+// Destroy of a namespace dropped the error of a capture that it stopped.
+func TestNamespaceDestroyLogsCaptureError(t *testing.T) {
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	ring := log.NewRing(256)
+	log.AddLogRing(t.Name(), ring, log.ERROR)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	ccServer, err := ron.NewServer(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := &Namespace{
+		Name: "capture_error",
+		vmID: NewCounter(),
+		captures: captures{
+			m:       map[int]capture{0: stopTestCapture{err: errors.New("no space left"), stops: new(int)}},
+			counter: NewCounter(),
+		},
+		Recorder: vnc.NewRecorder(),
+		Player:   vnc.NewPlayer(t.TempDir()),
+		ccServer: ccServer,
+	}
+
+	if err := ns.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, "no space left") {
+		t.Errorf("errors in the log: %q, want the error of the capture", got)
 	}
 }
 

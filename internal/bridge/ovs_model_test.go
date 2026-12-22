@@ -80,7 +80,8 @@ func (m *ovsModel) exec(args []string) (string, error) {
 
 	m.cmds.add("ovs-vsctl " + strings.Join(args, " "))
 
-	tx := &modelTx{m: m, ports: maps.Clone(m.ports), mirrors: maps.Clone(m.mirrors), ids: map[string]string{}}
+	tx := &modelTx{m: m, ports: maps.Clone(m.ports), mirrors: maps.Clone(m.mirrors), ids: map[string]string{},
+		newIfaces: map[string]bool{}, newPorts: map[string]modelPort{}}
 
 	var out strings.Builder
 	for len(args) > 0 {
@@ -112,6 +113,10 @@ type modelTx struct {
 	ports   map[string]modelPort
 	mirrors map[string]string
 	ids     map[string]string // row name by --id
+
+	// newIfaces and newPorts are created rows that no bridge has yet
+	newIfaces map[string]bool
+	newPorts  map[string]modelPort
 }
 
 // conflict returns the error of ovs-vsctl when a port or interface has name.
@@ -193,7 +198,10 @@ func (tx *modelTx) run(cmd []string) (string, error) {
 		tx.setTag(cmd[2], cmd[3:])
 		return "", nil
 
-	case key == "add-bond" && len(cmd) > 4 && onBridge:
+	case key == "add-bond" && len(cmd) < 5:
+		return "", errors.New("'add-bond' command requires at least 4 arguments")
+
+	case key == "add-bond" && onBridge:
 		if err := tx.conflict("a port", cmd[2]); err != nil {
 			return "", err
 		}
@@ -233,6 +241,37 @@ func (tx *modelTx) run(cmd []string) (string, error) {
 		tx.ids[id] = cmd[2]
 		return "", nil
 
+	case key == "create interface" && len(cmd) == 3:
+		name := strings.TrimPrefix(cmd[2], "name=")
+		if err := tx.conflict("an interface", name); err != nil {
+			return "", err
+		}
+		tx.ids[id] = name
+		tx.newIfaces[name] = true
+		return "", nil
+
+	case key == "create port" && len(cmd) == 4:
+		name := strings.TrimPrefix(cmd[2], "name=")
+		if err := tx.conflict("a port", name); err != nil {
+			return "", err
+		}
+		iface := tx.ids[strings.TrimPrefix(cmd[3], "interfaces=")]
+		if !tx.newIfaces[iface] {
+			return "", fmt.Errorf("no new interface for %q", cmd[3])
+		}
+		tx.ids[id] = name
+		tx.newPorts[name] = modelPort{ifaces: []string{iface}}
+		return "", nil
+
+	case key == "add bridge" && len(cmd) == 5 && onBridge && cmd[3] == "ports":
+		name := tx.ids[cmd[4]]
+		p, ok := tx.newPorts[name]
+		if !ok {
+			return "", fmt.Errorf("no new port for %q", cmd[4])
+		}
+		tx.ports[name] = p
+		return "", nil
+
 	case key == "create mirror":
 		var name, out string
 		for _, v := range cmd[2:] {
@@ -261,6 +300,9 @@ func (tx *modelTx) run(cmd []string) (string, error) {
 		}
 		p := tx.ports[cmd[2]]
 		p.ifaces = slices.DeleteFunc(slices.Clone(p.ifaces), func(s string) bool { return s == tx.ids[cmd[4]] })
+		if len(p.ifaces) == 0 {
+			return "", fmt.Errorf("constraint violation: port %s must have an interface", cmd[2])
+		}
 		tx.ports[cmd[2]] = p
 		return "", nil
 
