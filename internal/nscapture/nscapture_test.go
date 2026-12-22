@@ -1301,8 +1301,8 @@ func TestMergerWaitsForStreamFinal(t *testing.T) {
 	}
 
 	streams, _ := m.Status()
-	if len(streams) != 1 || !strings.Contains(streams[0].Error, "batches 2 to 3 did not arrive") {
-		t.Errorf("streams %+v, want an error for batches 2 to 3", streams)
+	if len(streams) != 1 || streams[0].State != StateFailed || streams[0].Error != "batch 2 did not arrive" {
+		t.Errorf("streams %+v, want an error for batch 2", streams)
 	}
 
 	// with every batch, the merge is done
@@ -1315,6 +1315,65 @@ func TestMergerWaitsForStreamFinal(t *testing.T) {
 
 	if !m.Done([]string{"c1"}) {
 		t.Error("not Done() with every batch")
+	}
+}
+
+// TestMergerFinishGaps checks that Finish writes the records of the batches
+// that wait behind a gap, in order with the other streams, and that the error
+// names only the batches that did not arrive. The error of the member stays.
+func TestMergerFinishGaps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arrive   []uint64
+		finalSeq uint64 // 0 when no host-level final batch arrives
+		finalErr string // error in the final batch of the stream
+		wantErr  string
+	}{
+		"no gap":              {[]uint64{1, 2, 3}, 3, "", ""},
+		"first batch":         {[]uint64{2, 3}, 3, "", "batch 1 did not arrive"},
+		"end":                 {[]uint64{1}, 3, "", "batches 2 to 3 did not arrive"},
+		"two gaps":            {[]uint64{1, 3, 5}, 5, "", "batches 2, 4 did not arrive"},
+		"gaps and end":        {[]uint64{1, 3, 6}, 8, "", "batches 2, 4 to 5, 7 to 8 did not arrive"},
+		"no final batch":      {[]uint64{1, 3}, 0, "", "no final batch"},
+		"after the last one":  {[]uint64{1, 5}, 3, "", "batches 2 to 3 did not arrive"},
+		"not in order, 1 gap": {[]uint64{4, 3, 1}, 4, "", "batch 2 did not arrive"},
+		"error after a gap":   {[]uint64{1, 3}, 3, "mirror failed", "mirror failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			m, buf := newTestMerger(t, clock, 0)
+
+			// batch n of c1 has a record at n*10 ms, and the one of c2 is at 35 ms
+			start := clock.Now()
+			at := func(ms uint64) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+			want := []int64{at(35).UnixNano()}
+			m.Add(batch("c2", "br", 1, at(35), at(35)))
+			for _, seq := range tc.arrive {
+				b := batch("c1", "br", seq, at(seq*10), at(seq*10))
+				if tc.finalErr != "" && seq == tc.finalSeq {
+					b.Final, b.Err = true, tc.finalErr
+				}
+				m.Add(b)
+				want = append(want, at(seq*10).UnixNano())
+			}
+			slices.Sort(want)
+			if tc.finalSeq > 0 {
+				m.Add(&Batch{Host: "c1", Final: true, Token: 7, Finals: map[string]uint64{"br": tc.finalSeq}})
+			}
+
+			if err := m.Finish([]string{"c1"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := readTimes(t, buf.Bytes()); !slices.Equal(got, want) {
+				t.Errorf("record times %v, want %v", got, want)
+			}
+			streams, sum := m.Status()
+			if streams[0].Error != tc.wantErr || (streams[0].State == StateFailed) != (tc.wantErr != "") {
+				t.Errorf("c1 is %v with the error %q, want the error %q", streams[0].State, streams[0].Error, tc.wantErr)
+			}
+			if sum.Packets != uint64(len(want)) || sum.Late != 0 {
+				t.Errorf("status %+v, want %d packets and none late", sum, len(want))
+			}
+		})
 	}
 }
 

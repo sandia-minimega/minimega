@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
@@ -583,6 +584,53 @@ func (m *Merger) gapTimeout() time.Duration {
 	return m.cfg.Window / 2
 }
 
+// skipGap skips to the lowest pending batch of s, which must have one, and
+// returns the first and the last batch that it skipped.
+func (m *Merger) skipGap(s *mstream) (uint64, uint64) {
+	next := uint64(math.MaxUint64)
+	for seq := range s.pending {
+		next = min(next, seq)
+	}
+
+	first := s.nextSeq
+	s.lostBatches += next - first
+	s.nextSeq = next
+	s.gapSince = time.Time{}
+	m.drain(s)
+
+	return first, next - 1
+}
+
+// skipGaps skips each gap of s, so that no batch is pending. It returns an
+// error text with the batches up to the final batch that did not arrive.
+func (m *Merger) skipGaps(s *mstream) string {
+	var missing []string
+	name := "batch"
+	add := func(first, last uint64) {
+		last = min(last, s.finalSeq)
+		if first < last {
+			missing = append(missing, fmt.Sprintf("%v to %v", first, last))
+		} else if first == last {
+			missing = append(missing, fmt.Sprint(first))
+		}
+		if first < last || len(missing) > 1 {
+			name = "batches"
+		}
+	}
+
+	for len(s.pending) > 0 {
+		add(m.skipGap(s))
+	}
+	if !s.complete() {
+		add(s.nextSeq, s.finalSeq)
+	}
+
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%v %v did not arrive", name, strings.Join(missing, ", "))
+}
+
 // Tick writes the records up to the watermark, skips sequence gaps that are
 // older than the gap timeout, writes statistics and flushes the file.
 func (m *Merger) Tick() {
@@ -590,17 +638,7 @@ func (m *Merger) Tick() {
 
 	for _, s := range m.order {
 		if !s.gapSince.IsZero() && now.Sub(s.gapSince) >= m.gapTimeout() {
-			// skip to the lowest pending batch
-			min := uint64(math.MaxUint64)
-			for seq := range s.pending {
-				if seq < min {
-					min = seq
-				}
-			}
-			s.lostBatches += min - s.nextSeq
-			s.nextSeq = min
-			s.gapSince = time.Time{}
-			m.drain(s)
+			m.skipGap(s)
 		}
 	}
 
@@ -652,8 +690,9 @@ func (m *Merger) Done(hosts []string) bool {
 	return true
 }
 
-// Finish writes every record that waits, the final statistics, and flushes
-// and closes the writer. hosts without a final batch are marked failed.
+// Finish writes every record that waits, also after a sequence gap, and the
+// final statistics, and flushes and closes the writer. hosts without a final
+// batch are marked failed.
 func (m *Merger) Finish(hosts []string) error {
 	now := m.clock.Now()
 
@@ -664,8 +703,8 @@ func (m *Merger) Finish(hosts []string) error {
 	}
 
 	for _, s := range m.order {
-		if !s.complete() && s.err == "" {
-			s.err = fmt.Sprintf("batches %v to %v did not arrive", s.nextSeq, s.finalSeq)
+		if missing := m.skipGaps(s); missing != "" && s.err == "" {
+			s.err = missing
 			s.idle = false // show the error in the status
 		}
 	}

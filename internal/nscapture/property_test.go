@@ -85,16 +85,20 @@ func TestStreamToMerger(t *testing.T) {
 			}
 		}
 
-		// one Tick skips at most one gap of a stream
-		for range batches {
-			clock.Advance(DefaultWindow / 2)
-			m.Tick()
+		// one Tick skips at most one gap of a stream; without the ticks, Finish
+		// skips the gaps
+		ticks := rapid.Bool().Draw(rt, "ticks at the end")
+		if ticks {
+			for range batches {
+				clock.Advance(DefaultWindow / 2)
+				m.Tick()
+			}
 		}
 		for _, host := range hosts {
 			m.Add(&Batch{Host: host, Final: true, Token: 7, Finals: map[string]uint64{"br": finals[host]}})
 		}
 
-		if done := m.Done(hosts); done == finalLost {
+		if done := m.Done(hosts); ticks && done == finalLost {
 			rt.Fatalf("Done() = %v, final batch lost = %v", done, finalLost)
 		}
 		if err := m.Finish(hosts); err != nil {
