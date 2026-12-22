@@ -5,6 +5,7 @@
 package bridge
 
 import (
+	"bytes"
 	"net"
 	"testing"
 
@@ -83,11 +84,32 @@ func TestSnoopParser(t *testing.T) {
 		gopacket.Payload(make([]byte, 20)),
 	)
 
+	// parse took a sender address of any length as an IP
+	arpOfSize := func(size int) []byte {
+		return serialize(t,
+			&layers.Ethernet{SrcMAC: mac, DstMAC: layers.EthernetBroadcast, EthernetType: layers.EthernetTypeARP},
+			&layers.ARP{
+				AddrType:          layers.LinkTypeEthernet,
+				Protocol:          layers.EthernetTypeIPv4,
+				HwAddressSize:     6,
+				ProtAddressSize:   uint8(size),
+				Operation:         layers.ARPRequest,
+				SourceHwAddress:   mac,
+				SourceProtAddress: bytes.Repeat([]byte{0xfd}, size),
+				DstHwAddress:      make([]byte, 6),
+				DstProtAddress:    make([]byte, size),
+			},
+		)
+	}
+
 	tests := []struct {
 		name string
 		data []byte
 		ip   string
 	}{
+		{"arp address of 0 bytes", arpOfSize(0), ""},
+		{"arp address of 3 bytes", arpOfSize(3), ""},
+		{"arp address of 16 bytes", arpOfSize(16), ""},
 		{"arp", arp, "10.0.0.7"},
 		{"tagged arp", taggedARP, "10.0.0.8"},
 		{"neighbor solicitation", ns, "fd00::7"},
