@@ -420,7 +420,7 @@ func TestZeroNode(t *testing.T) {
 	if got := n.Name(); got != "" {
 		t.Errorf("Name() = %q, want empty", got)
 	}
-	if diff := cmp.Diff(mesh{"": nil}, n.Mesh()); diff != "" {
+	if diff := cmp.Diff(map[string][]string{"": nil}, n.Mesh()); diff != "" {
 		t.Errorf("Mesh() (-want +got):\n%s", diff)
 	}
 

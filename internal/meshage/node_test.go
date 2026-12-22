@@ -21,7 +21,7 @@ func TestMesh(t *testing.T) {
 	t.Run("no topology", func(t *testing.T) {
 		n := testNode(t, "a")
 
-		if diff := cmp.Diff(mesh{"a": nil}, n.Mesh()); diff != "" {
+		if diff := cmp.Diff(map[string][]string{"a": nil}, n.Mesh()); diff != "" {
 			t.Errorf("Mesh() (-want +got):\n%s", diff)
 		}
 	})
@@ -31,7 +31,7 @@ func TestMesh(t *testing.T) {
 		n.effectiveNetwork = mesh{"a": {"b"}, "b": {"a"}}
 
 		got := n.Mesh()
-		if diff := cmp.Diff(mesh{"a": {"b"}, "b": {"a"}}, got); diff != "" {
+		if diff := cmp.Diff(map[string][]string{"a": {"b"}, "b": {"a"}}, got); diff != "" {
 			t.Errorf("Mesh() (-want +got):\n%s", diff)
 		}
 

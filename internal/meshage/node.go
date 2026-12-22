@@ -224,7 +224,7 @@ func (n *Node) hasClient(client string) bool {
 }
 
 // Mesh returns the current known topology as an adjacency list.
-func (n *Node) Mesh() mesh {
+func (n *Node) Mesh() map[string][]string {
 	n.meshLock.Lock()
 	defer n.meshLock.Unlock()
 
