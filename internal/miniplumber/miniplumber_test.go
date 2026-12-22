@@ -702,3 +702,20 @@ func TestViaWriteWithReplacedPipe(t *testing.T) {
 		t.Fatal("value for the current pipe was not sent to its via host")
 	}
 }
+
+// Bug: a delete right after Plumb closed the nil done channel and panicked.
+func TestPipelineDeleteAfterPlumb(t *testing.T) {
+	plumber := New(nil)
+
+	for i := 0; i < 100; i++ {
+		src := fmt.Sprintf("src%d", i)
+		if err := plumber.Plumb(src, "dst"); err != nil {
+			t.Fatalf("Plumb returned error: %v", err)
+		}
+		if err := plumber.PipelineDelete(src, "dst"); err != nil {
+			t.Fatalf("PipelineDelete returned error: %v", err)
+		}
+	}
+
+	waitForPipeline(t, plumber)
+}

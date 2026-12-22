@@ -390,9 +390,11 @@ func (p *Plumber) Plumb(production ...string) error {
 		return fmt.Errorf("pipeline already exists: %v", production)
 	}
 
+	// done must exist before the pipeline can be found and deleted
 	p.pipelines[name] = &pipeline{
 		name:       name,
 		production: production,
+		done:       make(chan bool),
 	}
 
 	go p.startPipeline(p.pipelines[name])
@@ -986,8 +988,6 @@ func (p *Plumber) writeNoForward(pipe string, data map[int64]string) {
 
 // started in a goroutine, don't assume the lock is held
 func (p *Plumber) startPipeline(pl *pipeline) {
-	pl.done = make(chan bool)
-
 	var b <-chan string
 	for i, e := range pl.production {
 		log.Debug("starting pipeline production element: %v", e)
