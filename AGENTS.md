@@ -86,6 +86,8 @@ minirouter, miniccc, or container behavior.
   tests.
 - Wait with [`internal/polltest`](internal/polltest/), not with a loop or a
   fixed sleep.
+- Give a package that sends messages through `internal/meshage` its peers with
+  [`internal/meshtest`](internal/meshtest/), which needs no socket.
 - In `cmd/minimega`, run a command line with `runCmd`, `runCmdOK`, or
   `runCmdErr` (`runcmd_test.go`). They follow the command socket path.
 - A package whose tests start goroutines has a `TestMain` with
