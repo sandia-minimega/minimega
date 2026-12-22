@@ -685,6 +685,7 @@ func TestPlumbRejectsInvalidElement(t *testing.T) {
 		production []string
 		want       string
 	}{
+		{nil, "a pipeline needs an element"},
 		{[]string{"foo", ""}, `invalid pipeline element: ""`},
 		{[]string{"", "foo"}, `invalid pipeline element: ""`},
 		{[]string{"foo", " \t"}, `invalid pipeline element: " \t"`},
@@ -850,7 +851,6 @@ func TestPipelineErrors(t *testing.T) {
 		want       string
 	}{
 		{"line too long", []string{"cat " + long, "bar"}, "bufio.Scanner: token too long"},
-		{"process exits early", []string{"yes", "true"}, "broken pipe"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			count := logged(t)
