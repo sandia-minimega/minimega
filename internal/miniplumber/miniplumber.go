@@ -608,20 +608,31 @@ func (p *Plumber) deleteAfterWrites(pipe string, pp *Pipe) bool {
 	return true
 }
 
+// PipeDeleteAll deletes each pipe that it can. It returns the error of the
+// first pipe, in name order, that it cannot delete.
 func (p *Plumber) PipeDeleteAll() error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	for pipe, pp := range p.pipes {
+	var pipes []string
+	for pipe := range p.pipes {
+		pipes = append(pipes, pipe)
+	}
+	sort.Strings(pipes)
+
+	var first error
+	for _, pipe := range pipes {
+		pp := p.pipes[pipe]
+
 		pp.lock.Lock()
 		err := p.deletePipe(pipe, pp)
 		pp.lock.Unlock()
 
-		if err != nil {
-			return err
+		if first == nil {
+			first = err
 		}
 	}
-	return nil
+	return first
 }
 
 func (p *Plumber) Pipes() []*Pipe {

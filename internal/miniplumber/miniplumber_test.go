@@ -913,6 +913,35 @@ func TestDeleteErrors(t *testing.T) {
 	}
 }
 
+// Bug: PipeDeleteAll stopped at the first pipe with an open writer, so it kept
+// a random part of the other pipes.
+func TestPipeDeleteAllOpenWriter(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		plumber := New(nil)
+		for _, pipe := range []string{"a", "c", "e", "f", "g"} {
+			plumber.Mode(pipe, MODE_RR)
+		}
+		writers := []chan<- string{plumber.NewWriter("d"), plumber.NewWriter("b")}
+
+		err := plumber.PipeDeleteAll()
+		if want := "cannot delete named pipe with open writers"; err == nil || err.Error() != want {
+			t.Errorf("PipeDeleteAll returned %v, want %q", err, want)
+		}
+
+		var got []string
+		for _, pp := range plumber.Pipes() {
+			got = append(got, pp.Name())
+		}
+		if diff := cmp.Diff([]string{"b", "d"}, got); diff != "" {
+			t.Errorf("pipes after PipeDeleteAll mismatch (-want +got):\n%s", diff)
+		}
+
+		for _, w := range writers {
+			close(w)
+		}
+	}
+}
+
 // TestPipeDeleteAfterWritesNewWriter opens a writer between
 // PipeDeleteAfterWrites and the delivery of the last value.
 func TestPipeDeleteAfterWritesNewWriter(t *testing.T) {
