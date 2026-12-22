@@ -85,7 +85,7 @@ func NewPlayer(base string) *Player {
 // playback of id that dials does not start.
 func (p *Player) Stop(id string) error {
 	p.mu.Lock()
-	p.cancelPastes(id)
+	dropped := p.cancelPastes(id)
 	cancelled := cancelStart(p.starting, id)
 	p.mu.Unlock()
 
@@ -93,7 +93,7 @@ func (p *Player) Stop(id string) error {
 		p.Stop()
 		return nil
 	})
-	if cancelled && errors.Is(err, ErrPlaybackNotFound) {
+	if (cancelled || dropped) && errors.Is(err, ErrPlaybackNotFound) {
 		return nil
 	}
 
@@ -378,13 +378,15 @@ func (p *Player) typePastes(id string, q *pasteQueue, pb *playback, file string)
 	}
 }
 
-// cancelPastes drops the pastes to id that wait, and removes their files.
-// LOCK: Assumes p.mu is held.
-func (p *Player) cancelPastes(id string) {
+// cancelPastes drops the pastes to id that wait, and removes their files. It
+// returns false if no paste waits. LOCK: Assumes p.mu is held.
+func (p *Player) cancelPastes(id string) bool {
 	q := p.pastes[id]
 	if q == nil {
-		return
+		return false
 	}
+
+	dropped := len(q.jobs) > 0
 
 	for _, job := range q.jobs {
 		removePasteFile(job.file)
@@ -393,6 +395,8 @@ func (p *Player) cancelPastes(id string) {
 	q.jobs = nil
 	q.cancelled = true
 	delete(p.pastes, id)
+
+	return dropped
 }
 
 // checkQueue returns errPasteQueueFull when maxQueuedPastes pastes to id

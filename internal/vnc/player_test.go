@@ -612,3 +612,62 @@ func TestPlayerStopDuringDial(t *testing.T) {
 		})
 	}
 }
+
+// A stop returned ErrPlaybackNotFound after it dropped the pastes that wait,
+// when the playback of the paste before them had stopped and its connection
+// was still open.
+func TestPlayerStopDropsQueuedPaste(t *testing.T) {
+	release := make(chan struct{})
+	f := &fakeRFB{width: 640, height: 480, pf: clientFormat}
+	f.handle = func(c net.Conn, m ClientMessage) error {
+		if _, ok := m.(*KeyEvent); ok {
+			<-release
+		}
+		return nil
+	}
+
+	var served sync.WaitGroup
+	old := dialTCP
+	t.Cleanup(func() {
+		served.Wait()
+		dialTCP = old
+	})
+	dialTCP = func(string, time.Time) (net.Conn, error) {
+		client, server := net.Pipe()
+		served.Add(1)
+		go func() {
+			defer served.Done()
+			defer server.Close()
+			_ = f.serve(server)
+		}()
+		return client, nil
+	}
+
+	p := newTestPlayer(t, "")
+	open := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(open)
+
+	for _, s := range []string{"a", "b"} {
+		if err := within(t, "Paste", func() error { return p.Paste("vm", "vm", s) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// the playback ends when its writer takes the last event, which the
+	// server does not read
+	polltest.Until(t, "end of the first paste", func() bool { return len(p.Info()) == 0 })
+
+	if err := within(t, "Stop", func() error { return p.Stop("vm") }); err != nil {
+		t.Errorf("Stop with a paste that waits: %v", err)
+	}
+	if files := pasteFiles(t, p); len(files) != 1 {
+		t.Errorf("paste files after Stop = %q, want the file of the first paste", files)
+	}
+
+	open()
+	polltest.Until(t, "paste file removal", func() bool { return len(pasteFiles(t, p)) == 0 })
+
+	if err := within(t, "Stop", func() error { return p.Stop("vm") }); !errors.Is(err, ErrPlaybackNotFound) {
+		t.Errorf("Stop with no paste = %v, want ErrPlaybackNotFound", err)
+	}
+}
