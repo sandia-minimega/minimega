@@ -267,6 +267,11 @@ func (b *Bridge) RemoveTap(tap string) error {
 		return fmt.Errorf("unknown tap: %v", tap)
 	}
 
+	if t.Defunct {
+		// keep the tap, so that reapTaps can remove what DestroyTap marked
+		return nil
+	}
+
 	if t.Bond == "" {
 		if err := ovsDelPort(b.Name, tap); err != nil {
 			return err

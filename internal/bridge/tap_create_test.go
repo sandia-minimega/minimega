@@ -6,6 +6,7 @@ package bridge
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -114,5 +115,30 @@ func TestTapNameSkipsDevice(t *testing.T) {
 	b.tapChan = names()
 	if got, err := b.CreateHostTap("", 5); err != nil || got != "mega_tap42" {
 		t.Errorf("CreateHostTap() = %v, %v, want mega_tap42", got, err)
+	}
+}
+
+// RemoveTap of a destroyed tap forgot the tap, so nothing deleted its device.
+func TestRemoveTapAfterDestroy(t *testing.T) {
+	useFakeCommands(t)
+
+	r := &fakeReaper{}
+	b := newTestBridge(r)
+	b.taps["vm"] = &Tap{Name: "vm"}
+
+	if err := b.DestroyTap("vm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RemoveTap("vm"); err != nil {
+		t.Errorf("RemoveTap of a destroyed tap: %v", err)
+	}
+	if err := b.ReapTaps(); err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]string{{"vm"}}; !reflect.DeepEqual(r.links, want) {
+		t.Errorf("deleted devices: %v, want %v", r.links, want)
+	}
+	if err := b.RemoveTap("vm"); err == nil {
+		t.Error("RemoveTap of an unknown tap did not fail")
 	}
 }
