@@ -147,7 +147,11 @@ func (t *Tap) qosCmd(cmd []string) error {
 	out, err := processWrapper(cmd...)
 	if err != nil {
 		// Clean up
-		err = errors.New(out)
+		if out != "" {
+			err = errors.New(out)
+		} else {
+			err = fmt.Errorf("tc failed: %w", err)
+		}
 		t.removeQos()
 	}
 	return err
