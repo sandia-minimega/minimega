@@ -5,6 +5,9 @@
 package qemu
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,12 +16,12 @@ import (
 )
 
 // testdata returns the content of a file in testdata; see testdata/README.md.
-func testdata(t *testing.T, name string) string {
-	t.Helper()
+func testdata(tb testing.TB, name string) string {
+	tb.Helper()
 
 	b, err := os.ReadFile(filepath.Join("testdata", name))
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 
 	return string(b)
@@ -26,6 +29,52 @@ func testdata(t *testing.T, name string) string {
 
 // headerWords are words from QEMU help headers that are never valid values.
 var headerWords = []string{"x86", "Available", "Supported", "Recognized", "Network", "name"}
+
+// writeQEMU writes a script to path that stands in for QEMU. The script adds its
+// arguments as one line to the file runs next to it, prints out, and exits with
+// status.
+func writeQEMU(t *testing.T, path, out string, status int) {
+	t.Helper()
+
+	dir := filepath.Dir(path)
+	if err := os.WriteFile(filepath.Join(dir, "out"), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	script := fmt.Sprintf(`#!/bin/sh
+dir="${0%%/*}"
+printf '%%s\n' "$*" >> "$dir/runs"
+cat "$dir/out"
+exit %d
+`, status)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeQEMU returns the path of a new script from writeQEMU, and a function that
+// returns the arguments of each run, or nil when the script did not run.
+func fakeQEMU(t *testing.T, out string, status int) (string, func() []string) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "qemu")
+	writeQEMU(t, path, out, status)
+
+	runs := func() []string {
+		t.Helper()
+
+		b, err := os.ReadFile(filepath.Join(filepath.Dir(path), "runs"))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			t.Fatal(err)
+		}
+
+		return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	}
+
+	return path, runs
+}
 
 func checkParsed(t *testing.T, res map[string]bool, want, notWant []string) {
 	t.Helper()
@@ -234,5 +283,43 @@ func TestCapsReturnsIndependentMaps(t *testing.T) {
 	}
 	if second["lan9118"] {
 		t.Fatal("mutating returned capabilities changed the cached map")
+	}
+}
+
+// Bug: NICs returned the devices before a line that is too long, and no error.
+func TestProbeLineTooLong(t *testing.T) {
+	long := strings.Repeat("x", 70000)
+
+	tests := []struct {
+		name  string
+		out   string
+		probe func(qemu string) (map[string]bool, error)
+	}{
+		{
+			name:  "cpus",
+			out:   "Available CPUs:\nx86 qemu64\n" + long + "\nx86 max\n",
+			probe: func(qemu string) (map[string]bool, error) { return CPUs(qemu, "pc") },
+		},
+		{
+			name:  "machines",
+			out:   "Supported machines are:\npc Standard PC\n" + long + "\nq35 Standard PC\n",
+			probe: Machines,
+		},
+		{
+			name:  "nics",
+			out:   "Network devices:\nname \"e1000\", bus PCI\n" + long + "\nname \"rtl8139\", bus PCI\n",
+			probe: func(qemu string) (map[string]bool, error) { return NICs(qemu, "") },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path, _ := fakeQEMU(t, tt.out, 0)
+
+			res, err := tt.probe(path)
+			if err == nil || res != nil {
+				t.Errorf("got %v, %v, want a nil map and an error", res, err)
+			}
+		})
 	}
 }
