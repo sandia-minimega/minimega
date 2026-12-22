@@ -87,6 +87,10 @@ type Server struct {
 	// again. Zero means CLIENT_RECONNECT_RATE seconds.
 	redialDelay time.Duration
 
+	// heartbeatRate is how often the server sends a heartbeat to a client. Zero
+	// means HEARTBEAT_RATE seconds.
+	heartbeatRate time.Duration
+
 	// hashes caches the SHA-256 hashes of staged update binaries
 	hashes   map[string]stagedHash
 	hashLock sync.Mutex
@@ -336,6 +340,13 @@ func (s *Server) redialInterval() time.Duration {
 		return s.redialDelay
 	}
 	return CLIENT_RECONNECT_RATE * time.Second
+}
+
+func (s *Server) heartbeatInterval() time.Duration {
+	if s.heartbeatRate > 0 {
+		return s.heartbeatRate
+	}
+	return HEARTBEAT_RATE * time.Second
 }
 
 // handshakeReadLimit is how long a new connection has to send its part of the
@@ -1112,7 +1123,7 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		// message to a client that doesn't recognize the message type will cause
 		// the client to fail).
 		go func() {
-			t := time.NewTicker(HEARTBEAT_RATE * time.Second)
+			t := time.NewTicker(s.heartbeatInterval())
 
 			for {
 				select {
