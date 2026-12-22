@@ -1136,3 +1136,91 @@ func TestStopCaptureRetriesMirror(t *testing.T) {
 		})
 	}
 }
+
+// failWriter is a pcapfile.Writer whose calls return the errors that are set.
+// It records the text that Fail gets.
+type failWriter struct {
+	pcapfile.Writer
+
+	record, flush, stats, close error
+
+	mu     sync.Mutex
+	failed string
+}
+
+func newFailWriter(t *testing.T) *failWriter {
+	t.Helper()
+
+	w, err := pcapfile.NewClassic(&bytes.Buffer{}, DefaultSnapLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return &failWriter{Writer: w}
+}
+
+func (w *failWriter) WriteRecord(iface uint32, rec []byte, opt pcapfile.RecordOptions) error {
+	if w.record != nil {
+		return w.record
+	}
+	return w.Writer.WriteRecord(iface, rec, opt)
+}
+
+func (w *failWriter) Flush() error {
+	if w.flush != nil {
+		return w.flush
+	}
+	return w.Writer.Flush()
+}
+
+func (w *failWriter) WriteStats(iface uint32, s pcapfile.Stats, comment string) error {
+	if w.stats != nil {
+		return w.stats
+	}
+	return w.Writer.WriteStats(iface, s, comment)
+}
+
+func (w *failWriter) Close() error {
+	if w.close != nil {
+		return w.close
+	}
+	return w.Writer.Close()
+}
+
+func (w *failWriter) Fail(err string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.failed = err
+}
+
+func (w *failWriter) failText() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failed
+}
+
+// StopCapture said success when the last write or the close failed, so nobody
+// saw that the file is not complete.
+func TestStopCaptureReportsCloseError(t *testing.T) {
+	useFakeCommands(t)
+	useFakeSources(t, newFakeSource())
+
+	b := edgeBridge()
+	b.tapChan = testTapChan()
+
+	w := newFailWriter(t)
+	w.close = errors.New("no space left")
+
+	id, err := b.StartEdgeStream(EdgeSelector{Namespace: "exp"}, CaptureConfig{}, w, MirrorTags{Namespace: "exp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.StopCapture(id); err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Errorf("StopCapture = %v, want the error of the close", err)
+	}
+
+	// the failed stop still removes the capture, its tap, and its mirror
+	if _, ok := b.CaptureInfo(id); ok || b.taps["mega_tap42"] != nil || b.mirrors["mega_tap42"] {
+		t.Errorf("left after the stop: capture %v, taps %v, mirrors %v", ok, tapNames(b), b.mirrors)
+	}
+}

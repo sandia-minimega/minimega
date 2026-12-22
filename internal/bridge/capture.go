@@ -285,6 +285,10 @@ func (b *Bridge) CaptureTap(tap, fname string, config ...CaptureConfig) (int, er
 	return b.startCapture(tap, false, fname, c)
 }
 
+// ErrUnknownCapture is returned by StopCapture for an ID that is not in use,
+// also when the destroy of the bridge stopped the capture.
+var ErrUnknownCapture = errors.New("unknown capture ID")
+
 // StopCapture stops a capture and waits until its file is closed. It holds
 // bridgeLock only to find the capture and to release its mirror and tap.
 func (b *Bridge) StopCapture(id int) error {
@@ -293,7 +297,7 @@ func (b *Bridge) StopCapture(id int) error {
 	c, ok := b.captures[id]
 	if !ok {
 		bridgeLock.Unlock()
-		return fmt.Errorf("unknown capture ID: %v", id)
+		return fmt.Errorf("%w: %v", ErrUnknownCapture, id)
 	}
 
 	delete(b.captures, id)
@@ -308,7 +312,9 @@ func (b *Bridge) StopCapture(id int) error {
 	bridgeLock.Unlock()
 
 	log.Info("stopping capture: %v %v", c.tap, id)
+	before, _ := c.engine.status()
 	c.engine.Stop()
+	after, reason := c.engine.status()
 
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -321,6 +327,11 @@ func (b *Bridge) StopCapture(id int) error {
 	}
 
 	log.Info("stopped capture: %v %v", c.tap, id)
+
+	// CaptureInfo gave the error of a capture that failed before the stop
+	if before != CaptureFailed && after == CaptureFailed {
+		return fmt.Errorf("capture %v failed while it stopped: %v", id, reason)
+	}
 
 	return nil
 }

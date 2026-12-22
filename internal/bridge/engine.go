@@ -465,6 +465,22 @@ func (e *engine) end(state CaptureState, err string) bool {
 	return true
 }
 
+// endFailed marks the engine failed with err, and reports whether it did. It
+// also replaces the state full, because the file is not complete.
+func (e *engine) endFailed(err error) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.state != CaptureRunning && e.state != CaptureFull {
+		return false
+	}
+
+	e.state = CaptureFailed
+	e.err = err.Error()
+
+	return true
+}
+
 // fail marks the engine failed with err and tells it to stop, without a wait.
 func (e *engine) fail(err string) {
 	e.end(CaptureFailed, err)
@@ -510,7 +526,7 @@ func (e *engine) run() {
 	)
 
 	fail := func(err error) {
-		if e.end(CaptureFailed, err.Error()) {
+		if e.endFailed(err) {
 			selfEnded = true
 		}
 	}
