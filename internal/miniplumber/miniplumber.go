@@ -491,19 +491,10 @@ func (p *Plumber) PipelineDelete(production ...string) error {
 
 func (p *Plumber) PipelineDeleteAll() error {
 	p.lock.Lock()
+	defer p.lock.Unlock()
 
-	var keys []string
-	for k, _ := range p.pipelines {
-		keys = append(keys, k)
-	}
-
-	p.lock.Unlock()
-
-	for _, k := range keys {
-		err := p.PipelineDelete(k)
-		if err != nil {
-			return err
-		}
+	for _, pl := range p.pipelines {
+		pl.cancel()
 	}
 	return nil
 }
@@ -597,16 +588,13 @@ func (p *Plumber) deleteAfterWrites(pipe string, pp *Pipe) bool {
 
 func (p *Plumber) PipeDeleteAll() error {
 	p.lock.Lock()
+	defer p.lock.Unlock()
 
-	var keys []string
-	for k, _ := range p.pipes {
-		keys = append(keys, k)
-	}
+	for pipe, pp := range p.pipes {
+		pp.lock.Lock()
+		err := p.deletePipe(pipe, pp)
+		pp.lock.Unlock()
 
-	p.lock.Unlock()
-
-	for _, k := range keys {
-		err := p.PipeDelete(k)
 		if err != nil {
 			return err
 		}

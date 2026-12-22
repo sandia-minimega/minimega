@@ -748,3 +748,67 @@ func TestPlumbRejectsEmptyElement(t *testing.T) {
 		})
 	}
 }
+
+// Bug: PipelineDeleteAll failed, and kept the other pipelines, when a pipeline
+// went away while it ran.
+func TestPipelineDeleteAllDuringDelete(t *testing.T) {
+	const pipelines = 50
+	plumber := New(nil)
+
+	for i := 0; i < 20; i++ {
+		src := func(j int) string { return fmt.Sprintf("src%d-%d", i, j) }
+
+		for j := 0; j < pipelines; j++ {
+			if err := plumber.Plumb(src(j), "dst"); err != nil {
+				t.Fatalf("Plumb returned error: %v", err)
+			}
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for j := 0; j < pipelines; j++ {
+				plumber.PipelineDelete(src(j), "dst")
+			}
+		}()
+
+		err := plumber.PipelineDeleteAll()
+		<-done
+		if err != nil {
+			t.Fatalf("PipelineDeleteAll returned error: %v", err)
+		}
+	}
+
+	waitForPipeline(t, plumber)
+}
+
+// Bug: PipeDeleteAll failed, and kept the other pipes, when a pipe went away
+// while it ran.
+func TestPipeDeleteAllDuringDelete(t *testing.T) {
+	const pipes = 50
+	plumber := New(nil)
+
+	for i := 0; i < 20; i++ {
+		for j := 0; j < pipes; j++ {
+			plumber.Mode(strconv.Itoa(j), MODE_RR)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for j := 0; j < pipes; j++ {
+				plumber.PipeDelete(strconv.Itoa(j))
+			}
+		}()
+
+		err := plumber.PipeDeleteAll()
+		got := len(plumber.Pipes())
+		<-done
+		if err != nil {
+			t.Fatalf("PipeDeleteAll returned error: %v", err)
+		}
+		if got != 0 {
+			t.Fatalf("%d pipes after PipeDeleteAll, want 0", got)
+		}
+	}
+}
