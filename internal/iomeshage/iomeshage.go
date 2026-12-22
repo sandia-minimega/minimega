@@ -363,10 +363,11 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 
 	// If this is a file, and it currently exists locally on disk, and we're not
 	// in -headnode mode, then stream it.
-	fi, err := os.Stat(filepath.Join(iom.base, file))
+	path := iom.cleanPath(file)
+	fi, err := os.Stat(path)
 	if err == nil && !fi.IsDir() {
 		if iom.head == "" {
-			return stream(filepath.Join(iom.base, file))
+			return stream(path)
 		}
 
 		exists = true
@@ -386,7 +387,7 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 	}
 
 	if use == nil {
-		return stream(filepath.Join(iom.base, file))
+		return stream(path)
 	}
 
 	out := make(chan []byte)
