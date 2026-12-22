@@ -1119,3 +1119,22 @@ func TestMergerAddHostCounters(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamAckNotSent checks that an ack for a batch that the stream did not
+// send does not stop the stream. Bug: the count of the batches in flight
+// wrapped, and the stream sent nothing until the ack stall ended.
+func TestStreamAckNotSent(t *testing.T) {
+	old := drainLimit
+	drainLimit = 50 * time.Millisecond
+	t.Cleanup(func() { drainLimit = old })
+
+	clock := newFakeClock()
+	sender := &fakeSender{}
+	s := NewStream(StreamConfig{Head: "head", Host: "c1", Bridge: "br", Token: 7}, sender, clock)
+	defer s.Close()
+
+	s.Ack(Control{Op: OpAck, Seq: 100})
+	clock.Advance(HeartbeatPeriod)
+	s.Flush()
+	polltest.Until(t, "a batch after the ack", func() bool { return len(sender.get()) == 1 })
+}
