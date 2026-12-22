@@ -172,6 +172,11 @@ func (iom *IOMeshage) info(file string) (*Files, error) {
 					log.Debugln("got info from: ", resp.From)
 				}
 
+				if err := checkInfo(file, resp); err != nil {
+					log.Error("dropping info about %v from %v: %v", file, resp.From, err)
+					continue
+				}
+
 				info.add(resp)
 			}
 		case <-time.After(timeout):
@@ -180,6 +185,16 @@ func (iom *IOMeshage) info(file string) (*Files, error) {
 	}
 
 	return info, nil
+}
+
+// checkInfo returns an error if resp cannot be the answer of a node to an info
+// request for file.
+func checkInfo(file string, resp *Message) error {
+	if resp.Filename != file {
+		return fmt.Errorf("the answer is about %q", resp.Filename)
+	}
+
+	return nil
 }
 
 // search the mesh for the file/glob/directory, returning a slice of string
@@ -257,6 +272,10 @@ func (iom *IOMeshage) Get(file string) error {
 	// If this is a file, and it currently exists locally on disk, and we're not
 	// in -headnode mode, then don't attempt to get the file from the mesh.
 	fi, err := os.Stat(filepath.Join(iom.base, file))
+	if err != nil || fi.IsDir() {
+		// a transfer writes to the clean path, so look there too
+		fi, err = os.Stat(iom.cleanPath(file))
+	}
 	if err == nil && !fi.IsDir() {
 		if iom.head == "" {
 			return nil
@@ -428,7 +447,7 @@ func (iom *IOMeshage) getParts(msg *Message) {
 
 	// corner case - empty file
 	if msg.Part == 0 {
-		fname := filepath.Join(iom.base, msg.Filename)
+		fname := iom.cleanPath(msg.Filename)
 		log.Debug("file %v has 0 parts, creating empty file", fname)
 
 		err = touch(fname, msg.Perm)
@@ -538,7 +557,7 @@ func (iom *IOMeshage) assembleParts(msg *Message, t *Transfer) error {
 	tfile.Close()
 
 	// create subdirectories
-	fullPath := filepath.Join(iom.base, msg.Filename)
+	fullPath := iom.cleanPath(msg.Filename)
 
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
 		return err

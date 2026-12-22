@@ -6,10 +6,16 @@ package iomeshage
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // join adds an iomeshage node to net. Its base directory is the only entry of
@@ -25,6 +31,115 @@ func join(t *testing.T, net *meshtest.Net, name string) *IOMeshage {
 	node.Deliver(iom.Messages)
 
 	return iom
+}
+
+// playPeer adds a node that sends what answer returns for each request, or
+// nothing for nil.
+func playPeer(t *testing.T, net *meshtest.Net, name string, answer func(m Message) *Message) {
+	t.Helper()
+
+	node := net.Join(name, nil)
+	stop, done := make(chan struct{}), make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for {
+			select {
+			case got := <-node.Receive():
+				m := got.Body.(Message)
+				if resp := answer(m); resp != nil {
+					resp.From, resp.Type, resp.TID = name, TYPE_RESPONSE, m.TID
+					node.Set([]string{m.From}, *resp)
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+}
+
+// offer is an answer for playPeer: info for an INFO request, and data for each
+// part. The name in info defaults to the one in the request.
+func offer(info Message, data []byte) func(m Message) *Message {
+	return func(m Message) *Message {
+		if m.Type != TYPE_INFO {
+			return &Message{ACK: true, Filename: m.Filename, Part: m.Part, Data: data}
+		}
+
+		resp := info
+		resp.ACK = true
+		if resp.Filename == "" {
+			resp.Filename = m.Filename
+		}
+
+		return &resp
+	}
+}
+
+// waitTransfers waits until iom has no transfer in flight.
+func waitTransfers(t *testing.T, iom *IOMeshage) {
+	t.Helper()
+
+	polltest.UntilWithin(t, "no transfer is in flight", time.Minute, func() bool { return len(iom.Status()) == 0 })
+}
+
+// getAndWait gets file, waits for the end of the transfers, and returns the
+// error of Get, or else the errors of the transfers.
+func getAndWait(t *testing.T, iom *IOMeshage, file string) error {
+	t.Helper()
+
+	w := iom.AddWaiter(".")
+	defer w.Release()
+
+	err := iom.Get(file)
+	waitTransfers(t, iom)
+	if err != nil {
+		return err
+	}
+
+	return w.Err()
+}
+
+// tree returns the mode and the content of each file below dir. A directory
+// that is empty, or that a transfer left, is in it too.
+func tree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+
+	got := make(map[string]string)
+	err := filepath.Walk(dir, func(path string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+
+		if fi.IsDir() {
+			entries, err := os.ReadDir(path)
+			if len(entries) == 0 || strings.HasPrefix(fi.Name(), transferPrefix) {
+				got[rel] = "directory"
+			}
+
+			return err
+		}
+
+		data, err := os.ReadFile(path)
+		got[rel] = fmt.Sprintf("%v %s", fi.Mode(), data)
+
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return got
 }
 
 // readStream returns the content that comes out of a stream.
@@ -60,6 +175,56 @@ func TestStreamStaysInBase(t *testing.T) {
 		}
 		if got := readStream(c); got != "data" {
 			t.Errorf("%v: got %q", file, got)
+		}
+	}
+}
+
+// Bug: the file name in the answer of a peer was the destination, so a peer
+// could write any file.
+func TestGetPeerPicksName(t *testing.T) {
+	const mine = "-rw-r--r-- mine"
+
+	for _, parts := range []int64{0, 1} {
+		data := "evil"
+		if parts == 0 {
+			data = ""
+		}
+		inBase := map[string]string{"base/other": mine, "base/x": "-rw------- " + data}
+
+		tests := []struct {
+			name, file string
+			answer     func(m Message) *Message
+			wantErr    error
+			want       map[string]string
+		}{
+			{"outside the base", "f", offer(Message{Filename: "../x", Part: parts, Perm: 0600}, []byte(data)),
+				ErrNotFound, map[string]string{"base/other": mine}},
+			{"other file", "f", offer(Message{Filename: "other", Part: parts, Perm: 0600}, []byte(data)),
+				ErrNotFound, map[string]string{"base/other": mine}},
+			{"asked outside the base", "../x", offer(Message{Part: parts, Perm: 0600}, []byte(data)),
+				nil, inBase},
+			{"list with a file outside the base", "d", func(m Message) *Message {
+				if m.Filename == "d" {
+					return &Message{ACK: true, Filename: "d", Glob: []string{"../x"}}
+				}
+				return offer(Message{Part: parts, Perm: 0600}, []byte(data))(m)
+			}, nil, inBase},
+		}
+
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%v, %v parts", tt.name, parts), func(t *testing.T) {
+				net := meshtest.New()
+				a := join(t, net, "a")
+				mustWrite(t, filepath.Join(a.base, "other"), []byte("mine"))
+				playPeer(t, net, "evil", tt.answer)
+
+				if err := getAndWait(t, a, tt.file); !errors.Is(err, tt.wantErr) {
+					t.Errorf("got error %v, want %v", err, tt.wantErr)
+				}
+				if diff := cmp.Diff(tt.want, tree(t, filepath.Dir(a.base))); diff != "" {
+					t.Errorf("files (-want +got):\n%v", diff)
+				}
+			})
 		}
 	}
 }
