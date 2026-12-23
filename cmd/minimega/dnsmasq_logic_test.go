@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // rtrTServe is a dnsmasq that writes its arguments to $RTR_ARGS and its PID to
@@ -104,5 +107,55 @@ func TestDnsmasqConfigureNewline(t *testing.T) {
 	}
 	if len(files) != 0 {
 		t.Errorf("the refused commands wrote %q", files)
+	}
+}
+
+// Bug: a DNS record or an upstream server that minimega could not write to its
+// file gave no error, and stayed in the list of the server.
+func TestDnsmasqConfigureWriteError(t *testing.T) {
+	rtrTDnsmasq(t, rtrTServe)
+
+	dir := t.TempDir()
+	dnsmasqLock.Lock()
+	for id, name := range map[int]string{7: "none1", 8: "none2", 9: ""} {
+		path := filepath.Join(dir, name)
+		dnsmasqServers[id] = &dnsmasqServer{Path: path, Hostdir: path, Hostnames: map[string]string{}}
+	}
+	dnsmasqServers[7].Hostnames["10.0.0.5"] = "old"
+	dnsmasqServers[7].UpstreamServers = []string{"9.9.9.9"}
+	dnsmasqLock.Unlock()
+
+	for _, tc := range []struct {
+		args, file, want string
+		show             string
+		rows             [][]string
+	}{
+		{"dns 10.0.0.5 h", "hosts", "10.0.0.5\th\n",
+			"dns", [][]string{{"7", "10.0.0.5", "old"}, {"9", "10.0.0.5", "h"}}},
+		{"dns upstream server 1.1.1.1", "resolv.conf", "nameserver 1.1.1.1\n",
+			"dns upstream", [][]string{{"7", "9.9.9.9"}, {"9", "1.1.1.1"}}},
+	} {
+		failed := func(name string) string {
+			return fmt.Sprintf("open %v: no such file or directory", filepath.Join(dir, name, tc.file))
+		}
+
+		if got, want := runCmd(t, nil, "dnsmasq configure 7 "+tc.args)[0].Error, failed("none1"); got != want {
+			t.Errorf("7 %v: got %q, want %q", tc.args, got, want)
+		}
+
+		got := strings.Split(runCmd(t, nil, "dnsmasq configure all "+tc.args)[0].Error, "\n")
+		slices.Sort(got)
+		if d := cmp.Diff([]string{failed("none1"), failed("none2")}, got); d != "" {
+			t.Errorf("all %v: errors (-want +got):\n%s", tc.args, d)
+		}
+		if got := readFile(t, filepath.Join(dir, tc.file)); got != tc.want {
+			t.Errorf("all %v: the server with a folder got %q, want %q", tc.args, got, tc.want)
+		}
+
+		rows := runCmdOK(t, nil, "dnsmasq configure all "+tc.show)[0].Tabular
+		slices.SortFunc(rows, slices.Compare)
+		if d := cmp.Diff(tc.rows, rows); d != "" {
+			t.Errorf("%v after the failed writes (-want +got):\n%s", tc.show, d)
+		}
 	}
 }

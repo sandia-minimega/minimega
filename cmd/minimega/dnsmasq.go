@@ -250,7 +250,7 @@ func dnsmasqDHCPOptionInfo(c *minicli.Command, resp *minicli.Response) {
 	}
 }
 
-func (d *dnsmasqServer) writeUpstreamServersFile() {
+func (d *dnsmasqServer) writeUpstreamServersFile() error {
 	// Generate the new file contents
 	var upstreamfile string
 	for _, upstream := range d.UpstreamServers {
@@ -258,10 +258,10 @@ func (d *dnsmasqServer) writeUpstreamServersFile() {
 	}
 
 	// ioutil.WriteFile to save it
-	ioutil.WriteFile(filepath.Join(d.Path, "resolv.conf"), []byte(upstreamfile), 0644)
+	return ioutil.WriteFile(filepath.Join(d.Path, "resolv.conf"), []byte(upstreamfile), 0644)
 }
 
-func (d *dnsmasqServer) writeHostFile() {
+func (d *dnsmasqServer) writeHostFile() error {
 	// Generate the new file contents
 	var hostsfile string
 	for ip, host := range d.Hostnames {
@@ -269,7 +269,37 @@ func (d *dnsmasqServer) writeHostFile() {
 	}
 
 	// ioutil.WriteFile to save it
-	ioutil.WriteFile(filepath.Join(d.Hostdir, "hosts"), []byte(hostsfile), 0755)
+	return ioutil.WriteFile(filepath.Join(d.Hostdir, "hosts"), []byte(hostsfile), 0755)
+}
+
+// addUpstreamServer adds an upstream DNS server, unless the write fails.
+func (d *dnsmasqServer) addUpstreamServer(ip string) error {
+	old := d.UpstreamServers
+	d.UpstreamServers = append(d.UpstreamServers, ip)
+
+	err := d.writeUpstreamServersFile()
+	if err != nil {
+		d.UpstreamServers = old
+	}
+
+	return err
+}
+
+// addHostname sets the hostname of an IP, unless the write fails.
+func (d *dnsmasqServer) addHostname(ip, hostname string) error {
+	old, ok := d.Hostnames[ip]
+	d.Hostnames[ip] = hostname
+
+	err := d.writeHostFile()
+	if err != nil {
+		if ok {
+			d.Hostnames[ip] = old
+		} else {
+			delete(d.Hostnames, ip)
+		}
+	}
+
+	return err
 }
 
 func (d *dnsmasqServer) writeDHCPhosts() {
@@ -340,13 +370,14 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 				dnsmasqUpstreamInfo(c, resp)
 			} else {
 				if argID == Wildcard {
+					var errs []error
 					for _, v := range dnsmasqServers {
-						v.UpstreamServers = append(v.UpstreamServers, ip)
-						v.writeUpstreamServersFile()
+						errs = append(errs, v.addUpstreamServer(ip))
 					}
+
+					return makeErrSlice(errs)
 				} else {
-					dnsmasqServers[id].UpstreamServers = append(dnsmasqServers[id].UpstreamServers, ip)
-					dnsmasqServers[id].writeUpstreamServersFile()
+					return dnsmasqServers[id].addUpstreamServer(ip)
 				}
 			}
 
@@ -359,13 +390,14 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		if hostname != "" && ip != "" {
 			// Configure an ip->hostname mapping
 			if argID == Wildcard {
+				var errs []error
 				for _, v := range dnsmasqServers {
-					v.Hostnames[ip] = hostname
-					v.writeHostFile()
+					errs = append(errs, v.addHostname(ip, hostname))
 				}
+
+				return makeErrSlice(errs)
 			} else {
-				dnsmasqServers[id].Hostnames[ip] = hostname
-				dnsmasqServers[id].writeHostFile()
+				return dnsmasqServers[id].addHostname(ip, hostname)
 			}
 		} else {
 			dnsmasqDNSInfo(c, resp)
