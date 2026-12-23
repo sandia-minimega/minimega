@@ -190,3 +190,37 @@ func TestStopCPUProfileAtExitWaits(t *testing.T) {
 		runCmdOK(t, ns, "debug cpu stop")
 	}
 }
+
+// "status updates" read the period without its lock, which was a data race.
+func TestStatusUpdatesParallel(t *testing.T) {
+	ns := cliTNamespace(t, "status-updates-parallel")
+	cliTStatusPeriod(t)
+
+	cliTParallel(20, func(int) {
+		runCmdOK(t, ns, "status updates 5s")
+	}, func(int) {
+		got := runCmdOK(t, ns, "status updates")[0].Response
+		if got != "status update frequency: 3s" && got != "status update frequency: 5s" {
+			t.Errorf("status updates = %q", got)
+		}
+	})
+}
+
+// cliTStatusPeriod sets the status period to its default and restores it when
+// the test ends.
+func cliTStatusPeriod(t *testing.T) {
+	t.Helper()
+
+	set := func(d time.Duration) time.Duration {
+		meshageStatusLock.Lock()
+		defer meshageStatusLock.Unlock()
+
+		old := meshageStatusPeriod
+		meshageStatusPeriod = d
+
+		return old
+	}
+
+	old := set(3 * time.Second)
+	t.Cleanup(func() { set(old) })
+}

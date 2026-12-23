@@ -353,10 +353,14 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 func cliStatusUpdates(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.StringArgs) == 0 {
-		if meshageStatusPeriod == math.MaxInt64 {
+		meshageStatusLock.RLock()
+		period := meshageStatusPeriod
+		meshageStatusLock.RUnlock()
+
+		if period == math.MaxInt64 {
 			resp.Response = "status updates disabled"
 		} else {
-			resp.Response = fmt.Sprintf("status update frequency: %v", meshageStatusPeriod)
+			resp.Response = fmt.Sprintf("status update frequency: %v", period)
 		}
 
 		return nil
