@@ -77,6 +77,11 @@ and flags made from these variables:
   `-headnode=<node>`. It is split on spaces and comes last, so a flag in it
   replaces the same flag from a variable.
 - `MINIWEB_ROOT`, `MINIWEB_HOST`, and `MINIWEB_PORT` configure miniweb.
+  `MINIWEB_APPEND` adds miniweb flags, such as `-passwords=<file>`. miniweb
+  also gets `-base` from `MM_BASE`. Images of release 3.4.0 and earlier
+  ignore `MINIWEB_APPEND` and pass no `-base`. miniweb exits when a word of
+  the value is neither a flag nor the value of a flag, for example when the
+  value keeps its quotes.
 - `OVS_APPEND` adds `ovs-ctl start` arguments. `OVS_HOST_IFACE` is
   `<bridge>:<port>[,<port>...]`.
 
@@ -84,19 +89,21 @@ Set them with Docker `-e`, with Compose `environment` or `env_file`, or in a
 file mounted at `/etc/default/minimega`. For each variable the order is: a
 container environment value that is not empty, then the file, then the image
 default. The file holds plain `KEY=value` lines; only surrounding double
-quotes are removed. Only `MM_APPEND` and `OVS_APPEND` can contain spaces. No
-value can contain shell characters.
+quotes are removed. Only `MM_APPEND`, `MINIWEB_APPEND`, and `OVS_APPEND` can
+contain spaces. No value can contain shell characters.
 
 - **The image defaults are not the binary defaults**: `MM_DEGREE=1`,
   `MM_LOGLEVEL=info`, `MM_LOGFILE=/var/log/minimega.log`, and `MM_FORCE=true`.
 - **A base set only in `/etc/default/minimega` breaks `mm`.** `docker exec
-  minimega mm ...` and the Compose health check (`mm version`) read `MM_BASE`
-  from the container environment, not from that file. Set `MM_BASE` in the
+  minimega mm ...` and the Compose health check
+  (`minimega -e .record false version`) read `MM_BASE` from the container
+  environment, not from that file. Set `MM_BASE` in the
   container environment, or pass `mm -base=<path> ...` and change the health
   check. Also change the `/tmp/minimega` volume in the Compose file when the
   host needs the socket or the files.
 - A change to `MM_PORT` or `MINIWEB_PORT` needs the same change to the
-  published ports.
+  published ports of `docker run -p`. The Compose file uses the host network
+  and publishes no ports.
 - A command after the image name replaces the startup script, so Open vSwitch,
   miniweb, and minimega do not start.
 

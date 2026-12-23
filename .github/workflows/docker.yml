@@ -4,8 +4,10 @@ on:
   push:
   pull_request:
     branches: [master]
+    # ready_for_review: the live tests skip the documentation scripts of a
+    # draft, so they run again when the pull request leaves draft.
     # closed: only to cancel this PR's runs (see concurrency); jobs skip it
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
 
 permissions:
   contents: read
@@ -17,6 +19,19 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  compose:
+    name: Validate Docker Compose file
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate docker/docker-compose.yml
+        run: docker compose -f docker/docker-compose.yml config --quiet
+
   # Pull requests build the image in the live test job instead: a pull request
   # from a fork gets a read-only token, so it cannot push an image to hand over.
   push-to-ghcr:
