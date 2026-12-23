@@ -869,6 +869,42 @@ func TestVMTargetNotFound(t *testing.T) {
 	}
 }
 
+// A command on a VM did nothing and gave no error in a namespace with no hosts.
+func TestVMTargetNoHosts(t *testing.T) {
+	ns := cliTNamespace(t, "vm-target-no-hosts")
+	ns.setHosts(map[string]bool{})
+
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"vm start foo", []string{"|namespace has no hosts"}},
+		{"vm start all", []string{"|namespace has no hosts"}},
+		{"vm kill all", []string{"|namespace has no hosts"}},
+		{"vm tag all", []string{"|namespace has no hosts"}},
+		{"vm flush", []string{"|namespace has no hosts"}},
+		{"vm flush foo", []string{"|namespace has no hosts"}},
+		{`vm flush ""`, []string{"|namespace has no hosts"}},
+		{"vm info", nil},
+	} {
+		if diff := cmp.Diff(tc.want, cliTFlat(runCmd(t, ns, tc.cmd))); diff != "" {
+			t.Errorf("%q: responses (-want +got):\n%s", tc.cmd, diff)
+		}
+	}
+
+	// a node that gets the command from another node runs it
+	for _, cmd := range []string{"vm kill foo", "vm flush foo"} {
+		c := minicli.MustCompile(cmd)
+		c.SetNamespace(ns.Name)
+		c.SetSource(ns.Name)
+		c.SetRecord(false)
+
+		if err := consume(runCommands(c)); err == nil || err.Error() != "vm not found: foo" {
+			t.Errorf("%q from another node: error = %v, want vm not found: foo", cmd, err)
+		}
+	}
+}
+
 func TestConsumeReturnsFirstError(t *testing.T) {
 	ns := cliTNamespace(t, "consume-first-error")
 	minicli.ClearHistory()

@@ -164,13 +164,27 @@ func wrapBroadcastCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	}
 }
 
+// requireHosts wraps fn to return an error in a namespace with no hosts, where
+// a command that fans out does nothing. The check is only on the node where the
+// user ran the command.
+func requireHosts(fn minicli.CLIFunc) minicli.CLIFunc {
+	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+		if c.Source == "" && len(resolveNamespace(c).hostSet()) == 0 {
+			respChan <- errResp(errors.New("namespace has no hosts"))
+			return
+		}
+
+		fn(c, respChan)
+	}
+}
+
 // wrapVMTargetCLI is a namespace-aware wrapper for VM commands that target one
 // or more VMs. This is used by commands like `vm start` and `vm kill`.
 func wrapVMTargetCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	// for the `local` behavior
 	localFunc := wrapSimpleCLI(fn)
 
-	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+	return requireHosts(func(c *minicli.Command, respChan chan<- minicli.Responses) {
 		ns := resolveNamespace(c)
 
 		// See note in wrapBroadcastCLI.
@@ -204,7 +218,7 @@ func wrapVMTargetCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 		}
 
 		respChan <- res
-	}
+	})
 }
 
 func wrapSuggest(fn wrappedSuggestFunc) minicli.SuggestFunc {

@@ -1388,6 +1388,22 @@ func TestSave(t *testing.T) {
 	}
 }
 
+// "ns save" of a namespace with no hosts failed and left an empty launch script.
+func TestSaveNoHosts(t *testing.T) {
+	ns := nsTNew(t, "nohosts")
+	ns.setHosts(map[string]bool{})
+
+	runCmdOK(t, ns, "ns save one")
+
+	b, err := os.ReadFile(filepath.Join(*f_iomBase, "saved", "one", "launch.mm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := string(b); !strings.HasPrefix(s, "namespace \"nohosts\"\n") || !strings.HasSuffix(s, "\nvm start all\n") {
+		t.Errorf("the launch script is not complete:\n%s", s)
+	}
+}
+
 // nsTCloseError is a file that reports its write error at the close.
 type nsTCloseError struct{ io.Writer }
 
