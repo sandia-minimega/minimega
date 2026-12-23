@@ -7,6 +7,8 @@ package main
 import (
 	"fmt"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // Two commands at the same time wrote the map of the bridges.
@@ -50,5 +52,70 @@ func TestClearNamespaceBridgeRace(t *testing.T) {
 	clearNS(0)
 	if len(ns.Bridges) != 0 {
 		t.Errorf("bridges after a clear = %v, want none", ns.Bridges)
+	}
+}
+
+// "ns bridge" read the hosts while "ns add-hosts" and "ns del-hosts" changed them.
+func TestNamespaceBridgeHostsRace(t *testing.T) {
+	ns := nsTNew(t, "bridgehosts")
+	ns.Hosts = map[string]bool{}
+
+	// "ns add-hosts" accepts only hosts of the mesh
+	nsTRace(
+		func(int) {
+			// a set is much faster than a command
+			for i := range 1000 {
+				ns.setHosts([]map[string]bool{{"192.0.2.1": true, "192.0.2.2": true}, {}}[i%2])
+			}
+		},
+		func(int) { runCmdOK(t, ns, "ns bridge br") },
+	)
+}
+
+// "ns add-hosts" and "ns del-hosts" changed the hosts while each broadcast
+// command read them.
+func TestNamespaceHostsRace(t *testing.T) {
+	ns := nsTNew(t, "hosts")
+
+	nsTRace(
+		func(i int) { runCmdOK(t, ns, []string{"ns del-hosts localhost", "ns add-hosts localhost"}[i%2]) },
+		func(int) { runCmdOK(t, ns, "vm info") },
+		// the result of these depends on the hosts at that time
+		func(int) { runCmd(t, ns, "cc mount") },
+		func(int) { runCmd(t, ns, "vm config schedule localhost") },
+		func(int) { runCmd(t, ns, "ns schedule") },
+		func(int) {
+			if err := ns.schedule(nil, nil); err != nil {
+				t.Error(err)
+			}
+		},
+		func(int) {
+			if got := runCmdOK(t, ns, "ns hosts")[0].Response; got != "" && got != hostname {
+				t.Errorf("hosts = %q, want %q or no host", got, hostname)
+			}
+		},
+	)
+
+	if got := runCmdOK(t, ns, "ns hosts")[0].Response; got != hostname {
+		t.Errorf("hosts = %q, want %q", got, hostname)
+	}
+}
+
+func TestCCMountList(t *testing.T) {
+	ns := nsTNew(t, "mountlist")
+	ns.ccMounts = map[string]ccMount{"uuid-a": {Name: "a", Addr: "addr", Path: "/no/such/mount"}}
+	t.Cleanup(func() { ns.ccMounts = nil })
+
+	for _, hosts := range []map[string]bool{{hostname: true}, {}} {
+		ns.setHosts(hosts)
+
+		// this host answers one time, also when it is not in the namespace
+		r := runCmdOK(t, ns, "cc mount")
+		if len(r) != 1 {
+			t.Fatalf("hosts %v: got %d responses, want 1", hosts, len(r))
+		}
+		if diff := cmp.Diff([][]string{{"a", "uuid-a", "addr", "/no/such/mount"}}, r[0].Tabular); diff != "" {
+			t.Errorf("hosts %v: mounts (-want +got):\n%s", hosts, diff)
+		}
 	}
 }

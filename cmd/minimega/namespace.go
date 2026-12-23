@@ -47,7 +47,10 @@ type scheduleStat struct {
 type Namespace struct {
 	Name string
 
-	Hosts map[string]bool
+	// Hosts does not change in place after NewNamespace. Use hostSet and
+	// setHosts.
+	Hosts   map[string]bool
+	hostsMu sync.Mutex // protects Hosts
 
 	// Queued VMs to launch
 	queue []*QueuedVMs
@@ -498,7 +501,7 @@ func (n *Namespace) hostStats() []*HostStats {
 // If dryRun is true, the scheduler will determine VM placement but not
 // actually launch any VMs so that the user can tinker with the schedule.
 func (n *Namespace) Schedule(dryRun bool) error {
-	if len(n.Hosts) == 0 {
+	if len(n.hostSet()) == 0 {
 		return errors.New("namespace must contain at least one host to launch VMs")
 	}
 
@@ -587,7 +590,7 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 
 	stats := &scheduleStat{
 		total: total,
-		hosts: len(n.Hosts),
+		hosts: len(n.hostSet()),
 		start: time.Now(),
 		state: SchedulerRunning,
 	}
@@ -680,7 +683,7 @@ func (n *Namespace) Reschedule(target, dst string) error {
 		return errors.New("must run dry-run first")
 	}
 
-	if !n.Hosts[dst] {
+	if !n.hostSet()[dst] {
 		return errors.New("new dst host is not in namespace")
 	}
 
@@ -816,10 +819,28 @@ func (n *Namespace) hostLaunch(host string, queued *QueuedVMs, respChan chan<- m
 	forward(meshageLaunch(host, n.Name, queued), respChan)
 }
 
+// hostSet returns the hosts of the namespace. The caller must not change the
+// map.
+func (n *Namespace) hostSet() map[string]bool {
+	n.hostsMu.Lock()
+	defer n.hostsMu.Unlock()
+
+	return n.Hosts
+}
+
+// setHosts replaces the hosts of the namespace. The caller must not change
+// hosts afterward.
+func (n *Namespace) setHosts(hosts map[string]bool) {
+	n.hostsMu.Lock()
+	defer n.hostsMu.Unlock()
+
+	n.Hosts = hosts
+}
+
 // hostSlice converts the hosts map into a slice of hostnames
 func (n *Namespace) hostSlice() []string {
 	hosts := []string{}
-	for host := range n.Hosts {
+	for host := range n.hostSet() {
 		hosts = append(hosts, host)
 	}
 

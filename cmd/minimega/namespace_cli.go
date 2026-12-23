@@ -8,8 +8,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -238,17 +240,8 @@ func cliNamespaceAddHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 	for i := range hosts {
 		// Add all the peers if we see a wildcard
 		if hosts[i] == Wildcard {
-			var all, added []string
-			for peer := range peers {
-				if !ns.Hosts[peer] {
-					added = append(added, peer)
-				}
-				ns.Hosts[peer] = true
-				all = append(all, peer)
-			}
-
-			nsCaptureAddHosts(ns, all)
-			return ns.sendCCAutoUpdate(added)
+			hosts = slices.Collect(maps.Keys(peers))
+			break
 		}
 
 		// Resolve `localhost` to actual hostname
@@ -262,14 +255,18 @@ func cliNamespaceAddHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		}
 	}
 
+	// other commands read the present map
+	next := maps.Clone(ns.hostSet())
+
 	// After all have been checked, updated the namespace
 	var added []string
 	for _, host := range hosts {
-		if !ns.Hosts[host] {
+		if !next[host] {
 			added = append(added, host)
 		}
-		ns.Hosts[host] = true
+		next[host] = true
 	}
+	ns.setHosts(next)
 
 	nsCaptureAddHosts(ns, hosts)
 	return ns.sendCCAutoUpdate(added)
@@ -300,11 +297,13 @@ func cliNamespaceDelHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
 
+	next := maps.Clone(ns.hostSet())
+
 	var removed []string
 	for _, host := range hosts {
 		if host == Wildcard {
-			removed = append(removed, ns.hostSlice()...)
-			ns.Hosts = map[string]bool{}
+			removed = slices.AppendSeq(removed, maps.Keys(next))
+			next = map[string]bool{}
 			break
 		}
 
@@ -313,9 +312,10 @@ func cliNamespaceDelHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 			host = hostname
 		}
 
-		delete(ns.Hosts, host)
+		delete(next, host)
 		removed = append(removed, host)
 	}
+	ns.setHosts(next)
 
 	nsCaptureDelHosts(ns.Name, removed)
 	return nil
@@ -449,7 +449,7 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 		return errors.New("bridge name must not be empty string")
 	}
 
-	if len(ns.Hosts) == 1 {
+	if len(ns.hostSet()) == 1 {
 		return nil
 	}
 
@@ -463,7 +463,7 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 
 	// create a copy that we can shuffle
 	hosts := []string{}
-	for host := range ns.Hosts {
+	for host := range ns.hostSet() {
 		hosts = append(hosts, host)
 
 		res, err := net.LookupIP(host)
@@ -540,7 +540,7 @@ func cliNamespaceDelBridge(ns *Namespace, c *minicli.Command, resp *minicli.Resp
 
 	cmds := []*minicli.Command{}
 
-	for host := range ns.Hosts {
+	for host := range ns.hostSet() {
 		cmd := minicli.MustCompilef("mesh send %q bridge destroy %v", host, forceQuoteArg(b))
 		if host == hostname {
 			cmd = minicli.MustCompilef("bridge destroy %v", forceQuoteArg(b))

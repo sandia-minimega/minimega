@@ -408,7 +408,7 @@ func (ns *Namespace) validSchedule(vmConfig VMConfig, s string) error {
 	}
 
 	// check if s is in the namespace
-	if !ns.Hosts[s] {
+	if !ns.hostSet()[s] {
 		return fmt.Errorf("host is not in namespace: %v", s)
 	}
 
