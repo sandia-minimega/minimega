@@ -109,6 +109,17 @@ func ovsAddPort(bridge, tap string, vlan int, host bool) error {
 	return nil
 }
 
+// ovsInterfaceType returns the type of an interface. It is empty for a device
+// that Open vSwitch did not make.
+func ovsInterfaceType(name string) (string, error) {
+	out, err := ovsCmdWrapper([]string{"get", "Interface", name, "type"})
+	if err != nil {
+		return "", fmt.Errorf("get interface type failed: %w", err)
+	}
+
+	return strings.Trim(strings.TrimSpace(out), `"`), nil
+}
+
 // ovsDelPort removes a port from an openvswitch bridge.
 func ovsDelPort(bridge, tap string) error {
 	args := []string{

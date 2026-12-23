@@ -207,6 +207,20 @@ func (b *Bridge) addTap(tap, mac string, lan int, host bool) error {
 			return fmt.Errorf("%v is a trunk, tunnel, or bond port of bridge %v", tap, b.Name)
 		}
 
+		// an earlier minimega can have made this port: its host taps are internal,
+		// and a reboot leaves the ports of its VM taps with no device
+		if host {
+			typ, err := ovsInterfaceType(tap)
+			if err != nil {
+				return fmt.Errorf("port %v already exists: %w", tap, err)
+			}
+
+			_, err = os.Lstat(filepath.Join("/sys/class/net", tap))
+			if typ != "internal" && (typ != "" || err == nil) {
+				return fmt.Errorf("port %v already exists and is not a host tap", tap)
+			}
+		}
+
 		// Special case -- tap is already on bridge... try to remove it first
 		// and then add it again.
 		log.Info("tap %v is already on bridge, adding again", tap)

@@ -19,6 +19,7 @@ import (
 type modelPort struct {
 	tag    int
 	ifaces []string
+	typ    string // type of the one interface
 }
 
 // ovsModel answers ovs-vsctl as Open vSwitch does, for one bridge. One call is
@@ -243,10 +244,26 @@ func (tx *modelTx) run(cmd []string) (string, error) {
 		if err := tx.row(strings.ToLower(cmd[1]), cmd[2]); err != nil {
 			return "", err
 		}
+		for _, v := range cmd[3:] {
+			if typ, ok := strings.CutPrefix(v, "type="); ok && key == "set interface" {
+				p := tx.ports[cmd[2]]
+				p.typ = typ
+				tx.ports[cmd[2]] = p
+			}
+		}
 		if key == "set port" {
 			tx.setTag(cmd[2], cmd[3:])
 		}
 		return "", nil
+
+	case key == "get interface" && len(cmd) == 4 && cmd[3] == "type":
+		if err := tx.row("interface", cmd[2]); err != nil {
+			return "", err
+		}
+		if typ := tx.ports[cmd[2]].typ; typ != "" {
+			return typ + "\n", nil
+		}
+		return "\"\"\n", nil
 
 	case key == "get port" || key == "get interface" || key == "get mirror":
 		if err := tx.row(strings.ToLower(cmd[1]), cmd[2]); err != nil {

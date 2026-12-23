@@ -5,6 +5,7 @@
 package bridge
 
 import (
+	"errors"
 	"os/exec"
 	"slices"
 	"strings"
@@ -584,5 +585,52 @@ func TestHostTapOnTrunk(t *testing.T) {
 	}
 	if !b.trunks["eth1"] || !b.tunnels["mega_tap42"] || len(b.taps) != 2 {
 		t.Errorf("trunks %v, tunnels %v, and taps %v, want no change", b.trunks, b.tunnels, tapNames(b))
+	}
+}
+
+// Bug: after a recovery, a host tap with the name of a trunk, tunnel, or bond port
+// took the port off the bridge and reported success.
+func TestHostTapOnOldPort(t *testing.T) {
+	const notHost = " already exists and is not a host tap"
+
+	for _, tc := range []struct {
+		port string
+		host bool
+		err  string // empty when the tap takes the place of the port
+	}{
+		{"lo", true, "port lo" + notHost},
+		{"mega_tap42", true, "port mega_tap42" + notHost},
+		{"bond0", true, `port bond0 already exists: get interface type failed: ovs cmd failed: ` +
+			`[get Interface bond0 type] ovs-vsctl: no row "bond0" in table Interface: exit status 1`},
+		{"host0", true, ""},
+		{"gone0", true, ""}, // the tap of a VM, with no device after a reboot
+		{"lo", false, ""},
+	} {
+		old, m := moveBridge(t, "t0", "t1")
+		old.tapChan = testTapChan()
+		_, bondErr := old.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 5, "t1": 5}, 40)
+		_, tapErr := old.CreateHostTap("host0", 7)
+		if err := errors.Join(old.AddTrunk("lo"), old.AddTap("gone0", "", 5, false), old.AddTunnel(TunnelGRE, "10.0.0.1", ""), bondErr, tapErr); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := m.port(tc.port)
+
+		// the next minimega has no record of the ports
+		b := newTestBridge(ovsReaper{})
+		err := b.AddTap(tc.port, "", 9, tc.host)
+		after, _ := m.port(tc.port)
+
+		if tc.err == "" {
+			if err != nil || after.tag != 9 || b.taps[tc.port] == nil {
+				t.Errorf("AddTap(%v, host %v) = %v with the port %+v, want a new port on VLAN 9", tc.port, tc.host, err, after)
+			}
+			continue
+		}
+		if err == nil || err.Error() != tc.err {
+			t.Errorf("AddTap(%v, host %v) = %v, want %v", tc.port, tc.host, err, tc.err)
+		}
+		if after.tag != before.tag || after.typ != before.typ || !slices.Equal(after.ifaces, before.ifaces) || len(b.taps) != 0 {
+			t.Errorf("AddTap(%v, host %v) left the port %+v and the taps %v, want %+v and none", tc.port, tc.host, after, tapNames(b), before)
+		}
 	}
 }
