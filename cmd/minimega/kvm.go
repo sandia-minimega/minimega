@@ -298,6 +298,7 @@ func (old KVMConfig) Copy() KVMConfig {
 	copy(res.Disks, old.Disks)
 	res.QemuAppend = make([]string, len(old.QemuAppend))
 	copy(res.QemuAppend, old.QemuAppend)
+	res.QemuOverride = slices.Clone(old.QemuOverride)
 
 	return res
 }

@@ -213,3 +213,25 @@ func TestVMConfigHungQEMU(t *testing.T) {
 		})
 	}
 }
+
+// Bug: the copies of a config shared the list of QEMU overrides.
+func TestVMConfigOverrideCopy(t *testing.T) {
+	ns := vmcTNamespace(t)
+	for _, cmd := range []string{
+		"vm config qemu-override a 1",
+		"vm config qemu-override b 2",
+		"vm config qemu-override c 3",
+		"vm config save base",
+		"vm config qemu-override d 4",
+		"vm config save withD",
+		"vm config restore base",
+		"vm config qemu-override e 5",
+	} {
+		runCmdOK(t, ns, cmd)
+	}
+
+	want := QemuOverrides{{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}}
+	if got := ns.savedVMConfig["withD"].QemuOverride; !slices.Equal(got, want) {
+		t.Errorf("saved overrides = %v, want %v", got, want)
+	}
+}
