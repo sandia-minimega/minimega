@@ -226,16 +226,14 @@ func (c *netflowCapture) Stop() error {
 		return err
 	}
 
-	if err := nf.RemoveWriter(c.Path); err != nil {
-		return err
-	}
+	err = nf.RemoveWriter(c.Path)
 
 	// we were the last writer -- clean up the netflow object
 	if !nf.HasWriter() {
-		return br.DestroyNetflow()
+		err = errors.Join(err, br.DestroyNetflow())
 	}
 
-	return nil
+	return err
 }
 
 // Rows returns the listing rows of all captures, sorted by ID.
