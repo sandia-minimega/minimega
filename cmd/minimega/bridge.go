@@ -109,6 +109,34 @@ func (n *Namespace) listNames(set map[string]bool) []string {
 	return slices.Sorted(maps.Keys(set))
 }
 
+// liveTap returns true if a bridge has the tap of the namespace. If not, it
+// forgets the host tap name, for example of a tap that went away with its bridge.
+// Another namespace can have a new tap with that name.
+func (n *Namespace) liveTap(name string) bool {
+	if tap, err := bridges.FindTap(name); err != nil || tap.Namespace != n.Name {
+		n.delName(n.Taps, name)
+		return false
+	}
+
+	return true
+}
+
+// liveMirror returns true if the namespace has the mirror to tap. It forgets the
+// name of a mirror that is gone. Another namespace can have a new mirror to a tap
+// with that name.
+func (n *Namespace) liveMirror(tap string) bool {
+	if !n.hasName(n.Mirrors, tap) {
+		return false
+	}
+
+	if owner, ok := bridges.MirrorOwner(tap); !ok || owner != n.Name {
+		n.delName(n.Mirrors, tap)
+		return false
+	}
+
+	return true
+}
+
 // destroy all bridges
 func bridgesDestroy() error {
 	if err := bridges.Destroy(); err != nil {
@@ -210,7 +238,7 @@ func hostTapList(ns *Namespace, resp *minicli.Response) {
 
 	// find all the host taps first
 	for _, tap := range bridges.HostTaps() {
-		if !ns.hasName(ns.Taps, tap.Name) {
+		if !ns.hasName(ns.Taps, tap.Name) || tap.Namespace != ns.Name {
 			continue
 		}
 
@@ -227,12 +255,15 @@ func hostTapList(ns *Namespace, resp *minicli.Response) {
 func hostTapDelete(ns *Namespace, s string) error {
 	// helper to find and delete a tap t
 	delTap := func(t string) error {
+		// the tap is also gone when only its mirror gave an error
+		defer ns.liveTap(t)
+
 		tap, err := bridges.FindTap(t)
 		if err != nil {
 			return err
 		} else if !tap.Host {
 			return errors.New("not a host tap")
-		} else if !ns.hasName(ns.Taps, tap.Name) {
+		} else if !ns.hasName(ns.Taps, tap.Name) || tap.Namespace != ns.Name {
 			return errors.New("not a host tap in active namespace")
 		}
 
@@ -241,15 +272,7 @@ func hostTapDelete(ns *Namespace, s string) error {
 			return err
 		}
 
-		err = br.DestroyTap(tap.Name)
-
-		// update the host taps for the namespace. The tap is also gone when only
-		// its mirror gave the error.
-		if _, ferr := bridges.FindTap(tap.Name); ferr != nil {
-			ns.delName(ns.Taps, tap.Name)
-		}
-
-		return err
+		return br.DestroyTap(tap.Name)
 	}
 
 	var err error
@@ -258,6 +281,9 @@ func hostTapDelete(ns *Namespace, s string) error {
 		// try every tap, so that one error does not keep the others
 		var errs []error
 		for _, tap := range ns.listNames(ns.Taps) {
+			if !ns.liveTap(tap) {
+				continue
+			}
 			if err := delTap(tap); err != nil {
 				errs = append(errs, fmt.Errorf("%v: %w", tap, err))
 			}
@@ -317,7 +343,7 @@ func recoverHostTap(line string) error {
 
 	// find the VLAN first, so that a bad row makes no bridge
 	vlan, err := vlans.GetVLAN("", r.alias)
-	if err == vlans.ErrUnallocated {
+	if err == vlans.ErrUnallocated && !strings.Contains(r.alias, vlans.AliasSep) {
 		// the number of a VLAN with no alias; an alias can look like a number
 		vlan, err = vlans.ParseVLAN("", r.alias)
 	}
@@ -429,7 +455,10 @@ func formatHostTaps(taps []bridge.Tap) string {
 
 func mirrorDelete(ns *Namespace, name string) error {
 	delMirror := func(m string) error {
-		if !ns.hasName(ns.Mirrors, m) {
+		defer ns.liveMirror(m)
+
+		owner, ok := bridges.MirrorOwner(m)
+		if !ns.hasName(ns.Mirrors, m) || (ok && owner != ns.Name) {
 			return errors.New("not a valid mirror")
 		}
 
@@ -443,19 +472,16 @@ func mirrorDelete(ns *Namespace, name string) error {
 			return err
 		}
 
-		if err := br.DestroyMirror(m); err != nil {
-			return err
-		}
-
-		// update the mirrors for the namespace
-		ns.delName(ns.Mirrors, m)
-		return nil
+		return br.DestroyMirror(m)
 	}
 
 	if name == Wildcard || name == "" {
 		// try every mirror, so that one error does not keep the others
 		var errs []error
 		for _, mirror := range ns.listNames(ns.Mirrors) {
+			if !ns.liveMirror(mirror) {
+				continue
+			}
 			if err := delMirror(mirror); err != nil {
 				errs = append(errs, fmt.Errorf("%v: %w", mirror, err))
 			}

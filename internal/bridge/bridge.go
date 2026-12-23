@@ -74,10 +74,9 @@ type Bridge struct {
 	// Open vSwitch did not remove. reapTaps tries them again.
 	leftMirrors map[string]bool
 
-	// mirrorSrc records the source of each tap mirror by its output tap. The
-	// source is empty for a mirror of the whole bridge. An entry has a meaning
-	// only while mirrors has the output tap.
-	mirrorSrc map[string]string
+	// tapMirrors records the source and the owner of each tap mirror by its
+	// output tap. An entry has a meaning only while mirrors has the output tap.
+	tapMirrors map[string]tapMirror
 
 	// bondChan is a reference to the bondChan from the Bridges struct that
 	// this Bridge was created on.

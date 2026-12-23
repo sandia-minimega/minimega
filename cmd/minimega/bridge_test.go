@@ -7,8 +7,6 @@ package main
 import (
 	"cmp"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -136,43 +134,6 @@ func TestHostTapRecoveryAliasWithFormFeed(t *testing.T) {
 				t.Errorf("got %+v, %v, want %+v", got, err, want)
 			}
 		})
-	}
-}
-
-// TestMirrorDeleteAllContinues checks that deleting all the mirrors of a
-// namespace tries each mirror after an error.
-func TestMirrorDeleteAllContinues(t *testing.T) {
-	ns := &Namespace{Mirrors: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
-
-	err := mirrorDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("mirrorDelete(all) = %v, want an error for each mirror", err)
-	}
-}
-
-// TestHostTapDeleteAllContinues checks that deleting all the host taps of a
-// namespace tries each tap after an error and rewrites the taps file.
-func TestHostTapDeleteAllContinues(t *testing.T) {
-	originalBase := *f_base
-	*f_base = t.TempDir()
-	t.Cleanup(func() { *f_base = originalBase })
-
-	tapsFile := filepath.Join(*f_base, "taps")
-	if err := os.WriteFile(tapsFile, []byte("Bridge Tap VLAN Namespace\nmega_bridge mm_test_gone1 lan owner\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	ns := &Namespace{Taps: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
-
-	err := hostTapDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("hostTapDelete(all) = %v, want an error for each tap", err)
-	}
-
-	if got, err := os.ReadFile(tapsFile); err != nil {
-		t.Fatal(err)
-	} else if string(got) != hostTapInfo() {
-		t.Errorf("taps file = %q, want %q", got, hostTapInfo())
 	}
 }
 

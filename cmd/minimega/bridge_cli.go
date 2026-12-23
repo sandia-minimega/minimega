@@ -5,10 +5,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -198,7 +200,20 @@ func cliTap(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	return nil
 }
 
+// tapCreates has the names of the host taps whose "tap create" still runs. The
+// command deletes its tap by name after an error, and "clear tap" can free the
+// name before that, so no other "tap create" can use the name until it ends.
+var tapCreates sync.Map
+
 func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	name := c.StringArgs["tap"]
+	if name != "" {
+		if _, ok := tapCreates.LoadOrStore(name, true); ok {
+			return fmt.Errorf("the \"tap create\" of an earlier tap %v still runs", name)
+		}
+		defer tapCreates.Delete(name)
+	}
+
 	// Use the VLAN until the bridge stores the tap, see vlanUseLock
 	done := vlanUseLock.Use()
 	defer done()
@@ -210,9 +225,13 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	tap, err := hostTapCreate(ns.Name, b, c.StringArgs["tap"], vlan)
+	tap, err := hostTapCreate(ns.Name, b, name, vlan)
 	if err != nil {
 		return err
+	}
+	if name == "" {
+		tapCreates.Store(tap, true)
+		defer tapCreates.Delete(tap)
 	}
 
 	// add the name now, so that "clear tap" finds the tap while dhclient runs
@@ -242,6 +261,11 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 	}
 
 	if err != nil {
+		if !ns.liveTap(tap) {
+			// another command deleted the tap
+			return err
+		}
+
 		// One of the above cases failed, try to clean up the tap
 		br, cerr := getBridge(b)
 		if cerr == nil {
@@ -340,12 +364,9 @@ func cliTapClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		return cliTapClearMirror(ns, c, resp)
 	}
 
-	// must be "clear tap", still need to clear mirrors
-	if err := mirrorDelete(ns, Wildcard); err != nil {
-		return err
-	}
-
-	return hostTapDelete(ns, Wildcard)
+	// must be "clear tap", still need to clear mirrors. An error of a mirror does
+	// not keep the taps.
+	return errors.Join(mirrorDelete(ns, Wildcard), hostTapDelete(ns, Wildcard))
 }
 
 func cliTapClearMirror(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {

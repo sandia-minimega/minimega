@@ -910,8 +910,8 @@ func TestClearNamespace(t *testing.T) {
 		logs := nsTLog(t, log.ERROR)
 
 		runCmdOK(t, nil, "clear namespace foo")
-		if got := logs.String(); !strings.Contains(got, "unable to delete mirrors: gone: ") {
-			t.Errorf("errors in the log: %q, want the error of the mirror", got)
+		if got := logs.String(); got != "" {
+			t.Errorf("errors in the log: %q, want none for a mirror that is gone", got)
 		}
 	})
 }
