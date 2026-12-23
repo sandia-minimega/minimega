@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -515,22 +516,34 @@ func FuzzRouterOptionOnGuest(f *testing.F) {
 	f.Fuzz(rapid.MakeFuzz(rtrTOptionProperty(rtrTGuest(f))))
 }
 
-// Bug: a commit that did not write the whole config succeeded.
+// Bug: a commit that did not write the whole config succeeded. Later, it emptied
+// the file that the cc commands of the last commit send.
 func TestRouterCommitErrors(t *testing.T) {
+	const old = "the config of the last commit"
+
+	// lastCommit is a setup that writes the file, and then calls next
+	lastCommit := func(next func(tmp string) error) func(dir, file, tmp string) error {
+		return func(_, file, tmp string) error {
+			return errors.Join(os.WriteFile(file, []byte(old), 0o644), next(tmp))
+		}
+	}
+
 	for _, tc := range []struct {
 		name  string
-		setup func(dir, file string) error
-		want  string // DIR and FILE are the arguments of setup
+		setup func(dir, file, tmp string) error
+		want  string // DIR, FILE, and TMP are the arguments of setup
+		keeps bool   // the file of the last commit stays
 	}{
-		{"full disk", func(dir, file string) error { return os.Symlink("/dev/full", file) }, "write FILE: no space left on device"},
-		{"sync", func(dir, file string) error { return syscall.Mkfifo(file, 0o600) }, "sync FILE: invalid argument"},
-		{"file is a folder", func(dir, file string) error { return os.Mkdir(file, 0o755) }, "open FILE: is a directory"},
-		{"folder is a file", func(dir, file string) error {
+		{"full disk", lastCommit(func(tmp string) error { return os.Symlink("/dev/full", tmp) }), "write TMP: no space left on device", true},
+		{"sync", lastCommit(func(tmp string) error { return syscall.Mkfifo(tmp, 0o600) }), "sync TMP: invalid argument", true},
+		{"open", lastCommit(func(tmp string) error { return os.MkdirAll(filepath.Join(tmp, "x"), 0o755) }), "open TMP: is a directory", true},
+		{"file is a folder", func(_, file, _ string) error { return os.Mkdir(file, 0o755) }, "rename TMP FILE: file exists", false},
+		{"folder is a file", func(dir, _, _ string) error {
 			if err := os.Remove(dir); err != nil {
 				return err
 			}
 			return os.WriteFile(dir, nil, 0o644)
-		}, "mkdir DIR: not a directory"},
+		}, "mkdir DIR: not a directory", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns, vm := rtrTNamespace(t)
@@ -539,15 +552,24 @@ func TestRouterCommitErrors(t *testing.T) {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := tc.setup(dir, file); err != nil {
+			tmp := filepath.Join(dir, ".tmp-minirouter-rtr")
+			if err := tc.setup(dir, file, tmp); err != nil {
 				t.Fatal(err)
 			}
 			id := ns.ccServer.NewCommand(&ron.Command{Prefix: "minirouter-rtr"})
 			runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
 
-			want := strings.NewReplacer("DIR", dir, "FILE", file).Replace(tc.want)
-			if got := runCmdErr(t, ns, "router rtr commit"); got != want {
+			want := strings.NewReplacer("DIR", dir, "FILE", file, "TMP", tmp).Replace(tc.want)
+			if got := runCmd(t, ns, "router rtr commit")[0].Error; got != want {
 				t.Errorf("got %q, want %q", got, want)
+			}
+			if tc.keeps {
+				if got := readFile(t, file); got != old {
+					t.Errorf("the failed commit left the file %q, want %q", got, old)
+				}
+			}
+			if fi, err := os.Lstat(tmp); err == nil && !fi.IsDir() {
+				t.Error("the failed commit left its temporary file")
 			}
 			if cmds := ns.ccServer.GetCommands(); len(cmds) != 1 || cmds[id] == nil {
 				t.Errorf("the failed commit changed the cc commands: %v", cmds)
@@ -593,6 +615,10 @@ func TestRouterCommitKeepsIPs(t *testing.T) {
 	}
 	if d := cmp.Diff(want, got); d != "" {
 		t.Errorf("cc commands (-want +got):\n%s", d)
+	}
+
+	if files, err := os.ReadDir(filepath.Join(*f_iomBase, ns.Name)); err != nil || len(files) != 1 {
+		t.Errorf("files after the commits: %v, %v, want only minirouter-rtr", files, err)
 	}
 
 	ns.ccServer.ClearCommands()

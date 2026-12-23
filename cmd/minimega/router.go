@@ -522,6 +522,37 @@ func (r *Router) ipsPending(cc *ron.Server, prefix string) bool {
 	return c == nil || c.Prefix != prefix || !slices.Contains(c.CheckedIn, r.vm.GetUUID())
 }
 
+// writeConfigFile writes the configuration to the file name. After an error, the
+// old file stays, because the commands of the last commit can still send it. The
+// name of the temporary file is always the same, so the caller must hold routersMu.
+func (r *Router) writeConfigFile(name string) (err error) {
+	tmp := filepath.Join(filepath.Dir(name), ".tmp-"+filepath.Base(name))
+
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+
+	if err := r.writeConfig(f); err != nil {
+		return err
+	}
+
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	return os.Rename(tmp, name)
+}
+
 // Commit completes the changes to the Minirouter configuration file
 func (r *Router) Commit(ns *Namespace) error {
 	log.Debugln("Commit")
@@ -540,13 +571,6 @@ func (r *Router) Commit(ns *Namespace) error {
 		return err
 	}
 
-	f, err := os.Create(filepath.Join(path, filename))
-	if err != nil {
-		return err
-	}
-
-	defer f.Close()
-
 	prefix := fmt.Sprintf("minirouter-%v", r.vm.GetName())
 
 	// this commit replaces the last one, so it must have the IPs too
@@ -554,14 +578,7 @@ func (r *Router) Commit(ns *Namespace) error {
 		r.updateIPs = true
 	}
 
-	if err := r.writeConfig(f); err != nil {
-		return err
-	}
-
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
+	if err := r.writeConfigFile(filepath.Join(path, filename)); err != nil {
 		return err
 	}
 
