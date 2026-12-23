@@ -744,6 +744,22 @@ func TestNamespaceCommand(t *testing.T) {
 	}
 }
 
+func TestNamespaceListSorted(t *testing.T) {
+	nsTRegistry(t)
+	for _, name := range []string{"h", "g", "f", "e", "d", "c", "b", "a"} {
+		GetOrCreateNamespace(name)
+	}
+
+	var got []string
+	for _, row := range runCmdOK(t, nil, "namespace")[0].Tabular {
+		got = append(got, row[0])
+	}
+	want := []string{"a", "b", "c", "d", "e", "f", "g", "h", DefaultNamespace}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("namespaces (-want +got):\n%s", diff)
+	}
+}
+
 func TestClearNamespace(t *testing.T) {
 	// setup makes foo active, with a VLAN, and bar
 	setup := func(t *testing.T) *Namespace {

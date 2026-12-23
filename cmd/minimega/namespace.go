@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1472,7 +1473,7 @@ func InfoNamespaces() []NamespaceInfo {
 	ensureDefaultNamespace()
 
 	res := []NamespaceInfo{}
-	for n := range namespaces {
+	for _, n := range slices.Sorted(maps.Keys(namespaces)) {
 		info := NamespaceInfo{
 			Name:   n,
 			Active: namespace == n,
