@@ -1,5 +1,6 @@
 ---
 description: Install the minimega skill so that an AI coding agent can write command files, launch VMs, and debug experiments, and give the agent safe access.
+status: new
 ---
 
 # AI Agents
@@ -87,15 +88,19 @@ right.
     on the host, and `mesh send` on the other nodes. So an agent that can open
     the socket of a root daemon has root on every node of the mesh.
 
-The [mesh](cluster.md) has no authentication either: a host that can reach the mesh port
-(`-port`, 9000 by default) can send commands. Run minimega only on a network
-that you trust. Keep the base directory closed to other users, and do not
+    The [mesh](cluster.md) has no authentication either: a host that can reach
+    the mesh port (`-port`, 9000 by default) can send commands. Run minimega
+    only on a network that you trust.
+
+Keep the base directory closed to other users, and do not
 share it with a container that an agent runs in.
+[Security considerations](security.md) describes each interface of minimega
+and what protects it.
 
 Watch the agent, or approve each command that changes something. Also:
 
 * **Use a host that you can lose**, such as a test host or a VM. The
-  [Docker container](installing.md#docker-container) does not protect its
+  [Docker container](docker.md#starting-the-container) does not protect its
   host: it runs privileged, with the `/dev` of the host.
 * **Give the agent a namespace**, such as `minimega -e namespace agent vm info`.
   This only prevents accidents: any command can name another namespace.
@@ -118,6 +123,6 @@ This site follows the [llms.txt](https://llmstxt.org) convention:
 * <https://sandia-minimega.github.io/minimega/llms.txt> is an index of the
   pages.
 * Each page is also there as Markdown: add `index.md` to its address, such
-  as <https://sandia-minimega.github.io/minimega/articles/vlans/index.md>.
+  as <https://sandia-minimega.github.io/minimega/articles/networking/index.md>.
 * <https://sandia-minimega.github.io/minimega/llms-full.txt> is every page in
   one file. It is large.

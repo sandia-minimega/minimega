@@ -1,6 +1,8 @@
-# minimega 2.5 release notes
+---
+description: Release notes for minimega 2.5, which added cc synchronization, the cc mount, ns snapshot, and read APIs, and the namespace flag.
+---
 
-<a id="TOC_1."></a>
+# minimega 2.5 release notes
 
 ## Introduction
 
@@ -9,15 +11,9 @@ release includes various improvements and numerous bug fixes. This release
 contains changes to the existing API which will improve user experience and
 programmability.
 
-<a id="TOC_2."></a>
-
 ## What's new
 
-<a id="TOC_2.1."></a>
-
 ### Major changes and milestones
-
-<a id="TOC_2.1.1."></a>
 
 #### cc synchronization
 
@@ -32,20 +28,16 @@ This changes requires users to update the miniccc binaries in their VMs.
 
 PR [#1177](https://github.com/sandia-minimega/minimega/v2/pull/1177).
 
-<a id="TOC_2.1.2."></a>
-
 #### cc mount API
 
 Extended miniccc to expose the guest filesystem to the host over the miniccc
 connection. This allows the filesystem to be mounted on the host or across the
 network on the head node.
 
-The [command and control](../articles/tutorials/cc.md) article has been
+The [command and control](../articles/cc.md) article has been
 updated to show its use.
 
 PR [#1108](https://github.com/sandia-minimega/minimega/v2/pull/1108).
-
-<a id="TOC_2.1.3."></a>
 
 #### ns snapshot API
 
@@ -55,8 +47,6 @@ writes a launch script to recreate those VMs from the migration files.
 This capability has very limited testing.
 
 PR [#1081](https://github.com/sandia-minimega/minimega/v2/pull/1081).
-
-<a id="TOC_2.1.4."></a>
 
 #### read API
 
@@ -71,8 +61,6 @@ The `read` API also reports the line number when there is a parse error.
 PRs [#977](https://github.com/sandia-minimega/minimega/v2/pull/977) and
 [#1116](https://github.com/sandia-minimega/minimega/v2/pull/1116).
 
-<a id="TOC_2.1.5."></a>
-
 #### -namespace flag
 
 Added `-namespace` flag to specify a namespace to use when running commands for
@@ -80,21 +68,15 @@ the `-attach` and `-e` flags.
 
 PR [#970](https://github.com/sandia-minimega/minimega/v2/pull/970).
 
-<a id="TOC_2.2."></a>
-
 ### Additional new features
-
-<a id="TOC_2.2.1."></a>
 
 #### tap mirror API
 
 Added `tap mirror` API to create a mirror of a tap. This allows another VM to
 inspect the traffic from an experiment. See the
-[article](../articles/mirror.md) for an example.
+[article](../articles/capture.md) for an example.
 
 PR [#1118](https://github.com/sandia-minimega/minimega/v2/pull/1118).
-
-<a id="TOC_2.2.2."></a>
 
 #### log ring API
 
@@ -104,8 +86,6 @@ dumped by calling `log ring` with no arguments.
 
 PR [#1121](https://github.com/sandia-minimega/minimega/v2/pull/1121).
 
-<a id="TOC_2.2.3."></a>
-
 #### Improved QEMU integration
 
 Added `vm config cores` and `vm config machine` APIs allowing users to specify
@@ -113,8 +93,6 @@ the number of cores and the machine type. The acceptable machine types, CPUs,
 and network drivers are based on what the binary `vm config qemu` reports.
 
 PR [#1070](https://github.com/sandia-minimega/minimega/v2/pull/1070).
-
-<a id="TOC_2.2.4."></a>
 
 #### tar: prefix
 
@@ -124,15 +102,11 @@ the same directory that contains the tarball.
 
 PR [#1130](https://github.com/sandia-minimega/minimega/v2/pull/1130).
 
-<a id="TOC_2.2.5."></a>
-
 #### `file delete <GLOB>`
 
 Added glob support to `file delete`.
 
 PR [#972](https://github.com/sandia-minimega/minimega/v2/pull/972).
-
-<a id="TOC_2.2.6."></a>
 
 #### vnc API
 
@@ -140,8 +114,6 @@ Added support for running commands against multiple VMs in the same VNC
 command with an API similar to `vm start`.
 
 PR [#1158](https://github.com/sandia-minimega/minimega/v2/pull/1158).
-
-<a id="TOC_2.2.7."></a>
 
 #### cc filter API
 
@@ -154,15 +126,11 @@ cc filter vlan=DMZ
 
 PR [#1161](https://github.com/sandia-minimega/minimega/v2/pull/1161).
 
-<a id="TOC_2.2.8."></a>
-
 #### qemu
 
 Trim `-balloon` flag from the default QEMU args.
 
 PR [#1165](https://github.com/sandia-minimega/minimega/v2/pull/1165).
-
-<a id="TOC_2.2.9."></a>
 
 #### noVNC
 
@@ -170,24 +138,18 @@ Upgraded noVNC to v1.0.0.
 
 PR [#1110](https://github.com/sandia-minimega/minimega/v2/pull/1110).
 
-<a id="TOC_2.2.10."></a>
-
 #### Documentation updates
 
 Added several new articles:
 
-- [Connecting to the Internet](../articles/nat.md)
+- [Connecting to the Internet](../articles/networking.md)
 - [Building a new VM](../articles/newvm.md)
 - [Python bindings](../articles/python.md)
 - [Network Troubleshooting](../articles/troubleshooting.md)
 
 Removed Vyatta article (deprecated API removed in v2.4).￼
 
-<a id="TOC_2.3."></a>
-
 ### Auxiliary Tools
-
-<a id="TOC_2.3.1."></a>
 
 #### miniweb
 
@@ -203,15 +165,11 @@ PRs [#876](https://github.com/sandia-minimega/minimega/v2/pull/876),
 [#987](https://github.com/sandia-minimega/minimega/v2/pull/987), and
 [#1157](https://github.com/sandia-minimega/minimega/v2/pull/1157).
 
-<a id="TOC_2.3.2."></a>
-
 #### vmbetter
 
 Replaced `fdisk` with `sfdisk` to fix issues with newer versions of `fdisk`.
 
 PR [#1164](https://github.com/sandia-minimega/minimega/v2/pull/1164).
-
-<a id="TOC_2.3.3."></a>
 
 #### igor
 
@@ -224,8 +182,6 @@ Added sync command.
 
 PR [#1169](https://github.com/sandia-minimega/minimega/v2/pull/1169).
 
-<a id="TOC_3."></a>
-
 ## protonuke
 
 Added support for user-agent strings in HTTP requests and fix a reporting
@@ -233,11 +189,7 @@ error with DNS hits/second.
 
 PR [#1172](https://github.com/sandia-minimega/minimega/v2/pull/1172).
 
-<a id="TOC_4."></a>
-
 ## Bug fixes
-
-<a id="TOC_4.1."></a>
 
 ### vnc API with namespaces
 
@@ -246,8 +198,6 @@ in the namespace and only one is running the target VM.
 
 PR [#1125](https://github.com/sandia-minimega/minimega/v2/pull/1125).
 
-<a id="TOC_4.2."></a>
-
 ### disk API
 
 Fixed the `disk` API so that it returns an error when the partition is not
@@ -255,15 +205,11 @@ specified and the disk has more than one partition.
 
 PR [#1127](https://github.com/sandia-minimega/minimega/v2/pull/1127).
 
-<a id="TOC_4.3."></a>
-
 ### vm config coschedule API
 
 Allow `localhost` as value to `vm config coschedule`.
 
 PR [#1134](https://github.com/sandia-minimega/minimega/v2/pull/1134).
-
-<a id="TOC_4.4."></a>
 
 ### vm tag API
 
@@ -272,15 +218,11 @@ those for the specified target.
 
 PR [#1156](https://github.com/sandia-minimega/minimega/v2/pull/1156).
 
-<a id="TOC_4.5."></a>
-
 ### capture API
 
 Fix bug in `capture` where some arguments caused an `unreachable` error.
 
 PR [#1167](https://github.com/sandia-minimega/minimega/v2/pull/1167).
-
-<a id="TOC_5."></a>
 
 ## vmbetter images
 
@@ -288,23 +230,17 @@ Added Bro [#1163](https://github.com/sandia-minimega/minimega/v2/pull/1163).
 
 Added minimal Ubuntu [#1179](https://github.com/sandia-minimega/minimega/v2/pull/1179).
 
-<a id="TOC_6."></a>
-
 ## Availability
 
 minimega is available in several ways, both as pre-built distributions and
 source. See the [installing](../articles/installing.md) guide for more
 information.
 
-<a id="TOC_6.1."></a>
-
 ### Debian package
 
 minimega is available as an x86-64 debian package, available
 [here](https://storage.googleapis.com/minimega-files/minimega-2.5.deb). It is
 known to work in debian 7 (wheezy) and 8 (testing/jessie) and ubuntu 16.04.
-
-<a id="TOC_6.2."></a>
 
 ### tarball
 
@@ -314,8 +250,6 @@ It should be sufficient to simply unpack the tarball and run tools from the
 `bin/` directory directly. Most default paths in minimega, vmbetter, and other
 tools are built to be used in this way (i.e. `bin/minimega`, which will then
 look for the web directory in `misc/web`).
-
-<a id="TOC_6.3."></a>
 
 ### Building from source
 

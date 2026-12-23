@@ -18,3 +18,32 @@ a[rel="edit"][href$="/reference/minimega.md"],
 a[rel="edit"][href$="/reference/minirouter.md"] {
   display: none;
 }
+
+
+/* The reading time under the title of a page. */
+.md-typeset .md-read-time {
+  align-items: center;
+  color: var(--md-default-fg-color--light);
+  display: flex;
+  font-size: 0.7rem;
+  gap: 0.3em;
+  margin: -1.2em 0 1.2em;
+}
+
+.md-typeset .md-read-time .md-icon svg {
+  display: block;
+  fill: currentcolor;
+  height: 1.2em;
+  width: 1.2em;
+}
+
+/* A legacy page gets an archive box (Material Design "archive-outline"), not
+   the trash can of the theme. */
+:root {
+  --md-status--deprecated: url('data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 21H4V10h2v9h12v-9h2zM3 3h18v6H3zm6.5 8h5c.28 0 .5.22.5.5V13H9v-1.5c0-.28.22-.5.5-.5M5 5v2h14V5z"/></svg>');
+}
+
+.md-status--deprecated::after {
+  -webkit-mask-image: var(--md-status--deprecated);
+  mask-image: var(--md-status--deprecated);
+}

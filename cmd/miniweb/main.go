@@ -52,6 +52,12 @@ func main() {
 
 	log.Init()
 
+	// flag stops at the first argument that is not a flag and ignores the
+	// flags after it, such as -passwords.
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected argument %q: miniweb takes only flags", flag.Arg(0))
+	}
+
 	if *f_bootstrap {
 		if *f_passwords == "" {
 			log.Fatalln("must specify -password for bootstrap")

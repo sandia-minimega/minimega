@@ -1,28 +1,44 @@
+# minimega in one container, with Open vSwitch and miniweb. See README.md in
+# this directory.
+#
+# Set MINIMEGA_IMAGE to use an image other than the latest release, for
+# example the latest build of the master branch:
+#
+#   MINIMEGA_IMAGE=ghcr.io/sandia-minimega/minimega:master docker compose up -d
+name: minimega
+
 services:
   minimega:
-    build:
-      context: ../
-      dockerfile: docker/Dockerfile
-    image: minimega
+    image: ${MINIMEGA_IMAGE:-ghcr.io/sandia-minimega/minimega:latest}
     container_name: minimega
-    hostname: minimega
+    # Open vSwitch, KVM, taps, and disk injection need full access to the host.
     privileged: true
-    cap_add:
-    - ALL
-    restart: always
+    # An init process as PID 1 forwards signals and reaps orphaned processes.
+    init: true
+    restart: unless-stopped
+    # minimega stops its VMs before it exits.
+    stop_grace_period: 30s
+    environment:
+      # Write the log to the mounted directory. Other MM_*, MINIWEB_*, and
+      # OVS_* variables also go here.
+      MM_LOGFILE: /var/log/minimega/minimega.log
     logging:
       driver: "json-file"
       options:
         max-file: "5"
         max-size: "10m"
-    ports:
-    - 9000:9000/udp
-    - 9001:9001
+    # Bridges, taps, mesh connections, and miniweb (port 9001) are on the host.
+    # Each cluster node also gets its own name, the host name of its machine.
+    network_mode: host
     volumes:
     - /dev:/dev
     - /lib/modules:/lib/modules:ro
     - /etc/localtime:/etc/localtime:ro
     - /tmp/minimega:/tmp/minimega
     - /var/log/minimega:/var/log/minimega
+    # ".record false" keeps the probe out of the command history of minimega.
     healthcheck:
-      test: mm version
+      test: ["CMD", "minimega", "-e", ".record", "false", "version"]
+      interval: 10s
+      timeout: 5s
+      retries: 3

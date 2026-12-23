@@ -118,14 +118,14 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 | Topic | Help | Article |
 |---|---|---|
 | Startup flags, `MM_*` variables, precedence, Docker, systemd | `minimega -h` | [references/configuration.md](references/configuration.md) |
-| Start, command files, output modes | `help read` | `usage` |
+| Start, command files, output modes | `help read` | `running`, `cli` |
 | Cluster and mesh | `help mesh` | `cluster` |
 | Namespaces, hosts, scheduling, queueing | `help ns` | `namespaces` |
 | KVM, bare-metal firmware, containers | `help vm config`, `help vm launch` | `vmtypes` |
 | Android emulators | `help vm config` | `android` |
-| VLANs, aliases, the blacklist | `help vlans`, `help clear vlans` | `vlans` |
-| Taps, bridges, mirrors | `help tap`, `help bridge` | `mirror` |
-| Packet captures | `help capture`, `help ns` | `namespaces` |
+| VLANs, aliases, the blacklist | `help vlans`, `help clear vlans` | `networking` |
+| Taps, bridges, mirrors | `help tap`, `help bridge` | `networking`, `capture` |
+| Packet captures | `help capture`, `help ns` | `capture`, `namespaces` |
 | miniccc command and control | `help cc` | `cc` |
 | Files across the cluster | `help file` | `file` |
 | VNC, recording, typing, copy and paste | `help vnc`, `help vm config bidirectional-copy-paste` | `vnc` |

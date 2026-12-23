@@ -1,6 +1,8 @@
-# minimega 2.1 release notes
+---
+description: Release notes for minimega 2.1, which brought a new web interface, tab completion, a runtime test framework, and bug fixes.
+---
 
-<a id="TOC_1."></a>
+# minimega 2.1 release notes
 
 ## Introduction
 
@@ -10,15 +12,9 @@ well as substantive internal changes to pave the way for future development.
 Several new usability features have been added which should make the
 programmability and visibility of minimega environments much better.
 
-<a id="TOC_2."></a>
-
 ## What's new
 
-<a id="TOC_2.1."></a>
-
 ### Major changes and milestones
-
-<a id="TOC_2.1.1."></a>
 
 #### New web interface
 
@@ -29,8 +25,6 @@ Most notably the web interface now only loads VM screenshots for VMs that are
 currently displayed on the screen instead of attempting to render all VM
 screenshots on every pageload.
 
-<a id="TOC_2.1.2."></a>
-
 #### vm launch kvm and internal changes
 
 In preparation for Linux container support, we have changed the way the
@@ -39,16 +33,12 @@ currently, only KVM is supported. Where you would have previously run
 `vm launch 10` to launch 10 VMs, you should now use `vm launch kvm 10` to
 accomplish the same task.
 
-<a id="TOC_2.1.3."></a>
-
 #### Tab completion
 
 Tab completion now works for minimega commands, not just filenames. As
 in bash, striking the TAB key after typing a sufficiently unique prefix
 will complete the command; if there are multiple possible completions,
 striking the TAB key again will show the possibilities.
-
-<a id="TOC_2.1.4."></a>
 
 #### Runtime test framework
 
@@ -63,11 +53,7 @@ has proven useful to find bugs introduced during the changes to the internals.
 We hope to improve upon this initial work in future releases to provide more
 complete runtime testing for minimega developers.
 
-<a id="TOC_2.2."></a>
-
 ### Additional new features
-
-<a id="TOC_2.2.1."></a>
 
 #### vm config serial API
 
@@ -80,16 +66,12 @@ create.
 See the [vm config serial API](../reference/minimega.md) for more
 information.
 
-<a id="TOC_2.2.2."></a>
-
 #### bridge tunnel API
 
 The `bridge` API now supports VXLAN and GRE tunneling. This API must be
 instrumented from both ends of two minimega instances.
 
 See the [bridge API](../reference/minimega.md) for more information.
-
-<a id="TOC_2.2.3."></a>
 
 #### vm launch/start/stop/kill/tag range support
 
@@ -102,23 +84,17 @@ vm launch kvm foo[1-20]
 
 Which will create foo1, foo2, ..., foo20 VMs.
 
-<a id="TOC_2.2.4."></a>
-
 #### rfbplay ffmpeg transcoding
 
 The `rfbplay` tool now supports invoking ffmpeg for VNC framebuffer recordings
 directly in addition to the built-in MJPEG webserver.
 
-See the [VNC record/replay](../articles/vnc.md#TOC_3.1.2.) article for
+See the [VNC record/replay](../articles/vnc.md) article for
 more information.
-
-<a id="TOC_2.2.5."></a>
 
 #### bridge trunk multiple trunks
 
 The `bridge trunk` API now supports adding more than one trunk port per bridge.
-
-<a id="TOC_2.2.6."></a>
 
 #### .record API
 
@@ -127,8 +103,6 @@ history or not.
 
 See the [.record](../reference/minimega.md) API for more information.
 
-<a id="TOC_2.2.7."></a>
-
 #### MAC address generation
 
 Automatically generated MAC addresses are now valid according to
@@ -136,23 +110,17 @@ Automatically generated MAC addresses are now valid according to
 override the automatically generated MAC address with any you like using the
 `vm config net` API.
 
-<a id="TOC_3."></a>
-
 ## Availability
 
 minimega is available in several ways, both as pre-built distributions and
 source. See the [installing](../articles/installing.md)
 guide for more information.
 
-<a id="TOC_3.1."></a>
-
 ### Debian package
 
 minimega is available as an x86-64 debian package, available
 [here](https://storage.googleapis.com/minimega-files/minimega-2.1.deb). It
 is known to work in debian 7 (wheezy) and 8 (testing/jessie).
-
-<a id="TOC_3.2."></a>
 
 ### tarball
 
@@ -162,8 +130,6 @@ It should be sufficient to simply unpack the tarball and run tools from the
 `bin/` directory directly. Most default paths in minimega, vmbetter, and other
 tools are built to be used in this way (i.e. `bin/minimega`, which will then
 look for the web directory in `misc/web`).
-
-<a id="TOC_3.3."></a>
 
 ### Building from source
 

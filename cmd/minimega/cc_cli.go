@@ -138,7 +138,7 @@ treated as tags:
 Users can also filter by any column in "vm info" using a similar syntax:
 
 	cc filter name=server
-	cc filter vlan=DMZ
+	cc filter type=kvm
 
 "vm info" columns take precedence over tags when both define the same key.
 
@@ -193,7 +193,7 @@ update kills the commands that the client runs, in the background or not. "cc cl
 shows the capabilities of each client. Clients without the "auto-update"
 capability need a manual update.
 
-For more documentation, see the article "Command and Control API Tutorial".`,
+For more documentation, see the article "Command and Control (cc)".`,
 		Patterns: []string{
 			"cc",
 			"cc <listen,> <port>",

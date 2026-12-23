@@ -10,7 +10,7 @@ The module is `github.com/sandia-minimega/minimega/v2`.
 |---|---|
 | Learn how minimega behaves for an operator: flags, namespaces, VM lifecycle, Docker, systemd | [`skills/minimega/SKILL.md`](skills/minimega/SKILL.md) |
 | Build or test on macOS or Windows | [`.devcontainer/README.md`](.devcontainer/README.md) |
-| Change locking, namespaces, naming, status updates, or dependencies | The article for the topic in [`doc/content/articles/developer/`](doc/content/articles/developer/) |
+| Change locking, namespaces, status updates, releases, or dependencies | The article for the topic in [`doc/content/articles/developer/`](doc/content/articles/developer/) |
 | Write or run a minitest | [`doc/content/articles/minitest.md`](doc/content/articles/minitest.md) |
 | Change VM lifecycle, networking, minirouter, or miniccc | [`tests/live/README.md`](tests/live/README.md) |
 | Open or update a pull request | [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) |
@@ -130,8 +130,9 @@ that exist.
   response and log patterns of the nearby code. Add no silent fallback.
 - **Documentation paths.** When you rename, move, or delete a page in
   `doc/content/`, add its old path to the redirects table in `zensical.toml`.
-- **Legacy documentation.** Leave `doc/content/releases/` and
-  `doc/content/presentations/` as they are.
+- **Legacy documentation.** Leave `doc/content/releases/`,
+  `doc/content/presentations/`, and `doc/content/legacy/` as they are. A change
+  to metadata only (front matter or a `meta.yml` file) is allowed.
 - **Dependencies.** Run `go mod tidy` or change a dependency only when that is
   the task. `scripts/licenses.bash` writes `LICENSES/go/`; update the other
   files in `LICENSES/` by hand when bundled code that is not a Go module

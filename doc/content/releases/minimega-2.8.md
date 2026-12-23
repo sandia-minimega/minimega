@@ -1,3 +1,7 @@
+---
+description: Release notes for minimega 2.8, which added cc commands that run one time, recovery of VMs after a crash, bonded and QinQ interfaces, and support for newer QEMU versions.
+---
+
 # minimega 2.8 release notes
 
 ## Introduction

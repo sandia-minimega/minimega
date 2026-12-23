@@ -40,6 +40,7 @@ RUN apt-get update \
   && pip install --no-cache-dir -r doc/requirements.txt
 
 COPY --from=gobuilder /minimega/doc/content ./doc/content
+COPY --from=gobuilder /minimega/doc/includes ./doc/includes
 COPY --from=gobuilder /minimega/doc/overrides ./doc/overrides
 COPY --from=gobuilder /minimega/lib/minimega.py ./lib/minimega.py
 COPY --from=gobuilder /minimega/.git ./.git
@@ -97,5 +98,8 @@ RUN ln -s /opt/minimega/web/docs /opt/minimega/docs \
   && chmod +x /start-minimega.sh
 
 WORKDIR /opt/minimega
+
+# 9000: the mesh (TCP) and its discovery (UDP). 9001: miniweb.
+EXPOSE 9000/tcp 9000/udp 9001/tcp
 
 CMD ["/start-minimega.sh"]

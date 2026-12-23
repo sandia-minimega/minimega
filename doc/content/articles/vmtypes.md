@@ -2,28 +2,20 @@
 description: Configure and launch each type of VM that minimega supports, which are KVM virtual machines, containers, and Android VMs.
 ---
 
-# Virtual Machine Types
+# VM types
 
+minimega launches three kinds of virtual machine through one `vm config` /
+`vm launch` API: QEMU/KVM virtual machines (`kvm`), lightweight full-system
+Linux containers (`container`), and Android emulator instances (`android`).
+Bare-metal firmware guests are a variant of the `kvm` type. An experiment can
+mix them.
 
-<a id="TOC_1."></a>
-
-## Introduction
-
-This document describes the virtual machine (VM) types minimega is capable
-of launching — QEMU/KVM virtual machines, containers, and Android emulator
-instances. minimega uses a common API to describe features and supports
-launching experiments consisting of any combination of VM types.
-
-<a id="TOC_2."></a>
+All types share the configure, launch, start model that
+[VM lifecycle](vm-lifecycle.md) describes.
 
 ## A quick example
 
-Launching a VM is as simple as describing features of the VM, and then
-instructing minimega to launch one or more VMs based on the current
-description.
-
-For example, to launch a QEMU/KVM-based VM, we need to specify at least a disk
-image (or kernel/initrd pair). Say we have a disk `foo.qcow2`:
+A KVM VM needs at least a disk image (or a kernel and initrd):
 
 ```minimega title="example1.mm"
 --8<-- "articles/vmtypes/example1.mm"
@@ -31,97 +23,164 @@ image (or kernel/initrd pair). Say we have a disk `foo.qcow2`:
 
 [Download this example](vmtypes/example1.mm){ download="example1.mm" }
 
-Notice we configure the disk image once, but end up launching 11 VMs that use
-`foo.qcow2`. minimega always uses the current configuration when launching VMs,
-which allows you to launch multiple copies of a VM easily.
-
-Also notice that in the `vm launch` command, we specify that we want to
-launch a `kvm` type VM. minimega currently supports the `kvm`, `container`,
-and `android` types, described in detail below.
-
-<a id="TOC_3."></a>
+The script configures the disk once and launches eleven VMs from it.
 
 ## Common configuration
 
-All VM types are configured using the `vm config` API. Many configuration
-parameters are common to all VM types, such as `memory`, `net`, and `uuid`.
-Others are specific to one type of VM, such as `disk`, which is specific for
-KVM type VMs, and `filesystem`, which is specific to `container` type VMs.
+Some fields apply to every VM type: `memory`, `vcpus`, `networks`, `bonds`,
+`snapshot`, `uuid`, `backchannel`, `tags`, and the scheduler hints `schedule`,
+`colocate`, and `coschedule`. The rest are type specific, and minimega ignores
+fields that do not apply to the type that you launch.
 
-When launching a VM, only the configuration parameters used by that VM type are
-used. For example, it is safe to have `vm config disk` specified when launching
-a `container` type VM because the `container` type doesn't use that
-configuration parameter.
+| Type | Fields you will usually set | Details |
+|---|---|---|
+| `kvm` | One of `disks`, `kernel`/`initrd`/`append`, or `cdrom`. Also `cpu`, `machine`, `vga`, `serial-ports`, `virtio-ports`, `state` | [KVM virtual machines](#kvm-virtual-machines) |
+| `kvm` (bare metal) | `baremetal true`, `baremetal-network-driver`, `kernel`, `qemu`, `machine`, `cpu`, `serial-ports`, `backchannel false` | [Bare-metal firmware](#bare-metal-firmware) |
+| `container` | `filesystem` (required), `init`, `preinit`, `hostname`, `fifos`, `volume` | [Containers](#containers) |
+| `android` | `android-avd` (required), `android-sdk`, `android-emulator`, `android-adb`, `android-avd-dir` | [Android virtual machines](#android-virtual-machines) |
 
-<a id="TOC_4."></a>
+The [VM config reference](vm-config-reference.md) lists every field
+with its type and default.
 
-## VM types
+## KVM virtual machines
 
-<a id="TOC_4.1."></a>
+`kvm` VMs are QEMU processes. minimega translates the configuration into a QEMU
+command line, attaches the network taps to Open vSwitch, and manages QEMU
+through its QMP socket.
 
-### KVM Virtual Machines
+minimega requires QEMU 1.6 or newer (`check` verifies the installed version).
+The QEMU binary defaults to `kvm`. To use another binary, set `vm config qemu`,
+for example to `qemu-system-arm` for non-x86 firmware.
 
-minimega supports booting `kvm` type VMs by using QEMU/KVM. When launching
-`kvm` type VMs, minimega will use the configuration provided in the `vm config`
-API to generate command line arguments for QEMU. Additional configuration, such
-as creating network taps and assigning them to openvswitch bridges occurs at
-launch time.
+### Boot media and disks
 
-minimega manages running `kvm` type VMs, including providing an interface to
-the VM's QMP socket. When a VM quits or crashes, minimega will reflect this in
-the `state` column of `vm info`.
+A KVM VM boots from one of:
 
-<a id="TOC_4.1.1."></a>
+| Boot from | Fields |
+|---|---|
+| One or more disks | `vm config disks <path>[,<interface>[,<cache>]] ...` |
+| A kernel and initrd, which take precedence over disks | `vm config kernel`, `vm config initrd`, and kernel parameters in `vm config append` |
+| A CD-ROM image, which becomes the boot device | `vm config cdrom` |
 
-#### KVM-specific configuration parameters
+With snapshot mode on (the default), every disk of a VM gets a qcow2 overlay,
+so any number of VMs can share one image, and a flush discards the writes. With
+`vm config snapshot false`, the VM writes to the image itself, and only one VM
+can use it.
 
-Most `vm config` parameters are common to all VM types, though some are
-specific to `KVM` and `container` instances. See the
-[minimega API](../reference/minimega.md) for documentation on specific
-configuration parameters.
+To build or change images, see [Disk images and the disk API](disk-images.md),
+[Creating VMs from install media](newvm.md), and
+[Windows guests](windows.md).
 
-Configuration parameters specific to `KVM` instances:
+### CPU, machine, and devices
 
-- `vcpus` - Set the number of virtual CPUs to allocate for a VM.
-- `append` - Add an append string to a kernel set with vm kernel.
-- `qemu` - Set the QEMU process to invoke.
-- `qemu-override` - Override parts of the QEMU launch string by supplying a string to match, and a replacement string.
-- `qemu-append` - Add additional arguments to be passed to the QEMU instance.
-- `migrate` - Assign a migration image, generated by a previously saved VM to boot with.
-- `disk` - Attach one or more disks to a vm.
-- `cdrom` - Attach a cdrom to a VM.
-- `cpu` - Set the virtual CPU architecture.
-- `kernel` - Attach a kernel image to a VM.
-- `initrd` - Attach an initrd image to a VM.
-- `baremetal` - Suppress PC-oriented devices and launch a firmware image with QMP, serial, and tap-network lifecycle support.
-- `baremetal-network-driver` - Admit a board-integrated QEMU NIC model for bare-metal network configuration.
-- `serial` - Specify serial ports.
-- `virtio-serial` - Specify virtio-serial ports.
+These fields set the virtual hardware of a KVM VM:
 
-<a id="TOC_4.1.2."></a>
+| Field | Purpose |
+|---|---|
+| `cpu`, `machine` | CPU model (default `host`) and machine type that minimega passes to QEMU. Both accept only values that the configured QEMU binary reports (`qemu -cpu help`, `qemu -M help`), and the prompt tab-completes them. |
+| `sockets`, `cores`, `threads` | Topology of the `vcpus` that you allocate. |
+| `vga` | Display adapter (default `std`). |
+| `usb-use-xhci` | An xHCI USB controller instead of an EHCI one (default `true`). It also decides whether `vm hotplug` can attach USB 3.0 drives. |
+| `serial-ports <n>` | Serial ports, which appear as `/dev/ttyS<n>` in a Linux guest and as Unix sockets `serial<n>` in the instance directory. `vm serial <name>` reads a bounded snapshot from one. |
+| `virtio-ports <n or names>` | Virtio-serial ports, which appear as `/dev/virtio-ports/<name>` in the guest. |
+| `backchannel` | The virtio-serial port of the miniccc backchannel (default `true`). See [Command and Control (cc)](cc.md). |
+| `qemu-append` | Raw arguments to append to the QEMU command line, for anything that the configuration does not cover. |
+| `qemu-override <match> <replacement>` | Rewrites parts of the generated command line before QEMU starts. |
 
-#### Bare-metal firmware
+minimega passes no `-rtc` option to QEMU, so the hardware clock of a guest uses
+the QEMU default. If a guest needs another clock, add an `-rtc` option with
+`vm config qemu-append`.
 
-The `baremetal` configuration supports firmware and RTOS guests whose QEMU
-machine does not provide PC hardware. It removes minimega's implicit VNC,
-VGA, USB, CD-ROM, keyboard, RTC, PCI bridge, and virtio backchannel devices.
-QMP lifecycle control, PID tracking, kernel loading, serial sockets, and tap
-networking remain available.
+### What happens at launch
 
-Bare-metal VMs require `vm config kernel`, must disable `backchannel`, and do
-not support disks, CD-ROMs, migrated state, TPM devices, virtio serial ports,
-or bidirectional copy and paste. Serial ports use the target board's native
-UARTs and are exposed as unix sockets in the VM instance directory. Network
-interfaces use QEMU's board-oriented `-net nic,model=...` form rather than a
-PCI bridge, so the configured driver must be implemented by both the selected
-QEMU machine and the firmware. Set `vm config baremetal-network-driver` when using
-a board-integrated controller because QEMU does not report those controllers
-through its PCI device-discovery interface.
+minimega creates the instance directory, the snapshot overlays, and the network
+taps. Then it starts QEMU and connects to its QMP socket. If the connection
+fails, the VM enters `ERROR` with the output of QEMU in the `error` tag.
+Otherwise, the VM stays in `BUILDING` until you `vm start` it.
 
-For example, an Arm Cortex-M3 firmware built for QEMU's MPS2 AN385 board can
-be configured with:
+### QMP access
 
-```text
+`vm qmp <name> '<json>'` sends any QMP command to a VM's monitor and returns the
+JSON reply. Use it for the rare case where you need something that QEMU offers
+and minimega does not expose:
+
+```minimega
+minimega$ vm qmp web1 '{ "execute": "query-status" }'
+{"return":{"running":true,"singlestep":false,"status":"running"}}
+```
+
+!!! warning
+    The QMP command `block-commit` writes into the backing image and bypasses
+    minimega, so it can corrupt other VMs and snapshots that use the image. To
+    persist the writes of a VM in snapshot mode, use `vm save` or the `disk`
+    API (see [Disk images and the disk API](disk-images.md)).
+
+The [QEMU QMP reference](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html)
+documents the available commands.
+
+### Trusted Platform Module
+
+You can give a KVM VM a virtual TPM through a socket that
+[swtpm](https://github.com/stefanberger/swtpm) provides. Start one swtpm
+instance for each VM, with its own state directory and socket, and point the VM
+at the socket:
+
+```bash
+mkdir -p /var/lib/swtpm/web1
+swtpm socket --tpm2 --tpmstate dir=/var/lib/swtpm/web1 \
+    --ctrl type=unixio,path=/var/lib/swtpm/web1/swtpm-sock
+```
+
+```minimega
+vm config tpm-socket /var/lib/swtpm/web1/swtpm-sock
+vm launch kvm web1
+```
+
+For a TPM 1.2 device, omit `--tpm2`. A software TPM does not give the
+guarantees of a hardware module. The
+[QEMU TPM documentation](https://www.qemu.org/docs/master/specs/tpm.html)
+describes the device in detail.
+
+### Copy and paste
+
+By default, text that you paste into the clipboard of the VNC client is typed
+into the guest as keystrokes, and nothing can be copied out. With
+
+```minimega
+vm config bidirectional-copy-paste true
+```
+
+the clipboard is shared in both directions through a SPICE vdagent channel.
+This needs:
+
+- QEMU 6.1 or newer built with the `qemu-vdagent` character device
+  (`kvm -chardev help` lists `qemu-vdagent`).
+- The SPICE guest agent inside the VM: the `spice-vdagent` package on Linux,
+  or the [Windows vdagent](https://www.spice-space.org/download.html) on
+  Windows.
+
+See also [VNC](vnc.md).
+
+### Bare-metal firmware
+
+`vm config baremetal true` turns a KVM VM into a minimal QEMU machine for
+firmware and RTOS images whose board has no PC hardware. It removes the VNC
+display, VGA, USB, CD-ROM, keyboard, RTC, PCI bridge, and virtio backchannel
+devices that minimega normally adds. QMP lifecycle control, PID tracking, kernel
+loading, serial sockets, and tap networking remain available.
+
+A bare-metal VM must set `vm config kernel` and `vm config backchannel false`,
+and it must request any serial ports explicitly. At launch, minimega rejects a
+configuration that uses disks, a CD-ROM, saved state, a TPM socket,
+virtio-serial ports, or bidirectional copy and paste.
+
+A networked bare-metal VM must name the NIC model of the board with
+`vm config baremetal-network-driver` before the model appears in the netspec.
+Both the selected machine and the firmware must implement that driver.
+
+This example uses an Arm Cortex-M3 image built for the MPS2 AN385 board of QEMU:
+
+```minimega
 vm config qemu /usr/bin/qemu-system-arm
 vm config machine mps2-an385
 vm config cpu cortex-m3
@@ -135,122 +194,45 @@ vm config serial-ports 1
 vm config net 378,52:54:00:12:34:ad,lan9118
 vm launch kvm freertos-mps2
 vm start freertos-mps2
+vm serial freertos-mps2
 ```
 
-The firmware's first UART is then available at `serial0` in the VM instance
-directory. Bare-metal firmware normally has no framebuffer, so VNC is not
-created and the `vnc_port` field is zero. QEMU stdout and stderr diagnostics are
-captured in `qemu.log` in the same instance directory. Firmware console and Arm
-semihosting output remain available through the configured serial socket.
-Firmware that uses Arm semihosting can enable it with:
+The firmware's first UART is `serial0` in the instance directory, and
+`vm serial` reads from it. QEMU's own stdout and stderr go to `qemu.log` in the
+instance directory. Firmware that uses Arm semihosting can enable it with:
 
-```text
+```minimega
 vm config qemu-append -semihosting -semihosting-config enable=on,target=native
 ```
 
-<a id="TOC_4.1.3."></a>
+## Containers
 
-#### Technical details
+`container` VMs are full-system Linux containers that are built into minimega,
+not an external runtime. Each container gets its own PID, network, mount, and
+IPC namespaces, a chroot into a root filesystem, cgroup limits, and a reduced
+set of root capabilities.
 
-minimega uses QEMU version 1.6 or greater. When launching `kvm` type VMs, the
-following occurs, in order:
+A container needs at least a root filesystem (`vm config filesystem`) with the
+usual top-level directories (for example `/dev`, `/proc`, and `/sys`). It also
+needs an executable in the filesystem to run as PID 1 (`vm config init`,
+default `/init`, which can be a shell script).
 
-- A new VM handler is created within minimega, which is populated with a copy of the VM configuration
-- An instance directory for the VM is created (by default /tmp/minimega/N, where N is the VM ID), and the configuration is written to disk
-- If this is a new VM, checks are performed to ensure there are no networking or disk conflicts
-- Any specified network taps are created and attached to openvswitch
-- QEMU arguments are created and patched with any fields specified with `vm config qemu-override`
-- QEMU is started
-- CPU affinity is applied if enabled
-- Handlers are created to watch the state of QEMU and kill QEMU on demand
-- A QMP connection is established, and QMP capabilities are enabled
-- After a successful QMP connection, the VM is put into the BUILDING state, otherwise QEMU is killed and the VM is put in the ERROR state
-- minimega returns control to the user
+The repository ships two ways to build suitable filesystems: busybox-based
+ones from `misc/uminiccc/build.bash` and `misc/uminirouter/build.bash`, and
+vmbetter configurations `misc/vmbetter_configs/miniccc_container.conf` and
+`misc/vmbetter_configs/minirouter_container.conf` (see
+[Building images with vmbetter](vmbetter.md)).
 
-A number of QEMU arguments are hardcoded, such as using the host CPU
-architecture (for kvm support), and enabling memory ballooning. In rare
-circumstances some of these arguments need to by removed or modified. The
-`vm config qemu-override` API provides a mechanism to patch the QEMU argument
-string before launching VMs.
+### Host requirements
 
-<a id="TOC_4.2."></a>
+- A kernel with overlayfs, which minimega uses for snapshot mode. Linux 3.18 or
+  newer has it built in.
+- cgroup v1 or cgroup v2. minimega supports cgroup v1 and cgroup v2, and uses
+  the one that is mounted at the path of the `-cgroup` flag (`/sys/fs/cgroup`
+  by default). For the packaged service, `MM_CGROUP` in
+  `/etc/minimega/minimega.conf` sets the path.
 
-### Containers
-
-minimega supports booting `container` type VMs via a custom container
-implementation. A container requires at minimum a root filesystem (rootfs) and
-an executable to be run at `init` (PID 1) within the rootfs. The `init` program
-can be a shell script. minimega's container implementation supports full-system
-containers only. This means that every container obtains a PID, network, mount,
-and IPC namespace. The rootfs must have certain directories populated in order
-to function correctly. The minimega distribution includes scripts to build
-busybox-based rootfs (see `misc/uminiccc/build.bash` and
-`misc/uminirouter/build.bash`) and vmbetter-based rootfs (see
-`misc/vmbetter_configs/miniccc_container.conf` and
-`misc/vmbetter_configs/minirouter_container.conf`).
-
-<a id="TOC_4.2.1."></a>
-
-#### container-specific configuration parameters
-
-Most `vm config` parameters are common to all VM types, though some are
-specific to `KVM` and `container` instances. See the
-[minimega API](../reference/minimega.md) for documentation on specific
-configuration parameters.
-
-Configuration parameters specific to `container` instances:
-
-- `hostname` - Set a hostname for a container before launching the init program.
-- `init` - Set the init program and args to exec into upon container launch.
-- `preinit` - Run processes with elevated privileges before calling init.
-- `filesystem` - Set the filesystem to use for launching a container.
-- `fifo` - Set the number of named pipes to include in the container for container-host communication.
-
-<a id="TOC_4.2.2."></a>
-
-#### Technical details
-
-minimega uses a custom container implementation to boot `container` type VMs.
-minimega requires that cgroups be enabled (see notes below for special
-constraints), and that the linux host support `overlayfs`. `overlayfs` is
-enabled by default in linux 3.18+.
-
-When launching `container` type VMs, the following occurs, in order:
-
-- A new VM handler is created within minimega, which is populated with a copy of the VM configuration
-- If this is a new container, checks are performed to ensure there are no networking or disk conflicts
-- An instance directory and container configuration are written to disk (by default /tmp/minimega/N, where N is the VM ID)
-- If the VM is in snapshot mode, an `overlayfs` mountpoint is created within the instance directory
-- If this is the first container to be launched, minimega cgroup subtrees will be created for the freezer, memory, devices, and cpu cgroup subsystems (cgroup v1), or one `minimega` cgroup with the `cpu` and `memory` controllers (cgroup v2).
-- pipes are created as stdio for the container, as well as container communication that occurs before the container enters the init process
-- A container shim (a copy of minimega with special arguments) is launched under a new set of namespaces
-- minimega creates `veth` network pairs in the new network namespace of the shim, and connects the host-side device to openvswitch
-- minimega synchronizes with the shim, puts the shim into a paused state (FREEZER in linux cgroup terms), and puts the VM in the building state
-
-When the container shim is launched in a new set of namespaces, the following occurs:
-
-- Logging is enabled on a special pipe cloned into the process. Logging appears on the parent's log infrastructure (see the `log` API)
-- stdio is updated with the pipes provided to the shim
-- Specific launch arguments (memory, instance path, etc.) are parsed from the shim command line
-- The hostname is set
-- The rootfs is setup, including default mountpoints (dev, pts, sysfs, proc)
-- /dev is populated and pseudoterminals are created
-- Various symlinks and file masks are applied to prevent the container from having root access to the host
-- The UUID is applied via a special bind mount in sysfs
-- cgroups are setup within the new mount namespace, applying memory and other provided restrictions
-- The container chroots into the rootfs (or overlayfs mount if snapshot mode is enabled)
-- root capabilities are applied to prevent the container from having root access to the host
-- The shim synchronizes with the parent (see above), and the parent minimega puts the container in the FREEZER state
-- When the container is "thawed", the provided init process is started with exec()
-
-<a id="TOC_4.2.3."></a>
-
-#### Notes
-
-minimega supports cgroup v1 and cgroup v2, and uses the one that is mounted at
-the path of the `-cgroup` flag (`/sys/fs/cgroup` by default).
-
-**cgroup v2**
+#### cgroup v2
 
 Current linux distributions mount cgroup v2 (the unified hierarchy) by
 default. minimega creates a `minimega` cgroup, and one cgroup for each
@@ -283,7 +265,7 @@ delegated that cgroup to minimega, and in the `-cgroup` path otherwise.
   cgroup on the host with `--cgroupns host`. The containers stop with the
   Docker container.
 
-minimega requires:
+On cgroup v2, minimega requires:
 
 - linux 5.2 or newer
 - the `cpu` and `memory` controllers in `cgroup.controllers` of the cgroup that
@@ -305,79 +287,97 @@ of a container is not below the cgroup of minimega, so after a crash the
 containers keep running until the `nuke` command kills them, and minimega does
 not launch a container whose cgroup still has processes.
 
-**cgroup v1**
+#### cgroup v1
 
-Many linux distributions explicitly disable the `memory` cgroup, which is
-required for minimega to boot `container` type VMs. On debian based linux hosts
-(including ubuntu), add
+minimega uses the controllers `freezer`, `memory`, `devices`, and `cpu`, each
+mounted as its own hierarchy under the `-cgroup` path. Many Linux distributions
+disable the `memory` controller. To enable it:
+
+=== "Debian and Ubuntu"
+
+    On Debian and Ubuntu:
+
+    1. Add `cgroup_enable=memory` to `GRUB_CMDLINE_LINUX_DEFAULT` in
+       `/etc/default/grub`.
+    2. Run `update-grub`.
+    3. Reboot.
+
+=== "RHEL, Rocky, Alma and Fedora"
+
+    On RHEL-family systems:
+
+    1. Run `grubby --update-kernel=ALL --args="cgroup_enable=memory"`.
+    2. Reboot.
+
+### Container fields
+
+| Field | Purpose |
+|---|---|
+| `filesystem` | Path to the root filesystem. Required. |
+| `init` | Program and arguments to exec as PID 1, relative to the filesystem root. Default `/init`. |
+| `preinit` | Program run as root *before* isolation is applied (after namespaces and mounts, before cgroups, capabilities, and the chroot). Use it for one-off privileged setup such as enabling IP forwarding. It must exit before the container can start. |
+| `hostname` | Hostname set before `init` runs. Defaults to the VM name. |
+| `fifos` | Number of named pipes shared with the host: `fifo<n>` in the instance directory, `/dev/fifos/fifo<n>` inside. |
+| `volume <target> <source>` | Bind-mount a host directory into the container. Repeat for several volumes. The same target overwrites an earlier one. |
+| `snapshot` | With the default `true`, the filesystem is mounted through an overlay and changes are discarded. With `false`, the container writes to the filesystem directly, and no other container can use it. |
+
+`networks` uses the same netspec as KVM, but minimega ignores the device driver
+field, because containers get `veth` pairs.
+
+### What happens at launch
+
+minimega starts a shim (a copy of itself) in fresh namespaces. The shim sets up
+the container and then waits, frozen through its cgroup, with the VM in
+`BUILDING`. `vm start` thaws the cgroup, and the shim execs `init`. `vm stop`
+freezes the whole container again.
+
+Each container exposes a console on a local TCP port (the `console_port` column
+of `vm info`), which miniweb uses for its browser terminal. A miniccc client
+inside a container talks to minimega over a Unix socket (`cc` in the container's
+root). See [Command and Control (cc)](cc.md).
+
+### Running many containers
+
+Every container is a process tree on the host, so a host reaches its limits on
+open files and processes long before memory runs out. The packaged systemd unit
+(`misc/daemon/minimega.service`) raises both:
 
 ```text
-cgroup_enable=memory
+LimitNOFILE=1024000
+LimitNPROC=4096000
 ```
 
-to the kernel boot parameters (in GRUB or otherwise) to enable the `memory`
-cgroup. To enable this in GRUB on Debian, open /etc/default/grub and edit the
-`GRUB_CMDLINE_LINUX_DEFAULT` line to include the cgroup parameter. Then run
-`update-grub` to update the GRUB config. When you reboot, the cgroup will be
-enabled.
+If you start minimega by hand, raise them in the shell first
+(`ulimit -n 1024000 -u 4096000`). Hosts that run hundreds of containers can also
+need more inotify instances, for example
+`sysctl -w fs.inotify.max_user_instances=8192`.
 
-To better work with systemd-based systems, minimega requires the cgroup hierarchy be mounted as individual mounts (as opposed to one large cgroup mount with all enabled subsystems). If you don't already have a cgroup hierarchy mounted, the following will create a minimal one for minimega:
+## Android virtual machines
 
-```text
-mount -t tmpfs cgroup /sys/fs/cgroup
-mkdir /sys/fs/cgroup/memory
-mkdir /sys/fs/cgroup/freezer
-mkdir /sys/fs/cgroup/devices
-mkdir /sys/fs/cgroup/cpu
-mount -t cgroup cgroup -o memory /sys/fs/cgroup/memory
-mount -t cgroup cgroup -o freezer /sys/fs/cgroup/freezer
-mount -t cgroup cgroup -o devices /sys/fs/cgroup/devices
-mount -t cgroup cgroup -o cpu /sys/fs/cgroup/cpu
-```
+`android` VMs run the official Android emulator under KVM. An Android VM needs
+`vm config android-avd` (an AVD created with `avdmanager` or Android Studio) and
+the `emulator` and `adb` binaries. minimega finds them on the `PATH`, unless
+you set `android-emulator` or `android-adb`.
 
-<a id="TOC_4.3."></a>
+A host can run at most 64 Android VMs at once, and `vm save` does not support
+them. [Android VMs](android.md) describes port assignment, the web console, and
+troubleshooting.
 
-### Android Virtual Machines
+## See also
 
-minimega supports launching `android` type VMs by running the official Android
-Emulator under QEMU/KVM. Android VMs integrate with minimega's networking,
-lifecycle management, and web console infrastructure. miniweb provides a
-browser-based console with live display streaming, input injection, hardware
-buttons, GPS, and screenshot support via the emulator's auto-assigned gRPC port.
-
-For full details, see the [Android VM guide](android.md).
-
-<a id="TOC_4.3.1."></a>
-
-#### Android-specific configuration parameters
-
-Configuration parameters specific to `android` instances:
-
-- `android-sdk` - Set the host-side Android SDK root directory.
-- `android-emulator` - Set the host-side Android emulator binary.
-- `android-adb` - Set the host-side adb binary.
-- `android-avd` - Set the Android Virtual Device (AVD) name to boot.
-- `android-avd-dir` - Set the host-side directory containing AVD data.
-- `android-no-window` - Launch without a local emulator window.
-- `android-console-base-port` - Set the preferred starting console port (even port in 5554–5680 range).
-- `android-extra-args` - Additional raw emulator command-line arguments.
-- `android-writable-system` - Enable writable system partition.
-- `android-grpc-base-port` - Set the preferred starting gRPC port (8554–8617 range); auto-assigned if 0.
-
-<a id="TOC_4.3.2."></a>
-
-#### Technical details
-
-When launching `android` type VMs, the following occurs, in order:
-
-- A new VM handler is created within minimega, populated with a copy of the VM configuration
-- An instance directory is created and the configuration is written to disk
-- Checks are performed to ensure there are no networking conflicts
-- An available console/ADB port pair is reserved from the range 5554–5681
-- An available gRPC port is reserved from the range 8554–8617
-- Network taps are created and attached to openvswitch
-- The Android Emulator arguments are constructed, including any QEMU passthrough flags and the `-grpc` flag
-- QEMU arguments from `vm config` are filtered to remove parameters the Android Emulator manages internally (VNC, VGA)
-- The Android Emulator process is started with the appropriate SDK environment
-- A QMP connection is established for lifecycle management
-- Handlers are created to watch the emulator state and handle shutdown
+- [VM lifecycle](vm-lifecycle.md)
+- [VM config reference](vm-config-reference.md)
+- [Android VMs](android.md)
+- [Disk images and the disk API](disk-images.md)
+- [Creating VMs from install media](newvm.md)
+- [Building images with vmbetter](vmbetter.md)
+- [Windows guests](windows.md)
+- [Saving and restoring experiments](save-restore.md)
+- References:
+    - [`vm launch`](../reference/minimega.md#vm-launch)
+    - [`vm qmp`](../reference/minimega.md#vm-qmp)
+    - [`vm serial`](../reference/minimega.md#vm-serial)
+    - [`vm config baremetal`](../reference/minimega.md#vm-config-baremetal)
+    - [`vm config tpm-socket`](../reference/minimega.md#vm-config-tpm-socket)
+    - [`vm config bidirectional-copy-paste`](../reference/minimega.md#vm-config-bidirectional-copy-paste)
+    - [`vm config filesystem`](../reference/minimega.md#vm-config-filesystem)
