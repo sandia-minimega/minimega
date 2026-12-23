@@ -119,7 +119,7 @@ type Namespace struct {
 
 	affinityEnabled bool
 	affinityFilter  []string
-	affinityMu      sync.Mutex // protects affinityCPUSets
+	affinityMu      sync.Mutex // protects the affinity fields
 	affinityCPUSets map[string][]int
 }
 
@@ -1144,7 +1144,7 @@ func (ns *Namespace) Start(target string) error {
 		switch vm.GetState() {
 		case VM_BUILDING:
 			// first launch, set affinity
-			if ns.affinityEnabled {
+			if ns.affinityOn() {
 				if err := ns.addAffinity(vm); err != nil {
 					return true, err
 				}
