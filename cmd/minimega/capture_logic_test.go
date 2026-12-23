@@ -5,7 +5,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"testing"
 
@@ -23,6 +25,18 @@ func capTNamespace(t *testing.T, name string) *Namespace {
 	t.Cleanup(ns.captures.counter.Stop)
 
 	return ns
+}
+
+// capTNewOVS is vmTNewOVS with a base folder of the test: a missing base folder
+// ends the process.
+func capTNewOVS(t *testing.T) *vmTOVS {
+	t.Helper()
+
+	old := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = old })
+
+	return vmTNewOVS(t)
 }
 
 // Bug: the commands of a namespace used its list of captures with no lock.
@@ -142,4 +156,34 @@ func TestCaptureConfigConcurrent(t *testing.T) {
 			check("a namespace capture", o.snaplen)
 		},
 	)
+}
+
+// Bug: a second netflow capture to the same socket replaced the writer of the
+// first one, and the stop of both then failed.
+func TestNetflowSocketTwice(t *testing.T) {
+	o := capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-socket-twice")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	cmd := "capture netflow bridge lo tcp " + ln.Addr().String()
+	runCmdOK(t, ns, cmd)
+	want := fmt.Sprintf("netflow writer tcp:%v already exists", ln.Addr())
+	if got := runCmd(t, ns, cmd)[0].Error; got != want {
+		t.Errorf("second start: %q, want %q", got, want)
+	}
+	if rows := runCmdOK(t, ns, "capture")[0].Tabular; len(rows) != 1 {
+		t.Errorf("captures %q, want one", rows)
+	}
+
+	if got := runCmd(t, ns, "capture netflow delete bridge lo")[0].Error; got != "" {
+		t.Errorf("delete: %v", got)
+	}
+	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		t.Errorf("GetNetflow after the delete = %v, want %v", err, bridge.ErrNoNetflow)
+	}
 }

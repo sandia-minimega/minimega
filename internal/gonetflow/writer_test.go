@@ -143,7 +143,9 @@ func TestRemovedWriterEnds(t *testing.T) {
 	}
 	conn, other := net.Pipe()
 	defer other.Close()
-	nf.startWriter("socket", conn, RAW, false)
+	if err := nf.startWriter("socket", conn, RAW, false); err != nil {
+		t.Fatal(err)
+	}
 
 	// more than a FIFO holds
 	big := &Packet{Raw: make([]byte, 1<<20)}
@@ -167,5 +169,34 @@ func TestRemovedWriterEnds(t *testing.T) {
 		if !errors.Is(w.err, os.ErrDeadlineExceeded) {
 			t.Errorf("the writer of %v ended with %v, want a timeout", tc.name, w.err)
 		}
+	}
+}
+
+// Bug: a second writer to the same socket replaced the first one, whose
+// goroutine and connection never ended.
+func TestSocketWriterTwice(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nf := newTestNetflow(t)
+	if err := nf.NewSocketWriter("tcp", ln.Addr().String(), RAW); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("netflow writer tcp:%v already exists", ln.Addr())
+	if err := nf.NewSocketWriter("tcp", ln.Addr().String(), RAW); err == nil || err.Error() != want {
+		t.Errorf("second writer: %v, want %v", err, want)
+	}
+
+	// two starts at the same time: the later one closes its connection
+	conn, other := net.Pipe()
+	defer other.Close()
+	if err := nf.startWriter("tcp:"+ln.Addr().String(), conn, RAW, false); err == nil || err.Error() != want {
+		t.Errorf("second startWriter: %v, want %v", err, want)
+	}
+	if _, err := conn.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("write to the connection of the second writer = %v, want %v", err, io.ErrClosedPipe)
 	}
 }

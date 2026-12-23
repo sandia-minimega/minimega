@@ -193,8 +193,9 @@ func (nf *Netflow) GetStats() string {
 
 func (nf *Netflow) NewSocketWriter(network string, server string, mode Mode) error {
 	log.Debugln("NewSocketWriter")
-	if nf.hasWriter(server) {
-		return fmt.Errorf("netflow writer %v already exists", server)
+	name := fmt.Sprintf("%v:%v", network, server)
+	if nf.hasWriter(name) {
+		return writerExists(name)
 	}
 
 	conn, err := net.Dial(network, server)
@@ -202,14 +203,13 @@ func (nf *Netflow) NewSocketWriter(network string, server string, mode Mode) err
 		return err
 	}
 
-	nf.startWriter(fmt.Sprintf("%v:%v", network, server), conn, mode, false)
-	return nil
+	return nf.startWriter(name, conn, mode, false)
 }
 
 func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) error {
 	log.Debugln("NewFileWriter")
 	if nf.hasWriter(filename) {
-		return fmt.Errorf("netflow writer %v already exists", filename)
+		return writerExists(filename)
 	}
 
 	f, err := os.Create(filename)
@@ -217,16 +217,25 @@ func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) erro
 		return err
 	}
 
-	nf.startWriter(filename, f, mode, compress)
-	return nil
+	return nf.startWriter(filename, f, mode, compress)
 }
 
-// startWriter registers a writer to out and starts it.
-func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool) {
+func writerExists(name string) error {
+	return fmt.Errorf("netflow writer %v already exists", name)
+}
+
+// startWriter registers a writer to out and starts it. It closes out when name
+// has a writer.
+func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool) error {
 	w := &writer{c: make(chan *Packet, BUFFER_DEPTH), out: out, done: make(chan struct{})}
-	nf.registerWriter(name, w)
+	if !nf.registerWriter(name, w) {
+		out.Close()
+		return writerExists(name)
+	}
 
 	go w.run(name, mode, compress)
+
+	return nil
 }
 
 // run writes the packets of the queue until the queue is closed, then closes
@@ -314,11 +323,16 @@ func (nf *Netflow) unregisterWriter(path string) {
 	delete(nf.writers, path)
 }
 
-func (nf *Netflow) registerWriter(path string, w *writer) {
+// registerWriter adds w, and reports false when path has a writer.
+func (nf *Netflow) registerWriter(path string, w *writer) bool {
 	log.Debug("registerWriter %v", path)
 	nf.mu.Lock()
 	defer nf.mu.Unlock()
+	if _, ok := nf.writers[path]; ok {
+		return false
+	}
 	nf.writers[path] = w
+	return true
 }
 
 func (nf *Netflow) reader() {
