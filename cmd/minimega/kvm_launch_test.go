@@ -110,6 +110,48 @@ func TestKVMLaunchNoQMP(t *testing.T) {
 	}
 }
 
+// Bug: a launch that copy and paste refused left the VM in the state BUILDING
+// with no QEMU, and then vm kill waited for ever.
+func TestKVMLaunchCopyPasteUnsupported(t *testing.T) {
+	for _, tt := range []struct{ name, kvm, want string }{
+		{"no version", "exit 1", "check qemu version failed"},
+		{"old", `echo "QEMU emulator version 2.0.0"`, "qemu version does not meet minimum"},
+		{"no vdagent", `case "$1" in -chardev) echo pipe ;; *) echo "QEMU emulator version 99.0.0" ;; esac`,
+			"qemu does not have required chardev: qemu-vdagent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm := kvmTNew(t, "exit 1", func(c *VMConfig) { c.BidirectionalCopyPaste = true })
+			nsTTool(t, "kvm", tt.kvm)
+
+			err := vm.Launch()
+			if err == nil || !strings.HasPrefix(err.Error(), "bidirectional-copy-paste not supported. Please disable: "+tt.want) {
+				t.Fatalf("launch error %v, want %q", err, tt.want)
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				vm.Kill()
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Errorf("vm kill does not return, state %v", vm.GetState())
+				// end the goroutine of the kill
+				vm.lock.Lock()
+				vm.State = VM_QUIT
+				vm.cond.Signal()
+				vm.lock.Unlock()
+				<-done
+				return
+			}
+			if s := vm.GetState(); s != VM_ERROR || vm.Tag("error") != err.Error() {
+				t.Errorf("state %v with the tag %q, want %v with the error", s, vm.Tag("error"), VM_ERROR)
+			}
+		})
+	}
+}
+
 // kvmTServeQMP serves QMP on the socket at path until the test ends. A handler
 // that returns a []interface{} sends each entry, so it can add events.
 func kvmTServeQMP(t *testing.T, path string, handler func(map[string]interface{}) interface{}) *qmpRecorder {

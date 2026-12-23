@@ -1020,10 +1020,10 @@ func (vm *KvmVM) launch() error {
 	// if using bidirectionalCopyPaste, error out if dependencies aren't met
 	if vmConfig.BidirectionalCopyPaste {
 		if err := checkVersion("qemu", MIN_QEMU_COPY_PASTE, qemuVersion); err != nil {
-			return fmt.Errorf("bidirectional-copy-paste not supported. Please disable: %v", err)
+			return vm.setErrorf("bidirectional-copy-paste not supported. Please disable: %v", err)
 		}
 		if err := checkQemuChardev("qemu-vdagent"); err != nil {
-			return fmt.Errorf("bidirectional-copy-paste not supported. Please disable: %v", err)
+			return vm.setErrorf("bidirectional-copy-paste not supported. Please disable: %v", err)
 		}
 	}
 
