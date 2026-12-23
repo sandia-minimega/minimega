@@ -1058,6 +1058,8 @@ func (vm *KvmVM) launch() error {
 		Args:   append([]string{qemu}, args...),
 		Stdout: stdout,
 		Stderr: stderr,
+		// a child of a QEMU wrapper can keep the output open after a kill
+		WaitDelay: time.Second,
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -1073,14 +1075,11 @@ func (vm *KvmVM) launch() error {
 	vm.Pid = cmd.Process.Pid
 	log.Debug("vm %v has pid %v", vm.ID, vm.Pid)
 
-	// Channel to signal when the process has exited
-	var waitChan = make(chan bool)
-
-	vm.waitForExit(cmd.Process, waitChan)
-
 	if err := vm.connectQMP(); err != nil {
-		// Failed to connect to qmp so clean up the process
+		// Failed to connect to qmp so clean up the process. Wait also ends the
+		// copy of the output to sErr.
 		cmd.Process.Kill()
+		cmd.Wait()
 		// Qemu stderr likely contains reason
 		return vm.setErrorf("unable to connect to qmp socket: %v. qemu output: %v", err, sErr.String())
 	}
@@ -1090,10 +1089,15 @@ func (vm *KvmVM) launch() error {
 	if err := vm.connectVNC(); err != nil {
 		// Failed to connect to vnc so clean up the process
 		cmd.Process.Kill()
+		cmd.Wait()
 
 		return vm.setErrorf("unable to connect to vnc shim: %v", err)
 	}
 
+	// Channel to signal when the process has exited
+	var waitChan = make(chan bool)
+
+	vm.waitForExit(cmd.Process, waitChan)
 	vm.waitToKill(cmd.Process, waitChan)
 
 	return nil
