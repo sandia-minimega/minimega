@@ -1028,11 +1028,25 @@ func TestScheduleColocateLaunched(t *testing.T) {
 
 	runCmdOK(t, ns, "ns schedule dry-run")
 
-	if got := ns.assignment[hostname]; len(got) != 1 || got[0].Schedule != hostname {
-		t.Errorf("assignment = %v, want a with the schedule %v", ns.assignment, hostname)
+	assigned := ns.assignment[hostname]
+	if len(assigned) != 1 {
+		t.Fatalf("assignment = %v, want a on %v", ns.assignment, hostname)
 	}
-	if got := ns.queued()[0].Schedule; got != "" {
-		t.Errorf("schedule of the queued VM = %q, want none", got)
+	a := assigned[0]
+	if a.Schedule != hostname || a.Colocate != "" {
+		t.Errorf("assignment has the schedule %q and the colocate %q, want only the schedule %q", a.Schedule, a.Colocate, hostname)
+	}
+	if q := ns.queued()[0]; q.Schedule != "" || q.Colocate != "ct" {
+		t.Errorf("queued VM has the schedule %q and the colocate %q, want only the colocate ct", q.Schedule, q.Colocate)
+	}
+
+	// "ns save" writes the configuration of the VM to its script
+	var b strings.Builder
+	if err := a.BaseConfig.WriteConfig(&b); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(b.String()), "\n") {
+		runCmdOK(t, ns, line)
 	}
 }
 

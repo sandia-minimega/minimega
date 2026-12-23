@@ -623,7 +623,8 @@ func (n *Namespace) assign(queue []*QueuedVMs) (map[string][]*QueuedVMs, error) 
 	for _, vm := range globalVMs(n) {
 		for _, q := range queued {
 			if q.Colocate == vm.GetName() {
-				q.Schedule = vm.GetHost()
+				// a VM configuration cannot have both
+				q.Schedule, q.Colocate = vm.GetHost(), ""
 			}
 		}
 	}
