@@ -628,11 +628,12 @@ func cliVMApply(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	case c.BoolArgs["kill"]:
 		return ns.VMs.Kill(c.StringArgs["vm"])
 	case c.BoolArgs["flush"]:
-		if len(c.StringArgs["vm"]) == 0 {
+		target, ok := c.StringArgs["vm"]
+		if !ok {
 			return ns.VMs.FlushAll(ns.ccServer)
-		} else {
-			return ns.VMs.Flush(c.StringArgs["vm"], ns.ccServer)
 		}
+
+		return ns.VMs.Flush(target, ns.ccServer)
 	}
 
 	return unreachable()

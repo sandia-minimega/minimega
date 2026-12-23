@@ -583,6 +583,9 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 	if err != nil {
 		return []error{err}
 	}
+	if len(vals) == 0 {
+		return []error{vmNotFound(target)}
+	}
 	for _, v := range vals {
 		id, err := strconv.Atoi(v)
 		if err == nil {

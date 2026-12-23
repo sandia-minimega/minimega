@@ -124,6 +124,14 @@ func TestVMCommandTargets(t *testing.T) {
 		{"vm flush all", "", []string{"flush error", "flush quit"}, []int{1, 2, 3}},
 		{"vm flush running", "VM state error: running", nil, all},
 		{"vm flush [4-5]", "", []string{"flush error", "flush quit"}, []int{1, 2, 3}},
+		{`vm start ""`, "vm not found: ", nil, all},
+		{`vm stop ""`, "vm not found: ", nil, all},
+		{`vm kill ""`, "vm not found: ", nil, all},
+		{`vm flush ""`, "vm not found: ", nil, all},
+		{`vm tag "" a b`, "vm not found: ", nil, all},
+		{`clear vm tag ""`, "vm not found: ", nil, all},
+		{`clear vm net bond ""`, "vm not found: ", nil, all},
+		{`vm cdrom eject ""`, "vm not found: ", nil, all},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			ns, rec := vmcTStates(t)

@@ -786,6 +786,10 @@ func (n *Namespace) Reschedule(target, dst string) error {
 		return err
 	}
 
+	if len(vals) == 0 {
+		return vmNotFound(target)
+	}
+
 	// find all the VMs before the first move
 	names := map[string]bool{}
 	for _, qs := range n.assignment {

@@ -337,6 +337,7 @@ func TestScheduleCommand(t *testing.T) {
 	fails("ns schedule mv nosuch "+hostname, "reassign nosuch: vm not found")
 	fails("ns schedule mv vm-1 nosuch", "new dst host is not in namespace")
 	fails("ns schedule mv v[ "+hostname, "unterminated '['")
+	fails(`ns schedule mv "" `+hostname, "vm not found: ")
 	if diff := cmp.Diff(want, runCmdOK(t, ns, "ns schedule dump")[0].Tabular); diff != "" {
 		t.Errorf("schedule after the errors (-want +got):\n%s", diff)
 	}
