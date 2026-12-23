@@ -52,6 +52,9 @@ type QueuedVMs struct {
 	colocatedCount int
 }
 
+// getFile fetches one file for GetFiles. Tests replace it.
+var getFile = iomHelper
+
 // GetFiles looks through the VMConfig for files in the IOMESHAGE directory and
 // fetches them if they do not already exist. Currently, we enumerate all the
 // fields that take a file. If updatee is provided, it will periodically be sent
@@ -70,7 +73,7 @@ func (q QueuedVMs) GetFiles(updatee string) error {
 
 	for _, f := range files {
 		if strings.HasPrefix(f, *f_iomBase) {
-			if _, err := iomHelper(f, updatee); err != nil {
+			if _, err := getFile(f, updatee); err != nil {
 				return err
 			}
 		}
@@ -657,23 +660,27 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 func meshageVMLauncher() {
 	for m := range meshageVMLaunchChan {
 		go func(m *meshage.Message) {
-			cmd := m.Body.(meshageVMLaunch)
+			msg := meshageVMReply(m)
 
-			ns := GetOrCreateNamespace(cmd.Namespace)
-
-			errs := []string{}
-			for _, err := range ns.Launch(cmd.From, cmd.QueuedVMs) {
-				errs = append(errs, err.Error())
-			}
-
-			to := []string{m.Source}
-			msg := meshageVMResponse{Errors: errs, TID: cmd.TID}
-
-			if _, err := meshageNode.Set(to, msg); err != nil {
+			if _, err := meshageNode.Set([]string{m.Source}, msg); err != nil {
 				log.Errorln(err)
 			}
 		}(m)
 	}
+}
+
+// meshageVMReply launches the VMs of m and returns the reply for its sender.
+func meshageVMReply(m *meshage.Message) meshageVMResponse {
+	cmd := m.Body.(meshageVMLaunch)
+
+	ns := GetOrCreateNamespace(cmd.Namespace)
+
+	errs := []string{}
+	for _, err := range ns.Launch(cmd.From, cmd.QueuedVMs) {
+		errs = append(errs, err.Error())
+	}
+
+	return meshageVMResponse{Errors: errs, TID: cmd.TID}
 }
 
 // globalVMs gets the VMs from all hosts in the mesh, filtered to the current
