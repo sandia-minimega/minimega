@@ -36,6 +36,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
@@ -1164,6 +1165,15 @@ func (vm *ContainerVM) launchCleanup(nics []NetConfig) {
 	}
 
 	for _, net := range nics {
+		// a disconnected tap is on no bridge
+		if net.VLAN == DisconnectedVLAN {
+			if err := bridge.DestroyTap(net.Tap); err != nil {
+				// the kernel also removes it, with the network namespace
+				log.Debug("disconnected tap: %v", err)
+			}
+			continue
+		}
+
 		br, err := getBridge(net.Bridge)
 		if err != nil {
 			log.Error("get bridge: %v", err)
@@ -1228,6 +1238,9 @@ func (vm *ContainerVM) Disconnect(cc *ron.Server) error {
 // from the first, got a tap it created, so that a failed launch destroys only
 // those and not a tap that already held a requested name.
 func (vm *ContainerVM) launchNetwork() (int, error) {
+	// the taps of the last launch can be on a bridge that no interface uses now
+	reapTaps()
+
 	// create and add taps if we are associated with any networks
 	// expose the network namespace to iptool
 	if err := vm.symlinkNetns(); err != nil {
@@ -1245,11 +1258,27 @@ func (vm *ContainerVM) launchNetwork() (int, error) {
 			return i, fmt.Errorf("get bridge: %v", err)
 		}
 
-		tap, err := br.CreateContainerTap(nic.Tap, vm.netns, nic.MAC, nic.VLAN, i)
+		disconnected := nic.VLAN == DisconnectedVLAN
+		vlan := nic.VLAN
+		if disconnected {
+			vlan = 0
+		}
+
+		tap, err := br.CreateContainerTap(nic.Tap, vm.netns, nic.MAC, vlan, i)
 		if err != nil {
 			return i, fmt.Errorf("create tap: %v", err)
 		}
 		nic.Tap = tap
+
+		if disconnected {
+			// the container has the interface, and vm net connect can use it
+			if err := br.RemoveTap(tap); err != nil {
+				// launchCleanup does not look for this tap on a bridge
+				br.DestroyTap(tap)
+				return i, fmt.Errorf("disconnect tap: %v", err)
+			}
+			continue
+		}
 
 		br.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
 

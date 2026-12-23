@@ -220,3 +220,63 @@ func TestContainerBondRelaunch(t *testing.T) {
 	check("second start")
 	ctrTKill(t, vm)
 }
+
+// Bug: a container with a disconnected interface did not start again, also when
+// the bridge still had the taps of the last launch.
+func TestContainerStartDisconnected(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	lan := NetConfig{Alias: "lan1", VLAN: 101}
+	// QinQ needs a port, which the disconnected interface does not have
+	ns := ctrTNet(t, vm, logs, "mmctr_br", NetConfig{Alias: "lan1", VLAN: 101, QinQ: true}, lan)
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	ctrTKill(t, vm)
+
+	runCmdOK(t, ns, "vm net disconnect ct0 0")
+	// the interface has no bridge, so its tap starts on the default one
+	ctrTDestroyBridge(t, logs, DefaultBridge)
+	if err := vm.Start(); err != nil {
+		t.Fatalf("start with a disconnected interface: %v", err)
+	}
+	defer ctrTKill(t, vm)
+
+	for bridge, want := range map[string]string{DefaultBridge: "", "mmctr_br": "mmctr1"} {
+		if got := ctrTOVS(t, "list-ports", bridge); got != want {
+			t.Errorf("ports of %v: %q, want %q", bridge, got, want)
+		}
+	}
+
+	// the container has the interface, so a connect gives it its VLAN
+	runCmdOK(t, ns, "vm net connect ct0 0 lan2 mmctr_br")
+	if got := ctrTOVS(t, "get", "Port", "mmctr0", "tag"); got != "102" {
+		t.Errorf("VLAN of the tap after connect: %v, want 102", got)
+	}
+}
+
+// Bug: the exit of a container left the device of a disconnected interface to
+// the kernel, and a start before the kernel removed it failed.
+func TestContainerRestartDisconnected(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	ns := ctrTNet(t, vm, logs, "mmctr_br", NetConfig{Alias: "lan1", VLAN: 101})
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	runCmdOK(t, ns, "vm net disconnect ct0 0")
+
+	// the kernel keeps the device while this file is open
+	netns, err := os.Open(fmt.Sprintf("/proc/%d/ns/net", vm.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer netns.Close()
+	ctrTKill(t, vm)
+
+	ctrTDestroyBridge(t, logs, DefaultBridge)
+	if err := vm.Start(); err != nil {
+		t.Fatalf("start after the kill: %v", err)
+	}
+	ctrTKill(t, vm)
+}
