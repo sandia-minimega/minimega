@@ -18,7 +18,34 @@ func (b *Bridge) CreateMirror(src, dst, namespace string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	return b.createMirror(src, dst, MirrorTags{Namespace: namespace, Kind: MirrorKindTap})
+	if err := b.createMirror(src, dst, MirrorTags{Namespace: namespace, Kind: MirrorKindTap}); err != nil {
+		return err
+	}
+
+	b.setMirrorSrc(dst, src)
+
+	return nil
+}
+
+// setMirrorSrc records the source of the tap mirror to dst. Assumes bridgeLock
+// is held.
+func (b *Bridge) setMirrorSrc(dst, src string) {
+	if b.mirrorSrc == nil {
+		b.mirrorSrc = map[string]string{}
+	}
+	b.mirrorSrc[dst] = src
+}
+
+// dropTapMirrors removes the tap mirrors from and to tap, which left the
+// bridge: they get no frames any more. reapTaps tries a mirror again that Open
+// vSwitch does not remove. Assumes bridgeLock is held.
+func (b *Bridge) dropTapMirrors(tap string) {
+	for dst, src := range b.mirrorSrc {
+		if b.mirrors[dst] && (src == tap || dst == tap) {
+			log.Warn("tap %v left bridge %v, removing its mirror to %v", tap, b.Name, dst)
+			b.dropMirror(dst)
+		}
+	}
 }
 
 func (b *Bridge) createMirror(src, dst string, tags MirrorTags) error {
@@ -81,6 +108,7 @@ func (b *Bridge) destroyMirror(tap string) error {
 
 	b.forgetEdgeMirror(tap)
 	delete(b.mirrors, tap)
+	delete(b.mirrorSrc, tap)
 	delete(b.leftMirrors, tap)
 	return nil
 }

@@ -96,6 +96,9 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 	// can't avoid looping over interfaces twice...
 	// at least it won't ever be a big slice
 	for iface := range interfaces {
+		// a mirror does not follow its tap into the bond
+		b.dropTapMirrors(iface)
+
 		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = name
 			b.taps[iface] = tap

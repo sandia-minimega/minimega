@@ -298,7 +298,8 @@ func (b *Bridge) destroyTap(t string) error {
 }
 
 // RemoveTap removes a tap from the bridge but doesn't remove the underlying
-// device so that it may be added to another bridge. See `Bridge.AddTap`.
+// device so that it may be added to another bridge. See `Bridge.AddTap`. The
+// tap mirrors from and to the tap go away.
 func (b *Bridge) RemoveTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -342,6 +343,7 @@ func (b *Bridge) RemoveTap(tap string) error {
 	}
 
 	delete(b.taps, tap)
+	b.dropTapMirrors(tap)
 
 	return nil
 }

@@ -403,3 +403,20 @@ func TestTapDHCP(t *testing.T) {
 		}
 	})
 }
+
+// Bug: the mirror of a tap that moved stayed, got no frames, and blocked the
+// same mirror after the move.
+func TestNetConnectDropsMirror(t *testing.T) {
+	const mirror = "tap mirror vm0 0 vm0 1"
+
+	o, ns := netTBridge(t, 2)
+	runCmdOK(t, ns, mirror)
+	for _, cmd := range []string{"vm net connect vm0 1 lan2", "vm net connect vm0 0 lan2"} {
+		o.calls(t)
+		runCmdOK(t, ns, cmd)
+		if got := o.calls(t); !strings.Contains(got, "get mirror mirror-vmt1 -- remove bridge lo mirrors") {
+			t.Errorf("%q does not remove the mirror: %q", cmd, got)
+		}
+		runCmdOK(t, ns, mirror)
+	}
+}
