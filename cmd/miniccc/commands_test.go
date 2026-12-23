@@ -171,7 +171,7 @@ func TestRunCommandTimeoutNotReached(t *testing.T) {
 	if stdout != "hi\n" || stderr != "" || code != 0 {
 		t.Errorf("got %q %q %v", stdout, stderr, code)
 	}
-	if n := len(client.Processes); n != 0 {
+	if n := processCount(); n != 0 {
 		t.Errorf("%v processes left in the table", n)
 	}
 }
@@ -189,16 +189,20 @@ func TestRunCommandBackgroundTimeout(t *testing.T) {
 	waitForNoProcesses(t)
 }
 
+// processCount returns the size of the process table. It takes the client lock,
+// because a background command of an earlier test can still end.
+func processCount() int {
+	client.Lock()
+	defer client.Unlock()
+	return len(client.Processes)
+}
+
 // waitForNoProcesses waits until the process table is empty, which is also
 // when a background command no longer uses the client.
 func waitForNoProcesses(t *testing.T) {
 	t.Helper()
 
-	waitFor(t, "process table to be empty", func() bool {
-		client.Lock()
-		defer client.Unlock()
-		return len(client.Processes) == 0
-	})
+	waitFor(t, "process table to be empty", func() bool { return processCount() == 0 })
 }
 
 func waitFor(t *testing.T, what string, ok func() bool) {
@@ -244,7 +248,7 @@ func TestKillForegroundCommand(t *testing.T) {
 		t.Fatal("command still running after kill")
 	}
 
-	if n := len(client.Processes); n != 0 {
+	if n := processCount(); n != 0 {
 		t.Errorf("%v processes left in the table", n)
 	}
 }
@@ -635,7 +639,7 @@ func TestRunCommandStartFailure(t *testing.T) {
 			if !strings.Contains(stderr, "exec format error") {
 				t.Errorf("stderr = %q", stderr)
 			}
-			if n := len(client.Processes); n != 0 {
+			if n := processCount(); n != 0 {
 				t.Errorf("%v processes in the table", n)
 			}
 		})
