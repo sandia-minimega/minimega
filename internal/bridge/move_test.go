@@ -331,6 +331,21 @@ func TestRestoreQos(t *testing.T) {
 	}
 }
 
+// RemoveKeptQos drops only the QoS of its tap.
+func TestRemoveKeptQos(t *testing.T) {
+	keepQos(t, "vm")
+	keptQos["other"] = &qos{Loss: "5"}
+
+	for _, want := range []bool{true, false} {
+		if got := bridgesWith().RemoveKeptQos("vm"); got != want {
+			t.Errorf("RemoveKeptQos = %v, want %v", got, want)
+		}
+	}
+	if keptQos["vm"] != nil || keptQos["other"] == nil {
+		t.Errorf("kept QoS %v, want only the QoS of other", keptQos)
+	}
+}
+
 // A new device must not get the QoS of an old one with its name.
 func TestKeptQosForgotten(t *testing.T) {
 	const name = "mmtkept"
@@ -423,8 +438,15 @@ func TestOVSMoveTap(t *testing.T) {
 		t.Error(err)
 	}
 	wantQdisc("move")
-	if got, err := ListMirrors(name); err != nil || len(got) != 0 {
-		t.Errorf("ListMirrors after the move = %+v, %v, want none", got, err)
+	noMirror := func(step string) {
+		t.Helper()
+		if got, err := ListMirrors(name); err != nil || len(got) != 0 {
+			t.Errorf("ListMirrors after the %v = %+v, %v, want none", step, got, err)
+		}
+	}
+	noMirror("move")
+	if err := br.CreateMirror(tap, taps[1], "exp"); err != nil {
+		t.Fatal(err)
 	}
 
 	// a bond and its delete add the ports of its taps again
@@ -433,10 +455,17 @@ func TestOVSMoveTap(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantQdisc("bond")
+	noMirror("bond")
+	if err := br.CreateMirror(tap, taps[1], "exp"); err == nil {
+		t.Error("CreateMirror from a tap in a bond = nil, want an error")
+	}
 	if err := br.DeleteBond(bond); err != nil {
 		t.Fatal(err)
 	}
 	wantQdisc("delete of the bond")
+	if err := br.CreateMirror(tap, taps[1], "exp"); err != nil {
+		t.Errorf("CreateMirror after the delete of the bond: %v", err)
+	}
 }
 
 // Bug: a bond and its delete dropped the queue disciplines of the taps, while
@@ -485,7 +514,6 @@ func TestBondKeepsQos(t *testing.T) {
 			if got := lines("unable to restore the qos of tap t0: refused"); len(got) != errs {
 				t.Errorf("%v, tc refuses %v: errors in the log %q, want %d", step.name, refuse, got, errs)
 			}
-			log.DelLogger(t.Name())
 		}
 	}
 }

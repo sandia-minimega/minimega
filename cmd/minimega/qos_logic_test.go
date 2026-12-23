@@ -7,6 +7,9 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // Bug: an interface that moved to another VLAN lost its QoS, while its device
@@ -65,4 +68,77 @@ if [ -s `+o.bad+` ] && echo "tc $*" | grep -qf `+o.bad+`; then echo refused; exi
 		t.Errorf("interface on VLAN %v of the bridge %q after a refused tc, want 102 of lo", nic.VLAN, nic.Bridge)
 	}
 	clear("refused tc")
+}
+
+// Bug: "clear qos" of a disconnected interface failed and kept the QoS that the
+// next connect restores.
+func TestClearQosDisconnected(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+	for _, i := range []string{"0", "1"} {
+		runCmdOK(t, ns, "qos add vm0 "+i+" rate 1 mbit")
+		runCmdOK(t, ns, "vm net disconnect vm0 "+i)
+	}
+	o.calls(t)
+
+	if got := runCmd(t, ns, "clear qos vm0 1")[0].Error; got != "" {
+		t.Errorf("clear qos: error %q, want none", got)
+	}
+	if got := o.calls(t); got != "" {
+		t.Errorf("commands of clear qos %q, want none", got)
+	}
+	// nothing is left to clear
+	runCmdErr(t, ns, "clear qos vm0 1")
+
+	for _, i := range []string{"0", "1"} {
+		runCmdOK(t, ns, "vm net connect vm0 "+i+" lan1 lo")
+	}
+	if got, err := vm.Info("qos"); got != "[0: rate 1mbit]" || err != nil {
+		t.Errorf("qos column after the connect %q, error %v, want only the QoS of interface 0", got, err)
+	}
+}
+
+func TestParseQos(t *testing.T) {
+	for args, want := range map[string]bridge.QosOption{
+		"rate 1 kbit":  {Type: bridge.Rate, Value: "1kbit"},
+		"rate 20 mbit": {Type: bridge.Rate, Value: "20mbit"},
+		"rate 3 gbit":  {Type: bridge.Rate, Value: "3gbit"},
+		"loss 0":       {Type: bridge.Loss, Value: "0"},
+		"loss 99.9":    {Type: bridge.Loss, Value: "99.9"},
+		"delay 7":      {Type: bridge.Delay, Value: "7ms"},
+		"delay 1.5s":   {Type: bridge.Delay, Value: "1.5s"},
+		"delay 100us":  {Type: bridge.Delay, Value: "100us"},
+	} {
+		if got, err := cliParseQos(minicli.MustCompile("qos add vm0 0 " + args)); err != nil || got != want {
+			t.Errorf("qos add vm0 0 %v = %+v, %v, want %+v", args, got, err, want)
+		}
+	}
+
+	vm := vmTKVM(t, 1, "vm0", NetConfig{VLAN: 101, Bridge: "lo", Tap: "vmt0"})
+	netTErrors(t, vmcTNamespace(t, vm), []struct{ cmd, err string }{
+		{"qos add vm0 0 rate -1 mbit", "invalid rate: `-1`"},
+		{"qos add vm0 0 rate 1.5 mbit", "invalid rate: `1.5`"},
+		{"qos add vm0 0 loss 100", "invalid loss: `100`"},
+		{"qos add vm0 0 loss -1", "invalid loss: `-1`"},
+		{"qos add vm0 0 loss x", "invalid loss: `x`"},
+		{"qos add vm0 0 delay x", "invalid duration: `x`"},
+		{"qos add vm0 0 delay -5ms", "delay cannot be negative"},
+		{"qos add vm0 all loss 5", "wildcard qos not implemented"},
+		{"qos add vm0 x loss 5", "invalid tap index x"},
+		{"qos add vm0 1 loss 5", "invalid tap index specified: 1"},
+		{"clear qos vm0 x", "invalid tap index x"},
+		{"clear qos vm0 1", "invalid tap index specified: 1"},
+	})
+}
+
+func TestClearAllQos(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+	runCmdOK(t, ns, "qos add vm0 0 loss 5")
+	runCmdOK(t, ns, "qos add vm0 1 rate 1 mbit")
+
+	runCmdOK(t, ns, "clear qos vm0 all")
+	if got, err := vm.Info("qos"); got != "[]" || err != nil {
+		t.Errorf("qos column %q, error %v, want none", got, err)
+	}
 }

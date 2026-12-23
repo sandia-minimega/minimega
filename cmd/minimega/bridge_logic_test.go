@@ -7,17 +7,21 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/vishvananda/netlink"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // Bug: recoverHostTaps left the taps file open on each call.
@@ -74,7 +78,9 @@ func TestRecoverTapsRows(t *testing.T) {
 		"other nett1 ns//lan ns\n"+
 		"lo nett2 ns//lan ns\n"+
 		"lo nett3 300 ns\n"+
-		"lo nett4 ns//200 ns\n")
+		"lo nett4 ns//200 ns\n"+
+		// Bug: an alias that is gone and looks like a number gave that VLAN
+		"lo nett5 ns//400 ns\n")
 	o.calls(t)
 	o.fail(t, "add-br other")
 	if err := recoverHostTaps(); err != nil {
@@ -85,6 +91,7 @@ func TestRecoverTapsRows(t *testing.T) {
 		`skipping row "lo two" of the taps file: expected three or four columns in taps file: got 2`,
 		`skipping row "nobr nett0 ns//gone ns" of the taps file: unable to get VLAN ID for alias ns//gone on host tap nett0: unallocated`,
 		`skipping row "other nett1 ns//lan ns" of the taps file: unable to get bridge other for host tap nett1: `,
+		`skipping row "lo nett5 ns//400 ns" of the taps file: unable to get VLAN ID for alias ns//400 on host tap nett5: unallocated`,
 	} {
 		if n := logged(want); n != 1 {
 			t.Errorf("%d messages with %q, want 1", n, want)
@@ -93,8 +100,32 @@ func TestRecoverTapsRows(t *testing.T) {
 	if diff := cmp.Diff(map[string]int{"lo nett2": 101, "lo nett3": 300, "lo nett4": 301}, netTHostTaps()); diff != "" {
 		t.Errorf("host taps (-want +got):\n%s", diff)
 	}
+	if got := vlans.GetBlacklist(); !slices.Equal(got, []int{300}) {
+		t.Errorf("blacklist %v, want only the VLAN 300 of nett3", got)
+	}
 	if got := o.calls(t); strings.Contains(got, "add-br nobr") {
 		t.Errorf("a row with an unknown VLAN made its bridge: %q", got)
+	}
+}
+
+// Bug: a row of the taps file made a namespace with a name that no command accepts.
+func TestRecoverTapsBadNamespace(t *testing.T) {
+	nsTRegistry(t)
+	vmTNewOVS(t)
+	cliTWrite(t, *f_base, "taps", "Bridge Tap VLAN Namespace\nlo nett0 300 a\x01b\nlo nett1 300\n")
+	if err := recoverHostTaps(); err != nil {
+		t.Fatal(err)
+	}
+
+	if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+		t.Errorf("namespaces (-want +got):\n%s", diff)
+	}
+	owners := map[string]string{}
+	for _, tap := range bridges.HostTaps() {
+		owners[tap.Name] = tap.Namespace
+	}
+	if diff := cmp.Diff(map[string]string{"nett0": "a\x01b", "nett1": ""}, owners); diff != "" {
+		t.Errorf("tap owners (-want +got):\n%s", diff)
 	}
 }
 
@@ -181,8 +212,42 @@ func TestMirrorNamesRace(t *testing.T) {
 	)
 }
 
+// Each read of the names of a namespace runs at the same time as the writes.
+func TestTapNamesRace(t *testing.T) {
+	race := func(t *testing.T, ns *Namespace, read func(ns *Namespace)) {
+		// no bridge has a tap or a mirror with such a name
+		write := func(set map[string]bool) func(int) {
+			return func(i int) { ns.addName(set, fmt.Sprintf("gone%d", i%8)) }
+		}
+		nsTRace(func(int) { read(ns) }, write(ns.Taps), write(ns.Mirrors))
+	}
+
+	for name, read := range map[string]func(ns *Namespace){
+		"tap delete all":   func(ns *Namespace) { hostTapDelete(ns, Wildcard) },
+		"clear tap mirror": func(ns *Namespace) { mirrorDelete(ns, "nosuch") },
+		"clear namespace":  func(ns *Namespace) { ns.destroyTaps() },
+		"suggestions":      func(ns *Namespace) { cliTapSuggest(ns, "x") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			setupClearVLANsBlacklist(t)
+			race(t, &Namespace{Name: "ns", Taps: map[string]bool{}, Mirrors: map[string]bool{}}, read)
+		})
+	}
+
+	// these reads need a host tap on a bridge, which is vmt0
+	for name, read := range map[string]func(ns *Namespace){
+		"tap":        func(ns *Namespace) { hostTapList(ns, &minicli.Response{}) },
+		"tap delete": func(ns *Namespace) { hostTapDelete(ns, "vmt0") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, ns := netTBridge(t, 1)
+			race(t, ns, read)
+		})
+	}
+}
+
 func TestHostTapsInParallel(t *testing.T) {
-	o, ns := netTBridge(t, 1)
+	o, ns := netTBridge(t, 9)
 
 	want := map[string]bool{}
 	for i := range 8 {
@@ -201,13 +266,13 @@ func TestHostTapsInParallel(t *testing.T) {
 			}
 		}
 	}
-	cliTParallel(8, run("tap create lan1 bridge lo name nett#"), run("tap"), run("tap mirror vmt0 netm# lo"))
+	cliTParallel(8, run("tap create lan1 bridge lo name nett#"), run("tap"), run("tap mirror vmt8 netm# lo"), run("tap mirror vm0 8 vm0 #"))
 
 	if diff := cmp.Diff(want, ns.Taps); diff != "" {
 		t.Errorf("host taps of the namespace (-want +got):\n%s", diff)
 	}
-	if len(ns.Mirrors) != 8 {
-		t.Errorf("mirrors of the namespace %v, want 8", ns.Mirrors)
+	if len(ns.Mirrors) != 16 {
+		t.Errorf("mirrors of the namespace %v, want 16", ns.Mirrors)
 	}
 }
 
@@ -271,7 +336,10 @@ func TestStateFilesFollow(t *testing.T) {
 		}
 		check(t, files, "netta", "nettb")
 
+		// Bug: the file kept the row of a bridge that the reaper destroyed later
 		o.fail(t, "")
+		reapTaps()
+		check(t, files, "lo")
 		remake(t)
 		runCmdOK(t, ns, "bridge destroy lo")
 		check(t, files, "lo")
@@ -333,10 +401,127 @@ func TestStateFilesFollow(t *testing.T) {
 	}
 }
 
+// Bug: the name of a host tap that went away with its bridge let the namespace
+// list and delete a new tap of another namespace.
+func TestHostTapOfOtherNamespace(t *testing.T) {
+	const create = "tap create 5 bridge lo name nett0"
+
+	_, ns := netTBridge(t, 0)
+	netTLink(t, "nett0")
+	other := &Namespace{Name: "other", Hosts: ns.Hosts, Taps: map[string]bool{}, Mirrors: map[string]bool{}}
+	addTestNamespace(t, other)
+
+	runCmdOK(t, ns, create)
+	runCmdOK(t, ns, "bridge destroy lo")
+	if _, err := bridges.Get("lo"); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, other, create)
+
+	if got := runCmdOK(t, ns, "tap")[0].Tabular; len(got) != 0 {
+		t.Errorf("host taps %v, want none", got)
+	}
+	command := func(cmd string) func() string {
+		return func() string { return runCmd(t, ns, cmd)[0].Error }
+	}
+	for _, tc := range []struct {
+		name string
+		run  func() string
+		err  string
+	}{
+		{"tap delete", command("tap delete nett0"), "not a host tap in active namespace"},
+		{"clear tap", command("clear tap"), ""},
+		{"clear namespace", func() string { return fmt.Sprint(ns.destroyTaps()) }, "<nil>"},
+	} {
+		ns.addName(ns.Taps, "nett0")
+		if got := tc.run(); got != tc.err {
+			t.Errorf("%v: error %q, want %q", tc.name, got, tc.err)
+		}
+		if tap, err := bridges.FindTap("nett0"); err != nil || tap.Namespace != other.Name {
+			t.Fatalf("%v: tap %+v, error %v, want the tap of the other namespace", tc.name, tap, err)
+		}
+	}
+	runCmdOK(t, other, "tap delete nett0")
+}
+
+// Bug: the name of a mirror that went away with its bridge let the namespace
+// delete a new mirror of another namespace.
+func TestMirrorOfOtherNamespace(t *testing.T) {
+	const create, mirror = "tap create 5 bridge lo name nett0", "tap mirror vmt1 nett0 lo"
+
+	o, ns := netTBridge(t, 1)
+	netTLink(t, "nett0")
+	other := &Namespace{Name: "other", Hosts: ns.Hosts, Taps: map[string]bool{}, Mirrors: map[string]bool{}}
+	addTestNamespace(t, other)
+
+	runCmdOK(t, ns, create)
+	runCmdOK(t, ns, "tap mirror vmt0 nett0 lo")
+	runCmdOK(t, ns, "bridge destroy lo")
+	br, err := bridges.Get("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := br.RecoverTap("vmt1", "", 5, false); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, other, create)
+	runCmdOK(t, other, mirror)
+
+	// vm1 has an interface with the name of the tap
+	ns.VMs.m[2] = vmTKVM(t, 2, "vm1", NetConfig{VLAN: 5, Bridge: "lo", Tap: "nett0"})
+	for _, tc := range []struct{ cmd, err string }{
+		{"clear tap mirror nett0", "not a valid mirror"},
+		{"clear tap mirror vm1 0", "not a valid mirror"},
+		{"clear tap mirror vm1 all", ""},
+		{"clear tap mirror", ""},
+		{"clear tap", ""},
+	} {
+		ns.addName(ns.Mirrors, "nett0")
+		o.calls(t)
+		if got := runCmd(t, ns, tc.cmd)[0].Error; got != tc.err {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+		if got := o.calls(t); strings.Contains(got, "mirror-nett0") {
+			t.Errorf("%q removes the mirror of the other namespace: %q", tc.cmd, got)
+		}
+		if ns.hasName(ns.Mirrors, "nett0") {
+			t.Errorf("%q does not forget the name of the mirror", tc.cmd)
+		}
+	}
+
+	runCmdOK(t, other, "clear tap mirror nett0")
+	runCmdOK(t, other, "tap delete nett0")
+}
+
 // Bug: the namespace got the name of a tap only after dhclient ended, so "clear
 // namespace" before that left the tap for ever.
 func TestTapDHCP(t *testing.T) {
 	const create = "tap create lan1 bridge lo dhcp nett0"
+
+	// start runs the command with a dhclient that waits for finish and then exits
+	// with the status. finish returns the response and the error of the command.
+	start := func(t *testing.T, ns *Namespace, cmd string, status int) (tap string, finish func() string) {
+		dir := t.TempDir()
+		started, end := filepath.Join(dir, "started"), filepath.Join(dir, "end")
+		nsTTool(t, "dhclient", fmt.Sprintf("echo $1 > %v; while [ ! -e %v ]; do sleep 0.01; done; exit %v", started, end, status))
+
+		got := make(chan string, 1)
+		go func() {
+			resp := runCmd(t, ns, cmd)[0]
+			got <- resp.Response + "|" + resp.Error
+		}()
+		finish = sync.OnceValue(func() string {
+			cliTWrite(t, dir, "end", "")
+			return <-got
+		})
+		t.Cleanup(func() { finish() })
+		polltest.Until(t, "dhclient to run", func() bool {
+			b, _ := os.ReadFile(started)
+			tap = strings.TrimSuffix(string(b), "\n")
+			return tap != string(b)
+		})
+		return tap, finish
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -359,25 +544,7 @@ func TestTapDHCP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, ns := netTBridge(t, 0)
 			netTLink(t, "nett0")
-
-			dir := t.TempDir()
-			started, end := filepath.Join(dir, "started"), filepath.Join(dir, "end")
-			nsTTool(t, "dhclient", "echo $1 > "+started+"; while [ ! -e "+end+" ]; do sleep 0.01; done")
-
-			got := make(chan string, 1)
-			go func() {
-				resp := runCmd(t, ns, create)[0]
-				got <- resp.Response + "|" + resp.Error
-			}()
-			finish := sync.OnceValue(func() string {
-				cliTWrite(t, dir, "end", "")
-				return <-got
-			})
-			t.Cleanup(func() { finish() })
-			polltest.Until(t, "dhclient to run", func() bool {
-				b, _ := os.ReadFile(started)
-				return string(b) == "nett0\n"
-			})
+			_, finish := start(t, ns, create, 0)
 
 			tc.while(t, ns)
 
@@ -387,6 +554,44 @@ func TestTapDHCP(t *testing.T) {
 			if diff := cmp.Diff(tc.want, ns.Taps); diff != "" {
 				t.Errorf("host taps of the namespace (-want +got):\n%s", diff)
 			}
+		})
+	}
+
+	// Bug: a "tap create" whose dhclient failed deleted a newer tap with its name
+	for name, create := range map[string]string{
+		"name used again":           create,
+		"generated name used again": "tap create lan1 bridge lo dhcp",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, ns := netTBridge(t, 0)
+			other := &Namespace{Name: "other", Hosts: ns.Hosts, Taps: map[string]bool{}, Mirrors: map[string]bool{}}
+			addTestNamespace(t, other)
+			// make the device of each host tap, because the test does not know its name
+			ovs, err := exec.LookPath("ovs-vsctl")
+			if err != nil {
+				t.Fatal(err)
+			}
+			nsTTool(t, "ovs-vsctl", `[ "$1" = add-port ] && ip link add "$3" type dummy; exec `+ovs+` "$@"`)
+
+			logged := cliTLog(t)
+			tap, finish := start(t, ns, create, 2)
+			t.Cleanup(func() { netlink.LinkDel(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: tap}}) })
+
+			again := "tap create 5 bridge lo name " + tap
+			runCmdOK(t, ns, "clear tap")
+			if got, want := runCmd(t, other, again)[0].Error, fmt.Sprintf("the \"tap create\" of an earlier tap %v still runs", tap); got != want {
+				t.Errorf("%q while dhclient runs: error %q, want %q", again, got, want)
+			}
+			if got, want := finish(), "|dhcp error exit status 2: ``"; got != want {
+				t.Errorf("%q = %q, want %q", create, got, want)
+			}
+			if _, err := bridges.FindTap(tap); err == nil != other.hasName(other.Taps, tap) {
+				t.Errorf("host taps %v of the other namespace, but the tap has the error %v", other.Taps, err)
+			}
+			if n := logged("zombie host tap"); n != 0 {
+				t.Errorf("%d errors about a zombie, want none for a tap that is gone", n)
+			}
+			runCmdOK(t, other, again)
 		})
 	}
 
@@ -465,12 +670,17 @@ func TestClearTapForgetsGone(t *testing.T) {
 
 	t.Run("mirror of a VM that moved", func(t *testing.T) {
 		_, ns := netTBridge(t, 2)
-		runCmdOK(t, ns, "tap mirror vm0 0 vm0 1")
-		runCmdOK(t, ns, "vm net connect vm0 1 lan2")
-		if got, want := runCmdErr(t, ns, "clear tap mirror vmt1"), "tap is not a mirror on bridge lo: vmt1"; got != want {
-			t.Errorf("error %q, want %q", got, want)
+		for cmd, want := range map[string]string{
+			"clear tap mirror vmt1":    "tap is not a mirror on bridge lo: vmt1",
+			"clear tap mirror vm0 all": "",
+		} {
+			runCmdOK(t, ns, "tap mirror vm0 0 vm0 1")
+			runCmdOK(t, ns, "vm net connect vm0 1 lan2")
+			if got := runCmd(t, ns, cmd)[0].Error; got != want {
+				t.Errorf("%q: error %q, want %q", cmd, got, want)
+			}
+			check(t, ns)
 		}
-		check(t, ns)
 	})
 }
 
@@ -548,4 +758,338 @@ func TestClearTapMirrorVMGoesOn(t *testing.T) {
 	if len(ns.Mirrors) != 0 {
 		t.Errorf("mirrors %v, want none", ns.Mirrors)
 	}
+}
+
+// netTErrors runs each command, and wants a part of its error or, with an empty
+// text, no error.
+func netTErrors(t *testing.T, ns *Namespace, cases []struct{ cmd, err string }) {
+	t.Helper()
+
+	for _, tc := range cases {
+		if got := runCmd(t, ns, tc.cmd)[0].Error; (got == "") != (tc.err == "") || !strings.Contains(got, tc.err) {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+	}
+}
+
+func TestTapCommands(t *testing.T) {
+	o, ns := netTBridge(t, 0)
+	netTLink(t, "nett0", "nett1")
+	nsTTool(t, "ip", `echo "ip $*" >> `+o.log)
+	if err := o.br.RecoverTap("vmt9", "", 101, false); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ cmd, name, call string }{
+		{"tap create lan1 bridge lo name nett0", "nett0", "add-port lo nett0 tag=101 -- set Interface nett0 type=internal\n"},
+		{"tap create 300 bridge lo ip 10.0.0.1/24 nett1", "nett1", "ip addr add dev nett1 10.0.0.1/24\n"},
+	} {
+		o.calls(t)
+		if got := runCmdOK(t, ns, tc.cmd)[0].Response; got != tc.name {
+			t.Errorf("%q = %q, want %q", tc.cmd, got, tc.name)
+		}
+		if got := o.calls(t); !strings.HasSuffix(got, tc.call) {
+			t.Errorf("%q runs %q, want %q at the end", tc.cmd, got, tc.call)
+		}
+	}
+	list := func(ns *Namespace) [][]string {
+		rows := runCmdOK(t, ns, "tap")[0].Tabular
+		slices.SortFunc(rows, slices.Compare[[]string])
+		return rows
+	}
+	want := [][]string{{"lo", "nett0", "lan1 (101)"}, {"lo", "nett1", "300"}}
+	if diff := cmp.Diff(want, list(ns)); diff != "" {
+		t.Errorf("host taps (-want +got):\n%s", diff)
+	}
+
+	o.fail(t, "add-br other")
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"tap create lan1 name all", "`all` is a reserved word -- cannot use for tap name"},
+		{"tap create lan1 bridge all", "`all` is a reserved word -- cannot use for bridge name"},
+		{"tap create 5000 bridge lo", "invalid VLAN"},
+		{"tap create lan1 bridge other", "add bridge failed"},
+		{"tap create lan1 bridge lo name nett0", "tap already on bridge"},
+		{"tap delete nosuch", "unknown tap"},
+		{"tap delete vmt9", "not a host tap"},
+	})
+
+	other := &Namespace{Name: "other", Hosts: ns.Hosts, Taps: map[string]bool{}, Mirrors: map[string]bool{}}
+	addTestNamespace(t, other)
+	if got := list(other); len(got) != 0 {
+		t.Errorf("host taps of the other namespace %v, want none", got)
+	}
+	if got, want := runCmdErr(t, other, "tap delete nett0"), "not a host tap in active namespace"; got != want {
+		t.Errorf("error %q, want %q", got, want)
+	}
+	if diff := cmp.Diff(want, list(ns)); diff != "" {
+		t.Errorf("host taps after the errors (-want +got):\n%s", diff)
+	}
+
+	// the reaper tries a port again that Open vSwitch does not remove
+	logged := cliTLog(t)
+	o.fail(t, "del-port")
+	runCmdOK(t, ns, "tap delete all")
+	if n := logged("reaping taps: reap taps failed"); n != 1 {
+		t.Errorf("%d errors of the reaper in the log, want 1", n)
+	}
+	if got := list(ns); len(got) != 0 {
+		t.Errorf("host taps after the delete %v, want none", got)
+	}
+	o.calls(t)
+	o.fail(t, "")
+	reapTaps()
+	if got := o.calls(t); !strings.Contains(got, "del-port lo nett0 -- --if-exists del-port lo nett1") {
+		t.Errorf("commands of the second reap %q, want one that removes both ports", got)
+	}
+}
+
+func TestTapMirrorCommands(t *testing.T) {
+	o, ns := netTBridge(t, 2)
+	if err := o.br.RecoverTap("vmt5", "", 101, true); err != nil {
+		t.Fatal(err)
+	}
+	ns.VMs.m[2] = vmTKVM(t, 2, "vm1", NetConfig{VLAN: 101, Bridge: "lo", Tap: "vmt5"},
+		NetConfig{VLAN: 101, Bridge: "other", Tap: "vmt6"}, NetConfig{VLAN: 101, Bridge: "other", Tap: "vmt7"})
+
+	const create = "create mirror name=mirror-%v output-port=@dst select-src-port=@src"
+	mirrors := func(step string, want ...string) {
+		t.Helper()
+		if got := ns.listNames(ns.Mirrors); !slices.Equal(got, want) {
+			t.Errorf("%v: mirrors of the namespace %v, want %v", step, got, want)
+		}
+		for _, info := range bridges.Info() {
+			if info.Name == "lo" && !slices.Equal(info.Mirrors, want) {
+				t.Errorf("%v: mirrors of the bridge %v, want %v", step, info.Mirrors, want)
+			}
+		}
+	}
+
+	o.fail(t, "add-br other")
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"tap mirror vmt0 vmt1 other", "add bridge failed"},
+		{"tap mirror vm0 x vm1 0", "invalid interface number: `x`"},
+		{"tap mirror vm0 0 vm1 x", "invalid interface number: `x`"},
+		{"tap mirror vm0 9 vm1 0", "no such interface 9 for vm0"},
+		{"tap mirror vm0 0 vm1 9", "no such interface 9 for vm1"},
+		{"tap mirror nosuch 0 vm1 0", "vms are not colocated or invalid vm name: nosuch"},
+		{"tap mirror vm0 0 nosuch 0", "vms are not colocated or invalid vm name: nosuch"},
+		{"tap mirror nosuch 0 gone 0", "vm not found: nosuch"},
+		{"tap mirror vm0 0 vm1 1", "interfaces on different bridges: lo and other"},
+		{"tap mirror vm1 1 vm1 2", "add bridge failed"},
+	})
+	o.fail(t, "create mirror")
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"tap mirror vmt0 vmt1 lo", "add mirror failed"},
+		{"tap mirror vm0 0 vm1 0", "add mirror failed"},
+	})
+	mirrors("errors")
+	o.fail(t, "")
+
+	add := func() {
+		t.Helper()
+		for cmd, dst := range map[string]string{"tap mirror vmt0 vmt1 lo": "vmt1", "tap mirror vm0 0 vm1 0": "vmt5"} {
+			o.calls(t)
+			runCmdOK(t, ns, cmd)
+			got := o.calls(t)
+			for _, want := range []string{"--id=@src get port vmt0 ", "--id=@dst get port " + dst + " ", fmt.Sprintf(create, dst)} {
+				if !strings.Contains(got, want) {
+					t.Errorf("%q runs %q, want %q", cmd, got, want)
+				}
+			}
+		}
+		mirrors("both forms", "vmt1", "vmt5")
+	}
+
+	add()
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"clear tap mirror vmt0", "not a valid mirror"},
+		{"clear tap mirror nosuch 0", "vm not found: nosuch"},
+		{"clear tap mirror vm0 x", "invalid interface number: `x`"},
+		{"clear tap mirror vm0 9", "no such interface 9 for vm0"},
+		{"clear tap mirror vm0 0", "not a valid mirror"},
+	})
+	mirrors("errors of the clear", "vmt1", "vmt5")
+
+	runCmdOK(t, ns, "clear tap mirror vmt1")
+	mirrors("clear by name", "vmt5")
+	runCmdOK(t, ns, "clear tap mirror vm1 0")
+	mirrors("clear by index")
+	add()
+	runCmdOK(t, ns, "clear tap mirror vm1 all")
+	mirrors("clear of a VM", "vmt1")
+	runCmdOK(t, ns, "clear tap mirror vmt1")
+	add()
+	runCmdOK(t, ns, "clear tap mirror")
+	mirrors("clear with no name")
+}
+
+func TestBridgeSubcommands(t *testing.T) {
+	o, ns := netTBridge(t, 2)
+	runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")
+
+	// "bridge" makes the default bridge
+	netTLink(t, DefaultBridge)
+	t.Cleanup(func() {
+		if err := bridges.DestroyBridge(DefaultBridge); err != nil {
+			t.Errorf("destroy the default bridge: %v", err)
+		}
+	})
+	list := func() minicli.Response {
+		resp := *runCmdOK(t, ns, "bridge")[0]
+		slices.SortFunc(resp.Tabular, slices.Compare[[]string])
+		return resp
+	}
+
+	run := func(cmd, format string) (port string) {
+		t.Helper()
+		o.calls(t)
+		runCmdOK(t, ns, cmd)
+		got := o.calls(t)
+		if fields := strings.Fields(got); len(fields) > 2 {
+			port = fields[2]
+		}
+		if want := strings.ReplaceAll(format, "#", port) + "\n"; got != want {
+			t.Errorf("%q runs %q, want %q", cmd, got, want)
+		}
+		return port
+	}
+
+	run("bridge trunk lo nettrunk", "add-port lo nettrunk")
+	run("bridge config lo other_config:a=b", "set bridge lo other_config:a=b")
+	vxlan := run("bridge tunnel vxlan lo 10.0.0.1", "add-port lo # -- set interface # type=vxlan options:remote_ip=10.0.0.1")
+	gre := run("bridge tunnel gre lo 10.0.0.2 7", "add-port lo # -- set interface # type=gre options:remote_ip=10.0.0.2 options:key=7")
+
+	want := []string{"lo", "false", "[lan1 (101)]", "[nettrunk]", fmt.Sprintf("[%v %v]", min(vxlan, gre), max(vxlan, gre)), "[b0 (vmt0 vmt1)]", `{"other_config:a":"b"}`}
+	resp := list()
+	if diff := cmp.Diff([]string{"bridge", "preexisting", "vlans", "trunks", "tunnels", "bonds", "config"}, resp.Header); diff != "" {
+		t.Errorf("columns (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([][]string{want, {DefaultBridge, "false", "[]", "[]", "[]", "[]", "{}"}}, resp.Tabular); diff != "" {
+		t.Errorf("bridges (-want +got):\n%s", diff)
+	}
+
+	run("bridge notrunk lo nettrunk", "del-port lo nettrunk")
+	run("bridge notunnel lo "+vxlan, "del-port lo "+vxlan)
+	run("bridge notunnel lo "+gre, "del-port lo "+gre)
+
+	o.fail(t, "add-br other")
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"bridge notrunk lo nettrunk", "unknown trunk: nettrunk"},
+		{"bridge notunnel lo " + gre, "unknown tunnel: " + gre},
+		{"bridge config lo x", "expected key=value"},
+		{"bridge trunk other nettrunk", "add bridge failed"},
+	})
+	if got := list().Tabular[0]; got[3] != "[]" || got[4] != "[]" {
+		t.Errorf("trunks %v and tunnels %v after the delete, want none", got[3], got[4])
+	}
+}
+
+func TestBridgeMirrorsCommand(t *testing.T) {
+	ns := cliTNamespace(t, "mirrors")
+	dir := t.TempDir()
+	// the last argument is the table
+	nsTTool(t, "ovs-vsctl", `cat "`+dir+`/$4"`)
+	cliTWrite(t, dir, "Bridge", `{"headings":["name","mirrors"],"data":[["br1",["uuid","m2"]],["br0",["uuid","m1"]]]}`)
+	cliTWrite(t, dir, "Mirror", `{"headings":["_uuid","name","output_port","external_ids"],"data":[`+
+		`[["uuid","m1"],"mirror-t0",["uuid","p1"],["map",[["minimega-namespace","exp"],["minimega-kind","tap-mirror"]]]],`+
+		`[["uuid","m2"],"span",["set",[]],["map",[]]]]}`)
+	cliTWrite(t, dir, "Port", `{"headings":["_uuid","name"],"data":[[["uuid","p1"],"t0"]]}`)
+
+	br0, br1 := []string{"br0", "mirror-t0", "t0", "exp", "tap-mirror"}, []string{"br1", "span", "", "", "external"}
+	for cmd, want := range map[string][][]string{
+		"bridge mirrors":     {br0, br1},
+		"bridge mirrors br1": {br1},
+	} {
+		resp := runCmdOK(t, ns, cmd)[0]
+		if diff := cmp.Diff([]string{"bridge", "mirror", "output", "namespace", "kind"}, resp.Header); diff != "" {
+			t.Errorf("%q: columns (-want +got):\n%s", cmd, diff)
+		}
+		if diff := cmp.Diff(want, resp.Tabular); diff != "" {
+			t.Errorf("%q: mirrors (-want +got):\n%s", cmd, diff)
+		}
+	}
+
+	cliTWrite(t, dir, "Mirror", "{")
+	if got := runCmdErr(t, ns, "bridge mirrors"); !strings.Contains(got, "parse ovs-vsctl list Mirror") {
+		t.Errorf("error %q, want one about the table Mirror", got)
+	}
+}
+
+func TestBridgesDestroy(t *testing.T) {
+	o, ns := netTBridge(t, 0)
+	netTLink(t, "nett0")
+	runCmdOK(t, ns, "tap create lan1 bridge lo name nett0")
+	file := func(name string) string { return filepath.Join(*f_base, name) }
+
+	o.fail(t, "del-br")
+	wantErr(t, bridgesDestroy(), "delete bridge failed")
+	if got := netTFile(t, "bridges"); !strings.Contains(got, "\nlo ") {
+		t.Errorf("bridges file %q after an error, want the row of lo", got)
+	}
+
+	o.fail(t, "")
+	if err := bridgesDestroy(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bridges.Lookup("lo"); ok {
+		t.Error("the bridge lo is not gone")
+	}
+	for _, name := range []string{"bridges", "taps"} {
+		if _, err := os.Stat(file(name)); !os.IsNotExist(err) {
+			t.Errorf("%v file: %v, want no file", name, err)
+		}
+	}
+
+	// a folder that is not empty cannot be removed
+	for name, want := range map[string]string{"bridges": "could not remove bridge file", "taps": "could not remove taps file"} {
+		if err := os.MkdirAll(filepath.Join(file(name), "x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wantErr(t, bridgesDestroy(), want)
+		if err := os.RemoveAll(file(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// the clean-up destroys the bridge
+	if _, err := bridges.Get("lo"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTapSuggest(t *testing.T) {
+	check := func(t *testing.T, line string, want ...string) {
+		t.Helper()
+		if diff := cmp.Diff(want, cliTSuggest(line), cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("%q: suggestions (-want +got):\n%s", line, diff)
+		}
+	}
+
+	t.Run("taps and VMs", func(t *testing.T) {
+		ns := vmcTNamespace(t, vmTKVM(t, 1, "web1"))
+		ns.Taps = map[string]bool{"nett0": true, "nett1": true, "x": true}
+		cliTActive(t, ns)
+		vmTVLANs(t)
+		if err := vlans.AddAlias(ns.Name, "lan1", 101); err != nil {
+			t.Fatal(err)
+		}
+
+		check(t, "tap delete ", "all", "nett0", "nett1", "x")
+		check(t, "tap delete nett", "nett0", "nett1")
+		check(t, "tap delete a", "all")
+		check(t, "tap create l", "lan1")
+		check(t, "tap mirror we", "web1")
+		check(t, "tap mirror web1 0 we", "web1")
+		check(t, "tap mirror web1 ")
+	})
+
+	t.Run("bridges", func(t *testing.T) {
+		_, ns := netTBridge(t, 0)
+		cliTActive(t, ns)
+
+		check(t, "tap create lan1 bridge l", "lo")
+		check(t, "bridge destroy l", "lo")
+		check(t, "bridge destroy x")
+		check(t, "bridge trunk lo x")
+	})
 }
