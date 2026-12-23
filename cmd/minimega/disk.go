@@ -103,37 +103,50 @@ func diskChainInfo(image string) ([]DiskInfo, error) {
 
 func parseQemuImg(j map[string]interface{}) (DiskInfo, error) {
 	info := DiskInfo{}
+	var err error
 
-	val, ok := j["filename"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'filename'")
+	if info.Name, err = qemuImgValue[string](j, "filename"); err != nil {
+		return info, err
 	}
-	info.Name = val.(string)
+	if info.Format, err = qemuImgValue[string](j, "format"); err != nil {
+		return info, err
+	}
 
-	val, ok = j["format"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'format'")
+	size, err := qemuImgValue[float64](j, "virtual-size")
+	if err != nil {
+		return info, err
 	}
-	info.Format = val.(string)
+	info.VirtualSize = int64(size)
 
-	val, ok = j["virtual-size"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'virtual-size'")
+	if size, err = qemuImgValue[float64](j, "actual-size"); err != nil {
+		return info, err
 	}
-	info.VirtualSize = int64(val.(float64))
-
-	val, ok = j["actual-size"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'actual-size'")
-	}
-	info.DiskSize = int64(val.(float64))
+	info.DiskSize = int64(size)
 
 	// may be absolute or relative depending on creation. Want which it is to be shown to user
-	if backing, ok := j["backing-filename"]; ok {
-		info.BackingFile = backing.(string)
+	if _, ok := j["backing-filename"]; ok {
+		if info.BackingFile, err = qemuImgValue[string](j, "backing-filename"); err != nil {
+			return info, err
+		}
 	}
 
 	return info, nil
+}
+
+// qemuImgValue returns the value of key in the output of qemu-img info.
+func qemuImgValue[T any](j map[string]interface{}, key string) (T, error) {
+	var res T
+
+	val, ok := j[key]
+	if !ok {
+		return res, fmt.Errorf("missing key '%s'", key)
+	}
+
+	if res, ok = val.(T); !ok {
+		return res, fmt.Errorf("unexpected value for key '%s': %v", key, val)
+	}
+
+	return res, nil
 }
 
 func checkDiskInUse(path string) (bool, error) {

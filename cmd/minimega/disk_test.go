@@ -85,6 +85,19 @@ func TestParseQemuImg(t *testing.T) {
 			}
 		})
 	}
+
+	// a value of the wrong type was a panic
+	for _, key := range []string{"filename", "format", "virtual-size", "actual-size", "backing-filename"} {
+		t.Run("null "+key, func(t *testing.T) {
+			j := qemuImgReply()
+			j[key] = nil
+
+			want := fmt.Sprintf("unexpected value for key '%s'", key)
+			if _, err := parseQemuImg(j); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want it to contain %q", err, want)
+			}
+		})
+	}
 }
 
 func TestParseInjectPairs(t *testing.T) {
