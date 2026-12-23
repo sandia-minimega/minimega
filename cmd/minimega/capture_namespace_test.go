@@ -547,6 +547,7 @@ func TestNSCaptureMemberFinalRetry(t *testing.T) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	stopTestMember(t, m)
 	m.requestStop("")
 
 	select {
@@ -1000,6 +1001,7 @@ func TestNSCaptureMemberStopUnreachableHead(t *testing.T) {
 	old := nsCaptureSender
 	nsCaptureSender = sender
 	t.Cleanup(func() { nsCaptureSender = old })
+	var m *memberCapture
 	// let the retry loop of the final batch succeed, so that its goroutine ends
 	t.Cleanup(func() {
 		sender.mu.Lock()
@@ -1011,9 +1013,10 @@ func TestNSCaptureMemberStopUnreachableHead(t *testing.T) {
 			defer sender.mu.Unlock()
 			return len(sender.bodies) > 0
 		})
+		m.wait()
 	})
 
-	m := &memberCapture{
+	m = &memberCapture{
 		key:     memberKey{ns: "nscapture-unreachable", head: "gone", id: 1, token: 5},
 		opts:    nsCaptureOptions{token: 5},
 		streams: map[string]*memberStream{},
@@ -1069,6 +1072,7 @@ func TestNSCaptureShutdownFailedStream(t *testing.T) {
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
 	}
+	stopTestMember(t, m)
 	m.requestStop("")
 	<-m.done
 

@@ -28,14 +28,30 @@ import (
 )
 
 const (
+	nsCaptureTick       = 50 * time.Millisecond
+	nsCaptureAckPeriod  = 100 * time.Millisecond
+	nsCaptureStatsCheck = 10 * time.Second
+	nsCaptureMaxSnapLen = 65535 // a member batch keeps room for one record of this size
+	nsCaptureInboxSize  = 1024
+)
+
+// Tests make these shorter.
+var (
 	nsCaptureStopWait    = 15 * time.Second
 	nsCaptureDestroyWait = 5 * time.Second
-	nsCaptureTick        = 50 * time.Millisecond
-	nsCaptureAckPeriod   = 100 * time.Millisecond
 	nsCaptureReconcile   = 2 * time.Second
-	nsCaptureStatsCheck  = 10 * time.Second
-	nsCaptureMaxSnapLen  = 65535 // a member batch keeps room for one record of this size
-	nsCaptureInboxSize   = 1024
+)
+
+// nsRunCommands runs the mesh commands of a start. nsPeers returns the other
+// nodes of the mesh. Tests replace them.
+var (
+	nsRunCommands = runCommands
+	nsPeers       = func() []string {
+		if meshageNode == nil {
+			return nil
+		}
+		return meshageNode.BroadcastRecipients()
+	}
 )
 
 // nsCaptureHeader is the header of the capture pcap namespace listing.
@@ -776,7 +792,7 @@ func (c *headCapture) rows() [][]string {
 // namespace capture: an old node closes its mesh connection on the new
 // message types.
 func nsCaptureVersionGate() error {
-	if meshageNode == nil || len(meshageNode.BroadcastRecipients()) == 0 {
+	if len(nsPeers()) == 0 {
 		return nil
 	}
 
@@ -784,7 +800,7 @@ func nsCaptureVersionGate() error {
 	cmd.SetRecord(false)
 
 	var bad []string
-	for resps := range runCommands(cmd) {
+	for resps := range nsRunCommands(cmd) {
 		for _, resp := range resps {
 			if resp.Error != "" {
 				bad = append(bad, resp.Host)
@@ -944,7 +960,7 @@ func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64)
 	}
 
 	var errs []string
-	for resps := range runCommands(cmds...) {
+	for resps := range nsRunCommands(cmds...) {
 		for _, resp := range resps {
 			if resp.Error != "" {
 				errs = append(errs, fmt.Sprintf("%v: %v", resp.Host, resp.Error))
