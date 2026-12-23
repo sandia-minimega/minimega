@@ -570,6 +570,44 @@ func TestDiskInjectDeleteKeyword(t *testing.T) {
 	}
 }
 
+// Two spellings of one destination both passed, and a random one won.
+func TestDiskInjectSameDestination(t *testing.T) {
+	for _, tc := range []struct{ first, second, want string }{
+		{"/a", "/./a", "destination appears twice: `/./a` and `/a`"},
+		{"/a", "a", "destination appears twice: `/a` and `a`"},
+		{"/d/", "/d", "destination appears twice: `/d` and `/d/`"},
+		{"/d//a", "/d/x/../a", "destination appears twice: `/d//a` and `/d/x/../a`"},
+	} {
+		h := diskTNew(t)
+		cmd := fmt.Sprintf("disk inject img files %[1]s:%[2]s %[1]s:%[3]s", h.write(t, "src/f", ""), tc.first, tc.second)
+		if got := runCmdErr(t, h.ns, cmd); got != tc.want {
+			t.Errorf("%s: error = %q, want %q", cmd, got, tc.want)
+		}
+		if calls := h.calls(t); calls != nil {
+			t.Errorf("%s: calls = %q, want none", cmd, calls)
+		}
+	}
+}
+
+// The destinations of disk extract are host paths, so a relative path and the
+// same text after a "/" are two files.
+func TestDiskExtractRelativeDestination(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "tree/a", "first")
+	h.write(t, "tree/b", "second")
+	t.Chdir(h.dir)
+
+	abs := filepath.Join(h.dir, "out", "a")
+	rel := strings.TrimPrefix(abs, "/")
+	runCmdOK(t, h.ns, fmt.Sprintf("disk extract img files a:%s b:%s", abs, rel))
+
+	for path, want := range map[string]string{abs: "first", rel: "second"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s: content = %q, error %v, want %q", path, got, err, want)
+		}
+	}
+}
+
 func TestDiskInjectExtractCommands(t *testing.T) {
 	const (
 		connect   = "connect DIR/base/files/img"

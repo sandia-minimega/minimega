@@ -252,6 +252,9 @@ func cliDiskInject(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 	if err != nil {
 		return err
 	}
+	if err := checkInjectPairs(pairs); err != nil {
+		return err
+	}
 
 	return diskInject(image, partition, pairs, options, delete, paths)
 }

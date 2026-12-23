@@ -994,6 +994,22 @@ func parseInjectPairs(files []string) (map[string]string, error) {
 	return pairs, nil
 }
 
+// checkInjectPairs returns an error if two destinations of an inject are one
+// path in the image, such as /a and /./a.
+func checkInjectPairs(pairs map[string]string) error {
+	seen := map[string]string{}
+
+	for _, dst := range slices.Sorted(maps.Keys(pairs)) {
+		path := filepath.Join("/", dst)
+		if first, ok := seen[path]; ok {
+			return fmt.Errorf("destination appears twice: `%v` and `%v`", first, dst)
+		}
+		seen[path] = dst
+	}
+
+	return nil
+}
+
 // parseFiles parses the files argument passed into the 'disk inject ...'
 // command. if options are used, the files argument gets turned into a
 // minicli.Command StringArg, otherwise it gets turned into a ListArg.
