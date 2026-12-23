@@ -109,7 +109,9 @@ type Namespace struct {
 
 	captures // embed captures for this namespace
 
-	routers map[int]*Router
+	// routersMu protects routers and the fields of each Router.
+	routersMu sync.Mutex
+	routers   map[int]*Router
 
 	*vnc.Recorder // embed vnc recorder for this namespace
 	*vnc.Player   // embed vnc player for this namespace
