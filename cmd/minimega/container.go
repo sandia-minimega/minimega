@@ -45,9 +45,8 @@ import (
 )
 
 const (
-	CONTAINER_MAGIC        = "CONTAINER"
-	CONTAINER_NONE         = "CONTAINER_NONE"
-	CONTAINER_KILL_TIMEOUT = 5 * time.Second
+	CONTAINER_MAGIC = "CONTAINER"
+	CONTAINER_NONE  = "CONTAINER_NONE"
 
 	// UnmountRetries is the maximum number of times to try to unmount a busy
 	// filesystem.
@@ -668,10 +667,6 @@ func (old ContainerConfig) Copy() ContainerConfig {
 	return res
 }
 
-func (vm *ContainerVM) Config() *BaseConfig {
-	return &vm.BaseConfig
-}
-
 func NewContainer(name, namespace string, config VMConfig) (*ContainerVM, error) {
 	vm := new(ContainerVM)
 
@@ -797,8 +792,6 @@ func (vm *ContainerVM) Info(field string) (string, error) {
 		return strconv.Itoa(vm.ConsolePort), nil
 	case "volume":
 		return marshal(vm.VolumePaths), nil
-	case "pid":
-		return strconv.Itoa(vm.Pid), nil
 	case "fifo":
 		return strconv.FormatUint(vm.Fifos, 10), nil
 	}
