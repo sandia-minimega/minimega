@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sandia-minimega/minimega/v2/internal/nbd"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -163,7 +165,30 @@ func checkDiskInUse(path string) (bool, error) {
 		return false, fmt.Errorf("error reading /proc/locks: %w", err)
 	}
 
-	return strings.Contains(string(locks), strconv.FormatUint(stat.Ino, 10)), nil
+	return lockedInode(string(locks), stat.Dev, stat.Ino), nil
+}
+
+// lockedInode reports whether locks, the text of /proc/locks, has a lock on the
+// file with the inode ino on the device dev.
+func lockedInode(locks string, dev, ino uint64) bool {
+	major := unix.Major(dev)
+	want := fmt.Sprintf("%02x:%02x", major, unix.Minor(dev))
+
+	for _, field := range strings.Fields(locks) {
+		// only the file has two colons: major:minor:inode, the device in hex
+		id := strings.Split(field, ":")
+		if len(id) != 3 || id[2] != strconv.FormatUint(ino, 10) {
+			continue
+		}
+
+		// btrfs and overlayfs have major 0, and stat can give another device
+		// than the lock, so there the inode decides
+		if id[0] == "00" || major == 0 || id[0]+":"+id[1] == want {
+			return true
+		}
+	}
+
+	return false
 }
 
 // diskCreate creates a new disk image, dst, of given size/format.

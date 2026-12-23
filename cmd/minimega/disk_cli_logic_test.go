@@ -6,10 +6,13 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/sys/unix"
 )
 
 // diskTInfo is the output of qemu-img info for one image.
@@ -200,5 +203,66 @@ cat '%s/info.json'
 				t.Errorf("rows (-want +got):\n%s", d)
 			}
 		})
+	}
+}
+
+// inuse was true for a free image when any number in /proc/locks contained the
+// inode of the image.
+func TestDiskInfoInUseOtherLock(t *testing.T) {
+	h := diskTNew(t)
+	top := h.write(t, "base/files/top", "")
+	h.write(t, "info.json", diskTInfo(top, "qcow2"))
+
+	var stat syscall.Stat_t
+	if err := syscall.Stat(top, &stat); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.OpenFile(h.write(t, "other", ""), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	// the range of the lock starts at the inode of top
+	lock := syscall.Flock_t{Type: syscall.F_WRLCK, Start: int64(stat.Ino), Len: 1}
+	if err := syscall.FcntlFlock(other.Fd(), syscall.F_SETLK, &lock); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := runCmdOK(t, h.ns, "disk info top")[0].Tabular[0][5]; got != "false" {
+		t.Errorf("inuse = %s, want false", got)
+	}
+}
+
+func TestLockedInode(t *testing.T) {
+	const locks = `1: POSIX  ADVISORY  WRITE 1234 08:02:5678 100 5678
+2: OFDLCK ADVISORY  READ -1 103:0a:42 201 201
+2: -> OFDLCK ADVISORY  WRITE -1 103:0a:42 201 201
+3: FLOCK  ADVISORY  WRITE 77 00:2b:900 0 EOF
+`
+	for _, tc := range []struct {
+		name         string
+		major, minor uint32
+		ino          uint64
+		want         bool
+	}{
+		{"locked", 8, 2, 5678, true},
+		{"locked, numbers in hex", 0x103, 0x0a, 42, true},
+		{"other minor", 8, 3, 5678, false},
+		{"other major", 9, 2, 5678, false},
+		{"part of the inode", 8, 2, 567, false},
+		{"range of a lock", 8, 2, 100, false},
+		{"PID of a lock", 8, 2, 1234, false},
+		{"major 0", 0, 0x2b, 900, true},
+		// stat gives another device than the lock for a btrfs subvolume, and
+		// for some files of an overlayfs
+		{"major 0, other minor", 0, 0x30, 900, true},
+		{"major 0 only in the lock", 8, 2, 900, true},
+		{"major 0 only in stat", 0, 0x30, 5678, true},
+		{"major 0, other inode", 0, 0x2b, 90, false},
+	} {
+		if got := lockedInode(locks, unix.Mkdev(tc.major, tc.minor), tc.ino); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
