@@ -163,10 +163,6 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		log.Warn("unable to save the bonds of vm %s: %v", vm.VMID, err)
 	}
 
-	// add VM to namespace
-	ns.VMs.m[kvm.ID] = kvm
-	ns.VMs.hookExit(kvm)
-
 	state, err := VMStateFromString(vm.State)
 	if err != nil {
 		return fmt.Errorf("unable to parse state for vm %s: %w", vm.VMID, err)
@@ -174,40 +170,52 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	kvm.State = state
 
-	if state == VM_RUNNING || state == VM_PAUSED {
-		log.Info("finding process for vm %s (ID: %s)", name, vm.VMID)
-
-		proc, err := os.FindProcess(vm.PID)
-		if err != nil {
-			return fmt.Errorf("unable to find QEMU process for vm %s: %w", vm.VMID, err)
-		}
-
-		// Channel to signal when the process has exited
-		var wait = make(chan bool)
-
-		kvm.waitForExit(proc, wait)
-
-		log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
-
-		if err := kvm.connectQMP(); err != nil {
-			return fmt.Errorf("unable to connect QMP for vm %s: %w", vm.VMID, err)
-		}
-
-		go kvm.qmpLogger()
-
-		if !kvm.Baremetal {
-			log.Info("connecting to VNC for vm %s (ID: %s)", name, vm.VMID)
-		}
-
-		if err := kvm.connectVNC(); err != nil {
-			return fmt.Errorf("unable to connect VNC for vm %s: %w", vm.VMID, err)
-		}
-
-		kvm.waitToKill(proc, wait)
-		kvm.Connect(ns.ccServer)
+	if state != VM_RUNNING && state != VM_PAUSED {
+		addRecoveredVM(ns, kvm)
+		return nil
 	}
 
+	log.Info("finding process for vm %s (ID: %s)", name, vm.VMID)
+
+	proc, err := os.FindProcess(vm.PID)
+	if err != nil {
+		return fmt.Errorf("unable to find QEMU process for vm %s: %w", vm.VMID, err)
+	}
+
+	log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
+
+	if err := kvm.connectQMP(); err != nil {
+		return fmt.Errorf("unable to connect QMP for vm %s: %w", vm.VMID, err)
+	}
+
+	go kvm.qmpLogger()
+
+	if !kvm.Baremetal {
+		log.Info("connecting to VNC for vm %s (ID: %s)", name, vm.VMID)
+	}
+
+	if err := kvm.connectVNC(); err != nil {
+		return fmt.Errorf("unable to connect VNC for vm %s: %w", vm.VMID, err)
+	}
+
+	addRecoveredVM(ns, kvm)
+
+	// Channel to signal when the process has exited
+	var wait = make(chan bool)
+
+	// waitForExit closes the VNC shim, so it starts after connectVNC
+	kvm.waitForExit(proc, wait)
+	kvm.waitToKill(proc, wait)
+
+	kvm.Connect(ns.ccServer)
+
 	return nil
+}
+
+// addRecoveredVM adds vm to ns.
+func addRecoveredVM(ns *Namespace, vm *KvmVM) {
+	ns.VMs.m[vm.ID] = vm
+	ns.VMs.hookExit(vm)
 }
 
 // nameBonds sets the names of the bonds of a saved configuration. The names have
