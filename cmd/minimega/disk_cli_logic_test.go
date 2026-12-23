@@ -71,6 +71,77 @@ func TestDiskCommandArgs(t *testing.T) {
 	}
 }
 
+func TestDiskSnapshotNoDestination(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), "raw"))
+
+	dst := runCmdOK(t, h.ns, "disk snapshot base")[0].Response
+	if !strings.HasPrefix(dst, h.files+"/snapshot") {
+		t.Errorf("destination = %q, want a file in %s", dst, h.files)
+	}
+
+	calls := h.calls(t)
+	want := "qemu-img create -f qcow2 -b base -F raw " + strings.ReplaceAll(dst, h.dir, "DIR")
+	if got := calls[len(calls)-1]; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestDiskCommandErrors(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		fail string // the subcommand of qemu-img that fails
+		want string
+	}{
+		{"disk create raw a 1G", "create", ""},
+		{"disk commit a", "commit", "[image FILES/a] boom: exit status 1"},
+		{"disk resize a 1G", "resize", "[image FILES/a] boom: exit status 1"},
+		{"disk rebase a", "rebase", "[image FILES/a] boom: exit status 1"},
+		{"disk rebase a base", "rebase", "[image FILES/a] boom: exit status 1"},
+		{"disk rebase a base", "info", "[image FILES/a] error getting info for backing file: [image FILES/base] boom"},
+		{"disk snapshot base new", "create", "[image FILES/base] boom: exit status 1"},
+		{"disk snapshot base new", "info", "[image FILES/base] error getting info: [image FILES/base] boom"},
+		{"disk info base", "info", "[image FILES/base] boom: exit status 1"},
+		{"disk info base recursive", "info", "[image FILES/base] boom: exit status 1"},
+	} {
+		t.Run(tc.cmd+" "+tc.fail, func(t *testing.T) {
+			h := diskTNew(t)
+			h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), "raw"))
+			h.write(t, "fail-"+tc.fail, "boom")
+
+			got := strings.ReplaceAll(runCmdErr(t, h.ns, tc.cmd), h.files, "FILES")
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("error = %q, want it to contain %q", got, tc.want)
+			}
+		})
+	}
+
+	// there is no relative path from an absolute folder to a relative one
+	for _, cmd := range []string{"disk snapshot base DIR/new", "disk rebase DIR/a base"} {
+		t.Run(cmd, func(t *testing.T) {
+			h := diskTNew(t)
+			h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), "raw"))
+			t.Chdir(*f_base)
+			*f_iomBase = "files"
+
+			got := runCmdErr(t, h.ns, strings.ReplaceAll(cmd, "DIR", h.dir))
+			if want := "relative to dst"; !strings.Contains(got, "[image files/base]") || !strings.Contains(got, want) {
+				t.Errorf("error = %q, want the image files/base and %q", got, want)
+			}
+		})
+	}
+
+	t.Run("snapshot without a files folder", func(t *testing.T) {
+		h := diskTNew(t)
+		*f_iomBase = h.dir + "/none"
+
+		runCmdErr(t, h.ns, "disk snapshot base")
+		if calls := h.calls(t); calls != nil {
+			t.Errorf("calls = %q, want none", calls)
+		}
+	})
+}
+
 func TestDiskInfoRows(t *testing.T) {
 	// a qemu-img that fails only for the chain
 	const failChain = `#!/bin/sh

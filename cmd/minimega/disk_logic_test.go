@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -343,4 +345,270 @@ func TestDiskInjectDeleteKeyword(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiskInjectExtractCommands(t *testing.T) {
+	const (
+		connect   = "connect DIR/base/files/img"
+		mount     = "mount -w DIR/dev/nbd0p1 MNT"
+		flush     = "blockdev --flushbufs DIR/dev/nbd0p1"
+		connectRO = "connect-ro DIR/base/files/img"
+		mountRO   = "mount -r DIR/dev/nbd0p1 MNT"
+	)
+
+	busy := func(string, int) error { return syscall.EBUSY }
+
+	for _, tc := range []struct {
+		name, cmd string
+		setup     func(t *testing.T, h *diskTHost)
+		wantErr   string
+		calls     []string
+		tree      []string
+		files     map[string]string // content of files of the host
+		mounted   bool              // the mount point stays
+	}{
+		{
+			name:  "inject",
+			cmd:   "disk inject img files DIR/src/f:/a/b DIR/src:c",
+			calls: []string{connect, mount, flush, "unmount", "disconnect"},
+			tree:  []string{"a", "a/b", "c", "c/f", "old"},
+			files: map[string]string{"tree/a/b": "new", "tree/c/f": "new"},
+		},
+		{
+			name:  "inject with options and no partition",
+			cmd:   `disk inject img:none options "-t fat -o offset=1" files DIR/src/f:b`,
+			calls: []string{connect, "mount -t fat -o offset=1 DIR/dev/nbd0 MNT", "blockdev --flushbufs DIR/dev/nbd0", "unmount", "disconnect"},
+			tree:  []string{"b", "old"},
+		},
+		{
+			name: "inject below a link loop",
+			cmd:  "disk inject img files DIR/src/f:/loop/x",
+			setup: func(t *testing.T, h *diskTHost) {
+				h.link(t, "loop", "tree/loop")
+			},
+			wantErr: "too many links",
+			calls:   []string{connect, mount, "unmount", "disconnect"},
+			tree:    []string{"loop", "old"},
+		},
+		{
+			name:  "delete",
+			cmd:   "disk inject img delete files old,none",
+			calls: []string{connect, mount, flush, "unmount", "disconnect"},
+		},
+		{
+			name: "delete through a link",
+			cmd:  "disk inject img delete files out/f",
+			setup: func(t *testing.T, h *diskTHost) {
+				h.link(t, h.dir+"/src", "tree/out")
+			},
+			wantErr: "error deleting 'out/f': path escapes the image",
+			calls:   []string{connect, mount, "unmount", "disconnect"},
+			tree:    []string{"old", "out"},
+			files:   map[string]string{"src/f": "new"},
+		},
+		{
+			name:  "extract",
+			cmd:   "disk extract img:1 files old:DIR/out/new",
+			calls: []string{connectRO, mountRO, "unmount", "disconnect"},
+			tree:  []string{"old"},
+			files: map[string]string{"out/new": "guest"},
+		},
+		{
+			name:    "extract below a file",
+			cmd:     "disk extract img files old:DIR/src/f/x",
+			wantErr: "error creating destination directory",
+			calls:   []string{connectRO, mountRO, "unmount", "disconnect"},
+			tree:    []string{"old"},
+		},
+		{
+			name: "extract a folder to a file",
+			cmd:  "disk extract img files d:DIR/src/f",
+			setup: func(t *testing.T, h *diskTHost) {
+				h.write(t, "tree/d/x", "")
+			},
+			wantErr: "cannot overwrite non-directory",
+			calls:   []string{connectRO, mountRO, "unmount", "disconnect"},
+			tree:    []string{"d", "d/x", "old"},
+			files:   map[string]string{"src/f": "new"},
+		},
+		{
+			name:    "extract from a missing folder",
+			cmd:     "disk extract img files none/x:DIR/x",
+			wantErr: "error accessing 'none/x' in image",
+			calls:   []string{connectRO, mountRO, "unmount", "disconnect"},
+			tree:    []string{"old"},
+		},
+		{name: "inject bad pair", cmd: "disk inject img files a", wantErr: "expected src:dst pairs", tree: []string{"old"}},
+		{name: "extract bad pair", cmd: "disk extract img files a", wantErr: "expected src:dst pairs", tree: []string{"old"}},
+		{name: "inject too many colons", cmd: "disk inject img:1:2 files a:b", wantErr: "too many ':'s", tree: []string{"old"}},
+		{name: "extract too many colons", cmd: "disk extract img:1:2 files a:b", wantErr: "too many ':'s", tree: []string{"old"}},
+		{
+			name: "no nbd module",
+			cmd:  "disk inject img files a:b",
+			setup: func(*testing.T, *diskTHost) {
+				modprobe = func() error { return errors.New("no nbd") }
+			},
+			wantErr: "no nbd",
+			tree:    []string{"old"},
+		},
+		{
+			name: "no base folder",
+			cmd:  "disk inject img files a:b",
+			setup: func(_ *testing.T, h *diskTHost) {
+				*f_base = h.dir + "/none"
+			},
+			wantErr: "no such file or directory",
+			tree:    []string{"old"},
+		},
+		{
+			name: "no connection",
+			cmd:  "disk extract img files a:b",
+			setup: func(*testing.T, *diskTHost) {
+				connectDeviceReadOnly = func(string) (string, error) { return "", errors.New("no device") }
+			},
+			wantErr: "no device",
+			tree:    []string{"old"},
+		},
+		{
+			name: "wrong partition and failed disconnect",
+			cmd:  "disk extract img:2 files a:b",
+			setup: func(*testing.T, *diskTHost) {
+				disconnectDevice = func(string) error { return errors.New("no disconnect") }
+			},
+			wantErr: "desired partition 2 not found",
+			calls:   []string{connectRO},
+			tree:    []string{"old"},
+		},
+		{
+			name: "no partitions",
+			cmd:  "disk extract img files a:b",
+			setup: func(t *testing.T, h *diskTHost) {
+				if err := os.Remove(h.dir + "/dev/nbd0p1"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "no partitions found on image",
+			calls:   []string{connectRO, "disconnect"},
+			tree:    []string{"old"},
+		},
+		{
+			name: "no device file",
+			cmd:  "disk extract img files a:b",
+			setup: func(t *testing.T, h *diskTHost) {
+				if err := os.Remove(h.dir + "/dev/nbd0"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "nbd0: no such file or directory",
+			calls:   []string{connectRO, "disconnect"},
+			tree:    []string{"old"},
+		},
+		{
+			name: "failed flush",
+			cmd:  "disk inject img delete files old",
+			setup: func(t *testing.T, h *diskTHost) {
+				h.write(t, "fail-blockdev", "boom")
+			},
+			wantErr: "unable to flush: boom",
+			calls:   []string{connect, mount, flush, "unmount", "disconnect"},
+		},
+		{
+			name:    "failed unmount",
+			cmd:     "disk inject img delete files old",
+			setup:   func(*testing.T, *diskTHost) { unmount = busy },
+			wantErr: "the image changed, but cleanup failed: unable to unmount",
+			calls:   []string{connect, mount, flush},
+			mounted: true,
+		},
+		{
+			name:    "missing source and failed unmount",
+			cmd:     "disk extract img files none:DIR/x",
+			setup:   func(*testing.T, *diskTHost) { unmount = busy },
+			wantErr: "error accessing 'none' in image",
+			calls:   []string{connectRO, mountRO},
+			tree:    []string{"old"},
+			mounted: true,
+		},
+		{
+			name:    "extract and failed unmount",
+			cmd:     "disk extract img files old:DIR/out/new",
+			setup:   func(*testing.T, *diskTHost) { unmount = busy },
+			wantErr: "the files were copied, but cleanup failed: unable to unmount",
+			calls:   []string{connectRO, mountRO},
+			tree:    []string{"old"},
+			files:   map[string]string{"out/new": "guest"},
+			mounted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := diskTNew(t)
+			h.write(t, "src/f", "new")
+			h.write(t, "tree/old", "guest")
+			if tc.setup != nil {
+				tc.setup(t, h)
+			}
+
+			cmd := strings.ReplaceAll(tc.cmd, "DIR", h.dir)
+			if tc.wantErr == "" {
+				runCmdOK(t, h.ns, cmd)
+			} else if got := runCmdErr(t, h.ns, cmd); !strings.Contains(got, tc.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", got, tc.wantErr)
+			}
+
+			if d := cmp.Diff(tc.calls, h.calls(t)); d != "" {
+				t.Errorf("calls (-want +got):\n%s", d)
+			}
+			if d := cmp.Diff(tc.tree, h.list(t, "tree")); d != "" {
+				t.Errorf("tree (-want +got):\n%s", d)
+			}
+			for name, want := range tc.files {
+				if got := readFile(t, filepath.Join(h.dir, name)); got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
+
+			mnts, err := filepath.Glob(h.dir + "/base/dstImg*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mounted := len(mnts) != 0; mounted != tc.mounted {
+				t.Errorf("mount points = %q, want one: %v", mnts, tc.mounted)
+			}
+		})
+	}
+
+	t.Run("failed mount", func(t *testing.T) {
+		h := diskTNew(t)
+		h.write(t, "fail-mount", "boom")
+
+		got := runCmdErr(t, h.ns, "disk inject img files a:b")
+		for _, want := range []string{"[mount -w ", "[mount -t ntfs-3g "} {
+			if !strings.Contains(got, want) {
+				t.Errorf("error = %q, want it to contain %q", got, want)
+			}
+		}
+		if n := strings.Count(got, "boom: exit status 1"); n != 2 {
+			t.Errorf("error = %q, want the output of mount two times", got)
+		}
+
+		want := slices.Concat(
+			[]string{connect},
+			slices.Repeat([]string{mount}, 5),
+			slices.Repeat([]string{"mount -t ntfs-3g DIR/dev/nbd0p1 MNT"}, 5),
+			[]string{"disconnect"},
+		)
+		if d := cmp.Diff(want, h.calls(t)); d != "" {
+			t.Errorf("calls (-want +got):\n%s", d)
+		}
+	})
+}
+
+func TestMountedImageCloseErrors(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "mnt/f", "")
+	disconnectDevice = func(string) error { return errors.New("no disconnect") }
+
+	err := (&mountedImage{nbdPath: h.dir + "/dev/nbd0", mntDir: h.dir + "/mnt"}).Close()
+	wantErr(t, err, "no disconnect")
+	wantErr(t, err, "unable to remove mount point")
 }
