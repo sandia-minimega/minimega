@@ -467,4 +467,42 @@ func TestDefault(t *testing.T) {
 	if diff := cmp.Diff([][]string{{"bar//b", "300"}}, Default.Tabular("")); diff != "" {
 		t.Errorf("Default.Tabular() after Delete() mismatch (-want +got):\n%s", diff)
 	}
+
+	if err := SetStartRange(500, 510); err != nil {
+		t.Errorf("SetStartRange() = %v, want nil", err)
+	}
+	if err := SetRange("", 600, 610); err != nil {
+		t.Errorf("SetRange() = %v, want nil", err)
+	}
+	Reset()
+	if diff := cmp.Diff(map[string]Range{"": {Min: 500, Max: 510, Next: 500}}, Default.GetRanges()); diff != "" {
+		t.Errorf("Default.GetRanges() after Reset() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// A hold from before Reset does not end a newer hold on the same VLAN.
+func TestResetHold(t *testing.T) {
+	v := NewVLANs()
+
+	var releases []func()
+	for range 2 {
+		v.Reset()
+		if err := v.Blacklist(101); err != nil {
+			t.Fatal(err)
+		}
+		release, err := v.HoldBlacklisted(101)
+		if err != nil {
+			t.Fatal(err)
+		}
+		releases = append(releases, release)
+	}
+
+	releases[0]()
+	if _, err := v.ParseVLAN("", "101"); err == nil {
+		t.Error("an old release ended the newer hold")
+	}
+	releases[1]()
+	if got, err := v.ParseVLAN("", "101"); err != nil || got != 101 {
+		t.Errorf("ParseVLAN() = %v, %v, want 101, nil", got, err)
+	}
 }

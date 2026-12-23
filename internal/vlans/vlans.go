@@ -40,6 +40,9 @@ type VLANs struct {
 
 	ranges map[string]*Range
 
+	// start is the default range after Reset
+	start Range
+
 	// held contains the blacklisted VLANs that are being removed from the
 	// blacklist and the ID of each hold
 	held   map[int]uint64
@@ -49,17 +52,18 @@ type VLANs struct {
 }
 
 func NewVLANs() *VLANs {
+	start := Range{
+		Min:  VLANStart,
+		Max:  VLANEnd,
+		Next: VLANStart,
+	}
+
 	return &VLANs{
 		byVLAN:  make(map[int]Alias),
 		byAlias: make(map[Alias]int),
 		held:    make(map[int]uint64),
-		ranges: map[string]*Range{
-			"": &Range{
-				Min:  VLANStart,
-				Max:  VLANEnd,
-				Next: VLANStart,
-			},
-		},
+		start:   start,
+		ranges:  map[string]*Range{"": &start},
 	}
 }
 
@@ -294,6 +298,36 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 	}
 
 	return nil
+}
+
+// SetStartRange sets the default range, and Reset goes back to it.
+func (v *VLANs) SetStartRange(min, max int) error {
+	if err := v.SetRange("", min, max); err != nil {
+		return err
+	}
+
+	v.Lock()
+	defer v.Unlock()
+
+	v.start = Range{Min: min, Max: max, Next: min}
+
+	return nil
+}
+
+// Reset removes the aliases, the blacklist, the holds, and the ranges, and sets
+// the default range to the start range.
+func (v *VLANs) Reset() {
+	v.Lock()
+	defer v.Unlock()
+
+	// keep holdID, so that the release of an old hold does not end a new one
+	clear(v.byVLAN)
+	clear(v.byAlias)
+	clear(v.held)
+	clear(v.ranges)
+
+	start := v.start
+	v.ranges[""] = &start
 }
 
 // GetRanges returns a copy of the ranges currently in use.
@@ -540,6 +574,12 @@ func Delete(namespace, alias string) {
 }
 func SetRange(prefix string, min, max int) error {
 	return Default.SetRange(prefix, min, max)
+}
+func SetStartRange(min, max int) error {
+	return Default.SetStartRange(min, max)
+}
+func Reset() {
+	Default.Reset()
 }
 func GetRanges() map[string]Range {
 	return Default.GetRanges()

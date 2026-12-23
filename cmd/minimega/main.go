@@ -358,7 +358,7 @@ func main() {
 		log.Fatal("expected min < max for VLAN range")
 	}
 
-	if err := vlans.SetRange("", min, max); err != nil {
+	if err := vlans.SetStartRange(min, max); err != nil {
 		log.Fatal("unable to set default VLAN range to %s: %v", *f_vlanRange, err)
 	}
 

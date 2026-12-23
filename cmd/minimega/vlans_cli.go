@@ -277,7 +277,8 @@ func cliClearVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 	if prefix == Wildcard {
 		log.Info("resetting VLAN state")
-		vlans.Default = vlans.NewVLANs()
+		vlans.Reset()
+		writeVLANState()
 		return nil
 	}
 
@@ -295,11 +296,8 @@ func cliClearVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Res
 		return errors.New("invalid VLAN (0 <= vlan < 4096)")
 	}
 
-	// "clear vlans all" can replace vlans.Default while this command runs
-	allocated := vlans.Default
-
 	// While the VLAN is held, commands cannot look it up and start to use it
-	release, err := allocated.HoldBlacklisted(vlan)
+	release, err := vlans.Default.HoldBlacklisted(vlan)
 	if err != nil {
 		return err
 	}
@@ -319,7 +317,7 @@ func cliClearVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Res
 		return fmt.Errorf("VLAN %v is in use by %v", vlan, strings.Join(users, ", "))
 	}
 
-	if err := allocated.Unblacklist(vlan); err != nil {
+	if err := vlans.Default.Unblacklist(vlan); err != nil {
 		return err
 	}
 

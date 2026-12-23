@@ -129,3 +129,46 @@ func TestVLANRangeCommand(t *testing.T) {
 		}
 	}
 }
+
+// Bug: "clear vlans all" dropped the range of -vlanrange and left the vlans file.
+func TestClearVLANsAll(t *testing.T) {
+	def, ns := &Namespace{Name: DefaultNamespace}, &Namespace{Name: "ns"}
+	setupClearVLANsBlacklist(t, def, ns)
+	if err := vlans.SetStartRange(500, 510); err != nil {
+		t.Fatal(err)
+	}
+	if err := vlans.AddAlias(ns.Name, "lan", 101); err != nil {
+		t.Fatal(err)
+	}
+	writeState("vlans", vlanInfo)
+	runCmdOK(t, ns, "vlans blacklist 102")
+	runCmdOK(t, ns, "vlans range 200 210")
+	runCmdOK(t, def, "vlans range 300 310")
+
+	runCmdOK(t, ns, "clear vlans all")
+	if diff := cmp.Diff(map[string]vlans.Range{"": {Min: 500, Max: 510, Next: 500}}, vlans.GetRanges()); diff != "" {
+		t.Errorf("ranges (-want +got):\n%s", diff)
+	}
+	if aliases, black := netTAliases(), vlans.GetBlacklist(); len(aliases) != 0 || len(black) != 0 {
+		t.Errorf("aliases %v and blacklist %v, want none", aliases, black)
+	}
+	if got := netTFile(t, "vlans"); got != "" {
+		t.Errorf("vlans file %q, want no alias", got)
+	}
+}
+
+// Bug: "clear vlans all" replaced the VLAN table with no lock.
+func TestClearVLANsAllRace(t *testing.T) {
+	setupClearVLANsBlacklist(t)
+	ns := &Namespace{Name: "ns"}
+	c := minicli.MustCompile("clear vlans all")
+
+	nsTRace(
+		func(int) {
+			if err := cliClearVLANs(ns, c, &minicli.Response{}); err != nil {
+				t.Error(err)
+			}
+		},
+		func(int) { vlans.GetBlacklist() },
+	)
+}

@@ -22,6 +22,7 @@ type vlansModel struct {
 	aliases map[Alias]int
 	black   map[int]bool
 	ranges  map[string][2]int
+	start   [2]int // the default range after reset
 
 	// held has the release functions of the active holds, stale those of the holds that ended
 	held  map[int]func()
@@ -33,6 +34,7 @@ func newVLANsModel() *vlansModel {
 		aliases: map[Alias]int{},
 		black:   map[int]bool{},
 		ranges:  map[string][2]int{"": {VLANStart, VLANEnd}},
+		start:   [2]int{VLANStart, VLANEnd},
 		held:    map[int]func(){},
 	}
 }
@@ -102,6 +104,27 @@ func (m *vlansModel) delete(namespace, prefix string) {
 	} else {
 		delete(m.ranges, namespace)
 	}
+}
+
+func (m *vlansModel) reset() {
+	clear(m.aliases)
+	clear(m.black)
+	m.ranges = map[string][2]int{"": m.start}
+	for vlan := range m.held {
+		m.endHold(vlan)
+	}
+}
+
+// rangeErr returns true if the range is not valid for the namespace.
+func (m *vlansModel) rangeErr(namespace string, lo, hi int) bool {
+	res := !exists(lo) || !exists(hi-1)
+	for ns, r := range m.ranges {
+		if ns != namespace && ns != "" {
+			res = res || (lo < r[1] && r[0] < hi)
+		}
+	}
+
+	return res
 }
 
 // check compares the public results of v with the model.
@@ -342,13 +365,7 @@ func TestVLANsStateMachine(t *testing.T) {
 				ns, lo := namespaces.Draw(t, "namespace"), anyVLAN.Draw(t, "min")
 				hi := lo + rapid.IntRange(1, 4).Draw(t, "size")
 
-				wantErr := !exists(lo) || !exists(hi-1)
-				for ns2, r := range m.ranges {
-					if ns2 != ns && ns2 != "" {
-						wantErr = wantErr || (lo < r[1] && r[0] < hi)
-					}
-				}
-
+				wantErr := m.rangeErr(ns, lo, hi)
 				err := v.SetRange(ns, lo, hi)
 				if (err != nil) != wantErr {
 					t.Fatalf("SetRange(%q, %v, %v) = %v with the ranges %v, want an error: %v", ns, lo, hi, err, m.ranges, wantErr)
@@ -356,6 +373,24 @@ func TestVLANsStateMachine(t *testing.T) {
 				if err == nil {
 					m.ranges[ns] = [2]int{lo, hi}
 				}
+			},
+			"set start range": func(t *rapid.T) {
+				lo := anyVLAN.Draw(t, "min")
+				hi := lo + rapid.IntRange(1, 4).Draw(t, "size")
+
+				wantErr := m.rangeErr("", lo, hi)
+				err := v.SetStartRange(lo, hi)
+				if (err != nil) != wantErr {
+					t.Fatalf("SetStartRange(%v, %v) = %v with the ranges %v, want an error: %v", lo, hi, err, m.ranges, wantErr)
+				}
+				if err == nil {
+					m.start = [2]int{lo, hi}
+					m.ranges[""] = m.start
+				}
+			},
+			"reset": func(t *rapid.T) {
+				v.Reset()
+				m.reset()
 			},
 			"": func(t *rapid.T) { m.check(t, v) },
 		})
