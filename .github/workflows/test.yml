@@ -23,6 +23,7 @@ jobs:
     name: Run Tests
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -104,6 +105,7 @@ jobs:
     # job above.
     name: Run Open vSwitch Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
