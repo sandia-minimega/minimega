@@ -5,13 +5,20 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/peterh/liner"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // cliTNamespace registers a new namespace that has only this host.
@@ -113,4 +120,105 @@ func cliTParallel(n int, fns ...func(i int)) {
 		}
 	}
 	wg.Wait()
+}
+
+// cliTActive makes ns the active namespace until the test ends.
+func cliTActive(t *testing.T, ns *Namespace) {
+	t.Helper()
+
+	set := func(name string) string {
+		namespaceLock.Lock()
+		defer namespaceLock.Unlock()
+
+		old := namespace
+		namespace = name
+
+		return old
+	}
+
+	old := set(ns.Name)
+	t.Cleanup(func() { set(old) })
+}
+
+// cliTLog returns the count of messages at WARN and above that contain text.
+func cliTLog(t *testing.T) (count func(text string) int) {
+	t.Helper()
+
+	ring := log.NewRing(256)
+	log.AddLogRing(t.Name(), ring, log.WARN)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	return func(text string) int {
+		n := 0
+		for _, l := range ring.Dump() {
+			if strings.Contains(l, text) {
+				n++
+			}
+		}
+
+		return n
+	}
+}
+
+// cliTPrompter is a prompter that gives each input in turn, a string or an
+// error, and then io.EOF.
+type cliTPrompter struct {
+	inputs   []any
+	onPrompt func() // called in each Prompt, when it is not nil
+
+	prompts   []string
+	history   []string
+	completer liner.Completer
+}
+
+func (p *cliTPrompter) Prompt(s string) (string, error) {
+	p.prompts = append(p.prompts, s)
+	if p.onPrompt != nil {
+		p.onPrompt()
+	}
+
+	if len(p.prompts) > len(p.inputs) {
+		return "", io.EOF
+	}
+
+	switch v := p.inputs[len(p.prompts)-1].(type) {
+	case error:
+		return "", v
+	default:
+		return v.(string), nil
+	}
+}
+
+func (p *cliTPrompter) AppendHistory(s string) { p.history = append(p.history, s) }
+
+func (p *cliTPrompter) SetCtrlCAborts(bool) {}
+
+func (p *cliTPrompter) SetTabCompletionStyle(liner.TabStyle) {}
+
+func (p *cliTPrompter) SetCompleter(c liner.Completer) { p.completer = c }
+
+// A stdin that cannot be read, as nohup gives, made cliLocal use a full core.
+func TestCLILocalReadError(t *testing.T) {
+	cliTActive(t, cliTNamespace(t, "cli-local-read-error"))
+	logged := cliTLog(t)
+
+	old := promptRetryDelay
+	promptRetryDelay = 50 * time.Millisecond
+	t.Cleanup(func() { promptRetryDelay = old })
+
+	err := errors.New("bad file descriptor")
+	p := &cliTPrompter{inputs: []any{err, err}}
+
+	start := time.Now()
+	cliLocal(p)
+	if d := time.Since(start); d < 2*promptRetryDelay {
+		t.Errorf("cliLocal took %v for two errors, want %v or longer", d, 2*promptRetryDelay)
+	}
+
+	if len(p.prompts) != 3 {
+		t.Errorf("cliLocal prompted %d times, want 3", len(p.prompts))
+	}
+	if n := logged("bad file descriptor"); n != 1 {
+		t.Errorf("the error was logged %d times, want 1", n)
+	}
 }

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
@@ -440,6 +441,9 @@ type prompter interface {
 	SetCompleter(liner.Completer)
 }
 
+// promptRetryDelay is the pause after a failed read of the command line.
+var promptRetryDelay = time.Second
+
 // local command line interface, wrapping readline
 func cliLocal(input prompter) {
 	input.SetCtrlCAborts(true)
@@ -447,6 +451,7 @@ func cliLocal(input prompter) {
 	input.SetCompleter(cliCompleter)
 
 	tty := minipager.IsTerminal()
+	failed := false
 
 	for {
 		ns := GetNamespace()
@@ -458,6 +463,15 @@ func cliLocal(input prompter) {
 			continue
 		} else if err == io.EOF {
 			break
+		} else if err != nil {
+			// nohup gives a stdin that always fails, so log it one time
+			if !failed {
+				log.Error("unable to read the command line: %v", err)
+				failed = true
+			}
+
+			time.Sleep(promptRetryDelay)
+			continue
 		}
 
 		line = strings.TrimSpace(line)
