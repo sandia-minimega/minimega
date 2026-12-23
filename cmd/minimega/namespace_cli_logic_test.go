@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -98,6 +99,45 @@ func TestNamespaceHostsRace(t *testing.T) {
 
 	if got := runCmdOK(t, ns, "ns hosts")[0].Response; got != hostname {
 		t.Errorf("hosts = %q, want %q", got, hostname)
+	}
+}
+
+// "ns queueing" and "ns load" read the setting while the same command set it.
+func TestNamespaceSettingsRace(t *testing.T) {
+	ns := nsTNew(t, "settings")
+
+	for _, tc := range []struct{ cmd, value, old string }{
+		{"ns queueing", "true", "false"},
+		{"ns load", "netcommit", "cpucommit"},
+	} {
+		t.Run(strings.Fields(tc.cmd)[1], func(t *testing.T) {
+			nsTRace(
+				func(int) { runCmdOK(t, ns, tc.cmd+" "+tc.value) },
+				func(int) {
+					if got := runCmdOK(t, ns, tc.cmd)[0].Response; got != tc.value && got != tc.old {
+						t.Errorf("%v = %q, want %q or %q", tc.cmd, got, tc.value, tc.old)
+					}
+				},
+			)
+			if got := runCmdOK(t, ns, tc.cmd)[0].Response; got != tc.value {
+				t.Errorf("%v = %q, want %q", tc.cmd, got, tc.value)
+			}
+		})
+	}
+}
+
+// "vm launch" read the queueing setting while "ns queueing" set it.
+func TestLaunchQueueingRace(t *testing.T) {
+	ns := nsTNew(t, "launchrace")
+	ns.Hosts = map[string]bool{} // so that no VM launches
+
+	nsTRace(
+		func(i int) { runCmd(t, ns, fmt.Sprintf("vm launch kvm a%d", i)) },
+		func(int) { runCmdOK(t, ns, "ns queueing true") },
+	)
+
+	if n := len(ns.queued()); n != 200 {
+		t.Errorf("the queue has %d entries, want 200", n)
 	}
 }
 

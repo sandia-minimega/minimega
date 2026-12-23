@@ -206,6 +206,38 @@ func TestSaveNameWithEscape(t *testing.T) {
 	}
 }
 
+// "ns queueing" during "ns save" gave a script that queues the VMs and does
+// not launch them.
+func TestSaveQueueingChanges(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprint(before), func(t *testing.T) {
+			ns := nsTNew(t, "queueing")
+			ns.QueueVMs = before
+			nsTKVM(t, ns, 1, "x", VM_RUNNING, func(map[string]interface{}) interface{} {
+				ns.configLock.Lock()
+				defer ns.configLock.Unlock()
+				ns.QueueVMs = !before
+				return ret(map[string]interface{}{})
+			})
+
+			runCmdOK(t, ns, "ns save x")
+			if ns.queueing() == before {
+				t.Fatal("the setting did not change during the save")
+			}
+
+			b, err := os.ReadFile(filepath.Join(*f_iomBase, "saved", "x", "launch.mm"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			queues := strings.Contains(string(b), "\nns queueing true\n")
+			launches := strings.Contains(string(b), "\nvm launch\n")
+			if queues != before || launches != before {
+				t.Errorf("the script queues VMs = %v and launches the queue = %v, want %v for both", queues, launches, before)
+			}
+		})
+	}
+}
+
 // "clear namespace" failed when a tap went away with its bridge, and the next
 // try panicked: "close of closed channel".
 func TestClearNamespaceTapGone(t *testing.T) {
@@ -419,6 +451,26 @@ func TestScheduleAssignmentRace(t *testing.T) {
 			},
 		)
 	})
+}
+
+// "ns load" during "ns schedule" gave the scheduler no function to sort the
+// hosts, which panicked with two hosts.
+func TestScheduleLoadRace(t *testing.T) {
+	ns := nsTNew(t, "load")
+	nsTQueue(ns, "", "a")
+
+	nsTRace(
+		func(i int) { runCmdOK(t, ns, "ns load "+[]string{"netcommit", "cpucommit"}[i%2]) },
+		func(int) { runCmdOK(t, ns, "ns schedule dry-run") },
+		func(int) {
+			for range 100 {
+				if ns.hostSortFn() == nil {
+					t.Error("no function to sort the hosts")
+					return
+				}
+			}
+		},
+	)
 }
 
 // "ns schedule mv" removed the VM from the queue, so a later launch lost it.

@@ -73,13 +73,14 @@ type Namespace struct {
 	// Names of mirrors associated with this namespace
 	Mirrors map[string]bool
 
-	// How to determine which host is least loaded
+	// How to determine which host is least loaded, protected by configLock
 	HostSortBy string
 
 	VMs  // embed VMs for this namespace
 	vmID *Counter
 
-	// QueuedVMs toggles whether we should queue VMs or not when launching
+	// QueuedVMs toggles whether we should queue VMs or not when launching.
+	// Protected by configLock.
 	QueueVMs bool
 
 	vmConfig      VMConfig
@@ -427,6 +428,27 @@ func nameTaken(taken map[string][]string, name, state string) (string, error) {
 	return caseConflictWarning(fmt.Sprintf("vm name `%s` conflicts with queued vm `%s`", name, others[0])), nil
 }
 
+// queueing returns QueueVMs.
+func (n *Namespace) queueing() bool {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	return n.QueueVMs
+}
+
+// loadBy returns HostSortBy.
+func (n *Namespace) loadBy() string {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	return n.HostSortBy
+}
+
+// hostSortFn returns the function that sorts the hosts by HostSortBy.
+func (n *Namespace) hostSortFn() hostSortBy {
+	return hostSortByFns[n.loadBy()]
+}
+
 // queued returns a copy of queue.
 func (n *Namespace) queued() []*QueuedVMs {
 	n.configLock.Lock()
@@ -530,13 +552,7 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	}
 
 	hostStats := n.hostStats()
-
-	var hostSorter hostSortBy
-	for k, fn := range hostSortByFns {
-		if n.HostSortBy == k {
-			hostSorter = fn
-		}
-	}
+	hostSorter := n.hostSortFn()
 
 	// resolve any "colocated" VMs for VMs that are already launched
 	for _, vm := range globalVMs(n) {
@@ -1009,7 +1025,8 @@ func (n *Namespace) Save(dir string) error {
 	f := bufio.NewWriter(out)
 
 	fmt.Fprintf(f, "namespace %q\n\n", n.Name)
-	fmt.Fprintf(f, "ns queueing %v\n\n", n.QueueVMs)
+	queueing := n.queueing()
+	fmt.Fprintf(f, "ns queueing %v\n\n", queueing)
 
 	// pause all vms
 	var respChan <-chan minicli.Responses
@@ -1117,7 +1134,7 @@ func (n *Namespace) Save(dir string) error {
 		fmt.Fprintf(f, "vm launch %v %q\n\n", vm.GetType(), vm.GetName())
 	}
 
-	if n.QueueVMs {
+	if queueing {
 		// This is needed in case queueing is enabled within the namespace
 		// for which VMs will be queued for launching until "vm launch"
 		// is called with no additional arguments.

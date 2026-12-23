@@ -325,12 +325,14 @@ func cliNamespaceLoad(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 	// check if we're updating the sort by func
 	for k := range hostSortByFns {
 		if c.BoolArgs[k] {
+			ns.configLock.Lock()
 			ns.HostSortBy = k
+			ns.configLock.Unlock()
 			return nil
 		}
 	}
 
-	resp.Response = ns.HostSortBy
+	resp.Response = ns.loadBy()
 	return nil
 }
 
@@ -362,13 +364,15 @@ func cliNamespaceQueue(ns *Namespace, c *minicli.Command, resp *minicli.Response
 
 func cliNamespaceQueueing(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if c.BoolArgs["true"] || c.BoolArgs["false"] {
+		ns.configLock.Lock()
 		ns.QueueVMs = c.BoolArgs["true"]
+		ns.configLock.Unlock()
 
 		if len(ns.queued()) > 0 {
 			log.Warn("queueing behavior changed when VMs already queued")
 		}
 	} else {
-		resp.Response = strconv.FormatBool(ns.QueueVMs)
+		resp.Response = strconv.FormatBool(ns.queueing())
 	}
 
 	return nil
