@@ -1167,6 +1167,9 @@ func (vm *KvmVM) waitForExit(p *os.Process, wait chan bool) {
 }
 
 func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
+	// a relaunch replaces vm.kill
+	kill := vm.kill
+
 	// Create goroutine to wait to kill the VM
 	go func() {
 		defer vm.cond.Signal()
@@ -1174,7 +1177,7 @@ func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
 		select {
 		case <-wait:
 			log.Info("VM %v exited", vm.ID)
-		case <-vm.kill:
+		case <-kill:
 			log.Info("Killing VM %v", vm.ID)
 			p.Kill()
 			<-wait

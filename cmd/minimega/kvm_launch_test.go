@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -150,6 +151,26 @@ func TestKVMLaunchCopyPasteUnsupported(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Bug: the goroutine that waits for vm kill read the kill channel with no lock,
+// so it raced with a relaunch, which replaces the channel.
+func TestKVMKillChannelOfRelaunch(t *testing.T) {
+	vm := testRunningKVM(1, "vm0", "kvmt")
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+
+	wait := make(chan bool)
+	vm.waitToKill(cmd.Process, wait)
+	old := vm.kill
+	vm.kill = make(chan bool)
+	close(old)
+
+	polltest.Within(t, "the old QEMU to end", func() { cmd.Wait() })
+	close(wait)
 }
 
 // kvmTServeQMP serves QMP on the socket at path until the test ends. A handler
