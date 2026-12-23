@@ -5,7 +5,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -272,3 +274,27 @@ func TestSetNamespaceMakesMissing(t *testing.T) {
 		t.Errorf("active namespace = %v, want x", ns)
 	}
 }
+
+// nsTLaunchFile replaces createLaunchFile until the test ends.
+func nsTLaunchFile(t *testing.T, fn func(string) (io.WriteCloser, error)) {
+	t.Helper()
+
+	old := createLaunchFile
+	createLaunchFile = fn
+	t.Cleanup(func() { createLaunchFile = old })
+}
+
+// "ns save" on a full disk gave a short launch.mm and no error.
+func TestSaveDiskFull(t *testing.T) {
+	ns := nsTNew(t, "full")
+	nsTLaunchFile(t, func(string) (io.WriteCloser, error) { return os.OpenFile("/dev/full", os.O_WRONLY, 0) })
+
+	if got := runCmdErr(t, ns, "ns save x"); !strings.Contains(got, "no space left on device") {
+		t.Errorf("error = %q, want no space left on device", got)
+	}
+}
+
+// nsTCloseError is a file that reports its write error at the close.
+type nsTCloseError struct{ io.Writer }
+
+func (nsTCloseError) Close() error { return errors.New("close failed") }

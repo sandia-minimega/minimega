@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -940,11 +941,14 @@ func (n *Namespace) Save(dir string) error {
 		return err
 	}
 
-	f, err := createLaunchFile(filepath.Join(dir, "launch.mm"))
+	out, err := createLaunchFile(filepath.Join(dir, "launch.mm"))
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer out.Close()
+
+	// f keeps the first write error until Flush
+	f := bufio.NewWriter(out)
 
 	fmt.Fprintf(f, "namespace %q\n\n", n.Name)
 	fmt.Fprintf(f, "ns queueing %v\n\n", n.QueueVMs)
@@ -1067,7 +1071,11 @@ func (n *Namespace) Save(dir string) error {
 	fmt.Fprintf(f, "vm stop all\n")
 	fmt.Fprintf(f, "vm start all\n")
 
-	return nil
+	if err := f.Flush(); err != nil {
+		return err
+	}
+
+	return out.Close()
 }
 
 // Start VMs matching target and setup interactions with namespace such as connecting
