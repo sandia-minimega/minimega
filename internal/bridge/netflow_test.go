@@ -197,3 +197,24 @@ func TestNetflowErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Bug: a netflow that started after the destroy of a bridge that existed before
+// minimega succeeded, and nothing stopped it.
+func TestNewNetflowDestroyedBridge(t *testing.T) {
+	cmds := useFakeCommands(t)
+
+	opt := goleak.IgnoreCurrent()
+	b := newTestBridge(&fakeReaper{})
+	if err := bridgesWith(b).DestroyBridge(b.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	if nf, err := b.NewNetflow(10); err == nil || err.Error() != "bridge test_bridge is destroyed" || nf != nil {
+		t.Errorf("NewNetflow = %v, %v, want an error", nf, err)
+	}
+	if b.nf != nil || cmds.has("netflow=@nf") {
+		t.Errorf("the destroyed bridge has the netflow %v after the commands %q", b.nf, cmds.cmds)
+	}
+
+	goleak.VerifyNone(t, opt)
+}

@@ -21,6 +21,10 @@ func (b *Bridge) NewNetflow(timeout int) (*gonetflow.Netflow, error) {
 
 	log.Info("creating netflow on bridge %v", b.Name)
 
+	if b.destroyed() {
+		return nil, fmt.Errorf("bridge %v is destroyed", b.Name)
+	}
+
 	if b.nf != nil {
 		return nil, fmt.Errorf("bridge already has a netflow object")
 	}
