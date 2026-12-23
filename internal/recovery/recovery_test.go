@@ -864,6 +864,10 @@ func TestRecoverVMs(t *testing.T) {
 		"102/cmdline": cmdline("qemu-system-x86_64", "-name", "3", "-uuid", "u-build"),
 		"105/stat":    qemuStat(105),
 		"105/cmdline": cmdline("qemu-system-x86_64", "-name", "5", "-uuid", "u-quit"),
+		"106/stat":    qemuStat(106),
+		"106/cmdline": cmdline("qemu-system-x86_64", "-name", "8", "-uuid", "u-err-run"),
+		"107/stat":    qemuStat(107),
+		"107/cmdline": cmdline("qemu-system-x86_64", "-name", "99", "-uuid", "u-err-id"),
 	})
 
 	root := newRoot(t)
@@ -872,6 +876,8 @@ func TestRecoverVMs(t *testing.T) {
 	addVM(t, root, "a", "u-pause", "2", ptr("PAUSED"))
 	addVM(t, root, "a", "u-run", "1", ptr("RUNNING\n"))
 	addVM(t, root, "b", "u-err", "6", ptr("ERROR"))
+	addVM(t, root, "b", "u-err-id", "9", ptr("ERROR"))
+	addVM(t, root, "b", "u-err-run", "8", ptr("ERROR"))
 	addVM(t, root, "b", "u-nobuild", "7", nil)
 	addVM(t, root, "b", "u-quit", "5", ptr("QUIT"))
 
@@ -896,8 +902,11 @@ func TestRecoverVMs(t *testing.T) {
 		},
 		"b": {
 			vm("b", "u-err", "6", "ERROR", 0),
+			vm("b", "u-err-id", "9", "ERROR", 0),
+			// Bug: the QEMU of a VM in ERROR or QUIT had no owner.
+			vm("b", "u-err-run", "8", "PAUSED", 106),
 			vm("b", "u-nobuild", "7", "QUIT", 0),
-			vm("b", "u-quit", "5", "QUIT", 0),
+			vm("b", "u-quit", "5", "PAUSED", 105),
 		},
 	}
 

@@ -271,3 +271,43 @@ func TestContainerFreezerErrors(t *testing.T) {
 	ctrTKill(t, vm)
 	ctrTReaped(t, vm)
 }
+
+// Bug: recovery gave a VM in ERROR or QUIT no process, also when its QEMU ran.
+// The next vm start then made a second QEMU.
+func TestRecoverQEMUOfEndedState(t *testing.T) {
+	for _, state := range []string{"ERROR", "QUIT"} {
+		t.Run(state, func(t *testing.T) {
+			ns := recTNamespace(t)
+			uuid := recTVM(t, ns, 7, map[string]string{"name": "vm7", "config": "vm config backchannel false\n", "state": state})
+			pid := recTQEMU(t, 7, uuid).Process.Pid
+			recTQMP(t, filepath.Join(*f_base, "7", "qmp"), nil)
+
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+			vm := recTKVM(t, ns, 7)
+			if got := vm.GetState(); got != VM_PAUSED || vm.GetPID() != pid {
+				t.Fatalf("recovered VM: state %v and PID %v, want %v and %v", got, vm.GetPID(), VM_PAUSED, pid)
+			}
+
+			runCmdOK(t, ns, "vm flush")
+			if ns.VMs.m[7] == nil {
+				t.Error("vm flush removed a VM that has a process")
+			}
+			if err := vm.Start(); err != nil {
+				t.Error(err)
+			}
+			if got := vm.GetState(); got != VM_RUNNING || vm.GetPID() != pid {
+				t.Errorf("after the start: state %v and PID %v, want %v and %v", got, vm.GetPID(), VM_RUNNING, pid)
+			}
+			polltest.Within(t, "the kill", func() {
+				if err := vm.Kill(); err != nil {
+					t.Error(err)
+				}
+			})
+			if got := vm.GetState(); got != VM_QUIT {
+				t.Errorf("state after the kill: %v, want %v", got, VM_QUIT)
+			}
+		})
+	}
+}

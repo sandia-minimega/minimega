@@ -34,14 +34,14 @@ type MinimegaQemuKVM struct {
 }
 
 // RecoverVMs attempts to read through and recover each VM linked in the
-// namespaces directory. If a VM's state is either RUNNING or PAUSED, an
-// existing QEMU process is searched for.
+// namespaces directory. It searches for the QEMU process of each VM. A VM in
+// ERROR or QUIT whose QEMU runs is returned as PAUSED.
 //
 // RecoverVMs skips a path under the namespaces directory that it cannot read,
-// a VM whose state file it cannot read, and a VM whose QEMU process has
-// another VM ID. It logs a warning for each one and returns the other VMs.
-// It returns an error only when it cannot read the namespaces directory
-// itself or the list of QEMU processes.
+// a VM whose state file it cannot read, and a VM in BUILDING, RUNNING, or
+// PAUSED whose QEMU process has another VM ID. It logs a warning for each one
+// and returns the other VMs. It returns an error only when it cannot read the
+// namespaces directory itself or the list of QEMU processes.
 func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 	nsDir := filepath.Join(root, "namespaces")
 
@@ -123,6 +123,12 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 			} else {
 				vm.State = "QUIT"
 			}
+		} else if proc, ok := procs[vm.UUID]; ok && proc.VMID == vm.VMID && (vm.State == "ERROR" || vm.State == "QUIT") {
+			// an older minimega set ERROR while QEMU ran, and one that ended
+			// during a relaunch left the old state
+			log.Warn("vm %s in namespace %s has the state %s, but its QEMU process %d runs -- recovering it as PAUSED", vm.UUID, vm.Namespace, vm.State, proc.PID)
+			vm.PID = proc.PID
+			vm.State = "PAUSED"
 		}
 
 		vms[vm.Namespace] = append(vms[vm.Namespace], vm)

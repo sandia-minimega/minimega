@@ -232,6 +232,18 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		if kvm.vncShim != nil {
 			kvm.vncShim.Close()
 		}
+
+		// RecoverVMs gave PAUSED to a VM saved in ERROR or QUIT: the match can
+		// be a process that is not its QEMU
+		saved, rerr := os.ReadFile(kvm.path("state"))
+		old, serr := VMStateFromString(strings.TrimSpace(string(saved)))
+		if rerr == nil && serr == nil && old&VM_KILLABLE == 0 {
+			log.Error("unable to connect QMP of vm %s (PID: %d): %v. Recovering it as %v with no process", vm.VMID, vm.PID, err, old)
+			kvm.State, kvm.Pid, kvm.VNCPort, kvm.vncShim = old, 0, 0, nil
+			addRecoveredVM(ns, kvm)
+			return nil
+		}
+
 		return fmt.Errorf("unable to connect QMP: %w", err)
 	}
 

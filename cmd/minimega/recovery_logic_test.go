@@ -355,6 +355,28 @@ func TestRecoverSkipsVMWithoutQMP(t *testing.T) {
 	}
 }
 
+// Bug: a stopped VM was not in the namespace after a recovery when a process that is
+// not its QEMU had its name and UUID.
+func TestRecoverEndedStateWithoutQMP(t *testing.T) {
+	old := recoverQMPTimeout
+	recoverQMPTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { recoverQMPTimeout = old })
+	for _, state := range []VMState{VM_ERROR, VM_QUIT} {
+		t.Run(state.String(), func(t *testing.T) {
+			ns := recTNamespace(t)
+			uuid := recTVM(t, ns, 7, map[string]string{"name": "vm7", "config": "vm config backchannel false\n", "state": state.String()})
+			recTQEMU(t, 7, uuid)
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+			vm := recTKVM(t, ns, 7)
+			if got := vm.GetState(); got != state || vm.GetPID() != 0 {
+				t.Errorf("recovered VM: state %v and PID %v, want %v and 0", got, vm.GetPID(), state)
+			}
+		})
+	}
+}
+
 // Bug: recovery kept the QMP connection of a VM that it skipped because the VNC shim had no port.
 func TestRecoverSkipsVMWithoutVNC(t *testing.T) {
 	testenv.NetNS(t)
