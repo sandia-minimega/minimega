@@ -19,6 +19,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // recTAndroid returns a VM that is not launched and whose emulator is a script.
@@ -272,4 +273,65 @@ func TestAndroidLifecycle(t *testing.T) {
 	if _, err := os.Stat(vm.instancePath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("VM folder after the flush: %v", err)
 	}
+}
+
+// Bug: the command "check" read the map of namespaces with no lock.
+func TestAndroidConfiguredAny(t *testing.T) {
+	ns := nsTNew(t, "droid")
+	if androidConfiguredAny() {
+		t.Error("androidConfiguredAny() = true with no Android configuration")
+	}
+
+	nsTRace(
+		func(int) { androidConfiguredAny() },
+		func(i int) { GetOrCreateNamespace("n" + strconv.Itoa(i%5)) },
+	)
+
+	runCmdOK(t, ns, "vm config android-avd x")
+	if !androidConfiguredAny() {
+		t.Error("androidConfiguredAny() = false with an Android configuration")
+	}
+}
+
+// Bug: the command "check" read the map of namespaces with no lock, also after it found an Android configuration.
+func TestCheckAndroidRuntime(t *testing.T) {
+	ns := nsTNew(t, "droid")
+	for name := range externalDependencies {
+		nsTTool(t, name, "echo kvm version 99.0 99.0")
+	}
+	nsTTool(t, "emulator", "exit 0")
+	runCmdOK(t, ns, "vm config android-avd x")
+
+	check := func(want string) {
+		t.Helper()
+
+		ring := vmcTLog(t, log.INFO)
+		done := make(chan error, 1)
+		go func() { done <- checkExternal() }()
+		for running := true; running; {
+			namespaceLock.Lock()
+			namespaces["alias"] = ns
+			namespaceLock.Unlock()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("checkExternal() = %v", err)
+				}
+				running = false
+			default:
+			}
+		}
+		namespaceLock.Lock()
+		delete(namespaces, "alias")
+		namespaceLock.Unlock()
+
+		if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, want) {
+			t.Errorf("log = %q, want %q", got, want)
+		}
+	}
+
+	check("android runtime unavailable: android adb not found")
+	nsTTool(t, "adb", "exit 0")
+	check("android runtime available")
 }
