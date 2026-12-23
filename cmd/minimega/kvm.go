@@ -670,7 +670,12 @@ func (vm *KvmVM) Save(filename string) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
-	fp := fmt.Sprintf("%s/%s", *f_base, strconv.Itoa(vm.ID))
+	// before the first copy, so that a refused save copies nothing
+	for _, disk := range vm.Disks {
+		if file := disk.file(vm.Snapshot); !vm.ownsFile(file) {
+			return fmt.Errorf("disk %v of VM %v is not a snapshot, so vm save cannot copy it", file, vm.Name)
+		}
+	}
 
 	r, err := vm.q.QueryBlock()
 	if err != nil {
@@ -678,17 +683,26 @@ func (vm *KvmVM) Save(filename string) error {
 	}
 
 	rString, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
 	var v []BlockDevice
-	json.Unmarshal(rString, &v)
+	if err := json.Unmarshal(rString, &v); err != nil {
+		return err
+	}
 
-	// find the device name
+	// find the device name of each disk, which leaves out the CD-ROM and the
+	// hotplugged drives
 	var device []string
-	for _, dev := range v {
-		if dev.Inserted != nil {
-			if strings.Contains(dev.Inserted.File, fp) {
-				device = append(device, dev.Device)
-			}
+	for _, disk := range vm.Disks {
+		file := disk.file(vm.Snapshot)
+		i := slices.IndexFunc(v, func(dev BlockDevice) bool {
+			return dev.Inserted != nil && filepath.Clean(dev.Inserted.File) == filepath.Clean(file)
+		})
+		if i < 0 {
+			return fmt.Errorf("disk %v of VM %v is not a device of QEMU, so vm save cannot copy it", file, vm.Name)
 		}
+		device = append(device, v[i].Device)
 	}
 
 	for d, devi := range device {
@@ -716,7 +730,7 @@ func (vm *KvmVM) Save(filename string) error {
 		}
 	}
 
-	return err
+	return nil
 }
 
 func (vm *KvmVM) Migrate(filename string) error {
@@ -1625,10 +1639,7 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 	for _, diskConfig := range vm.Disks {
 		var driveParams string
 
-		path := diskConfig.Path
-		if vm.Snapshot && diskConfig.SnapshotPath != "" {
-			path = diskConfig.SnapshotPath
-		}
+		path := diskConfig.file(vm.Snapshot)
 
 		if diskConfig.Interface == "ahci" {
 			if ahciBusSlot == 0 {

@@ -176,7 +176,7 @@ func TestVMNetConfigWriteWarning(t *testing.T) {
 func TestVMSaveCommand(t *testing.T) {
 	ns := nsTNew(t, "save")
 	vm, rec := nsTKVM(t, ns, 1, "vm-k", VM_RUNNING, nsTBlockHandler(1))
-	vm.Disks = DiskConfigs{{Path: "/one.qc2"}}
+	cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2"})
 
 	runCmdOK(t, ns, "vm save vm-k")
 	base := filepath.Join(*f_iomBase, "saved", "vm-k")

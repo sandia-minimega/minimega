@@ -224,7 +224,7 @@ func TestSaveNameLoads(t *testing.T) {
 		for _, abs := range []bool{false, true} {
 			t.Run(fmt.Sprint(strconv.QuoteToASCII(name), " ", abs), func(t *testing.T) {
 				vm, rec := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
-				vm.Disks = DiskConfigs{{Path: "/one.qc2", Interface: "ahci"}, {Path: "/two disks.qc2", Cache: "none"}}
+				cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2", Interface: "ahci"}, DiskConfig{Path: "/two disks.qc2", Cache: "none"})
 				t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
 
 				arg, dir := name, filepath.Join(*f_iomBase, "saved", name)
@@ -286,7 +286,8 @@ func TestSaveLoadedVM(t *testing.T) {
 		t.Run(fmt.Sprint(len(disks), " disks"), func(t *testing.T) {
 			vm, _ := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
 			t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
-			vm.Disks, vm.Memory, vm.CPU = disks, 4096, "cpu1"
+			cfTSnapshots(t, vm, disks...)
+			vm.Memory, vm.CPU = 4096, "cpu1"
 
 			first := fmt.Sprint("a b", i)
 			runCmdOK(t, ns, fmt.Sprintf("ns save %q", first))
@@ -299,7 +300,8 @@ func TestSaveLoadedVM(t *testing.T) {
 				specs[j] = quoteArg(s)
 			}
 			runCmdOK(t, ns, "vm config disks "+strings.Join(specs, " "))
-			vm.MigratePath, vm.Disks = ns.vmConfig.MigratePath, ns.vmConfig.Disks
+			cfTSnapshots(t, vm, ns.vmConfig.Disks...)
+			vm.MigratePath = ns.vmConfig.MigratePath
 			if want := filepath.Join(*f_iomBase, "saved", first, "x.state"); vm.MigratePath != want || len(vm.Disks) != len(disks) {
 				t.Fatalf("the loaded VM has the state %q and the disks %v, want %q and %d disks", vm.MigratePath, vm.Disks, want, len(disks))
 			}
@@ -1593,8 +1595,8 @@ func TestVMConfigSpecs(t *testing.T) {
 	}
 }
 
-// nsTBlockHandler is a QMP handler for a VM with a disk in its folder. Each
-// command in fail gets an error.
+// nsTBlockHandler is a QMP handler for a VM with the snapshots of two disks in
+// its folder. Each command in fail gets an error.
 func nsTBlockHandler(id int, fail ...string) func(map[string]interface{}) interface{} {
 	return func(cmd map[string]interface{}) interface{} {
 		name, _ := cmd["execute"].(string)
@@ -1602,10 +1604,14 @@ func nsTBlockHandler(id int, fail ...string) func(map[string]interface{}) interf
 		case slices.Contains(fail, name):
 			return map[string]interface{}{"error": map[string]interface{}{"class": "GenericError", "desc": "failed"}}
 		case name == "query-block":
-			return ret([]interface{}{map[string]interface{}{
-				"device":   "drive0",
-				"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/%d/disk0", *f_base, id)},
-			}})
+			var devs []interface{}
+			for i := range 2 {
+				devs = append(devs, map[string]interface{}{
+					"device":   fmt.Sprintf("drive%d", i),
+					"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/%d/disk-%d.qcow2", *f_base, id, i)},
+				})
+			}
+			return ret(devs)
 		case name == "query-block-jobs":
 			return ret([]interface{}{})
 		}
@@ -1616,7 +1622,7 @@ func nsTBlockHandler(id int, fail ...string) func(map[string]interface{}) interf
 func TestSave(t *testing.T) {
 	ns := nsTNew(t, "save")
 	vm, rec := nsTKVM(t, ns, 1, "vm-k", VM_RUNNING, nsTBlockHandler(1))
-	vm.Disks = DiskConfigs{{Path: "/one.qc2"}, {Path: "/two.qc2"}}
+	cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2"}, DiskConfig{Path: "/two.qc2"})
 	ns.VMs.m[2] = nsTVM(2, ns.Name, "vm-c")
 	ns.VMs.m[3] = &AndroidVM{
 		BaseVM:        &BaseVM{ID: 3, Name: "vm-a", Namespace: ns.Name, Host: hostname, Type: ANDROID, State: VM_QUIT, BaseConfig: nsTBase()},
@@ -1677,8 +1683,8 @@ func TestSave(t *testing.T) {
 				t.Errorf("the script does not launch the queued VMs:\n%s", b)
 			}
 
-			if n := len(rec.executed("drive-backup")) - backups; n != 1 {
-				t.Errorf("the save made %d disk copies, want 1", n)
+			if n := len(rec.executed("drive-backup")) - backups; n != 2 {
+				t.Errorf("the save made %d disk copies, want 2", n)
 			}
 			if n := len(rec.executed("migrate")) - migrates; n != 1 {
 				t.Errorf("the save made %d state copies, want 1", n)
@@ -1750,8 +1756,12 @@ func TestSaveErrors(t *testing.T) {
 		}, "namespace save does not support VM type"},
 		{"disk copy", "disk", func(t *testing.T) {
 			vm, _ := nsTKVM(t, ns, 1, "x", VM_PAUSED, nsTBlockHandler(1, "drive-backup"))
-			vm.Disks = DiskConfigs{{Path: "/one.qc2"}}
+			cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2"})
 		}, "error in qmp SaveDisk"},
+		{"snapshot false", "nosnap", func(t *testing.T) {
+			vm, _ := nsTKVM(t, ns, 1, "x", VM_PAUSED, nsTBlockHandler(1))
+			vm.Snapshot, vm.Disks = false, DiskConfigs{{Path: "/one.qc2"}}
+		}, "disk /one.qc2 of VM x is not a snapshot, so vm save cannot copy it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.setup(t)

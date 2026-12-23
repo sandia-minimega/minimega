@@ -89,11 +89,11 @@ func TestSaveJobQueryError(t *testing.T) {
 					return map[string]interface{}{"error": map[string]interface{}{"desc": "gone"}}
 				case "query-block":
 					return ret([]interface{}{map[string]interface{}{
-						"device": "ide0-hd0", "inserted": map[string]interface{}{"file": *f_base + "/9/disk-0.qcow2"}}})
+						"device": "ide0-hd0", "inserted": map[string]interface{}{"file": "/base/9/disk-0.qcow2"}}})
 				}
 				return ret(map[string]interface{}{})
 			})
-			vm.ID, vm.Disks = 9, DiskConfigs{{}}
+			vm.instancePath, vm.Disks = "/base/9", DiskConfigs{{Path: "/base/9/disk-0.qcow2"}}
 
 			if err := vm.Save("/out/vm.qcow2"); err == nil {
 				t.Error("save with no answer of QEMU succeeded")
@@ -460,11 +460,12 @@ func TestKVMCdrom(t *testing.T) {
 // the copy job.
 func TestKVMRelativeNames(t *testing.T) {
 	jobs := []interface{}{map[string]interface{}{"device": "ide0-hd0"}}
+	disk := filepath.Join(t.TempDir(), "disk-0.qcow2")
 	vm, rec := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
 		switch cmd["execute"] {
 		case "query-block":
 			return ret([]interface{}{map[string]interface{}{
-				"device": "ide0-hd0", "inserted": map[string]interface{}{"file": *f_base + "/9/disk-0.qcow2"}}})
+				"device": "ide0-hd0", "inserted": map[string]interface{}{"file": disk}}})
 		case "query-block-jobs":
 			r := ret(jobs)
 			jobs = []interface{}{} // the job ends after the first query
@@ -472,7 +473,7 @@ func TestKVMRelativeNames(t *testing.T) {
 		}
 		return ret(map[string]interface{}{})
 	})
-	vm.ID, vm.Disks = 9, DiskConfigs{{}}
+	vm.instancePath, vm.Disks = filepath.Dir(disk), DiskConfigs{{Path: disk}}
 
 	if err := vm.Save("saved/a.hdd"); err != nil {
 		t.Fatal(err)

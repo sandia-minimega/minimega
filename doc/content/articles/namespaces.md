@@ -374,7 +374,9 @@ running VMs using the saved disk and memory files via the `vm config state`
 and `vm config disk` APIs. This snapshot capability will work for both KVM and
 container type VMs. For KVMs without a disk (kernel/initrd), only the memory
 state is saved. For containers, no state is saved -- the vm config is simply
-copied to the relaunch script.
+copied to the relaunch script. `vm save` copies only disk snapshots, so
+`ns save` fails if a KVM with a disk was launched with
+`vm config snapshot false`.
 
 The state files and relaunch script are saved in a user-specified subdirectory
 where `<name>` is the passed-in name of the saved experiment:

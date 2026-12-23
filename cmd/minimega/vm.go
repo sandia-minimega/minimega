@@ -1165,6 +1165,11 @@ func (vm *BaseVM) makeInstancePath() (bool, error) {
 	return true, nil
 }
 
+// ownsFile returns true if file is in the instance folder of the VM.
+func (vm *BaseVM) ownsFile(file string) bool {
+	return strings.HasPrefix(filepath.Clean(file), filepath.Clean(vm.instancePath)+"/")
+}
+
 func (vm *BaseVM) createInstancePathAlias() error {
 	// create the namespaces/<namespace> directory
 	namespaceAliasDir := filepath.Join(*f_base, "namespaces", vm.GetNamespace())

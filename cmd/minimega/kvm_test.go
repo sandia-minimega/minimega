@@ -266,7 +266,7 @@ func TestSaveMultiDiskNames(t *testing.T) {
 			for i := 0; i < 4; i++ {
 				devs = append(devs, map[string]interface{}{
 					"device":   fmt.Sprintf("drive%d", i),
-					"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/9/disk%d", *f_base, i)},
+					"inserted": map[string]interface{}{"file": fmt.Sprintf("/base/9/disk%d", i)},
 				})
 			}
 			return ret(devs)
@@ -275,8 +275,8 @@ func TestSaveMultiDiskNames(t *testing.T) {
 		}
 		return ret(map[string]interface{}{})
 	})
-	vm.ID = 9
-	vm.Disks = DiskConfigs{{}}
+	vm.instancePath = "/base/9"
+	vm.Disks = DiskConfigs{{Path: "/base/9/disk0"}, {Path: "/base/9/disk1"}, {Path: "/base/9/disk2"}, {Path: "/base/9/disk3"}}
 
 	if err := vm.Save("/out/vm.qcow2"); err != nil {
 		t.Fatal(err)

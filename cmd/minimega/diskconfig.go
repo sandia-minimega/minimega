@@ -103,6 +103,16 @@ func ParseDiskConfig(spec string, snapshot bool) (*DiskConfig, error) {
 	}, nil
 }
 
+// file returns the file that QEMU opens for the disk of a VM with the snapshot
+// setting.
+func (c DiskConfig) file(snapshot bool) string {
+	if snapshot && c.SnapshotPath != "" {
+		return c.SnapshotPath
+	}
+
+	return c.Path
+}
+
 // String representation of DiskConfig, should be able to parse back into a
 // DiskConfig.
 func (c DiskConfig) String() string {

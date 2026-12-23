@@ -455,6 +455,9 @@ status of in-flight saves by invoking 'vm save' with no arguments.
 
 Note: This will overwrite any prior saved files.
 
+Note: vm save copies only disk snapshots, so 'vm save' and 'ns save' return an error for a VM
+that was launched with 'vm config snapshot false' and has a disk.
+
 Note: vm save is currently supported for KVM VMs only. Android VM save is not
 supported because Android Emulator snapshot/AVD state is managed separately
 from minimega's KVM migration state.`,
