@@ -1059,6 +1059,11 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, err
 	}
 
+	// the UUID is the name of the folder for the responses of the client
+	if u := m.Client.UUID; u == "." || u == ".." || strings.ContainsRune(u, filepath.Separator) {
+		return nil, fmt.Errorf("invalid client UUID %q", u)
+	}
+
 	update := s.updateFileFor(m.Client)
 
 	s.clientLock.Lock()
@@ -1070,35 +1075,37 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, errors.New("server is destroyed")
 	}
 
-	if _, ok := s.clients[m.Client.UUID]; ok {
-		return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
+	// a serial connection keeps the UUID of its VM, also when the mangled
+	// UUID that the guest reports is the UUID of another VM
+	uuid := m.Client.UUID
+	if expectedUUID != "" {
+		uuid = expectedUUID
 	}
 
 	var namespace string
 
 	if s.UseVMs {
-		vm, ok := s.vms[m.Client.UUID]
-		if !ok {
+		vm, ok := s.vms[uuid]
+		if !ok && expectedUUID == "" {
 			// try again after unmangling the uuid, which qemu does in certain
 			// versions
-			vm, ok = s.vms[unmangle(m.Client.UUID)]
-			c.mangled = true
+			uuid = unmangle(uuid)
+			vm, ok = s.vms[uuid]
 		}
 		if !ok {
 			return nil, fmt.Errorf("unregistered client %v", m.Client.UUID)
 		}
 
-		// the client registers under the unmangled UUID, so check that one
-		if c.mangled {
-			if _, ok := s.clients[unmangle(m.Client.UUID)]; ok {
-				return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
-			}
-		}
-
 		namespace = vm.GetNamespace()
 	}
 
+	// the client registers under this UUID, so check this one
+	if _, ok := s.clients[uuid]; ok {
+		return nil, fmt.Errorf("client %v already exists!", uuid)
+	}
+
 	c.Namespace = namespace
+	c.mangled = uuid != m.Client.UUID
 
 	if m.Client.Version != version.Revision {
 		log.Warn("mismatched miniccc version on %v: %v", m.Client.Hostname, m.Client.Version)
@@ -1111,17 +1118,19 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		// older clients from failing against this version of the server (sending a
 		// message to a client that doesn't recognize the message type will cause
 		// the client to fail).
+		// copy the UUID: the handshake unmangles m.Client.UUID after this
+		hbUUID := m.Client.UUID
 		go func() {
 			t := time.NewTicker(HEARTBEAT_RATE * time.Second)
 
 			for {
 				select {
 				case <-c.cancelHeartbeat:
-					log.Debug("stopping heartbeats to client %s", m.Client.UUID)
+					log.Debug("stopping heartbeats to client %s", hbUUID)
 					t.Stop()
 					return
 				case <-t.C:
-					log.Debug("sending HEARTBEAT to client %s", m.Client.UUID)
+					log.Debug("sending HEARTBEAT to client %s", hbUUID)
 					m := Message{Type: MESSAGE_HEARTBEAT, Version: "v1"}
 					c.sendMessage(&m) // a loss of connection is detected elsewhere.
 				}
@@ -1142,10 +1151,8 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 	}
 
 	c.Client = m.Client
-	if c.mangled {
-		c.UUID = unmangle(m.Client.UUID)
-	}
-	c.uuid = c.UUID
+	c.UUID = uuid
+	c.uuid = uuid
 	log.Debug("new client: %v", m.Client)
 
 	c.checkin = time.Now()
@@ -1165,6 +1172,11 @@ func bindClientUUID(m *Message, expectedUUID string) error {
 		return fmt.Errorf("client handshake missing client metadata")
 	}
 	if m.Client.UUID != "" {
+		// qemu can mangle the UUID that the guest reports
+		if expectedUUID != "" && m.Client.UUID != expectedUUID && unmangle(m.Client.UUID) != expectedUUID {
+			return fmt.Errorf("client UUID %v does not match serial binding %v", m.Client.UUID, expectedUUID)
+		}
+
 		return nil
 	}
 	if expectedUUID == "" {
@@ -1215,6 +1227,9 @@ func (s *Server) clientHandler(c *client) {
 		}
 	}()
 
+	// warn once for each connection: the guest sets how often this occurs
+	var warnedNoPlumber bool
+
 	var err error
 
 	for err == nil {
@@ -1255,13 +1270,22 @@ func (s *Server) clientHandler(c *client) {
 					err = fmt.Errorf("client message from %v without a client", c.uuid)
 					break
 				}
-				if c.mangled {
-					m.Client.UUID = unmangle(m.Client.UUID)
-				}
+				// the handshake set the UUID of this connection, so do not
+				// let the client report for another UUID
+				m.Client.UUID = c.uuid
 				s.responses <- m.Client
 			case MESSAGE_COMMAND:
 				// this shouldn't be sent via the client...
 			case MESSAGE_PIPE:
+				if s.plumber == nil {
+					if !warnedNoPlumber {
+						warnedNoPlumber = true
+						log.Warn("dropping pipe messages from %v: this server has no plumber, so pipes do not work (for example with rond)", c.uuid)
+					} else {
+						log.Debug("dropping pipe message for %v: no plumber", c.uuid)
+					}
+					continue
+				}
 				c.pipeHandler(s.plumber, &m)
 			case MESSAGE_UFS:
 				c.ufsMessage(&m)
