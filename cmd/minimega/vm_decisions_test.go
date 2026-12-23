@@ -500,3 +500,50 @@ func TestNetConnectQinQ(t *testing.T) {
 		}
 	}
 }
+
+// Bug: "vm top" took a negative duration, and a duration that overflows gave a
+// sample of no time.
+func TestVMTopDuration(t *testing.T) {
+	ns := vmcTNamespace(t)
+
+	for _, tc := range []struct{ duration, err string }{
+		{"0", ""},
+		{"-1", "invalid duration: -1"},
+		{"9223372037", "invalid duration: 9223372037"},
+		{"9223372036854775807", "invalid duration: 9223372036854775807"},
+		{"x", `strconv.Atoi: parsing "x": invalid syntax`},
+	} {
+		if got := runCmd(t, ns, "vm top "+tc.duration)[0].Error; got != tc.err {
+			t.Errorf("vm top %v: error %q, want %q", tc.duration, got, tc.err)
+		}
+	}
+}
+
+// cfTGoneVM is a VM whose process has ended.
+type cfTGoneVM struct{ *KvmVM }
+
+func (cfTGoneVM) ProcStats() (map[int]*ProcStats, error) { return nil, os.ErrNotExist }
+
+// Bug: the rows of "vm top" were in the order in which the samples ended.
+func TestProcStatsOrder(t *testing.T) {
+	vms := &VMs{m: map[int]VM{}}
+	var want []string
+	for id := range 40 {
+		vm := vmTKVM(t, id, "vm"+strconv.Itoa(id))
+		vm.Pid = os.Getpid()
+		if id%10 == 3 {
+			vms.m[id] = cfTGoneVM{vm}
+			continue
+		}
+		vms.m[id] = vm
+		want = append(want, vm.Name)
+	}
+
+	var got []string
+	for _, p := range vms.ProcStats(0) {
+		got = append(got, p.Name)
+	}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Errorf("VMs (-want +got):\n%s", d)
+	}
+}

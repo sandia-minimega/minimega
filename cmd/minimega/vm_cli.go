@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -603,7 +604,6 @@ default duration is one second.
 
 Returned columns include:
 - name      : name of the VM
-- namespace : namespace of the VM (when not in a namespace)
 - virt      : virtual memory size (MB)
 - res       : resident memory size (MB)
 - shr       : shared memory size (MB)
@@ -1327,6 +1327,9 @@ func cliVMTop(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		v, err := strconv.Atoi(c.StringArgs["duration"])
 		if err != nil {
 			return err
+		}
+		if v < 0 || int64(v) > math.MaxInt64/int64(time.Second) {
+			return fmt.Errorf("invalid duration: %v", v)
 		}
 
 		d = time.Duration(v) * time.Second
