@@ -586,3 +586,28 @@ func TestRecoverBondErrors(t *testing.T) {
 		})
 	}
 }
+
+// Bug: a recovered VM made its bonds again at its next start, which failed.
+func TestRecoveredBondIsCreated(t *testing.T) {
+	ns := recTNamespace(t)
+	recTBridge(t)
+	recTVM(t, ns, 7, map[string]string{
+		"name":   "vm7",
+		"state":  "QUIT",
+		"config": "vm config qemu no-such-qemu\nvm config networks lo,100 lo,100\nvm config bonds 0,1,active-backup\n",
+		"taps":   "rect0\nrect1",
+		"bonds":  "b0",
+	})
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+
+	vm := recTKVM(t, ns, 7)
+	if len(vm.Bonds) != 1 || !vm.Bonds[0].Created {
+		t.Fatalf("bonds = %+v, want one bond that is created", vm.Bonds)
+	}
+	if err := vm.createBonds(); err != nil {
+		t.Errorf("createBonds() = %v", err)
+	}
+}

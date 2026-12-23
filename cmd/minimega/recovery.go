@@ -230,7 +230,14 @@ func recoverBond(bond *BondConfig, networks NetConfigs) error {
 		return fmt.Errorf("unable to get bridge %s: %w", bond.Bridge, err)
 	}
 
-	return br.RecoverBond(bond.Name, bonded)
+	if err := br.RecoverBond(bond.Name, bonded); err != nil {
+		return err
+	}
+
+	// a later start of the VM must not make the bond again
+	bond.Created = true
+
+	return nil
 }
 
 // reserveVMName moves the counter of ns that makes the names vm-N above name, so
