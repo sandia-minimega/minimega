@@ -431,3 +431,33 @@ func TestRecoverKillNotStartedVM(t *testing.T) {
 		t.Errorf("state after the kill = %v, want QUIT", vm.GetState())
 	}
 }
+
+// Bug: recovery wrote the map of VMs with no lock while commands from the mesh read it.
+func TestRecoverWhileCommandsRun(t *testing.T) {
+	const n = 50
+
+	ns := recTNamespace(t)
+	for i := range n {
+		recTVM(t, ns, i+1, map[string]string{"name": "x" + strconv.Itoa(i), "config": "", "state": "QUIT"})
+	}
+
+	recovered := make(chan error, 1)
+	go func() { recovered <- recoverState() }()
+
+	for running := true; running; {
+		runCmdOK(t, ns, "vm info summary")
+
+		select {
+		case err := <-recovered:
+			if err != nil {
+				t.Fatal(err)
+			}
+			running = false
+		default:
+		}
+	}
+
+	if got := len(ns.VMs.m); got != n {
+		t.Errorf("recovered %v VMs, want %v", got, n)
+	}
+}

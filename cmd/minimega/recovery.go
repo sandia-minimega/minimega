@@ -214,8 +214,12 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	return nil
 }
 
-// addRecoveredVM adds vm to ns.
+// addRecoveredVM adds vm to ns. Commands from the mesh can use ns at the same
+// time.
 func addRecoveredVM(ns *Namespace, vm *KvmVM) {
+	ns.VMs.mu.Lock()
+	defer ns.VMs.mu.Unlock()
+
 	ns.VMs.m[vm.ID] = vm
 	ns.VMs.hookExit(vm)
 }
