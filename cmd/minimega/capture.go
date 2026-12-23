@@ -7,8 +7,10 @@ package main
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -85,6 +87,10 @@ type netflowCapture struct {
 }
 
 type captures struct {
+	// mu guards m. Do not acquire another lock or stop a capture while you hold
+	// it.
+	mu sync.Mutex
+
 	m map[int]capture
 
 	counter *Counter // counter simply for keys in m, not used otherwise
@@ -234,15 +240,13 @@ func (c *netflowCapture) Stop() error {
 
 // Rows returns the listing rows of all captures, sorted by ID.
 func (c *captures) Rows() [][]string {
-	ids := make([]int, 0, len(c.m))
-	for id := range c.m {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
+	c.mu.Lock()
+	m := maps.Clone(c.m)
+	c.mu.Unlock()
 
 	res := [][]string{}
-	for _, id := range ids {
-		res = append(res, c.m[id].Row(id))
+	for _, id := range slices.Sorted(maps.Keys(m)) {
+		res = append(res, m[id].Row(id))
 	}
 
 	return res
@@ -362,6 +366,10 @@ func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
 // the ID.
 func (c *captures) addCapture(v capture) int {
 	id := c.counter.Next()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	c.m[id] = v
 
 	return id
@@ -383,7 +391,9 @@ func (c *captures) StopType(typ string) error {
 
 // StopID stops the pcap capture with the given ID.
 func (c *captures) StopID(id int) error {
+	c.mu.Lock()
 	v, ok := c.m[id]
+	c.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("no capture with ID %v", id)
 	}
@@ -462,17 +472,24 @@ func (c *captures) StopBridge(s, typ string) error {
 // stop stops all captures that fn returns true for. Captures are always
 // removed from the map, even if stopping them failed, so that a single bad
 // capture doesn't prevent the rest from being stopped or leave a permanently
-// unstoppable entry behind. Any errors encountered are aggregated.
+// unstoppable entry behind. Any errors encountered are aggregated. fn runs
+// with c.mu held.
 func (c *captures) stop(fn func(capture) bool) error {
-	var errs []error
+	var list []capture
 
+	c.mu.Lock()
 	for id, v := range c.m {
 		if fn(v) {
-			if err := v.Stop(); err != nil {
-				errs = append(errs, err)
-			}
-
+			list = append(list, v)
 			delete(c.m, id)
+		}
+	}
+	c.mu.Unlock()
+
+	var errs []error
+	for _, v := range list {
+		if err := v.Stop(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
