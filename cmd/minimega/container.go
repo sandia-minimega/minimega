@@ -1064,7 +1064,8 @@ func (vm *ContainerVM) launch() error {
 	// a later start replaces vm.kill
 	kill := vm.kill
 
-	go func() {
+	var waitForExit func()
+	waitForExit = func() {
 		defer vm.cond.Signal()
 
 		cgroupFreezer := vm.cgroup("freezer")
@@ -1092,6 +1093,15 @@ func (vm *ContainerVM) launch() error {
 
 			// containers cannot exit unless thawed, so thaw it if necessary
 			if err := vm.thaw(); err != nil {
+				// a frozen process of a cgroup v1 also ignores the kill. Keep the
+				// state, because it has a process, and wait for the next kill.
+				if vm.State != VM_RUNNING && !cgroupUnified() && !errors.Is(err, os.ErrNotExist) {
+					vm.setRecoverableErrorf("unable to thaw container: %v", err)
+					kill = make(chan bool)
+					vm.kill = kill
+					go waitForExit()
+					return
+				}
 				vm.setErrorf("unable to thaw container: %v", err)
 			}
 
@@ -1131,7 +1141,8 @@ func (vm *ContainerVM) launch() error {
 			// Set to QUIT unless we've already been put into the error state
 			vm.setState(VM_QUIT)
 		}
-	}()
+	}
+	go waitForExit()
 
 	return nil
 }
@@ -1657,7 +1668,7 @@ func (vm *ContainerVM) freeze() error {
 
 func (vm *ContainerVM) thaw() error {
 	if err := cgroupFreeze(strconv.Itoa(vm.ID), false); err != nil {
-		return fmt.Errorf("freezer: %v", err)
+		return fmt.Errorf("freezer: %w", err)
 	}
 
 	return nil

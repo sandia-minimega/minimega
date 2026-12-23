@@ -272,6 +272,124 @@ func TestContainerFreezerErrors(t *testing.T) {
 	ctrTReaped(t, vm)
 }
 
+// Bug: vm kill waited forever for a frozen container when the thaw failed, and it
+// held the lock of all the VMs. A kill also ends a container that is not frozen,
+// or that a cgroup v2 froze, so the thaw is not necessary for them.
+func TestContainerKillThawFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		state   VMState
+		unified bool
+		refused bool
+		again   bool // a second kill, and not an exit, ends the container
+	}{
+		{"building", VM_BUILDING, false, true, false},
+		{"paused", VM_PAUSED, false, true, true},
+		{"running", VM_RUNNING, false, false, false},
+		{"paused with cgroup v2", VM_PAUSED, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm, logs := ctrTLaunchable(t)
+			if tc.unified {
+				ctrTCgroup2(t)
+			}
+			ctrTUseHostTools(vm)
+			if err := vm.Launch(); err != nil {
+				t.Fatalf("launch: %v\n%v", err, logs)
+			}
+			t.Cleanup(func() {
+				if t.Failed() {
+					syscall.Kill(vm.Pid, syscall.SIGKILL)
+				}
+				recTStopped(t, "(*ContainerVM).launch")
+			})
+			if tc.state != VM_BUILDING {
+				if err := vm.Start(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.state == VM_PAUSED {
+				if err := vm.Stop(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := vm.GetState(); got != tc.state {
+				t.Fatalf("state before the kill: %v, want %v", got, tc.state)
+			}
+
+			freezer := filepath.Join(vm.cgroup("freezer"), "freezer.state")
+			if tc.unified {
+				// the files of a cgroup v2 cannot be replaced, so thaw in plain files
+				dir, old, root := vm.cgroup("freezer"), cgroupRoot.Load(), t.TempDir()
+				t.Cleanup(func() {
+					cgroupRoot.Store(old)
+					cgroupRemoveAll(dir)
+				})
+				cgroupRoot.Store(&root)
+				freezer = filepath.Join(vm.cgroup("freezer"), "cgroup.freeze")
+			}
+			// a folder in the place of the file makes the thaw fail
+			if err := os.RemoveAll(freezer); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(freezer, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// the kernel does not take the process out of a plain file
+			ctrTWrite(t, filepath.Join(vm.cgroup("freezer"), "cgroup.procs"), "")
+
+			const want = "unable to thaw container: freezer: "
+			var err error
+			if !tc.refused {
+				polltest.Within(t, "the kill", func() { err = vm.Kill() })
+				if err != nil {
+					t.Errorf("kill: %v", err)
+				}
+				if got, tag := vm.GetState(), vm.Tag("error"); got != VM_ERROR || !strings.HasPrefix(tag, want) {
+					t.Errorf("state %v with the error tag %q, want %v with %q", got, tag, VM_ERROR, want)
+				}
+				ctrTReaped(t, vm)
+				return
+			}
+
+			release := ctrTHold(t, vm)
+			polltest.Within(t, "the kill", func() { err = vm.Kill() })
+			if err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("kill: %v, want %q", err, want)
+			}
+			if got := vm.GetState(); got != tc.state {
+				t.Errorf("state after the refused kill: %v, want %v", got, tc.state)
+			}
+
+			if !tc.again {
+				release()
+				polltest.Until(t, "state ERROR", func() bool { return vm.GetState() == VM_ERROR })
+				if got, want := vm.Tag("error"), "killed container: signal: killed"; got != want {
+					t.Errorf("error tag %q, want %q", got, want)
+				}
+				ctrTReaped(t, vm)
+				return
+			}
+
+			// the thaw works now
+			if err := os.Remove(freezer); err != nil {
+				t.Fatal(err)
+			}
+			killed := make(chan error, 1)
+			go func() { killed <- vm.Kill() }()
+			polltest.Until(t, "the container gets the second kill", func() bool {
+				return strings.Count(logs.String(), "Killing VM ") == 2
+			})
+			release()
+			polltest.Within(t, "the second kill", func() { err = <-killed })
+			if got := vm.GetState(); err != nil || got != VM_QUIT {
+				t.Errorf("second kill: %v with the state %v, want no error and %v", err, got, VM_QUIT)
+			}
+			ctrTReaped(t, vm)
+		})
+	}
+}
+
 // Bug: recovery gave a VM in ERROR or QUIT no process, also when its QEMU ran.
 // The next vm start then made a second QEMU.
 func TestRecoverQEMUOfEndedState(t *testing.T) {

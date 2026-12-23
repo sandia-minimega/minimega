@@ -232,6 +232,9 @@ func (n *Namespace) String() string {
 	return n.Name
 }
 
+// Destroy stops all that the namespace runs, and removes its VMs, taps, and VLANs.
+// When a VM refuses the kill, Destroy returns an error and the namespace can
+// still be used.
 func (n *Namespace) Destroy() error {
 	log.Info("destroying namespace: %v", n.Name)
 
@@ -244,8 +247,6 @@ func (n *Namespace) Destroy() error {
 		}
 	}
 
-	n.vmID.Stop()
-
 	// unmount
 	n.clearCCMount("")
 
@@ -254,7 +255,6 @@ func (n *Namespace) Destroy() error {
 	if err := n.captures.StopAll(); err != nil {
 		log.Error("unable to stop captures: %v", err)
 	}
-	n.counter.Stop()
 
 	// Stop VNC record/replay
 	n.Recorder.Clear()
@@ -266,8 +266,19 @@ func (n *Namespace) Destroy() error {
 		log.Error("unable to delete mirrors: %v", err)
 	}
 
-	// Kill and flush all the VMs
-	n.Kill(Wildcard)
+	// Kill all the VMs. The kill of a VM that exits at the same time also gives an
+	// error, so look for a VM that still has a process.
+	if err := n.Kill(Wildcard); err != nil {
+		if n.hasKillable() {
+			return fmt.Errorf("unable to kill all VMs: %w", err)
+		}
+		log.Warn("kill of the VMs of namespace %v: %v", n.Name, err)
+	}
+
+	// a stopped counter gives only 0, so stop them when the namespace cannot stay
+	n.vmID.Stop()
+	n.counter.Stop()
+
 	n.flushAll(n.ccServer)
 
 	// Stop ron server
@@ -1485,11 +1496,14 @@ func SetNamespace(name string) error {
 	return nil
 }
 
+// DestroyNamespace destroys the namespace, or all namespaces for Wildcard. A
+// namespace that cannot be destroyed stays, and does not stop the others.
 func DestroyNamespace(name string) error {
 	namespaceLock.Lock()
 	defer namespaceLock.Unlock()
 
 	var found bool
+	var errs []error
 
 	for n, ns := range namespaces {
 		if n != name && name != Wildcard {
@@ -1499,7 +1513,12 @@ func DestroyNamespace(name string) error {
 		found = true
 
 		if err := ns.Destroy(); err != nil {
-			return err
+			if name != Wildcard {
+				return err
+			}
+
+			errs = append(errs, fmt.Errorf("namespace %v: %w", n, err))
+			continue
 		}
 
 		// If we're deleting the currently active namespace, we should get out of
@@ -1516,7 +1535,7 @@ func DestroyNamespace(name string) error {
 		return fmt.Errorf("unknown namespace: %v", name)
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // ListNamespaces lists all the namespaces.

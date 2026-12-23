@@ -107,6 +107,20 @@ func (vms *VMs) CountTypeState(t VMType, mask VMState) int {
 	return count
 }
 
+// hasKillable reports whether a VM is in a state that can be killed.
+func (vms *VMs) hasKillable() bool {
+	vms.mu.Lock()
+	defer vms.mu.Unlock()
+
+	for _, vm := range vms.m {
+		if vm.GetState()&VM_KILLABLE != 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Limit is the lowest coschedule value for VMs (-1 is no limit)
 func (vms *VMs) Limit() int {
 	vms.mu.Lock()

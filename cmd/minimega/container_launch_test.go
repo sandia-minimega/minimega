@@ -9,12 +9,17 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
@@ -119,6 +124,66 @@ func ctrTReaped(t *testing.T, vm *ContainerVM) {
 	if _, err := os.Stat(fmt.Sprintf("/proc/%d", vm.Pid)); !os.IsNotExist(err) {
 		t.Errorf("process of the container: %v, want it reaped", err)
 	}
+}
+
+// ctrTHold keeps the process of the container after a kill, as the freezer of a
+// cgroup v1 does, until release. The first process of a PID namespace ends only
+// after the parents of the other processes reap them, so ctrTHold adds a process
+// and does not reap it.
+func ctrTHold(t *testing.T, vm *ContainerVM) (release func()) {
+	t.Helper()
+
+	ns, err := os.Open(fmt.Sprintf("/proc/%d/ns/pid", vm.GetPID()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.Close()
+
+	cmd := exec.Command("sleep", "1000")
+	started := make(chan error)
+	go func() {
+		// never unlocked, so the thread ends with the goroutine
+		runtime.LockOSThread()
+		err := unix.Setns(int(ns.Fd()), unix.CLONE_NEWPID)
+		if err == nil {
+			err = cmd.Start()
+		}
+		started <- err
+	}()
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+
+	release = sync.OnceFunc(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	t.Cleanup(release)
+
+	return release
+}
+
+// ctrTCgroup2 gives the test a real cgroup v2 of its own in place of the plain
+// files of ctrTLaunchable.
+func ctrTCgroup2(t *testing.T) {
+	t.Helper()
+
+	mount := cgroup2Mount()
+	if mount == "" {
+		testenv.Skipf(t, "no cgroup v2 mount")
+	}
+	root := filepath.Join(mount, fmt.Sprintf("minimega-test-launch-%d", os.Getpid()))
+	if err := os.Mkdir(root, 0o755); err != nil {
+		testenv.Skipf(t, "unable to create a cgroup: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, dir := range []string{filepath.Join(root, "minimega"), root} {
+			if err := cgroupRemove(dir); err != nil && !os.IsNotExist(err) {
+				t.Errorf("remove cgroup: %v", err)
+			}
+		}
+	})
+	setCgroup(t, root)
 }
 
 // ctrTNet makes a bridge and the VLANs lan1 (101) and lan2 (102), gives the
@@ -582,22 +647,7 @@ func TestContainerStartAfterError(t *testing.T) {
 // container, and the end of the container removes its cgroup.
 func TestContainerInitMissingUnified(t *testing.T) {
 	vm, logs := ctrTLaunchable(t)
-	mount := cgroup2Mount()
-	if mount == "" {
-		testenv.Skipf(t, "no cgroup v2 mount")
-	}
-	root := filepath.Join(mount, fmt.Sprintf("minimega-test-launch-%d", os.Getpid()))
-	if err := os.Mkdir(root, 0o755); err != nil {
-		testenv.Skipf(t, "unable to create a cgroup: %v", err)
-	}
-	t.Cleanup(func() {
-		for _, dir := range []string{filepath.Join(root, "minimega"), root} {
-			if err := cgroupRemove(dir); err != nil && !os.IsNotExist(err) {
-				t.Errorf("remove cgroup: %v", err)
-			}
-		}
-	})
-	setCgroup(t, root)
+	ctrTCgroup2(t)
 	vm.Init = []string{"/no-such-init"}
 	// a volume in place of the fifos is an error only for a container with fifos
 	vm.VolumePaths["/dev/fifos"] = t.TempDir()

@@ -885,6 +885,108 @@ func TestClearNamespace(t *testing.T) {
 	})
 }
 
+// nsTKillVM is a paused container that ends in the state after, and gives err, when
+// it is killed.
+type nsTKillVM struct {
+	*ContainerVM
+	after VMState
+	err   error
+}
+
+func (v *nsTKillVM) Kill() error {
+	v.State = v.after
+	return v.err
+}
+
+func nsTAddKillVM(t *testing.T, ns *Namespace, after VMState, err error) *nsTKillVM {
+	t.Helper()
+
+	vm := &nsTKillVM{ContainerVM: nsTVM(1, ns.Name, "ct"), after: after, err: err}
+	vm.instancePath = filepath.Join(t.TempDir(), "1")
+	ns.VMs.m[1] = vm
+	return vm
+}
+
+// Bug: "clear namespace" removed a namespace with a container that refused the
+// kill, so no command could reach the container.
+func TestClearNamespaceKillRefused(t *testing.T) {
+	ns := nsTNew(t, "stuck")
+	if err := SetNamespace(ns.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := vlans.AddAlias(ns.Name, "lan", 150); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { vlans.Delete("stuck", "") })
+	vm := nsTAddKillVM(t, ns, VM_PAUSED, errors.New("unable to thaw container"))
+
+	for i := range 2 {
+		if got, want := runCmdErr(t, nil, "clear namespace stuck"), "unable to kill all VMs: unable to thaw container"; got != want {
+			t.Errorf("error = %q, want %q", got, want)
+		}
+		if got := GetNamespace(); got != ns {
+			t.Fatalf("active namespace = %v, want stuck", got)
+		}
+		if ns.FindVM("ct") == nil {
+			t.Error("the namespace lost its VM")
+		}
+		if _, err := vlans.GetVLAN("stuck", "lan"); err != nil {
+			t.Errorf("the namespace lost its VLAN: %v", err)
+		}
+		// a stopped counter gives only 0
+		if got := []int{ns.vmID.Next(), ns.counter.Next()}; !slices.Equal(got, []int{i, i}) {
+			t.Errorf("VM and capture counters = %v, want %v of each", got, i)
+		}
+	}
+
+	// the thaw works now
+	vm.after, vm.err = VM_QUIT, nil
+	runCmdOK(t, nil, "clear namespace stuck")
+	if got := ListNamespaces(); !slices.Equal(got, []string{DefaultNamespace}) {
+		t.Errorf("namespaces = %v, want only %v", got, DefaultNamespace)
+	}
+	if got := nsTActive(t); !slices.Equal(got, []string{DefaultNamespace}) {
+		t.Errorf("active namespaces = %v, want %v", got, DefaultNamespace)
+	}
+}
+
+// The kill of a VM that exits at the same time gives an error, but the VM is dead.
+func TestClearNamespaceVMExits(t *testing.T) {
+	ns := nsTNew(t, "exits")
+	nsTAddKillVM(t, ns, VM_QUIT, errors.New("invalid VM state to kill"))
+
+	runCmdOK(t, nil, "clear namespace exits")
+	if got := ListNamespaces(); slices.Contains(got, "exits") {
+		t.Errorf("namespaces = %v, want no exits", got)
+	}
+}
+
+// Bug: one namespace that could not be destroyed kept the namespaces after it.
+func TestDestroyAllNamespacesErrors(t *testing.T) {
+	nsTRegistry(t)
+	for _, name := range []string{"a", "b", "c", "d"} {
+		GetOrCreateNamespace(name)
+	}
+	nsTAddKillVM(t, GetOrCreateNamespace("a"), VM_PAUSED, errors.New("unable to thaw container"))
+	GetOrCreateNamespace("c").scheduleStats = []*scheduleStat{{state: SchedulerRunning}}
+	if err := SetNamespace("b"); err != nil {
+		t.Fatal(err)
+	}
+
+	err := DestroyNamespace(Wildcard)
+	for _, want := range []string{"namespace a: unable to kill all VMs: unable to thaw container", "namespace c: scheduler still running"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want one with %q", err, want)
+		}
+	}
+	if got, want := ListNamespaces(), []string{"a", "c", DefaultNamespace}; !slices.Equal(got, want) {
+		t.Errorf("namespaces = %v, want %v", got, want)
+	}
+	if got := nsTActive(t); !slices.Equal(got, []string{DefaultNamespace}) {
+		t.Errorf("active namespaces = %v, want %v", got, DefaultNamespace)
+	}
+}
+
 func TestDestroyUnknownNamespace(t *testing.T) {
 	nsTRegistry(t)
 

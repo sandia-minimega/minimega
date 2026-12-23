@@ -596,7 +596,8 @@ func (vm *BaseVM) GetPID() int {
 	return vm.Pid
 }
 
-// Kill a VM. Blocks until the VM process has terminated.
+// Kill a VM. Blocks until the VM process has terminated, or until a container
+// refuses the kill, see ContainerVM.launch.
 func (vm *BaseVM) Kill() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -608,10 +609,15 @@ func (vm *BaseVM) Kill() error {
 	// Close the channel to signal to all dependent goroutines that they should
 	// stop. Anyone blocking on the channel will unblock immediately.
 	// http://golang.org/ref/spec#Receive_operator
-	close(vm.kill)
+	kill := vm.kill
+	close(kill)
 
 	// wait until the VM is in an unkillable state (it must have been killed)
 	for vm.State&VM_KILLABLE != 0 {
+		// a container that refuses the kill makes a new channel
+		if vm.kill != kill {
+			return errors.New(vm.Tags["error"])
+		}
 		vm.cond.Wait()
 	}
 
