@@ -1277,8 +1277,15 @@ func openFIFO(path string, deleted <-chan struct{}) (*os.File, error) {
 	for {
 		// no O_CREATE: a FIFO that goes away must not become a regular file
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			if err := checkFIFO(f, path); err != nil {
+				f.Close()
+				return nil, err
+			}
+			return f, nil
+		}
 		if !errors.Is(err, syscall.ENXIO) {
-			return f, err
+			return nil, err
 		}
 
 		select {
@@ -1287,6 +1294,20 @@ func openFIFO(path string, deleted <-chan struct{}) (*os.File, error) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// checkFIFO returns an error if f, which was opened at path, is not a FIFO, or
+// is a FIFO that the host protects from this process.
+func checkFIFO(f *os.File, path string) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeNamedPipe == 0 {
+		return &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+	}
+
+	return checkProtectedFIFO(fi, path)
 }
 
 func (p *Pipe) Name() string {
