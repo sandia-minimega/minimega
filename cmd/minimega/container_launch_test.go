@@ -245,6 +245,47 @@ func TestContainerBondRelaunch(t *testing.T) {
 	ctrTKill(t, vm)
 }
 
+// Bug: clear vm net bond of a stopped container failed, because the bridge does
+// not have the bond, and the record of the bond stayed.
+func TestContainerBondClear(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	lan := NetConfig{Alias: "lan1", VLAN: 101}
+	ns := ctrTNet(t, vm, logs, "mmctr_br", lan, lan)
+	bond := BondConfig{Name: "b0", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}
+	vm.Bonds = BondConfigs{bond}
+
+	check := func(when string) {
+		t.Helper()
+		if got, want := ctrTOVS(t, "list-ports", "mmctr_br"), "mmctr0 mmctr1"; got != want {
+			t.Errorf("ports of the bridge after the %v: %q, want %q", when, got, want)
+		}
+		if got, err := os.ReadFile(vm.path("bonds")); err != nil || len(got) != 0 {
+			t.Errorf("bonds file after the %v: %q, %v, want it empty", when, got, err)
+		}
+	}
+
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	runCmdOK(t, ns, "clear vm net bond ct0 b0")
+	check("clear before the kill")
+	if err := vm.AddBond(&bond); err != nil {
+		t.Fatal(err)
+	}
+	ctrTKill(t, vm)
+
+	runCmdOK(t, ns, "clear vm net bond ct0")
+	if err := vm.ClearBond("b0"); err == nil || err.Error() != "bond b0 doesn't exist on VM ct0" {
+		t.Errorf("second clear: %v, want an error for the missing bond", err)
+	}
+	if err := vm.Start(); err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	defer ctrTKill(t, vm)
+	check("second start")
+}
+
 // Bug: a container with a disconnected interface did not start again, also when
 // the bridge still had the taps of the last launch.
 func TestContainerStartDisconnected(t *testing.T) {
@@ -489,6 +530,150 @@ func TestContainerStartAfterError(t *testing.T) {
 	// the cleanup holds the lock of the VM until its end
 	if got := vm.GetState(); got != VM_ERROR {
 		t.Errorf("state %v, want %v", got, VM_ERROR)
+	}
+	ctrTReaped(t, vm)
+}
+
+// With a real cgroup v2, the launch leaves a frozen shim with the limits of the
+// container, and the end of the container removes its cgroup.
+func TestContainerInitMissingUnified(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	mount := cgroup2Mount()
+	if mount == "" {
+		testenv.Skipf(t, "no cgroup v2 mount")
+	}
+	root := filepath.Join(mount, fmt.Sprintf("minimega-test-launch-%d", os.Getpid()))
+	if err := os.Mkdir(root, 0o755); err != nil {
+		testenv.Skipf(t, "unable to create a cgroup: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, dir := range []string{filepath.Join(root, "minimega"), root} {
+			if err := cgroupRemove(dir); err != nil && !os.IsNotExist(err) {
+				t.Errorf("remove cgroup: %v", err)
+			}
+		}
+	})
+	setCgroup(t, root)
+	vm.Init = []string{"/no-such-init"}
+	// a volume in place of the fifos is an error only for a container with fifos
+	vm.VolumePaths["/dev/fifos"] = t.TempDir()
+
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	dir := vm.cgroup("freezer")
+	for file, want := range map[string]string{
+		"cpu.max":       "2000000 1000000",
+		"memory.max":    "67108864",
+		"cgroup.freeze": "1",
+		"cgroup.procs":  strconv.Itoa(vm.Pid),
+	} {
+		if got, err := os.ReadFile(filepath.Join(dir, file)); err != nil || strings.TrimSpace(string(got)) != want {
+			t.Errorf("%v: %q, %v, want %q", file, got, err, want)
+		}
+	}
+
+	if err := vm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, "the end of the container", func() bool { return vm.GetState() == VM_ERROR })
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("cgroup after the exit: %v, want it removed", err)
+	}
+}
+
+// A launch that fails after the start of the shim ends the shim, and removes
+// what the launch made.
+func TestContainerLaunchLateErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		prepare func(t *testing.T, vm *ContainerVM)
+		want    string
+	}{
+		{"no folder for the links", func(t *testing.T, _ *ContainerVM) {
+			file := filepath.Join(t.TempDir(), "file")
+			ctrTWrite(t, file, "")
+			containerNetnsDir = filepath.Join(file, "netns")
+		}, "symlinkNetns: mkdir"},
+		{"no bridge", func(t *testing.T, vm *ContainerVM) {
+			nsTTool(t, "ovs-vsctl", "echo no switch; exit 1")
+			vm.Networks = NetConfigs{{VLAN: 101, Bridge: "mmctr_none"}}
+		}, "get bridge: "},
+		{"bond of no interface", func(_ *testing.T, vm *ContainerVM) {
+			vm.Bonds = BondConfigs{{Interfaces: []int{0}, Mode: "active-backup"}}
+		}, "create bond 0: interface 0 not found"},
+		{"no freezer", func(t *testing.T, vm *ContainerVM) {
+			ctrTPreinit(t, vm, "mkdir -p "+vm.cgroup("freezer")+"/freezer.state")
+		}, "freezer: open"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm, logs := ctrTLaunchable(t)
+			tt.prepare(t, vm)
+
+			err := vm.Launch()
+			if err == nil || !strings.HasPrefix(err.Error(), tt.want) {
+				t.Errorf("launch: %v, want %q\n%v", err, tt.want, logs)
+			}
+			if got := vm.GetState(); got != VM_ERROR {
+				t.Errorf("state %v, want %v", got, VM_ERROR)
+			}
+			ctrTReaped(t, vm)
+			if links, _ := os.ReadDir(containerNetnsDir); len(links) != 0 {
+				t.Errorf("links to network namespaces: %v, want none", links)
+			}
+			if _, err := os.Stat(vm.path("console")); !os.IsNotExist(err) {
+				t.Errorf("console socket: %v, want it removed", err)
+			}
+		})
+	}
+}
+
+// A launch that fails destroys only the taps that it made, and not a tap that
+// already has the name of one of its interfaces.
+func TestContainerLaunchTapExists(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	lan := NetConfig{Alias: "lan1", VLAN: 101}
+	ctrTNet(t, vm, logs, "mmctr_br", lan, lan, lan)
+	br, err := getBridge("mmctr_br")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := br.CreateTap("mmctr1", "", 7); err != nil {
+		t.Fatal(err)
+	}
+
+	if err, want := vm.Launch(), "create tap: tap already on bridge"; err == nil || err.Error() != want {
+		t.Errorf("launch: %v, want %q", err, want)
+	}
+	reapTaps()
+	if got := ctrTOVS(t, "list-ports", "mmctr_br"); got != "mmctr1" {
+		t.Errorf("ports after the launch: %q, want only the tap from before", got)
+	}
+}
+
+// A kill ends a container whose cgroup is gone, and the error state tells that
+// something is wrong.
+func TestContainerKillNoCgroup(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	if err := os.RemoveAll(vm.cgroup("freezer")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := vm.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if got := vm.GetState(); got != VM_ERROR {
+		t.Errorf("state %v, want %v", got, VM_ERROR)
+	}
+	if got, want := vm.Tag("error"), "unable to read tasks: "; !strings.HasPrefix(got, want) {
+		t.Errorf("error tag %q, want %q", got, want)
+	}
+	if !strings.Contains(logs.String(), "unable to thaw container") {
+		t.Error("the log does not have the error of the thaw")
 	}
 	ctrTReaped(t, vm)
 }

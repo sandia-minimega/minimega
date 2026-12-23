@@ -22,6 +22,7 @@ import (
 	"github.com/kr/pty"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -440,5 +441,368 @@ func TestContainerLaunchPrepareErrors(t *testing.T) {
 				t.Errorf("error tag %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// A console that cannot listen does not stop the launch, and the log has the
+// reason.
+func TestContainerConsoleNoFolder(t *testing.T) {
+	vm := ctrTContainer(t, VM_RUNNING)
+	if err := os.Remove(vm.instancePath); err != nil {
+		t.Fatal(err)
+	}
+	logs := ctrTErrorLog(t)
+	master, tty, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vm.console(master)
+	if vm.ConsolePort != 0 {
+		t.Errorf("console port %v, want none", vm.ConsolePort)
+	}
+	if want := "could not start unix domain socket console"; !strings.Contains(logs.String(), want) {
+		t.Errorf("the log does not have %q: %v", want, logs)
+	}
+
+	tty.Close()
+	master.Close()
+}
+
+// Without a mounts file and with a file in place of the links folder,
+// containerNuke logs both errors.
+func TestContainerNukeNoFiles(t *testing.T) {
+	ctrTNukeSeams(t)
+	logs := ctrTErrorLog(t)
+	containerNetnsDir = filepath.Join(t.TempDir(), "file")
+	ctrTWrite(t, containerNetnsDir, "")
+
+	containerNuke()
+
+	for _, path := range []string{containerMounts, containerNetnsDir} {
+		if !strings.Contains(logs.String(), path) {
+			t.Errorf("the log does not have an error for %v: %v", path, logs)
+		}
+	}
+}
+
+func TestContainerOverlayUnmountRetries(t *testing.T) {
+	unmount, delay := containerUnmount, containerRetryDelay
+	t.Cleanup(func() { containerUnmount, containerRetryDelay = unmount, delay })
+	containerRetryDelay = 0
+
+	for _, tt := range []struct {
+		name  string
+		busy  int   // number of unmounts that find the overlay busy
+		err   error // result of the unmount after them
+		calls int
+		want  string
+	}{
+		{"busy two times", 2, nil, 3, ""},
+		{"always busy", UnmountRetries, nil, UnmountRetries, "unable to unmount overlay"},
+		{"other error", 1, syscall.EINVAL, 2, "overlay unmount: invalid argument"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm := ctrTContainer(t, VM_QUIT)
+			vm.Snapshot, vm.overlay, vm.effectivePath = true, true, "/overlay"
+			calls := 0
+			containerUnmount = func(path string, _ int) error {
+				if path != "/overlay" {
+					t.Errorf("unmount of %v, want /overlay", path)
+				}
+				if calls++; calls <= tt.busy {
+					return syscall.EBUSY
+				}
+				return tt.err
+			}
+
+			var got string
+			if err := vm.Flush(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.want {
+				t.Errorf("flush: %q, want %q", got, tt.want)
+			}
+			if calls != tt.calls {
+				t.Errorf("%v unmounts, want %v", calls, tt.calls)
+			}
+			// a flush that fails keeps the folder, because the overlay is still there
+			if _, err := os.Stat(vm.instancePath); (err == nil) != (tt.want != "") {
+				t.Errorf("instance folder after the flush: %v", err)
+			}
+		})
+	}
+}
+
+func TestContainerStartStopErrors(t *testing.T) {
+	vm := ctrTContainer(t, VM_RUNNING)
+	freezer := filepath.Join(vm.cgroup("freezer"), "freezer.state")
+
+	if err := vm.Start(); err != nil {
+		t.Errorf("start of a running container: %v", err)
+	}
+	if _, err := os.Stat(freezer); !os.IsNotExist(err) {
+		t.Errorf("start of a running container wrote the freezer: %v", err)
+	}
+
+	for _, step := range []struct {
+		name   string
+		run    func() error
+		state  VMState
+		frozen string
+	}{
+		{"stop", vm.Stop, VM_PAUSED, "FROZEN"},
+		{"start", vm.Start, VM_RUNNING, "THAWED"},
+	} {
+		if err := step.run(); err != nil {
+			t.Errorf("%v: %v", step.name, err)
+		}
+		if got := vm.GetState(); got != step.state {
+			t.Errorf("state after the %v: %v, want %v", step.name, got, step.state)
+		}
+		if got, err := os.ReadFile(freezer); err != nil || string(got) != step.frozen {
+			t.Errorf("freezer after the %v: %q, %v, want %v", step.name, got, err, step.frozen)
+		}
+	}
+
+	// a folder in place of the file makes each write fail
+	if err := os.Remove(freezer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(freezer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fails := func(name string, run func() error, want string) {
+		t.Helper()
+		if err := run(); err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("%v: %v, want %q", name, err, want)
+		}
+		if got := vm.GetState(); got != VM_ERROR {
+			t.Errorf("state after the %v: %v, want %v", name, got, VM_ERROR)
+		}
+	}
+	fails("stop", vm.Stop, "unstoppable: freezer: ")
+	fails("second stop", vm.Stop, fmt.Sprintf("vm not running: %v", vm.ID))
+	vm.State = VM_PAUSED
+	fails("start", vm.Start, "unstartable: freezer: ")
+}
+
+func TestContainerConflicts(t *testing.T) {
+	// sameFS returns another container with the filesystem of vm
+	sameFS := func(vm *ContainerVM, snapshot bool) VM {
+		return &ContainerVM{
+			BaseVM:          &BaseVM{Name: "b", BaseConfig: BaseConfig{UUID: "b", Snapshot: snapshot}},
+			ContainerConfig: ContainerConfig{FilesystemPath: vm.FilesystemPath},
+		}
+	}
+
+	for _, tt := range []struct {
+		name  string
+		other func(vm *ContainerVM) VM
+		want  string
+	}{
+		{"same filesystem with snapshots", func(vm *ContainerVM) VM { return sameFS(vm, true) }, ""},
+		{"same filesystem", func(vm *ContainerVM) VM { return sameFS(vm, false) }, "filesystem conflict with vm "},
+		{"KVM with the name", func(vm *ContainerVM) VM {
+			kvm := testVM(KVM, VM_RUNNING).(*KvmVM)
+			kvm.Name = vm.Name
+			return kvm
+		}, "duplicate VM name"},
+		{"Android with the name", func(vm *ContainerVM) VM {
+			android := testVM(ANDROID, VM_RUNNING).(*AndroidVM)
+			android.Name = vm.Name
+			return android
+		}, "duplicate VM name"},
+		{"unknown type", func(*ContainerVM) VM { return nil }, "unknown VM type"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm := ctrTContainer(t, VM_RUNNING)
+			vm.Snapshot = true
+
+			err := vm.Conflicts(tt.other(vm))
+			if tt.want == "" {
+				if err != nil {
+					t.Errorf("conflict %v, want none", err)
+				}
+				return
+			}
+			if err == nil || !strings.HasPrefix(err.Error(), tt.want) {
+				t.Errorf("conflict %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestContainerConnectErrors(t *testing.T) {
+	cc, err := ron.NewServer(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cc.Destroy)
+
+	vm := ctrTContainer(t, VM_RUNNING)
+	vm.Backchannel = true
+	vm.effectivePath = filepath.Join(t.TempDir(), "missing")
+	if err := vm.Connect(cc); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("connect without the filesystem: %v, want %v", err, os.ErrNotExist)
+	}
+
+	// a failed connect does not count as connected
+	vm.effectivePath = shortTempDir(t)
+	dial := func() error {
+		c, err := net.Dial("unix", filepath.Join(vm.effectivePath, "cc"))
+		if err == nil {
+			c.Close()
+		}
+		return err
+	}
+	for _, name := range []string{"connect", "second connect"} {
+		if err := vm.Connect(cc); err != nil {
+			t.Errorf("%v: %v", name, err)
+		}
+		if err := dial(); err != nil {
+			t.Errorf("dial after the %v: %v", name, err)
+		}
+	}
+	if err := vm.Disconnect(cc); err != nil {
+		t.Errorf("disconnect: %v", err)
+	}
+
+	vm.Backchannel = false
+	if err := errors.Join(vm.Connect(cc), vm.Disconnect(cc)); err != nil {
+		t.Errorf("no backchannel: %v", err)
+	}
+	if err := dial(); err == nil {
+		t.Error("cc listens for a container with no backchannel")
+	}
+}
+
+func TestContainerProcStats(t *testing.T) {
+	vm := ctrTContainer(t, VM_RUNNING)
+	if _, err := vm.ProcStats(); !os.IsNotExist(err) {
+		t.Errorf("no cgroup.procs: %v, want %v", err, os.ErrNotExist)
+	}
+
+	// no process has the pid 999999999
+	self := os.Getpid()
+	for _, tt := range []struct {
+		name  string
+		procs string
+		want  []int
+	}{
+		{"one process", fmt.Sprintf("%v\n999999999\nx\n", self), []int{self}},
+		{"past the limit", fmt.Sprintf("%v%v\n", strings.Repeat("999999999\n", ProcLimit), self), nil},
+	} {
+		ctrTWrite(t, filepath.Join(vm.cgroup("freezer"), "cgroup.procs"), tt.procs)
+		stats, err := vm.ProcStats()
+		if err != nil {
+			t.Errorf("%v: %v", tt.name, err)
+		}
+		var got []int
+		for pid, stat := range stats {
+			if stat != nil {
+				got = append(got, pid)
+			}
+		}
+		if diff := cmp.Diff(tt.want, got); diff != "" {
+			t.Errorf("%v: processes (-want +got):\n%v", tt.name, diff)
+		}
+	}
+}
+
+// ctrTFailWriter fails each write.
+type ctrTFailWriter struct{}
+
+func (ctrTFailWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestContainerWriteConfigError(t *testing.T) {
+	vm := ctrTContainer(t, VM_RUNNING)
+	vm.Networks = NetConfigs{{VLAN: 1}}
+	if err := vm.WriteConfig(ctrTFailWriter{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("error %v, want %v", err, io.ErrClosedPipe)
+	}
+}
+
+// The files of cgroup v1, which a host with cgroup v2 does not have.
+func TestContainerPopulateCgroupsV1(t *testing.T) {
+	setCgroup(t, t.TempDir())
+	if err := containerPopulateCgroups(7, 2, 64); err != nil {
+		t.Fatal(err)
+	}
+
+	pid := strconv.Itoa(os.Getpid())
+	for _, f := range []struct{ controller, name, want string }{
+		{"devices", "devices.deny", "a"},
+		// a plain file keeps only the last rule
+		{"devices", "devices.allow", containerDevices[len(containerDevices)-1]},
+		{"cpu", "cpu.cfs_period_us", "1000000"},
+		{"cpu", "cpu.cfs_quota_us", "2000000"},
+		{"memory", "memory.limit_in_bytes", "64M"},
+		{"freezer", "cgroup.procs", pid},
+		{"memory", "cgroup.procs", pid},
+		{"devices", "cgroup.procs", pid},
+		{"cpu", "cgroup.procs", pid},
+	} {
+		path := filepath.Join(cgroupDir(f.controller, "7"), f.name)
+		if got, err := os.ReadFile(path); err != nil || string(got) != f.want {
+			t.Errorf("%v: %q, %v, want %q", path, got, err, f.want)
+		}
+
+		t.Run("no "+f.controller+" "+f.name, func(t *testing.T) {
+			setCgroup(t, t.TempDir())
+			path := filepath.Join(cgroupDir(f.controller, "7"), f.name)
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := containerPopulateCgroups(7, 2, 64); !errors.Is(err, syscall.EISDIR) || !strings.Contains(err.Error(), path) {
+				t.Errorf("error %v, want %v for %v", err, syscall.EISDIR, path)
+			}
+		})
+	}
+}
+
+func TestContainerInitV1Errors(t *testing.T) {
+	for _, tt := range []struct{ controller, name, want string }{
+		{"freezer", "cgroup.clone_children", "setting cgroup: "},
+		{"memory", "memory.use_hierarchy", "setting use_hierarchy: "},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setCgroup(t, t.TempDir())
+			setContainerInit(t, nil)
+			containerInitOnce = false
+			if err := os.MkdirAll(filepath.Join(cgroupDir(tt.controller), tt.name), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := containerInit(); err == nil || !strings.HasPrefix(err.Error(), tt.want) {
+				t.Errorf("error %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// containerSetCapabilities needs these errors: without them, init would keep
+// all capabilities of minimega.
+func TestCapabilityCallErrors(t *testing.T) {
+	var data capData
+	for name, err := range map[string]error{
+		"capget": capget(&capHeader{version: 1}, &data),
+		"capset": capset(&capHeader{version: 1}, &data),
+		"prctl":  prctl(-1, 0, 0, 0, 0),
+	} {
+		if err != syscall.EINVAL {
+			t.Errorf("%v: %v, want %v", name, err, syscall.EINVAL)
+		}
+	}
+}
+
+func TestContainerFieldErrors(t *testing.T) {
+	want := "without a configured filesystem"
+	if _, err := NewContainer("", "ctr", NewVMConfig()); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("container with no filesystem: %v, want %q", err, want)
+	}
+
+	vm := ctrTContainer(t, VM_RUNNING)
+	if _, err := vm.Screenshot(0); err == nil {
+		t.Error("screenshot of a container: got none, want an error")
 	}
 }
