@@ -210,7 +210,7 @@ func TestNSCaptureFIFO(t *testing.T) {
 func TestClearCaptureNSError(t *testing.T) {
 	capTShort(t, 500*time.Millisecond, 5*time.Second)
 	ns := capTNamespace(t, "nscapture-clear-error")
-	clear := func() (errs []string) {
+	clearErrs := func() (errs []string) {
 		for _, r := range runCmd(t, ns, "clear capture") {
 			errs = append(errs, r.Error)
 		}
@@ -225,7 +225,7 @@ func TestClearCaptureNSError(t *testing.T) {
 	if nsHeads.get(ns.Name, hc.id) != hc {
 		t.Error("clear capture netflow stopped a namespace capture")
 	}
-	errs := clear()
+	errs := clearErrs()
 	if len(errs) != 2 || errs[0] != "" || !strings.HasPrefix(errs[1], "namespace capture 1 failed while it stopped: ") ||
 		!strings.Contains(errs[1], "file already closed") {
 		t.Errorf("errors %q, want none from the hosts and then the error of the close", errs)
@@ -234,7 +234,88 @@ func TestClearCaptureNSError(t *testing.T) {
 	// the wait ends before the capture does
 	nsCaptureStopGrace = 50*time.Millisecond - nsCaptureStopWait
 	capTHead(t, ns, filepath.Join(t.TempDir(), "silent"), 0, "ghost")
-	if errs := clear(); !slices.Equal(errs, []string{"", "namespace capture 1 did not stop in time"}) {
+	if errs := clearErrs(); !slices.Equal(errs, []string{"", "namespace capture 1 did not stop in time"}) {
 		t.Errorf("errors %q, want none from the hosts and then the timeout", errs)
+	}
+}
+
+// Bug: a destroy waited for each capture in turn while it held namespaceLock, and
+// it did not log a capture that did not stop in time.
+func TestNSCaptureDestroyLogs(t *testing.T) {
+	const heads = 10
+
+	capTShort(t, 5*time.Second, time.Second)
+	nsCaptureDestroyWait = 200 * time.Millisecond
+	logged := cliTLog(t)
+
+	var list []*headCapture
+	for id := 1; id <= heads; id++ {
+		list = append(list, newTestHead(t, "nscapture-destroy", id, []string{"ghost"}))
+	}
+	if err := list[0].file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	nsCaptureDestroy("nscapture-destroy")
+	if d := time.Since(start); d > heads*nsCaptureDestroyWait*3/4 {
+		t.Errorf("the destroy of %d captures took %v, want one wait of %v", heads, d, nsCaptureDestroyWait)
+	}
+	if n := logged("did not stop in time"); n != heads {
+		t.Errorf("%d warnings of a timeout, want %d", n, heads)
+	}
+	if left := nsHeads.list("nscapture-destroy"); len(left) != 0 {
+		t.Errorf("%d captures left, want none", len(left))
+	}
+
+	// a capture that ends later logs its error
+	for _, hc := range list {
+		endTestHead(hc, "ghost")
+		polltest.Within(t, "the end of the capture", func() { <-hc.done })
+	}
+	if n := logged("file already closed"); n != 1 {
+		t.Errorf("%d log lines with the error of the file, want 1", n)
+	}
+}
+
+// Bug: a stop of members that do not end waited for each member in turn, with no
+// log line.
+func TestNSCaptureStopMembersTimeout(t *testing.T) {
+	capTShort(t, 50*time.Millisecond, 5*time.Second)
+	logged := cliTLog(t)
+	taps := make(chan struct{})
+	useFakeEdgeBridges(t, map[string]*fakeEdgeBridge{"br": {taps: taps}})
+	ns := capTNamespace(t, "nscapture-members-timeout")
+
+	var members []*memberCapture
+	var reconciles sync.WaitGroup
+	for id := 1; id <= 2; id++ {
+		m := newTestMember(t, newTestHead(t, ns.Name, id, nil))
+		members = append(members, m)
+		reconciles.Add(1)
+		go func() {
+			defer reconciles.Done()
+			if err := m.reconcile(); err != nil {
+				t.Error(err)
+			}
+		}()
+		polltest.Until(t, "the reconcile waits for the bridge", func() bool {
+			free := m.mu.TryLock()
+			if free {
+				m.mu.Unlock()
+			}
+			return !free
+		})
+	}
+
+	runCmdOK(t, ns, "clear capture")
+	if n := logged("a member of a namespace capture of " + ns.Name + " did not stop in time"); n != 1 {
+		t.Errorf("%d warnings of a timeout, want 1", n)
+	}
+
+	close(taps)
+	reconciles.Wait()
+	for _, m := range members {
+		polltest.Within(t, "the end of the member", m.wait)
 	}
 }

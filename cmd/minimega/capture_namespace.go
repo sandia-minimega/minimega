@@ -1137,20 +1137,10 @@ func nsCaptureStopHead(ns, target string, wait time.Duration) ([][]string, error
 }
 
 // nsCaptureDestroy stops the head and member captures of a namespace that is
-// destroyed. It sends only OpStop and waits at most 5 s.
+// destroyed. It sends only OpStop and waits at most 5 s for the head captures
+// and 5 s for the member captures. The captures log their errors.
 func nsCaptureDestroy(ns string) {
-	for _, hc := range nsHeads.list(ns) {
-		hc.setState(nscapture.StateStopping, "")
-		hc.stopOnce.Do(func() { close(hc.stop) })
-	}
-	for _, hc := range nsHeads.list(ns) {
-		select {
-		case <-hc.done:
-		case <-time.After(nsCaptureDestroyWait):
-		}
-		nsHeads.remove(ns, hc.id)
-	}
-
+	nsCaptureStopHead(ns, Wildcard, nsCaptureDestroyWait)
 	nsMembers.stopNamespace(ns)
 }
 
@@ -1266,10 +1256,13 @@ func (r *memberRegistry) stopNamespace(ns string) {
 	for _, m := range list {
 		m.requestStop("")
 	}
+	timeout := time.After(nsCaptureDestroyWait)
 	for _, m := range list {
 		select {
 		case <-m.done:
-		case <-time.After(nsCaptureDestroyWait):
+		case <-timeout:
+			log.Warn("a member of a namespace capture of %v did not stop in time", ns)
+			return
 		}
 	}
 }
