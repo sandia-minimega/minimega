@@ -44,7 +44,8 @@ func TestRecoverReservesVMIDs(t *testing.T) {
 
 	newVMIDs(t)
 
-	ns := &Namespace{Name: "recovered-ids", VMs: VMs{m: map[int]VM{}}}
+	ns := &Namespace{Name: "recovered-ids", VMs: VMs{m: map[int]VM{}}, vmID: NewCounter()}
+	t.Cleanup(ns.vmID.Stop)
 
 	namespaceLock.Lock()
 	namespaces[ns.Name] = ns
@@ -83,6 +84,9 @@ func TestRecoverReservesVMIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := reserveVMIDs(); err != nil {
+		t.Fatal(err)
+	}
 	if err := recoverState(); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
@@ -95,8 +99,9 @@ func TestRecoverReservesVMIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vm.ID != 13 {
-		t.Errorf("ID of the next VM = %d, want 13", vm.ID)
+	// the recovery used ID 13 to make VM 12
+	if vm.ID != 14 {
+		t.Errorf("ID of the next VM = %d, want 14", vm.ID)
 	}
 }
 

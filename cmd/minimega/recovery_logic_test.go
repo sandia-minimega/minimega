@@ -461,3 +461,41 @@ func TestRecoverWhileCommandsRun(t *testing.T) {
 		t.Errorf("recovered %v VMs, want %v", got, n)
 	}
 }
+
+// Bug: a launch from the mesh took the ID and the folder of a VM that recovery had not reached yet.
+func TestMeshageStartReservesVMIDs(t *testing.T) {
+	recTNamespace(t)
+
+	old, base := *f_recover, *f_base
+	t.Cleanup(func() { *f_recover, *f_base = old, base })
+
+	if err := os.Mkdir(filepath.Join(base, "12"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// the IP is not valid, so meshageStart returns before it starts a node
+	start := func(want string) {
+		t.Helper()
+		if err := meshageStart("host", "minimega", 0, 10, "not-an-ip", 9000); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("meshageStart() = %v, want %q", err, want)
+		}
+	}
+
+	*f_recover = false
+	start("invalid broadcast IP not-an-ip")
+	if got := vmID.Next(); got != 0 {
+		t.Errorf("next ID with no recovery = %v, want 0", got)
+	}
+
+	*f_recover = true
+	start("invalid broadcast IP not-an-ip")
+	if got := vmID.Next(); got != 13 {
+		t.Errorf("next ID = %v, want 13", got)
+	}
+
+	*f_base = filepath.Join(base, "file")
+	if err := os.WriteFile(*f_base, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	start("unable to reserve the IDs of previous vms: ")
+}

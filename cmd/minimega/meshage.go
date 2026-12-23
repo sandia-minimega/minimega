@@ -89,6 +89,13 @@ func meshageStart(host, namespace string, degree, msaTimeout uint, broadcastIP s
 		return fmt.Errorf("invalid MSA timeout %d for meshage: -msa must be at most %d", msaTimeout, maxMSATimeout)
 	}
 
+	// the mesh can launch VMs before recoverState recovers the old ones
+	if *f_recover {
+		if err := reserveVMIDs(); err != nil {
+			return fmt.Errorf("unable to reserve the IDs of previous vms: %w", err)
+		}
+	}
+
 	bip := net.ParseIP(broadcastIP)
 	if bip == nil {
 		return fmt.Errorf("invalid broadcast IP %s for meshage", broadcastIP)
