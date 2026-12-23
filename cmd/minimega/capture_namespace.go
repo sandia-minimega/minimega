@@ -516,6 +516,19 @@ func (c *headCapture) setState(state, err string) {
 	}
 }
 
+// failFile marks the capture failed with an error of the file. It also
+// replaces the state full, because the file is not complete.
+func (c *headCapture) failFile(err error) {
+	log.Error("namespace capture %v of %v: %v", c.id, c.ns, err)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.state != nscapture.StateFailed {
+		c.state, c.err = nscapture.StateFailed, err.Error()
+	}
+}
+
 func (c *headCapture) getHosts() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -621,7 +634,7 @@ func (c *headCapture) run() {
 	c.release()
 
 	if err != nil {
-		c.setState(nscapture.StateFailed, err.Error())
+		c.failFile(err)
 	}
 	c.setState(nscapture.StateStopped, "")
 	c.snapshot()

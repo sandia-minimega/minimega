@@ -6,6 +6,8 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,6 +51,17 @@ func capTState(t *testing.T, rows [][]string) (state, err string) {
 	return rows[0][3], rows[0][19]
 }
 
+// capTWaitState waits until hc has the state.
+func capTWaitState(t *testing.T, hc *headCapture, state string) {
+	t.Helper()
+
+	polltest.Until(t, "the capture is "+state, func() bool {
+		hc.mu.Lock()
+		defer hc.mu.Unlock()
+		return hc.state == state
+	})
+}
+
 // Bug: a namespace capture to /dev/null ended as failed, because /dev/null has no
 // sync.
 func TestNSCaptureDevNull(t *testing.T) {
@@ -58,5 +71,28 @@ func TestNSCaptureDevNull(t *testing.T) {
 	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
 	if state, err := capTState(t, rows); state != nscapture.StateStopped || err != "" {
 		t.Errorf("state %v with error %q, want stopped", state, err)
+	}
+}
+
+// Bug: a full namespace capture did not show that its file is not complete.
+func TestNSCaptureFullFileError(t *testing.T) {
+	ns := capTNamespace(t, "nscapture-full-error")
+	logged := cliTLog(t)
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "f"), 1, "ghost")
+
+	now := time.Now()
+	hc.inbox <- headBatch(hc, 0, 1, now, now.Add(-time.Second))
+	capTWaitState(t, hc, nscapture.StateFull)
+	if err := hc.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	endTestHead(hc, "ghost")
+
+	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
+	if state, err := capTState(t, rows); state != nscapture.StateFailed || !strings.Contains(err, "file already closed") {
+		t.Errorf("state %v with error %q, want failed with the error of the close", state, err)
+	}
+	if n := logged("file already closed"); n != 1 {
+		t.Errorf("%d log lines with the error, want 1", n)
 	}
 }
