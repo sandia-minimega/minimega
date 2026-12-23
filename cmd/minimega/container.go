@@ -29,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1377,6 +1378,51 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 	nic.VLAN = DisconnectedVLAN
 
 	return vm.leaveBonds(pos)
+}
+
+// AddBond mirrors the behavior of NetworkConnect. Each launch makes the bonds of
+// the record, so it refuses a bond that a launch could not make.
+func (vm *ContainerVM) AddBond(bond *BondConfig) error {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	switch vm.State {
+	case VM_BUILDING, VM_RUNNING, VM_PAUSED:
+		// containers have taps from their launch until they exit
+		return vm.BaseVM.newBond(bond)
+	}
+
+	if _, err := vm.bondTaps(bond); err != nil {
+		return err
+	}
+
+	for _, info := range bridges.Info() {
+		if _, ok := info.Bonds[bond.Name]; ok && info.Name == bond.Bridge {
+			return fmt.Errorf("bond %s already exists on bridge %s", bond.Name, info.Name)
+		}
+	}
+	bond.Bridge = "" // no bridge has the bond, and the launch sets this again
+
+	for _, idx := range bond.Interfaces {
+		if vm.Networks[idx].VLAN == DisconnectedVLAN {
+			return fmt.Errorf("interface %d is not connected", idx)
+		}
+
+		for _, b := range vm.Bonds {
+			if b.Contains(idx) {
+				return fmt.Errorf("interface %d is in bond %s", idx, b.Name)
+			}
+		}
+	}
+
+	for _, b := range vm.Bonds {
+		// a launch gives a name to each bond that has none
+		if b.Name == bond.Name && b.Name != "" {
+			return fmt.Errorf("bond %s already exists on VM %s", b.Name, vm.Name)
+		}
+	}
+
+	return vm.setBonds(append(slices.Clone(vm.Bonds), *bond))
 }
 
 // containerNetnsDir holds the links to the network namespaces of containers,

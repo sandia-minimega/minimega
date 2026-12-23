@@ -309,6 +309,25 @@ func TestClearBondOfOtherVM(t *testing.T) {
 	}
 }
 
+// A stopped container records no bond with the name of a bond on its bridge,
+// because the next start could not make it.
+func TestStoppedContainerBondNameInUse(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, _ := vmTOnBridge(t, o, 2)
+	runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")
+
+	nic := NetConfig{Alias: "lan1", VLAN: 101, Bridge: "lo", Tap: "vmt2"}
+	ct := &ContainerVM{BaseVM: vmTKVM(t, 2, "ct0", nic).BaseVM}
+	ct.Type, ct.State = CONTAINER, VM_QUIT
+	ns.VMs.m[2] = ct
+
+	got := runCmdErr(t, ns, "vm net bond ct0 0 active-backup active name b0")
+	if want := "bond b0 already exists on bridge lo"; !strings.Contains(got, want) || len(ct.Bonds) != 0 {
+		t.Errorf("error %q and bonds %v, want %q and none", got, ct.Bonds, want)
+	}
+	runCmdOK(t, ns, "vm net bond ct0 0 active-backup active name b1")
+}
+
 func TestQosCommands(t *testing.T) {
 	o := vmTNewOVS(t)
 	ns, vm := vmTOnBridge(t, o, 2)

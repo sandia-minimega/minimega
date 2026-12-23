@@ -359,6 +359,12 @@ func (vm *BaseVM) AddBond(bond *BondConfig) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	return vm.newBond(bond)
+}
+
+// newBond makes bond on its bridge and records it. It assumes that the VM lock is
+// held.
+func (vm *BaseVM) newBond(bond *BondConfig) error {
 	if err := vm.addBond(bond); err != nil {
 		return err
 	}
@@ -372,7 +378,24 @@ func (vm *BaseVM) AddBond(bond *BondConfig) error {
 	return nil
 }
 
-func (vm *BaseVM) addBond(bond *BondConfig) error {
+// setBonds replaces the record of the bonds, for a change that needs no bridge. On
+// an error, the VM keeps its old bonds. It assumes that the VM lock is held.
+func (vm *BaseVM) setBonds(bonds BondConfigs) error {
+	old := vm.Bonds
+	vm.Bonds = bonds
+
+	// no setErrorf: the VM did not change, and it can have no folder
+	if err := vm.writeBonds(); err != nil {
+		vm.Bonds = old
+		return fmt.Errorf("unable to write bonds: %v", err)
+	}
+
+	return nil
+}
+
+// bondTaps sets the bridge, VLAN, and QinQ of bond from its interfaces, and returns
+// the VLAN of each tap. It assumes that the VM lock is held.
+func (vm *BaseVM) bondTaps(bond *BondConfig) (map[string]int, error) {
 	ifaceMap := make(map[string]int) // name --> VLAN mapping
 
 	bond.VLAN = -1
@@ -380,13 +403,13 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 	for _, idx := range bond.Interfaces {
 		cfg, err := vm.getNetwork(idx)
 		if err != nil {
-			return fmt.Errorf("interface %d not found for vm %s", idx, vm.Name)
+			return nil, fmt.Errorf("interface %d not found for vm %s", idx, vm.Name)
 		}
 
 		if bond.Bridge == "" {
 			bond.Bridge = cfg.Bridge
 		} else if cfg.Bridge != bond.Bridge {
-			return fmt.Errorf("interfaces being bonded are not on the same bridge")
+			return nil, fmt.Errorf("interfaces being bonded are not on the same bridge")
 		}
 
 		if bond.VLAN < 0 {
@@ -397,6 +420,15 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 
 		bond.QinQ = bond.QinQ || cfg.QinQ
 		ifaceMap[cfg.Tap] = cfg.VLAN
+	}
+
+	return ifaceMap, nil
+}
+
+func (vm *BaseVM) addBond(bond *BondConfig) error {
+	ifaceMap, err := vm.bondTaps(bond)
+	if err != nil {
+		return err
 	}
 
 	br, err := getBridge(bond.Bridge)
@@ -467,16 +499,7 @@ func (vm *BaseVM) ClearBond(name string) error {
 		}
 
 		if br == nil {
-			bonds := vm.Bonds
-			vm.Bonds = slices.Delete(slices.Clone(bonds), i, i+1)
-
-			// no setErrorf: the VM did not change, and it can have no folder
-			if err := vm.writeBonds(); err != nil {
-				vm.Bonds = bonds
-				return fmt.Errorf("unable to write bonds: %v", err)
-			}
-
-			return nil
+			return vm.setBonds(slices.Delete(slices.Clone(vm.Bonds), i, i+1))
 		}
 
 		if err := br.DeleteBond(name); err != nil {

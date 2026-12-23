@@ -286,6 +286,50 @@ func TestContainerBondClear(t *testing.T) {
 	check("second start")
 }
 
+// Bug: vm net bond of a stopped container made a bond of the taps of the last
+// launch, and each later start failed. With no such taps, the command failed.
+func TestContainerBondWhileStopped(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	lan := NetConfig{Alias: "lan1", VLAN: 101}
+	ns := ctrTNet(t, vm, logs, "mmctr_br", lan, lan, lan)
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+
+	for _, tc := range []struct {
+		name string
+		reap bool // remove the taps of the last launch before the command
+		cmd  string
+	}{
+		{"right after the kill", false, "vm net bond ct0 0,1 active-backup active name b0"},
+		{"after the taps are gone", true, "vm net bond ct0 0,1 active-backup active name b0"},
+		{"no name", true, "vm net bond ct0 0,1 active-backup active"},
+	} {
+		ctrTKill(t, vm)
+		if tc.reap {
+			reapTaps()
+		}
+
+		runCmdOK(t, ns, tc.cmd)
+		if got := ctrTOVS(t, "list-ports", "mmctr_br"); strings.Contains(got, "b") {
+			t.Errorf("%v: ports of the bridge before the start: %q, want no bond", tc.name, got)
+		}
+		if err := vm.Start(); err != nil {
+			t.Fatalf("%v: start: %v", tc.name, err)
+		}
+
+		bond := vm.GetBonds()[0].Name
+		if got, want := ctrTOVS(t, "list-ports", "mmctr_br"), bond+" mmctr2"; bond == "" || got != want {
+			t.Errorf("%v: ports of the bridge after the start: %q, want %q", tc.name, got, want)
+		}
+		// a running container refuses what a stopped one refuses
+		runCmdErr(t, ns, "vm net bond ct0 1,2 active-backup active name b1")
+		runCmdOK(t, ns, "clear vm net bond ct0")
+	}
+	ctrTKill(t, vm)
+}
+
 // Bug: a container with a disconnected interface did not start again, also when
 // the bridge still had the taps of the last launch.
 func TestContainerStartDisconnected(t *testing.T) {
