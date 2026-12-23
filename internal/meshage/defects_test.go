@@ -203,7 +203,7 @@ func goroutineIn(frames ...string) bool {
 	return false
 }
 
-// Bug F4: clientHandler reads n.msaTimeout without msaLock.
+// Bug F4: clientHandler reads n.msaTimeout without a lock.
 func TestSetMSATimeoutWhileClientHandlerRuns(t *testing.T) {
 	quiet(t)
 
@@ -214,7 +214,7 @@ func TestSetMSATimeoutWhileClientHandlerRuns(t *testing.T) {
 	done := serve(n, "b")
 
 	// No sync orders the handler's reads of msaTimeout with the writes below,
-	// so the race detector stays quiet only when both take msaLock.
+	// so the race detector stays quiet only when both take msaTimeoutLock.
 	enc, dec := gob.NewEncoder(q1), gob.NewDecoder(q1)
 	var msa Message
 	if err := dec.Decode(&msa); err != nil {
@@ -351,5 +351,41 @@ func TestDispatchStoresMSAsInOrder(t *testing.T) {
 	n.meshLock.Unlock()
 	if diff := cmp.Diff([]string{"y", "z"}, got); diff != "" {
 		t.Errorf("network[x] after the two MSAs (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: GetMSATimeout waited for an MSA that waits for meshLock, so no client
+// handler sent an ACK in that time.
+func TestGetMSATimeoutDuringMSA(t *testing.T) {
+	quiet(t)
+
+	n := testNode(t, "a")
+	n.meshLock.Lock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.MSA()
+	}()
+	defer func() {
+		n.meshLock.Unlock()
+		<-done
+	}()
+
+	polltest.Until(t, "the MSA to hold msaLock", func() bool {
+		if n.msaLock.TryLock() {
+			n.msaLock.Unlock()
+			return false
+		}
+		return true
+	})
+
+	got := make(chan time.Duration, 1)
+	go func() { got <- n.GetMSATimeout() }()
+
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Error("GetMSATimeout waits for the MSA")
 	}
 }

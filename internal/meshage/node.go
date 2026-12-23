@@ -81,7 +81,8 @@ type Node struct {
 	sequenceLock     sync.Mutex
 	degreeLock       sync.Mutex
 	meshLock         sync.Mutex
-	msaLock          sync.Mutex
+	msaLock          sync.Mutex // MSA holds it while it waits for the other locks
+	msaTimeoutLock   sync.Mutex // guards msaTimeout
 	lastMSA          time.Time
 	updateNetwork    bool
 	Snoop            func(m *Message)
@@ -553,7 +554,7 @@ func (n *Node) MSA() {
 	// rate limit MSA spam to once per MSA timeout / 2
 	n.msaLock.Lock()
 	defer n.msaLock.Unlock()
-	if time.Now().Sub(n.lastMSA) < (n.msaTimeout / 2) {
+	if time.Now().Sub(n.lastMSA) < (n.GetMSATimeout() / 2) {
 		return
 	}
 	n.lastMSA = time.Now()
@@ -667,16 +668,16 @@ func (n *Node) periodicMSA() {
 
 // Set the MSA period, in seconds.
 func (n *Node) SetMSATimeout(timeout uint) {
-	n.msaLock.Lock()
-	defer n.msaLock.Unlock()
+	n.msaTimeoutLock.Lock()
+	defer n.msaTimeoutLock.Unlock()
 
 	n.msaTimeout = time.Duration(timeout) * time.Second
 }
 
 // Return the MSA period, in seconds.
 func (n *Node) GetMSATimeout() time.Duration {
-	n.msaLock.Lock()
-	defer n.msaLock.Unlock()
+	n.msaTimeoutLock.Lock()
+	defer n.msaTimeoutLock.Unlock()
 
 	return n.msaTimeout
 }
