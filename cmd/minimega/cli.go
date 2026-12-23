@@ -636,6 +636,11 @@ func cliPreprocess(v string) (string, error) {
 			// remove trailing "\n"
 			out = out[:len(out)-1]
 
+			// the line can be a warning of tar, which can have a path in it
+			if name := strings.TrimRight(out, "/"); name != filepath.Base(name) || name == ".." {
+				return v, errors.New("unable to handle tar without a single top-level directory")
+			}
+
 			// check to see if we already extracted this tar
 			dst := filepath.Join(filepath.Dir(path), out)
 			if _, err := os.Stat(dst); err == nil {

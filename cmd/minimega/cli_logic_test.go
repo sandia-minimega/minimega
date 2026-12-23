@@ -346,6 +346,54 @@ func TestCLIPreprocessTarEscapedName(t *testing.T) {
 	}
 }
 
+// A key in an archive picked the file that the tar preprocessor renamed: tar
+// prints an unknown key in a warning, and the warning was read as a name.
+func TestCLIPreprocessTarWarning(t *testing.T) {
+	testenv.RequireCommands(t, "tar")
+	t.Setenv("LC_ALL", "C")
+
+	for _, tc := range []struct{ name, key, member string }{
+		{"file out of the files folder", "a/../../victim", "d/f"},
+		{"file through a link", "a/../lnk/x", "lnk/x'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cliTFiles(t)
+			base := t.TempDir()
+			dir, out := filepath.Join(base, "files"), filepath.Join(base, "out")
+			for _, d := range []string{dir, out} {
+				if err := os.Mkdir(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cliTWrite(t, dir, "victim'", "data")
+			if err := os.Symlink(out, filepath.Join(dir, "lnk")); err != nil {
+				t.Fatal(err)
+			}
+
+			var b strings.Builder
+			w := tar.NewWriter(&b)
+			h := &tar.Header{Name: tc.member, Typeflag: tar.TypeReg, Mode: 0o644, PAXRecords: map[string]string{tc.key: "1"}}
+			if err := errors.Join(w.WriteHeader(h), w.Close()); err != nil {
+				t.Fatal(err)
+			}
+			path := cliTWrite(t, dir, "a.tar", b.String())
+
+			if got, err := cliPreprocess("tar:" + path); err == nil || got != "tar:"+path {
+				t.Errorf("got %q, %v; want the input and an error", got, err)
+			}
+			for d, want := range map[string][]string{
+				base: {"files", "out"},
+				dir:  {"a.tar", "lnk", "victim'"},
+				out:  nil,
+			} {
+				if diff := cmp.Diff(want, cliTDir(t, d)); diff != "" {
+					t.Errorf("%s (-want +got):\n%s", d, diff)
+				}
+			}
+		})
+	}
+}
+
 // An archive name that is not a valid URL, such as /data/100%.tar, went to the
 // command with no change and no error.
 func TestCLIPreprocessTarNotURL(t *testing.T) {
@@ -683,6 +731,10 @@ func TestCLIPreprocessTarForms(t *testing.T) {
 	}{
 		{"folder", []string{"top/", "top/x"}, "top", "", []string{"a.tar", "top"}},
 		{"one file", []string{"file"}, "file", "", []string{"a.tar", "file"}},
+		{"spaces", []string{" my top /", " my top /x y"}, " my top ", "", []string{" my top ", "a.tar"}},
+		{"not ASCII", []string{"t\u00e9p \u2603/", "t\u00e9p \u2603/x"}, "t\u00e9p \u2603", "", []string{"a.tar", "t\u00e9p \u2603"}},
+		{"dots", []string{"..top../", "..top../x"}, "..top..", "", []string{"..top..", "a.tar"}},
+		{"two slashes", []string{"top//", "top/x"}, "top", "", []string{"a.tar", "top"}},
 		{"two top entries", []string{"top/", "file"}, "", topErr, []string{"a.tar"}},
 		{"no entry", nil, "", topErr, []string{"a.tar"}},
 	} {
