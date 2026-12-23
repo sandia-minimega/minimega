@@ -65,6 +65,15 @@ jobs:
           if grep -E '^ *--- SKIP' "$RUNNER_TEMP/container.log"; then exit 1; fi
           grep -q '^--- PASS: TestCgroupUnified ' "$RUNNER_TEMP/container.log"
 
+      # These tests mount a small tmpfs to fill a real file system, so they
+      # need root and skip in "Run tests".
+      - name: Run root-only tests
+        shell: bash
+        run: |
+          sudo env "PATH=$PATH" GOCACHE=/tmp/root-gocache GOMODCACHE="$(go env GOMODCACHE)" \
+            go test -count=1 -v -run '^TestTransferNoSpaceTmpfs$' ./internal/iomeshage | tee root-tests.log
+          grep -q -- '--- PASS: TestTransferNoSpaceTmpfs' root-tests.log
+
       # annotate_only needs no checks: write, so it also works for fork pull requests.
       - name: Report test results
         if: ${{ !cancelled() && hashFiles('junit.xml') != '' }}

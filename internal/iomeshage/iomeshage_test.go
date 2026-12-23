@@ -201,53 +201,41 @@ func TestDestroyTempTransferLogsFailure(t *testing.T) {
 	}
 }
 
-// The parts of a transfer are joined into the file, with its permissions.
-func TestAssembleParts(t *testing.T) {
+// A transfer that cannot be moved into place fails, and leaves no file at its
+// destination.
+func TestFinishTransferErrors(t *testing.T) {
 	iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
-	for _, name := range []string{"f", "sub"} {
-		for i, data := range []string{"abc", "def"} {
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%v.part_%v", name, i)), []byte(data), 0644); err != nil {
-				t.Fatal(err)
-			}
+	mustWrite(t, filepath.Join(iom.base, "file"), []byte("old"))
+	mustWrite(t, filepath.Join(iom.base, "dir", "f"), []byte("old"))
+
+	finish := func(name string, breakTransfer func(*Transfer)) error {
+		tr, err := iom.newTransfer(&Message{Filename: name, Part: 1, Size: 3})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		if err := tr.writePart(0, []byte("abc")); err != nil {
+			t.Fatal(err)
+		}
+		breakTransfer(tr)
 
-	msg := &Message{Filename: "sub/f", Part: 2, Perm: 0640}
-	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err != nil {
-		t.Fatal(err)
+		return iom.finishTransfer(tr, 0640)
 	}
+	keep := func(*Transfer) {}
 
-	path := filepath.Join(iom.base, "sub", "f")
-
-	if got, _ := os.ReadFile(path); string(got) != "abcdef" {
-		t.Errorf("assembled file = %q", got)
-	}
-	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0640 {
-		t.Errorf("assembled file mode: %v, %v", fi, err)
-	}
-
-	// a missing part fails, and so do an unwritable destination
-	msg.Part = 3
-	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
-		t.Error("missing part: no error")
-	}
-	if err := iom.assembleParts(msg, &Transfer{Dir: filepath.Join(dir, "gone")}); err == nil {
+	if err := finish("gone", func(tr *Transfer) { os.RemoveAll(tr.Dir) }); err == nil {
 		t.Error("missing transfer directory: no error")
 	}
-
-	msg = &Message{Filename: "sub/f/x", Part: 2, Perm: 0640} // sub/f is a file
-	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
+	if _, err := os.Stat(filepath.Join(iom.base, "gone")); err == nil {
+		t.Error("missing transfer directory: file at the destination")
+	}
+	if err := finish("file/x", keep); err == nil {
 		t.Error("destination below a file: no error")
 	}
-
-	msg = &Message{Filename: "sub", Part: 2, Perm: 0640}
-	os.Mkdir(filepath.Join(iom.base, "sub", "d"), 0755)
-	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
+	if err := finish("dir", keep); err == nil {
 		t.Error("file over a non-empty directory: no error")
 	}
 }
@@ -299,25 +287,27 @@ func TestWaiterIgnoresOldFailure(t *testing.T) {
 	}
 }
 
-// A failed copy must not leave a truncated file in place.
-func TestAssemblePartsCopyError(t *testing.T) {
+// A part that cannot be written must not count as received, because the file
+// would then be moved into place truncated.
+func TestWritePartError(t *testing.T) {
 	iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
-	// a directory named like a part opens, but cannot be read
-	if err := os.Mkdir(filepath.Join(dir, "f.part_0"), 0755); err != nil {
+	tr, err := iom.newTransfer(&Message{Filename: "f", Part: 1, Size: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(tr.path); err != nil {
 		t.Fatal(err)
 	}
 
-	msg := &Message{Filename: "f", Part: 1, Perm: 0644}
-	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
-		t.Error("read error: no error")
+	if err := tr.writePart(0, []byte("abc")); err == nil {
+		t.Error("write error: no error")
 	}
-	if _, err := os.Stat(filepath.Join(iom.base, "f")); err == nil {
-		t.Error("truncated file was moved into place")
+	if tr.Parts[0] {
+		t.Error("part that was not written counts as received")
 	}
 }
 
