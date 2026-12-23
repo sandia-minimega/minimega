@@ -188,3 +188,35 @@ func TestContainerNetBeforeStart(t *testing.T) {
 		t.Errorf("ports of the bridge after disconnect: %q, want only mmctr1", got)
 	}
 }
+
+// Bug: a container did not make the bonds of vm config bonds, at its first
+// launch and at each later one.
+func TestContainerBondRelaunch(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	lan := NetConfig{Alias: "lan1", VLAN: 101}
+	ctrTNet(t, vm, logs, "mmctr_br", lan, lan)
+	vm.Bonds = BondConfigs{{Name: "b0", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}}
+
+	check := func(when string) {
+		t.Helper()
+		if got := ctrTOVS(t, "list-ports", "mmctr_br"); got != "b0" {
+			t.Errorf("ports of the bridge after the %v: %q, want the bond", when, got)
+		}
+		if got, err := os.ReadFile(vm.path("bonds")); err != nil || string(got) != "b0" {
+			t.Errorf("bonds file after the %v: %q, %v, want b0", when, got, err)
+		}
+	}
+
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	check("launch")
+	ctrTKill(t, vm)
+
+	if err := vm.Start(); err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	check("second start")
+	ctrTKill(t, vm)
+}

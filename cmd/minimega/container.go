@@ -1266,6 +1266,20 @@ func (vm *ContainerVM) launchNetwork() (int, error) {
 		}
 	}
 
+	// the exit of a container removes its bonds with its taps, so each launch
+	// makes all of them
+	for i := range vm.Bonds {
+		if err := vm.addBond(&vm.Bonds[i]); err != nil {
+			return len(vm.Networks), fmt.Errorf("create bond %v: %v", i, err)
+		}
+	}
+
+	if len(vm.Bonds) > 0 {
+		if err := vm.writeBonds(); err != nil {
+			return len(vm.Networks), fmt.Errorf("write bonds: %v", err)
+		}
+	}
+
 	return len(vm.Networks), nil
 }
 
