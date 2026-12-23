@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vishvananda/netlink"
+
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
@@ -203,5 +205,106 @@ func TestBondErrorsOnBridge(t *testing.T) {
 		if got := runCmdErr(t, ns, cmd); !strings.Contains(got, "unable to write bonds") || vm.State != VM_ERROR {
 			t.Errorf("%q: error %q and state %v", cmd, got, vm.State)
 		}
+	}
+}
+
+// Bug: "clear vm net bond" failed for a container that does not run, because
+// its stop takes the bond off the bridge.
+func TestClearBondOfStoppedContainer(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+	vm.Networks[0].QinQ = true
+	for _, nic := range vm.Networks {
+		// the exit of a container deletes its taps, so they are not host taps
+		if err := o.br.RecoverTap(nic.Tap, "", nic.VLAN, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ct := &ContainerVM{BaseVM: vm.BaseVM}
+	ct.Type = CONTAINER
+	ns.VMs.m[1] = ct
+
+	runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")
+	other := vmTOtherBridge(t)
+	ct.launchCleanup(ct.Networks)
+	ct.State = VM_QUIT
+	// a tap that is gone cannot get its QinQ back
+	o.fail(t, "dot1q")
+
+	runCmdOK(t, ns, "clear vm net bond vm0 b0")
+	names, err := os.ReadFile(ct.path("bonds"))
+	if _, saved := savedBonds(t, ct.instancePath); saved != "" || len(names) != 0 || err != nil || len(ct.Bonds) != 0 {
+		t.Errorf("bonds %v, saved bonds %q, bonds file %q, error %v, want none", ct.Bonds, saved, names, err)
+	}
+	if !vmTHasBond(other.Name, "b0") {
+		t.Error("the bond b0 of the other bridge is gone")
+	}
+}
+
+// vmTOtherBridge makes a second bridge that has a bond b0 of no VM of the test.
+// Its tap has the name of a tap of vm0: a restart of minimega uses names again.
+func vmTOtherBridge(t *testing.T) *bridge.Bridge {
+	t.Helper()
+
+	// the fake Open vSwitch makes no device for the bridge
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "vmtbr1"}}
+	if err := netlink.LinkAdd(link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { netlink.LinkDel(link) })
+
+	br, err := bridges.Get(link.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := bridges.DestroyBridge(link.Name); err != nil {
+			t.Errorf("destroy the bridge: %v", err)
+		}
+	})
+	if err := br.RecoverTap("vmt0", "", 101, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := br.RecoverBond("b0", map[string]int{"vmt0": 101}); err != nil {
+		t.Fatal(err)
+	}
+
+	return br
+}
+
+// vmTHasBond returns true if the bridge has the bond.
+func vmTHasBond(name, bond string) bool {
+	for _, info := range bridges.Info() {
+		if _, ok := info.Bonds[bond]; ok && info.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Bug: "clear vm net bond" of a VM whose launch failed because the name of its
+// bond was in use deleted the bond of the other VM.
+func TestClearBondOfOtherVM(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, _ := vmTOnBridge(t, o, 2)
+	runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")
+
+	vm := vmTKVM(t, 2, "vm1")
+	for _, tap := range []string{"vmt2", "vmt3"} {
+		if err := o.br.RecoverTap(tap, "", 101, true); err != nil {
+			t.Fatal(err)
+		}
+		vm.Networks = append(vm.Networks, NetConfig{Alias: "lan1", VLAN: 101, Bridge: "lo", Tap: tap})
+	}
+	vm.Bonds = BondConfigs{{Name: "b0", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}}
+	ns.VMs.m[2] = vm
+	wantErr(t, vm.createBonds(), "bond b0 already exists on bridge lo")
+
+	runCmdOK(t, ns, "clear vm net bond vm1")
+	if len(vm.Bonds) != 0 {
+		t.Errorf("bonds of vm1 %v, want none", vm.Bonds)
+	}
+	if !vmTHasBond("lo", "b0") {
+		t.Error("the bond b0 of vm0 is gone")
 	}
 }

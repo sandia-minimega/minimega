@@ -463,9 +463,22 @@ func (vm *BaseVM) ClearBond(name string) error {
 			continue
 		}
 
-		br, err := getBridge(bond.Bridge)
+		br, err := vm.bondBridge(bond)
 		if err != nil {
 			return err
+		}
+
+		if br == nil {
+			bonds := vm.Bonds
+			vm.Bonds = slices.Delete(slices.Clone(bonds), i, i+1)
+
+			// no setErrorf: the VM did not change, and it can have no folder
+			if err := vm.writeBonds(); err != nil {
+				vm.Bonds = bonds
+				return fmt.Errorf("unable to write bonds: %v", err)
+			}
+
+			return nil
 		}
 
 		if err := br.DeleteBond(name); err != nil {
@@ -489,6 +502,35 @@ func (vm *BaseVM) ClearBond(name string) error {
 	}
 
 	return fmt.Errorf("bond %s doesn't exist on VM %s", name, vm.Name)
+}
+
+// bondBridge returns the bridge that has the bond. It returns nil for a bond
+// that has only a record: no launch made it, or the exit of a container took it
+// off its bridge. A bond with the same name and no tap of the VM is the bond of
+// another VM. It assumes that the VM lock is held.
+func (vm *BaseVM) bondBridge(bond BondConfig) (*bridge.Bridge, error) {
+	if bond.Bridge == "" {
+		return nil, nil // a launch sets the bridge
+	}
+
+	br, err := getBridge(bond.Bridge)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, info := range bridges.Info() {
+		if info.Name != br.Name {
+			continue
+		}
+
+		for _, idx := range bond.Interfaces {
+			if cfg, err := vm.getNetwork(idx); err == nil && slices.Contains(info.Bonds[bond.Name], cfg.Tap) {
+				return br, nil
+			}
+		}
+	}
+
+	return nil, nil
 }
 
 func (vm *BaseVM) GetHost() string {

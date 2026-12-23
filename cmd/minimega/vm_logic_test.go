@@ -253,6 +253,30 @@ func TestBondChangeSavedAfterError(t *testing.T) {
 	}
 }
 
+// Bug: "clear vm net bond" failed for a bond that no launch has made.
+func TestClearBondNotMade(t *testing.T) {
+	vm := vmTKVM(t, 1, "vm0")
+	vm.Bonds = BondConfigs{{Mode: "active-backup", Interfaces: []int{0, 1}}, {Name: "b1", Mode: "active-backup", Interfaces: []int{2, 3}}}
+	ns := vmcTNamespace(t, vm)
+	nsTTool(t, "ovs-vsctl", "echo no switch; exit 1")
+
+	runCmdOK(t, ns, "clear vm net bond vm0")
+	names, err := os.ReadFile(vm.path("bonds"))
+	if _, saved := savedBonds(t, vm.instancePath); saved != "" || len(names) != 0 || err != nil || len(vm.Bonds) != 0 {
+		t.Errorf("bonds %v, saved bonds %q, bonds file %q, error %v, want none", vm.Bonds, saved, names, err)
+	}
+
+	// a clear that fails changes nothing
+	vm.Bonds = BondConfigs{{Name: "b2", Mode: "active-backup", Interfaces: []int{0, 1}}}
+	blockBondsFile(t, vm.instancePath)
+	if got := runCmdErr(t, ns, "clear vm net bond vm0 b2"); !strings.Contains(got, "unable to write bonds") || vm.State != VM_RUNNING {
+		t.Errorf("error %q and state %v, want an error about the bonds file and %v", got, vm.State, VM_RUNNING)
+	}
+	if _, saved := savedBonds(t, vm.instancePath); len(vm.Bonds) != 1 || vm.Bonds[0].Name != "b2" || !strings.Contains(saved, "b2") {
+		t.Errorf("bonds %v and saved bonds %q after the error, want b2", vm.Bonds, saved)
+	}
+}
+
 // Bug: "clear optimize" and "clear optimize affinity" reported success when the
 // affinity of a running VM did not change.
 func TestClearOptimizeAffinityError(t *testing.T) {
