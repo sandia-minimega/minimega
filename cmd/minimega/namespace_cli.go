@@ -415,7 +415,7 @@ func cliNamespaceSchedule(ns *Namespace, c *minicli.Command, resp *minicli.Respo
 			"start", "end", "state", "launched", "failures", "total", "hosts",
 		}
 
-		for _, stats := range ns.scheduleStats {
+		for _, stats := range ns.scheduleStatus() {
 			var end string
 			if !stats.end.IsZero() {
 				end = stats.end.Format(time.RFC822)

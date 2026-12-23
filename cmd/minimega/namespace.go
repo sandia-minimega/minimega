@@ -58,6 +58,7 @@ type Namespace struct {
 
 	// Status of launching things
 	scheduleStats []*scheduleStat
+	statsMu       sync.Mutex // protects scheduleStats and its entries
 
 	// Names of host taps associated with this namespace
 	Taps map[string]bool
@@ -220,7 +221,7 @@ func (n *Namespace) String() string {
 func (n *Namespace) Destroy() error {
 	log.Info("destroying namespace: %v", n.Name)
 
-	for _, stats := range n.scheduleStats {
+	for _, stats := range n.scheduleStatus() {
 		// TODO: We could kill the scheduler -- that wouldn't be too hard to do
 		// (add a kill channel and close it here). Easier to make the user
 		// wait, for now.
@@ -577,7 +578,9 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 		state: SchedulerRunning,
 	}
 
+	n.statsMu.Lock()
 	n.scheduleStats = append(n.scheduleStats, stats)
+	n.statsMu.Unlock()
 
 	// Result of vm launch commands
 	respChan := make(chan minicli.Responses)
@@ -613,12 +616,16 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 	for resps := range respChan {
 		for _, resp := range resps {
 			if resp.Error != "" {
+				n.statsMu.Lock()
 				stats.failures += 1
+				n.statsMu.Unlock()
 				log.Error("launch error, host %v -- %v", resp.Host, resp.Error)
 			} else {
 				// Response should number of VMs launched
 				i, _ := strconv.Atoi(resp.Response)
+				n.statsMu.Lock()
 				stats.launched += i
+				n.statsMu.Unlock()
 
 				log.Debug("launch response, host %v -- %v", resp.Host, resp.Response)
 			}
@@ -627,10 +634,26 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 
 	log.Info("scheduling complete")
 
+	n.statsMu.Lock()
 	stats.end = time.Now()
 	stats.state = SchedulerCompleted
+	n.statsMu.Unlock()
 
 	return nil
+}
+
+// scheduleStatus returns a copy of scheduleStats. Destroy calls it with
+// namespaceLock held, so it must not take configLock.
+func (n *Namespace) scheduleStatus() []scheduleStat {
+	n.statsMu.Lock()
+	defer n.statsMu.Unlock()
+
+	res := []scheduleStat{}
+	for _, stats := range n.scheduleStats {
+		res = append(res, *stats)
+	}
+
+	return res
 }
 
 // Reschedule

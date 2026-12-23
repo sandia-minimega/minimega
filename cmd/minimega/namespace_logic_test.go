@@ -230,6 +230,21 @@ func TestDestroyNamespaceTwice(t *testing.T) {
 	}
 }
 
+// "clear namespace" waited for a command that holds configLock, such as "ns
+// add-hosts", while that command waited for the lock of the namespaces.
+func TestDestroyNamespaceWhileConfigLocked(t *testing.T) {
+	ns := nsTNew(t, "locked")
+
+	ns.configLock.Lock()
+	defer ns.configLock.Unlock()
+
+	polltest.Within(t, "DestroyNamespace", func() {
+		if err := DestroyNamespace("locked"); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 // "ns schedule" waited forever for a host that left the mesh after the dry run.
 func TestScheduleHostLeftMesh(t *testing.T) {
 	ns := nsTNew(t, "left")
@@ -291,6 +306,32 @@ func TestSaveDiskFull(t *testing.T) {
 
 	if got := runCmdErr(t, ns, "ns save x"); !strings.Contains(got, "no space left on device") {
 		t.Errorf("error = %q, want no space left on device", got)
+	}
+}
+
+// "ns schedule status" read the status while a launch wrote it.
+func TestScheduleStatusRace(t *testing.T) {
+	ns := nsTNew(t, "status")
+
+	nsTRace(
+		func(int) {
+			// one launch of no VMs that succeeds and one that fails
+			assignment := map[string][]*QueuedVMs{hostname: {{}}, "h[": {{}}}
+			if err := ns.schedule(assignment, nil); err != nil {
+				t.Error(err)
+			}
+		},
+		func(int) { runCmd(t, ns, "ns schedule status") },
+	)
+
+	r := runCmdOK(t, ns, "ns schedule status")[0]
+	if len(r.Tabular) != 200 {
+		t.Fatalf("status has %d rows, want 200", len(r.Tabular))
+	}
+	for _, row := range r.Tabular {
+		if row[1] == "" || row[2] != SchedulerCompleted || row[4] != "1" {
+			t.Fatalf("row = %v, want an end time, %v, and 1 failure", row, SchedulerCompleted)
+		}
 	}
 }
 
