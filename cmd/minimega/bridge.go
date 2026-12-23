@@ -222,6 +222,8 @@ func hostTapDelete(ns *Namespace, s string) error {
 func recoverHostTaps() error {
 	f, err := os.Open(filepath.Join(*f_base, "taps"))
 	if err == nil {
+		defer f.Close()
+
 		var (
 			scanner = bufio.NewScanner(f)
 			skip    = true
