@@ -307,3 +307,40 @@ func TestDiskInjectOptionSource(t *testing.T) {
 		t.Errorf("error = %q", got)
 	}
 }
+
+// disk inject looked for " delete files " in the text of the command, so it
+// missed other forms of the keyword and found it in the name of a file.
+func TestDiskInjectDeleteKeyword(t *testing.T) {
+	for _, tc := range []struct {
+		name, cmd string
+		want      []string
+	}{
+		{name: "full", cmd: "disk inject img delete files a"},
+		{name: "prefix", cmd: "disk inject img del files a"},
+		{name: "two spaces", cmd: "disk inject img delete  files a"},
+		{name: "prefix of files", cmd: "disk inject img delete fil a"},
+		{name: "prefix with options", cmd: `disk inject img options "-w" d files a`},
+		{
+			name: "pair",
+			cmd:  "disk inject img del files DIR/src/f:/b",
+			want: []string{"a"},
+		},
+		{
+			name: "keyword in the name of the source",
+			cmd:  `disk inject img files "DIR/a delete files b":/b`,
+			want: []string{"a", "b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := diskTNew(t)
+			h.write(t, "tree/a", "")
+			h.write(t, "src/f", "")
+			h.write(t, "a delete files b", "")
+
+			runCmdOK(t, h.ns, strings.ReplaceAll(tc.cmd, "DIR", h.dir))
+			if d := cmp.Diff(tc.want, h.list(t, "tree")); d != "" {
+				t.Errorf("tree (-want +got):\n%s", d)
+			}
+		})
+	}
+}
