@@ -335,8 +335,8 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				// check for disk conflicts in a single VM
 				for _, d := range vm.Disks {
 					if disk.Path == d.Path {
-						log.Warnln(err) // ??
-						continue
+						log.Warn("disk %v is in the configuration more than one time", disk.Path)
+						break
 					}
 				}
 

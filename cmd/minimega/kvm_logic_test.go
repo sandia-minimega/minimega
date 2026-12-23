@@ -127,3 +127,69 @@ func TestHotplugRollbackError(t *testing.T) {
 		t.Errorf("log %q, want %q", got, want)
 	}
 }
+
+func TestKVMReadFieldConfig(t *testing.T) {
+	long := "vm config disks " + strings.Repeat("a", configLineMax+1)
+
+	for _, tt := range []struct {
+		name, field, config string
+		disks, overrides    []string
+		err, log            string
+		logs                int // lines with log
+	}{
+		// Bug: the log had "<nil>" in place of the disk.
+		{name: "same disk", field: "disks", config: "vm config disks /a /b\nvm config disks /a\n",
+			disks: []string{"/a", "/b", "/a"}, log: "disk /a is in the configuration more than one time", logs: 1},
+		{name: "same disk three times", field: "disks", config: "vm config disks /a /a /a\n",
+			disks: []string{"/a", "/a", "/a"}, log: "disk /a is in the configuration more than one time", logs: 2},
+		{name: "other lines", field: "disks", config: "# vm config disks x\nvm config disks /a /b,virtio\nvm config memory 1\n",
+			disks: []string{"/a", "/b,virtio"}},
+		{name: "bad spec", field: "disks", config: "vm config disks /a,ide,none,bad /b\n",
+			disks: []string{"/b"}, log: "malformed diskspec", logs: 1},
+		{name: "long disk line", field: "disks", config: long, err: "token too long"},
+		{name: "long override line", field: "qemu-override", config: long, err: "token too long"},
+		{name: "field of another config", field: "networks", config: "vm config networks 1\n"},
+		{name: "overrides", field: "qemu-override", config: "vm config disks /a\nvm config qemu-override a b\nvm config qemu-override \"c d\" \"\"\n",
+			overrides: []string{"a>b", "c d>"}},
+		{name: "malformed override", field: "qemu-override", config: "vm config qemu-override onlymatch\n", err: "malformed qemu-override line"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := vmcTLog(t, log.WARN)
+
+			var vm KVMConfig
+			err := vm.ReadFieldConfig(strings.NewReader(tt.config), tt.field, "", nil)
+			if (tt.err == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tt.err) {
+				t.Errorf("error %v, want %q", err, tt.err)
+			}
+
+			var disks, overrides []string
+			for _, d := range vm.Disks {
+				disks = append(disks, d.String())
+			}
+			for _, o := range vm.QemuOverride {
+				overrides = append(overrides, o.Match+">"+o.Repl)
+			}
+			if d := cmp.Diff(tt.disks, disks); d != "" {
+				t.Errorf("disks (-want +got):\n%s", d)
+			}
+			if d := cmp.Diff(tt.overrides, overrides); d != "" {
+				t.Errorf("overrides (-want +got):\n%s", d)
+			}
+
+			var got []string
+			for _, line := range logs.Dump() {
+				if !strings.Contains(line, "file does not exist") {
+					got = append(got, line)
+				}
+			}
+			if len(got) != tt.logs {
+				t.Errorf("log %q, want %v lines", got, tt.logs)
+			}
+			for _, line := range got {
+				if !strings.Contains(line, tt.log) {
+					t.Errorf("log line %q, want %q", line, tt.log)
+				}
+			}
+		})
+	}
+}
