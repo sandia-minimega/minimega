@@ -55,10 +55,7 @@ func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 
 	// walk the minimega root tree and do certain actions such as
 	// kill qemu pids, remove taps, and remove the bridge
-	err := filepath.Walk(*f_base, nukeWalker)
-	if err != nil {
-		log.Errorln(err)
-	}
+	nukeProcesses(*f_base)
 
 	// allow udev to sync
 	time.Sleep(time.Second * 1)
@@ -140,6 +137,26 @@ func nukeBridges() {
 		if err := bridge.DestroyBridge(b); err != nil {
 			log.Error("%v -- %v", b, err)
 		}
+	}
+}
+
+// nukeProcesses kills the QEMU and dnsmasq processes that have a pid file below
+// the base folder. A base folder that is a symbolic link is followed.
+func nukeProcesses(base string) {
+	// with a slash at the end, Lstat follows the link
+	if fi, err := os.Lstat(filepath.Clean(base)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		dir, err := filepath.EvalSymlinks(base)
+		if err != nil {
+			log.Error("unable to follow the base path %v: %v", base, err)
+			return
+		}
+
+		log.Warn("base path %v is a symbolic link: nuke follows it to %v, removes the link, and leaves the files in that folder", base, dir)
+		base = dir
+	}
+
+	if err := filepath.Walk(base, nukeWalker); err != nil {
+		log.Errorln(err)
 	}
 }
 
