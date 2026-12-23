@@ -15,8 +15,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -424,4 +426,48 @@ func rtrTOptionProperty(guest func(string) rtrTGuestReply) func(*rapid.T) {
 // guest refuses.
 func TestRouterOSPFOptionOnGuest(t *testing.T) {
 	rapid.Check(t, rtrTOptionProperty(rtrTGuest(t)))
+}
+
+// Bug: a commit that did not write the whole config succeeded.
+func TestRouterCommitErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(dir, file string) error
+		want  string // DIR and FILE are the arguments of setup
+	}{
+		{"full disk", func(dir, file string) error { return os.Symlink("/dev/full", file) }, "write FILE: no space left on device"},
+		{"sync", func(dir, file string) error { return syscall.Mkfifo(file, 0o600) }, "sync FILE: invalid argument"},
+		{"file is a folder", func(dir, file string) error { return os.Mkdir(file, 0o755) }, "open FILE: is a directory"},
+		{"folder is a file", func(dir, file string) error {
+			if err := os.Remove(dir); err != nil {
+				return err
+			}
+			return os.WriteFile(dir, nil, 0o644)
+		}, "mkdir DIR: not a directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns, vm := rtrTNamespace(t)
+			dir := filepath.Join(*f_iomBase, ns.Name)
+			file := filepath.Join(dir, "minirouter-rtr")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.setup(dir, file); err != nil {
+				t.Fatal(err)
+			}
+			id := ns.ccServer.NewCommand(&ron.Command{Prefix: "minirouter-rtr"})
+			runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+
+			want := strings.NewReplacer("DIR", dir, "FILE", file).Replace(tc.want)
+			if got := runCmdErr(t, ns, "router rtr commit"); got != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+			if cmds := ns.ccServer.GetCommands(); len(cmds) != 1 || cmds[id] == nil {
+				t.Errorf("the failed commit changed the cc commands: %v", cmds)
+			}
+			if l := rtrTLines(t, ns.FindRouter(vm)); !slices.Contains(l, "ip add 0 10.0.0.1/24") {
+				t.Errorf("the next commit has no addresses: %q", l)
+			}
+		})
+	}
 }

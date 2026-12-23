@@ -340,7 +340,10 @@ func (r *Router) String() string {
 }
 
 // Write config performs the write operation to the Router configfile
-func (r *Router) writeConfig(w io.Writer) error {
+func (r *Router) writeConfig(out io.Writer) error {
+	// w keeps the first write error for Flush
+	w := bufio.NewWriter(out)
+
 	// log level
 	fmt.Fprintf(w, "log level %v\n", r.logLevel)
 
@@ -499,7 +502,7 @@ func (r *Router) writeConfig(w io.Writer) error {
 		}
 	}
 
-	return nil
+	return w.Flush()
 }
 
 // Commit completes the changes to the Minirouter configuration file
@@ -531,7 +534,12 @@ func (r *Router) Commit(ns *Namespace) error {
 		return err
 	}
 
-	f.Sync()
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
 	r.updateIPs = false // IPs are no longer stale
 
 	// remove any previous commands
