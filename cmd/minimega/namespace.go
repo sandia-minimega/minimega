@@ -56,7 +56,7 @@ type Namespace struct {
 	queue []*QueuedVMs
 
 	// Assignment created by dry-run that the user can tinker with. Used on the
-	// next call to Schedule() unless invalidated. Protected by configLock.
+	// next call to Schedule() unless invalidated.
 	assignment map[string][]*QueuedVMs
 
 	// Status of launching things
@@ -67,29 +67,28 @@ type Namespace struct {
 	Taps map[string]bool
 
 	// Names of bridges associated with this namespace and there associated
-	// tunnel keys, protected by configLock
+	// tunnel keys
 	Bridges map[string]uint32
 
 	// Names of mirrors associated with this namespace
 	Mirrors map[string]bool
 
-	// How to determine which host is least loaded, protected by configLock
+	// How to determine which host is least loaded
 	HostSortBy string
 
 	VMs  // embed VMs for this namespace
 	vmID *Counter
 
-	// QueuedVMs toggles whether we should queue VMs or not when launching.
-	// Protected by configLock.
+	// QueuedVMs toggles whether we should queue VMs or not when launching
 	QueueVMs bool
 
 	vmConfig      VMConfig
 	savedVMConfig map[string]VMConfig
 
-	// configLock protects vmConfig, savedVMConfig, queue, and launching. Hold it
-	// to read them from a different goroutine. "ns add-hosts" and "ns del-hosts"
-	// also hold it when they change Hosts, and vmInfoCommands holds it to read
-	// Hosts. Other readers of Hosts do not hold it.
+	// configLock protects vmConfig, savedVMConfig, queue, launching, assignment,
+	// Bridges, HostSortBy, and QueueVMs. Hold it to read them from a different
+	// goroutine. "ns add-hosts" and "ns del-hosts" also hold it, so that two
+	// changes of Hosts do not mix.
 	configLock sync.Mutex
 
 	// launching counts the queued VMs that are launching. These VMs can be
