@@ -413,14 +413,20 @@ func cliCaptureVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 }
 
 // wrapClearCapture stops the namespace captures that this node is the head
-// of before clear capture fans out. The head is often not a namespace host.
+// of before clear capture fans out. The head is often not a namespace host. A
+// second response has the error of a capture that failed while it stopped.
 func wrapClearCapture(fn minicli.CLIFunc) minicli.CLIFunc {
 	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+		var err error
 		if c.Source == "" && !c.BoolArgs["netflow"] {
-			nsCaptureStopHead(resolveNamespace(c).Name, Wildcard, nsCaptureStopWait+nsCaptureStopGrace)
+			_, err = nsCaptureStopHead(resolveNamespace(c).Name, Wildcard, nsCaptureStopWait+nsCaptureStopGrace)
 		}
 
 		fn(c, respChan)
+
+		if err != nil {
+			respChan <- errResp(err)
+		}
 	}
 }
 

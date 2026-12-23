@@ -204,3 +204,37 @@ func TestNSCaptureFIFO(t *testing.T) {
 		t.Errorf("state %v with error %q, want failed with the timeout of the write", state, err)
 	}
 }
+
+// Bug: "clear capture" succeeded when a namespace capture failed while it stopped
+// or did not stop in time.
+func TestClearCaptureNSError(t *testing.T) {
+	capTShort(t, 500*time.Millisecond, 5*time.Second)
+	ns := capTNamespace(t, "nscapture-clear-error")
+	clear := func() (errs []string) {
+		for _, r := range runCmd(t, ns, "clear capture") {
+			errs = append(errs, r.Error)
+		}
+		return errs
+	}
+
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "closed"), 0)
+	if err := hc.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, ns, "clear capture netflow")
+	if nsHeads.get(ns.Name, hc.id) != hc {
+		t.Error("clear capture netflow stopped a namespace capture")
+	}
+	errs := clear()
+	if len(errs) != 2 || errs[0] != "" || !strings.HasPrefix(errs[1], "namespace capture 1 failed while it stopped: ") ||
+		!strings.Contains(errs[1], "file already closed") {
+		t.Errorf("errors %q, want none from the hosts and then the error of the close", errs)
+	}
+
+	// the wait ends before the capture does
+	nsCaptureStopGrace = 50*time.Millisecond - nsCaptureStopWait
+	capTHead(t, ns, filepath.Join(t.TempDir(), "silent"), 0, "ghost")
+	if errs := clear(); !slices.Equal(errs, []string{"", "namespace capture 1 did not stop in time"}) {
+		t.Errorf("errors %q, want none from the hosts and then the timeout", errs)
+	}
+}

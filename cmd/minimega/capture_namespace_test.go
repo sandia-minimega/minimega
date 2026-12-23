@@ -278,7 +278,7 @@ func TestNSCaptureInProcess(t *testing.T) {
 		return hc.sum.Packets == 100
 	})
 
-	rows := nsCaptureStopHead(ns, "1", 10*time.Second)
+	rows, _ := nsCaptureStopHead(ns, "1", 10*time.Second)
 	if len(rows) != 3 || rows[0][3] != "stopped" || rows[0][5] != "100" {
 		t.Fatalf("final rows %q", rows)
 	}
@@ -446,7 +446,7 @@ func TestNSCaptureStopHeadParallel(t *testing.T) {
 	}
 
 	start := time.Now()
-	rows := nsCaptureStopHead(ns, Wildcard, 300*time.Millisecond)
+	rows, _ := nsCaptureStopHead(ns, Wildcard, 300*time.Millisecond)
 	if d := time.Since(start); d > 600*time.Millisecond {
 		t.Errorf("stop of 3 captures took %v, want about 300ms", d)
 	}
@@ -781,7 +781,7 @@ func TestNSCaptureDelHosts(t *testing.T) {
 	}
 
 	del("ghost")
-	rows := nsCaptureStopHead(ns.Name, "1", 3*time.Second)
+	rows, _ := nsCaptureStopHead(ns.Name, "1", 3*time.Second)
 	if len(rows) == 0 || rows[0][3] != nscapture.StateStopped {
 		t.Errorf("final rows %q, want a stopped capture", rows)
 	}
@@ -927,7 +927,7 @@ func TestNSCaptureReAddHost(t *testing.T) {
 		t.Errorf("streams %q, want %q", streams, want)
 	}
 
-	rows := nsCaptureStopHead(ns, "1", 5*time.Second)
+	rows, _ := nsCaptureStopHead(ns, "1", 5*time.Second)
 	if len(rows) < 2 || rows[0][3] != nscapture.StateStopped || rows[0][5] != "2" || rows[1][3] != nscapture.StateStopped {
 		t.Errorf("final rows %q, want a stopped capture and stream with 2 packets", rows)
 	}
@@ -1180,7 +1180,7 @@ func TestNSCaptureStopKeepsTail(t *testing.T) {
 		}
 	}
 
-	rows := nsCaptureStopHead(hc.ns, "1", 10*time.Second)
+	rows, _ := nsCaptureStopHead(hc.ns, "1", 10*time.Second)
 	if len(rows) == 0 || rows[0][3] != nscapture.StateStopped || rows[0][5] != "100" {
 		t.Fatalf("final rows %q, want 100 packets", rows)
 	}
