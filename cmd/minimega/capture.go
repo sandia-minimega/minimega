@@ -103,6 +103,15 @@ type captures struct {
 // vSwitch, this has to be shared across namespaces.
 var captureNFTimeout = 10
 
+// netflowLock is held while a capture creates or destroys a netflow object. The
+// destroy of a bridge also destroys its object, but does not hold netflowLock.
+// netflowStarts counts the captures that start on an object, so that the stop
+// of another capture does not destroy it.
+var (
+	netflowLock   sync.Mutex
+	netflowStarts = map[*gonetflow.Netflow]int{}
+)
+
 // bridgeCaptures is the part of a bridge that a capture uses.
 type bridgeCaptures interface {
 	CaptureInfo(int) (bridge.CaptureInfo, bool)
@@ -237,11 +246,50 @@ func (c *netflowCapture) Stop() error {
 		err = nil
 	}
 
-	// we were the last writer -- clean up the netflow object
-	if !nf.HasWriter() {
-		if err2 := br.DestroyNetflow(); !errors.Is(err2, bridge.ErrNoNetflow) {
-			err = errors.Join(err, err2)
-		}
+	return errors.Join(err, releaseNetflow(br, nf))
+}
+
+// releaseNetflow destroys the netflow object nf of br when nothing uses it.
+func releaseNetflow(br bridgeCaptures, nf *gonetflow.Netflow) error {
+	netflowLock.Lock()
+	defer netflowLock.Unlock()
+
+	if nf.HasWriter() || netflowStarts[nf] > 0 {
+		return nil
+	}
+
+	// another stop can have destroyed nf, and a new object can be in its place
+	if cur, err := br.GetNetflow(); err != nil || cur != nf {
+		return nil
+	}
+
+	if err := br.DestroyNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		return err
+	}
+	return nil
+}
+
+// startNetflow adds a writer with add to the netflow object of the bridge b.
+func startNetflow(b string, add func(*gonetflow.Netflow) error) error {
+	netflowLock.Lock()
+	nf, err := getOrCreateNetflow(b)
+	if err == nil {
+		netflowStarts[nf]++
+	}
+	netflowLock.Unlock()
+	if err != nil {
+		return err
+	}
+
+	// add can wait for a remote host, so it runs without the lock
+	err = add(nf)
+
+	netflowLock.Lock()
+	defer netflowLock.Unlock()
+
+	netflowStarts[nf]--
+	if netflowStarts[nf] == 0 {
+		delete(netflowStarts, nf)
 	}
 
 	return err
@@ -333,12 +381,10 @@ func (c *captures) CaptureBridge(b, fname string, config bridge.CaptureConfig) (
 func (c *captures) CaptureNetflowFile(bridge, fname string) error {
 	config := c.newNetflowConfig()
 
-	nf, err := getOrCreateNetflow(bridge)
+	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
+		return nf.NewFileWriter(fname, config.Mode, config.Compress)
+	})
 	if err != nil {
-		return err
-	}
-
-	if err := nf.NewFileWriter(fname, config.Mode, config.Compress); err != nil {
 		return err
 	}
 
@@ -357,12 +403,10 @@ func (c *captures) CaptureNetflowFile(bridge, fname string) error {
 func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
 	config := c.newNetflowConfig()
 
-	nf, err := getOrCreateNetflow(bridge)
+	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
+		return nf.NewSocketWriter(transport, host, config.Mode)
+	})
 	if err != nil {
-		return err
-	}
-
-	if err := nf.NewSocketWriter(transport, host, config.Mode); err != nil {
 		return err
 	}
 
@@ -529,7 +573,8 @@ func (c *captures) stop(fn func(capture) bool) error {
 // creating the netflow object if needed. The bridge itself must already exist.
 //
 // Note that we cannot have a separate netflow object per namespace because OVS
-// doesn't support more than one netflow object per bridge.
+// doesn't support more than one netflow object per bridge. Assumes that
+// netflowLock is held.
 func getOrCreateNetflow(b string) (*gonetflow.Netflow, error) {
 	br, err := getExistingBridge(b)
 	if err != nil {
@@ -537,11 +582,11 @@ func getOrCreateNetflow(b string) (*gonetflow.Netflow, error) {
 	}
 
 	nf, err := br.GetNetflow()
-	if err == bridge.ErrNoNetflow {
+	if errors.Is(err, bridge.ErrNoNetflow) {
 		return br.NewNetflow(captureNFTimeout)
 	}
 
-	return nf, nil
+	return nf, err
 }
 
 // updateNetflowTimeouts updates the timeouts for all netflow objects

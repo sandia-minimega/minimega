@@ -147,6 +147,9 @@ These locks protect one part of a namespace each:
 - `statsMu` protects the status of the scheduler. The removal of a namespace
   acquires it while it holds `namespaceLock`.
 - `affinityMu` protects the settings and the CPU sets of `optimize affinity`.
+- `captures.mu` protects the list of the captures and the settings for new
+  captures. Do not hold it while you stop a capture or make its row, because
+  both acquire the locks of the bridge.
 
 Do not acquire other minimega locks while you hold one of them.
 
@@ -165,6 +168,19 @@ different launch can take the VMs of a `vm launch` command from the queue. The
 command then calls `waitLaunch`, which waits on `launchEnded` until that launch
 ends. Do not hold a lock when you call `waitLaunch`, and do not call it from a
 launch.
+
+<a id="TOC_1.2.10."></a>
+
+#### `netflowLock`
+
+`netflowLock` protects the creation and the removal of the netflow objects of
+all bridges. It also protects the count of the captures that start on each
+object, so that the stop of one capture does not remove the object of a capture
+that starts. Acquire it before the locks of the `bridge` and `gonetflow`
+packages. The removal of a namespace acquires it while it holds `namespaceLock`,
+so do not acquire `namespaceLock` while you hold it. Do not hold it while a
+netflow writer opens or closes its output: a connection to a remote host can
+take minutes.
 
 <a id="TOC_1.3."></a>
 

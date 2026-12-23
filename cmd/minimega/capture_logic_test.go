@@ -10,6 +10,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -246,5 +247,82 @@ func TestNetflowStopAlreadyEnded(t *testing.T) {
 				t.Errorf("StopAll = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// A stop does not destroy a netflow object that replaced the object of its capture.
+func TestNetflowReleaseReplaced(t *testing.T) {
+	var objects []*gonetflow.Netflow
+	for range 2 {
+		nf, _, err := gonetflow.NewNetflow()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer nf.Stop()
+		objects = append(objects, nf)
+	}
+
+	br := capTBridge{nf: objects[1], destroyErr: errors.New("the new object was destroyed")}
+	if err := releaseNetflow(br, objects[0]); err != nil {
+		t.Error(err)
+	}
+}
+
+// Bug: the stop of the last capture on a bridge destroyed the netflow object of a
+// capture that started at the same time.
+func TestNetflowStartKeepsObject(t *testing.T) {
+	o := capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-start-keeps")
+	dir := t.TempDir()
+	second := filepath.Join(dir, "second")
+
+	runCmdOK(t, ns, "capture netflow bridge lo "+filepath.Join(dir, "first"))
+	if err := startNetflow("lo", func(nf *gonetflow.Netflow) error {
+		runCmdOK(t, ns, "capture netflow delete bridge lo")
+		return nf.NewFileWriter(second, gonetflow.RAW, false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if nf, err := o.br.GetNetflow(); err != nil || !nf.HasWriter() {
+		t.Errorf("the netflow object of the new capture is gone: %v", err)
+	}
+	if err := (&netflowCapture{Bridge: "lo", Path: second}).Stop(); err != nil {
+		t.Errorf("stop of the new capture: %v", err)
+	}
+	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		t.Errorf("GetNetflow after the last stop = %v, want %v", err, bridge.ErrNoNetflow)
+	}
+}
+
+// Captures that start and stop at the same time share the netflow object.
+func TestNetflowParallelStarts(t *testing.T) {
+	o := capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-parallel-starts")
+	dir := t.TempDir()
+
+	cliTParallel(8, func(i int) {
+		if got := runCmd(t, ns, fmt.Sprintf("capture netflow bridge lo %v/%d", dir, i))[0].Error; got != "" {
+			t.Errorf("start %d: %v", i, got)
+		}
+	})
+	if n := strings.Count(o.calls(t), "create NetFlow"); n != 1 {
+		t.Errorf("%d netflow objects, want 1", n)
+	}
+
+	var stops []capture
+	for _, c := range ns.captures.m {
+		stops = append(stops, c)
+	}
+	if len(stops) != 8 {
+		t.Fatalf("%d captures, want 8", len(stops))
+	}
+	cliTParallel(len(stops), func(i int) {
+		if err := stops[i].Stop(); err != nil {
+			t.Errorf("stop %d: %v", i, err)
+		}
+	})
+	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		t.Errorf("GetNetflow after the last stop = %v, want %v", err, bridge.ErrNoNetflow)
 	}
 }
