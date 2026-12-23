@@ -432,6 +432,39 @@ func TestClearNamespaceBridges(t *testing.T) {
 	if slices.Contains(ListNamespaces(), "clearbr") || len(ns.Bridges) != 0 {
 		t.Errorf("namespaces %v, bridges %v, want no clearbr and no bridge", ListNamespaces(), ns.Bridges)
 	}
+
+	// "all" does the same for each namespace
+	twoHosts := map[string]bool{"192.0.2.1": true, "192.0.2.2": true}
+	a, b := GetOrCreateNamespace("clear-a"), GetOrCreateNamespace("clear-b")
+	a.setHosts(map[string]bool{"192.0.2.1": true, "h[": true})
+	b.setHosts(twoHosts)
+	a.Bridges["br-a"], b.Bridges["br-b"] = 1, 2
+
+	if r := runCmd(t, nil, "clear namespace all"); len(r) != 1 || !strings.Contains(r[0].Error, "unterminated '['") {
+		t.Errorf("responses = %v, want the error of del-bridge", r)
+	}
+	if got := ListNamespaces(); !slices.Contains(got, "clear-a") || !slices.Contains(got, "clear-b") {
+		t.Errorf("namespaces after an error = %v, want clear-a and clear-b in it", got)
+	}
+
+	a.setHosts(twoHosts)
+	b.Bridges["br-b"] = 2 // the command with the error can delete it
+	minicli.ClearHistory()
+	t.Cleanup(minicli.ClearHistory)
+
+	runCmdOK(t, nil, "clear namespace all")
+	want := []string{
+		`mesh send "192.0.2.1" bridge destroy "br-a"`,
+		`mesh send "192.0.2.1" bridge destroy "br-b"`,
+		`mesh send "192.0.2.2" bridge destroy "br-a"`,
+		`mesh send "192.0.2.2" bridge destroy "br-b"`,
+	}
+	if diff := cmp.Diff(want, nsTMeshSent()); diff != "" {
+		t.Errorf("commands (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+		t.Errorf("namespaces (-want +got):\n%s", diff)
+	}
 }
 
 func TestNamespaceRun(t *testing.T) {

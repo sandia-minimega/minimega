@@ -659,16 +659,23 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	// clean up any bridges that we created
 	if c.Source == "" {
-		ns := GetOrCreateNamespace(name)
+		var nss []*Namespace
+		if name == Wildcard {
+			nss = allNamespaces()
+		} else {
+			nss = append(nss, GetOrCreateNamespace(name))
+		}
 
 		cmds := []*minicli.Command{}
 
-		ns.configLock.Lock()
-		for b := range ns.Bridges {
-			cmd := minicli.MustCompilef("namespace %q ns del-bridge %v", name, forceQuoteArg(b))
-			cmds = append(cmds, cmd)
+		for _, ns := range nss {
+			ns.configLock.Lock()
+			for b := range ns.Bridges {
+				cmd := minicli.MustCompilef("namespace %q ns del-bridge %v", ns.Name, forceQuoteArg(b))
+				cmds = append(cmds, cmd)
+			}
+			ns.configLock.Unlock()
 		}
-		ns.configLock.Unlock()
 
 		if err := consume(runCommands(cmds...)); err != nil {
 			respChan <- errResp(err)
