@@ -12,6 +12,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -469,5 +470,67 @@ func TestRouterCommitErrors(t *testing.T) {
 				t.Errorf("the next commit has no addresses: %q", l)
 			}
 		})
+	}
+}
+
+// Bug: a second commit lost the addresses when the guest did not run the first
+// one, also when the user deleted its cc commands.
+func TestRouterCommitKeepsIPs(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+
+	commit := func() string {
+		t.Helper()
+		runCmdOK(t, ns, "router rtr commit")
+		return readFile(t, filepath.Join(*f_iomBase, ns.Name, "minirouter-rtr"))
+	}
+
+	runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+	for i := range 3 {
+		if got := commit(); !strings.Contains(got, "\nip flush\nip add 0 10.0.0.1/24\n") {
+			t.Fatalf("commit %d has no addresses:\n%s", i, got)
+		}
+	}
+
+	cmds := ns.ccServer.GetCommands()
+	var got [][]string
+	for _, id := range slices.Sorted(maps.Keys(cmds)) {
+		c := cmds[id]
+		got = append(got, append(slices.Clone(c.Command), c.FilesSend...))
+		if d := cmp.Diff(&ron.Filter{UUID: "rtr-uuid"}, c.Filter); c.Prefix != "minirouter-rtr" || d != "" {
+			t.Errorf("command %d: prefix %q, filter (-want +got):\n%s", id, c.Prefix, d)
+		}
+	}
+	want := [][]string{
+		{"rm", "/tmp/miniccc/files/minirouter-rtr"},
+		{"minirouter-rtr"},
+		{"minirouter", "-u", "/tmp/miniccc/files/minirouter-rtr"},
+	}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Errorf("cc commands (-want +got):\n%s", d)
+	}
+
+	ns.ccServer.ClearCommands()
+	if got := commit(); !strings.Contains(got, "\nip add 0 10.0.0.1/24\n") {
+		t.Errorf("the commit after the delete of the commands has no addresses:\n%s", got)
+	}
+
+	r := ns.FindRouter(vm)
+	for _, tc := range []struct {
+		name, prefix, ran string
+		ips               bool
+	}{
+		{"a different VM ran the last commit", "minirouter-rtr", "other-uuid", true},
+		{"a different command has the ID", "other", "rtr-uuid", true},
+		{"the guest ran the last commit", "minirouter-rtr", "rtr-uuid", false},
+	} {
+		r.ipsCommand = ns.ccServer.NewCommand(&ron.Command{Prefix: tc.prefix, CheckedIn: []string{tc.ran}})
+		if got := commit(); strings.Contains(got, "\nip ") != tc.ips {
+			t.Errorf("%v: want addresses %v, got:\n%s", tc.name, tc.ips, got)
+		}
+	}
+
+	// the last commit had no addresses, so none are pending
+	if got := commit(); strings.Contains(got, "\nip ") {
+		t.Errorf("the commit after one with no addresses has addresses:\n%s", got)
 	}
 }
