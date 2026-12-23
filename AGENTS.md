@@ -21,7 +21,8 @@ correct the file in the same change.
 ## Commands
 
 The scripts need GNU/Linux. On macOS or Windows, use the development
-container.
+container. `.devcontainer/run.sh` runs a command or the standard checks in
+that container from a macOS or Linux host.
 
 ```bash
 source scripts/env.bash        # once for each shell: binaries go to ./bin
