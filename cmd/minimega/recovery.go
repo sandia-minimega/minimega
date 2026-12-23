@@ -171,7 +171,8 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	kvm.State = state
 
-	if state != VM_RUNNING && state != VM_PAUSED {
+	// a VM that QEMU runs is BUILDING until its first start
+	if state&VM_KILLABLE == 0 {
 		addRecoveredVM(ns, kvm)
 		return nil
 	}

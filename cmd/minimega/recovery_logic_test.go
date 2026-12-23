@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/gob"
 	"encoding/json"
 	"io"
 	"net"
@@ -15,10 +16,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -106,6 +109,121 @@ func recTQEMU(t *testing.T, id int, uuid string) *exec.Cmd {
 	}
 
 	return cmd
+}
+
+// recTQMP serves QMP at path. A nil handler gives each command an empty reply.
+func recTQMP(t *testing.T, path string, handler func(map[string]interface{}) interface{}) *qmpRecorder {
+	t.Helper()
+
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := &qmpRecorder{}
+	serve := func(c net.Conn) {
+		enc, dec := json.NewEncoder(c), json.NewDecoder(c)
+		enc.Encode(map[string]interface{}{"QMP": map[string]interface{}{}})
+		for {
+			var cmd map[string]interface{}
+			if dec.Decode(&cmd) != nil {
+				return
+			}
+
+			reply := ret(map[string]interface{}{})
+			if cmd["execute"] != "qmp_capabilities" {
+				f.mu.Lock()
+				f.cmds = append(f.cmds, cmd)
+				f.mu.Unlock()
+
+				if handler != nil {
+					reply = handler(cmd)
+				}
+			}
+			enc.Encode(reply)
+		}
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var conns []net.Conn
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				serve(c)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		l.Close()
+		mu.Lock()
+		for _, c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+
+	return f
+}
+
+// recTSerial serves a cc client at path that is too old, so that the server does
+// not dial again. The channel gives the result of the first dial.
+func recTSerial(t *testing.T, path string) <-chan error {
+	t.Helper()
+
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serve := func() error {
+		c, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+
+		if _, err := io.WriteString(c, "RON"); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(c, make([]byte, len("RON"))); err != nil {
+			return err
+		}
+		if err := gob.NewEncoder(c).Encode(ron.Message{Client: &ron.Client{}}); err != nil {
+			return err
+		}
+
+		// the server closes the connection
+		io.Copy(io.Discard, c)
+		return nil
+	}
+
+	dialed := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dialed <- serve()
+	}()
+	t.Cleanup(func() {
+		l.Close()
+		<-done
+	})
+
+	return dialed
 }
 
 // recTShimClosed waits until the VNC port of vm refuses a connection.
@@ -220,5 +338,96 @@ func TestRecoverSkipsBadVM(t *testing.T) {
 				t.Errorf("folder of the skipped VM: %v", err)
 			}
 		})
+	}
+}
+
+func TestRecoverRunningVM(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  VMState
+	}{
+		{"running", map[string]string{"config": "", "state": "RUNNING"}, VM_RUNNING},
+		{"paused", map[string]string{"config": "vm config backchannel false\n", "state": "PAUSED"}, VM_PAUSED},
+		// Bug: a VM with a QEMU and no start had no connection to QMP, so its start failed.
+		{"not started", map[string]string{"config": "vm config backchannel false\n"}, VM_BUILDING},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			tc.files["name"] = "vm7"
+			uuid := recTVM(t, ns, 7, tc.files)
+			pid := recTQEMU(t, 7, uuid).Process.Pid
+			f := recTQMP(t, filepath.Join(*f_base, "7", "qmp"), nil)
+
+			var dialed <-chan error
+			if tc.want == VM_RUNNING {
+				dialed = recTSerial(t, filepath.Join(*f_base, "7", "cc"))
+			}
+
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+			if dialed != nil {
+				polltest.Within(t, "dial of cc", func() {
+					if err := <-dialed; err != nil {
+						t.Errorf("dial of cc: %v", err)
+					}
+				})
+			}
+
+			vm := recTKVM(t, ns, 7)
+			if vm.GetState() != tc.want || vm.GetPID() != pid || vm.GetName() != "vm7" {
+				t.Errorf("VM %q has state %v and PID %v, want vm7, %v, and %v", vm.GetName(), vm.GetState(), vm.GetPID(), tc.want, pid)
+			}
+
+			stops := 0
+			if tc.want == VM_RUNNING {
+				stops = 1
+				if err := vm.Stop(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := vm.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if vm.GetState() != VM_RUNNING {
+				t.Errorf("state after the start = %v, want RUNNING", vm.GetState())
+			}
+			if stop, cont := len(f.executed("stop")), len(f.executed("cont")); stop != stops || cont != 1 {
+				t.Errorf("QMP got stop %v times and cont %v times, want %v and 1", stop, cont, stops)
+			}
+
+			polltest.Within(t, "kill", func() {
+				if err := vm.Kill(); err != nil {
+					t.Error(err)
+				}
+			})
+			if vm.GetState() != VM_QUIT {
+				t.Errorf("state after the kill = %v, want QUIT", vm.GetState())
+			}
+			recTShimClosed(t, vm)
+		})
+	}
+}
+
+// Bug: the kill of a recovered VM with a QEMU and no start waited forever.
+func TestRecoverKillNotStartedVM(t *testing.T) {
+	ns := recTNamespace(t)
+	uuid := recTVM(t, ns, 7, map[string]string{"name": "vm7", "config": "vm config backchannel false\n"})
+	recTQEMU(t, 7, uuid)
+	recTQMP(t, filepath.Join(*f_base, "7", "qmp"), nil)
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+
+	vm := recTKVM(t, ns, 7)
+	polltest.Within(t, "kill", func() {
+		if err := vm.Kill(); err != nil {
+			t.Error(err)
+		}
+	})
+	if vm.GetState() != VM_QUIT {
+		t.Errorf("state after the kill = %v, want QUIT", vm.GetState())
 	}
 }
