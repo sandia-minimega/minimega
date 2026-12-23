@@ -132,6 +132,12 @@ func TestVMCommandTargets(t *testing.T) {
 		{`clear vm tag ""`, "vm not found: ", nil, all},
 		{`clear vm net bond ""`, "vm not found: ", nil, all},
 		{`vm cdrom eject ""`, "vm not found: ", nil, all},
+		{"vm start 004", "vm not found: 004", nil, all},
+		{"vm kill +2", "vm not found: +2", nil, all},
+		{"vm stop 002,3", "", nil, all},
+		{"vm qmp 4 x", "vm not KVM: 4", nil, all},
+		{"vm qmp 004 x", "vm not found: 004", nil, all},
+		{"vm save 004 x", "vm not found: 004", nil, all},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			ns, rec := vmcTStates(t)

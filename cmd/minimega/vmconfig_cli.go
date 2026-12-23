@@ -7,7 +7,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"strconv"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -330,12 +329,12 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	} else if c.BoolArgs["clone"] {
 		// Clone the config of an existing vm, search across the namespace
 		name := c.StringArgs["vm"]
-		id, err := strconv.Atoi(name)
+		id, isID := parseVMID(name)
 
 		var found VM
 
 		for _, vm := range globalVMs(ns) {
-			if err == nil && id == vm.GetID() {
+			if isID && id == vm.GetID() {
 				found = vm
 			} else if name == vm.GetName() {
 				found = vm

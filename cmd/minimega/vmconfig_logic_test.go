@@ -544,7 +544,7 @@ func TestVMConfigClone(t *testing.T) {
 
 	ns := vmcTNamespace(t, k, c, a)
 	want := vmcTDeepCopy(t, ns.vmConfig)
-	for _, target := range []string{"nosuch", "9"} {
+	for _, target := range []string{"nosuch", "9", "001", "+1"} {
 		if got := runCmdErr(t, ns, "vm config clone "+target); got != "vm not found: "+target {
 			t.Errorf("error %q, want %q", got, "vm not found: "+target)
 		}
