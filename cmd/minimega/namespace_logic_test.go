@@ -1334,6 +1334,88 @@ func TestLaunchTakenByOther(t *testing.T) {
 	}
 }
 
+// A "vm launch" that the scheduler refused left its VMs in the queue, so the
+// next launch failed or launched them too.
+func TestLaunchFailsUnqueues(t *testing.T) {
+	ns := nsTNew(t, "unqueue")
+	old := nsTQueue(ns, "", "old")
+	phones := fmt.Sprintf("vm launch android phone[1-%d]", MaxAndroidVMsPerHost+1)
+	tooMany := fmt.Sprintf("cannot schedule %d Android VMs", MaxAndroidVMsPerHost+1)
+	const noHosts = "namespace must contain at least one host to launch VMs"
+
+	for _, tc := range []struct {
+		name, cmd string
+		hosts     map[string]bool
+		want      string
+	}{
+		{"scheduler", phones, map[string]bool{hostname: true}, tooMany},
+		{"no hosts", "vm launch kvm aa", map[string]bool{}, noHosts},
+		{"count", "vm launch kvm 3", map[string]bool{}, noHosts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns.setHosts(tc.hosts)
+
+			// the second launch gives the same error
+			for range 2 {
+				if got := runCmdErr(t, ns, tc.cmd); !strings.HasPrefix(got, tc.want) {
+					t.Errorf("error = %q, want %q", got, tc.want)
+				}
+				if got := ns.queued(); len(got) != 1 || got[0] != old {
+					t.Errorf("the queue has %d entries after an error, want only old", len(got))
+				}
+			}
+		})
+	}
+
+	t.Run("queueing", func(t *testing.T) {
+		ns.setHosts(map[string]bool{hostname: true})
+		ns.queue = []*QueuedVMs{old}
+		runCmdOK(t, ns, "ns queueing true")
+		runCmdOK(t, ns, phones)
+
+		if got := runCmdErr(t, ns, "vm launch"); !strings.HasPrefix(got, tooMany) {
+			t.Errorf("error = %q, want %q", got, tooMany)
+		}
+		if n := len(ns.queued()); n != 2 {
+			t.Errorf("the queue has %d entries after an error, want 2", n)
+		}
+	})
+}
+
+func TestUnqueueTaken(t *testing.T) {
+	ns := nsTNew(t, "unqueuetaken")
+	q := nsTQueue(ns, "", "aa")
+	ns.assignment = map[string][]*QueuedVMs{hostname: {q}}
+
+	// a different launch took this entry
+	ns.unqueue(&QueuedVMs{Names: []string{"aa"}})
+	if got := ns.queued(); len(got) != 1 || got[0] != q || ns.assignment == nil {
+		t.Errorf("the queue has %d entries and the assignment is %v, want no change", len(got), ns.assignment)
+	}
+
+	// a launch or a dry run holds scheduleMu while it has a copy of the queue
+	ns.scheduleMu.Lock()
+	unlock := sync.OnceFunc(ns.scheduleMu.Unlock)
+	t.Cleanup(unlock)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ns.unqueue(q)
+	}()
+	select {
+	case <-done:
+		t.Error("unqueue did not wait for the launch")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	<-done
+
+	if n := len(ns.queued()); n != 0 || ns.assignment != nil {
+		t.Errorf("the queue has %d entries and the assignment is %v, want none", n, ns.assignment)
+	}
+}
+
 func TestHostStats(t *testing.T) {
 	ns := nsTNew(t, "stats")
 	ct := nsTVM(1, ns.Name, "ct")

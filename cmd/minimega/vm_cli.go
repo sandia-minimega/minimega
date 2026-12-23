@@ -150,7 +150,8 @@ example:
 
 If queueing is enabled (see "ns"), VMs will be queued for launching until "vm
 launch" is called with no additional arguments. This allows the scheduler to
-better allocate resources across the cluster.
+better allocate resources across the cluster. If queueing is not enabled, VMs
+that cannot be scheduled do not stay in the queue.
 
 Android VMs use host-side emulator console/ADB port pairs. minimega currently
 uses 64 valid port pairs per host, so each host can run at most 64 Android VMs
@@ -819,6 +820,7 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		if err == nil && !ns.queueing() {
 			// no error queueing and user has disabled queueing -- launch now!
 			if err := ns.Schedule(false); err != nil && !errors.Is(err, errEmptyQueue) {
+				ns.unqueue(q)
 				return err
 			}
 

@@ -135,7 +135,7 @@ func TestNamespaceSettingsRace(t *testing.T) {
 // "vm launch" read the queueing setting while "ns queueing" set it.
 func TestLaunchQueueingRace(t *testing.T) {
 	ns := nsTNew(t, "launchrace")
-	ns.Hosts = map[string]bool{} // so that no VM launches
+	ns.QueueVMs = true // so that no VM launches
 
 	nsTRace(
 		func(i int) { runCmd(t, ns, fmt.Sprintf("vm launch kvm a%d", i)) },
@@ -144,6 +144,26 @@ func TestLaunchQueueingRace(t *testing.T) {
 
 	if n := len(ns.queued()); n != 200 {
 		t.Errorf("the queue has %d entries, want 200", n)
+	}
+}
+
+// A "vm launch" that fails changes the queue while "ns queue" reads it.
+func TestLaunchFailsUnqueuesRace(t *testing.T) {
+	ns := nsTNew(t, "unqueuerace")
+	ns.setHosts(map[string]bool{}) // so that each launch fails
+
+	nsTRace(
+		func(i int) {
+			want := "namespace must contain at least one host to launch VMs"
+			if r := runCmd(t, ns, fmt.Sprintf("vm launch kvm a%d", i)); len(r) != 1 || r[0].Error != want {
+				t.Errorf("responses = %v, want the error %q", r, want)
+			}
+		},
+		func(int) { runCmdOK(t, ns, "ns queue") },
+	)
+
+	if n := len(ns.queued()); n != 0 {
+		t.Errorf("the queue has %d entries, want 0", n)
 	}
 }
 

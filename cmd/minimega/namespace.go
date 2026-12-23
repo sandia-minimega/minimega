@@ -532,6 +532,22 @@ func (n *Namespace) hostStats() []*HostStats {
 	return res
 }
 
+// unqueue removes q from queue, unless a launch took it. It waits for a launch
+// that has a copy of queue. The caller must not hold a lock.
+func (n *Namespace) unqueue(q *QueuedVMs) {
+	n.scheduleMu.Lock()
+	defer n.scheduleMu.Unlock()
+
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	if i := slices.Index(n.queue, q); i >= 0 {
+		n.queue = slices.Delete(slices.Clone(n.queue), i, i+1)
+		// a dry run can have stored an assignment with q
+		n.assignment = nil
+	}
+}
+
 // Schedule runs the scheduler, launching VMs across the cluster. Blocks until
 // all the `vm launch ...` commands are in-flight.
 //
