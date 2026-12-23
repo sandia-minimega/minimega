@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -301,9 +302,6 @@ type ContainerVM struct {
 	ccListening     bool // cc listens on the cc socket of the container
 
 	ConsolePort int
-
-	scrollBack         *byteFifo
-	consoleMultiWriter *mutableMultiWriter
 }
 
 // Ensure that ContainerVM implements the VM interface
@@ -1503,18 +1501,39 @@ func (vm *ContainerVM) overlayUnmount() error {
 	return fmt.Errorf("unable to unmount overlay")
 }
 
+// containerDrainTimeout limits the wait for the last output of a container that
+// exited, because a console client that does not read blocks it. Tests replace it.
+var containerDrainTimeout = 5 * time.Second
+
 func (vm *ContainerVM) console(pseudotty *os.File) {
+	drainTimeout := containerDrainTimeout
+
 	// initialize scrollback
-	vm.scrollBack = NewByteFifo(1920) // 80x24 is 1920 characters, but we want a little history for e.g. vim
+	scrollBack := NewByteFifo(1920) // 80x24 is 1920 characters, but we want a little history for e.g. vim
 	// Create the multiwriter and add the scrollback to it to start
-	vm.consoleMultiWriter = NewMutableMultiWriter(vm.scrollBack)
-	go io.Copy(vm.consoleMultiWriter, pseudotty)
+	writers := NewMutableMultiWriter(scrollBack)
+
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		io.Copy(writers, pseudotty)
+	}()
+
+	// done after the container exits and its last output is in the connections,
+	// or after drainTimeout
+	ctx, cancel := context.WithCancel(context.Background())
+	context.AfterFunc(ctx, func() { pseudotty.Close() })
 
 	serve := func(l net.Listener) {
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				if strings.Contains(err.Error(), "use of closed network connection") {
+					select {
+					case <-drained:
+					case <-time.After(drainTimeout):
+					}
+					cancel()
 					return
 				}
 				log.Error("console %v for %v: %v", l.Addr(), vm.ID, err)
@@ -1523,18 +1542,24 @@ func (vm *ContainerVM) console(pseudotty *os.File) {
 
 			log.Info("new connection: %v -> %v for %v", conn.RemoteAddr(), l.Addr(), vm.ID)
 
-			// copy from the connection to the pty (user input)
+			// a client that does not read blocks AddWriter, so the accept loop
+			// must not wait for it
 			go func() {
+				stop := context.AfterFunc(ctx, func() { conn.Close() })
+				defer stop()
+
+				// register conn into the mutable-multiwriter
+				writers.AddWriter(conn)
+
+				// Copy scrollback to conn
+				conn.Write(scrollBack.Get())
+
+				// copy from the connection to the pty (user input)
 				io.Copy(pseudotty, conn)
 				log.Info("disconnection: %v -> %v for %v", conn.RemoteAddr(), l.Addr(), vm.ID)
-				vm.consoleMultiWriter.DelWriter(conn)
+				writers.DelWriter(conn)
+				conn.Close()
 			}()
-
-			// register conn into the mutable-multiwriter
-			vm.consoleMultiWriter.AddWriter(conn)
-
-			// Copy scrollback to conn
-			conn.Write(vm.scrollBack.Get())
 		}
 	}
 
