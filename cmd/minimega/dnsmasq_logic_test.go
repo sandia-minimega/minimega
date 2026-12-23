@@ -159,3 +159,23 @@ func TestDnsmasqConfigureWriteError(t *testing.T) {
 		}
 	}
 }
+
+// Bug: a dnsmasq that ended before it was ready was reported as started.
+func TestDnsmasqStartExits(t *testing.T) {
+	const msg = "dnsmasq: failed to create listening socket for 10.0.0.1: Cannot assign requested address"
+
+	for name, delay := range map[string]string{"at once": "", "after a delay": "sleep 0.2; "} {
+		t.Run(name, func(t *testing.T) {
+			base := rtrTDnsmasq(t, delay+"echo '"+msg+"' >&2; exit 2")
+
+			got := runCmdErr(t, nil, "dnsmasq start 10.0.0.1 10.0.0.2 10.0.0.9")
+			if want := "dnsmasq: exit status 2: " + msg; got != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+			if rows := dnsmasqRows(t); len(rows) != 0 {
+				t.Errorf("servers after the failed start: %v", rows)
+			}
+			waitFor(t, "the folder of the failed start is gone", func() bool { return len(rtrTFolders(t, base)) == 0 })
+		})
+	}
+}

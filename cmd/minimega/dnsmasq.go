@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -44,6 +45,10 @@ var (
 	// dnsmasqLock guards dnsmasqServers: held by the CLI handlers and by the
 	// waiter goroutines that remove exited servers.
 	dnsmasqLock sync.Mutex
+
+	// dnsmasqStartTimeout is how long a start waits for the PID file, which
+	// dnsmasq writes after it read its options and opened its sockets.
+	dnsmasqStartTimeout = time.Second
 )
 
 var dnsmasqCLIHandlers = []minicli.Handler{
@@ -580,13 +585,15 @@ func dnsmasqStart(ip, min, max, config string) error {
 	id := dnsmasqID.Next()
 	dnsmasqServers[id] = d
 
+	exited := make(chan struct{})
+
 	// wait on the server to finish or be killed
 	go func() {
 		if err := cmd.Wait(); err != nil {
-			if err.Error() != "signal 9" { // because we killed it
-				log.Error("killing dnsmasq: %v %v", err, sErr.String())
-			}
+			log.Error("dnsmasq: %v %v", err, sErr.String())
 		}
+		close(exited)
+
 		// remove it from the list of dnsmasq servers
 		dnsmasqLock.Lock()
 		delete(dnsmasqServers, id)
@@ -600,7 +607,21 @@ func dnsmasqStart(ip, min, max, config string) error {
 		log.Info("dnsmasq server %v quit", id)
 	}()
 
-	return nil
+	timeout := time.After(dnsmasqStartTimeout)
+	for {
+		select {
+		case <-exited:
+			delete(dnsmasqServers, id)
+			return fmt.Errorf("dnsmasq: %v: %v", cmd.ProcessState, strings.TrimSpace(sErr.String()))
+		case <-timeout:
+			log.Warn("dnsmasq server %v has no PID file after %v", id, dnsmasqStartTimeout)
+			return nil
+		case <-time.After(5 * time.Millisecond):
+			if _, err := os.Stat(filepath.Join(d.Path, "dnsmasq.pid")); err == nil {
+				return nil
+			}
+		}
+	}
 }
 
 func dnsmasqPath() (string, error) {
