@@ -102,6 +102,11 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = name
 			b.taps[iface] = tap
+
+			// the bond exists now, so an error of tc is only in the log
+			if err := tap.applyQos(); err != nil {
+				log.Error("%v", err)
+			}
 		} else {
 			// not really ever expected to happen...
 			log.Error("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)
@@ -166,6 +171,10 @@ func (b *Bridge) deleteBond(name string) error {
 
 		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = ""
+
+			if err := tap.applyQos(); err != nil {
+				log.Error("%v", err)
+			}
 		} else {
 			// not really ever expected to happen...
 			log.Error("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)

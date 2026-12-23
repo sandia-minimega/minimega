@@ -426,4 +426,66 @@ func TestOVSMoveTap(t *testing.T) {
 	if got, err := ListMirrors(name); err != nil || len(got) != 0 {
 		t.Errorf("ListMirrors after the move = %+v, %v, want none", got, err)
 	}
+
+	// a bond and its delete add the ports of its taps again
+	bond, err := br.AddBond("", "active-backup", "off", false, map[string]int{tap: 6, taps[2]: 5}, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantQdisc("bond")
+	if err := br.DeleteBond(bond); err != nil {
+		t.Fatal(err)
+	}
+	wantQdisc("delete of the bond")
+}
+
+// Bug: a bond and its delete dropped the queue disciplines of the taps, while
+// GetQos still gave their QoS.
+func TestBondKeepsQos(t *testing.T) {
+	const replace = "tc qdisc replace root dev t0 netem loss 5"
+	b, m := moveBridge(t, "t0", "t1")
+	var refuse bool
+	processExec = func(args []string) (string, error) {
+		m.cmds.add(strings.Join(args, " "))
+		if refuse {
+			return "refused", exec.ErrNotFound
+		}
+		return "", nil
+	}
+	steps := []struct {
+		name string
+		run  func() error
+	}{
+		{"bond", func() error {
+			_, err := b.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 5, "t1": 5}, 40)
+			return err
+		}},
+		{"delete of the bond", func() error { return b.DeleteBond("bond0") }},
+	}
+
+	for _, refuse = range []bool{false, true} {
+		for _, step := range steps {
+			b.taps["t0"].qos = &qos{Loss: "5"}
+			lines := recordLog(t, log.ERROR)
+			m.cmds.cmds = nil
+			if err := step.run(); err != nil {
+				t.Fatalf("%v: %v", step.name, err)
+			}
+			if n := len(m.cmds.cmds); n != 2 || m.cmds.cmds[1] != replace {
+				t.Errorf("%v: commands %q, want %q at the end", step.name, m.cmds.cmds, replace)
+			}
+
+			want, errs := []QosOption{{Loss, "5"}}, 0
+			if refuse {
+				want, errs = nil, 1
+			}
+			if got := b.GetQos("t0"); !slices.Equal(got, want) {
+				t.Errorf("%v, tc refuses %v: QoS %v, want %v", step.name, refuse, got, want)
+			}
+			if got := lines("unable to restore the qos of tap t0: refused"); len(got) != errs {
+				t.Errorf("%v, tc refuses %v: errors in the log %q, want %d", step.name, refuse, got, errs)
+			}
+			log.DelLogger(t.Name())
+		}
+	}
 }
