@@ -313,7 +313,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
 				nic, err := ParseNetConfig(spec, nics)

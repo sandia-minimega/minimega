@@ -67,7 +67,7 @@ func TestVMNetLeavesBond(t *testing.T) {
 			wantErr: "tap already on bridge", info: "[]"},
 		{name: "disconnect fails to write the bonds", prepare: blockBonds,
 			cmds: []string{"vm net disconnect vm0 0"}, wantErr: writeErr,
-			info: "[b0 (mmbond1)]", saved: "1,active-backup,active,b0", nets: " " + br1 + ",lan1",
+			info: "[b0 (mmbond1)]", saved: "1,active-backup,active,b0", nets: `"" ` + br1 + ",lan1",
 			members: []string{"mmbond1"}},
 		{name: "connect fails to write the bonds", prepare: blockBonds,
 			cmds: []string{"vm net connect vm0 0 lan2"}, wantErr: writeErr,

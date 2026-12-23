@@ -16,6 +16,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"pgregory.net/rapid"
+
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // vmcTFields has a row for each "vm config" field with one value or a list.
@@ -364,9 +367,16 @@ func TestQemuOverrideEmptyValue(t *testing.T) {
 }
 
 // A config with no space in its words reads back as it was. A list element, a
-// tag, and a volume can have a space.
+// tag, a volume, and a VLAN alias can have a space.
 func TestVMConfigRoundTrip(t *testing.T) {
 	vmcTNamespace(t)
+	cliTMesh(t)
+
+	old := vlans.Default
+	t.Cleanup(func() { vlans.Default = old })
+	alias := rapid.OneOf(rapid.SampledFrom([]string{"lan", "my lan", "a  b", `say "hi"`, "it's", "#1", `a\ b`}), rapid.String()).
+		// a comma ends the alias, // starts a namespace, and a number is a VLAN
+		Filter(func(s string) bool { return s != "" && !strings.ContainsAny(s, ",/+-0123456789") })
 	word := rapid.StringMatching(`[a-zA-Z0-9_./:=,-]{1,12}`)
 	path := rapid.StringMatching(`/[a-z0-9]{1,8}`)
 	text := rapid.String()
@@ -417,8 +427,12 @@ func TestVMConfigRoundTrip(t *testing.T) {
 		for i, p := range rapid.SliceOfNDistinct(path, 0, 3, rapid.ID).Draw(rt, "disks") {
 			c.Disks = append(c.Disks, DiskConfig{Path: p, Interface: []string{"", "virtio", "ahci"}[i], Cache: []string{"", "none", ""}[i]})
 		}
+		names := rapid.SliceOfNDistinct(alias, 2, 2, rapid.ID).Draw(rt, "aliases")
 		for i := range rapid.IntRange(0, 3).Draw(rt, "nets") {
 			c.Networks = append(c.Networks, NetConfig{Alias: fmt.Sprint(100 + i%2), VLAN: 100 + i%2, Bridge: "br", Driver: DefaultKVMDriver, QinQ: i == 1, MAC: "00:11:22:33:44:55"})
+			if i < 2 && rapid.Bool().Draw(rt, "alias?") {
+				c.Networks[i].Alias = names[i]
+			}
 		}
 		if len(c.Networks) > 1 {
 			c.Bonds = BondConfigs{{Mode: "balance-tcp", LACP: "passive", Fallback: rapid.Bool().Draw(rt, "fb"), Interfaces: []int{0, 1}, Bridge: "br", VLAN: 100, QinQ: true, Name: "up"}}
@@ -428,7 +442,31 @@ func TestVMConfigRoundTrip(t *testing.T) {
 			c.QemuOverride = append(c.QemuOverride, qemuOverride{Match: word.Draw(rt, fmt.Sprint("m", i)), Repl: word.Draw(rt, fmt.Sprint("r", i))})
 		}
 
+		vlans.Default = vlans.NewVLANs()
+		var specs []string
+		for _, n := range c.Networks {
+			specs = append(specs, n.String())
+			if n.Alias != fmt.Sprint(n.VLAN) {
+				if err := vlans.AddAlias("vmc-test", n.Alias, n.VLAN); err != nil {
+					rt.Fatal(err)
+				}
+			}
+		}
+
 		written := vmcTWrite(rt, c)
+
+		// "ns save" writes the same line, which minimega runs as a command
+		for _, line := range strings.Split(string(written), "\n") {
+			if !strings.HasPrefix(line, "vm config networks") {
+				continue
+			}
+			if cmd, err := minicli.Compile(line); err != nil {
+				rt.Fatalf("%q does not compile: %v", line, err)
+			} else if d := cmp.Diff(specs, cmd.ListArgs["netspec"]); d != "" {
+				rt.Fatalf("netspecs of %q (-want +got):\n%s", line, d)
+			}
+		}
+
 		got := NewVMConfig()
 		if err := got.ReadConfig(bytes.NewReader(written), "vmc-test"); err != nil {
 			rt.Fatalf("%v\nwritten:\n%s", err, written)

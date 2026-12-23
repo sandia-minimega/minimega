@@ -10,9 +10,55 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
 
 var diskTNICs = map[string]bool{"e1000": true, "virtio-net-pci": true}
+
+// A saved configuration has quotes only on a network that needs them, and a
+// configuration of an older version, with no quotes, reads as before.
+func TestNetConfigsSavedForm(t *testing.T) {
+	vmcTNamespace(t)
+	cliTMesh(t)
+
+	old := vlans.Default
+	t.Cleanup(func() { vlans.Default = old })
+	vlans.Default = vlans.NewVLANs()
+
+	const qemu = "vm config qemu no-such-qemu\n"
+
+	for _, tc := range []struct {
+		line    string
+		aliases []string
+		same    bool // the writer gives the same line
+	}{
+		{"vm config networks lan br0,wan,00:11:22:33:44:55", []string{"lan", "wan"}, true},
+		{`vm config networks "my lan" lan "br0,a  b,qinq"`, []string{"my lan", "lan", "a  b"}, true},
+		{`vm config networks "say \"hi\"" "it's"`, []string{`say "hi"`, "it's"}, true},
+		{`vm config networks it's a"b"c d\e #1`, []string{"it's", `a"b"c`, `d\e`, "#1"}, false},
+		{`vm config networks "a lan`, []string{`"a`, "lan"}, false},
+		{"vm config networks", nil, false},
+	} {
+		c := vmcTRead(t, []byte(qemu+tc.line+"\n"))
+
+		var got []string
+		for _, n := range c.Networks {
+			got = append(got, n.Alias)
+		}
+		if d := cmp.Diff(tc.aliases, got); d != "" {
+			t.Errorf("%s: aliases (-want +got):\n%s", tc.line, d)
+		}
+
+		var b strings.Builder
+		if err := c.Networks.WriteConfig(&b); err != nil {
+			t.Fatal(err)
+		}
+		if tc.same && b.String() != tc.line+"\n" {
+			t.Errorf("written = %q, want %q", b.String(), tc.line+"\n")
+		}
+	}
+}
 
 func TestNetConfigForms(t *testing.T) {
 	for _, bridge := range []string{DefaultBridge, "br0"} {
