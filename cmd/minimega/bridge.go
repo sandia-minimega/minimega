@@ -305,7 +305,7 @@ type hostTapRecord struct {
 // parseHostTap parses one line of the host taps recovery file. A line without
 // the namespace column takes the namespace from the VLAN alias.
 func parseHostTap(line string) (hostTapRecord, error) {
-	fields := strings.Fields(line)
+	fields := splitArgs(line)
 
 	switch len(fields) {
 	case 3:
@@ -337,8 +337,8 @@ func formatHostTaps(taps []bridge.Tap) string {
 	fmt.Fprintf(w, "Bridge\tTap\tVLAN\tNamespace\n")
 
 	for _, t := range taps {
-		alias := strings.Fields(vlans.PrintVLAN("", t.VLAN))[0]
-		fmt.Fprintf(w, "%v\t%v\t%v\t%v\n", t.Bridge, t.Name, alias, t.Namespace)
+		alias := strings.TrimSuffix(vlans.PrintVLAN("", t.VLAN), fmt.Sprintf(" (%d)", t.VLAN))
+		fmt.Fprintf(w, "%v\t%v\t%v\t%v\n", t.Bridge, t.Name, quoteArg(alias), t.Namespace)
 	}
 
 	w.Flush()
