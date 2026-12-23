@@ -222,3 +222,21 @@ func TestClearOptimizeAffinityError(t *testing.T) {
 		runCmdOK(t, ns, cmd)
 	}
 }
+
+// Bug: a line with one word or no words ended minimega, and a read error gave wrong values.
+func TestHostStatsMemoryBadLines(t *testing.T) {
+	for _, tc := range []struct {
+		name, in    string
+		total, used int
+		err         string
+	}{
+		{"short lines", "MemTotal: 4096 kB\n\nMemFree: 1024 kB\nBuffers:\nCached: 1024 kB\n", 4, 2, ""},
+		{"long line", "MemTotal: 4096 kB\n" + strings.Repeat("x", 1<<17) + "\nMemFree: 1024 kB\n", 0, 0, "reading meminfo"},
+	} {
+		vmTHostProc(t, map[string]string{"meminfo": tc.in})
+		total, used, err := hostStatsMemory()
+		if total != tc.total || used != tc.used || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%v: %v and %v, error %v, want %v and %v, error %q", tc.name, total, used, err, tc.total, tc.used, tc.err)
+		}
+	}
+}

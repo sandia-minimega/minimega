@@ -7,6 +7,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -190,5 +192,19 @@ func TestProcessWrapperContextTimeout(t *testing.T) {
 
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("processWrapperContext returned after %v, want the timeout", d)
+	}
+}
+
+// vmTHostProc makes the statistics of the host come from files.
+func vmTHostProc(t *testing.T, files map[string]string) {
+	t.Helper()
+
+	old := hostProc
+	hostProc = t.TempDir()
+	t.Cleanup(func() { hostProc = old })
+	for name, s := range files {
+		if err := os.WriteFile(filepath.Join(hostProc, name), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

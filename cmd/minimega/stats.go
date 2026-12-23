@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
-	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 type HostStats struct {
@@ -197,6 +196,10 @@ func hostStatsMemory() (int, int, error) {
 
 	for scanner.Scan() {
 		d := strings.Fields(scanner.Text())
+		if len(d) < 2 {
+			continue
+		}
+
 		switch d[0] {
 		case "MemTotal:":
 			m, err := strconv.Atoi(d[1])
@@ -226,7 +229,7 @@ func hostStatsMemory() (int, int, error) {
 	}
 
 	if err := scanner.Err(); err != nil {
-		log.Error("reading meminfo: %v", err)
+		return 0, 0, fmt.Errorf("reading meminfo: %w", err)
 	}
 
 	outputMemUsed := (memTotal - (memFree + memBuffers + memCached)) / 1024
