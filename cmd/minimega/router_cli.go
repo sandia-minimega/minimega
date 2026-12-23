@@ -694,6 +694,8 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 			return err
 		}
 		rtr.DNSDel("")
+		rtr.UpstreamDel()
+		rtr.GatewayDel()
 		rtr.DnsmasqDel("")
 		rtr.RADDel("")
 		rtr.RouteStaticDel("")
