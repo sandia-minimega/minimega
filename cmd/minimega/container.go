@@ -859,13 +859,10 @@ func (vm *ContainerConfig) String() string {
 func (vm *ContainerVM) launch() error {
 	log.Info("launching vm: %v", vm.ID)
 
-	// If this is the first time launching the VM, do the final configuration
-	// check, create a directory for it, and setup the FS.
-	if vm.State == VM_BUILDING {
-		if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-			return vm.setErrorf("unable to create VM dir: %v", err)
-		}
-
+	// a new folder also needs the FS and the alias
+	if made, err := vm.makeInstancePath(); err != nil {
+		return err
+	} else if made {
 		if vm.Snapshot {
 			if err := vm.overlayMount(); err != nil {
 				return vm.setErrorf("overlayMount: %v", err)
@@ -1201,15 +1198,28 @@ func containerShimReady(r io.ReadCloser) error {
 	return nil
 }
 
-// Connect listens for cc once per container. The socket outlives a restart.
+// Connect listens for cc once per container. The socket outlives a restart. When
+// the folder of the container went away with the socket, Connect listens again.
 func (vm *ContainerVM) Connect(cc *ron.Server) error {
-	if !vm.Backchannel || vm.ccListening {
+	if !vm.Backchannel {
 		return nil
 	}
 
-	cc.RegisterVM(vm)
-
 	ccPath := filepath.Join(vm.effectivePath, "cc")
+
+	if vm.ccListening {
+		if _, err := os.Lstat(ccPath); !os.IsNotExist(err) {
+			return nil
+		}
+
+		// ListenUnix refuses a path that has a listener
+		if err := cc.CloseUnix(ccPath); err != nil {
+			log.Error("unable to close the old cc socket of vm %v: %v", vm.ID, err)
+		}
+		vm.ccListening = false
+	}
+
+	cc.RegisterVM(vm)
 
 	if err := cc.ListenUnix(ccPath, vm.GetUUID()); err != nil {
 		return err

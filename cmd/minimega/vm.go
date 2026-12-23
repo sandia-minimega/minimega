@@ -1134,6 +1134,31 @@ func (vm *BaseVM) path(s string) string {
 	return filepath.Join(vm.instancePath, s)
 }
 
+// makeInstancePath makes the folder of the VM on the first launch, and later
+// when it is missing, and returns true when it did. The caller then makes the
+// alias. Assumes that the caller has locked the vm.
+func (vm *BaseVM) makeInstancePath() (bool, error) {
+	if fi, err := os.Stat(vm.instancePath); err == nil && fi.IsDir() && vm.State != VM_BUILDING {
+		return false, nil
+	}
+
+	if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
+		// setErrorf writes the state in the folder, and a failed write ends
+		// minimega
+		vm.State = VM_ERROR
+		return false, vm.setRecoverableErrorf("unable to create VM dir: %v", err)
+	}
+
+	// createInstancePathAlias refuses an alias that exists, so remove the one of
+	// the old folder
+	alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
+	if old, err := os.Readlink(alias); err == nil && old == vm.instancePath && vm.State != VM_BUILDING {
+		os.Remove(alias)
+	}
+
+	return true, nil
+}
+
 func (vm *BaseVM) createInstancePathAlias() error {
 	// create the namespaces/<namespace> directory
 	namespaceAliasDir := filepath.Join(*f_base, "namespaces", vm.GetNamespace())

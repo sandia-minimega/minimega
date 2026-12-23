@@ -481,6 +481,44 @@ func TestVMFileErrors(t *testing.T) {
 	wantErr(t, vm.Flush(), "invalid argument")
 }
 
+// A start that makes the missing folder of a VM removes the alias of the old
+// folder, but not an alias to the folder of another VM.
+func TestMakeInstancePathAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name, folder string
+		kept         bool
+	}{
+		{"own folder", "1", false},
+		{"folder of another VM", "2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := vmTKVM(t, 1, "vm0")
+			vmcTNamespace(t)
+			vm.State, vm.UUID, vm.instancePath = VM_ERROR, "u", filepath.Join(*f_base, "1")
+
+			alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
+			if err := os.MkdirAll(filepath.Dir(alias), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(*f_base, tc.folder)
+			if err := os.Symlink(target, alias); err != nil {
+				t.Fatal(err)
+			}
+
+			if made, err := vm.makeInstancePath(); !made || err != nil {
+				t.Fatalf("makeInstancePath() = %v, %v, want a new folder", made, err)
+			}
+			got, err := os.Readlink(alias)
+			if tc.kept && (got != target || err != nil) {
+				t.Errorf("alias %q, error %v, want %q", got, err, target)
+			}
+			if !tc.kept && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("alias %q, error %v, want no alias", got, err)
+			}
+		})
+	}
+}
+
 // vmTStuckVM is a VM that cannot leave cc.
 type vmTStuckVM struct{ *vmcTVM }
 

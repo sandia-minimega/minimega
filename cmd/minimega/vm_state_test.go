@@ -311,3 +311,103 @@ func TestRecoverQEMUOfEndedState(t *testing.T) {
 		})
 	}
 }
+
+// Bug: minimega ended when a launch could not make the folder of the VM, because
+// it then could not write the state in the folder.
+func TestLaunchWithoutFolder(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "base")
+	if err := os.WriteFile(image, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		vm   func(*testing.T) VM
+		want string // the error after the folder is there
+	}{
+		{"kvm", func(t *testing.T) VM {
+			nsTTool(t, "qemu-img", `if [ "$1" = info ]; then
+	echo '{"filename":"base","format":"qcow2","virtual-size":1,"actual-size":1}'
+else
+	for a; do last=$a; done
+	: > "$last"
+fi`)
+			vm := kvmTNew(t, "", func(c *VMConfig) {
+				c.QemuPath, c.Snapshot, c.Disks = "/", true, DiskConfigs{{Path: image}}
+			})
+			if err := os.Remove(vm.instancePath); err != nil {
+				t.Fatal(err)
+			}
+			return vm
+		}, "unable to start qemu"},
+		{"container", func(t *testing.T) VM {
+			setContainerInit(t, nil)
+			vm := testContainer(t, false)
+			file := filepath.Join(t.TempDir(), "file")
+			if err := os.WriteFile(file, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			vm.VolumePaths = map[string]string{"/v": filepath.Join(file, "v")}
+			return vm
+		}, "start container: mkdir"},
+		{"android", func(t *testing.T) VM {
+			return recTAndroid(t, "", func(c *VMConfig) {
+				c.EmulatorPath, c.Snapshot, c.Disks = "/etc/passwd", true, DiskConfigs{{Path: image}}
+			})
+		}, "unable to start android emulator"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := tc.vm(t)
+			dir := vm.GetInstancePath()
+			if err := os.WriteFile(dir, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			fails := func(name string, run func() error, want string) {
+				t.Helper()
+				if err := run(); err == nil || !strings.HasPrefix(err.Error(), want) || vm.Tag("error") != err.Error() {
+					t.Errorf("%v: %v with the tag %q, want %q", name, err, vm.Tag("error"), want)
+				}
+				if got := vm.GetState(); got != VM_ERROR {
+					t.Errorf("state after the %v: %v, want %v", name, got, VM_ERROR)
+				}
+				polltest.Within(t, "the kill", func() {
+					if err := vm.Kill(); err == nil {
+						t.Error("kill of a VM with no process succeeded")
+					}
+				})
+			}
+			fails("launch", vm.Launch, "unable to create VM dir: ")
+			fails("start", vm.Start, "unable to create VM dir: ")
+
+			// Bug: after the loss of a folder that a launch made, the next start
+			// failed at the old link, and the disks kept the paths of lost snapshots.
+			for _, when := range []string{"start with no file in the way", "start after the loss of the folder"} {
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+				fails(when, vm.Start, tc.want)
+				if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+					t.Errorf("%v: folder of the VM: %v, %v, want a folder", when, fi, err)
+				}
+				alias := filepath.Join(*f_base, "namespaces", vm.GetNamespace(), vm.GetUUID())
+				if got, err := os.Readlink(alias); err != nil || got != dir {
+					t.Errorf("%v: link to the folder: %q, %v, want %q", when, got, err, dir)
+				}
+
+				var disks DiskConfigs
+				switch vm := vm.(type) {
+				case *KvmVM:
+					disks = vm.Disks
+				case *AndroidVM:
+					disks = vm.Disks
+				}
+				for _, d := range disks {
+					if _, err := os.Stat(d.SnapshotPath); err != nil {
+						t.Errorf("%v: snapshot of the disk: %v", when, err)
+					}
+				}
+			}
+		})
+	}
+}

@@ -982,12 +982,13 @@ func (vm *KvmVM) launch() error {
 	vm.ccDialed = false
 	vm.hotplug = make(map[int]vmHotplug)
 
-	// If this is the first time launching the VM, do the final configuration
-	// check and create directories for it.
-	if vm.State == VM_BUILDING {
-		// create a directory for the VM at the instance path
-		if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-			return vm.setErrorf("unable to create VM dir: %v", err)
+	// a new folder also needs its alias
+	if made, err := vm.makeInstancePath(); err != nil {
+		return err
+	} else if made {
+		// the snapshots were in the old folder
+		for i := range vm.Disks {
+			vm.Disks[i].SnapshotPath = ""
 		}
 
 		if err := vm.createInstancePathAlias(); err != nil {

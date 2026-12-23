@@ -352,13 +352,13 @@ func (vm *AndroidVM) WriteConfig(w io.Writer) error {
 func (vm *AndroidVM) launch() error {
 	log.Info("launching android vm: %v", vm.ID)
 
-	// the folder is also missing after a launch that could not make it
-	if fi, err := os.Stat(vm.instancePath); err != nil || !fi.IsDir() || vm.State == VM_BUILDING {
-		if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-			// setErrorf writes the state in the folder. Without the new state,
-			// a kill waits forever for a process.
-			vm.State = VM_ERROR
-			return vm.setRecoverableErrorf("unable to create VM dir: %v", err)
+	// a new folder also needs its alias
+	if made, err := vm.makeInstancePath(); err != nil {
+		return err
+	} else if made {
+		// the snapshots were in the old folder
+		for i := range vm.Disks {
+			vm.Disks[i].SnapshotPath = ""
 		}
 
 		if err := vm.createInstancePathAlias(); err != nil {
