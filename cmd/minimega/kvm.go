@@ -975,8 +975,9 @@ func (vm *KvmVM) diskSnapshotPath(i int) string {
 func (vm *KvmVM) launch() error {
 	log.Info("launching vm: %v", vm.ID)
 
-	// a new QEMU has a new serial port for cc to dial
+	// a new QEMU has a new serial port for cc to dial, and no hotplugged drives
 	vm.ccDialed = false
+	vm.hotplug = make(map[int]vmHotplug)
 
 	// If this is the first time launching the VM, do the final configuration
 	// check and create directories for it.

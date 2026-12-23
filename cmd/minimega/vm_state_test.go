@@ -29,3 +29,27 @@ func TestKVMFlushAfterBridgeError(t *testing.T) {
 		t.Errorf("instance folder after the flush: %v, want none", err)
 	}
 }
+
+// Bug: a VM that started again kept the records of the drives of its old QEMU.
+func TestKVMRelaunchHasNoHotplug(t *testing.T) {
+	vm, _ := kvmTCanLaunch(t, "exec sleep 60", nil)
+	if err := vm.Launch(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	vm.lock.Lock()
+	vm.hotplug[0] = vmHotplug{"/img", "1.1"}
+	vm.lock.Unlock()
+
+	if err := vm.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if got := vm.HotplugInfo(); len(got) != 0 {
+		t.Errorf("drives of the new QEMU: %v, want none", got)
+	}
+}

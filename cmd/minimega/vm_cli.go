@@ -267,6 +267,8 @@ For example, to remove the drive added above, named 0:
 
 To remove all hotplug devices, use ID "all" for the disk ID.
 
+A VM that starts again after it quit has no hotplugged drives.
+
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
 			"vm hotplug",
