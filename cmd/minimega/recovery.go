@@ -68,17 +68,18 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	log.Info("recovering vm %s (ID: %s)", name, vm.VMID)
 
+	cfg, err := readSavedConfig(ns, vm.VMID)
+
+	// only the configuration of a container has a filesystem path
+	if cfg.FilesystemPath != "" {
+		log.Warn("skipping recovery of container %s (ID: %s): container recovery is not supported", name, vm.VMID)
+		return nil
+	}
+
 	reserveVMName(ns, name)
 
-	f, err := os.Open(filepath.Join(*f_base, vm.VMID, "config"))
 	if err != nil {
-		return fmt.Errorf("unable to open config file: %w", err)
-	}
-	defer f.Close()
-
-	cfg := NewVMConfig()
-	if err := cfg.ReadConfig(f, ns.Name); err != nil {
-		return fmt.Errorf("unable to read config: %w", err)
+		return err
 	}
 
 	// Android recovery is intentionally unsupported for now. Android VMs do not
@@ -225,6 +226,23 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	kvm.Connect(ns.ccServer)
 
 	return nil
+}
+
+// readSavedConfig reads the configuration in the folder of the VM with the ID.
+func readSavedConfig(ns *Namespace, id string) (VMConfig, error) {
+	cfg := NewVMConfig()
+
+	f, err := os.Open(filepath.Join(*f_base, id, "config"))
+	if err != nil {
+		return cfg, fmt.Errorf("unable to open config file: %w", err)
+	}
+	defer f.Close()
+
+	if err := cfg.ReadConfig(f, ns.Name); err != nil {
+		return cfg, fmt.Errorf("unable to read config: %w", err)
+	}
+
+	return cfg, nil
 }
 
 // recoverQMP connects vm to its QEMU. A launch has no time limit, because QEMU

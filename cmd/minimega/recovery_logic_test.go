@@ -435,6 +435,49 @@ func TestRecoverSkipsBadVM(t *testing.T) {
 	}
 }
 
+// Bug: recovery made a KVM VM that quit of each container.
+func TestRecoverSkipsContainer(t *testing.T) {
+	for _, tc := range []struct{ name, config string }{
+		{"no network", ""},
+		// a missing QEMU is only a warning, so that the networks load
+		{"network and bond", "vm config qemu no-such-qemu\nvm config networks lo,100 lo,100\nvm config bonds 0,1,active-backup,b0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			ring := vmcTLog(t, log.WARN)
+			calls := filepath.Join(t.TempDir(), "calls")
+			nsTTool(t, "ovs-vsctl", `echo "$*" >> `+calls+`; exit 1`)
+
+			recTVM(t, ns, 7, map[string]string{
+				"name":   "vm-4",
+				"state":  "RUNNING",
+				"config": "vm config filesystem /rootfs\n" + tc.config,
+				"taps":   "rect0\nrect1",
+				"bonds":  "b0",
+			})
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := vmcTIDs(ns); len(got) != 0 {
+				t.Errorf("VMs = %v, want none", got)
+			}
+			if got, want := strings.Join(ring.Dump(), ""), "skipping recovery of container vm-4 (ID: 7)"; !strings.Contains(got, want) {
+				t.Errorf("log = %q, want %q", got, want)
+			}
+			if got, _ := os.ReadFile(calls); strings.Contains(string(got), "add-br") {
+				t.Errorf("Open vSwitch commands %q, want none that make a bridge", got)
+			}
+			if got := ns.vmID.Next(); got != 0 {
+				t.Errorf("next name = vm-%v, want vm-0", got)
+			}
+			if _, err := os.Stat(filepath.Join(*f_base, "7")); err != nil {
+				t.Errorf("folder of the container: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoverRunningVM(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
