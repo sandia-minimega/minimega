@@ -308,6 +308,42 @@ func TestCLIPreprocessTarDot(t *testing.T) {
 	}
 }
 
+// A failed extraction left a partial folder, which the next use returned with
+// no error.
+func TestCLIPreprocessTarFailedExtraction(t *testing.T) {
+	base := cliTFiles(t)
+	cliTTar(t, base, "a.tar", "top/", "top/l=>top/none")
+
+	for i := range 2 {
+		if got, err := cliPreprocess("tar:a.tar"); err == nil {
+			t.Errorf("call %d: got %q, want an error", i, got)
+		}
+		if diff := cmp.Diff([]string{"a.tar"}, cliTDir(t, base)); diff != "" {
+			t.Errorf("call %d: files (-want +got):\n%s", i, diff)
+		}
+	}
+}
+
+// The listing of tar escaped a name that is not ASCII in the C locale, and a
+// backslash in each locale, so minimega did not find the extracted folder.
+func TestCLIPreprocessTarEscapedName(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
+
+	for _, top := range []string{"t\u00e9p", `a\b`} {
+		base := cliTFiles(t)
+		cliTTar(t, base, "a.tar", top+"/", top+"/x")
+
+		got, err := cliPreprocess("tar:a.tar")
+		if want := filepath.Join(base, top); err != nil || got != want {
+			t.Errorf("got %q, %v; want %q", got, err, want)
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(got, "x")); err != nil || string(b) != top+"/x" {
+			t.Errorf("extracted file = %q, %v; want %q", b, err, top+"/x")
+		}
+	}
+}
+
 // An archive name that is not a valid URL, such as /data/100%.tar, went to the
 // command with no change and no error.
 func TestCLIPreprocessTarNotURL(t *testing.T) {
@@ -325,6 +361,44 @@ func TestCLIPreprocessTarNotURL(t *testing.T) {
 	for _, v := range []string{"tar", "tarball:100%", "/tar:100%"} {
 		if got, err := cliPreprocess(v); err != nil || got != v {
 			t.Errorf("got %q, %v; want %q", got, err, v)
+		}
+	}
+}
+
+// TestCLIPreprocessTarRenameFails checks an archive whose top folder has the
+// name of a link to nothing.
+func TestCLIPreprocessTarRenameFails(t *testing.T) {
+	base := cliTFiles(t)
+	cliTTar(t, base, "a.tar", "top/", "top/x")
+	if err := os.Symlink("none", filepath.Join(base, "top")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := cliPreprocess("tar:a.tar")
+	wantErr(t, err, "rename ")
+	if got != "tar:a.tar" {
+		t.Errorf("got %q, want the input", got)
+	}
+	if diff := cmp.Diff([]string{"a.tar", "top"}, cliTDir(t, base)); diff != "" {
+		t.Errorf("files (-want +got):\n%s", diff)
+	}
+}
+
+func TestRenameOrReuse(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+
+	for _, data := range []string{"first", "second"} {
+		if err := os.Mkdir(src, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cliTWrite(t, src, "x", data)
+
+		if err := renameOrReuse(src, dst); err != nil {
+			t.Errorf("%s: %v", data, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dst, "x")); err != nil || string(b) != "first" {
+			t.Errorf("%s: file = %q, %v; want the first folder", data, b, err)
 		}
 	}
 }

@@ -545,6 +545,19 @@ func downloadPath(u *url.URL) string {
 	return filepath.Join(*f_iomBase, rel)
 }
 
+// renameOrReuse renames src to dst. It keeps a dst that exists, because another
+// command or host can extract the same archive first.
+func renameOrReuse(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err != nil {
+		if _, err2 := os.Stat(dst); err2 == nil {
+			return nil
+		}
+	}
+
+	return err
+}
+
 // cliPreprocess performs expansion on a single string and returns the update
 // string or an error.
 func cliPreprocess(v string) (string, error) {
@@ -609,8 +622,9 @@ func cliPreprocess(v string) (string, error) {
 				path = v2
 			}
 
-			// check to see how many things are in the top-level directory
-			out, err := processWrapper("tar", "--exclude=*/*", "-tf", path)
+			// check to see how many things are in the top-level directory, with
+			// the names as they are on disk
+			out, err := processWrapper("tar", "--quoting-style=literal", "--exclude=*/*", "-tf", path)
 			if err != nil {
 				return v, err
 			}
@@ -630,9 +644,20 @@ func cliPreprocess(v string) (string, error) {
 
 			log.Debug("untar to %v", dst)
 
-			// do the extraction
-			_, err = processWrapper("tar", "-C", filepath.Dir(path), "-xf", path)
+			// extract to a temporary directory so a failure never leaves a partial dst
+			tmp, err := os.MkdirTemp(filepath.Dir(path), ".untar_")
 			if err != nil {
+				return v, err
+			}
+			defer os.RemoveAll(tmp)
+
+			// do the extraction
+			_, err = processWrapper("tar", "-C", tmp, "-xf", path)
+			if err != nil {
+				return v, err
+			}
+
+			if err := renameOrReuse(filepath.Join(tmp, out), dst); err != nil {
 				return v, err
 			}
 
