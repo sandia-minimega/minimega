@@ -59,7 +59,13 @@ func TestDiskConfigForms(t *testing.T) {
 		t.Errorf("saved disks (-want +got):\n%s", d)
 	}
 
+	t.Setenv("DISKT_EMPTY", "")
 	for _, s := range []string{
+		"",
+		",virtio",
+		",none",
+		",ide,none",
+		"$DISKT_EMPTY,virtio",
 		"a,bad",
 		"a,VIRTIO",
 		"a,",
