@@ -33,6 +33,8 @@ type dnsmasqServer struct {
 	Hostnames       map[string]string // map IP to hostname
 	DHCPopts        []string          // DHCP options
 	UpstreamServers []string          // upstream DNS servers to use
+
+	proc *os.Process // dnsmasq child process that minimega started
 }
 
 var (
@@ -534,6 +536,10 @@ func dnsmasqStart(ip, min, max, config string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+
+	// --keep-in-foreground stops dnsmasq from forking, so this child process
+	// is also the process that writes the PID file.
+	d.proc = cmd.Process
 
 	id := dnsmasqID.Next()
 	dnsmasqServers[id] = d
