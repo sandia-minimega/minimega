@@ -431,8 +431,17 @@ func namespaceHostCommands(ns *Namespace, hosts []string, cmd *minicli.Command) 
 	return cmds
 }
 
+// prompter is the part of liner.State that cliLocal uses.
+type prompter interface {
+	Prompt(string) (string, error)
+	AppendHistory(string)
+	SetCtrlCAborts(bool)
+	SetTabCompletionStyle(liner.TabStyle)
+	SetCompleter(liner.Completer)
+}
+
 // local command line interface, wrapping readline
-func cliLocal(input *liner.State) {
+func cliLocal(input prompter) {
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
 	input.SetCompleter(cliCompleter)
@@ -506,6 +515,22 @@ func cliLocal(input *liner.State) {
 	}
 }
 
+// downloadPath picks the destination of the download of u once, the way
+// iomHelper maps a path under f_iomBase, so the cache lookup and the download
+// agree.
+func downloadPath(u *url.URL) string {
+	rel := filepath.Clean(u.Path)
+	if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
+		if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
+			rel = r
+		}
+	}
+
+	// rel is cleaned from a rooted path, so ".." cannot climb out of
+	// f_iomBase here.
+	return filepath.Join(*f_iomBase, rel)
+}
+
 // cliPreprocess performs expansion on a single string and returns the update
 // string or an error.
 func cliPreprocess(v string) (string, error) {
@@ -526,18 +551,7 @@ func cliPreprocess(v string) (string, error) {
 		case "http", "https":
 			log.Debug("http/s preprocessor")
 
-			// Pick the destination once, the way iomHelper maps a path under
-			// f_iomBase, so the cache lookup and the download agree.
-			rel := filepath.Clean(u.Path)
-			if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
-				if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
-					rel = r
-				}
-			}
-
-			// rel is cleaned from a rooted path, so ".." cannot climb out of
-			// f_iomBase here.
-			dst := filepath.Join(*f_iomBase, rel)
+			dst := downloadPath(u)
 
 			// Check if we've already downloaded the file. On a single node,
 			// iomHelper succeeds whether or not the file exists.
