@@ -13,6 +13,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -129,8 +131,8 @@ const mapTemplate = `{
 		if c.StringArgs["key"] == "" {
 			var b bytes.Buffer
 
-			for k, v := range ns.vmConfig.{{ .Field }} {
-				fmt.Fprintf(&b, "%v -> %v\n", k, v)
+			for _, k := range slices.Sorted(maps.Keys(ns.vmConfig.{{ .Field }})) {
+				fmt.Fprintf(&b, "%v -> %v\n", k, ns.vmConfig.{{ .Field }}[k])
 			}
 
 			r.Response = b.String()

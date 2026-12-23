@@ -446,10 +446,8 @@ func TestVMConfigSaveRestore(t *testing.T) {
 		t.Errorf("unknown config: error %q, want %q", got, want)
 	}
 
-	names := strings.Fields(runCmdOK(t, ns, "vm config restore")[0].Response)
-	slices.Sort(names)
-	if !slices.Equal(names, []string{"a", "b"}) {
-		t.Errorf("list of the configs = %q, want a and b", names)
+	if got := runCmdOK(t, ns, "vm config restore")[0].Response; got != "a\nb\n" {
+		t.Errorf("list of the configs = %q, want a and b", got)
 	}
 	check("active config after the list and the unknown name", active, ns.vmConfig)
 }

@@ -353,10 +353,8 @@ func TestVMConfigMapFields(t *testing.T) {
 				}
 			}
 
-			lines := strings.Split(strings.TrimSpace(show("")), "\n")
-			slices.Sort(lines)
-			if want := []string{"/k1 -> /v3", "/k2 -> " + tc.relative}; !slices.Equal(lines, want) {
-				t.Errorf("all = %q, want %q", lines, want)
+			if got, want := show(""), "/k1 -> /v3\n/k2 -> "+tc.relative+"\n"; got != want {
+				t.Errorf("all = %q, want %q", got, want)
 			}
 
 			runCmdOK(t, ns, "clear vm config "+tc.field)
@@ -384,6 +382,28 @@ func TestVMConfigMapFields(t *testing.T) {
 		runCmdOK(t, ns, tc.cmd)
 		if d := cmp.Diff(tc.want, ns.vmConfig.Tags, cmpopts.EquateEmpty()); d != "" {
 			t.Errorf("tags after %q (-want +got):\n%s", tc.cmd, d)
+		}
+	}
+}
+
+// Bug: the saved configs, the tags, and the volumes were in random order.
+func TestVMConfigListsSorted(t *testing.T) {
+	ns := vmcTNamespace(t)
+	names := strings.Split("abcdefgh", "")
+	for _, k := range slices.Backward(names) {
+		runCmdOK(t, ns, "vm config save "+k)
+		runCmdOK(t, ns, "vm config tags "+k+" 1")
+		runCmdOK(t, ns, "vm config volume "+k+" /1")
+	}
+
+	for cmd, end := range map[string]string{
+		"vm config restore": "\n",
+		"vm config tags":    " -> 1\n",
+		"vm config volume":  " -> /1\n",
+	} {
+		want := strings.Join(names, end) + end
+		if got := runCmdOK(t, ns, cmd)[0].Response; got != want {
+			t.Errorf("%v = %q, want %q", cmd, got, want)
 		}
 	}
 }

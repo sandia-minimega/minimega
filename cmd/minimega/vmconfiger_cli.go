@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -445,8 +447,8 @@ Default: empty map
 			if c.StringArgs["key"] == "" {
 				var b bytes.Buffer
 
-				for k, v := range ns.vmConfig.VolumePaths {
-					fmt.Fprintf(&b, "%v -> %v\n", k, v)
+				for _, k := range slices.Sorted(maps.Keys(ns.vmConfig.VolumePaths)) {
+					fmt.Fprintf(&b, "%v -> %v\n", k, ns.vmConfig.VolumePaths[k])
 				}
 
 				r.Response = b.String()
@@ -1241,8 +1243,8 @@ Default: empty map
 			if c.StringArgs["key"] == "" {
 				var b bytes.Buffer
 
-				for k, v := range ns.vmConfig.Tags {
-					fmt.Fprintf(&b, "%v -> %v\n", k, v)
+				for _, k := range slices.Sorted(maps.Keys(ns.vmConfig.Tags)) {
+					fmt.Fprintf(&b, "%v -> %v\n", k, ns.vmConfig.Tags[k])
 				}
 
 				r.Response = b.String()

@@ -7,6 +7,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -321,7 +323,7 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 
 		// List the save configs
-		for k := range ns.savedVMConfig {
+		for _, k := range slices.Sorted(maps.Keys(ns.savedVMConfig)) {
 			resp.Response += fmt.Sprintln(k)
 		}
 
