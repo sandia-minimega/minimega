@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -68,10 +69,19 @@ func (ns *Namespace) enableAffinity() error {
 	return err
 }
 
-// addAffinity adds affinity to a single VM.
+// addAffinity adds affinity to a single VM. A VM that has a CPU keeps it.
 func (ns *Namespace) addAffinity(vm VM) error {
 	ns.affinityMu.Lock()
 	defer ns.affinityMu.Unlock()
+
+	pid := vm.GetPID()
+
+	// a VM whose start was refused stays in BUILDING, and its next start comes here
+	for cpu, pids := range ns.affinityCPUSets {
+		if slices.Contains(pids, pid) {
+			return setAffinity(cpu, pid)
+		}
+	}
 
 	// find cpu with the fewest number of entries
 	var cpu string
@@ -89,11 +99,11 @@ func (ns *Namespace) addAffinity(vm VM) error {
 		return errors.New("could not find a valid CPU set!")
 	}
 
-	if err := setAffinity(cpu, vm.GetPID()); err != nil {
+	if err := setAffinity(cpu, pid); err != nil {
 		return err
 	}
 
-	ns.affinityCPUSets[cpu] = append(ns.affinityCPUSets[cpu], vm.GetPID())
+	ns.affinityCPUSets[cpu] = append(ns.affinityCPUSets[cpu], pid)
 	return nil
 }
 

@@ -146,6 +146,9 @@ func TestKVMAddNIC(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Errorf("error %v, want %q", err, tt.wantErr)
 				}
+				if s := vm.GetState(); s != VM_RUNNING {
+					t.Errorf("state %v, want %v", s, VM_RUNNING)
+				}
 				if len(vm.Networks) != 0 {
 					t.Errorf("NICs %+v, want none", vm.Networks)
 				}

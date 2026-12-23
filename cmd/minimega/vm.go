@@ -372,7 +372,7 @@ func (vm *BaseVM) newBond(bond *BondConfig) error {
 	vm.Bonds = append(vm.Bonds, *bond)
 
 	if err := vm.writeBonds(); err != nil {
-		return vm.setErrorf("unable to write bonds: %v", err)
+		return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 	}
 
 	return nil
@@ -512,7 +512,7 @@ func (vm *BaseVM) ClearBond(name string) error {
 		vm.Bonds = append(vm.Bonds[:i], vm.Bonds[i+1:]...)
 
 		if err := vm.writeBonds(); err != nil {
-			return vm.setErrorf("unable to write bonds: %v", err)
+			return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 		}
 
 		if len(errs) > 0 {
@@ -889,7 +889,7 @@ func (vm *BaseVM) leaveBonds(pos int) error {
 	vm.Bonds = bonds
 
 	if err := vm.writeBonds(); err != nil {
-		return vm.setErrorf("unable to write bonds: %v", err)
+		return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 	}
 
 	return nil
@@ -1049,14 +1049,24 @@ func (vm *BaseVM) setState(s VMState) {
 
 // setErrorf logs the error, updates the vm state, and records the error in the
 // vm's tags. Assumes that the caller has locked the vm. Returns the final
-// error.
+// error. Call it only when the VM has no process, or when the caller holds the
+// lock until the process ends: a VM in ERROR cannot be killed, and vm start
+// launches it again.
 func (vm *BaseVM) setErrorf(format string, arg ...interface{}) error {
+	err := vm.setRecoverableErrorf(format, arg...)
+	vm.setState(VM_ERROR)
+
+	return err
+}
+
+// setRecoverableErrorf logs the error and records it in the tags. The state
+// stays, so that vm kill still works. Assumes that the caller has locked the vm.
+func (vm *BaseVM) setRecoverableErrorf(format string, arg ...interface{}) error {
 	// create the error
 	err := fmt.Errorf(format, arg...)
 
 	log.Error("vm %v: %v", vm.ID, err)
 	vm.Tags["error"] = err.Error()
-	vm.setState(VM_ERROR)
 
 	return err
 }

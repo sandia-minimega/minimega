@@ -556,7 +556,7 @@ func TestKVMStop(t *testing.T) {
 	}
 
 	vm.State = VM_RUNNING
-	if err := vm.Stop(); err == nil || err.Error() != "unstoppable: 3: could not stop VM: no luck" || vm.State != VM_ERROR {
+	if err := vm.Stop(); err == nil || err.Error() != "unstoppable: 3: could not stop VM: no luck" || vm.State != VM_RUNNING {
 		t.Errorf("QEMU refuses the stop: error %v, state %v", err, vm.State)
 	}
 
@@ -566,7 +566,7 @@ func TestKVMStop(t *testing.T) {
 	}
 
 	refuse = true
-	if err := vm.Start(); err == nil || !strings.HasPrefix(err.Error(), "unable to start: ") || vm.State != VM_ERROR {
+	if err := vm.Start(); err == nil || !strings.HasPrefix(err.Error(), "unable to start: ") || vm.State != VM_PAUSED {
 		t.Errorf("QEMU refuses the start: error %v, state %v", err, vm.State)
 	}
 }

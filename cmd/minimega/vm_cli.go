@@ -230,6 +230,10 @@ have either quit or encountered an error. This will remove VMs with a state of
 "quit" or "error" from vm info. Names of VMs that have been flushed may be
 reused.
 
+A VM in the "quit" or "error" state has no running process. When a command fails
+on a running VM, the command returns an error and the state of the VM does not
+change. The exception is "vm save", which can leave the VM paused.
+
 Note running without arguments results in the same behavior as using the "all"
 target. See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{

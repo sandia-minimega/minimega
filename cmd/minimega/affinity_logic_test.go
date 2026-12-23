@@ -118,6 +118,37 @@ func TestAddAffinityBalances(t *testing.T) {
 	}
 }
 
+// Bug: each retry of a refused start pinned the VM again, so the VM could change
+// its CPU and counted more than one time.
+func TestStartRetryKeepsAffinity(t *testing.T) {
+	args := filepath.Join(t.TempDir(), "args")
+
+	ns := nsTNew(t, "retry")
+	nsTTaskset(t, `echo "$@" >> `+args)
+	vm, _ := nsTKVM(t, ns, 1, "x", VM_BUILDING, nsTBlockHandler(1, "cont"))
+	vm.Pid = 1001
+	ns.affinityEnabled = true
+	ns.affinityCPUSets = map[string][]int{"0": {}, "1": {}}
+
+	for range 3 {
+		wantErr(t, ns.Start("x"), "unable to start")
+		if got := vm.GetState(); got != VM_BUILDING {
+			t.Fatalf("state = %v, want %v", got, VM_BUILDING)
+		}
+	}
+
+	if got := slices.Concat(ns.affinityCPUSets["0"], ns.affinityCPUSets["1"]); !slices.Equal(got, []int{1001}) {
+		t.Errorf("PIDs of the CPUs = %v, want 1001 one time", ns.affinityCPUSets)
+	}
+	b, err := os.ReadFile(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := slices.Compact(strings.Split(strings.TrimSpace(string(b)), "\n")); len(got) != 1 {
+		t.Errorf("the retries pinned the VM to other CPUs: %q", got)
+	}
+}
+
 // The reset used a mask of 64 CPUs, so on a larger host a VM stayed on the
 // first 64.
 func TestClearAffinityArgs(t *testing.T) {

@@ -123,18 +123,6 @@ func (vm *AndroidVM) Launch() error {
 	return vm.launch()
 }
 
-// setRecoverableErrorf records an Android runtime error without changing the VM
-// state. This is used for errors where the emulator process may still be alive,
-// so the VM should remain in a killable state.
-func (vm *AndroidVM) setRecoverableErrorf(format string, args ...interface{}) error {
-	err := fmt.Errorf(format, args...)
-
-	log.Error("android vm %v: %v", vm.ID, err)
-	vm.Tags["error"] = err.Error()
-
-	return err
-}
-
 func (vm *AndroidVM) Recover(id string, pid int) error {
 	// Full Android recovery is intentionally deferred.
 	vm.ID, _ = strconv.Atoi(id)

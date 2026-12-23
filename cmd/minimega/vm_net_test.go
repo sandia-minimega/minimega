@@ -202,7 +202,7 @@ func TestBondErrorsOnBridge(t *testing.T) {
 	blockBondsFile(t, vm.instancePath)
 	for _, cmd := range []string{add, "clear vm net bond vm0"} {
 		vm.Tags, vm.State = map[string]string{}, VM_RUNNING
-		if got := runCmdErr(t, ns, cmd); !strings.Contains(got, "unable to write bonds") || vm.State != VM_ERROR {
+		if got := runCmdErr(t, ns, cmd); !strings.Contains(got, "unable to write bonds") || vm.State != VM_RUNNING {
 			t.Errorf("%q: error %q and state %v", cmd, got, vm.State)
 		}
 	}

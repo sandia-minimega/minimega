@@ -303,9 +303,14 @@ func TestAddNICBadBridgeLeavesNoNIC(t *testing.T) {
 		return ret("")
 	})
 
+	vm.State = VM_RUNNING
 	err := vm.AddNIC(NetConfig{Bridge: "no-such-bridge", VLAN: 100, MAC: "00:11:22:33:44:55"})
 	if err == nil {
 		t.Fatal("AddNIC on an unusable bridge succeeded")
+	}
+	// Bug: the state was ERROR, but QEMU still ran.
+	if vm.State != VM_RUNNING || vm.Tags["error"] != err.Error() {
+		t.Errorf("state %v with the tag %q, want %v with the error", vm.State, vm.Tags["error"], VM_RUNNING)
 	}
 	if len(vm.Networks) != 0 {
 		t.Errorf("failed AddNIC left %d NIC(s) recorded: %+v", len(vm.Networks), vm.Networks)

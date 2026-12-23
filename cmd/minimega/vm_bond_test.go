@@ -253,8 +253,9 @@ func TestLeaveBondsWriteError(t *testing.T) {
 	if err := vm.leaveBonds(0); err == nil || !strings.Contains(err.Error(), "unable to write bonds") {
 		t.Errorf("got error %v, want one about the write of the bonds", err)
 	}
-	if vm.State != VM_ERROR {
-		t.Errorf("state: got %v, want %v", vm.State, VM_ERROR)
+	// Bug: the state was ERROR, but the VM still ran.
+	if vm.State != VM_RUNNING {
+		t.Errorf("state: got %v, want %v", vm.State, VM_RUNNING)
 	}
 }
 
@@ -280,6 +281,9 @@ func TestNetChangeSavedAfterWriteError(t *testing.T) {
 
 			if err := runCmdErr(t, ns, cmd); !strings.Contains(err, "unable to write bonds") {
 				t.Errorf("got error %q, want one about the write of the bonds", err)
+			}
+			if vm.State != VM_QUIT {
+				t.Errorf("state: got %v, want %v", vm.State, VM_QUIT)
 			}
 
 			config, saved := savedBonds(t, dir)

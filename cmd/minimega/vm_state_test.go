@@ -6,7 +6,11 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -72,5 +76,115 @@ func TestKVMLaunchBaremetalNoQMP(t *testing.T) {
 	}
 	if got, err := os.ReadFile(vm.path("qemu.log")); err != nil || string(got) != "no such machine\n" {
 		t.Errorf("log of QEMU: %q, %v, want its error", got, err)
+	}
+}
+
+// Bug: a start that the new process of a VM refused gave the state ERROR (Android
+// kept QUIT). Then vm kill did not work, and the next start made a second process.
+func TestStartRefusedAfterRelaunch(t *testing.T) {
+	type handler = func(map[string]interface{}) interface{}
+
+	for _, tc := range []struct {
+		name string
+		vm   func(*testing.T, handler) VM
+	}{
+		{"kvm", func(t *testing.T, h handler) VM {
+			vm := kvmTNew(t, "exec sleep 60", nil)
+			kvmTServeQMP(t, vm.path("qmp"), h)
+			return vm
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var refuse atomic.Bool
+			vm := tc.vm(t, func(cmd map[string]interface{}) interface{} {
+				if cmd["execute"] == "cont" && refuse.Load() {
+					return map[string]interface{}{"error": map[string]interface{}{"desc": "not now"}}
+				}
+				return ret(map[string]interface{}{})
+			})
+			ns := GetOrCreateNamespace(vm.GetNamespace())
+			ns.VMs.m[vm.GetID()] = vm
+
+			var pids []int // each process of the VM
+			t.Cleanup(func() {
+				for _, pid := range pids {
+					syscall.Kill(pid, syscall.SIGKILL)
+				}
+				recTStopped(t, ").waitForExit")
+			})
+			start := func() error {
+				err := vm.Start()
+				if pid := vm.GetPID(); !slices.Contains(pids, pid) {
+					pids = append(pids, pid)
+				}
+				return err
+			}
+			// refused starts the VM, and returns the PID of the process that refuses
+			refused := func(when string) int {
+				t.Helper()
+				if err := start(); err == nil || !strings.Contains(err.Error(), "not now") || vm.Tag("error") != err.Error() {
+					t.Errorf("%v: error %v with the tag %q, want the refusal of the process", when, err, vm.Tag("error"))
+				}
+				if got := vm.GetState(); got != VM_PAUSED {
+					t.Errorf("%v: state %v, want %v", when, got, VM_PAUSED)
+				}
+				if got, err := os.ReadFile(filepath.Join(vm.GetInstancePath(), "state")); err != nil || string(got) != "PAUSED" {
+					t.Errorf("%v: state file %q, %v, want PAUSED", when, got, err)
+				}
+				if err := syscall.Kill(vm.GetPID(), 0); err != nil {
+					t.Errorf("%v: signal to the process: %v", when, err)
+				}
+				return vm.GetPID()
+			}
+			kill := func() {
+				t.Helper()
+				polltest.Within(t, "the kill", func() {
+					if err := vm.Kill(); err != nil {
+						t.Error(err)
+					}
+				})
+				if got := vm.GetState(); got != VM_QUIT {
+					t.Fatalf("state after the kill: %v, want %v", got, VM_QUIT)
+				}
+				if err := syscall.Kill(vm.GetPID(), 0); err != syscall.ESRCH {
+					t.Errorf("signal to the killed process: %v, want no process", err)
+				}
+			}
+
+			if err := vm.Launch(); err != nil {
+				t.Fatal(err)
+			}
+			if err := start(); err != nil {
+				t.Fatal(err)
+			}
+			kill()
+
+			refuse.Store(true)
+			second := refused("start after the kill")
+			if pid := refused("one more start"); pid != second {
+				t.Errorf("PID after one more start: %v, want the PID %v of the process that runs", pid, second)
+			}
+			runCmdOK(t, ns, "vm flush")
+			if ns.VMs.m[vm.GetID()] == nil {
+				t.Error("vm flush removed a VM that has a process")
+			}
+			kill()
+
+			// the process can also end with no vm kill
+			third := refused("start after the second kill")
+			if err := syscall.Kill(third, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			polltest.Until(t, "state QUIT", func() bool { return vm.GetState() == VM_QUIT })
+
+			refuse.Store(false)
+			if err := start(); err != nil {
+				t.Fatal(err)
+			}
+			if pid := vm.GetPID(); pid == third || vm.GetState() != VM_RUNNING {
+				t.Errorf("last start: state %v with the PID %v, want %v with a new PID", vm.GetState(), pid, VM_RUNNING)
+			}
+			kill()
+		})
 	}
 }

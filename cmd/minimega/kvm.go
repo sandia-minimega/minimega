@@ -507,11 +507,14 @@ func (vm *KvmVM) Start() (err error) {
 		if err := vm.launch(); err != nil {
 			return err
 		}
+
+		// the process runs now, so vm kill must work when the start below fails
+		vm.setState(VM_PAUSED)
 	}
 
 	log.Info("starting VM: %v", vm.ID)
 	if err := vm.q.Start(); err != nil {
-		return vm.setErrorf("unable to start: %v", err)
+		return vm.setRecoverableErrorf("unable to start: %v", err)
 	}
 
 	vm.setState(VM_RUNNING)
@@ -533,7 +536,7 @@ func (vm *KvmVM) Stop() error {
 
 	log.Info("stopping VM: %v", vm.ID)
 	if err := vm.q.Stop(); err != nil {
-		return vm.setErrorf("unstoppable: %v: %v", vm.ID, err)
+		return vm.setRecoverableErrorf("unstoppable: %v: %v", vm.ID, err)
 	}
 
 	vm.setState(VM_PAUSED)
@@ -881,7 +884,7 @@ func (vm *KvmVM) connectVNC() error {
 func (vm *KvmVM) createTapName(bridge string) (string, error) {
 	br, err := getBridge(bridge)
 	if err != nil {
-		return "", vm.setErrorf("unable to get bridge %v: %v", bridge, err)
+		return "", vm.setRecoverableErrorf("unable to get bridge %v: %v", bridge, err)
 	}
 	return br.CreateTapName(), nil
 }
@@ -890,7 +893,7 @@ func (vm *KvmVM) createTapName(bridge string) (string, error) {
 func (vm *KvmVM) addTap(name, bridge, mac string, vlan int, qinq bool) (string, error) {
 	br, err := getBridge(bridge)
 	if err != nil {
-		return name, vm.setErrorf("unable to get bridge %v: %v", bridge, err)
+		return name, fmt.Errorf("unable to get bridge %v: %v", bridge, err)
 	}
 
 	tap, err := br.CreateTap(name, mac, vlan)
@@ -1238,7 +1241,7 @@ func (vm *KvmVM) AddNIC(nic NetConfig) error {
 	nic.Tap = tap
 
 	if _, err := vm.addTap(nic.Tap, nic.Bridge, nic.MAC, nic.VLAN, nic.QinQ); err != nil {
-		return vm.setErrorf("Unable to add tap %v: %v", nic.Tap, err)
+		return vm.setRecoverableErrorf("Unable to add tap %v: %v", nic.Tap, err)
 	}
 
 	// Record the NIC only once it is fully added. rollback undoes the tap and
@@ -1258,7 +1261,7 @@ func (vm *KvmVM) AddNIC(nic NetConfig) error {
 
 	if err := vm.writeTaps(); err != nil {
 		rollback()
-		return vm.setErrorf("unable to write taps: %v", err)
+		return vm.setRecoverableErrorf("unable to write taps: %v", err)
 	}
 
 	if err := vm.qmpAddNIC(nic); err != nil {

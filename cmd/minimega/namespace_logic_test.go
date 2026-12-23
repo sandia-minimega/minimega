@@ -1699,7 +1699,7 @@ func TestStart(t *testing.T) {
 		{"error, all", VM_ERROR, Wildcard, "", nil, 0, VM_ERROR, ""},
 		{"affinity", VM_BUILDING, "x", "exit 0", nil, 1, VM_RUNNING, ""},
 		{"affinity fails", VM_BUILDING, "x", "echo bad mask; exit 1", nil, 0, VM_BUILDING, "bad mask"},
-		{"cont fails", VM_PAUSED, "x", "", []string{"cont"}, 1, VM_ERROR, "unable to start"},
+		{"cont fails", VM_PAUSED, "x", "", []string{"cont"}, 1, VM_PAUSED, "unable to start"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns := nsTNew(t, "start")
