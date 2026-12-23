@@ -322,8 +322,6 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 					return fmt.Errorf("invalid network %q: %w", spec, err)
 				}
 
-				nic.Raw = spec
-
 				if nic.Alias == "" && nic.Bridge == DefaultBridge {
 					// NetConfig.String writes no VLAN and no bridge for a disconnected interface
 					nic.VLAN, nic.Bridge = DisconnectedVLAN, ""

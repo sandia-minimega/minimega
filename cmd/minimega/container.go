@@ -1276,9 +1276,6 @@ func (vm *ContainerVM) launchNetwork() (int, error) {
 	for i := range vm.Networks {
 		nic := &vm.Networks[i]
 
-		// squash driver, not used by containers
-		nic.Driver = ""
-
 		br, err := getBridge(nic.Bridge)
 		if err != nil {
 			return i, fmt.Errorf("get bridge: %v", err)

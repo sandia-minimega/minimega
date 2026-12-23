@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -389,6 +390,13 @@ func readSavedConfig(ns *Namespace, id string) (VMConfig, error) {
 	defer f.Close()
 
 	if err := cfg.ReadConfig(f, ns.Name); err != nil {
+		return cfg, fmt.Errorf("unable to read config: %w", err)
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return cfg, fmt.Errorf("unable to read config: %w", err)
+	}
+	if err := cfg.Networks.readGeneratedMACs(f); err != nil {
 		return cfg, fmt.Errorf("unable to read config: %w", err)
 	}
 

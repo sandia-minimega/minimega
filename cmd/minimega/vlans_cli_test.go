@@ -745,7 +745,7 @@ func TestVMConfigCloneLooksUpVLANs(t *testing.T) {
 	vm.(*KvmVM).Name = "vm1"
 	vm.(*KvmVM).Memory = 4096
 	vm.(*KvmVM).KVMConfig = NewVMConfig().KVMConfig
-	vm.(*KvmVM).Networks = NetConfigs{{VLAN: 100, Raw: "100"}}
+	vm.(*KvmVM).Networks = NetConfigs{{VLAN: 100, Alias: "100"}}
 
 	ns := &Namespace{
 		Name:     "test",

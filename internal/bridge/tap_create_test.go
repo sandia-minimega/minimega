@@ -188,6 +188,45 @@ func TestCreateTapSkipsDevice(t *testing.T) {
 	}
 }
 
+// The tap of a disconnected interface is a device that is on no bridge. A create
+// that fails leaves no device.
+func TestCreateTapNoBridge(t *testing.T) {
+	testenv.NetNS(t)
+	requireNetAdmin(t)
+	useFakeCommands(t)
+	cleanupLinks(t, "mega_tap42")
+
+	b := newTestBridge(ovsReaper{})
+	bs := bridgesWith(b)
+	up := upInterface
+
+	bs.tapChan = takenTapChan()
+	fail := errors.New("no such device")
+	upInterface = func(string, bool) error { return fail }
+	if got, err := bs.CreateTap(); !errors.Is(err, fail) || got != "" || linkExists(t, "mega_tap42") {
+		t.Errorf("CreateTap() = %q, %v, want %v and no device", got, err, fail)
+	}
+
+	upInterface = up
+	bs.tapChan = takenTapChan()
+	got, err := bs.CreateTap()
+	if err != nil || got != "mega_tap42" || !linkExists(t, got) {
+		t.Fatalf("CreateTap() = %q, %v, want the device mega_tap42", got, err)
+	}
+	if tap, err := bs.FindTap(got); err == nil {
+		t.Errorf("the tap is on the bridge %v", tap.Bridge)
+	}
+	if err := b.AddTap(got, "", 5, false); err != nil {
+		t.Errorf("AddTap(%v) = %v", got, err)
+	}
+
+	bs.tapChan = make(chan string, 1)
+	bs.tapChan <- "this_name_is_too_long"
+	if got, err := bs.CreateTap(); err == nil || got != "" {
+		t.Errorf("CreateTap() = %q, %v, want an error", got, err)
+	}
+}
+
 // RemoveTap of a destroyed tap forgot the tap, so nothing deleted its device.
 func TestRemoveTapAfterDestroy(t *testing.T) {
 	useFakeCommands(t)

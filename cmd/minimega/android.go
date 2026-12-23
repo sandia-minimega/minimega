@@ -769,6 +769,11 @@ func (vm *AndroidVM) createTapName(bridge string) (string, error) {
 }
 
 func (vm *AndroidVM) addTap(name, bridge, mac string, vlan int, qinq bool) (string, error) {
+	if vlan == DisconnectedVLAN {
+		// "vm net connect" puts the tap on a bridge
+		return bridges.CreateTap()
+	}
+
 	br, err := getBridge(bridge)
 	if err != nil {
 		return name, fmt.Errorf("unable to get bridge %v: %v", bridge, err)
@@ -852,7 +857,7 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 			return err
 		}
 
-		nic.MAC = mac
+		nic.MAC, nic.GeneratedMAC = mac, true
 	}
 
 	// Android Emulator's backend QEMU does not support minimega's default

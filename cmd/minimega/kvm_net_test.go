@@ -169,8 +169,8 @@ func TestKVMAddNIC(t *testing.T) {
 				t.Fatalf("NICs %+v, want one", vm.Networks)
 			}
 			nic := vm.Networks[0]
-			if _, err := net.ParseMAC(nic.MAC); err != nil {
-				t.Error(err)
+			if _, err := net.ParseMAC(nic.MAC); err != nil || !nic.GeneratedMAC {
+				t.Errorf("MAC %q, generated %v, error %v, want a generated MAC", nic.MAC, nic.GeneratedMAC, err)
 			}
 			want := []string{
 				"netdev_add type=tap,id=" + nic.Tap + ",ifname=" + nic.Tap + ",script=no,downscript=no",

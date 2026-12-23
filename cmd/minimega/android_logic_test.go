@@ -742,7 +742,7 @@ func TestAndroidAddNIC(t *testing.T) {
 			}
 
 			want := tc.nic
-			want.Tap, want.MAC, want.Driver = tap, mac, DefaultAndroidNetDriver
+			want.Tap, want.MAC, want.GeneratedMAC, want.Driver = tap, mac, true, DefaultAndroidNetDriver
 			if diff := cmp.Diff(NetConfigs{want}, vm.Networks); diff != "" {
 				t.Errorf("networks (-want +got):\n%s", diff)
 			}

@@ -58,7 +58,7 @@ func TestCloneBondRecord(t *testing.T) {
 		{"name like a generated one", BondConfig{Name: "mega_bond_wan", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}, "0,1,active-backup,mega_bond_wan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			vm := vmTKVM(t, 1, "vm0", NetConfig{Raw: "100"}, NetConfig{Raw: "100"})
+			vm := vmTKVM(t, 1, "vm0", NetConfig{Alias: "100", VLAN: 100}, NetConfig{Alias: "100", VLAN: 100})
 			vm.Bonds = BondConfigs{tc.bond.Copy()}
 			ns := vmcTNamespace(t, vm)
 
@@ -76,7 +76,7 @@ func TestCloneBondRecord(t *testing.T) {
 			}
 
 			// a failed clone must not leave a bond that a launch does not create
-			vm.Networks[0].Raw = "a,b,c,d,e,f"
+			vm.Networks[0].Alias = ""
 			runCmdErr(t, ns, "vm config clone vm0")
 			if ns.vmConfig.Bonds[0].Created {
 				t.Error("the bond of a failed clone counts as created")
@@ -166,7 +166,7 @@ func TestSavedDisconnectedNetwork(t *testing.T) {
 			if err := got.ReadConfig(strings.NewReader(string(written)), "vmc-test"); err != nil {
 				t.Fatalf("%v\nread from:\n%s", err, written)
 			}
-			if d := cmp.Diff(want, got.Networks, vmcTIgnoreRaw); d != "" {
+			if d := cmp.Diff(want, got.Networks); d != "" {
 				t.Errorf("networks (-want +got):\n%s", d)
 			}
 		})

@@ -229,6 +229,7 @@ func NewBaseVM(name, namespace string, config VMConfig) (*BaseVM, error) {
 			}
 
 			vm.Networks[i].MAC = mac
+			vm.Networks[i].GeneratedMAC = true
 		}
 	}
 
@@ -846,8 +847,6 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 	nic.VLAN = vlan
 	nic.Bridge = bridge
 
-	// TODO: what to do with nic.Raw?
-
 	return bondErr
 }
 
@@ -935,8 +934,6 @@ func (vm *BaseVM) networkDisconnect(pos int) error {
 	nic.Alias = ""
 	nic.Bridge = ""
 	nic.VLAN = DisconnectedVLAN
-
-	// TODO: what to do with nic.Raw?
 
 	return vm.leaveBonds(pos)
 }
@@ -1208,6 +1205,9 @@ func writeVMConfig(vm VM) error {
 	// the buffer keeps the first write error, which WriteConfig ignores
 	w := bufio.NewWriter(f)
 	if err := vm.WriteConfig(w); err != nil {
+		return err
+	}
+	if err := NetConfigs(vm.GetNetworks()).writeGeneratedMACs(w); err != nil {
 		return err
 	}
 

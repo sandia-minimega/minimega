@@ -1034,7 +1034,8 @@ func (n *Namespace) processVMDisks(vals []string) error {
 }
 
 // processVMNets parses a list of netspecs using processVMNet and updates the
-// active vmConfig.
+// active vmConfig. As in ReadFieldConfig, a MAC with no VLAN on the default bridge
+// is a disconnected interface.
 //
 // LOCK: The caller should call vlanUseLock.Use and end the use after it stores
 // the NetConfigs.
@@ -1058,13 +1059,18 @@ func (n *Namespace) parseVMNets(vals []string) ([]NetConfig, error) {
 			return nil, err
 		}
 
+		if nic.Alias == "" && nic.Bridge == DefaultBridge && nic.MAC != "" {
+			nic.VLAN, nic.Bridge = DisconnectedVLAN, ""
+			res = append(res, *nic)
+			continue
+		}
+
 		vlan, err := lookupVLAN(n.Name, nic.Alias)
 		if err != nil {
 			return nil, err
 		}
 
 		nic.VLAN = vlan
-		nic.Raw = spec
 		res = append(res, *nic)
 	}
 
@@ -1102,6 +1108,33 @@ func (n *Namespace) processVMNets(vals []string) error {
 	}
 
 	n.setVMNetworks(nics)
+	return nil
+}
+
+// cloneVMNets sets the networks of the active vmConfig to a copy of the networks
+// of a VM. The VM can stop using its VLANs, so it looks up each VLAN again.
+func (n *Namespace) cloneVMNets(nics NetConfigs) error {
+	done := vlanUseLock.Use()
+	defer done()
+
+	res := NetConfigs{}
+
+	for _, nic := range nics {
+		nic = nic.config()
+
+		if nic.VLAN != DisconnectedVLAN {
+			vlan, err := lookupVLAN(n.Name, nic.Alias)
+			if err != nil {
+				return err
+			}
+
+			nic.VLAN = vlan
+		}
+
+		res = append(res, nic)
+	}
+
+	n.setVMNetworks(res)
 	return nil
 }
 

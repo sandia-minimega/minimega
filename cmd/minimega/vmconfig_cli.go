@@ -39,10 +39,15 @@ To clone the configuration of an existing VM:
 
 	vm config clone <vm name>
 
-Clone reparses the original network "vm config net". If the cloned VM was
-configured with a static MAC, a VM launched with the config has the same MAC.
-minimega then logs a warning only if both VMs are on the same host and the same
-VLAN. Clone also clears the UUID.
+Clone copies the networks and the bonds of the VM as they are now, so it
+includes the changes of "vm net" and "vm net bond". A MAC address that
+minimega generated is not copied. If the user configured a static MAC, a VM
+launched with the config has the same MAC, and minimega logs a warning only
+if both VMs are on the same host and the same VLAN. A bond keeps a name that
+the user gave it, unless the name is mega_bond and a number, the form of a
+generated name. Change a name that the clone keeps before a launch on the same
+host, because two bonds on one host cannot have the same name, even on different
+bridges. Clone also clears the UUID.
 
 Calling clear vm config will clear all VM configuration options, but will not
 remove saved configurations.
@@ -376,13 +381,8 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		// clear UUID since we can't launch VMs with the same UUID
 		ns.vmConfig.UUID = ""
 
-		// reprocess the network configs from their original input
-		nets := []string{}
-		for _, nic := range ns.vmConfig.Networks {
-			nets = append(nets, nic.Raw)
-		}
-
-		// The VM can stop using its VLANs, so look up the VLANs again before use
+		// cloneVMNets sets the networks after it looks up their VLANs
+		nets := ns.vmConfig.Networks
 		ns.vmConfig.Networks = NetConfigs{}
 
 		for i, bond := range ns.vmConfig.Bonds {
@@ -391,7 +391,7 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 		ns.configLock.Unlock()
 
-		return ns.processVMNets(nets)
+		return ns.cloneVMNets(nets)
 	}
 
 	// Print the config

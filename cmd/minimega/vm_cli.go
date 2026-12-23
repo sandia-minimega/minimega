@@ -1151,6 +1151,13 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			return err
 		}
 
+		// AddNIC needs a bridge for the tap
+		for _, n := range nics {
+			if n.VLAN == DisconnectedVLAN {
+				return errEmptyVLAN
+			}
+		}
+
 		// this will do the work of adding the interface to the vm
 		fn = func(vm VM, _ bool) (bool, error) {
 			type nicAdder interface {

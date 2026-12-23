@@ -96,9 +96,9 @@ type NetConfig struct {
 
 	RxRate, TxRate float64 // Most recent bandwidth measurements for Tap
 
-	// Raw string that we used when creating this network config will be
-	// reparsed if we ever clone the VM that has this config.
-	Raw string
+	// GeneratedMAC is true if minimega made the MAC. It is exported so that the
+	// VMs in mesh responses keep it.
+	GeneratedMAC bool `json:"-"`
 }
 
 type NetConfigs []NetConfig
@@ -229,6 +229,21 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 	}, nil
 }
 
+// config returns the interface for a VM configuration, without what the launch of
+// the VM set, so that another VM can have the same interface.
+func (old NetConfig) config() NetConfig {
+	cfg := NetConfig{Alias: old.Alias, VLAN: old.VLAN, Bridge: old.Bridge, Driver: old.Driver, QinQ: old.QinQ}
+
+	if !old.GeneratedMAC {
+		cfg.MAC = old.MAC
+	}
+	if cfg.VLAN == DisconnectedVLAN {
+		cfg.Bridge, cfg.Alias = "", ""
+	}
+
+	return cfg
+}
+
 // String representation of NetConfig, should be able to parse back into a
 // NetConfig.
 func (c NetConfig) String() string {
@@ -264,7 +279,12 @@ func (c NetConfigs) String() string {
 	parts := []string{}
 
 	for _, n := range c {
-		parts = append(parts, n.String())
+		s := n.String()
+		if n.VLAN == DisconnectedVLAN {
+			// the text of a disconnected interface starts with an empty VLAN
+			s = "disconnected" + s
+		}
+		parts = append(parts, s)
 	}
 
 	return strings.Join(parts, " ")
@@ -277,6 +297,52 @@ func (c NetConfigs) WriteConfig(w io.Writer) error {
 	}
 
 	return nil
+}
+
+// generatedMACs starts the line of a saved configuration that has the indexes of
+// the interfaces with a generated MAC. It is a comment for each other reader.
+const generatedMACs = "# generated MAC:"
+
+// writeGeneratedMACs writes the line, or nothing if the user gave each MAC.
+func (c NetConfigs) writeGeneratedMACs(w io.Writer) error {
+	line := generatedMACs
+	for i, n := range c {
+		if n.GeneratedMAC {
+			line += " " + strconv.Itoa(i)
+		}
+	}
+
+	if line == generatedMACs {
+		return nil
+	}
+
+	_, err := fmt.Fprintln(w, line)
+	return err
+}
+
+// readGeneratedMACs marks the interfaces that a line of writeGeneratedMACs
+// names. A file of an older version has no such line.
+func (c NetConfigs) readGeneratedMACs(r io.Reader) error {
+	scanner := newConfigScanner(r)
+
+	for scanner.Scan() {
+		indexes, ok := strings.CutPrefix(scanner.Text(), generatedMACs)
+		if !ok {
+			continue
+		}
+
+		for _, s := range strings.Fields(indexes) {
+			i, err := strconv.Atoi(s)
+			if err != nil || i < 0 || i >= len(c) {
+				log.Warn("no interface %v for a generated MAC -- skipping", s)
+				continue
+			}
+
+			c[i].GeneratedMAC = true
+		}
+	}
+
+	return scanner.Err()
 }
 
 // BondConfig contains all the bond-related configs for a bond.

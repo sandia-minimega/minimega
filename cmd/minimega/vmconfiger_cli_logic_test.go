@@ -120,9 +120,8 @@ var vmcTConfigOpts = cmp.Options{
 	cmpopts.IgnoreUnexported(BondConfig{}),
 }
 
-// vmcTIgnoreRaw ignores the text that a network or a bond came from.
+// vmcTIgnoreRaw ignores the text that a bond came from.
 var vmcTIgnoreRaw = cmp.Options{
-	cmpopts.IgnoreFields(NetConfig{}, "Raw"),
 	cmpopts.IgnoreFields(BondConfig{}, "Raw"),
 }
 

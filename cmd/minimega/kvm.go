@@ -910,6 +910,11 @@ func (vm *KvmVM) createTapName(bridge string) (string, error) {
 
 // addTap does the work of adding the specified tap associated with a network
 func (vm *KvmVM) addTap(name, bridge, mac string, vlan int, qinq bool) (string, error) {
+	if vlan == DisconnectedVLAN {
+		// "vm net connect" puts the tap on a bridge
+		return bridges.CreateTap()
+	}
+
 	br, err := getBridge(bridge)
 	if err != nil {
 		return name, fmt.Errorf("unable to get bridge %v: %v", bridge, err)
@@ -1252,7 +1257,7 @@ func (vm *KvmVM) AddNIC(nic NetConfig) error {
 			return err
 		}
 
-		nic.MAC = mac
+		nic.MAC, nic.GeneratedMAC = mac, true
 	}
 	tap, err := vm.createTapName(nic.Bridge)
 	if err != nil {

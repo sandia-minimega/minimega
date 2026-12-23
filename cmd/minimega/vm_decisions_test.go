@@ -5,6 +5,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/gob"
+	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +17,11 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // cfTSnapshots gives vm the folder of its ID, and disks with a snapshot there.
@@ -108,6 +117,324 @@ func TestSaveDisks(t *testing.T) {
 			}
 			if saved := len(rec.executed("migrate")) == 1; saved != (tc.err == "") {
 				t.Errorf("saved the state: %v, want %v", saved, tc.err == "")
+			}
+		})
+	}
+}
+
+// Bug: "vm save" succeeded after a block device reply that it could not read.
+func TestSaveBadBlockReply(t *testing.T) {
+	ns := nsTNew(t, "disks")
+	vm, rec := nsTKVM(t, ns, 1, "vm1", VM_RUNNING, func(map[string]interface{}) interface{} { return ret([]interface{}{"drive0"}) })
+	cfTSnapshots(t, vm, DiskConfig{Path: "/x/a.qcow2"})
+
+	if got, want := runCmdErr(t, ns, "vm save vm1"), "json: cannot unmarshal string"; !strings.Contains(got, want) {
+		t.Errorf("error %q, want %q", got, want)
+	}
+	if n := len(rec.executed("drive-backup")) + len(rec.executed("migrate")); n != 0 {
+		t.Errorf("%v commands that save, want none", n)
+	}
+}
+
+// cfTVLANs makes the VLANs lan1 (101) and lan2 (102) of ns, and lan (103) of the
+// namespace other.
+func cfTVLANs(t *testing.T, ns *Namespace) {
+	t.Helper()
+
+	for alias, vlan := range map[string]int{ns.Name + "//lan1": 101, ns.Name + "//lan2": 102, "other//lan": 103} {
+		if err := vlans.Default.AddAlias("", alias, vlan); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// cfTMACs returns the MAC of each network.
+func cfTMACs(nets NetConfigs) []string {
+	var res []string
+	for _, nic := range nets {
+		res = append(res, nic.MAC)
+	}
+	return res
+}
+
+// Bug: "vm config clone" used the text of the networks from the launch of the VM,
+// so it had the VLAN and the bridge from before "vm net connect".
+func TestCloneCurrentNetworks(t *testing.T) {
+	const mac = "00:00:00:00:00:0a"
+	ns := nsTNew(t, "clone")
+	newVMIDs(t)
+	cfTVLANs(t, ns)
+
+	qemu := filepath.Join(t.TempDir(), "qemu")
+	script := `#!/bin/sh
+printf 'Network devices:\nname "e1000", bus PCI\nname "virtio-net-pci", bus PCI\n'
+`
+	if err := os.WriteFile(qemu, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, ns, "vm config qemu "+qemu)
+	runCmdOK(t, ns, "vm config filesystem /fs")
+	runCmdOK(t, ns, "vm config networks lan1,"+mac+" lan1 br0,lan1,virtio-net-pci,qinq other//lan,"+mac+",virtio-net-pci")
+
+	vm, err := NewContainer("ct0", ns.Name, ns.activeVMConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.State = VM_QUIT // a container that does not run changes only its record
+	vm.lock.Unlock()
+	if err := os.MkdirAll(vm.instancePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ns.VMs.m[vm.ID] = vm
+
+	clone := func(want NetConfigs) {
+		t.Helper()
+		runCmdOK(t, ns, "clear vm config networks")
+		runCmdOK(t, ns, "vm config clone ct0")
+		if d := cmp.Diff(want, ns.vmConfig.Networks); d != "" {
+			t.Errorf("networks of the clone (-want +got):\n%s", d)
+		}
+	}
+
+	want := NetConfigs{
+		{Alias: "lan1", VLAN: 101, Bridge: DefaultBridge, MAC: mac, Driver: DefaultKVMDriver},
+		{Alias: "lan1", VLAN: 101, Bridge: DefaultBridge, Driver: DefaultKVMDriver},
+		{Alias: "lan1", VLAN: 101, Bridge: "br0", Driver: "virtio-net-pci", QinQ: true},
+		{Alias: "other//lan", VLAN: 103, Bridge: DefaultBridge, MAC: mac, Driver: "virtio-net-pci"},
+	}
+	clone(want)
+
+	runCmdOK(t, ns, "vm net connect ct0 0 lan2 br1")
+	want[0].Alias, want[0].VLAN, want[0].Bridge = "lan2", 102, "br1"
+	clone(want)
+
+	runCmdOK(t, ns, "vm net disconnect ct0 1")
+	want[1].Alias, want[1].VLAN, want[1].Bridge = "", DisconnectedVLAN, ""
+	clone(want)
+
+	// the VLAN of an alias can change after the launch
+	runCmdOK(t, ns, "clear vlans lan2")
+	if err := vlans.Default.AddAlias(ns.Name, "lan2", 104); err != nil {
+		t.Fatal(err)
+	}
+	want[0].VLAN = 104
+	clone(want)
+
+	// the commands of the active configuration work with a disconnected interface
+	text := "[br1,lan2," + mac + " disconnected br0,lan1,virtio-net-pci,qinq other//lan," + mac + ",virtio-net-pci]"
+	runCmdOK(t, ns, "vm config save s")
+	for _, tc := range []struct{ cmd, want string }{
+		{"vm config restore s", text},
+		{"clear vm config networks", "[]"},
+		{"vm config restore s", text},
+	} {
+		runCmdOK(t, ns, tc.cmd)
+		if got := runCmdOK(t, ns, "vm config networks")[0].Response; got != tc.want {
+			t.Errorf("%q: networks %q, want %q", tc.cmd, got, tc.want)
+		}
+		if got := runCmdOK(t, ns, "vm config")[0].Response; !strings.Contains(got, tc.want+"\n") {
+			t.Errorf("%q: configuration without the networks %q:\n%s", tc.cmd, tc.want, got)
+		}
+	}
+}
+
+// Bug: the launch of a container cleared the drivers of its interfaces, so the clone
+// had the default driver.
+func TestCloneContainerDriver(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	ns := ctrTNet(t, vm, logs, "mmctr_br", NetConfig{Alias: "lan1", VLAN: 101, Driver: "virtio-net-pci"})
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	defer ctrTKill(t, vm)
+
+	runCmdOK(t, ns, "vm config clone ct0")
+	if got, want := ns.vmConfig.Networks.String(), "mmctr_br,lan1,02:00:00:00:00:01,virtio-net-pci"; got != want {
+		t.Errorf("networks of the clone: %q, want %q", got, want)
+	}
+}
+
+// Bug: the clone of a recovered VM had the MACs that minimega made for the VM, so
+// the two VMs had the same MACs.
+func TestCloneMACAfterRecovery(t *testing.T) {
+	const mac = "00:00:00:00:00:0a"
+
+	for _, tc := range []struct {
+		name, line string
+		bridge     bool   // the interfaces are on a bridge
+		macs       string // of the clone: the interfaces with a MAC
+		warnings   []string
+	}{
+		{"saved line", "# generated MAC: 0 2\n", false, "1", nil},
+		{"on a bridge", "# generated MAC: 0 2\n", true, "1", nil},
+		// each MAC counts as a MAC of the user
+		{"older version", "", false, "012", nil},
+		{"bad indexes", "# generated MAC: 3 9 x -1 2\n", false, "01", []string{"3", "9", "x", "-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			cfTVLANs(t, ns)
+			ring := vmcTLog(t, log.WARN)
+
+			cfg := NewVMConfig()
+			cfg.QemuPath, cfg.Backchannel = "no-such-qemu", false
+			net := NetConfig{VLAN: DisconnectedVLAN, Driver: DefaultKVMDriver}
+			if tc.bridge {
+				recTBridge(t)
+				net = NetConfig{Alias: "lan1", VLAN: 101, Bridge: "lo", Driver: DefaultKVMDriver}
+			}
+			cfg.Networks = NetConfigs{net, net, net}
+			cfg.Networks[1].MAC = mac
+
+			vm, err := NewKVM("vm7", ns.Name, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vm.lock.Unlock()
+			recTVM(t, ns, 7, map[string]string{"name": "vm7", "state": "QUIT", "taps": "cft0\ncft1\ncft2"})
+			vm.instancePath = filepath.Join(*f_base, "7")
+			if err := writeVMConfig(vm); err != nil {
+				t.Fatal(err)
+			}
+
+			const saved = "# generated MAC: 0 2\n"
+			b, err := os.ReadFile(vm.path("config"))
+			if err != nil || strings.Count(string(b), saved) != 1 {
+				t.Errorf("saved configuration %q, error %v, want one line %q", b, err, saved)
+			}
+			if err := os.WriteFile(vm.path("config"), []byte(strings.Replace(string(b), saved, tc.line, 1)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+			recovered := recTKVM(t, ns, 7)
+			macs := cfTMACs(vm.Networks)
+			if d := cmp.Diff(macs, cfTMACs(recovered.Networks)); d != "" {
+				t.Errorf("MACs of the recovered VM (-want +got):\n%s", d)
+			}
+
+			runCmdOK(t, ns, "vm config clone vm7")
+			for i := range macs {
+				if !strings.Contains(tc.macs, strconv.Itoa(i)) {
+					macs[i] = ""
+				}
+			}
+			if d := cmp.Diff(macs, cfTMACs(ns.vmConfig.Networks)); d != "" {
+				t.Errorf("MACs of the clone (-want +got):\n%s", d)
+			}
+
+			logs := strings.Join(ring.Dump(), "")
+			for _, s := range tc.warnings {
+				if want := "no interface " + s + " for a generated MAC"; !strings.Contains(logs, want) {
+					t.Errorf("log %q, want %q", logs, want)
+				}
+			}
+			if tc.warnings == nil && strings.Contains(logs, "generated MAC") {
+				t.Errorf("log %q, want no warning about a generated MAC", logs)
+			}
+
+			// a later start of the recovered VM saves the line again
+			if err := writeVMConfig(recovered); err != nil {
+				t.Fatal(err)
+			}
+			b, err = os.ReadFile(vm.path("config"))
+			if want := strings.Replace(tc.line, "3 9 x -1 ", "", 1); err != nil || !strings.HasSuffix(string(b), "\n"+want) || strings.Count(string(b), "# generated MAC:") != strings.Count(want, "#") {
+				t.Errorf("configuration of the recovered VM %q, error %v, want the line %q", b, err, want)
+			}
+		})
+	}
+}
+
+// The clone gets a VM of another host in a gob message.
+func TestCloneRemoteMAC(t *testing.T) {
+	ns := nsTNew(t, "clone")
+	remote := vmTKVM(t, 1, "vm0", NetConfig{Alias: "100", VLAN: 100, MAC: "00:00:00:00:00:0a", GeneratedMAC: true},
+		NetConfig{Alias: "100", VLAN: 100, MAC: "00:00:00:00:00:0b"})
+
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(&minicli.Response{Data: []VM{remote.Copy()}}); err != nil {
+		t.Fatal(err)
+	}
+	var resp minicli.Response
+	if err := gob.NewDecoder(&buf).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	ns.VMs.m[1] = resp.Data.([]VM)[0]
+
+	runCmdOK(t, ns, "vm config clone vm0")
+	if d := cmp.Diff([]string{"", "00:00:00:00:00:0b"}, cfTMACs(ns.vmConfig.Networks)); d != "" {
+		t.Errorf("MACs of the clone (-want +got):\n%s", d)
+	}
+}
+
+// The JSON output of "vm info" does not show which MACs minimega made.
+func TestGeneratedMACJSON(t *testing.T) {
+	var got [2]string
+	for i, generated := range []bool{false, true} {
+		b, err := json.Marshal(NetConfig{MAC: "00:00:00:00:00:0a", GeneratedMAC: generated})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got[i] = string(b)
+	}
+	if got[0] != got[1] {
+		t.Errorf("JSON of a generated MAC %v, want %v", got[1], got[0])
+	}
+}
+
+// A launch with a disconnected interface makes a tap that is on no bridge.
+func TestLaunchDisconnected(t *testing.T) {
+	disconnected := func(c *VMConfig) {
+		c.Networks = NetConfigs{{VLAN: DisconnectedVLAN, Driver: DefaultKVMDriver, QinQ: true}}
+	}
+
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T) (VM, *BaseVM)
+	}{
+		{"kvm", func(t *testing.T) (VM, *BaseVM) {
+			vm, _ := kvmTCanLaunch(t, "exec sleep 60", disconnected)
+			return vm, vm.BaseVM
+		}},
+		{"android", func(t *testing.T) (VM, *BaseVM) {
+			vm := recTAndroid(t, "exec sleep 60", disconnected)
+			if err := os.Mkdir(vm.instancePath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			recTQMP(t, vm.path("qmp"), nil)
+			return vm, vm.BaseVM
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testenv.NetNS(t)
+			// ovs-vsctl fails, so a launch that uses a bridge fails
+			vm, base := tc.make(t)
+			if err := vm.Launch(); err != nil {
+				t.Fatal(err)
+			}
+
+			tap := base.Networks[0].Tap
+			if _, err := net.InterfaceByName(tap); err != nil {
+				t.Errorf("tap %q: %v", tap, err)
+			}
+			if got, err := bridges.FindTap(tap); err == nil {
+				t.Errorf("the tap is on the bridge %v", got.Bridge)
+			}
+			if b, err := os.ReadFile(base.path("taps")); err != nil || string(b) != tap {
+				t.Errorf("taps file %q, error %v, want %q", b, err, tap)
+			}
+
+			if err := vm.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			if err := vm.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := net.InterfaceByName(tap); err == nil {
+				t.Errorf("the tap %v is there after the flush", tap)
 			}
 		})
 	}

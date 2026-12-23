@@ -337,6 +337,35 @@ func TestSaveLoadedVM(t *testing.T) {
 	}
 }
 
+// Bug: the networks of a VM with a disconnected interface did not load from the
+// script of "ns save", so the VM had no interfaces.
+func TestSaveDisconnectedLoads(t *testing.T) {
+	ns := nsTNew(t, "saved")
+	useEmptyMesh(t)
+
+	vm, _ := nsTKVM(t, ns, 1, "x", VM_RUNNING, nsTBlockHandler(1))
+	vm.Networks = NetConfigs{
+		{VLAN: DisconnectedVLAN, MAC: "00:00:00:00:00:0a", Driver: DefaultKVMDriver},
+		{Alias: "100", VLAN: 100, Bridge: DefaultBridge, MAC: "00:00:00:00:00:0b", Driver: DefaultKVMDriver},
+		{VLAN: DisconnectedVLAN, MAC: "00:00:00:00:00:0c", Driver: DefaultKVMDriver, QinQ: true},
+	}
+	runCmdOK(t, ns, "ns save one")
+
+	b, err := os.ReadFile(filepath.Join(*f_iomBase, "saved", "one", "launch.mm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "vm config networks ") {
+			runCmdOK(t, ns, line)
+		}
+	}
+	if diff := cmp.Diff(vm.Networks, ns.vmConfig.Networks); diff != "" {
+		t.Errorf("networks from the script (-want +got):\n%s", diff)
+	}
+}
+
 // "ns save" gave a script that does not load for these names.
 func TestSaveNameRefused(t *testing.T) {
 	ns := nsTNew(t, "saved")
