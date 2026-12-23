@@ -459,6 +459,13 @@ func recoverVLAN(row string) error {
 	}
 
 	alias, id := strings.TrimRight(row[:i], " \t"), row[i+1:]
+	if strings.HasPrefix(alias, `"`) {
+		// an older version wrote an alias as it is, and that starts with its namespace
+		if args := splitArgs(alias); len(args) == 1 {
+			alias = args[0]
+		}
+	}
+
 	vlan, err := strconv.Atoi(id)
 	if err != nil {
 		return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", id, alias, err)
@@ -476,6 +483,15 @@ func printVLAN(namespace string, vlan int) string {
 	return vlans.PrintVLAN(namespace, vlan)
 }
 
+// cellEscaper escapes the characters that tabwriter reads as the end of a cell
+// and that quoteArg keeps.
+var cellEscaper = strings.NewReplacer("\v", `\v`, "\f", `\f`)
+
+// quoteCell quotes an argument for a row of the vlans file. splitArgs reads it.
+func quoteCell(s string) string {
+	return cellEscaper.Replace(quoteArg(s))
+}
+
 // vlanInfo returns formatted information about all the vlans.
 func vlanInfo() string {
 	info := vlans.Tabular("")
@@ -488,7 +504,7 @@ func vlanInfo() string {
 	w.Init(&o, 5, 0, 1, ' ', 0)
 	fmt.Fprintf(w, "Alias\tVLAN\n")
 	for _, i := range info {
-		fmt.Fprintf(w, "%v\t%v\n", i[0], i[1])
+		fmt.Fprintf(w, "%v\t%v\n", quoteCell(i[0]), i[1])
 	}
 
 	w.Flush()

@@ -64,7 +64,7 @@ func TestHostTapRecoveryAliasWithSpaces(t *testing.T) {
 	defer func() { vlans.Default = original }()
 
 	vlans.Default = vlans.NewVLANs()
-	aliases := []string{"my alias", "a  b", "x (102)", `say "hi"`, "it's", "#1", "tab\tbed", "a\u00a0b", "plain"}
+	aliases := []string{"my alias", "a  b", "x (102)", `say "hi"`, "it's", "#1", "tab\tbed", "a\u00a0b", "v\vf\f", "plain"}
 
 	var taps []bridge.Tap
 	var want []hostTapRecord
