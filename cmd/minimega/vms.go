@@ -711,6 +711,10 @@ func meshageVMLauncher() {
 func meshageVMReply(m *meshage.Message) meshageVMResponse {
 	cmd := m.Body.(meshageVMLaunch)
 
+	if err := checkNamespaceName(cmd.Namespace); err != nil {
+		return meshageVMResponse{Errors: []string{err.Error()}, TID: cmd.TID}
+	}
+
 	ns := GetOrCreateNamespace(cmd.Namespace)
 
 	errs := []string{}

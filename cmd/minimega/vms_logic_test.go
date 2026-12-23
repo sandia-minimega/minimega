@@ -662,3 +662,27 @@ func TestMeshageVMReply(t *testing.T) {
 		t.Errorf("reply (-want +got):\n%s", d)
 	}
 }
+
+// Bug: a launch from the mesh made a namespace with a name that "namespace" refuses.
+func TestMeshageVMReplyInvalidNamespace(t *testing.T) {
+	nsTRegistry(t)
+
+	for name, want := range map[string]string{
+		"a/b":    validNameErr.Error(),
+		"":       validNameErr.Error(),
+		Wildcard: "`all` is a reserved word -- cannot use for namespace name",
+	} {
+		got := meshageVMReply(&meshage.Message{Source: "head", Body: meshageVMLaunch{
+			QueuedVMs: &QueuedVMs{Names: []string{"a"}, VMType: KVM, VMConfig: NewVMConfig()},
+			Namespace: name,
+			TID:       42,
+		}})
+
+		if d := cmp.Diff(meshageVMResponse{TID: 42, Errors: []string{want}}, got); d != "" {
+			t.Errorf("%q: reply (-want +got):\n%s", name, d)
+		}
+		if d := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); d != "" {
+			t.Fatalf("%q: namespaces (-want +got):\n%s", name, d)
+		}
+	}
+}

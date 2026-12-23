@@ -670,6 +670,12 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 		if name == Wildcard {
 			nss = allNamespaces()
 		} else {
+			// a recovery can bring back a namespace with a name that is not valid
+			if err := checkNamespaceName(name); err != nil && !slices.Contains(ListNamespaces(), name) {
+				respChan <- errResp(err)
+				return
+			}
+
 			nss = append(nss, GetOrCreateNamespace(name))
 		}
 

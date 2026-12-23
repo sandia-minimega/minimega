@@ -916,6 +916,46 @@ func TestClearNamespace(t *testing.T) {
 	})
 }
 
+// Bug: "clear namespace" made a namespace with a name that "namespace" refuses.
+func TestClearNamespaceInvalidName(t *testing.T) {
+	const reserved = " is a reserved word -- cannot use for namespace name"
+
+	for _, tc := range []struct{ name, want string }{
+		{"a/b", validNameErr.Error()},
+		{"a b", validNameErr.Error()},
+		{"../x", validNameErr.Error()},
+		{".", "`.`" + reserved},
+		{"..", "`..`" + reserved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nsTRegistry(t)
+			clear := "clear namespace " + quoteArg(tc.name)
+
+			if got := runCmdErr(t, nil, clear); got != tc.want {
+				t.Errorf("error = %q, want %q", got, tc.want)
+			}
+			if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+				t.Errorf("namespaces (-want +got):\n%s", diff)
+			}
+
+			// a recovery can bring back a namespace that an older version made
+			GetOrCreateNamespace(tc.name)
+			runCmdOK(t, nil, clear)
+			if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+				t.Errorf("namespaces after the clear of one that exists (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("new", func(t *testing.T) {
+		nsTRegistry(t)
+		runCmdOK(t, nil, "clear namespace new")
+		if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+			t.Errorf("namespaces (-want +got):\n%s", diff)
+		}
+	})
+}
+
 // nsTKillVM is a paused container that ends in the state after, and gives err, when
 // it is killed.
 type nsTKillVM struct {
