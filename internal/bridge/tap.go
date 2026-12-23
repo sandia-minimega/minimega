@@ -203,6 +203,10 @@ func (b *Bridge) addTap(tap, mac string, lan int, host bool) error {
 
 	err := ovsAddPort(b.Name, tap, lan, host)
 	if err == errAlreadyExists {
+		if _, bond := b.bonds[tap]; bond || b.trunks[tap] || b.tunnels[tap] {
+			return fmt.Errorf("%v is a trunk, tunnel, or bond port of bridge %v", tap, b.Name)
+		}
+
 		// Special case -- tap is already on bridge... try to remove it first
 		// and then add it again.
 		log.Info("tap %v is already on bridge, adding again", tap)

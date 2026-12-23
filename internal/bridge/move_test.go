@@ -489,3 +489,34 @@ func TestBondKeepsQos(t *testing.T) {
 		}
 	}
 }
+
+// Bug: a host tap with the name of a trunk, tunnel, or bond port took the port off
+// the bridge and reported success.
+func TestHostTapOnTrunk(t *testing.T) {
+	b, m := moveBridge(t, "t0", "t1")
+	b.tapChan = testTapChan()
+	if err := b.AddTrunk("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddTunnel(TunnelGRE, "10.0.0.1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := b.AddBond("bond0", "active-backup", "off", false, map[string]int{"t0": 5, "t1": 5}, 40); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, port := range []string{"eth1", "mega_tap42", "bond0"} {
+		want := port + " is a trunk, tunnel, or bond port of bridge test_bridge"
+		if got, err := b.CreateHostTap(port, 5); err == nil || err.Error() != want || got != "" {
+			t.Errorf("CreateHostTap(%v) = %q, %v, want %q", port, got, err, want)
+		}
+	}
+	checkTags(t, m, map[string]int{"eth1": 0, "mega_tap42": 0, "bond0": 40})
+	if p, _ := m.port("bond0"); len(p.ifaces) != 2 {
+		t.Errorf("interfaces of the bond %v, want t0 and t1", p.ifaces)
+	}
+	if !b.trunks["eth1"] || !b.tunnels["mega_tap42"] || len(b.taps) != 2 {
+		t.Errorf("trunks %v, tunnels %v, and taps %v, want no change", b.trunks, b.tunnels, tapNames(b))
+	}
+}
