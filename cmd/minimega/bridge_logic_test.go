@@ -96,6 +96,40 @@ func TestRecoverTapsRows(t *testing.T) {
 	}
 }
 
+// netTFile returns the text of a state file.
+func netTFile(t *testing.T, name string) string {
+	t.Helper()
+
+	b, err := os.ReadFile(filepath.Join(*f_base, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// Bug: after -recover, no namespace had the host taps, so "tap" did not list
+// them and "tap delete" refused them.
+func TestRecoveredHostTap(t *testing.T) {
+	nsTRegistry(t)
+	vmTNewOVS(t)
+	cliTWrite(t, *f_base, "taps", "Bridge Tap VLAN Namespace\nlo nett0 300 owner\n")
+	if err := recoverHostTaps(); err != nil {
+		t.Fatal(err)
+	}
+
+	ns := GetOrCreateNamespace("owner")
+	if diff := cmp.Diff([][]string{{"lo", "nett0", "300"}}, runCmdOK(t, ns, "tap")[0].Tabular); diff != "" {
+		t.Errorf("host taps (-want +got):\n%s", diff)
+	}
+	runCmdOK(t, ns, "tap delete nett0")
+	if got := runCmdOK(t, ns, "tap")[0].Tabular; len(got) != 0 {
+		t.Errorf("host taps %v after the delete, want none", got)
+	}
+	if got := netTFile(t, "taps"); got != "" {
+		t.Errorf("taps file %q after the delete, want no row", got)
+	}
+}
+
 func TestRecoverTapsErrors(t *testing.T) {
 	setupClearVLANsBlacklist(t)
 	path := cliTWrite(t, *f_base, "taps", "Bridge Tap VLAN Namespace\n"+strings.Repeat("x", 70000))

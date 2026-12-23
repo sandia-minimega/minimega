@@ -308,9 +308,20 @@ func recoverHostTap(line string) error {
 	}
 
 	br.RecoverTap(r.tap, "", vlan, true)
-	if r.namespace != "" {
-		br.SetTapOwner(r.tap, r.namespace, "")
+	if r.namespace == "" {
+		return nil
 	}
+
+	br.SetTapOwner(r.tap, r.namespace, "")
+
+	// no command accepts such a name, so make no namespace for it
+	if !validName.MatchString(r.namespace) {
+		log.Error("no namespace has host tap %v: bad namespace name %q", r.tap, r.namespace)
+		return nil
+	}
+
+	ns := GetOrCreateNamespace(r.namespace)
+	ns.addName(ns.Taps, r.tap)
 
 	return nil
 }
