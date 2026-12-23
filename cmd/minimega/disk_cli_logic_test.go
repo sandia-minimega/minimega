@@ -167,6 +167,10 @@ cat '%s/info.json'
 		{name: "chain", cmd: "disk info top recursive", info: "[" + top + "," + base + "]", want: [][]string{topRow, baseRow}},
 		{name: "backing image gone", cmd: "disk info top recursive", info: top, chainErr: gone, want: [][]string{topRow}},
 
+		// the name of the base contains the name of the image
+		{name: "backing image with a longer name gone", cmd: "disk info top recursive", info: top, chainErr: "Could not open 'FILES/top.base'", want: [][]string{topRow}},
+		{name: "image does not open", cmd: "disk info top recursive", info: top, chainErr: "Could not open 'FILES/top'", wantErr: "Could not open 'FILES/top': exit status 1"},
+
 		{name: "other error in a chain", cmd: "disk info top recursive", info: top, chainErr: "boom", wantErr: "FILES/top] boom: exit status 1"},
 		{name: "backing image gone and bad JSON", cmd: "disk info top recursive", info: "{", chainErr: gone, wantErr: "FILES/top] unexpected end of JSON input"},
 		{name: "bad JSON", cmd: "disk info top", info: "{", wantErr: "FILES/top] unexpected end of JSON input"},
@@ -184,7 +188,7 @@ cat '%s/info.json'
 			h.write(t, "base/files/base", "")
 			h.write(t, "info.json", strings.ReplaceAll(tc.info, "FILES", h.files))
 			if tc.chainErr != "" {
-				h.write(t, "bin/qemu-img", fmt.Sprintf(failChain, tc.chainErr, h.dir))
+				h.write(t, "bin/qemu-img", fmt.Sprintf(failChain, strings.ReplaceAll(tc.chainErr, "FILES", h.files), h.dir))
 			}
 
 			if tc.wantErr != "" {
