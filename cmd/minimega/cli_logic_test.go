@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/peterh/liner"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
@@ -288,6 +289,22 @@ func TestCLIPreprocessTarAbsolutePath(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(got, "x")); err != nil || string(b) != "top/x" {
 		t.Errorf("extracted file = %q, %v; want %q", b, err, "top/x")
+	}
+}
+
+// An archive made with "tar -C dir -cf a.tar ." gave the full files folder,
+// with no error and no extraction.
+func TestCLIPreprocessTarDot(t *testing.T) {
+	base := cliTFiles(t)
+	cliTTar(t, base, "a.tar", "./", "./x")
+
+	got, err := cliPreprocess("tar:a.tar")
+	wantErr(t, err, "unable to handle tar without a single top-level directory")
+	if got != "tar:a.tar" {
+		t.Errorf("got %q, want the input", got)
+	}
+	if diff := cmp.Diff([]string{"a.tar"}, cliTDir(t, base)); diff != "" {
+		t.Errorf("files (-want +got):\n%s", diff)
 	}
 }
 

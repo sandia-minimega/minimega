@@ -615,7 +615,7 @@ func cliPreprocess(v string) (string, error) {
 				return v, err
 			}
 
-			if strings.Count(out, "\n") != 1 {
+			if strings.Count(out, "\n") != 1 || filepath.Clean(strings.TrimSpace(out)) == "." {
 				return v, errors.New("unable to handle tar without a single top-level directory")
 			}
 
