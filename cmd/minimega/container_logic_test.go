@@ -744,6 +744,10 @@ func TestContainerPopulateCgroupsV1(t *testing.T) {
 		{"cpu", "cgroup.procs", pid},
 	} {
 		path := filepath.Join(cgroupDir(f.controller, "7"), f.name)
+		// minimega makes the devices files with no read permission
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if got, err := os.ReadFile(path); err != nil || string(got) != f.want {
 			t.Errorf("%v: %q, %v, want %q", path, got, err, f.want)
 		}
