@@ -136,20 +136,10 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 			return errors.New("mismatch between bond name and bond count")
 		}
 
-		for _, b := range cfg.Bonds {
-			br, err := bridges.Get(b.Bridge)
-			if err != nil {
-				return fmt.Errorf("unable to get bridge %s: %w", b.Bridge, err)
+		for i := range cfg.Bonds {
+			if err := recoverBond(&cfg.Bonds[i], cfg.Networks); err != nil {
+				log.Error("unable to recover bond %s of vm %s: %v", cfg.Bonds[i].Name, vm.VMID, err)
 			}
-
-			bonded := make(map[string]int)
-
-			for _, idx := range b.Interfaces {
-				n := cfg.Networks[idx]
-				bonded[n.Tap] = n.VLAN
-			}
-
-			br.RecoverBond(b.Name, bonded)
 		}
 	}
 
@@ -220,6 +210,27 @@ func addRecoveredVM(ns *Namespace, vm *KvmVM) {
 
 	ns.VMs.m[vm.ID] = vm
 	ns.VMs.hookExit(vm)
+}
+
+// recoverBond adds a bond that Open vSwitch has to the records of its bridge.
+// The taps of networks must be recovered.
+func recoverBond(bond *BondConfig, networks NetConfigs) error {
+	bonded := make(map[string]int)
+
+	for _, idx := range bond.Interfaces {
+		if idx < 0 || idx >= len(networks) {
+			return fmt.Errorf("no such interface %d", idx)
+		}
+
+		bonded[networks[idx].Tap] = networks[idx].VLAN
+	}
+
+	br, err := bridges.Get(bond.Bridge)
+	if err != nil {
+		return fmt.Errorf("unable to get bridge %s: %w", bond.Bridge, err)
+	}
+
+	return br.RecoverBond(bond.Name, bonded)
 }
 
 // reserveVMName moves the counter of ns that makes the names vm-N above name, so

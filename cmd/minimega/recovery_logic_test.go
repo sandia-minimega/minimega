@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
@@ -514,5 +515,74 @@ func TestRecoverReservesVMNames(t *testing.T) {
 	}
 	if got := ns.vmID.Next(); got != 5 {
 		t.Errorf("next name = vm-%v, want vm-5", got)
+	}
+}
+
+// recTBridge makes lo a bridge, with Open vSwitch commands that do nothing.
+func recTBridge(t *testing.T) *bridge.Bridge {
+	t.Helper()
+	testenv.RequirePrivileged(t)
+
+	nsTTool(t, "ovs-vsctl", "exit 0")
+	nsTTool(t, "ovs-ofctl", "exit 0")
+
+	br, err := bridges.Get("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := bridges.DestroyBridge("lo"); err != nil {
+			t.Errorf("destroy the bridge: %v", err)
+		}
+	})
+
+	return br
+}
+
+// Bug: a saved bond of an interface that does not exist made recovery panic.
+func TestRecoverBondNoInterface(t *testing.T) {
+	ring := vmcTLog(t, log.ERROR)
+
+	vm, err := recoverTBonds(t, "0,1,active-backup", "b0")
+	if err != nil || vm == nil {
+		t.Fatalf("recover = %v, %v; want VM 7", vm, err)
+	}
+	if got, want := strings.Join(ring.Dump(), ""), "unable to recover bond b0 of vm 7: no such interface 0"; !strings.Contains(got, want) {
+		t.Errorf("log = %q, want %q", got, want)
+	}
+}
+
+// Bug: recovery dropped the error of a bond that it could not recover.
+func TestRecoverBondErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root bool
+		nets NetConfigs
+		want string
+	}{
+		{"tap is not on the bridge", true, NetConfigs{{Tap: "gone"}, {Tap: "rect1"}}, "tap gone isn't known on bridge lo"},
+		{"no interface", false, NetConfigs{{Tap: "rect0"}}, "no such interface 1"},
+		{"no bridge", false, NetConfigs{{Tap: "rect0"}, {Tap: "rect1"}}, "unable to get bridge lo: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recTNamespace(t)
+			if tc.root {
+				br := recTBridge(t)
+				for _, tap := range []string{"rect0", "rect1"} {
+					// a host tap has no device of its own to delete
+					if err := br.RecoverTap(tap, "", 100, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			b := &BondConfig{Name: "b0", Bridge: "lo", Interfaces: []int{0, 1}}
+			if err := recoverBond(b, tc.nets); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("recoverBond() = %v, want %q", err, tc.want)
+			}
+			if b.Created {
+				t.Error("the bond that failed is marked as created")
+			}
+		})
 	}
 }
