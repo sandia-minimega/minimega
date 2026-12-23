@@ -633,7 +633,7 @@ func TestSendWithReplacedPipe(t *testing.T) {
 		t.Errorf("schedule with a replaced pipe returned %d, %v, want %v", r, err, errPipeReplaced)
 	}
 
-	node, _ := meshage.NewNode("replaced", "test", 0, net.IPv4bcast, 0, "test")
+	node := meshage.NewNode("replaced", "test", 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4bcast, 0, "test")
 	plumber = New(node)
 	stale, r := replacePipe(t, plumber, "foo")
 
@@ -678,7 +678,7 @@ func TestViaWriteWithReplacedPipe(t *testing.T) {
 	log.AddLogger("via-replaced", &logs, log.WARN, false)
 	defer log.DelLogger("via-replaced")
 
-	node, _ := meshage.NewNode("via-replaced", "test", 0, net.IPv4bcast, 0, "test")
+	node := meshage.NewNode("via-replaced", "test", 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4bcast, 0, "test")
 	plumber := New(node)
 	stale, _ := replacePipe(t, plumber, "foo")
 

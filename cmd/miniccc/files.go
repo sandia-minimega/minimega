@@ -100,7 +100,7 @@ func recvFiles(files []string, s *session) error {
 
 		m := &ron.Message{
 			Type: ron.MESSAGE_FILE,
-			UUID: client.UUID,
+			UUID: clientUUID(),
 			File: &ron.File{
 				Name: v,
 			},

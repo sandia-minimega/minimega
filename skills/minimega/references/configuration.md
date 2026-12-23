@@ -33,6 +33,7 @@ startup, although the usage line shows `[file]...`. Run one after startup with
 | Runtime state | `-base`, `-filepath`, `-cgroup` |
 | Mesh and VLANs | `-context`, `-degree`, `-msa`, `-broadcast`, `-port`, `-vlanrange`, `-headnode` |
 | Lifecycle | `-nostdin`, `-force`, `-recover`, `-panic`, `-hashfiles`, `-abssnapshot` |
+| Firecracker VMs | `-firecracker-dir`, `-firecracker-uid-base`, `-firecracker-launch-parallel`, `-firecracker-start-parallel` |
 | Logging | `-level`, `-logfile`, `-v`, `-verbose` |
 | Client modes | `-e`, `-attach`, `-namespace`, `-pipe`, `-version`, `-cli`, `-completion` |
 
@@ -54,8 +55,9 @@ startup, although the usage line shows `[file]...`. Run one after startup with
 These set the default of the flag with the same purpose: `MM_BASE`,
 `MM_FILEPATH`, `MM_CGROUP`, `MM_CONTEXT`, `MM_DEGREE`, `MM_MSA`,
 `MM_BROADCAST`, `MM_PORT`, `MM_VLANRANGE`, `MM_FORCE`, `MM_RECOVER`,
-`MM_PANIC`, `MM_ABSSNAPSHOT`, `MM_LOGLEVEL`, `MM_LOGFILE`, and `MM_DAEMON`
-(`-nostdin`).
+`MM_PANIC`, `MM_ABSSNAPSHOT`, `MM_FIRECRACKER_DIR`, `MM_FIRECRACKER_UID_BASE`,
+`MM_FIRECRACKER_LAUNCH_PARALLEL`, `MM_FIRECRACKER_START_PARALLEL`,
+`MM_LOGLEVEL`, `MM_LOGFILE`, and `MM_DAEMON` (`-nostdin`).
 
 - They apply to the server and to the `-e`, `-attach`, and `-pipe` clients.
 - When a client has no `-base` and no `MM_BASE`, it also reads `MM_BASE` from
@@ -66,16 +68,19 @@ These set the default of the flag with the same purpose: `MM_BASE`,
 
 ## Docker container
 
-The image starts Open vSwitch and miniweb, then runs minimega with `-nostdin`
-and flags made from these variables:
+The image starts Open vSwitch and miniweb (unless `MINIWEB_ENABLED=false`),
+then runs minimega with `-nostdin` and flags made from these variables:
 
 - `MM_BASE`, `MM_FILEPATH`, `MM_BROADCAST`, `MM_VLANRANGE`, `MM_PORT`,
   `MM_DEGREE`, `MM_CONTEXT`, `MM_LOGLEVEL`, `MM_LOGFILE`, `MM_FORCE`,
-  `MM_RECOVER`, `MM_CGROUP`, and `MM_ABSSNAPSHOT`. `MM_MSA` and `MM_PANIC`
-  also work, because the binary reads them itself.
+  `MM_RECOVER`, `MM_CGROUP`, `MM_ABSSNAPSHOT`, and the four `MM_FIRECRACKER_*`
+  variables. `MM_MSA` and `MM_PANIC` also work, because the binary reads them
+  itself.
 - `MM_APPEND` adds flags that have no variable, such as `-hashfiles` or
   `-headnode=<node>`. It is split on spaces and comes last, so a flag in it
   replaces the same flag from a variable.
+- `MM_OOM_SCORE_ADJ` sets the `oom_score_adj` of minimega, and the VMs that
+  minimega starts inherit the value.
 - `MINIWEB_ROOT`, `MINIWEB_HOST`, and `MINIWEB_PORT` configure miniweb.
 - `OVS_APPEND` adds `ovs-ctl start` arguments. `OVS_HOST_IFACE` is
   `<bridge>:<port>[,<port>...]`.
@@ -105,7 +110,8 @@ The deployment guide is `docker/README.md` in the minimega repository.
 ## systemd service
 
 The packaged unit reads `/etc/minimega/minimega.conf` and puts its `MM_*`
-values into fixed `ExecStart` flags.
+values into fixed `ExecStart` flags. The `MM_FIRECRACKER_*` values have no flag
+there: minimega reads them from its environment.
 
 - Keep the file to plain `KEY=value` lines, and restart the service after a
   change. Check `readlink -f /etc/minimega/minimega.conf` first: a package can

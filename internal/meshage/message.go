@@ -33,6 +33,8 @@ type Message struct {
 	ID           uint64      // sequence ID, uses lollipop sequence numbering
 	Command      int         // mesh state announcement, message
 	Body         interface{} // message body
+	Class        Class       // class of the message, the same on each hop
+	Seq          uint64      // sequence number on one link, for the ACK
 }
 
 func (m *Message) String() string {
@@ -45,6 +47,8 @@ func (m *Message) String() string {
 	fmt.Fprintf(w, "\tRecipients:\t%v\n", m.Recipients)
 	fmt.Fprintf(w, "\tCurrent Route:\t%v\n", m.CurrentRoute)
 	fmt.Fprintf(w, "\tID:\t%v\n", m.ID)
+	fmt.Fprintf(w, "\tClass:\t%v\n", m.Class)
+	fmt.Fprintf(w, "\tSeq:\t%v\n", m.Seq)
 	switch m.Command {
 	case ACK:
 		fmt.Fprintf(w, "\tCommand:\tACK\n")
@@ -89,6 +93,7 @@ func (n *Node) Send(m *Message) ([]string, error) {
 				CurrentRoute: m.CurrentRoute,
 				Command:      m.Command,
 				Body:         m.Body,
+				Class:        m.Class,
 			}
 			err := n.clientSend(client, mOne)
 			if err != nil {
@@ -157,8 +162,21 @@ func (n *Node) Set(recipients []string, body interface{}) ([]string, error) {
 		CurrentRoute: []string{n.name},
 		Command:      MESSAGE,
 		Body:         body,
+		Class:        n.classify(body),
 	}
 	return n.Send(m)
+}
+
+// classify returns the class of body.
+func (n *Node) classify(body interface{}) Class {
+	if n.Classify == nil {
+		return Control
+	}
+	if class := n.Classify(body); class.valid() {
+		return class
+	}
+
+	return Control
 }
 
 // Broadcast sends a message to all nodes on the mesh.
@@ -172,6 +190,7 @@ func (n *Node) Broadcast(body interface{}) ([]string, error) {
 		CurrentRoute: []string{n.name},
 		Command:      MESSAGE,
 		Body:         body,
+		Class:        n.classify(body),
 	}
 	return n.Send(m)
 }
@@ -195,12 +214,12 @@ func (n *Node) BroadcastRecipients() []string {
 	return recipients
 }
 
-// messageHandler accepts messages from all connected clients and forwards them to the
-// appropriate handlers, and to the receiver channel should the message be intended for this
-// node.
-func (n *Node) messageHandler() {
+// messageHandler accepts messages from the links of class of all connected
+// clients and forwards them to the appropriate handlers, and to the receiver
+// channel should the message be intended for this node.
+func (n *Node) messageHandler(class Class) {
 	for {
-		m := <-n.messagePump
+		m := <-n.messagePump[class]
 		if log.WillLog(log.DEBUG) {
 			log.Debug("messageHandler: %v", m)
 		}
@@ -239,7 +258,7 @@ func (n *Node) messageHandler() {
 				n.relay(m)
 			}
 			if runLocal {
-				n.local.push(m)
+				n.local[m.class()].push(m)
 			} else {
 				if n.Snoop != nil {
 					go n.Snoop(m)
@@ -278,12 +297,21 @@ floodLoop:
 	}
 }
 
-func (n *Node) handleMessage(m *Message) {
-	n.receive <- m
+// class returns the class of m, or Control when a peer sent an invalid class.
+func (m *Message) class() Class {
+	if !m.Class.valid() {
+		return Control
+	}
+
+	return m.Class
 }
 
-// relay forwards m to its remaining recipients. Messages are queued per source
-// and next hop, so they keep their order without waiting on other links.
+func (n *Node) handleMessage(m *Message) {
+	n.receive[m.class()] <- m
+}
+
+// relay forwards m to its remaining recipients. Messages are queued per source,
+// next hop, and class, so they keep their order without waiting on other links.
 func (n *Node) relay(m *Message) {
 	// force updating the network if needed, as Send does
 	n.checkUpdateNetwork()
@@ -302,9 +330,10 @@ func (n *Node) relay(m *Message) {
 			CurrentRoute: m.CurrentRoute,
 			Command:      m.Command,
 			Body:         m.Body,
+			Class:        m.Class,
 		}
 
-		key := relayKey{source: m.Source, hop: hop}
+		key := relayKey{source: m.Source, hop: hop, class: m.class()}
 
 		n.relayLock.Lock()
 		q, ok := n.relays[key]

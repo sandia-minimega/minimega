@@ -63,12 +63,9 @@ func mux(s *session) {
 		switch m.Type {
 		case ron.MESSAGE_CLIENT:
 			// ACK of the handshake
-			if client.UUID == "" && m.Client != nil && m.Client.UUID != "" {
-				client.UUID = m.Client.UUID
-				log.Debug("adopted serial-bound UUID: %v", client.UUID)
-			}
+			uuid := ackHandshake(m.Client)
 			if !tunnelStarted {
-				go ron.Trunk(remote, client.UUID, sendMessage)
+				go ron.Trunk(remote, uuid, sendMessage)
 				tunnelStarted = true
 			}
 			log.Debug("handshake complete")
