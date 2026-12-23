@@ -212,7 +212,7 @@ func cliVLANsRange(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		if err != nil || err2 != nil {
 			return errors.New("expected integer values for min/max")
 		} else if max <= min {
-			return errors.New("expected min > max")
+			return errors.New("expected min < max")
 		}
 
 		return vlans.SetRange(name, min, max)

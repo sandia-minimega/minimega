@@ -101,3 +101,31 @@ func TestStateFilesInParallel(t *testing.T) {
 		}
 	}
 }
+
+func TestVLANRangeCommand(t *testing.T) {
+	def, ns := &Namespace{Name: DefaultNamespace}, &Namespace{Name: "ns"}
+	setupClearVLANsBlacklist(t, def, ns)
+
+	for _, tc := range []struct {
+		ns        *Namespace
+		args, err string
+		want      [][]string // the rows after the command
+	}{
+		{def, "", "", [][]string{{"101", "4096", "101"}}},
+		{ns, "", "", [][]string{}},
+		{ns, " 200 210", "", [][]string{{"200", "210", "200"}}},
+		{def, " 300 400", "", [][]string{{"300", "400", "300"}}},
+		{ns, " x 210", "expected integer values for min/max", [][]string{{"200", "210", "200"}}},
+		{ns, " 200 x", "expected integer values for min/max", [][]string{{"200", "210", "200"}}},
+		// Bug: the error had the wrong direction
+		{ns, " 130 120", "expected min < max", [][]string{{"200", "210", "200"}}},
+		{ns, " 130 130", "expected min < max", [][]string{{"200", "210", "200"}}},
+	} {
+		if got := runCmd(t, tc.ns, "vlans range"+tc.args)[0].Error; got != tc.err {
+			t.Errorf("vlans range%v in %v: error %q, want %q", tc.args, tc.ns, got, tc.err)
+		}
+		if diff := cmp.Diff(tc.want, runCmdOK(t, tc.ns, "vlans range")[0].Tabular); diff != "" {
+			t.Errorf("ranges of %v after vlans range%v (-want +got):\n%s", tc.ns, tc.args, diff)
+		}
+	}
+}
