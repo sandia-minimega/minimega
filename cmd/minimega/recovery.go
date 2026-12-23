@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,11 @@ func recoverState() error {
 		return fmt.Errorf("unable to recover previous vms: %w", err)
 	}
 
+	var skipped []recovery.MinimegaQemuKVM
+
+	// the taps of the recovered VMs, also those that are on no bridge
+	taken := make(map[string]bool)
+
 	for namespace, vms := range namespaces {
 		log.Info("recovering vms for namespace %s", namespace)
 
@@ -48,10 +54,21 @@ func recoverState() error {
 			if err := recoverVM(ns, vm); err != nil {
 				log.Error("skipping recovery of vm %s (PID: %d) in namespace %s: %v", vm.VMID, vm.PID, namespace, err)
 			}
+
+			recovered := ns.VMs.FindVM(vm.VMID)
+			if recovered == nil {
+				skipped = append(skipped, vm)
+				continue
+			}
+
+			for _, nic := range recovered.GetNetworks() {
+				taken[nic.Tap] = true
+			}
 		}
 	}
 
 	recoverMirrors()
+	recordSkippedTaps(skipped, taken)
 
 	return nil
 }
@@ -234,6 +251,121 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	return nil
 }
 
+// recordSkippedTaps records the taps and the bonds of the VMs that recovery
+// skipped, so that the end of their namespace or of minimega removes them. Call
+// it after the recovery of all VMs: the folder of a skipped VM can name a tap that
+// another VM has now. taken has the taps of the recovered VMs, and
+// recordSkippedTaps adds the taps of vms to it.
+func recordSkippedTaps(vms []recovery.MinimegaQemuKVM, taken map[string]bool) {
+	// When two of the VMs name the same tap, the newer VM has it. The IDs do not
+	// show that: a start with no recovery begins at 0 again.
+	written := make(map[string]time.Time)
+	for _, vm := range vms {
+		if fi, err := os.Stat(filepath.Join(*f_base, vm.VMID, "taps")); err == nil {
+			written[vm.VMID] = fi.ModTime()
+		}
+	}
+	slices.SortFunc(vms, func(a, b recovery.MinimegaQemuKVM) int {
+		if order := written[b.VMID].Compare(written[a.VMID]); order != 0 {
+			return order
+		}
+		i, _ := strconv.Atoi(a.VMID)
+		j, _ := strconv.Atoi(b.VMID)
+		return j - i
+	})
+
+	for _, vm := range vms {
+		ns := GetOrCreateNamespace(vm.Namespace)
+
+		// on an error, cfg has what the reader read before it
+		cfg, err := readSavedConfig(ns, vm.VMID)
+		if err != nil {
+			log.Warn("skipped vm %s can keep a port on its bridge: %v", vm.VMID, err)
+		}
+
+		// a start with no recovery uses the IDs again, so a link can lead to the
+		// folder of a newer VM
+		if cfg.UUID != "" && cfg.UUID != vm.UUID {
+			log.Info("folder %s has the vm %s now, not the vm %s of namespace %s", vm.VMID, cfg.UUID, vm.UUID, ns.Name)
+			continue
+		}
+
+		name, _ := os.ReadFile(filepath.Join(*f_base, vm.VMID, "name"))
+		taps, err := os.ReadFile(filepath.Join(*f_base, vm.VMID, "taps"))
+		if err != nil {
+			if len(cfg.Networks) > 0 {
+				log.Warn("unable to read the taps of skipped vm %s: %v", vm.VMID, err)
+			}
+			continue
+		}
+
+		var recorded bool
+		for i, tap := range strings.Split(string(taps), "\n") {
+			if i < len(cfg.Networks) && !taken[tap] && recordSkippedTap(tap, cfg.Networks[i], ns.Name, strings.TrimSpace(string(name))) {
+				cfg.Networks[i].Tap = tap
+				recorded = true
+			}
+
+			taken[tap] = true
+		}
+
+		if !recorded || len(cfg.Bonds) == 0 {
+			continue
+		}
+
+		bonds, err := os.ReadFile(filepath.Join(*f_base, vm.VMID, "bonds"))
+		if err == nil && !nameBonds(cfg.Bonds, strings.Split(string(bonds), "\n")) {
+			err = errors.New("mismatch between bond name and bond count")
+		}
+		if err != nil {
+			log.Warn("unable to record the bonds of skipped vm %s: %v", vm.VMID, err)
+			continue
+		}
+
+		for _, bond := range cfg.Bonds {
+			// the bridge keeps the port of a bond that lost some of its devices
+			bond.Interfaces = slices.DeleteFunc(bond.Interfaces, func(idx int) bool {
+				return idx < 0 || idx >= len(cfg.Networks) || cfg.Networks[idx].Tap == ""
+			})
+			if len(bond.Interfaces) == 0 {
+				continue
+			}
+
+			if err := recoverBond(&bond, cfg.Networks); err != nil {
+				log.Warn("unable to record bond %s of skipped vm %s: %v", bond.Name, vm.VMID, err)
+			}
+		}
+	}
+}
+
+// recordSkippedTap records tap, of the interface c of the skipped VM name, on
+// its bridge. It returns false for a tap that is on no bridge, has no device, or
+// has a record already.
+func recordSkippedTap(tap string, c NetConfig, namespace, name string) bool {
+	if tap == "" || c.VLAN == DisconnectedVLAN {
+		return false
+	}
+
+	if _, err := os.Lstat(filepath.Join("/sys/class/net", tap)); err != nil {
+		return false
+	}
+
+	if _, err := bridges.FindTap(tap); err == nil {
+		return false
+	}
+
+	br, err := bridges.GetExisting(c.Bridge)
+	if err != nil {
+		log.Warn("unable to record tap %s of skipped vm %s: %v", tap, name, err)
+		return false
+	}
+
+	br.RecoverTap(tap, c.MAC, c.VLAN, false)
+	br.SetTapOwner(tap, namespace, name)
+
+	return true
+}
+
 // readSavedConfig reads the configuration in the folder of the VM with the ID.
 func readSavedConfig(ns *Namespace, id string) (VMConfig, error) {
 	cfg := NewVMConfig()
@@ -294,7 +426,7 @@ func recoverBond(bond *BondConfig, networks NetConfigs) error {
 		bonded[networks[idx].Tap] = networks[idx].VLAN
 	}
 
-	br, err := bridges.Get(bond.Bridge)
+	br, err := bridges.GetExisting(bond.Bridge)
 	if err != nil {
 		return fmt.Errorf("unable to get bridge %s: %w", bond.Bridge, err)
 	}

@@ -78,6 +78,29 @@ func TestBridgesQueries(t *testing.T) {
 	}
 }
 
+func TestNamespaceTaps(t *testing.T) {
+	b0, b1 := newTestBridge(&fakeReaper{}), newTestBridge(&fakeReaper{})
+	b0.Name, b1.Name = "b0", "b1"
+	b0.taps = map[string]*Tap{
+		"vm0":  {Name: "vm0", Namespace: "exp", Owner: "vm"},
+		"gone": {Name: "gone", Namespace: "exp", Owner: "vm", Defunct: true},
+		"none": {Name: "none"},
+	}
+	b1.taps = map[string]*Tap{
+		"host": {Name: "host", Namespace: "exp", Host: true},
+		"far":  {Name: "far", Namespace: "exp2", Owner: "vm"},
+	}
+	bs := bridgesWith(b0, b1)
+
+	for namespace, want := range map[string][]string{"exp": {"host", "vm0"}, "exp2": {"far"}, "other": nil} {
+		got := bs.NamespaceTaps(namespace)
+		sort.Strings(got)
+		if d := cmp.Diff(want, got); d != "" {
+			t.Errorf("NamespaceTaps(%v) (-want +got):\n%s", namespace, d)
+		}
+	}
+}
+
 func TestNewBridgesNames(t *testing.T) {
 	// %.0d prints nothing for 0, so the first tap name is lo, which exists
 	bs := NewBridges("", "lo%.0d", "mmtbond%v")

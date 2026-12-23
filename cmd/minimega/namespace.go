@@ -290,9 +290,16 @@ func (n *Namespace) Destroy() error {
 	return nil
 }
 
-// destroyTaps marks the host taps of the namespace as defunct.
+// tapNames returns the names of the host taps of the namespace, and of each
+// other tap that has a record with the namespace, such as a tap of a VM that
+// recovery skipped. A name can be there twice.
+func (n *Namespace) tapNames() []string {
+	return append(slices.Collect(maps.Keys(n.Taps)), bridges.NamespaceTaps(n.Name)...)
+}
+
+// destroyTaps marks the taps of the namespace as defunct.
 func (n *Namespace) destroyTaps() error {
-	for t := range n.Taps {
+	for _, t := range n.tapNames() {
 		tap, err := bridges.FindTap(t)
 		if err != nil {
 			// tap went away with its bridge, nothing left to delete
