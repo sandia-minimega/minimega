@@ -1348,17 +1348,22 @@ func (ns *Namespace) Start(target string) error {
 }
 
 func (ns *Namespace) clearCCMount(s string) error {
+	var errs []error
+
 	for uuid, mnt := range ns.ccMounts {
-		switch s {
-		case "", uuid, mnt.Name, mnt.Path:
-			// match
-		default:
+		if !mnt.matches(uuid, s) {
 			continue
 		}
 
 		if mnt.Path != "" {
-			if err := syscall.Unmount(mnt.Path, 0); err != nil {
-				log.Error("unable to unmount %s: %v", mnt.Path, err)
+			err := unmount(mnt.Path, 0)
+			if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOENT) {
+				log.Warn("%s is not mounted: %v", mnt.Path, err)
+			} else if err != nil {
+				err = fmt.Errorf("unable to unmount %s: %w", mnt.Path, err)
+				log.Errorln(err)
+				errs = append(errs, err)
+				continue
 			}
 		}
 
@@ -1377,7 +1382,7 @@ func (ns *Namespace) clearCCMount(s string) error {
 		delete(ns.ccMounts, uuid)
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // GetNamespace returns the active namespace.

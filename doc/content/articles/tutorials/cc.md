@@ -468,7 +468,8 @@ clear cc mount [uuid or name or path].
 ```
 
 Without an argument, `clear cc mount` clears all mounts. This also occurs when
-you call `clear cc`.
+you call `clear cc`. If an unmount fails, for example because the mount is in
+use, `clear cc mount` returns an error and keeps the mount in the list.
 
 <a id="TOC_6."></a>
 

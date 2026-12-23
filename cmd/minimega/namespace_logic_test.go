@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1756,43 +1757,201 @@ func TestClearCCMount(t *testing.T) {
 	ns := nsTNew(t, "mounts")
 	vm := nsTVM(1, ns.Name, "local")
 	ns.VMs.m[1] = vm
-	dir := t.TempDir()
 
-	for _, tc := range []struct{ name, arg, gone string }{
-		{"UUID", "uuid-a", "uuid-a"},
-		{"name", "name-b", "uuid-b"},
-		{"path of a folder that is not a mount", dir, ""},
-		{"local VM", "local", vm.UUID},
-		{"no match", "nothing", ""},
+	const busyD, busyE = "unable to unmount /d: device or resource busy", "unable to unmount /e: device or resource busy"
+	for _, tc := range []struct {
+		name, arg string
+		d, e      error // of the unmount of /d and /e
+		unmounts  []string
+		gone      []string
+		want      []string // lines of the error
+	}{
+		{"UUID", "uuid-a", nil, nil, nil, []string{"uuid-a"}, nil},
+		{"name", "name-b", nil, nil, nil, []string{"uuid-b"}, nil},
+		{"local VM", "local", nil, nil, nil, []string{vm.UUID}, nil},
+		{"no match", "nothing", nil, nil, nil, nil, nil},
+		{"path", "/d", nil, nil, []string{"/d"}, []string{"uuid-d"}, nil},
+		{"not mounted", "/d", syscall.EINVAL, nil, []string{"/d"}, []string{"uuid-d"}, nil},
+		{"no folder", "/d", syscall.ENOENT, nil, []string{"/d"}, []string{"uuid-d"}, nil},
+		{"busy", "/d", syscall.EBUSY, nil, []string{"/d"}, nil, []string{busyD}},
+		{"all, one busy", "", syscall.EBUSY, nil, []string{"/d", "/e"}, []string{"uuid-a", "uuid-b", vm.UUID, "uuid-e"}, []string{busyD}},
+		{"all, two busy", "", syscall.EBUSY, syscall.EBUSY, []string{"/d", "/e"}, []string{"uuid-a", "uuid-b", vm.UUID}, []string{busyD, busyE}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns.ccMounts = map[string]ccMount{
 				"uuid-a": {Name: "name-a"},
 				"uuid-b": {Name: "name-b"},
 				vm.UUID:  {Name: "local"},
-				"uuid-d": {Name: "name-d", Path: dir},
+				"uuid-d": {Name: "name-d", Path: "/d"},
+				"uuid-e": {Name: "name-e", Path: "/e"},
 			}
 			want := maps.Clone(ns.ccMounts)
-			delete(want, tc.gone)
-			logs := nsTLog(t, log.ERROR)
+			for _, uuid := range tc.gone {
+				delete(want, uuid)
+			}
+			var unmounts []string
+			nsTUnmount(t, func(path string) error {
+				unmounts = append(unmounts, path)
+				return map[string]error{"/d": tc.d, "/e": tc.e}[path]
+			})
 
-			err := ns.clearCCMount(tc.arg)
-			if err != nil && tc.arg != dir {
-				t.Errorf("clearCCMount: %v", err)
+			var got []string
+			if err := ns.clearCCMount(tc.arg); err != nil {
+				got = strings.Split(err.Error(), "\n")
 			}
-			if tried := err != nil || strings.Contains(logs.String(), "unable to unmount "+dir); tried != (tc.arg == dir) {
-				t.Errorf("unmount of %v tried = %v, want %v", dir, tried, tc.arg == dir)
+			slices.Sort(got)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("errors (-want +got):\n%s", diff)
 			}
-
-			got := maps.Clone(ns.ccMounts)
-			if tc.arg == dir {
-				// the unmount fails, so only the other records matter
-				delete(got, "uuid-d")
-				delete(want, "uuid-d")
+			slices.Sort(unmounts)
+			if diff := cmp.Diff(tc.unmounts, unmounts); diff != "" {
+				t.Errorf("unmounts (-want +got):\n%s", diff)
 			}
-			if diff := cmp.Diff(want, got); diff != "" {
+			if diff := cmp.Diff(want, ns.ccMounts); diff != "" {
 				t.Errorf("mounts (-want +got):\n%s", diff)
 			}
 		})
 	}
+}
+
+// nsTUnmount replaces unmount until the test ends.
+func nsTUnmount(t *testing.T, fn func(path string) error) {
+	t.Helper()
+
+	old := unmount
+	unmount = func(path string, _ int) error { return fn(path) }
+	t.Cleanup(func() { unmount = old })
+}
+
+// "clear cc mount" reported success for a mount that stayed.
+func TestClearCCMountCommand(t *testing.T) {
+	ns := nsTNew(t, "mountcmd")
+	unmounts := 0
+	var unmountErr error
+	nsTUnmount(t, func(string) error {
+		unmounts++
+		return unmountErr
+	})
+
+	// the error of the fan out comes back too
+	for _, cmd := range []string{"clear cc mount", "clear cc"} {
+		ns.setHosts(map[string]bool{"h[": true})
+		ns.ccMounts = map[string]ccMount{"uuid-a": {Name: "a", Path: "/m"}}
+
+		if got, want := runCmd(t, ns, cmd)[0].Error, "unterminated '['"; !strings.Contains(got, want) {
+			t.Errorf("%v: error = %q, want %q", cmd, got, want)
+		}
+		if len(ns.ccMounts) != 0 {
+			t.Errorf("%v: mounts = %v, want none", cmd, ns.ccMounts)
+		}
+	}
+
+	unmountErr = syscall.EBUSY
+	for _, hosts := range []map[string]bool{{hostname: true}, {}} {
+		for _, cmd := range []string{"clear cc mount", "clear cc"} {
+			unmounts = 0
+			ns.setHosts(hosts)
+			ns.ccMounts = map[string]ccMount{"uuid-a": {Name: "a", Addr: hostname + ":1", Path: "/m"}}
+			ns.ccPrefix = "p"
+
+			if got, want := runCmd(t, ns, cmd)[0].Error, "unable to unmount /m: device or resource busy"; got != want {
+				t.Errorf("hosts %v, %v: error = %q, want %q", hosts, cmd, got, want)
+			}
+			if len(ns.ccMounts) != 1 {
+				t.Errorf("hosts %v, %v: mounts = %v, want the mount that failed", hosts, cmd, ns.ccMounts)
+			}
+			// the command still runs on the hosts of the namespace
+			if want := 1 + len(hosts); unmounts != want {
+				t.Errorf("hosts %v, %v: %d unmounts, want %d", hosts, cmd, unmounts, want)
+			}
+			if cmd == "clear cc" && hosts[hostname] && ns.ccPrefix != "" {
+				t.Errorf("prefix after clear cc = %q, want none", ns.ccPrefix)
+			}
+		}
+	}
+
+	runCmdOK(t, nil, "clear namespace mountcmd")
+	if got := ListNamespaces(); slices.Contains(got, "mountcmd") {
+		t.Errorf("namespaces = %v, want no mountcmd", got)
+	}
+}
+
+// After a failed unmount, the fan out made the host of the VM close the
+// connection of the mount that stayed.
+func TestClearCCMountRemote(t *testing.T) {
+	ns := nsTNew(t, "mountremote")
+	ns.setHosts(map[string]bool{"busy": true, "free": true})
+	nsTUnmount(t, func(path string) error {
+		if path == "/a" {
+			return syscall.EBUSY
+		}
+		return nil
+	})
+
+	// the commands to the other hosts are not in the history
+	var mu sync.Mutex
+	var sent []string
+	old := minicli.Preprocessor
+	minicli.Preprocessor = func(c *minicli.Command) error {
+		if strings.HasPrefix(c.Original, "mesh send") {
+			mu.Lock()
+			defer mu.Unlock()
+			sent = append(sent, c.Original)
+		}
+		return old(c)
+	}
+	t.Cleanup(func() { minicli.Preprocessor = old })
+
+	const (
+		toBusy = `mesh send "busy" namespace "mountremote" `
+		toFree = `mesh send "free" namespace "mountremote" `
+	)
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"clear cc mount", []string{toBusy + "clear cc mount uuid-b", toFree + "clear cc mount"}},
+		{"clear cc mount a", []string{toFree + "clear cc mount a"}},
+		{"clear cc mount uuid-a", []string{toFree + "clear cc mount uuid-a"}},
+		{"clear cc", []string{
+			toBusy + "clear cc commands",
+			toBusy + "clear cc filter",
+			toBusy + "clear cc mount uuid-b",
+			toBusy + "clear cc prefix",
+			toBusy + "clear cc responses",
+			toFree + "clear cc",
+		}},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			sent = nil
+			ns.ccMounts = map[string]ccMount{
+				"uuid-a": {Name: "a", Addr: "busy:1", Path: "/a"},
+				"uuid-b": {Name: "b", Addr: "busy:2", Path: "/b"},
+				"uuid-c": {Name: "c", Addr: "free:1", Path: "/c"},
+			}
+
+			if got, want := runCmd(t, ns, tc.cmd)[0].Error, "unable to unmount /a: device or resource busy"; got != want {
+				t.Errorf("error = %q, want %q", got, want)
+			}
+			if _, ok := ns.ccMounts["uuid-a"]; !ok {
+				t.Errorf("mounts = %v, want uuid-a in it", ns.ccMounts)
+			}
+			slices.Sort(sent)
+			if diff := cmp.Diff(tc.want, sent); diff != "" {
+				t.Errorf("commands (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// the mount of a that stays has no effect on a command for a different mount
+	t.Run("other", func(t *testing.T) {
+		ns.setHosts(map[string]bool{"busy": true})
+		for _, cmd := range []string{"clear cc mount b", "clear cc filter"} {
+			sent = nil
+			runCmdOK(t, ns, cmd)
+			if diff := cmp.Diff([]string{toBusy + cmd}, sent); diff != "" {
+				t.Errorf("commands (-want +got):\n%s", diff)
+			}
+		}
+	})
 }

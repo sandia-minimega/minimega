@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -32,6 +33,12 @@ type ccMount struct {
 	Addr string
 	// Path where the filesystem is mounted
 	Path string
+}
+
+// matches reports whether s, the argument of "clear cc mount", selects the
+// mount of the VM with the UUID. An empty s selects each mount.
+func (m ccMount) matches(uuid, s string) bool {
+	return s == "" || s == uuid || s == m.Name || s == m.Path
 }
 
 func init() {
@@ -1512,6 +1519,38 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 	return
 }
 
+// clearCCMountCommands creates the fan out of c after clearCCMount(id). mounts
+// has the records from before that call. The host of a VM whose mount failed to
+// unmount must keep its connection, so instead of c it gets the commands in rest
+// and a clear of each mount that is gone.
+func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts map[string]ccMount, rest ...string) []*minicli.Command {
+	busy := map[string]bool{}
+	gone := map[string][]string{}
+	for uuid, mnt := range mounts {
+		host, _, _ := strings.Cut(mnt.Addr, ":")
+		if _, ok := ns.ccMounts[uuid]; !ok {
+			gone[host] = append(gone[host], "clear cc mount "+uuid)
+		} else if host != hostname && mnt.matches(uuid, id) {
+			busy[host] = true
+		}
+	}
+
+	var hosts []string
+	var cmds []*minicli.Command
+	for host := range ns.hostSet() {
+		if !busy[host] {
+			hosts = append(hosts, host)
+			continue
+		}
+
+		for _, line := range slices.Concat(rest, gone[host]) {
+			cmds = append(cmds, namespaceHostCommands(ns, []string{host}, minicli.MustCompile(line))...)
+		}
+	}
+
+	return append(namespaceHostCommands(ns, hosts, c), cmds...)
+}
+
 func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// local behavior, see cli.go
 	if c.Source != "" {
@@ -1545,16 +1584,23 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		return nil
 	}
 
-	// local clean up
-	if len(c.BoolArgs) == 0 {
-		// clear mounts too (not a sub handler)
-		if err := ns.clearCCMount(""); err != nil {
-			return err
-		}
+	if len(c.BoolArgs) != 0 {
+		return consume(runCommands(namespaceCommands(ns, c)...))
 	}
 
-	// fan out behavior
-	return consume(runCommands(namespaceCommands(ns, c)...))
+	// local clean up, clear mounts too (not a sub handler)
+	mounts := maps.Clone(ns.ccMounts)
+	mountErr := ns.clearCCMount("")
+
+	// fan out behavior, also after a failed unmount
+	cmds := clearCCMountCommands(ns, c, "", mounts,
+		"clear cc commands", "clear cc filter", "clear cc prefix", "clear cc responses")
+	err := consume(runCommands(cmds...))
+	if mountErr != nil {
+		return mountErr
+	}
+
+	return err
 }
 
 func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
@@ -1564,18 +1610,19 @@ func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	id := c.StringArgs["uuid"]
 
-	if err := ns.clearCCMount(id); err != nil {
-		resp.Error = err.Error()
+	mounts := maps.Clone(ns.ccMounts)
+	err := ns.clearCCMount(id)
 
-		respChan <- minicli.Responses{resp}
-		return
+	// the other hosts clear their mounts also after a failed unmount
+	if c.Source == "" {
+		cmds := clearCCMountCommands(ns, c, id, mounts)
+		if err2 := consume(runCommands(cmds...)); err == nil {
+			err = err2
+		}
 	}
 
-	if c.Source == "" {
-		err := consume(runCommands(namespaceCommands(ns, c)...))
-		if err != nil {
-			resp.Error = err.Error()
-		}
+	if err != nil {
+		resp.Error = err.Error()
 	}
 
 	respChan <- minicli.Responses{resp}
