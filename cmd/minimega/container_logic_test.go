@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -354,5 +355,90 @@ func TestContainerNuke(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "unable to kill 101") {
 		t.Error("the log has an error for a process that is gone")
+	}
+}
+
+// Bug: the launch ignored a failed write of the UUID file. It now fails before
+// it opens its pipes.
+func TestContainerLaunchErrorPipes(t *testing.T) {
+	// the garbage collector also closes the files
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	setContainerInit(t, nil)
+	vm := testContainer(t, false)
+	ctrTWrite(t, vm.path("uuid/file"), "")
+
+	pipes := func() (n int) {
+		t.Helper()
+		fds, err := filepath.Glob("/proc/self/fd/*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fd := range fds {
+			if target, err := os.Readlink(fd); err == nil && strings.HasPrefix(target, "pipe:") {
+				n++
+			}
+		}
+		return n
+	}
+
+	before := pipes()
+	if err := vm.Launch(); err == nil || !strings.HasPrefix(err.Error(), "uuid: ") {
+		t.Fatalf("launch: %v, want an error for the UUID file", err)
+	}
+	if after := pipes(); after > before {
+		t.Errorf("open pipe files: %v after the launch, %v before", after, before)
+	}
+}
+
+// A launch that fails before the start of the shim sets the error state, and
+// its error has the step.
+func TestContainerLaunchPrepareErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		prepare func(t *testing.T, vm *ContainerVM)
+		want    string
+	}{
+		{"alias exists", func(t *testing.T, vm *ContainerVM) {
+			ctrTWrite(t, filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID), "")
+		}, "createInstancePathAlias: "},
+		// Bug: the container started, and it had the UUID of the host.
+		{"uuid is a folder", func(t *testing.T, vm *ContainerVM) {
+			ctrTWrite(t, vm.path("uuid/file"), "")
+		}, "uuid: open"},
+		{"fifo is a folder", func(t *testing.T, vm *ContainerVM) {
+			vm.Fifos = 1
+			ctrTWrite(t, vm.path("fifo0/file"), "")
+		}, "fifo: remove"},
+		{"volume below a file", func(t *testing.T, vm *ContainerVM) {
+			file := filepath.Join(t.TempDir(), "file")
+			ctrTWrite(t, file, "")
+			vm.VolumePaths = map[string]string{"/v": filepath.Join(file, "v")}
+		}, "start container: mkdir"},
+		{"overlay folder is a file", func(t *testing.T, vm *ContainerVM) {
+			vm.Snapshot = true
+			ctrTWrite(t, vm.path("fs"), "")
+		}, "overlayMount: mkdir"},
+		{"work folder is a file", func(t *testing.T, vm *ContainerVM) {
+			vm.Snapshot = true
+			ctrTWrite(t, vm.path("fs_work"), "")
+		}, "overlayMount: mkdir"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setContainerInit(t, nil)
+			vm := testContainer(t, false)
+			tt.prepare(t, vm)
+
+			err := vm.Launch()
+			if err == nil || !strings.HasPrefix(err.Error(), tt.want) {
+				t.Errorf("launch: %v, want %q", err, tt.want)
+			}
+			if got := vm.GetState(); got != VM_ERROR {
+				t.Errorf("state %v, want %v", got, VM_ERROR)
+			}
+			if got, want := vm.Tag("error"), fmt.Sprint(err); got != want {
+				t.Errorf("error tag %q, want %q", got, want)
+			}
+		})
 	}
 }

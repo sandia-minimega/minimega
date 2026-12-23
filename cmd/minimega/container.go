@@ -893,6 +893,13 @@ func (vm *ContainerVM) launch() error {
 
 	mustWrite(vm.path("name"), vm.Name)
 
+	// create the uuid path that will bind mount into sysfs in the
+	// container
+	uuidPath := vm.path("uuid")
+	if err := ioutil.WriteFile(uuidPath, []byte(vm.UUID+"\n"), 0400); err != nil {
+		return vm.setErrorf("uuid: %v", err)
+	}
+
 	// the child process will communicate with a fake console using pipes
 	// to mimic stdio, and a fourth pipe for logging before the child execs
 	// into the init program
@@ -910,11 +917,6 @@ func (vm *ContainerVM) launch() error {
 	if err != nil {
 		return vm.setErrorf("pipe: %v", err)
 	}
-
-	// create the uuid path that will bind mount into sysfs in the
-	// container
-	uuidPath := vm.path("uuid")
-	ioutil.WriteFile(uuidPath, []byte(vm.UUID+"\n"), 0400)
 
 	// create fifos
 	if err = mkfifos(vm.instancePath, vm.Fifos); err != nil {
