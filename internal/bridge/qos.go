@@ -40,6 +40,11 @@ type qos struct {
 	Rate  string
 }
 
+// keptQos has the QoS of the taps that left a bridge, by tap name. RestoreQos
+// takes it, because Open vSwitch deletes the qdisc of a device that it adds to a
+// bridge. bridgeLock protects it.
+var keptQos = map[string]*qos{}
+
 func (t *Tap) removeQos() error {
 	if t.qos == nil && !t.qosUnknown {
 		return nil
@@ -228,6 +233,55 @@ func (t *Tap) getQos() []QosOption {
 	}
 
 	return ops
+}
+
+// applyQos gives the device the QoS of the tap again. When tc refuses it, the tap
+// has no QoS.
+func (t *Tap) applyQos() error {
+	if t.qos == nil {
+		return nil
+	}
+
+	apply := t.qosNetem
+	if t.qos.Rate != "" {
+		apply = t.qosTbf
+	}
+
+	if err := apply(); err != nil {
+		t.qos, t.qosUnknown = nil, true
+		return fmt.Errorf("unable to restore the qos of tap %v: %w", t.Name, err)
+	}
+
+	return nil
+}
+
+// RestoreQos gives a tap the QoS that it had before RemoveTap. Call it after
+// AddTap. It does nothing when the tap had no QoS.
+func (b *Bridge) RestoreQos(tap string) error {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	t, ok := b.taps[tap]
+	if !ok || keptQos[tap] == nil {
+		return nil
+	}
+
+	t.qos = keptQos[tap]
+	delete(keptQos, tap)
+
+	return t.applyQos()
+}
+
+// RemoveKeptQos drops the QoS that RestoreQos would give a tap that is on no
+// bridge. It returns false when there is none.
+func (b Bridges) RemoveKeptQos(tap string) bool {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	_, ok := keptQos[tap]
+	delete(keptQos, tap)
+
+	return ok
 }
 
 func (b *Bridge) RemoveQos(tap string) error {

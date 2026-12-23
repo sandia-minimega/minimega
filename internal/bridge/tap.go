@@ -72,6 +72,7 @@ func (b *Bridge) CreateTap(tap, mac string, vlan int) (string, error) {
 	err := createTap(tap)
 	if err == nil {
 		created = true
+		delete(keptQos, tap)
 		err = upInterface(tap, false)
 	}
 	if err == nil {
@@ -301,7 +302,7 @@ func (b *Bridge) destroyTap(t string) error {
 
 // RemoveTap removes a tap from the bridge but doesn't remove the underlying
 // device so that it may be added to another bridge. See `Bridge.AddTap`. The
-// tap mirrors from and to the tap go away.
+// tap mirrors from and to the tap go away. See `Bridge.RestoreQos` for its QoS.
 func (b *Bridge) RemoveTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -346,6 +347,11 @@ func (b *Bridge) RemoveTap(tap string) error {
 
 	delete(b.taps, tap)
 	b.dropTapMirrors(tap)
+
+	// a tap with no QoS keeps the entry of an earlier RemoveTap
+	if t.qos != nil {
+		keptQos[tap] = t.qos
+	}
 
 	return nil
 }

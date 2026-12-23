@@ -5,10 +5,12 @@
 package bridge
 
 import (
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -239,4 +241,189 @@ func TestMirrorOwner(t *testing.T) {
 
 	b.setDestroyed()
 	check("destroyed bridge", map[string]string{"dst2": "none"})
+}
+
+// keepQos makes keptQos have only a QoS of the tap until the test ends.
+func keepQos(t *testing.T, tap string) {
+	t.Helper()
+
+	old := keptQos
+	t.Cleanup(func() { keptQos = old })
+	keptQos = map[string]*qos{tap: {Loss: "5"}}
+}
+
+// Bug: a tap that moved to another bridge or VLAN lost its QoS.
+func TestRestoreQos(t *testing.T) {
+	var out string
+	var fail error
+	b, cmds := qosBridge(t, &out, &fail)
+	keepQos(t, "other")
+
+	const (
+		tbf   = "tc qdisc replace root dev vm tbf rate 1mbit burst 10.000kbit latency 20ms"
+		netem = "tc qdisc replace root dev vm netem delay 10ms loss 5"
+	)
+	move := func() error {
+		t.Helper()
+		if err := b.RemoveTap("vm"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.AddTap("vm", "", 5, false); err != nil {
+			t.Fatal(err)
+		}
+		cmds.cmds = nil
+		return b.RestoreQos("vm")
+	}
+
+	for _, tc := range []struct {
+		ops  []QosOption
+		want string
+	}{
+		{[]QosOption{{Rate, "1mbit"}}, tbf},
+		{[]QosOption{{Loss, "5"}, {Delay, "10ms"}}, netem},
+	} {
+		for _, op := range tc.ops {
+			if err := b.UpdateQos("vm", op); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := move(); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.GetQos("vm"); !slices.Equal(got, tc.ops) || !slices.Equal(cmds.cmds, []string{tc.want}) {
+			t.Errorf("after the move: QoS %v and commands %q, want %v and %q", got, cmds.cmds, tc.ops, tc.want)
+		}
+	}
+
+	// the second RemoveTap finds a tap with no QoS and keeps the one of the first
+	if err := b.RemoveTap("vm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddTap("vm", "", 5, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := move(); err != nil || b.GetQos("vm") == nil {
+		t.Errorf("RestoreQos after two moves = %v with the QoS %v, want the QoS", err, b.GetQos("vm"))
+	}
+
+	// tc refuses the QoS, so the state of the device is not known
+	out, fail = "refused", exec.ErrNotFound
+	if err := move(); err == nil || err.Error() != "unable to restore the qos of tap vm: refused" {
+		t.Errorf("RestoreQos = %v, want the output of tc", err)
+	}
+	fail, cmds.cmds = nil, nil
+	if got := b.GetQos("vm"); got != nil {
+		t.Errorf("QoS after a refused tc: %v, want none", got)
+	}
+	if err := b.RemoveQos("vm"); err != nil || !slices.Equal(cmds.cmds, []string{"tc qdisc del dev vm root"}) {
+		t.Errorf("RemoveQos = %v with the commands %q, want one delete", err, cmds.cmds)
+	}
+
+	// nothing to restore
+	cmds.cmds = nil
+	for _, tap := range []string{"vm", "other"} {
+		if err := b.RestoreQos(tap); err != nil || len(cmds.cmds) != 0 {
+			t.Errorf("RestoreQos(%v) = %v with the commands %q, want neither", tap, err, cmds.cmds)
+		}
+	}
+	if keptQos["other"] == nil {
+		t.Error("RestoreQos of a tap that is not on the bridge forgot its QoS")
+	}
+}
+
+// A new device must not get the QoS of an old one with its name.
+func TestKeptQosForgotten(t *testing.T) {
+	const name = "mmtkept"
+
+	check := func(t *testing.T) {
+		t.Helper()
+		if q := keptQos[name]; q != nil {
+			t.Errorf("the QoS %+v of %v stays", *q, name)
+		}
+	}
+
+	t.Run("CreateTap and DestroyTap", func(t *testing.T) {
+		testenv.NetNS(t)
+		requireNetAdmin(t)
+		useFakeCommands(t)
+		cleanupLinks(t, name)
+
+		keepQos(t, name)
+		if _, err := newTestBridge(ovsReaper{}).CreateTap(name, "", 5); err != nil {
+			t.Fatal(err)
+		}
+		check(t)
+
+		// the device of the failed create is not the one of the QoS
+		keepQos(t, name)
+		if _, err := newTestBridge(ovsReaper{}).CreateTap(name, "", 5); err == nil || keptQos[name] == nil {
+			t.Errorf("CreateTap with a taken name = %v and the QoS %v, want an error and the QoS", err, keptQos[name])
+		}
+
+		if err := DestroyTap(name); err != nil {
+			t.Fatal(err)
+		}
+		check(t)
+	})
+
+	t.Run("CreateContainerTap", func(t *testing.T) {
+		useFakeCommands(t)
+		keepQos(t, name)
+		if _, err := newTestBridge(ovsReaper{}).CreateContainerTap(name, "ns", "00:11:22:33:44:55", 5, 0); err != nil {
+			t.Fatal(err)
+		}
+		check(t)
+	})
+}
+
+// TestOVSMoveTap checks the queue discipline and the mirrors of a real tap that
+// moves. Open vSwitch deletes the queue discipline of a device that it adds.
+func TestOVSMoveTap(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl", "ovs-ofctl", "tc")
+
+	const name = "mmtmv"
+	_, br := newOVSBridge(t, name)
+
+	var taps []string
+	for range 3 {
+		tap, err := br.CreateTap("", "", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanupLinks(t, tap)
+		taps = append(taps, tap)
+	}
+	tap := taps[0]
+	wantQdisc := func(step string) {
+		t.Helper()
+		out, err := exec.Command("tc", "qdisc", "show", "dev", tap).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tc qdisc show: %v: %s", err, out)
+		}
+		if !strings.Contains(string(out), "tbf") {
+			t.Errorf("%v: queue disciplines %q, want tbf", step, out)
+		}
+	}
+
+	if err := br.UpdateQos(tap, QosOption{Rate, "1mbit"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := br.CreateMirror(tap, taps[1], "exp"); err != nil {
+		t.Fatal(err)
+	}
+	wantQdisc("new QoS")
+
+	if err := br.RemoveTap(tap); err != nil {
+		t.Fatal(err)
+	}
+	if err := br.AddTap(tap, "", 6, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := br.RestoreQos(tap); err != nil {
+		t.Error(err)
+	}
+	wantQdisc("move")
+	if got, err := ListMirrors(name); err != nil || len(got) != 0 {
+		t.Errorf("ListMirrors after the move = %+v, %v, want none", got, err)
+	}
 }

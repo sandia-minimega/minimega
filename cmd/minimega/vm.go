@@ -756,6 +756,12 @@ func (vm *BaseVM) ClearQos(tap uint) error {
 		return fmt.Errorf("invalid tap index specified: %d", tap)
 	}
 	nc := vm.Networks[tap]
+
+	// the next connect restores the QoS of a disconnected interface
+	if nc.VLAN == DisconnectedVLAN && bridges.RemoveKeptQos(nc.Tap) {
+		return nil
+	}
+
 	b, err := getBridge(nc.Bridge)
 	if err != nil {
 		return err
@@ -863,7 +869,7 @@ func (vm *BaseVM) connectTap(dst *bridge.Bridge, nic *NetConfig, vlan int) error
 
 	nic.Alias, nic.Bridge, nic.VLAN = vlanAlias(vm.Namespace, vlan), dst.Name, vlan
 
-	return err
+	return errors.Join(err, dst.RestoreQos(nic.Tap))
 }
 
 // vlanAlias returns the text that lookupVLAN turns into vlan in the namespace:
