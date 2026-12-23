@@ -460,6 +460,11 @@ func (vm *KvmVM) Flush() error {
 	defer vm.lock.Unlock()
 
 	for _, net := range vm.Networks {
+		// a launch that failed did not make this tap
+		if net.Tap == "" {
+			continue
+		}
+
 		// Handle already disconnected taps differently since they aren't
 		// assigned to any bridges.
 		if net.VLAN == DisconnectedVLAN {
