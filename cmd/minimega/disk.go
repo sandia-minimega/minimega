@@ -152,7 +152,7 @@ func checkDiskInUse(path string) (bool, error) {
 
 // diskCreate creates a new disk image, dst, of given size/format.
 func diskCreate(format, dst, size string) error {
-	out, err := processWrapper("qemu-img", "create", "-f", format, dst, size)
+	out, err := processWrapper("qemu-img", "create", "-f", format, "--", dst, size)
 	if err != nil {
 		log.Error("diskCreate: %v", out)
 		return err
