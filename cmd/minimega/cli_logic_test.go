@@ -5,6 +5,7 @@
 package main
 
 import (
+	"archive/tar"
 	"errors"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/peterh/liner"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -220,5 +222,92 @@ func TestCLILocalReadError(t *testing.T) {
 	}
 	if n := logged("bad file descriptor"); n != 1 {
 		t.Errorf("the error was logged %d times, want 1", n)
+	}
+}
+
+// cliTTar writes an archive with the given entries and returns its path. A
+// name with a slash at the end is a folder, a name with "=>" is a hard link,
+// and each other name is a file that contains its name.
+func cliTTar(t *testing.T, dir, name string, entries ...string) string {
+	t.Helper()
+
+	testenv.RequireCommands(t, "tar")
+
+	var b strings.Builder
+	w := tar.NewWriter(&b)
+	for _, e := range entries {
+		h := &tar.Header{Name: e, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(e))}
+		if strings.HasSuffix(e, "/") {
+			h = &tar.Header{Name: e, Typeflag: tar.TypeDir, Mode: 0o755}
+		} else if link, dst, ok := strings.Cut(e, "=>"); ok {
+			h = &tar.Header{Name: link, Linkname: dst, Typeflag: tar.TypeLink}
+		}
+
+		if err := w.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := io.WriteString(w, e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return cliTWrite(t, dir, name, b.String())
+}
+
+// cliTDir returns the names of the entries of dir.
+func cliTDir(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var res []string
+	for _, e := range entries {
+		res = append(res, e.Name())
+	}
+
+	return res
+}
+
+// "tar:" with an absolute path always failed.
+func TestCLIPreprocessTarAbsolutePath(t *testing.T) {
+	cliTFiles(t)
+	dir := t.TempDir()
+	path := cliTTar(t, dir, "abs.tar", "top/", "top/x")
+
+	got, err := cliPreprocess("tar:" + path)
+	if want := filepath.Join(dir, "top"); err != nil || got != want {
+		t.Fatalf("got %q, %v; want %q", got, err, want)
+	}
+	if b, err := os.ReadFile(filepath.Join(got, "x")); err != nil || string(b) != "top/x" {
+		t.Errorf("extracted file = %q, %v; want %q", b, err, "top/x")
+	}
+}
+
+// An archive name that is not a valid URL, such as /data/100%.tar, went to the
+// command with no change and no error.
+func TestCLIPreprocessTarNotURL(t *testing.T) {
+	cliTFiles(t)
+	dir := t.TempDir()
+	path := cliTTar(t, dir, "100%.tar", "top/", "top/x")
+
+	for _, scheme := range []string{"tar:", "TAR:"} {
+		got, err := cliPreprocess(scheme + path)
+		if want := filepath.Join(dir, "top"); err != nil || got != want {
+			t.Errorf("%s got %q, %v; want %q", scheme, got, err, want)
+		}
+	}
+
+	for _, v := range []string{"tar", "tarball:100%", "/tar:100%"} {
+		if got, err := cliPreprocess(v); err != nil || got != v {
+			t.Errorf("got %q, %v; want %q", got, err, v)
+		}
 	}
 }

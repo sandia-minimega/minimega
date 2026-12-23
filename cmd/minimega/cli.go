@@ -551,7 +551,13 @@ func cliPreprocess(v string) (string, error) {
 	// expand any ${var} or $var env variables
 	v = os.ExpandEnv(v)
 
-	if u, err := url.Parse(v); err == nil {
+	u, err := url.Parse(v)
+	if n := len("tar:"); len(v) >= n && strings.EqualFold(v[:n], "tar:") {
+		// the name of an archive, such as /a/100%.tar, can be an invalid URL
+		u, err = &url.URL{Scheme: "tar"}, nil
+	}
+
+	if err == nil {
 		switch u.Scheme {
 		case "file":
 			// iomeshage files are opaque ("file:name"). Leave "file://path",
@@ -591,11 +597,12 @@ func cliPreprocess(v string) (string, error) {
 		case "tar":
 			log.Debug("tar preprocessor")
 
-			path := u.Opaque
+			// url.Parse has no opaque part for "tar:/abs/path"
+			path := v[len("tar:"):]
 
-			if !filepath.IsAbs(u.Path) {
+			if !filepath.IsAbs(path) {
 				// not absolute -- try to fetch via meshage
-				v2, err := iomHelper(u.Opaque, "")
+				v2, err := iomHelper(path, "")
 				if err != nil {
 					return v, err
 				}
