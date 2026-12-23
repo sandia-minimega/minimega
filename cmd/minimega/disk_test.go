@@ -119,6 +119,12 @@ func TestParseInjectPairs(t *testing.T) {
 			in:      []string{"src1:dst", "src2:dst"},
 			wantErr: true,
 		},
+		{
+			// the pair with the empty source was dropped
+			name:    "duplicate destination, empty first source",
+			in:      []string{":/d", "b:/d"},
+			wantErr: true,
+		},
 	}
 
 	for _, c := range cases {

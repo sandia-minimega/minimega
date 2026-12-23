@@ -880,7 +880,7 @@ func parseInjectPairs(files []string) (map[string]string, error) {
 			return nil, errors.New("malformed command; expected src:dst pairs")
 		}
 
-		if pairs[parts[1]] != "" {
+		if _, ok := pairs[parts[1]]; ok {
 			return nil, fmt.Errorf("destination appears twice: `%v`", parts[1])
 		}
 
