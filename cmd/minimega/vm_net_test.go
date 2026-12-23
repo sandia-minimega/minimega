@@ -93,6 +93,56 @@ func vmTOnBridge(t *testing.T, o *vmTOVS, n int) (*Namespace, *KvmVM) {
 	return ns, vm
 }
 
+// Bug: after a failed "vm net connect", the interface was on no bridge, and each
+// later connect and disconnect failed with "unknown tap".
+func TestNetConnectAfterFailure(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 1)
+	vm.Networks = append(vm.Networks, NetConfig{Alias: "lan1", VLAN: 101, Bridge: "nosuch", Tap: "vmt1"})
+
+	for _, tc := range []struct{ cmd, fail, err, saved string }{
+		{"vm net connect vm0 0 lan2", "del-port", "remove port failed", ""},
+		{"vm net disconnect vm0 0", "del-port", "remove port failed", "lo,lan1"},
+		{"vm net connect vm0 0 lan2 lo", "add-port", "add port", `""`},
+		{"vm net disconnect vm0 0", "", "", `""`},
+		{"vm net connect vm0 0 lan2 lo", "", "", "lo,lan2"},
+		{"vm net connect vm0 0 other//lan", "", "", "lo,other//lan"},
+		{"vm net connect vm0 0 123", "", "", "lo,123"},
+		{"vm net disconnect vm0 0", "", "", `""`},
+		{"vm net connect vm0 1 lan2 lo", "add-br", "refused", `"" nosuch,lan1`},
+	} {
+		o.fail(t, tc.fail)
+		if got := runCmd(t, ns, tc.cmd)[0].Error; (got == "") != (tc.err == "") || !strings.Contains(got, tc.err) {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+		if tc.saved == "" {
+			tc.saved = "lo,lan1"
+		}
+		if config, _ := savedBonds(t, vm.instancePath); !strings.Contains(config, "vm config networks "+tc.saved) {
+			t.Errorf("%q: saved configuration %q, want the network %v", tc.cmd, config, tc.saved)
+		}
+		if nic := vm.Networks[0]; nic.VLAN == DisconnectedVLAN && (nic.Bridge != "" || nic.Alias != "") {
+			t.Errorf("%q: disconnected interface has bridge %q and alias %q", tc.cmd, nic.Bridge, nic.Alias)
+		}
+	}
+}
+
+// A connect that fails after the interface left its bond reports both errors.
+func TestNetConnectBondErrors(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+	runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")
+
+	blockBondsFile(t, vm.instancePath)
+	o.fail(t, "add-port")
+	got := runCmdErr(t, ns, "vm net connect vm0 0 lan2")
+	for _, want := range []string{"add port", "unable to write bonds"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("error %q, want one with %q", got, want)
+		}
+	}
+}
+
 // Bug: a bond whose QinQ failed counted as a good bond.
 func TestBondErrorsOnBridge(t *testing.T) {
 	o := vmTNewOVS(t)

@@ -792,7 +792,10 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 
 	// Connect to the new bridge
 	if err := dst.AddTap(nic.Tap, nic.MAC, vlan, false); err != nil {
-		return err
+		// the tap left its old bridge, so a second try must not remove it again
+		nic.Alias, nic.Bridge, nic.VLAN = "", "", DisconnectedVLAN
+
+		return errors.Join(err, bondErr)
 	}
 
 	dst.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
