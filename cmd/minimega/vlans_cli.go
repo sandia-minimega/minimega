@@ -18,8 +18,6 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var VLANs = vlans.NewVLANs()
-
 // maxVLANUsers limits how many VLAN users an error message names.
 const maxVLANUsers = 10
 
