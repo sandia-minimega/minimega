@@ -6,6 +6,15 @@ on:
     branches: [master]
     # closed: only to cancel this PR's runs (see concurrency); jobs skip it
     types: [opened, synchronize, reopened, closed]
+    # Skip the live tests when a pull request changes only these paths. The
+    # Docs, Lint, DEB Build, and RPM Build workflows check them.
+    paths-ignore:
+      - "**.md"
+      - "doc/content/**"
+      - "doc/overrides/**"
+      - "LICENSES/**"
+      - "skills/**"
+      - "prek.toml"
 
 permissions:
   contents: read
