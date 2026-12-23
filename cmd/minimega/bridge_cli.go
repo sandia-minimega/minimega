@@ -251,8 +251,7 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	// need lock?
-	ns.Taps[tap] = true
+	ns.addName(ns.Taps, tap)
 
 	resp.Response = tap
 
@@ -272,8 +271,7 @@ func cliTapMirror(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	// need lock?
-	ns.Mirrors[dst] = true
+	ns.addName(ns.Mirrors, dst)
 
 	return nil
 }
@@ -324,8 +322,7 @@ func cliTapMirrorVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return err
 	}
 
-	// need lock?
-	ns.Mirrors[n2.Tap] = true
+	ns.addName(ns.Mirrors, n2.Tap)
 
 	return nil
 }
@@ -452,8 +449,7 @@ func cliTapSuggest(ns *Namespace, prefix string) []string {
 		res = append(res, Wildcard)
 	}
 
-	// TODO: need lock?
-	for tap := range ns.Taps {
+	for _, tap := range ns.listNames(ns.Taps) {
 		if strings.HasPrefix(tap, prefix) {
 			res = append(res, tap)
 		}

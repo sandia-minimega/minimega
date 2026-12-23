@@ -81,6 +81,7 @@ type Namespace struct {
 
 	// Names of mirrors associated with this namespace
 	Mirrors map[string]bool
+	tapMu   sync.Mutex // protects Taps and Mirrors
 
 	// How to determine which host is least loaded
 	HostSortBy string
@@ -307,7 +308,7 @@ func (n *Namespace) Destroy() error {
 // other tap that has a record with the namespace, such as a tap of a VM that
 // recovery skipped. A name can be there twice.
 func (n *Namespace) tapNames() []string {
-	return append(slices.Collect(maps.Keys(n.Taps)), bridges.NamespaceTaps(n.Name)...)
+	return append(n.listNames(n.Taps), bridges.NamespaceTaps(n.Name)...)
 }
 
 // destroyTaps marks the taps of the namespace as defunct.

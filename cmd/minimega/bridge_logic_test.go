@@ -5,13 +5,16 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/vishvananda/netlink"
 
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
 
@@ -100,4 +103,74 @@ func TestRecoverTapsErrors(t *testing.T) {
 
 	*f_base = path
 	wantErr(t, recoverHostTaps(), "unable to open taps file: ")
+}
+
+// netTLink makes dummy links, which take the place of the devices that Open
+// vSwitch makes for host taps.
+func netTLink(t *testing.T, names ...string) {
+	t.Helper()
+
+	for _, name := range names {
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
+		if err := netlink.LinkAdd(link); err != nil {
+			t.Fatalf("cannot add the link %v: %v", name, err)
+		}
+		t.Cleanup(func() { netlink.LinkDel(link) })
+	}
+}
+
+// netTBridge returns the fake Open vSwitch and a namespace that has the VM vm0
+// with n interfaces on the bridge lo.
+func netTBridge(t *testing.T, n int) (*vmTOVS, *Namespace) {
+	t.Helper()
+
+	o := vmTNewOVS(t)
+	ns, _ := vmTOnBridge(t, o, n)
+	ns.Taps, ns.Mirrors = map[string]bool{}, map[string]bool{}
+
+	return o, ns
+}
+
+// Bug: nothing locked the names of the mirrors and the host taps of a namespace,
+// and "concurrent map writes" ended the daemon.
+func TestMirrorNamesRace(t *testing.T) {
+	ns := &Namespace{Name: "ns", Mirrors: map[string]bool{}}
+
+	nsTRace(
+		func(i int) {
+			adoptMirrors([]bridge.MirrorInfo{{Output: fmt.Sprintf("mm_test_%d", i%8), Namespace: ns.Name}}, func(string) *Namespace { return ns })
+		},
+		// no bridge has such a mirror
+		func(int) { mirrorDelete(ns, Wildcard) },
+	)
+}
+
+func TestHostTapsInParallel(t *testing.T) {
+	o, ns := netTBridge(t, 1)
+
+	want := map[string]bool{}
+	for i := range 8 {
+		netTLink(t, fmt.Sprintf("nett%d", i))
+		want[fmt.Sprintf("nett%d", i)] = true
+		if err := o.br.RecoverTap(fmt.Sprintf("netm%d", i), "", 101, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run := func(format string) func(int) {
+		return func(i int) {
+			cmd := strings.ReplaceAll(format, "#", fmt.Sprint(i))
+			if got := runCmd(t, ns, cmd)[0].Error; got != "" {
+				t.Errorf("%q: error %q", cmd, got)
+			}
+		}
+	}
+	cliTParallel(8, run("tap create lan1 bridge lo name nett#"), run("tap"), run("tap mirror vmt0 netm# lo"))
+
+	if diff := cmp.Diff(want, ns.Taps); diff != "" {
+		t.Errorf("host taps of the namespace (-want +got):\n%s", diff)
+	}
+	if len(ns.Mirrors) != 8 {
+		t.Errorf("mirrors of the namespace %v, want 8", ns.Mirrors)
+	}
 }

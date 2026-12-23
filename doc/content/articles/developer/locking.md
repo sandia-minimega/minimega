@@ -150,6 +150,8 @@ These locks protect one part of a namespace each:
 - `captures.mu` protects the list of the captures and the settings for new
   captures. Do not hold it while you stop a capture or make its row, because
   both acquire the locks of the bridge.
+- `tapMu` protects the names of the host taps and of the mirrors. Use them only
+  with `addName`, `delName`, `hasName`, and `listNames`.
 
 Do not acquire other minimega locks while you hold one of them.
 

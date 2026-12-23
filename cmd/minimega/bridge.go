@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -59,6 +61,38 @@ func tapReaperStart() {
 			}
 		}
 	}()
+}
+
+// addName adds name to set, which is Taps or Mirrors.
+func (n *Namespace) addName(set map[string]bool, name string) {
+	n.tapMu.Lock()
+	defer n.tapMu.Unlock()
+
+	set[name] = true
+}
+
+// delName removes name from set, which is Taps or Mirrors.
+func (n *Namespace) delName(set map[string]bool, name string) {
+	n.tapMu.Lock()
+	defer n.tapMu.Unlock()
+
+	delete(set, name)
+}
+
+// hasName returns true if set, which is Taps or Mirrors, has name.
+func (n *Namespace) hasName(set map[string]bool, name string) bool {
+	n.tapMu.Lock()
+	defer n.tapMu.Unlock()
+
+	return set[name]
+}
+
+// listNames returns the sorted names of set, which is Taps or Mirrors.
+func (n *Namespace) listNames(set map[string]bool) []string {
+	n.tapMu.Lock()
+	defer n.tapMu.Unlock()
+
+	return slices.Sorted(maps.Keys(set))
 }
 
 // destroy all bridges
@@ -156,7 +190,7 @@ func hostTapList(ns *Namespace, resp *minicli.Response) {
 
 	// find all the host taps first
 	for _, tap := range bridges.HostTaps() {
-		if !ns.Taps[tap.Name] {
+		if !ns.hasName(ns.Taps, tap.Name) {
 			continue
 		}
 
@@ -178,7 +212,7 @@ func hostTapDelete(ns *Namespace, s string) error {
 			return err
 		} else if !tap.Host {
 			return errors.New("not a host tap")
-		} else if !ns.Taps[tap.Name] {
+		} else if !ns.hasName(ns.Taps, tap.Name) {
 			return errors.New("not a host tap in active namespace")
 		}
 
@@ -192,7 +226,7 @@ func hostTapDelete(ns *Namespace, s string) error {
 		}
 
 		// update the host taps for the namespace
-		delete(ns.Taps, tap.Name)
+		ns.delName(ns.Taps, tap.Name)
 		return nil
 	}
 
@@ -201,7 +235,7 @@ func hostTapDelete(ns *Namespace, s string) error {
 	if s == Wildcard {
 		// try every tap, so that one error does not keep the others
 		var errs []error
-		for tap := range ns.Taps {
+		for _, tap := range ns.listNames(ns.Taps) {
 			if err := delTap(tap); err != nil {
 				errs = append(errs, fmt.Errorf("%v: %w", tap, err))
 			}
@@ -308,7 +342,8 @@ func recoverMirrors() {
 func adoptMirrors(infos []bridge.MirrorInfo, get func(string) *Namespace) {
 	for _, m := range infos {
 		if m.Namespace != "" {
-			get(m.Namespace).Mirrors[m.Output] = true
+			ns := get(m.Namespace)
+			ns.addName(ns.Mirrors, m.Output)
 		}
 	}
 }
@@ -360,7 +395,7 @@ func formatHostTaps(taps []bridge.Tap) string {
 
 func mirrorDelete(ns *Namespace, name string) error {
 	delMirror := func(m string) error {
-		if !ns.Mirrors[m] {
+		if !ns.hasName(ns.Mirrors, m) {
 			return errors.New("not a valid mirror")
 		}
 
@@ -379,14 +414,14 @@ func mirrorDelete(ns *Namespace, name string) error {
 		}
 
 		// update the mirrors for the namespace
-		delete(ns.Mirrors, m)
+		ns.delName(ns.Mirrors, m)
 		return nil
 	}
 
 	if name == Wildcard || name == "" {
 		// try every mirror, so that one error does not keep the others
 		var errs []error
-		for mirror := range ns.Mirrors {
+		for _, mirror := range ns.listNames(ns.Mirrors) {
 			if err := delMirror(mirror); err != nil {
 				errs = append(errs, fmt.Errorf("%v: %w", mirror, err))
 			}
@@ -411,7 +446,7 @@ func mirrorDeleteVM(ns *Namespace, svm, si string) error {
 		networks := vm.GetNetworks()
 
 		for _, nic := range networks {
-			if !ns.Mirrors[nic.Tap] {
+			if !ns.hasName(ns.Mirrors, nic.Tap) {
 				continue
 			}
 
