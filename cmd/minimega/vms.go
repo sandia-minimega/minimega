@@ -713,6 +713,10 @@ func globalVMs(ns *Namespace) []VM {
 	return vms
 }
 
+// maxLaunchVMs is the largest count of one launch. A list of names has the same
+// limit in the ranges package.
+const maxLaunchVMs = 1 << 20
+
 // expandVMNames takes a VM name, range, or count and expands it into a list of
 // names of VMs that should be launched. Does several sanity checks on the
 // names to make sure that they aren't reserved words. It also returns a
@@ -726,6 +730,8 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 		names, err = ranges.SplitList(arg)
 	} else if count <= 0 {
 		err = errors.New("invalid number of vms (must be > 0)")
+	} else if count > maxLaunchVMs {
+		err = fmt.Errorf("invalid number of vms (must be <= %v)", maxLaunchVMs)
 	} else {
 		names = make([]string, count)
 	}
@@ -736,6 +742,15 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 
 	if len(names) == 0 {
 		return nil, nil, errors.New("no VMs to launch")
+	}
+
+	// the positions of the names that conflict: one key is one name for DNS
+	same := map[string][]int{}
+	for i, name := range names {
+		if name != "" {
+			key := vmNameKey(name)
+			same[key] = append(same[key], i)
+		}
 	}
 
 	for i, name := range names {
@@ -753,8 +768,9 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 
 		// Check for conflicts within the provided names. Don't conflict with
 		// ourselves or if the name is unspecified.
-		for j, name2 := range names {
-			if i == j || name == "" || vmNameKey(name) != vmNameKey(name2) {
+		for _, j := range same[vmNameKey(name)] {
+			name2 := names[j]
+			if i == j {
 				continue
 			}
 
