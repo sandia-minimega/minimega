@@ -5,8 +5,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -150,5 +153,50 @@ func TestSaveUsesItsNamespace(t *testing.T) {
 	}
 	if stop, migrate := len(savedRec.executed("stop")), len(savedRec.executed("migrate")); stop != 1 || migrate != 1 {
 		t.Errorf("the saved VM got %d stop and %d migrate commands, want 1 of each", stop, migrate)
+	}
+}
+
+// "ns save" of a name with a space ended the process.
+func TestSaveNameWithSpace(t *testing.T) {
+	ns := nsTNew(t, "saved")
+	_, rec := nsTKVM(t, ns, 1, "x", VM_RUNNING, nil)
+
+	runCmdOK(t, ns, `ns save "a b"`)
+
+	dir := filepath.Join(*f_iomBase, "saved", "a b")
+	if _, err := os.Stat(filepath.Join(dir, "launch.mm")); err != nil {
+		t.Error(err)
+	}
+
+	got := rec.executed("migrate")
+	if len(got) != 1 {
+		t.Fatalf("the VM got %d migrate commands, want 1", len(got))
+	}
+	if args := fmt.Sprint(got[0]["arguments"]); !strings.Contains(args, filepath.Join(dir, "x.state")) {
+		t.Errorf("migrate arguments = %v, want the path %v", args, filepath.Join(dir, "x.state"))
+	}
+}
+
+// "ns save" refused a path with a character that %q writes as an escape, such
+// as an emoji with a joiner, after it stopped the VMs.
+func TestSaveNameWithEscape(t *testing.T) {
+	ns := nsTNew(t, "saved")
+
+	for i, name := range []string{"a\u200bb", "\U0001f468\u200d\U0001f4bb", "a\x01b", `a\b"c#d`} {
+		t.Run(strconv.QuoteToASCII(name), func(t *testing.T) {
+			_, rec := nsTKVM(t, ns, i, "x\u200b", VM_RUNNING, nil)
+			t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
+
+			runCmdOK(t, ns, "ns save "+quoteMinicli(name))
+
+			got := rec.executed("migrate")
+			if len(got) != 1 {
+				t.Fatalf("the VM got %d migrate commands, want 1", len(got))
+			}
+			want := filepath.Join(*f_iomBase, "saved", name, "x\u200b.state")
+			if args := got[0]["arguments"].(map[string]interface{}); !strings.Contains(fmt.Sprint(args), want) {
+				t.Errorf("migrate arguments = %q, want the path %q", args, want)
+			}
+		})
 	}
 }

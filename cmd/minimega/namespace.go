@@ -968,7 +968,10 @@ func (n *Namespace) Save(dir string) error {
 			vmDst := filepath.Join(dir, vm.GetName())
 			stateDst := filepath.Join(dir, vm.GetName()) + ".state"
 			diskDst := filepath.Join(dir, vm.GetName()) + ".hdd"
-			cmd = minicli.MustCompilef("vm save %q %v", vm.GetName(), vmDst)
+			cmd, err := minicli.Compile(fmt.Sprintf("vm save %v %v", quoteMinicli(vm.GetName()), quoteMinicli(vmDst)))
+			if err != nil {
+				return fmt.Errorf("unable to save to %q: %w", vmDst, err)
+			}
 			cmd.Record = false
 			cmd.SetNamespace(n.Name)
 
