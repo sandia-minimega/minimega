@@ -382,16 +382,18 @@ func recoverVLANs() error {
 				continue
 			}
 
-			fields := strings.Fields(scanner.Text())
+			// an alias can have spaces, so the ID is the text after the last one
+			row := strings.Trim(scanner.Text(), " \t")
 
-			if len(fields) != 2 {
-				return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(fields))
+			i := strings.LastIndexAny(row, " \t")
+			if i < 0 {
+				return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(strings.Fields(row)))
 			}
 
-			alias := fields[0]
-			vlan, err := strconv.Atoi(fields[1])
+			alias, id := strings.TrimRight(row[:i], " \t"), row[i+1:]
+			vlan, err := strconv.Atoi(id)
 			if err != nil {
-				return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", fields[1], alias, err)
+				return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", id, alias, err)
 			}
 
 			if err := vlans.AddAlias("", alias, vlan); errors.Is(err, vlans.ErrInvalidVLAN) {

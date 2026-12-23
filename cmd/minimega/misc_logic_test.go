@@ -100,6 +100,33 @@ func TestNamespaceBridgeQuotesName(t *testing.T) {
 	}
 }
 
+// An alias with a space, which "vlans add" accepts, ended the daemon at the
+// next recovery.
+func TestRecoverVLANsAliasWithSpaces(t *testing.T) {
+	setupClearVLANsBlacklist(t)
+	cliTMesh(t)
+	ns := cliTNamespace(t, "misc-vlan-recover")
+
+	aliases := []string{"a\u00a0b", "a b", "a  b  c", "b\u00a0", "a\u200bb", "7 8", "plain"}
+	for i, alias := range aliases {
+		runCmdOK(t, ns, fmt.Sprintf("vlans add %s %d", quoteArg(alias), 101+i))
+	}
+
+	vlans.Default = vlans.NewVLANs()
+	if err := recoverVLANs(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, alias := range aliases {
+		if got, err := vlans.GetVLAN(ns.Name, alias); err != nil || got != 101+i {
+			t.Errorf("VLAN of %q = %v, %v; want %v", alias, got, err, 101+i)
+		}
+	}
+	if got := vlans.Tabular(""); len(got) != len(aliases) {
+		t.Errorf("recovered aliases = %q, want %d", got, len(aliases))
+	}
+}
+
 // recoverVLANs left the vlans file open on each call.
 func TestRecoverVLANsClosesFile(t *testing.T) {
 	setupClearVLANsBlacklist(t)
