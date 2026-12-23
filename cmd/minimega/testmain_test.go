@@ -12,6 +12,7 @@ import (
 
 func TestMain(m *testing.M) {
 	runPipeHelper()
+	ctrTRunShim()
 
 	goleak.VerifyTestMain(m,
 		// init, package variables, and cliSetup start loops that run for the life of the process

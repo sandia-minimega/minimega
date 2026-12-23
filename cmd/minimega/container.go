@@ -1280,15 +1280,15 @@ func (vm *ContainerVM) Flush() error {
 	return vm.BaseVM.Flush()
 }
 
-// NetworkConnect calls BaseVM.networkConnect when the container is running or
-// paused. Otherwise, it makes changes to the nic and returns.
+// NetworkConnect calls BaseVM.networkConnect when the container is launched,
+// running, or paused. Otherwise, it makes changes to the nic and returns.
 func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
 	switch vm.State {
-	case VM_RUNNING, VM_PAUSED:
-		// containers only have taps while they are running
+	case VM_BUILDING, VM_RUNNING, VM_PAUSED:
+		// containers have taps from their launch until they exit
 		return vm.BaseVM.networkConnect(pos, vlan, bridge)
 	}
 
@@ -1316,8 +1316,8 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 	defer vm.lock.Unlock()
 
 	switch vm.State {
-	case VM_RUNNING, VM_PAUSED:
-		// containers only have taps while they are running
+	case VM_BUILDING, VM_RUNNING, VM_PAUSED:
+		// containers have taps from their launch until they exit
 		return vm.BaseVM.networkDisconnect(pos)
 	}
 
