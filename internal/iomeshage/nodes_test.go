@@ -1224,6 +1224,75 @@ func TestSilentPeerAndOtherNode(t *testing.T) {
 	}
 }
 
+// Bug: each answer started the wait again, also a second answer of one node, so
+// info had no end while another node was silent.
+func TestInfoRepeatedAnswer(t *testing.T) {
+	setTimeout(t, 300*time.Millisecond)
+
+	for _, tt := range []struct {
+		name   string
+		silent map[string]bool    // the nodes that info does not wait for
+		from   func(i int) string // the name in answer i
+	}{
+		{"node that answered", map[string]bool{}, func(int) string { return "b" }},
+		{"late answer of a silent node", map[string]bool{"b": true}, func(int) string { return "b" }},
+		{"other names", map[string]bool{}, func(i int) string { return strings.Repeat("b", i+1) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			net := meshtest.New()
+			a, b := join(t, net, "a"), net.Join("b", nil)
+			playPeer(t, net, "silent", func(m Message) *Message { return nil })
+
+			stop, done := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+
+				tid := (<-b.Receive()).Body.(Message).TID
+				// the answers have an end, so that info has one without the fix
+				for i := range 100 {
+					b.Set([]string{"a"}, Message{Type: TYPE_RESPONSE, From: tt.from(i), Filename: "f", TID: tid, ACK: true, Part: 1})
+
+					select {
+					case <-time.After(timeout / 10):
+					case <-stop:
+						return
+					}
+				}
+			}()
+
+			var (
+				info *Files
+				err  error
+			)
+			start := time.Now()
+			polltest.Within(t, "info", func() { info, err = a.info("f", tt.silent) })
+			took := time.Since(start)
+			close(stop)
+			<-done
+
+			if err != nil {
+				t.Fatal(err)
+			}
+			if took > 5*timeout {
+				t.Errorf("info took %v with a timeout of %v", took, timeout)
+			}
+			if !tt.silent["silent"] {
+				t.Error("the silent node is not in silent")
+			}
+
+			answers := 0
+			for _, m := range info.messages() {
+				if m.From == "b" {
+					answers++
+				}
+			}
+			if answers != 1 {
+				t.Errorf("info has %v answers of the node, want 1", answers)
+			}
+		})
+	}
+}
+
 // A node that misses one answer of a directory can be the only one with a later
 // file. Get asks it again, and does not report that the file is not found.
 func TestSilentPeerHasLaterFile(t *testing.T) {

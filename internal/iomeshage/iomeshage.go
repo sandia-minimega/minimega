@@ -201,15 +201,31 @@ func (iom *IOMeshage) info(file string, silent map[string]bool) (*Files, error) 
 		}
 	}
 
+	answered := make(map[string]bool)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	// wait for a response of each node, or a timeout
 	for len(waiting) > 0 {
 		select {
 		case resp := <-c:
-			delete(waiting, resp.From)
-
 			if log.WillLog(log.DEBUG) {
 				log.Debugln("got response: ", resp)
 			}
+
+			// a node sends one answer to a request
+			if answered[resp.From] {
+				log.Debug("dropping another answer about %v from %v", file, resp.From)
+				continue
+			}
+			answered[resp.From] = true
+
+			// only progress starts the wait again, or a node could hold it open
+			if waiting[resp.From] {
+				delete(waiting, resp.From)
+				timer.Reset(timeout)
+			}
+
 			if resp.ACK {
 				if log.WillLog(log.DEBUG) {
 					log.Debugln("got info from: ", resp.From)
@@ -222,7 +238,7 @@ func (iom *IOMeshage) info(file string, silent map[string]bool) (*Files, error) 
 
 				info.add(resp)
 			}
-		case <-time.After(timeout):
+		case <-timer.C:
 			// only the hash of the head node tells which version to use
 			if waiting[info.head] {
 				return nil, fmt.Errorf("timeout")
