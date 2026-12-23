@@ -318,7 +318,7 @@ func TestRecoverTap(t *testing.T) {
 		}
 	}
 
-	want := Tap{Name: "host", Bridge: b.Name, VLAN: 7, MAC: "00:11:22:33:44:55", Host: true}
+	want := Tap{Name: "host", Bridge: b.Name, VLAN: 7, MAC: "00:11:22:33:44:55", Host: true, qosUnknown: true}
 	if got := bs.HostTaps(); !reflect.DeepEqual(got, []Tap{want}) {
 		t.Errorf("HostTaps() = %+v, want %+v", got, want)
 	}

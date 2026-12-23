@@ -173,6 +173,8 @@ func (b *Bridge) RecoverTap(tap, mac string, lan int, host bool) error {
 		VLAN:   lan,
 		MAC:    mac,
 		Host:   host,
+
+		qosUnknown: true,
 	}
 
 	return nil

@@ -177,6 +177,8 @@ type Tap struct {
 
 	*qos // Quality-of-service constraints
 
+	qosUnknown bool // Set when the device can have a qdisc that qos does not show
+
 	stats []tapStat
 }
 

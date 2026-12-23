@@ -268,3 +268,29 @@ func TestQosState(t *testing.T) {
 		t.Errorf("missing %q in %q", want, cmds.cmds)
 	}
 }
+
+// Bug: after -recover, RemoveQos of a tap did nothing, and the device kept its
+// queue discipline.
+func TestRemoveQosRecovered(t *testing.T) {
+	const del = "tc qdisc del dev vm2 root"
+	out, fail := "RTNETLINK answers: Operation not permitted", errors.New("exit status 2")
+	b, cmds := qosBridge(t, &out, &fail)
+	if err := b.RecoverTap("vm2", "", 5, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.RemoveQos("vm2"); err == nil || err.Error() != out {
+		t.Errorf("RemoveQos = %v, want %v", err, out)
+	}
+
+	// a refused command is tried again, and nothing runs after a good one
+	fail, cmds.cmds = nil, nil
+	for range 2 {
+		if err := b.RemoveQos("vm2"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(cmds.cmds, []string{del}) {
+		t.Errorf("commands %q, want one %q", cmds.cmds, del)
+	}
+}

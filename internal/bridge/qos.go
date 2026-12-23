@@ -41,14 +41,14 @@ type qos struct {
 }
 
 func (t *Tap) removeQos() error {
-	if t.qos == nil {
+	if t.qos == nil && !t.qosUnknown {
 		return nil
 	}
 	cmd := []string{"tc", "qdisc", "del", "dev", t.Name, "root"}
 	if err := t.qosCmd(cmd); err != nil && !isNoQdisc(err) {
 		return err
 	}
-	t.qos = nil
+	t.qos, t.qosUnknown = nil, false
 	return nil
 }
 
