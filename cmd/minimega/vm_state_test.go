@@ -422,6 +422,35 @@ func TestVMSaveOfEndedVM(t *testing.T) {
 	}
 }
 
+// Bug: a start that the new QEMU refused saved no configuration, so recovery
+// skipped the VM, and its QEMU had no owner.
+func TestStartRefusedSavesConfig(t *testing.T) {
+	vm := kvmTNew(t, "exec sleep 60", nil)
+	kvmTServeQMP(t, vm.path("qmp"), func(cmd map[string]interface{}) interface{} {
+		if cmd["execute"] == "cont" {
+			return map[string]interface{}{"error": map[string]interface{}{"desc": "not now"}}
+		}
+		return ret(map[string]interface{}{})
+	})
+	ns := GetOrCreateNamespace(vm.Namespace)
+	ns.VMs.m[vm.ID] = vm
+	vm.State = VM_ERROR // a launch that failed saves no configuration
+	vm.lock.Unlock()
+
+	wantErr(t, ns.Start("vm0"), "not now")
+	t.Cleanup(func() {
+		if err := vm.Kill(); err != nil {
+			t.Error(err)
+		}
+	})
+	if got := vm.GetState(); got != VM_PAUSED {
+		t.Errorf("state %v, want %v", got, VM_PAUSED)
+	}
+	if cfg, err := readSavedConfig(ns, filepath.Base(vm.instancePath)); err != nil || cfg.UUID != vm.UUID {
+		t.Errorf("saved configuration: UUID %q, %v, want %q", cfg.UUID, err, vm.UUID)
+	}
+}
+
 // Bug: recovery gave a VM in ERROR or QUIT no process, also when its QEMU ran.
 // The next vm start then made a second QEMU.
 func TestRecoverQEMUOfEndedState(t *testing.T) {

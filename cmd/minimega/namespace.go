@@ -1357,14 +1357,20 @@ func (ns *Namespace) Start(target string) error {
 			return false, nil
 		}
 
-		if err := vm.Start(); err != nil {
-			return true, err
+		startErr := vm.Start()
+		if startErr != nil && vm.GetState() != VM_PAUSED {
+			return true, startErr
 		}
 
-		// recovery needs the configuration, and a failed launch writes none
+		// recovery needs the configuration, and a failed launch writes none. A
+		// VM in PAUSED has a process, also when it refused the start.
 		if err := writeVMConfig(vm); err != nil {
 			// don't propagate this error
 			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+		}
+
+		if startErr != nil {
+			return true, startErr
 		}
 
 		if err := vm.Connect(ns.ccServer); err != nil {
