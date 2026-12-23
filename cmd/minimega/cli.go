@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -280,24 +281,16 @@ func envCompleter(s string) []string {
 	return res
 }
 
-// fileCompleter
+// fileCompleter completes the last part of path and keeps the folder as typed.
 func fileCompleter(path string) []string {
 	var res []string
 
-	var dir, prefix string
+	dir, prefix := filepath.Split(path)
 
-	if strings.HasSuffix(path, string(os.PathSeparator)) {
-		dir = path
-		prefix = ""
-	} else {
-		dir = filepath.Dir(path)
-		prefix = filepath.Base(path)
-	}
-
-	files, _ := ioutil.ReadDir(dir)
+	files, _ := ioutil.ReadDir(filepath.Clean(dir))
 	for _, f := range files {
 		if strings.HasPrefix(f.Name(), prefix) {
-			name := filepath.Join(dir, f.Name())
+			name := dir + f.Name()
 
 			if f.IsDir() {
 				name += string(os.PathSeparator)
@@ -310,23 +303,58 @@ func fileCompleter(path string) []string {
 	return res
 }
 
+// lastTerm returns the offset and the value of the term at the end of line, as
+// minicli reads it. The term can have an open quote. ok is false if line ends
+// between terms.
+func lastTerm(line string) (start int, term string, ok bool) {
+	var b strings.Builder
+	var quote rune
+	var escaped bool
+
+	for i, r := range line {
+		if quote == 0 && !escaped && unicode.IsSpace(r) {
+			b.Reset()
+			ok = false
+			continue
+		}
+
+		if !ok {
+			start, ok = i, true
+		}
+
+		switch {
+		case escaped:
+			if i := strings.IndexRune("rnt", r); i >= 0 {
+				r = rune("\r\n\t"[i])
+			}
+			b.WriteRune(r)
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		default:
+			b.WriteRune(r)
+		}
+	}
+
+	return start, b.String(), ok
+}
+
 func cliCompleter(line string) []string {
-	prep := func(s []string) []string {
+	// prep creates new results that are line + suggestion + whitespace
+	prep := func(line string, s []string, quote func(string) string) []string {
 		if len(s) == 0 {
 			return s
 		}
 
 		sort.Strings(s)
 
-		// remove the last term from the line
-		line := strings.TrimRightFunc(line, func(r rune) bool {
-			return !unicode.IsSpace(r)
-		})
-
-		// create new result that is line + suggestion + whitespace
 		r := make([]string, len(s))
 		for i := range s {
-			r[i] = line + s[i]
+			r[i] = line + quote(s[i])
 			if !strings.HasSuffix(s[i], string(os.PathSeparator)) {
 				r[i] += " "
 			}
@@ -334,34 +362,40 @@ func cliCompleter(line string) []string {
 
 		return r
 	}
+	asIs := func(s string) string { return s }
 
 	// completing commands has the highest priority
 	suggest := minicli.Suggest(line)
 	if len(suggest) > 0 {
-		return prep(suggest)
+		// remove the last term from the line
+		line := strings.TrimRightFunc(line, func(r rune) bool {
+			return !unicode.IsSpace(r)
+		})
+
+		return prep(line, suggest, asIs)
 	}
 
-	// completing partial word
-	if !strings.HasSuffix(line, " ") {
-		f := strings.Fields(line)
-
-		if len(f) > 0 {
-			last := f[len(f)-1]
-
-			suggest = append(suggest, envCompleter(last)...)
-			suggest = append(suggest, iomCompleter(last)...)
-			suggest = append(suggest, fileCompleter(last)...)
+	start, last, ok := lastTerm(line)
+	if ok && last != "" {
+		// completing partial word
+		suggest = append(suggest, envCompleter(last)...)
+		suggest = append(suggest, iomCompleter(last)...)
+		suggest = append(suggest, fileCompleter(last)...)
+	} else {
+		// last resort, complete files from the files directory
+		if !ok {
+			start = len(line)
 		}
-
-		return prep(suggest)
+		suggest = append(suggest, fileCompleter(filepath.Clean(*f_iomBase)+string(os.PathSeparator))...)
 	}
 
-	// last resort, complete files from current directory
-	if len(suggest) == 0 {
-		suggest = append(suggest, fileCompleter(*f_iomBase)...)
+	// The prompt shows the common prefix of the results, so quote all or none.
+	quote := asIs
+	if line[start:] != last || slices.ContainsFunc(suggest, func(s string) bool { return quoteArg(s) != s }) {
+		quote = forceQuoteArg
 	}
 
-	return prep(suggest)
+	return prep(line[:start], suggest, quote)
 }
 
 // forward receives minicli.Responses from in and forwards them to out.

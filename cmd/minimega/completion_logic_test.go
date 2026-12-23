@@ -18,6 +18,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
+	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
@@ -77,6 +79,7 @@ func TestFileCompleter(t *testing.T) {
 
 func TestCLICompleter(t *testing.T) {
 	base := cliTFiles(t)
+	cliTWrite(t, base, "f", "")
 	cliTActive(t, cliTNamespace(t, "cli-completer"))
 	dir := t.TempDir()
 	cliTTree(t, dir)
@@ -91,12 +94,109 @@ func TestCLICompleter(t *testing.T) {
 	}{
 		{"vers", []string{"version "}},
 		{"echo $CLI_TEST_VAR", []string{"echo $CLI_TEST_VAR_A ", "echo $CLI_TEST_VAR_B "}},
+		{`echo "$CLI_TEST_VAR`, []string{`echo "$CLI_TEST_VAR_A" `, `echo "$CLI_TEST_VAR_B" `}},
 		{"echo one " + dir + "/a", []string{"echo one " + dir + "/ab ", "echo one " + dir + "/ac ", "echo one " + dir + "/ad/"}},
 		{"echo " + dir + "/none", []string{}},
-		{"echo ", []string{"echo " + base + "/"}},
+		{"echo ", []string{"echo " + base + "/f "}},
 	} {
 		if diff := cmp.Diff(tc.want, cliCompleter(tc.in)); diff != "" {
 			t.Errorf("%q: completions (-want +got):\n%s", tc.in, diff)
+		}
+	}
+}
+
+// Tab with no text offered the files folder and each folder beside it whose name
+// starts with the same text.
+func TestCLICompleterFilesFolder(t *testing.T) {
+	base := cliTFiles(t)
+	cliTActive(t, cliTNamespace(t, "cli-completer-files"))
+	cliTWrite(t, base, "in-files", "")
+	if err := os.Mkdir(base+"-sibling", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if diff := cmp.Diff([]string{"read " + base + "/in-files "}, cliCompleter("read ")); diff != "" {
+		t.Errorf("completions (-want +got):\n%s", diff)
+	}
+}
+
+// Tab removed "./" and "sub/../" from a path.
+func TestCLICompleterKeepsFolder(t *testing.T) {
+	cliTFiles(t)
+	cliTActive(t, cliTNamespace(t, "cli-completer-folder"))
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cliTWrite(t, dir, "scr1", "")
+	if err := os.Mkdir("sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cliTWrite(t, dir, "sub/in", "")
+
+	for _, tc := range []struct{ in, want string }{
+		{"read ./scr", "read ./scr1 "},
+		{"read ./sub/", "read ./sub/in "},
+		{"read sub/../scr", "read sub/../scr1 "},
+		{"read scr", "read scr1 "},
+	} {
+		if diff := cmp.Diff([]string{tc.want}, cliCompleter(tc.in)); diff != "" {
+			t.Errorf("%q: completions (-want +got):\n%s", tc.in, diff)
+		}
+	}
+}
+
+// Tab completed a name with a space to a line that did not compile, and found
+// nothing after a quote.
+func TestCLICompleterQuotes(t *testing.T) {
+	base := cliTFiles(t)
+	cliTWrite(t, base, "mesh file", "")
+	var err error
+	if iom, err = iomeshage.New(base, &meshage.Node{}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	cliTActive(t, cliTNamespace(t, "cli-completer-quotes"))
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.Mkdir("a dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"scr1", "my file", "myx", "a#b", "solo one", "a dir/in", "tab\tone", "bob's f"} {
+		cliTWrite(t, dir, name, "")
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{"read solo", []string{`read "solo one" `}},
+		{"read my", []string{`read "my file" `, `read "myx" `}},
+		{`read "my`, []string{`read "my file" `, `read "myx" `}},
+		{`read "my f`, []string{`read "my file" `}},
+		{`read 'my f`, []string{`read "my file" `}},
+		{`read my\`, []string{`read "my file" `, `read "myx" `}},
+		{`read my\ f`, []string{`read "my file" `}},
+		{`read "bob's`, []string{`read "bob's f" `}},
+		{`read "file:mesh`, []string{`read "file:mesh file" `}},
+		{`read "my `, []string{`read "my file" `}},
+		{"read a#", []string{`read "a#b" `}},
+		{"read a", []string{`read "a dir/"`, `read "a#b" `}},
+		{`read "a dir/"`, []string{`read "a dir/in" `}},
+		{`read "a dir/"i`, []string{`read "a dir/in" `}},
+		{`read "tab\to`, []string{`read "tab\tone" `}},
+		{`read "scr`, []string{`read "scr1" `}},
+		{`read "`, []string{`read "` + base + `/mesh file" `}},
+		{`read ""`, []string{`read "` + base + `/mesh file" `}},
+		{`read '`, []string{`read "` + base + `/mesh file" `}},
+		{`echo "x y" scr`, []string{`echo "x y" scr1 `}},
+		{"vers", []string{"version "}},
+	} {
+		got := cliCompleter(tc.in)
+		if diff := cmp.Diff(tc.want, got); diff != "" {
+			t.Errorf("%s: completions (-want +got):\n%s", tc.in, diff)
+		}
+		for _, line := range got {
+			if _, err := minicli.Compile(line); err != nil {
+				t.Errorf("%s: the completion %s does not compile: %v", tc.in, line, err)
+			}
 		}
 	}
 }
