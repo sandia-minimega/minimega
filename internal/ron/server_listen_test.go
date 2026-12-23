@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"go.uber.org/goleak"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -185,7 +186,7 @@ func TestDialSerialReconnects(t *testing.T) {
 	vm.wantCalls(t, true, false, true, false)
 
 	second.conn.Close()
-	waitFor(t, "the serial connection to close", func() bool {
+	polltest.Until(t, "the serial connection to close", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 
@@ -296,7 +297,7 @@ func TestDialSerialRetriesAfterDialError(t *testing.T) {
 
 	s.UnregisterVM(vm)
 	p.conn.Close()
-	waitFor(t, "the serial connection to close", func() bool {
+	polltest.Until(t, "the serial connection to close", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 
@@ -351,7 +352,7 @@ func TestDialSerialOneMonitorPerPath(t *testing.T) {
 
 	// the monitor runs until the VM goes, and a later DialSerial then works
 	s.UnregisterVM(vm)
-	waitFor(t, "the monitor to stop", func() bool { return monitors() == 0 })
+	polltest.Until(t, "the monitor to stop", func() bool { return monitors() == 0 })
 
 	s.RegisterVM(vm)
 	if err := s.DialSerial(path, ccTestUUID); err != nil {
@@ -362,7 +363,7 @@ func TestDialSerialOneMonitorPerPath(t *testing.T) {
 	}
 
 	s.UnregisterVM(vm)
-	waitFor(t, "the new monitor to stop", func() bool { return monitors() == 0 })
+	polltest.Until(t, "the new monitor to stop", func() bool { return monitors() == 0 })
 }
 
 // The monitor also stops when the server is destroyed.
@@ -378,7 +379,7 @@ func TestDialSerialStopsAfterDestroy(t *testing.T) {
 	}
 
 	atomic.StoreUint64(&s.isdestroyed, 1)
-	waitFor(t, "the monitor to stop", func() bool {
+	polltest.Until(t, "the monitor to stop", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 		return len(s.serials) == 0
@@ -412,7 +413,7 @@ func TestDialSerialLogsFirstDialError(t *testing.T) {
 	if err := s.DialSerial(path, ccTestUUID); err != nil {
 		t.Fatalf("DialSerial: %v", err)
 	}
-	waitFor(t, "more dial errors", func() bool { return failed("DEBUG") >= 3 })
+	polltest.Until(t, "more dial errors", func() bool { return failed("DEBUG") >= 3 })
 	if n := failed("ERROR"); n != 1 {
 		t.Fatalf("dial errors logged as errors = %d, want 1", n)
 	}
@@ -429,7 +430,7 @@ func TestDialSerialLogsFirstDialError(t *testing.T) {
 
 	ln.Close()
 	p.conn.Close()
-	waitFor(t, "more dial errors after the connection", func() bool { return failed("DEBUG") >= before+3 })
+	polltest.Until(t, "more dial errors after the connection", func() bool { return failed("DEBUG") >= before+3 })
 	if n := failed("ERROR"); n != 2 {
 		t.Fatalf("dial errors logged as errors = %d, want 2", n)
 	}
@@ -633,7 +634,7 @@ func destroyBetweenCheckAndDial(t *testing.T) bool {
 	}
 	s.connsLock.Unlock()
 
-	waitFor(t, "the monitor to stop", func() bool {
+	polltest.Until(t, "the monitor to stop", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 		return len(s.serials) == 0
@@ -668,7 +669,7 @@ func TestDialSerialClosesConnOfOldClient(t *testing.T) {
 	m.Version = ""
 	p := startPeer(t, <-accepted, "", m)
 
-	waitFor(t, "the monitor to stop", func() bool {
+	polltest.Until(t, "the monitor to stop", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 		return len(s.serials) == 0

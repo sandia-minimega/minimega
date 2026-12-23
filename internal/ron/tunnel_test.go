@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/minitunnel"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func freePort(t *testing.T) int {
@@ -434,20 +435,12 @@ func TestReverseSkipsClientWithPendingRequest(t *testing.T) {
 
 	answers <- tid
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	polltest.Until(t, "the pending marker to clear", func() bool {
 		s.clientLock.Lock()
-		pending := c.reversePending
-		s.clientLock.Unlock()
+		defer s.clientLock.Unlock()
 
-		if !pending {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("pending marker was not cleared after the client answered")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return !c.reversePending
+	})
 
 	errs := make(chan error, 1)
 	go func() {

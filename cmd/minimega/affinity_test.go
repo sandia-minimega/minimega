@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"golang.org/x/sys/unix"
 )
 
@@ -23,9 +24,7 @@ type pidVM struct {
 func (v pidVM) GetPID() int { return v.pid }
 
 func sleeper(t *testing.T) int {
-	if _, err := exec.LookPath("taskset"); err != nil {
-		t.Skip("taskset not available")
-	}
+	testenv.RequireCommands(t, "taskset")
 	cmd := exec.Command("sleep", "60")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -56,7 +55,7 @@ func TestAddAffinityPinsToCPUNumber(t *testing.T) {
 		}
 	}
 	if len(cpus) < 2 {
-		t.Skip("need 2 CPUs")
+		testenv.Skipf(t, "need 2 CPUs, have %d", len(cpus))
 	}
 	for _, cpu := range cpus {
 		pid := sleeper(t)
