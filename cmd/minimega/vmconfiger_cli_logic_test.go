@@ -19,6 +19,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // vmcTFields has a row for each "vm config" field with one value or a list.
@@ -239,6 +240,29 @@ func TestVMConfigFields(t *testing.T) {
 	c := NewVMConfig()
 	if got, err := vmcTInfo(&c, "nosuch"); err == nil {
 		t.Errorf("info of an unknown field = %q, want an error", got)
+	}
+}
+
+// Bug: an empty path became the files folder.
+func TestVMConfigEmptyPath(t *testing.T) {
+	for _, field := range []string{"kernel", "qemu", "initrd", "cdrom", "state", "tpm-socket", "filesystem"} {
+		t.Run(field, func(t *testing.T) {
+			ns := vmcTNamespace(t)
+			set := func(arg, want string) {
+				t.Helper()
+				runCmdOK(t, ns, "vm config "+field+" "+arg)
+				if got, err := vmcTInfo(&ns.vmConfig, field); err != nil || got != want {
+					t.Errorf("after %v: %q and error %v, want %q", arg, got, err, want)
+				}
+			}
+
+			set("/p", "/p")
+			ring := vmcTLog(t, log.WARN)
+			set(`""`, "")
+			if got := strings.Join(ring.Dump(), ""); got != "" {
+				t.Errorf("an empty path logs %q", got)
+			}
+		})
 	}
 }
 

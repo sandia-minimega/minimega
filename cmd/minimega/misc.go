@@ -313,6 +313,10 @@ func marshal(v interface{}) string {
 }
 
 func checkPath(v string) string {
+	if v == "" {
+		return ""
+	}
+
 	// Ensure that relative paths are always relative to /files/
 	if !filepath.IsAbs(v) {
 		v = filepath.Join(*f_iomBase, v)
