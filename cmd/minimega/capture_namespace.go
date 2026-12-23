@@ -763,7 +763,12 @@ func (c *headCapture) requestStop(wait time.Duration) {
 // signalStop tells the capture to stop. It does not wait.
 func (c *headCapture) signalStop() {
 	c.setState(nscapture.StateStopping, "")
-	c.stopOnce.Do(func() { close(c.stop) })
+	c.stopOnce.Do(func() {
+		// a write to a FIFO that nobody reads has no end; a regular file has no deadline.
+		// The write ends before a delete stops waiting, so the delete has its error.
+		c.file.SetWriteDeadline(time.Now().Add(nsCaptureStopWait + nsCaptureStopGrace/2))
+		close(c.stop)
+	})
 }
 
 // waitStop waits until the capture stops, at most until deadline.

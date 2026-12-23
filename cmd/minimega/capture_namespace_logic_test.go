@@ -7,8 +7,10 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -179,4 +181,26 @@ func TestNSCaptureSilentMember(t *testing.T) {
 	ended("the failed start", list[0])
 	runCmdOK(t, ns, "capture pcap delete namespace all")
 	list[0].waitSends()
+}
+
+// Bug: after its reader left a FIFO, a namespace capture to the FIFO blocked in a
+// write and never ended.
+func TestNSCaptureFIFO(t *testing.T) {
+	capTShort(t, 100*time.Millisecond, 100*time.Millisecond)
+	ns := capTNamespace(t, "nscapture-fifo")
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hc := capTHead(t, ns, path, 0, hostname)
+
+	// more than the FIFO holds
+	now := time.Now()
+	hc.inbox <- headBatch(hc, 0, 1, now, slices.Repeat([]time.Time{now.Add(-time.Second)}, 5000)...)
+
+	runCmdOK(t, ns, "capture pcap delete namespace 1")
+	polltest.Within(t, "the end of the capture", func() { <-hc.done })
+	if state, err := capTState(t, hc.rows()); state != nscapture.StateFailed || !strings.Contains(err, "i/o timeout") {
+		t.Errorf("state %v with error %q, want failed with the timeout of the write", state, err)
+	}
 }

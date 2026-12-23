@@ -490,6 +490,10 @@ func (e *engine) fail(err string) {
 func (e *engine) signal() {
 	e.stopOnce.Do(func() {
 		e.stopAt = time.Now()
+		// a write to a FIFO that nobody reads has no end; a regular file has no deadline
+		if f, ok := e.sink.f.(*os.File); ok {
+			f.SetWriteDeadline(e.stopAt.Add(2 * drainLimit))
+		}
 		close(e.stop)
 	})
 }
