@@ -1,0 +1,17 @@
+{#- The content partial of the theme, plus the reading time under the title.
+    scripts/zensical_build.py counts the minutes of each page. -#}
+{% include "partials/actions.html" %}
+{% if "\u003ch1" not in page.content %}
+  <h1>{{ page.title | d(config.site_name, true)}}</h1>
+{% endif %}
+{% set minutes = config.extra.read_times[page.url] if config.extra.read_times else none %}
+{% if minutes %}
+  {% set read_time %}<p class="md-read-time"><span class="md-icon">{% include ".icons/material/clock-outline.svg" %}</span> {{ minutes }} min read</p>{% endset %}
+  {{ page.content | replace("</h1>", "</h1>" ~ read_time) }}
+{% else %}
+  {{ page.content }}
+{% endif %}
+{% include "partials/tags.html" %}
+{% include "partials/source-file.html" %}
+{% include "partials/feedback.html" %}
+{% include "partials/comments.html" %}

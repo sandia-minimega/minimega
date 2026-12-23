@@ -1,252 +1,234 @@
 ---
-description: Set up passwordless SSH logins and the network of a cluster, then start minimega on a head node and deploy it to the other nodes.
+description: Prepare the hosts of a cluster, carry experiment VLANs between them, start the minimega mesh, and check that every host joins it.
 ---
 
-# Running minimega on a cluster
+# Cluster setup
 
+A single host runs out of memory and cores long before a realistic experiment runs out of VMs. minimega scales through a mesh of instances, one on each host. A namespace can then place VMs across every host, and you keep typing at one prompt.
 
-<a id="TOC_1."></a>
+Before you start, [install](installing.md) minimega on every host and learn how to [run it](running.md) on one. [Host networking](networking.md) explains VLANs, trunks, and tunnels. [Namespaces](namespaces.md) explains how a namespace decides where a VM runs.
 
-## Intro & Pre-requisites
+## How a cluster works
 
-This guide covers the basics of setting up a cluster to run minimega
-and the process of launching minimega across a cluster.
+Every minimega instance is a node in a mesh built by meshage, minimega's message-passing layer. Nodes find each other by UDP broadcast and hold TCP connections to a few peers. They route messages to any node through the mesh, so no host needs a connection to every other host. There is no server, and any node can send a command to any other node. The "head node" is the host that you type on and, usually, the host that holds the images. These flags define a mesh:
 
-You'll need minimega, either compiled from source or downloaded as a
-tarball. See the [article on installing minimega](installing.md) for
-information on how to fetch and compile minimega. Although you only need
-the minimega tree on **one** node, you do need the external dependencies
-installed on every individual node, so make sure to install those.
+| Flag | Meaning |
+|---|---|
+| `-context` | A label. Only nodes with the same context connect to each other during discovery, so several clusters can share a network. |
+| `-degree` | How many peers a node tries to keep. `0`, the default, disables discovery. `3` or `4` is enough for a cluster of any size. |
+| `-port` | The TCP port for peer connections and the UDP port for discovery. The default is `9000`. |
+| `-broadcast` | The discovery address. The default is `255.255.255.255`. |
+| `-msa` | The period in seconds of the mesh state announcements that detect lost peers. The default is `10`. |
 
-Although minimega is decentralized, we like to pick one node as a
-head node. This node is then the one that will store the minimega
-tree, plus any disk images or results files we may generate. We
-like to put the minimega tree under `/opt`, as mentioned in the
-[installation article](installing.md).
+Do not confuse a context with a namespace. minimega fixes the context at start-up, and the context decides which hosts form one mesh. You create namespaces at runtime inside that mesh, and a namespace decides which hosts of the mesh an experiment uses.
 
-<a id="TOC_1.1."></a>
-
-### Passwordless login
-
-Cluster administration is much easier if you have it set up so you don't
-have to type a password to log in. The more secure way to do this is by
-setting up SSH keys for root on every node.
-
-Another option, if your cluster is not accessible to the public, is to
-simply turn on password-less root login. The following script should set
-it up:
-
-```text
-#!/bin/bash
+```mermaid
+flowchart LR
+    you["you"] --> n1
+    subgraph mesh["mesh, context lab"]
+        n1["node1 (head)"] --- n2["node2"]
+        n1 --- n3["node3"]
+        n2 --- n4["node4"]
+        n3 --- n4
+        n2 --- n3
+    end
+    n1 -. "VLAN trunk or tunnel" .- sw["experiment switch"]
+    n2 -.- sw
+    n3 -.- sw
+    n4 -.- sw
 ```
 
-```text
-sed -i 's/nullok_secure/nullok/' /etc/pam.d/common-auth
-sed -i 's/PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config
-sed -i 's/PermitEmptyPasswords no/PermitEmptyPasswords yes/' /etc/ssh/sshd_config
-passwd -d root
+## Preparing the hosts
+
+On every host, install the same version of minimega with the same external tools (QEMU, Open vSwitch, dnsmasq). A difference in versions shows up as unknown commands or missing fields.
+
+Every host needs a hostname that is unique in the cluster and that every other host can resolve, because minimega identifies nodes and connects to them by hostname. Use a common prefix and a number (`node1`, `node2`, ...), because every command that takes hosts accepts ranges such as `node[1-10]` and `node[1-3],node7`. If you have no DNS, put every host in `/etc/hosts` on every host:
+
+```bash
+for i in $(seq 1 10); do echo "192.168.1.$((100 + i)) node$i"; done | sudo tee -a /etc/hosts
+sudo hostnamectl set-hostname node1      # on each host, its own name
 ```
 
-Again, this is only a good idea if your cluster is secured behind a
-front-end node.
+Open TCP and UDP port 9000 (or your `-port`) between the hosts. For VXLAN tunnels, also open UDP port 4789, which is the Open vSwitch default. If a host firewall or the network drops UDP broadcast, discovery does not work, and you must join the nodes by hand with `mesh dial`.
 
-<a id="TOC_1.2."></a>
+!!! warning "The mesh has no authentication"
+    A host that can reach the mesh port can join the mesh: `-context` limits only the discovery by broadcast. Any member can run commands on every other member with `mesh send`, so keep the mesh on an isolated management network (see [Security considerations](security.md#the-mesh)).
 
-### On node names
+For `deploy`, you also need SSH without a password from the head node to every other host, as a user that can run minimega. We recommend an SSH key:
 
-minimega works best if all nodes have the same prefix followed
-by a number; this also makes it easier to write shell scripts for
-administering the cluster. For example, one of our minimega production
-clusters is called "The Country Club Cluster", so the nodes are named
-`ccc1`, `ccc2`, `ccc3`, and so on. We recommend against "themed"
-naming schemes, such as `dopey`, `sleepy`, `grumpy`.
-
-For the purposes of this document, we will assume you have 10 nodes,
-named `node1` through `node10`.
-
-<a id="TOC_2."></a>
-
-## Setting up the network
-
-In order to have VMs on different host nodes talk to each other, we need
-to make a change to the networking. In short, we will use Open vSwitch to
-set up a bridge and add our physical ethernet device to that bridge. The
-bridge will then be able to act as the physical interface (get an IP,
-serve ssh, etc.) but will **also** move VLAN-tagged traffic from the VMs
-to the physical network.
-
-If you are in a hurry, you can skip the Background section and go straight
-to Configuring Open vSwitch.
-
-<a id="TOC_2.1."></a>
-
-### Background: Open vSwitch
-
-minimega uses Open vSwitch to manage networking. Open vSwitch is a
-software package that can manipulate virtual and real network interfaces
-for advanced functionality beyond standard Linux tools. It can set
-up vlan-tagged virtual interfaces for virtual machines, then trunk
-vlan-tagged traffic up to the physical switch connected to the node
-running minimega.
-
-If your switch supports IEEE 802.1q vlan tagging (and most should), then
-vlan tagged interfaces with the same tag number should be able to see
-other interfaces with that tag number, even on other physical nodes. So
-if you have lots of VMs running across a cluster, as long as they were
-all configured with the same virtual network via `vm config net`, they
-will all be able to communicate.  If configured correctly, Open vSwitch
-and your switch hardware will interpret the vlan tag and switch traffic
-for that vlan as if on an isolated network.
-
-It is also possible to have multiple, isolated vlans running on several nodes
-in a cluster. That is, you can have nodes A and B both running VMs with vlans
-100 and 200, and Open vSwitch and your switch hardware will isolate the two
-networks, even though the traffic is going to both physical nodes.
-
-If software defined networking and setting up Open vSwitch is new to you, check
-out the [Open vSwitch website](https://www.openvswitch.org/) for more information.
-
-<a id="TOC_2.2."></a>
-
-### Configuring Open vSwitch for cluster operation
-
-minimega by default does **not** bridge any physical interfaces to the
-virtual switch. In order to allow multiple nodes to have VMs on the same
-vlan, you must attach a physical interface from each node to the virtual
-bridge in trunking mode. Doing so will disallow the physical interface
-from having an IP, you will need to assign an IP (or request one via DHCP)
-for the new virtual bridge we create.
-
-By default, minimega uses a bridge called `mega_bridge`. If such a bridge
-already exists, minimega will use it. We will therefore set up a bridge
-that includes the physical ethernet device.
-
-Let us assume each cluster node has a single physical interface called
-eth0 and gets its IP via DHCP. We will demonstrate two different
-ways of setting up the bridge, with the same results: a bridge called
-`mega_bridge` with `eth0` attached to it.
-
-**NOTE**: NetworkManager may interfere with both methods. We strongly
-recommend against using NetworkManager, it is unecessary in a cluster
-environment (and usually in a desktop environment, too)
-
-<a id="TOC_2.2.1."></a>
-
-#### Shell commands
-
-You can create the bridge manually using the following commands, although
-**adding eth0 will cause the device to stop responding to the network until you assign an IP to the bridge**,
-so **do not run these commands over ssh**:
-
-```text
-$ ovs-vsctl add-br mega_bridge
-
-# This will drop you from the network
-$ ovs-vsctl add-port mega_bridge eth0
-
-# Now we can get an IP for the bridge instead
-$ dhclient mega_bridge
+```bash
+ssh-keygen -t ed25519
+for i in $(seq 2 10); do ssh-copy-id admin@node$i; done
 ```
 
-You can add those commands to e.g. `/etc/rc.local` so they will run on bootup.
+The user does not have to be root. For another account, add `sudo` to `deploy launch`, and let that account run `sudo` without a password prompt.
 
-<a id="TOC_2.2.2."></a>
+## Carrying experiment traffic between hosts
 
-#### /etc/network/interfaces
+If a VM on `node1` and a VM on `node2` both name the VLAN `dmz`, they get the same tag, because the mesh shares alias assignments across hosts. For the VMs to exchange frames, you must also connect the bridge of each host to the other bridges. The two options are the same as on one host.
 
-An alternative supported by some distributions is to configure the bridge
-via `/etc/network/interfaces`. You can add an entry to the file like this:
+### A trunked NIC
 
-```text
-allow-ovs mega_bridge
-iface mega_bridge inet dhcp
-    ovs_type OVSBridge
-    ovs_ports eth0
+The normal cluster design has two networks: a management network, and an experiment network with one dedicated NIC on each host. Each of those NICs connects to a switch whose ports accept 802.1q tags. Add that NIC to the bridge on each host:
+
+```minimega
+mesh send all bridge trunk mega_bridge eth1
+bridge trunk mega_bridge eth1
 ```
 
-After editing the file, running `service networking restart` should leave
-you with a `mega_bridge` device that has a DHCP address assigned. It
-should also come up correctly at boot.
+A trunk that you set this way lasts until minimega exits. To keep the trunk, put the command in the file that you `read` at startup (see [Running minimega](running.md)), or make the port a permanent part of a bridge that exists before minimega starts.
 
-<a id="TOC_3."></a>
+If a host has only one NIC, the same interface must carry the management traffic and the trunk, and the bridge, not the NIC, must hold the address of the host. Define the bridge with the network configuration of your distribution (netplan or NetworkManager), so that the bridge comes up at boot and is `preexisting` at minimega start.
 
-## Deploying minimega
+!!! warning
+    Move the address from the console, because the host drops off the network while the address moves.
 
-As mentioned above, you only need the minimega tree on one node of
-the cluster--we'll call this the head node. Using the `deploy` api,
-minimega can copy itself to other nodes in the cluster, launch itself,
-and discover the other cluster members to form a mesh. The `deploy`
-api requires password-less root SSH logins for each node, see the Intro
-section for more information.
+minimega adopts an existing `mega_bridge` and never deletes it. If minimega created the bridge and `bridge trunk` added your only NIC, `nuke` destroys the bridge together with your connectivity.
 
-<a id="TOC_3.1."></a>
+### Tunnels
 
-### Start minimega on the head node
+If routers separate the hosts, the hosts sit inside the VLAN of a cloud provider, or the switch cannot trunk, connect the bridges over IP instead:
 
-On the head node, we launch minimega by hand. Command line flags passed
-to this instance will be used on all the other instances we deploy across
-the cluster. The flags we're concerned with are:
-
-```text
--degree: specifies the number of other nodes minimega should try to connect to. This is the most important flag! 3 or 4 is a good value.
--context: a string that will distinguish your minimega instances from any others on the network. Your username is usually a good choice
--nostdin: specifies that this particular minimega should not accept input from the terminal; we will send it commands over a socket instead.
+```minimega
+bridge tunnel vxlan mega_bridge 192.168.1.102
 ```
 
-Given those flags, you might start minimega like this (as root):
+Run that command on each host, toward each other host. With three or more hosts, these tunnels make a loop, so first run `bridge config mega_bridge rstp_enable=true` on each host. Or let a namespace build the full mesh of tunnels between its hosts with one command, which also enables RSTP:
 
-```text
-$ /opt/minimega/bin/minimega -degree 3 -context john -nostdin &
+```minimega
+ns bridge mega_bridge vxlan
 ```
 
-<a id="TOC_3.2."></a>
+!!! warning
+    When you clear the namespace, minimega runs `bridge destroy` for that bridge on each host of the namespace. That command removes all taps, trunks, and tunnels on the bridge, also those of other experiments. If other experiments use `mega_bridge`, give this experiment its own bridge.
 
-### Start minimega on the other nodes
+Tunnels reduce the MTU. Allow for the encapsulation on the physical path, or lower the MTU in the guests.
 
-Now that minimega is running on the head node, we can connect to it over
-the Unix socket:
+## Starting the mesh
+
+Whichever way you start the instances, they all need the same `-context` and `-port`, a `-degree` above zero, and a `-broadcast` address that reaches the others.
+
+### As a service
+
+The packages install a systemd unit that reads `/etc/minimega/minimega.conf`. In that file, the mesh flags below have an `MM_` variable (see [Running minimega](running.md)). On each host, set the mesh values and restart the service:
 
 ```text
-$ /opt/minimega/bin/minimega -attach
+MM_CONTEXT="lab"
+MM_DEGREE=3
+MM_PORT=9000
+MM_BROADCAST="255.255.255.255"
+MM_MSA=10
 ```
 
-This will give you a minimega prompt where we'll enter the command to
-launch on the other nodes:
+The instances discover each other as they come up, so you do not need to run anything on the head node first. Because the file is per host, you must make `MM_CONTEXT` and `MM_PORT` identical everywhere. Flags such as `-headnode` and `-hashfiles` have no `MM_` variable, so override the systemd unit to set them. `MM_APPEND` exists only in the Docker image.
 
-```text
-minimega$ deploy launch node[2-10]
+### With deploy
+
+If you start minimega by hand on the head node, `deploy` copies that binary to the other hosts with `scp` and starts it there with `ssh`:
+
+```minimega
+deploy launch node[2-10]
+deploy launch node[2-10] admin sudo
 ```
 
-The `deploy` command copies the current minimega binary to the nodes
-you specify using `scp`, then launches them with `ssh` using the same
-set of command line flags as the minimega instance that ran `deploy`.
+The first form logs in as the user that runs minimega. The second form logs in as `admin` and prefixes the remote command with `sudo`.
 
-After a minute or so, the other instances of minimega should have located
-each other and created a communications mesh. You can check the status
-like this:
+The remote instances get the flags that the head node started with. `deploy` leaves out the flags that make minimega print and exit or act as a client: `-suggest`, `-completion`, `-e`, `-version`, `-attach`, `-pipe`, and `-cli`. The remote instances also get `-nostdin=true`, so that they can run in the background, and `-headnode=<this host>`, so that they send their logs here. When the head node ran with `-hashfiles`, they also fetch files from here.
 
-```text
+To change the flags that they get, set `deploy flags` before you launch. `deploy stdout` and `deploy stderr` redirect the output of the remote process, which otherwise goes to `/dev/null`:
+
+```minimega
+deploy flags -context=lab -degree=3 -level=info -logfile=/var/log/minimega.log
+deploy stdout /var/log/minimega.out
+deploy stderr /var/log/minimega.err
+```
+
+See [`deploy`](../reference/minimega.md#deploy) for the other forms.
+
+Start the head node itself with the mesh flags, and attach to it with `minimega -attach`. A typical start is `minimega -nostdin -context lab -degree 3` plus any other flags that you need.
+
+### In Docker
+
+Each host runs the container from [Running in Docker](docker.md). Set the mesh values in the environment of the container, or in the file that is bound to `/etc/default/minimega`. The variables are `MM_CONTEXT`, `MM_DEGREE`, `MM_PORT`, `MM_BROADCAST`, and `MM_APPEND` for anything else, for example `MM_APPEND="-headnode=node1 -hashfiles"`.
+
+For discovery to work, the container must use the network of the host (`--network host`), because published ports do not carry the discovery broadcasts between hosts. Without the host network, connect the nodes with `mesh dial`. The start script can add a physical NIC to the bridge for you with `OVS_HOST_IFACE=mega_bridge:eth1`, in place of `bridge trunk`. See `docker/README.md` in the source tree for the full variable list.
+
+## Checking the mesh
+
+Give discovery a few seconds, then ask any node:
+
+```minimega
 minimega$ mesh status
-host  | mesh size | degree | peers | context | port
-node1 | 10        | 3      | 6     | john    | 9000
-
+host  | size | degree | peers | context | port
+node1 | 10   | 3      | 4     | lab     | 9000
 minimega$ mesh list
-node1: node10
+node1
+ |--node2
+ |--node5
+ |--node8
+ |--node9
+node2
  |--node1
  |--node3
  |--node7
-node3
- |--node7
- |--node2
- |--node1
-    (...)
+...
 ```
 
-`mesh status` shows general information about the communications mesh,
-including "mesh size", the number of nodes in the mesh. Because it shows
-a mesh size of 10, we know our entire 10-node cluster is in the mesh.
+`size` is the number of nodes in the mesh, and it is the number to watch. If it equals your host count, every host is in the mesh. `peers` is the connection count of this node, which can exceed `degree` because nodes accept connections from any node that asks.
 
-`mesh list` lists each mesh node and the nodes to which it is
-connected. Note that because we specified `-degree 3`, each node is
-connected to 3 others. Some nodes may be connected to more than 3 nodes,
-but each should have at least 3 connections.
+The other [`mesh` commands](../reference/minimega.md#mesh-commands) are for running the mesh:
+
+| Command | Use |
+|---|---|
+| `mesh list all`, `mesh list peers` | Print only the hostnames, with or without the local one. |
+| `mesh dot <file>` | Write the topology as a Graphviz file. |
+| `mesh degree [n]` | Read or change the degree at runtime. |
+| `mesh dial <host>` | Connect to a node directly, to join hosts that cannot hear each other's broadcasts. A dialed connection ignores contexts, so `mesh dial` can also splice two meshes together. |
+| `mesh hangup <host>` | Drop a connection. |
+| `mesh timeout [seconds]` | Set the time that a command sent over the mesh waits for its responses. `0`, the default, waits forever. |
+| `mesh send <hosts> <command>` | Run a command on other nodes and print their responses here. |
+
+For `mesh send`, the hosts can be a name, a range, a list, or `all` for every node but this one:
+
+```minimega
+minimega$ mesh send node[2-4] host
+host  | cpus | load           | memused | memtotal | rx  | tx  | vms | vmlimit | androidvms | cpucommit | memcommit | netcommit | uptime   | qemu
+node2 | 32   | 0.12 0.10 0.08 | 1204    | 128000   | 0.0 | 0.0 | 3   | -1      | 0          | 6         | 6144      | 3         | 2h14m10s | 8.2.2
+node3 | 32   | 0.08 0.07 0.05 | 980     | 128000   | 0.0 | 0.0 | 2   | -1      | 0          | 4         | 4096      | 2         | 2h14m8s  | 8.2.2
+node4 | 32   | 0.31 0.28 0.24 | 4410    | 128000   | 0.0 | 0.0 | 9   | -1      | 0          | 18        | 18432     | 9         | 2h13m55s | 8.2.2
+minimega$ mesh send all vm info
+```
+
+minimega refuses commands that only make sense locally, such as `read` and another `mesh send`. You rarely need `mesh send` for experiment work, because namespaces send commands to all hosts for you. Use it for host administration, for example to run `host` on every node or to fix the bridge of one host. [`host qemu`](../reference/minimega.md#host) prints only the value of the last column, the QEMU version that `kvm -version` reports on each host.
+
+## Using the cluster
+
+Everything else about a cluster is a namespace. The default namespace contains only the local host, so VMs that you launch there stay on that host. A new namespace contains every host in the mesh except the one that you created it on, normally the head node, which you want to keep free. `ns hosts` shows the hosts, and `ns add-hosts` and `ns del-hosts` adjust the list.
+
+Within a namespace, `vm launch` places each VM on the least loaded host, and `vm info` and every other VM command address VMs wherever they are. If placement matters, `vm config schedule`, `coschedule`, and `colocate` steer it. [Namespaces](namespaces.md) covers all of it.
+
+Images must be where the VMs are. minimega looks up any path that is relative or prefixed with `file:` in the iomeshage files directory. A host that does not have the file fetches it from a host that does, before it launches the VM. If every node also runs with `-hashfiles`, `-headnode` makes every node ask the head node first.
+
+[File management](file.md) explains the transfer layer. Files that a VM produces on a remote host, such as PCAPs from [capture](capture.md), come back the same way. Host taps, bridges, and captures on bridges are per host.
+
+## When hosts do not join
+
+Compare `mesh status` on the missing host and on a good host. `context` and `port` must match exactly. If they match, the host is not hearing broadcasts. Possible causes are a different subnet, a filtered UDP port, or a `-broadcast` address that points elsewhere. Run `mesh dial <host>` from a member, and the host joins the mesh.
+
+If `mesh dial` fails, check name resolution and the TCP port. If a node is in the mesh but never receives VMs, the node is not in the namespace (see `ns hosts`).
+
+Two hosts with the same hostname behave as one node, so fix the names. If the `mesh status` of one host shows a `size` of 1 while every other host shows 10, that instance probably started with a different context or before its network was up. Restart it.
+
+## See also
+
+- [Running minimega](running.md): flags, `MM_*` variables and the systemd unit.
+- [Running in Docker](docker.md): the container's configuration.
+- [Namespaces](namespaces.md): placing VMs across the hosts.
+- [File management](file.md): moving images and results between hosts.
+- [Host networking](networking.md): trunks and tunnels.
+- References:
+    - [`mesh status`](../reference/minimega.md#mesh-status)
+    - [`mesh send`](../reference/minimega.md#mesh-send)
+    - [`mesh dial`](../reference/minimega.md#mesh-dial)
+    - [`deploy`](../reference/minimega.md#deploy)
+    - [`ns`](../reference/minimega.md#ns)

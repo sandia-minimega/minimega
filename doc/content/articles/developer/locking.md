@@ -5,14 +5,10 @@ description: The locks in the minimega source code, the conventions for their us
 # Locking
 
 
-<a id="TOC_1."></a>
-
 ## Introduction
 
 minimega is highly concurrent and uses many locks in order to avoid data races.
 This leads to many potential deadlocks which this article aims to prevent.
-
-<a id="TOC_1.1."></a>
 
 ### Locking conventions
 
@@ -44,11 +40,7 @@ already holds the requisite locks. If the requisite locks are held, the
 developer should annotate the call sites with `// LOCK: ...` to make it clear
 that calling the internal function is indeed correct.
 
-<a id="TOC_1.2."></a>
-
 ### Locks in minimega
-
-<a id="TOC_1.2.1."></a>
 
 #### `cmdChannel`
 
@@ -61,8 +53,6 @@ used for all asynchronous tasks (e.g. handling meshage requests).
 
 This channel greatly reduces the overall locking in minimega.
 
-<a id="TOC_1.2.2."></a>
-
 #### `vmLock`
 
 `vmLock` synchronizes all access to the global `VMs` map. All exported functions
@@ -70,17 +60,14 @@ on the `VMs` type handle locking automatically. Developers should not range over
 the `VMs` map or access a VM by key -- these functionalities should only be
 performed by the exported functions.
 
-<a id="TOC_1.2.3."></a>
-
 #### `VM.lock`
 
 `VM.lock` synchronizes all access to a single VM including performing lifecycle
 operations, updating attributes, and accessing tags.
 
-Note: newly created VMs are returned in the `locked` state. This ensures that
-the only valid operation on a new VM is `Launch`.
-
-<a id="TOC_1.2.4."></a>
+!!! note
+    Newly created VMs are returned in the `locked` state. This ensures that
+    the only valid operation on a new VM is `Launch`.
 
 #### `meshageCommandLock`
 
@@ -88,14 +75,10 @@ the only valid operation on a new VM is `Launch`.
 a time. The lock is released once all the responses are read from the returned
 channel.
 
-<a id="TOC_1.2.5."></a>
-
 #### `containerInitLock`
 
 `containerInitLock` ensures that we only initialize the container environment
 for minimega once, when we try to launch the first container.
-
-<a id="TOC_1.2.6."></a>
 
 #### `namespaceLock`
 
@@ -104,8 +87,6 @@ getting and setting the active namespace and creating a new namespace. The
 exported `*Namespace` functions acquire this lock automatically. We currently
 do not use this lock to synchronize access to the underlying Namespace structs
 -- these should be synchronized via the `cmdChannel` used by `runCommands`.
-
-<a id="TOC_1.2.7."></a>
 
 #### `vlanUseLock`
 
@@ -117,8 +98,6 @@ the VLAN. `clear vlans blacklist` calls `vlanUseLock.Wait`, which waits only for
 the uses that started before it. Other commands do not wait for `Wait`. Call
 `Use` before `vmLock`. Do not hold a lock or a use while you call `Wait`.
 
-<a id="TOC_1.2.8."></a>
-
 #### `Namespace.configLock`
 
 `Namespace.configLock` protects the hosts, the saved VM configurations, the VM
@@ -128,8 +107,6 @@ read these fields from a different goroutine. `clear vlans blacklist` holds it
 to read these fields from all namespaces. It is one of the other locks: acquire
 it after `VM.lock`. Do not acquire other minimega locks or send commands while
 you hold it.
-
-<a id="TOC_1.3."></a>
 
 ### Hierarchy of locks
 
@@ -158,8 +135,6 @@ flowchart TD
 Developers must ensure that any blocking operations on channels do not
 implicitly pass locks to threads in violation with the hierarchy.
 
-<a id="TOC_1.4."></a>
-
 ### Locking in other packages
 
 Other packages may contain their own locking mechanisms. We need to be careful
@@ -167,15 +142,12 @@ about other packages using callbacks from minimega (or sending via goroutine)
 to ensure that we do not create a deadlock. Below we detail the packages where
 this may occur.
 
-<a id="TOC_1.4.1."></a>
-
 #### ipmac
 
 We (incorrectly) allow a data race (but avoid a deadlock!).
 
-Note: this **should** be fixed... (see #549).
-
-<a id="TOC_1.4.2."></a>
+!!! note
+    This **should** be fixed... (see #549).
 
 #### ron
 
