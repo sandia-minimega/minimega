@@ -6,6 +6,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -95,5 +97,32 @@ func TestNamespaceBridgeQuotesName(t *testing.T) {
 	runCmdOK(t, ns, "clear namespace "+made.Name)
 	if len(made.Bridges) != 0 {
 		t.Errorf("bridges = %v after clear namespace, want none", made.Bridges)
+	}
+}
+
+// recoverVLANs left the vlans file open on each call.
+func TestRecoverVLANsClosesFile(t *testing.T) {
+	setupClearVLANsBlacklist(t)
+	path := cliTWrite(t, *f_base, "vlans", "Alias VLAN\n")
+
+	for range 5 {
+		if err := recoverVLANs(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	open := 0
+	for _, fd := range fds {
+		if dst, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name())); err == nil && dst == path {
+			open++
+		}
+	}
+	if open != 0 {
+		t.Errorf("%d descriptors of %v are open, want 0", open, path)
 	}
 }

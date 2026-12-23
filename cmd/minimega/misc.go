@@ -368,6 +368,8 @@ func broadcastVLANAlias(namespace, alias string, vlan int) {
 func recoverVLANs() error {
 	f, err := os.Open(filepath.Join(*f_base, "vlans"))
 	if err == nil {
+		defer f.Close()
+
 		var (
 			scanner = bufio.NewScanner(f)
 			skip    = true
