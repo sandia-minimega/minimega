@@ -43,7 +43,6 @@ type VM interface {
 	GetNamespace() string // GetNamespace returns the VM's namespace name
 	GetHost() string      // GetHost returns the hostname that the VM is running on
 	GetState() VMState
-	GetLaunchTime() time.Time // GetLaunchTime returns the time when the VM was launched
 	GetType() VMType
 	GetInstancePath() string
 	GetUUID() string
@@ -96,7 +95,6 @@ type VM interface {
 	NetworkDisconnect(int) error
 
 	// Qos functions
-	GetQos() [][]bridge.QosOption
 	UpdateQos(uint, bridge.QosOption) error
 	ClearQos(uint) error
 	ClearAllQos() error
@@ -548,13 +546,6 @@ func (vm *BaseVM) GetState() VMState {
 	return vm.State
 }
 
-func (vm *BaseVM) GetLaunchTime() time.Time {
-	vm.lock.Lock()
-	defer vm.lock.Unlock()
-
-	return vm.LaunchTime
-}
-
 func (vm *BaseVM) GetType() VMType {
 	return vm.Type
 }
@@ -741,27 +732,6 @@ func (vm *BaseVM) ClearQos(tap uint) error {
 	}
 
 	return b.RemoveQos(nc.Tap)
-}
-
-func (vm *BaseVM) GetQos() [][]bridge.QosOption {
-	vm.lock.Lock()
-	defer vm.lock.Unlock()
-
-	var res [][]bridge.QosOption
-
-	for _, nc := range vm.Networks {
-		b, err := getBridge(nc.Bridge)
-		if err != nil {
-			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
-			continue
-		}
-
-		q := b.GetQos(nc.Tap)
-		if q != nil {
-			res = append(res, q)
-		}
-	}
-	return res
 }
 
 // SetCCActive records whether a miniccc client is connected. It does not take
