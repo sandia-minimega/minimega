@@ -5,9 +5,12 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // cliTNamespace registers a new namespace that has only this host.
@@ -48,6 +51,35 @@ func cliTFiles(t *testing.T) string {
 	t.Cleanup(func() { *f_iomBase = old })
 
 	return *f_iomBase
+}
+
+// cliTWrite writes a file and returns its path.
+func cliTWrite(t *testing.T, dir, name, data string) string {
+	t.Helper()
+
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
+// cliTRead writes script to f.mm in a new folder and runs "read" on it.
+func cliTRead(t *testing.T, ns *Namespace, script string) minicli.Responses {
+	t.Helper()
+
+	return runCmd(t, ns, "read "+cliTWrite(t, t.TempDir(), "f.mm", script))
+}
+
+// cliTFlat returns the response and the error of each response as "response|error".
+func cliTFlat(resps minicli.Responses) []string {
+	var res []string
+	for _, r := range resps {
+		res = append(res, r.Response+"|"+r.Error)
+	}
+
+	return res
 }
 
 // cliTFresh gives the test its own namespaces, VLANs, and base folder, a mesh

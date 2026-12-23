@@ -191,7 +191,7 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 		return
 	}
 
-	ns := resolveNamespace(c)
+	name := resolveNamespace(c).Name
 
 	resp := &minicli.Response{Host: hostname}
 
@@ -256,7 +256,10 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 			if namespace == "" {
 				// no change in namespace so recompile the command to execute in
 				// the original namespace
-				cmd = minicli.MustCompilef("namespace %q %v", ns.Name, command)
+				cmd, err = minicli.Compilef("namespace %q %v", name, command)
+				if err != nil {
+					break
+				}
 			}
 		}
 
@@ -267,7 +270,10 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 			// update the namespace that we prepend to match the newly
 			// activated namespace
-			ns = GetOrCreateNamespace(namespace)
+			name = namespace
+			if validName.MatchString(name) {
+				GetOrCreateNamespace(name)
+			}
 		}
 	}
 
