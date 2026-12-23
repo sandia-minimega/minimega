@@ -263,7 +263,7 @@ type mountedImage struct {
 // directory, trying each candidate set of mount options. Callers must Close it.
 func mountImage(image, partition string, readOnly bool, options []string) (_ *mountedImage, err error) {
 	// Load nbd
-	if err := nbd.Modprobe(); err != nil {
+	if err := modprobe(); err != nil {
 		return nil, err
 	}
 
@@ -284,9 +284,9 @@ func mountImage(image, partition string, readOnly bool, options []string) (_ *mo
 		}
 	}()
 
-	connect, candidates := nbd.ConnectImage, writableMountOptions(options)
+	connect, candidates := connectDevice, writableMountOptions(options)
 	if readOnly {
-		connect, candidates = nbd.ConnectImageReadOnly, readOnlyMountOptions(options)
+		connect, candidates = connectDeviceReadOnly, readOnlyMountOptions(options)
 	}
 
 	mi.nbdPath, err = connect(image)
@@ -353,7 +353,7 @@ func selectPartition(nbdPath, partition string) (string, error) {
 			return path, nil
 		}
 
-		time.Sleep(time.Duration(i*100) * time.Millisecond)
+		time.Sleep(time.Duration(i) * diskRetryDelay)
 	}
 
 	return "", fmt.Errorf("desired partition %s not found", partition)
@@ -369,7 +369,7 @@ func waitForPartitions(nbdPath string) ([]string, error) {
 	}
 	defer f.Close()
 
-	timeoutTime := time.Now().Add(10 * time.Second)
+	timeoutTime := time.Now().Add(partitionTimeout)
 	for i := 1; ; i++ {
 		if time.Now().After(timeoutTime) {
 			return nil, errors.New("no partitions found on image")
@@ -387,7 +387,7 @@ func waitForPartitions(nbdPath string) ([]string, error) {
 			return found, nil
 		}
 
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(diskRetryDelay)
 	}
 }
 
@@ -430,16 +430,23 @@ func mountDevice(device, mntDir string, options []string) error {
 		}
 
 		log.Debug("mount attempt %d failed: %v", i, err)
-		time.Sleep(time.Duration(i*100) * time.Millisecond)
+		time.Sleep(time.Duration(i) * diskRetryDelay)
 	}
 
 	return fmt.Errorf("%v: %v: %w", args, strings.TrimSpace(out), err)
 }
 
-// unmount and disconnectDevice are variables so that tests can replace them.
+// The nbd and mount functions and the delays are variables so that tests can
+// replace them.
 var (
-	unmount          = syscall.Unmount
-	disconnectDevice = nbd.DisconnectDevice
+	modprobe              = nbd.Modprobe
+	connectDevice         = nbd.ConnectImage
+	connectDeviceReadOnly = nbd.ConnectImageReadOnly
+	disconnectDevice      = nbd.DisconnectDevice
+	unmount               = syscall.Unmount
+
+	diskRetryDelay   = 100 * time.Millisecond
+	partitionTimeout = 10 * time.Second
 )
 
 // Close unmounts, disconnects nbd, and removes the mount point. If the unmount
@@ -477,7 +484,7 @@ func unmountBusy(dir string) error {
 		}
 
 		log.Debug("unmount attempt %d failed: %v", i, err)
-		time.Sleep(time.Duration(i*100) * time.Millisecond)
+		time.Sleep(time.Duration(i) * diskRetryDelay)
 	}
 
 	return err
