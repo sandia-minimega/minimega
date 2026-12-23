@@ -13,7 +13,7 @@ override:
   - path: ^cmd/miniccc$
     threshold: 23
   - path: ^cmd/minimega$
-    threshold: 71
+    threshold: 82
   - path: ^cmd/minirouter$
     threshold: 14
   - path: ^cmd/miniweb$
