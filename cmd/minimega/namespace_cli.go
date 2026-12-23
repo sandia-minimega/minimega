@@ -75,6 +75,8 @@ Display or modify the active namespace.
 add-hosts starts the running namespace captures on the new hosts. del-hosts
 stops them on the removed hosts. See "help capture pcap namespace".
 
+flush and del-hosts also clear the VM -> host assignments of a dry-run.
+
 Note: namespace save records Android VM configuration so Android VMs can be
 relaunched, but it does not capture Android Emulator runtime state, AVD data
 changes, guest IP addresses, guest policy routing, or guest firewall state.
@@ -335,6 +337,10 @@ func cliNamespaceDelHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		delete(next, host)
 		removed = append(removed, host)
 	}
+	if !maps.Equal(ns.hostSet(), next) {
+		// the assignment can have VMs on the removed hosts
+		ns.assignment = nil
+	}
 	ns.setHosts(next)
 
 	nsCaptureDelHosts(ns.Name, removed)
@@ -402,7 +408,7 @@ func cliNamespaceFlush(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
 
-	ns.queue = nil
+	ns.queue, ns.assignment = nil, nil
 	return nil
 }
 

@@ -311,6 +311,9 @@ To launch the VMs based on the edited VM placement, simply run `ns schedule`:
 minimega$ ns schedule dump
 ```
 
+The edited placement applies to the next launch only. `ns flush`,
+`ns del-hosts`, and each `vm launch` with new VM names clear it.
+
 Note that only named VMs can be manipulated in this manner. If you launch VMs
 with a number (i.e. `vm launch kvm 4`), the VMs do not have names until they
 are launched.

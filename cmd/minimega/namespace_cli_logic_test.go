@@ -326,6 +326,44 @@ func TestScheduleCommand(t *testing.T) {
 	fails("ns schedule dump", "must run dry-run first")
 }
 
+// "ns flush" and "ns del-hosts" kept the assignment of a dry run, and the next
+// launch used it.
+func TestScheduleClearsAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		cmd    string
+		clears bool
+		queued int
+	}{
+		{"ns flush", true, 0},
+		{"ns del-hosts localhost", true, 1},
+		{"ns del-hosts nosuch", false, 1},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			ns := nsTNew(t, "clears")
+			ns.setHosts(map[string]bool{hostname: true, "h2": true})
+			nsTQueue(ns, "", "aa")
+			runCmdOK(t, ns, "ns schedule dry-run")
+
+			runCmdOK(t, ns, tc.cmd)
+			if n := len(ns.queued()); n != tc.queued {
+				t.Errorf("the queue has %d entries, want %d", n, tc.queued)
+			}
+			if !tc.clears {
+				if got := nsTDump(t, ns); len(got) != 1 {
+					t.Errorf("dump = %v, want aa", got)
+				}
+				return
+			}
+
+			for _, cmd := range []string{"ns schedule dump", "ns schedule mv aa h2"} {
+				if got, want := runCmd(t, ns, cmd)[0].Error, "must run dry-run first"; got != want {
+					t.Errorf("%v: error = %q, want %q", cmd, got, want)
+				}
+			}
+		})
+	}
+}
+
 // nsTMeshSent returns the "mesh send" commands of the history, sorted.
 func nsTMeshSent() []string {
 	var res []string

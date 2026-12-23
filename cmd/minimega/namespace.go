@@ -570,10 +570,11 @@ func (n *Namespace) Schedule(dryRun bool) error {
 }
 
 // dryRun stores an assignment for the VMs in queue. When another command changes
-// queue in the meantime, it makes the assignment again, because a launch removes
-// all the VMs in queue. The caller must hold scheduleMu.
+// queue or the hosts in the meantime, it makes the assignment again, because a
+// launch removes all the VMs in queue. The caller must hold scheduleMu.
 func (n *Namespace) dryRun() error {
 	try := func() (stored bool, err error) {
+		hosts := n.hostSet()
 		queue, done := n.queuedLaunching()
 		defer done()
 
@@ -589,7 +590,7 @@ func (n *Namespace) dryRun() error {
 		n.configLock.Lock()
 		defer n.configLock.Unlock()
 
-		if !slices.Equal(n.queue, queue) {
+		if !slices.Equal(n.queue, queue) || !maps.Equal(n.hostSet(), hosts) {
 			return false, nil
 		}
 

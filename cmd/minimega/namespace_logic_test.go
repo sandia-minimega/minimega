@@ -1186,6 +1186,34 @@ func TestScheduleQueuedDuringDryRun(t *testing.T) {
 	}
 }
 
+// A dry run stored an assignment with a host that "ns del-hosts" removed in the
+// meantime.
+func TestScheduleHostsDuringDryRun(t *testing.T) {
+	ns := nsTNew(t, "hostsduring")
+	ns.setHosts(map[string]bool{hostname: true, "h2": true})
+	nsTQueue(ns, "", "aa")
+
+	// the dry run gets the stats of this host after it reads the hosts
+	runs := 0
+	nsTHostHook(t, func() {
+		if runs++; runs == 1 {
+			c := &minicli.Command{StringArgs: map[string]string{"hostname": "h2"}}
+			if err := cliNamespaceDelHost(ns, c, nil); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := ns.Schedule(true); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 2 {
+		t.Errorf("the dry run made %d assignments, want 2", runs)
+	}
+	if diff := cmp.Diff(map[string]string{"aa": hostname}, nsTDump(t, ns)); diff != "" {
+		t.Errorf("assignment (-want +got):\n%s", diff)
+	}
+}
+
 // A dry run that ends while "vm launch" checks the names of the new VM stored an
 // assignment without it, and the next launch lost the VM.
 func TestQueueClearsAssignment(t *testing.T) {
