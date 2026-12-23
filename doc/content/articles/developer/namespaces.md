@@ -5,8 +5,6 @@ description: How minimega stores the active namespace, tracks the resources of e
 # Namespaces
 
 
-<a id="TOC_1."></a>
-
 ## Introduction
 
 namespaces allows users to say they want VMs of a certain configurations and
@@ -14,16 +12,12 @@ minimega will do the heavy lifting underneath to schedule those VMs across a
 cluster of nodes. This article describes some of that heavy lifting. It assumes
 that you have already read the article describing namespaces for users.
 
-<a id="TOC_2."></a>
-
 ## Overview
 
 One of the major design goals of namespaces was to make as few changes to the
 existing API as possible. Ideally, scripts that ran in minimega 2.2, the last
 release before namespaces, should run on the latest release. So far, we have
 achieved this goal.
-
-<a id="TOC_2.1."></a>
 
 ### Storing the namespace
 
@@ -33,8 +27,6 @@ when invoked and should not need to touch any of the namespace globals. In a a
 few places, goroutines may need to access a particular namespace -- this should
 be done with the "APIs" such as `GetNamespace()` and not by touching the
 globals directly.
-
-<a id="TOC_2.2."></a>
 
 ### namespace resources
 
@@ -49,8 +41,6 @@ resources across namespaces.
 Nodes may belong to one or more namespaces and are listed as part of the
 `ns hosts` command. For brevity, we will refer to the nodes that belong to the
 active namespace as active nodes.
-
-<a id="TOC_2.3."></a>
 
 ### API handler duality
 

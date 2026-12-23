@@ -5,8 +5,6 @@ description: How minimega code sends and receives periodic status updates for lo
 # Status Updates
 
 
-<a id="TOC_1."></a>
-
 ## Introduction
 
 Status updates allow developers to provide periodic feedback for long running
@@ -15,8 +13,6 @@ channel. A channel separate from the existing command response channel is used
 to prevent developers from having to change their existing workflow and allow
 developers to add status updates to existing code quickly and easily.
 
-<a id="TOC_2."></a>
-
 ## Overview
 
 One of the major design goals of status updates was to make as few changes to
@@ -24,8 +20,6 @@ the existing code base as possible while facilitating periodic feedback to
 users. The initial use case for status updates was to prevent minimega from
 seeming like (to users) it has locked up when a user launches VMs that require
 disk images to be transferred between minimega nodes.
-
-<a id="TOC_2.1."></a>
 
 ### Sending status updates
 
@@ -49,8 +43,6 @@ setting `meshageStatusPeriod` to 0, it is set to `math.MaxInt64` to make the
 common check of `if time.Since(lastUpdate) >= meshageStatusPeriod` work the same
 regardless.
 
-<a id="TOC_2.2."></a>
-
 ### Receiving and processing status updates
 
 The meshage mux handles status update messages coming into a node. It sends a
@@ -61,8 +53,6 @@ Functions that want to process (e.g., display) status updates, like
 `cmd/minimega/main.go` and `cmd/minimega/command_socket.go`, register a channel
 using `addStatusMessageChannel` and process updates that are sent to the channel
 (e.g., print them via the minipager).
-
-<a id="TOC_2.3."></a>
 
 ### Receiving status updates via miniclient
 

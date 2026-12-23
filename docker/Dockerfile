@@ -40,6 +40,7 @@ RUN apt-get update \
   && pip install --no-cache-dir -r doc/requirements.txt
 
 COPY --from=gobuilder /minimega/doc/content ./doc/content
+COPY --from=gobuilder /minimega/doc/includes ./doc/includes
 COPY --from=gobuilder /minimega/doc/overrides ./doc/overrides
 COPY --from=gobuilder /minimega/lib/minimega.py ./lib/minimega.py
 COPY --from=gobuilder /minimega/.git ./.git

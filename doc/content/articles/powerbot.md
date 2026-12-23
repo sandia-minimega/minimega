@@ -1,154 +1,169 @@
 ---
-description: Turn cluster nodes on and off, or cycle their power, with powerbot and networked Power Distribution Units (PDUs).
+description: Turn cluster nodes on and off, or cycle their power, with powerbot over IPMI or through networked power distribution units (PDUs).
 ---
 
-# powerbot: A Power-Control Tool
+# powerbot
 
+powerbot turns cluster nodes on and off, so that you can reboot nodes without
+walking to the rack. It speaks IPMI through `ipmitool` and drives networked
+power distribution units (PDUs) over their telnet interfaces. It also
+understands the node range syntax of minimega, so `powerbot cycle ccc[1-10]`
+reboots ten netbooted nodes at once.
 
-<a id="TOC_1."></a>
-
-## Introduction
-
-powerbot is a tool in the vein of LLNL's "powerman"
-([GitHub](https://github.com/chaos/powerman)), which can control
-networked Power Distribution Units (PDUs). We use it to turn our cluster nodes
-on and off; because the nodes netboot and don't maintain a root filesystem on
-disk, the fastest and easiest way to reboot them is by cycling power.
-
-<a id="TOC_1.1."></a>
-
-### Compatibility
-
-powerbot was built to meet our specific needs at Sandia, so it currently only
-supports the PDUs we have used: a ServerTech device and a TrippLite. Because
-our needs are pretty simple, it should hopefully work on most ServerTech or
-TrippLite devices. It is also extremely easy to implement support for other
-devices, see tripplite.go and servertech.go for examples.
-
-<a id="TOC_2."></a>
+powerbot was written for the hardware used at Sandia, so it supports Tripp Lite
+and Server Tech PDUs, and any node with an IPMI controller. Adding a PDU type
+is a small Go change, see [Adding a PDU type](#adding-a-pdu-type).
 
 ## Usage
 
-powerbot commands consist of an action (on/off/cycle/status) and a list of
-nodes for which to perform the action. You can use ranges to specify multiple
-nodes. Here are some example commands:
-
 ```text
-$ powerbot on ccc1                # Turn on ccc1
-$ powerbot off ccc[1-10]          # Turn off ccc1 through ccc10
-$ powerbot cycle ccc[1-3,7,10-12] # Cycle power to nodes 1, 2, 3, 7, 10, 11, and 12
-$ powerbot status ccc1            # Check the power status of ccc1
+powerbot on <nodelist>
+powerbot off <nodelist>
+powerbot cycle <nodelist>
+powerbot status <nodelist>   # not implemented for Tripp Lite outlets
+powerbot temp <nodelist>     # IPMI only: temperature sensors
+powerbot info <nodelist>     # IPMI only: full sensor list
+powerbot                     # status of every configured node
 ```
 
-<a id="TOC_3."></a>
+Node lists use the range syntax from the rest of minimega: `ccc1`,
+`ccc[1-10]`, or `ccc[1-3,7,10-12]`. The prefix must match the `prefix` line of
+the configuration file.
 
-## Build/Install
+If a node has IPMI columns in the configuration, powerbot tries IPMI first for
+that node. If IPMI is not configured or the `ipmitool` call fails, powerbot
+falls back to the PDU outlet of the node. `temp` and `info` work only over
+IPMI, so powerbot skips nodes without IPMI and gives a message.
 
-<a id="TOC_3.1."></a>
+| Flag | Default | Purpose |
+|---|---|---|
+| `-config` | `/etc/powerbot.conf` | Configuration file. |
+| `-pdu` | `false` | Skip IPMI and use the PDU for every node. |
+| `-level`, `-logfile`, `-v` | `error`, none, `true` | Logging. powerbot also logs to syslog under the tag `powerbot`. |
 
-### Building
+## Installation
 
-powerbot ships in the minimega distribution. Instructions for
-acquiring minimega binaries or building from source can be found in the
-[installation article](installing.md).
+The packages and the Docker image install the binary as
+`/opt/minimega/bin/powerbot`, and a source build puts it in `bin/powerbot`.
+IPMI needs `ipmitool` installed on the machine that runs powerbot.
 
-<a id="TOC_3.2."></a>
-
-### Installation
-
-The powerbot binary will be at minimega/bin/powerbot. Copy this somewhere
-convenient, like /usr/local/bin.
-
-You'll also need a config file in /etc/powerbot.conf. An example is provided in
-the minimega/src/powerbot directory and is reproduced here:
+Write the configuration to `/etc/powerbot.conf` or point `-config` at it. Two
+examples ship in the repository: `cmd/powerbot/powerbot.conf` (Tripp Lite plus
+IPMI) and `cmd/powerbot/servertech.conf`. The first is reproduced here:
 
 ```text
-# Prefix for your nodes.
-prefix    ccc
+# Prefix for your nodes. Sorry, need this for ranges
+prefix	ccc
 
 # device specification
-# device    <name>    <type>    <host>    <port>    <username>    <password>
-device    p1    trippline    pdu 5214    localadmin        examplepw
+# device	<name>	<type>	<host>	<port>	<username>	<password>
+device	p1	tripplite	pdu 5214	localadmin	localadmin
 
-# node listing
-# node    <nodename>    <pdu>    <outlet>
-node  ccc1       p1     4
-node  ccc2       p1     5
-node  ccc3       p1     6
-node  ccc4       p1     7
-node  ccc5       p1     9
-node  ccc6       p1     10
-node  ccc7       p1     11
-node  ccc8       p1     12
-node  ccc9       p1     13
-node  ccc10       p1     14
-node  ccc11       p1     15
-node  ccc12       p1     17
-node  ccc13       p1     18
-node  ccc14       p1     19
+# IPMI: path to ipmitool - uncomment if a path needs to be specified
+# ipmi <path/to/ipmitool>
+
+#  node listing  ##     PDU     ##             IPMI                ##
+# node <nodename> <pdu> <outlet> [<IP Address> <Username> <Password>]
+#                ##             ##                                 ##
+node ccc1  p1 4
+node ccc2  p1 5
+node ccc3  p1 6
+node ccc4  p1 7
+node ccc5  p1 9
+node ccc6  p1 10 172.17.1.6 ipmi1 miniMEGA
+node ccc7  p1 11 172.17.1.7 ipmi1 miniMEGA
+node ccc8  p1 12 172.17.1.8 ipmi1 miniMEGA
+node ccc9  p1 13
+node ccc10 p1 14
+node ccc11 p1 15
+node ccc12 p1 17
+node ccc13 p1 18
+node ccc14 p1 19
+node ccc15 NA NA 172.17.1.15 ipmi1 miniMEGA
+node ccc16 NA NA 172.17.1.16 ipmi1 miniMEGA
+node ccc17 NA NA 172.17.1.17 ipmi1 miniMEGA
+node ccc18 NA NA 172.17.1.18 ipmi1 miniMEGA
+node ccc19 NA NA 172.17.1.19 ipmi1 miniMEGA
 ```
 
-The essential components of a config file are:
+## Configuration file
 
-- Prefix. This line specifies the prefix used in every hostname. In this example the hostnames look like ccc1, ccc2, etc., so our prefix is "ccc".
-- Devices. Each "device" line specifies an individual PDU in your system. Here we set up a device called "p1" (this name is internal to powerbot). It is a Tripp Lite PDU, so the device type is given as "tripplite" (see the list at the end of this document for supported PDU types). The device's hostname is "p1", although this can also be specified as an IP. This device listens for control connections on port 5214. We also specify a username and password to log in to the PDU.
-- Nodes. Each "node" line corresponds to a physical machine. We specify a node's name (such as "ccc1"), the PDU it is connected to ("p1"), and then the specific outlet on the PDU to which the node is connected. Different PDU manufacturers use different outlet specifications; Tripp Lite numbers 1-N, but for example Server Tech has names like ".AA1" and ".AB5".
+Each line starts with a keyword, and whitespace separates the fields. powerbot
+ignores blank lines and `#` comments.
 
-At this time, you can have only one prefix per configuration. If you must
-control multiple clusters with different prefixes, you can place another
-configuration file elsewhere and call "powerbot -config /path/to/conf" to use
-that instead.
+- `prefix <string>`: the part of every hostname before the number. With
+  `prefix ccc`, the nodes are `ccc1`, `ccc2`, and so on. A file has one prefix,
+  so to control a second cluster, write a second file and pass `-config`.
+- `device <name> <type> <host> <port> <username> <password>`: one PDU. The name
+  is internal to powerbot, and the type is `tripplite` or `servertech` (see
+  [Supported PDUs](#supported-pdus)). The host is a hostname or an IP address,
+  and the port is the telnet CLI port of the PDU. powerbot ignores a `device`
+  line with the wrong number of fields.
+- `ipmi <path>`: the `ipmitool` binary to run. Without this line, powerbot
+  looks for `ipmitool` on the path.
+- `node <name> <pdu> <outlet> [<ip> <username> <password>]`: one physical
+  machine. The first three fields map the node to an outlet on a `device`.
+  Outlet names follow the convention of the PDU: Tripp Lite numbers them, and
+  Server Tech uses names such as `.AA1`. The optional last three fields are the
+  IPMI address and credentials of the node. For a node that has only IPMI, put
+  `NA NA` in the PDU and outlet columns, as `ccc15` to `ccc19` do above.
+- `loglevel <level>`: also send powerbot's log at that level to syslog.
 
-<a id="TOC_3.3."></a>
+powerbot stops with an error on a `node` line that does not have 4 or 7 fields,
+keyword included. It also stops on an `ipmi` line that does not have exactly
+one path and on a `loglevel` with an invalid level.
 
-### Supported PDUs
+## IPMI
 
-- "tripplite": Tripp Lite PDUs with the SNMPWEBCARD interface. Specify the port serving the telnet CLI; this should be 5214 by default.
-- "servertech": Server Tech PDUs with network interfaces. Specify the port serving the telnet CLI; this is usually port 23.
+For nodes with IPMI columns, powerbot runs
+`ipmitool -I lanplus -H <ip> -U <username> -P <password> <command>`. The
+command is `chassis power on`, `chassis power off`, `chassis power cycle`, or
+`chassis power status`. For `temp` and `info`, the commands are
+`sdr type Temperature` and `sdr elist full`.
 
-<a id="TOC_3.4."></a>
+## Supported PDUs
 
-### Adding PDU Support
+- `tripplite`: Tripp Lite PDUs with the SNMPWEBCARD interface, driven through
+  the telnet CLI, normally on port 5214. Written against a PDU3VSR10L2130.
+  `status` is not implemented for this type and prints `not yet implemented`.
+- `servertech`: Server Tech switched CDUs, driven through the telnet CLI,
+  normally on port 23. Outlets are named as the unit reports them, for
+  example `.AA1` or `.AB5`.
 
-Your PDU may not be supported. To add a PDU, you simply need to define a type
-which conforms to the PDU interface:
+powerbot has no daemon. It logs in to the PDU for every command and logs out
+afterwards.
 
-```text
+## Adding a PDU type
+
+Implement the `PDU` interface from `cmd/powerbot/powerbot.go`:
+
+```go
 type PDU interface {
-        On(map[string]string) error
-        Off(map[string]string) error
-        Cycle(map[string]string) error
-        Status(map[string]string) error
+    On(map[string]string) error
+    Off(map[string]string) error
+    Cycle(map[string]string) error
+    Status(map[string]string) error
+    Temp() error // IPMI only - noop for PDUs
+    Info() error // IPMI only - noop for PDUs
 }
 ```
 
-Each function takes a map of node names (ccc1, etc.) to outlet names, so ccc1
-maps to 4 in the example configuration above. You may not need the node names
-for your implementation, but they can be useful for debugging.
+`On`, `Off`, `Cycle`, and `Status` receive a map from node name to outlet name
+(`ccc1` to `4` in the example above). Most implementations need only the
+outlets, but the names help with logging. `Temp` and `Info` can return `nil`.
 
-The file tripplite.go contains the implementation for a Tripp Lite PDU using
-the SNMPWEBCARD as found in many Tripp Lite products. It was specifically
-written for a PDU3VSR10L2130 model, but should work on others. Our specific
-device serves a telnet CLI on port 5214.
+Put the implementation in its own file, modeled on `tripplite.go` or
+`servertech.go`. Then add a constructor with the signature
+`func(host, port, username, password string) (PDU, error)` to the `PDUtypes`
+map in `powerbot.go`. The map key becomes the `<type>` that you write in
+`device` lines.
 
-Add your device code in a separate file, then insert it into the PDUtypes map
-in powerbot.go. You should now be able to configure devices with your new
-device type.
+powerbot passes the `host` and `port` fields through untouched, so a driver for
+a serial-attached unit can treat `host` as a device path. Such a driver can
+ignore `port`, `username`, and `password`. Give them placeholder values in the
+configuration.
 
-Note that since powerbot does not have a daemon process, you will most likely
-have to log in for every command (see tripplite.go). This is simpler than
-attempting to keep a long-lived connection alive.
+## See also
 
-Although this code is focused on networked PDUs, it should be very easy to code
-up a device that uses something like a serial port by passing other values in
-the "host" and "port" configuration fields. For instance, if the PDU is
-accessed via /dev/tty0 and doesn't need authentication, your device
-configuration line might look like this:
-
-```text
-device  p2      serialpdu       /dev/tty0       nil     nil     nil
-```
-
-We specify that it is a "serialpdu" device on /dev/tty0, and the un-needed port
-and username/password fields are given dummy values. (Note that no "serialpdu"
-device is implemented, this is just an example)
+- [Cluster setup](cluster.md)
+- [Tools overview](../tools/index.md)

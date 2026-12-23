@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import json
+import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,11 @@ except ModuleNotFoundError:
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT_DIR / "zensical.toml"
 DOCS_DIR = ROOT_DIR / "doc" / "content"
+
+# The reading time of a page counts its prose at this speed. Code blocks,
+# tables, and the generated reference pages are reference material.
+WORDS_PER_MINUTE = 200
+NO_READ_TIME = ("reference/",)
 
 
 def format_timestamp(value: str) -> str:
@@ -97,10 +104,53 @@ def revision_dates(use_directory_urls: bool) -> dict[str, str]:
     return dates
 
 
+def prose_words(text: str) -> int:
+    """Count the words of a Markdown page outside front matter, code, and tables."""
+    words = 0
+    fence = ""
+    front_matter = False
+    for number, line in enumerate(text.split("\n")):
+        line = line.strip()
+        if number == 0 and line == "---":
+            front_matter = True
+            continue
+        if front_matter:
+            front_matter = line != "---"
+            continue
+        marker = re.match(r"`{3,}|~{3,}", line)
+        if marker:
+            if not fence:
+                fence = marker.group(0)[0] * 3
+            elif line.startswith(fence):
+                fence = ""
+            continue
+        if fence or line.startswith(("|", "--8<--")):
+            continue
+        line = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", line)
+        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"\{[^}]*\}|<[^>]+>", " ", line)
+        words += len(re.findall(r"[A-Za-z0-9][\w'./:+-]*", line))
+    return words
+
+
+def read_times(use_directory_urls: bool) -> dict[str, int]:
+    times = {}
+    for source in sorted(DOCS_DIR.rglob("*.md")):
+        if source.relative_to(DOCS_DIR).as_posix().startswith(NO_READ_TIME):
+            continue
+        words = prose_words(source.read_text(encoding="utf-8"))
+        times[page_url(source, use_directory_urls)] = max(
+            1, math.ceil(words / WORDS_PER_MINUTE)
+        )
+    return times
+
+
 def temporary_config() -> Path:
     config = CONFIG_PATH.read_text(encoding="utf-8")
     project = tomllib.loads(config)["project"]
-    dates = revision_dates(project.get("use_directory_urls", True))
+    use_directory_urls = project.get("use_directory_urls", True)
+    dates = revision_dates(use_directory_urls)
+    times = read_times(use_directory_urls)
 
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -115,6 +165,9 @@ def temporary_config() -> Path:
             output.write("\n")
         for path, timestamp in dates.items():
             output.write(f"{json.dumps(path)} = {json.dumps(timestamp)}\n")
+        output.write("\n[project.extra.read_times]\n")
+        for path, minutes in times.items():
+            output.write(f"{json.dumps(path)} = {minutes}\n")
         return Path(output.name)
 
 
