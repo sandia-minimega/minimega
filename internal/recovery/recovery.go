@@ -69,7 +69,7 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 		if err != nil {
 			// an error on the namespaces folder itself stops the walk
 			if path != nsDir {
-				log.Warn("cannot read %s in namespaces: %v -- skipping", rel, err)
+				log.Error("cannot read %s in namespaces: %v -- skipping", rel, err)
 				err = nil
 			}
 
@@ -108,7 +108,7 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 		} else if errors.Is(err, os.ErrNotExist) {
 			vm.State = "BUILDING"
 		} else {
-			log.Warn("vm %s in namespace %s has a state file that cannot be read: %v -- skipping", vm.UUID, vm.Namespace, err)
+			log.Error("vm %s in namespace %s has a state file that cannot be read: %v -- skipping", vm.UUID, vm.Namespace, err)
 			return nil
 		}
 
@@ -117,7 +117,7 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 				if proc.VMID == vm.VMID {
 					vm.PID = proc.PID
 				} else {
-					log.Warn("vm %s in namespace %s has ID %s, but its QEMU process %d has ID %s -- skipping", vm.UUID, vm.Namespace, vm.VMID, proc.PID, proc.VMID)
+					log.Error("vm %s in namespace %s has ID %s, but its QEMU process %d has ID %s -- skipping", vm.UUID, vm.Namespace, vm.VMID, proc.PID, proc.VMID)
 					return nil
 				}
 			} else {

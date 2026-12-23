@@ -126,13 +126,13 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// captureLog collects the minilog messages at WARN and above until the end of
+// captureLog collects the minilog messages at level and above until the end of
 // the test.
-func captureLog(t *testing.T) *lockedBuffer {
+func captureLog(t *testing.T, level log.Level) *lockedBuffer {
 	t.Helper()
 
 	b := &lockedBuffer{}
-	log.AddLogger(t.Name(), b, log.WARN, false)
+	log.AddLogger(t.Name(), b, level, false)
 
 	t.Cleanup(func() { log.DelLogger(t.Name()) })
 
@@ -271,6 +271,7 @@ func TestRecoverVMsErrors(t *testing.T) {
 		errPrefix string
 		errIs     error
 		wantLog   string
+		warn      bool // wantLog is a warning, and not an error
 	}{
 		{
 			name: "no namespaces folder",
@@ -421,6 +422,7 @@ func TestRecoverVMsErrors(t *testing.T) {
 				}},
 			},
 			wantLog: "stray in namespaces is not in a namespace folder -- skipping",
+			warn:    true,
 		},
 		{
 			// Bug R1: a link directly under namespaces/ panicked.
@@ -451,7 +453,13 @@ func TestRecoverVMsErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logs := captureLog(t)
+			// Bug: the log hid a skipped VM, because the default level is ERROR.
+			level := log.ERROR
+			if tt.warn {
+				level = log.WARN
+			}
+
+			logs := captureLog(t, level)
 			root := tt.setup(t)
 
 			got, err := RecoverVMs(root)
@@ -845,7 +853,7 @@ func FuzzCmdlineIDs(f *testing.F) {
 }
 
 func TestRecoverVMs(t *testing.T) {
-	logs := captureLog(t)
+	logs := captureLog(t, log.WARN)
 
 	fakeProc(t, map[string]string{
 		"100/stat":    qemuStat(100),
@@ -914,7 +922,7 @@ func TestRecoverVMsWalkError(t *testing.T) {
 		t.Skip("root reads a folder with mode 000")
 	}
 
-	logs := captureLog(t)
+	logs := captureLog(t, log.ERROR)
 	fakeProc(t, goodProcs)
 
 	root := newRoot(t)
