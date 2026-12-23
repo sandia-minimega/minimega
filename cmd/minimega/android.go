@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -149,6 +150,9 @@ func (vm *AndroidVM) Start() error {
 		if err := vm.launch(); err != nil {
 			return err
 		}
+
+		// the process runs now, so vm kill must work when the start below fails
+		vm.setState(VM_PAUSED)
 	}
 
 	log.Info("starting android VM: %v", vm.ID)
@@ -454,6 +458,11 @@ func (vm *AndroidVM) launch() error {
 
 	if err := vm.connectQMP(); err != nil {
 		cmd.Process.Kill()
+		// waitForExit reaps the emulator before it takes vm.lock. Until then, a
+		// new start could share the disks with it.
+		for cmd.Process.Signal(syscall.Signal(0)) == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
 		return vm.setErrorf("unable to connect to android QMP socket: %v", err)
 	}
 
@@ -753,7 +762,7 @@ func tcpPortAvailable(port int) bool {
 func (vm *AndroidVM) createTapName(bridge string) (string, error) {
 	br, err := getBridge(bridge)
 	if err != nil {
-		return "", vm.setErrorf("unable to get bridge %v: %v", bridge, err)
+		return "", vm.setRecoverableErrorf("unable to get bridge %v: %v", bridge, err)
 	}
 
 	return br.CreateTapName(), nil
@@ -762,7 +771,7 @@ func (vm *AndroidVM) createTapName(bridge string) (string, error) {
 func (vm *AndroidVM) addTap(name, bridge, mac string, vlan int, qinq bool) (string, error) {
 	br, err := getBridge(bridge)
 	if err != nil {
-		return name, vm.setErrorf("unable to get bridge %v: %v", bridge, err)
+		return name, fmt.Errorf("unable to get bridge %v: %v", bridge, err)
 	}
 
 	tap, err := br.CreateTap(name, mac, vlan)
@@ -860,7 +869,7 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 	}
 
 	if _, err := vm.addTap(nic.Tap, nic.Bridge, nic.MAC, nic.VLAN, nic.QinQ); err != nil {
-		return vm.setErrorf("unable to add android tap %v: %v", nic.Tap, err)
+		return vm.setRecoverableErrorf("unable to add android tap %v: %v", nic.Tap, err)
 	}
 
 	cleanupTap := func() {
@@ -921,7 +930,7 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 	vm.Networks = append(vm.Networks, nic)
 
 	if err := vm.writeTaps(); err != nil {
-		return vm.setErrorf("unable to write android taps: %v", err)
+		return vm.setRecoverableErrorf("unable to write android taps: %v", err)
 	}
 
 	return nil

@@ -93,6 +93,14 @@ func TestStartRefusedAfterRelaunch(t *testing.T) {
 			kvmTServeQMP(t, vm.path("qmp"), h)
 			return vm
 		}},
+		{"android", func(t *testing.T, h handler) VM {
+			vm := recTAndroid(t, "exec sleep 60", nil)
+			if err := os.Mkdir(vm.instancePath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			recTQMP(t, vm.path("qmp"), h)
+			return vm
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var refuse atomic.Bool
