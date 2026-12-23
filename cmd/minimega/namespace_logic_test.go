@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // nsTRegistry gives the test its own namespaces, folders, and mesh with no
@@ -223,5 +225,33 @@ func TestDestroyNamespaceTwice(t *testing.T) {
 		if err := ns.Destroy(); err != nil {
 			t.Errorf("Destroy call %d: %v", i+1, err)
 		}
+	}
+}
+
+// "ns schedule" waited forever for a host that left the mesh after the dry run.
+func TestScheduleHostLeftMesh(t *testing.T) {
+	ns := nsTNew(t, "left")
+	q := &QueuedVMs{Names: []string{"a"}, VMType: KVM}
+	ns.Hosts = map[string]bool{"gone": true}
+	ns.queue = []*QueuedVMs{q}
+	ns.assignment = map[string][]*QueuedVMs{"gone": {q}}
+
+	polltest.Within(t, "ns schedule", func() {
+		for range runCommands(minicli.MustCompile("namespace left ns schedule")) {
+		}
+	})
+
+	r := runCmdOK(t, ns, "ns schedule status")[0]
+	if len(r.Tabular) != 1 {
+		t.Fatalf("status = %v, want 1 row", r.Tabular)
+	}
+	// state, launched, failures, total, hosts
+	if got, want := r.Tabular[0][2:], []string{SchedulerCompleted, "0", "1", "1", "1"}; !slices.Equal(got, want) {
+		t.Errorf("status = %v, want %v", got, want)
+	}
+
+	// the launch used the assignment
+	if got, want := runCmdErr(t, ns, "ns schedule dump"), "must run dry-run first"; got != want {
+		t.Errorf("error of dump = %q, want %q", got, want)
 	}
 }
