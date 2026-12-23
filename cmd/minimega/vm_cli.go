@@ -771,16 +771,16 @@ func cliClearVMNetBond(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	)
 
 	return ns.VMs.Apply(target, func(vm VM, _ bool) (bool, error) {
+		// write the config also after an error: a bond can be gone before it
+		var err error
 		if name == "" { // clear all VM bonds
 			for _, bond := range vm.GetBonds() {
-				if err := vm.ClearBond(bond.Name); err != nil {
-					return true, err
+				if err = vm.ClearBond(bond.Name); err != nil {
+					break
 				}
 			}
 		} else { // clear VM bond by name
-			if err := vm.ClearBond(name); err != nil {
-				return true, err
-			}
+			err = vm.ClearBond(name)
 		}
 
 		log.Debug("vm bonds: %v", vm.GetBonds())
@@ -790,7 +790,7 @@ func cliClearVMNetBond(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 		}
 
-		return true, nil
+		return true, err
 	})
 }
 
@@ -1288,9 +1288,8 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				return true, fmt.Errorf("unknown bond mode specified")
 			}
 
-			if err := vm.AddBond(bond); err != nil {
-				return true, err
-			}
+			// write the config also after an error: the VM can have the bond
+			err := vm.AddBond(bond)
 
 			log.Debug("vm bonds: %v", vm.GetBonds())
 
@@ -1299,7 +1298,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	}
 

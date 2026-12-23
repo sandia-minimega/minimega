@@ -5,6 +5,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -194,6 +196,59 @@ func TestVLANAlias(t *testing.T) {
 		}
 		if got, err := lookupVLAN("vmc-test", alias); got != vlan || err != nil {
 			t.Errorf("%q reads as VLAN %v, error %v, want %v", alias, got, err, vlan)
+		}
+	}
+}
+
+// vmTBondVM is a KVM VM that changes only its record. It fails for the bond
+// "bad" after the change, as a VM does when the QinQ of a tap fails.
+type vmTBondVM struct{ *KvmVM }
+
+func (v *vmTBondVM) AddBond(b *BondConfig) error {
+	v.Bonds = append(v.Bonds, *b)
+	if b.Name == "bad" {
+		return errors.New("bond failed")
+	}
+	return nil
+}
+
+func (v *vmTBondVM) ClearBond(name string) error {
+	n := len(v.Bonds)
+	v.Bonds = slices.DeleteFunc(v.Bonds, func(b BondConfig) bool { return b.Name == name })
+	if len(v.Bonds) == n {
+		return fmt.Errorf("no bond %v", name)
+	}
+	if name == "bad" {
+		return errors.New("bond failed")
+	}
+	return nil
+}
+
+// Bug: a bond that failed after the change of the VM was missing in the saved
+// configuration, or it stayed there.
+func TestBondChangeSavedAfterError(t *testing.T) {
+	vm := &vmTBondVM{vmTKVM(t, 1, "vm0")}
+	ns := vmcTNamespace(t, vm)
+	if err := writeVMConfig(vm); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ cmd, err, saved string }{
+		{"vm net bond vm0 0,1 active-backup active name bad", "bond failed", "0,1,active-backup,bad"},
+		{"clear vm net bond vm0 bad", "bond failed", ""},
+		{"vm net bond vm0 0,1 active-backup active name b0", "", "0,1,active-backup,b0"},
+		{"clear vm net bond vm0 nosuch", "no bond nosuch", "0,1,active-backup,b0"},
+		{"clear vm net bond vm0 b0", "", ""},
+		{"vm net bond vm0 2,3 active-backup active name bad", "bond failed", "2,3,active-backup,bad"},
+		{"vm net bond vm0 0,1 active-backup active name b0", "", "2,3,active-backup,bad 0,1,active-backup,b0"},
+		// the first error ends the clear of all bonds
+		{"clear vm net bond vm0", "bond failed", "0,1,active-backup,b0"},
+	} {
+		if got := runCmd(t, ns, tc.cmd)[0].Error; got != tc.err {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+		if _, got := savedBonds(t, vm.instancePath); got != tc.saved {
+			t.Errorf("%q: saved bonds %q, want %q", tc.cmd, got, tc.saved)
 		}
 	}
 }
