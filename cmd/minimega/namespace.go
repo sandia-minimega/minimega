@@ -53,7 +53,7 @@ type Namespace struct {
 	queue []*QueuedVMs
 
 	// Assignment created by dry-run that the user can tinker with. Used on the
-	// next call to Schedule() unless invalidated.
+	// next call to Schedule() unless invalidated. Protected by configLock.
 	assignment map[string][]*QueuedVMs
 
 	// Status of launching things
@@ -303,7 +303,7 @@ func (n *Namespace) destroyTaps() error {
 // that minimega 4.0.0 will reject, and logs each warning.
 func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]string, error) {
 	// invalidate assignment
-	n.assignment = nil
+	n.swapAssignment(nil)
 
 	names, warnings, err := expandLaunchNames(arg)
 	if err != nil {
@@ -511,16 +511,20 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	}
 
 	// already have assignment so if we're not doing a dry run, run it
-	if n.assignment != nil && !dryRun {
-		if err := n.schedule(n.assignment, queue); err != nil {
-			return err
+	if !dryRun {
+		if assignment := n.swapAssignment(nil); assignment != nil {
+			return n.schedule(assignment, queue)
 		}
-
-		n.assignment = nil
-		return nil
 	}
 
-	// otherwise, generate a fresh assignment
+	// otherwise, generate a fresh assignment from copies: the scheduler and
+	// Reschedule change them while "ns queue" reads the queue
+	queued := make([]*QueuedVMs, len(queue))
+	for i, q := range queue {
+		q2 := *q
+		q2.Names = slices.Clone(q.Names)
+		queued[i] = &q2
+	}
 
 	hostStats := n.hostStats()
 
@@ -533,7 +537,7 @@ func (n *Namespace) Schedule(dryRun bool) error {
 
 	// resolve any "colocated" VMs for VMs that are already launched
 	for _, vm := range globalVMs(n) {
-		for _, q := range queue {
+		for _, q := range queued {
 			if q.Colocate == vm.GetName() {
 				q.Schedule = vm.GetHost()
 			}
@@ -541,17 +545,27 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	}
 
 	// Create the host -> VMs assignment
-	assignment, err := schedule(queue, hostStats, hostSorter)
+	assignment, err := schedule(queued, hostStats, hostSorter)
 	if err != nil {
 		return err
 	}
 
 	if dryRun {
-		n.assignment = assignment
+		n.swapAssignment(assignment)
 		return nil
 	}
 
 	return n.schedule(assignment, queue)
+}
+
+// swapAssignment sets the assignment and returns the old one.
+func (n *Namespace) swapAssignment(assignment map[string][]*QueuedVMs) map[string][]*QueuedVMs {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	old := n.assignment
+	n.assignment = assignment
+	return old
 }
 
 // schedule launches the VMs in assignment. queue is the copy of the queue that
@@ -658,7 +672,7 @@ func (n *Namespace) scheduleStatus() []scheduleStat {
 
 // Reschedule
 func (n *Namespace) Reschedule(target, dst string) error {
-	// Reschedule changes the queued VMs
+	// Reschedule changes the assignment
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
 

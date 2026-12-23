@@ -335,6 +335,108 @@ func TestScheduleStatusRace(t *testing.T) {
 	}
 }
 
+// nsTQueue queues the named VMs.
+func nsTQueue(ns *Namespace, colocate string, names ...string) *QueuedVMs {
+	q := &QueuedVMs{Names: names, VMType: KVM, VMConfig: NewVMConfig()}
+	q.Colocate = colocate
+	ns.queue = append(ns.queue, q)
+	return q
+}
+
+// nsTDump returns the host of each VM that "ns schedule dump" shows.
+func nsTDump(t *testing.T, ns *Namespace) map[string]string {
+	t.Helper()
+
+	res := map[string]string{}
+	for _, row := range runCmdOK(t, ns, "ns schedule dump")[0].Tabular {
+		if res[row[0]] != "" {
+			t.Errorf("%v is on %v and %v", row[0], res[row[0]], row[1])
+		}
+		res[row[0]] = row[1]
+	}
+	return res
+}
+
+// The scheduler and "ns schedule mv" changed the queue and the assignment
+// while "ns queue" and "ns schedule dump" read them.
+func TestScheduleAssignmentRace(t *testing.T) {
+	dryRun := func(t *testing.T, ns *Namespace) func(int) {
+		return func(int) { runCmdOK(t, ns, "ns schedule dry-run") }
+	}
+
+	t.Run("queue", func(t *testing.T) {
+		ns := nsTNew(t, "queue")
+		ns.VMs.m[1] = nsTVM(1, ns.Name, "ct")
+		nsTQueue(ns, "ct", "a", "b")
+
+		nsTRace(dryRun(t, ns), func(int) {
+			if got := runCmdOK(t, ns, "ns queue")[0].Response; !strings.Contains(got, "Names: a,b\n") {
+				t.Errorf("queue = %q, want the names a,b", got)
+			}
+		})
+	})
+
+	t.Run("dump", func(t *testing.T) {
+		ns := nsTNew(t, "dump")
+		nsTQueue(ns, "", "a", "b")
+		runCmdOK(t, ns, "ns schedule dry-run")
+
+		nsTRace(dryRun(t, ns), func(int) {
+			if got := nsTDump(t, ns); len(got) != 2 {
+				t.Errorf("dump = %v, want 2 VMs", got)
+			}
+		})
+	})
+
+	t.Run("launch", func(t *testing.T) {
+		ns := nsTNew(t, "launch")
+		ns.QueueVMs = true
+
+		nsTRace(
+			func(i int) { runCmdOK(t, ns, fmt.Sprintf("vm launch kvm a%d", i)) },
+			func(int) { runCmd(t, ns, "ns schedule dump") },
+		)
+		if n := len(ns.queued()); n != 200 {
+			t.Errorf("the queue has %d entries, want 200", n)
+		}
+	})
+
+	t.Run("mv", func(t *testing.T) {
+		ns := nsTNew(t, "mv")
+		ns.Hosts["h2"] = true
+		ns.assignment = map[string][]*QueuedVMs{hostname: {{Names: []string{"a"}}}}
+
+		nsTRace(
+			func(i int) {
+				if err := ns.Reschedule("a", []string{"h2", hostname}[i%2]); err != nil {
+					t.Error(err)
+				}
+			},
+			func(int) {
+				if got := nsTDump(t, ns); len(got) != 1 {
+					t.Errorf("dump = %v, want 1 VM", got)
+				}
+			},
+		)
+	})
+}
+
+// "ns schedule mv" removed the VM from the queue, so a later launch lost it.
+func TestRescheduleKeepsQueue(t *testing.T) {
+	ns := nsTNew(t, "mvqueue")
+	runCmdOK(t, ns, "ns queueing true")
+	runCmdOK(t, ns, "vm launch kvm vm-[1-3]")
+	runCmdOK(t, ns, "ns schedule dry-run")
+	runCmdOK(t, ns, "ns schedule mv vm-1 "+hostname)
+
+	if got, want := ns.queued()[0].Names, []string{"vm-1", "vm-2", "vm-3"}; !slices.Equal(got, want) {
+		t.Errorf("queue = %v, want %v", got, want)
+	}
+	if got := nsTDump(t, ns); len(got) != 3 {
+		t.Errorf("dump = %v, want 3 VMs", got)
+	}
+}
+
 // nsTCloseError is a file that reports its write error at the close.
 type nsTCloseError struct{ io.Writer }
 

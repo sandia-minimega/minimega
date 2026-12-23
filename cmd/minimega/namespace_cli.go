@@ -391,6 +391,9 @@ func cliNamespaceSchedule(ns *Namespace, c *minicli.Command, resp *minicli.Respo
 
 		fallthrough
 	case c.BoolArgs["dump"]:
+		ns.configLock.Lock()
+		defer ns.configLock.Unlock()
+
 		if ns.assignment == nil {
 			return errors.New("must run dry-run first")
 		}
