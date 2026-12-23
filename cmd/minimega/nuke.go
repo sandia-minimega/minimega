@@ -9,6 +9,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -155,39 +156,44 @@ func nukeProcesses(base string) {
 		base = dir
 	}
 
-	if err := filepath.Walk(base, nukeWalker); err != nil {
-		log.Errorln(err)
+	entries, err := os.ReadDir(base)
+	if err != nil && !os.IsNotExist(err) {
+		log.Error("unable to read the base path %v: %v", base, err)
+	}
+
+	// read only the files that QEMU and dnsmasq write: a guest can send a file with
+	// one of these names, which goes to another folder below the base path
+	for _, entry := range entries {
+		name := entry.Name()
+		if _, err := strconv.Atoi(name); err == nil {
+			nukePIDFile(filepath.Join(base, name, "qemu.pid"))
+		} else if strings.HasPrefix(name, "dnsmasq_") {
+			nukePIDFile(filepath.Join(base, name, "dnsmasq.pid"))
+		}
 	}
 }
 
-// Walks the f_base directory and kills procs read from any qemu or
-// dnsmasq pid files
-func nukeWalker(path string, info os.FileInfo, err error) error {
-	if err != nil {
-		return nil
+// nukePIDFile kills the process that the pid file names.
+func nukePIDFile(path string) {
+	d, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return
+	} else if err != nil {
+		log.Error("unable to read pid file: %v", err)
+		return
 	}
 
-	log.Debug("walking file: %v", path)
-
-	switch info.Name() {
-	case "qemu.pid", "dnsmasq.pid":
-		d, err := ioutil.ReadFile(path)
-		t := strings.TrimSpace(string(d))
-		log.Debug("found pid: %v", t)
-		if err != nil {
-			return err
-		}
-
-		args := []string{
-			"kill",
-			t,
-		}
-		log.Infoln("killing process:", t)
-
-		out, err := processWrapper(args...)
-		if err != nil && !strings.Contains(err.Error(), "No such process") {
-			log.Error("%v: %v", err, out)
-		}
+	// a kill of 0 or of a negative number ends more than one process
+	pid, err := strconv.Atoi(strings.TrimSpace(string(d)))
+	if err != nil || pid <= 1 {
+		log.Error("invalid pid in %v: %q", path, d)
+		return
 	}
-	return nil
+
+	log.Info("killing process: %v", pid)
+
+	out, err := processWrapper("kill", strconv.Itoa(pid))
+	if err != nil && !strings.Contains(err.Error(), "No such process") {
+		log.Error("%v: %v", err, out)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -93,6 +94,63 @@ func nukeTLink(t *testing.T, dir string) string {
 	}
 
 	return link
+}
+
+// Bug: "nuke" also read the pid files that a guest sent, so a guest was able to end
+// any process of the host.
+func TestNukeProcessesOtherFiles(t *testing.T) {
+	testenv.RequireCommands(t, "sleep", "kill")
+
+	base := t.TempDir()
+	cmd := exec.Command("sleep", "600")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"files/miniccc_responses/1/u/qemu.pid", "files/miniccc_responses/1/u/dnsmasq.pid",
+		"0/fs/qemu.pid", "0/dnsmasq.pid", "dnsmasq_x/qemu.pid", "dnsmasq.pid", "namespaces/7/qemu.pid",
+	} {
+		dir := filepath.Join(base, filepath.Dir(path))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cliTWrite(t, dir, filepath.Base(path), strconv.Itoa(cmd.Process.Pid)+"\n")
+	}
+
+	nukeProcesses(base)
+
+	// the first signal that ends the process is in its exit status
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait()
+	if got := cmd.ProcessState.Sys().(syscall.WaitStatus).Signal(); got != syscall.SIGKILL {
+		t.Errorf("nuke ended the process with %v", got)
+	}
+}
+
+func TestNukeProcessesBadPID(t *testing.T) {
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	nsTTool(t, "kill", `echo "$@" >> `+calls)
+
+	base := t.TempDir()
+	for i, pid := range []string{"", "x", "0", "1", "-1", "-5", "12 13"} {
+		dir := filepath.Join(base, strconv.Itoa(i))
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cliTWrite(t, dir, "qemu.pid", pid)
+	}
+
+	logs := nsTLog(t, log.WARN)
+	nukeProcesses(base)
+	if got := strings.Count(logs.String(), "invalid pid in "); got != 7 {
+		t.Errorf("%d errors, want 7:\n%s", got, logs)
+	}
+	if b, err := os.ReadFile(calls); !os.IsNotExist(err) {
+		t.Errorf("kill ran with %q, %v", b, err)
+	}
 }
 
 func TestNukeProcessesDanglingLink(t *testing.T) {
