@@ -90,7 +90,7 @@ func TestNamespaceHostsRace(t *testing.T) {
 		func(int) { runCmd(t, ns, "vm config schedule localhost") },
 		func(int) { runCmd(t, ns, "ns schedule") },
 		func(int) {
-			if err := ns.schedule(nil, nil); err != nil {
+			if err := ns.schedule(nil, nil, func() {}); err != nil {
 				t.Error(err)
 			}
 		},

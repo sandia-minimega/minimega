@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
@@ -356,7 +357,7 @@ func TestScheduleStatusRace(t *testing.T) {
 		func(int) {
 			// one launch of no VMs that succeeds and one that fails
 			assignment := map[string][]*QueuedVMs{hostname: {{}}, "h[": {{}}}
-			if err := ns.schedule(assignment, nil); err != nil {
+			if err := ns.schedule(assignment, nil, func() {}); err != nil {
 				t.Error(err)
 			}
 		},
@@ -649,7 +650,7 @@ func TestQueueUUID(t *testing.T) {
 
 	queued := NewVMConfig()
 	queued.UUID = generateUUID()
-	if _, err := ns.Queue("queued", KVM, queued); err != nil {
+	if _, _, err := ns.Queue("queued", KVM, queued); err != nil {
 		t.Fatal(err)
 	}
 	launched := NewVMConfig()
@@ -665,7 +666,7 @@ func TestQueueUUID(t *testing.T) {
 		{"queued VM", "a", queued, fmt.Sprintf("vm already queued with UUID `%s`", queued.UUID)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ns.Queue(tc.arg, KVM, tc.config); err == nil || err.Error() != tc.want {
+			if _, _, err := ns.Queue(tc.arg, KVM, tc.config); err == nil || err.Error() != tc.want {
 				t.Errorf("error = %v, want %v", err, tc.want)
 			}
 			if got := ns.queued(); len(got) != 1 || !slices.Equal(got[0].Names, []string{"queued"}) {
@@ -783,6 +784,262 @@ func TestScheduleColocateLaunched(t *testing.T) {
 	}
 	if got := ns.queued()[0].Schedule; got != "" {
 		t.Errorf("schedule of the queued VM = %q, want none", got)
+	}
+}
+
+// Two launches at the same time launched each queued VM two times.
+func TestScheduleTwoAtOnce(t *testing.T) {
+	ns := nsTNew(t, "two")
+	q := nsTQueue(ns, "", "", "", "", "", "")
+	q.QemuPath = "/no/such/qemu"
+
+	// a launch stops after it copies the queue, when it gets the VMs
+	unlock := lockVMs(t, ns)
+
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() { errs <- ns.Schedule(false) }()
+	}
+	polltest.Until(t, "a launch to start", func() bool { return launchingCount(ns) > 0 })
+
+	copies := func() int {
+		ns.configLock.Lock()
+		defer ns.configLock.Unlock()
+		return ns.launching[q]
+	}
+	// give the other launch the time to copy the queue too
+	for i := 0; i < 100 && copies() < 2; i++ {
+		time.Sleep(time.Millisecond)
+	}
+	unlock()
+
+	var got []error
+	for range 2 {
+		if err := <-errs; err != nil {
+			got = append(got, err)
+		}
+	}
+	if len(got) != 1 || got[0] != errEmptyQueue {
+		t.Errorf("errors = %v, want %v from one launch", got, errEmptyQueue)
+	}
+
+	// the VMs stay in the namespace, in the error state
+	names := []string{}
+	for _, vm := range ns.VMs.m {
+		names = append(names, vm.GetName())
+	}
+	slices.Sort(names)
+	if diff := cmp.Diff([]string{"vm-0", "vm-1", "vm-2", "vm-3", "vm-4"}, names); diff != "" {
+		t.Errorf("VMs (-want +got):\n%s", diff)
+	}
+	if got := len(ns.scheduleStatus()); got != 1 {
+		t.Errorf("%d launches ran, want 1", got)
+	}
+}
+
+// The lock of Schedule is free after each way to return, and a launch uses the
+// assignment of a dry run, also with a second host.
+func TestScheduleDryRunThenLaunch(t *testing.T) {
+	ns := nsTNew(t, "dry")
+	ns.Hosts["gone"] = true
+
+	run := func(dryRun bool, want string) {
+		t.Helper()
+		polltest.Within(t, "Schedule", func() {
+			if err := ns.Schedule(dryRun); fmt.Sprint(err) != want {
+				t.Errorf("Schedule(%v) = %v, want %v", dryRun, err, want)
+			}
+		})
+	}
+	run(false, errEmptyQueue.Error())
+
+	bad := nsTQueue(ns, "")
+	bad.VMType, bad.Names = ANDROID, make([]string, MaxAndroidVMsPerHost+1)
+	if err := ns.Schedule(false); err == nil {
+		t.Error("Schedule of too many Android VMs succeeded")
+	}
+	ns.queue = nil
+
+	q := nsTQueue(ns, "", "a", "b", "c")
+	q.QemuPath = "/no/such/qemu"
+	run(true, "<nil>")
+	run(true, "<nil>")
+	if err := ns.Reschedule("c", "gone"); err != nil {
+		t.Fatal(err)
+	}
+	run(false, "<nil>")
+	run(false, errEmptyQueue.Error())
+
+	names := []string{}
+	for _, vm := range ns.VMs.m {
+		names = append(names, vm.GetName())
+	}
+	slices.Sort(names)
+	if diff := cmp.Diff([]string{"a", "b"}, names); diff != "" {
+		t.Errorf("VMs on this host (-want +got):\n%s", diff)
+	}
+	if got := ns.scheduleStatus(); len(got) != 1 || got[0].total != 3 {
+		t.Errorf("status = %+v, want one launch of 3 VMs", got)
+	}
+}
+
+// nsTHostHook makes "host" call fn until the test ends.
+func nsTHostHook(t *testing.T, fn func()) {
+	t.Helper()
+
+	old := hostQemu
+	hostQemu = &versionCache{probe: func() ([]int, error) {
+		fn()
+		return nil, errors.New("no version")
+	}}
+	t.Cleanup(func() { hostQemu = old })
+}
+
+// A launch lost a VM that was queued during a dry run: it used the assignment of
+// the dry run, which did not have the VM, and removed the VM from the queue.
+func TestScheduleQueuedDuringDryRun(t *testing.T) {
+	ns := nsTNew(t, "during")
+	ns.vmConfig.QemuPath = "/no/such/qemu"
+	add := func(name string) {
+		if _, _, err := ns.Queue(name, KVM, ns.vmConfig.Copy()); err != nil {
+			t.Error(err)
+		}
+	}
+	add("a")
+
+	// the dry run gets the stats of the host after it copies the queue
+	runs := 0
+	nsTHostHook(t, func() {
+		if runs++; runs == 1 {
+			add("b")
+		}
+	})
+	if err := ns.Schedule(true); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 2 {
+		t.Errorf("the dry run made %d assignments, want 2", runs)
+	}
+	if diff := cmp.Diff(map[string]string{"a": hostname, "b": hostname}, nsTDump(t, ns)); diff != "" {
+		t.Errorf("assignment (-want +got):\n%s", diff)
+	}
+
+	if err := ns.Schedule(false); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{}
+	for _, vm := range ns.VMs.m {
+		names = append(names, vm.GetName())
+	}
+	slices.Sort(names)
+	if diff := cmp.Diff([]string{"a", "b"}, names); diff != "" || len(ns.queued()) != 0 {
+		t.Errorf("%d entries in the queue, and VMs (-want +got):\n%s", len(ns.queued()), diff)
+	}
+}
+
+// A dry run that ends while "vm launch" checks the names of the new VM stored an
+// assignment without it, and the next launch lost the VM.
+func TestQueueClearsAssignment(t *testing.T) {
+	ns := nsTNew(t, "clears")
+	nsTQueue(ns, "", "aa")
+
+	// Queue stops when it gets the VMs, after its first invalidation
+	unlock := lockVMs(t, ns)
+	ns.assignment = map[string][]*QueuedVMs{}
+
+	queued := make(chan error, 1)
+	go func() {
+		_, _, err := ns.Queue("bb", KVM, NewVMConfig())
+		queued <- err
+	}()
+	assigned := func() bool {
+		ns.configLock.Lock()
+		defer ns.configLock.Unlock()
+		return ns.assignment != nil
+	}
+	polltest.Until(t, "Queue to start", func() bool { return !assigned() })
+
+	// a dry run stores its assignment
+	ns.swapAssignment(map[string][]*QueuedVMs{hostname: ns.queued()})
+	unlock()
+
+	if err := <-queued; err != nil {
+		t.Fatal(err)
+	}
+	if assigned() {
+		t.Error("the assignment without the new VM stays")
+	}
+}
+
+// "vm launch" with a name returned before its VM existed when a different launch
+// took the VM from the queue.
+func TestLaunchTakenByOther(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		more bool // the queue has a new VM when the command looks at it
+	}{{"empty queue", false}, {"new VM in the queue", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "taken")
+			ns.vmConfig.QemuPath = "/no/such/qemu"
+
+			ns.scheduleMu.Lock()
+			unlockSchedule := sync.OnceFunc(ns.scheduleMu.Unlock)
+			t.Cleanup(unlockSchedule)
+
+			done := make(chan string, 1)
+			go func() {
+				var got string
+				for _, r := range runCmd(t, ns, "vm launch kvm aa") {
+					got += r.Error
+				}
+				done <- got
+			}()
+			polltest.Until(t, "a queued VM", func() bool { return len(ns.queued()) == 1 })
+
+			// a different launch takes the VM and stops before the VM exists
+			block := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(block) })
+			t.Cleanup(unblock)
+			queue, end := ns.queuedLaunching()
+			go func() {
+				defer end()
+				if err := ns.schedule(map[string][]*QueuedVMs{hostname: queue}, queue, func() {
+					if tc.more {
+						q := &QueuedVMs{Names: []string{"bb"}, VMType: KVM, VMConfig: NewVMConfig()}
+						q.QemuPath = "/no/such/qemu"
+						ns.configLock.Lock()
+						ns.queue = append(ns.queue, q)
+						ns.configLock.Unlock()
+					}
+					unlockSchedule()
+					<-block
+				}); err != nil {
+					t.Error(err)
+				}
+			}()
+
+			select {
+			case <-done:
+				t.Error("the command returned before its VM exists")
+				done <- ""
+			case <-time.After(100 * time.Millisecond):
+			}
+			unblock()
+
+			if got := <-done; got != "" {
+				t.Errorf("error = %q, want none", got)
+			}
+			if ns.FindVM("aa") == nil {
+				t.Error("the VM does not exist at the return of the command")
+			}
+			if found := ns.FindVM("bb") != nil; found != tc.more {
+				t.Errorf("the other VM exists = %v, want %v", found, tc.more)
+			}
+
+			if got, want := runCmdErr(t, ns, "vm launch"), errEmptyQueue.Error(); got != want {
+				t.Errorf("error with an empty queue = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

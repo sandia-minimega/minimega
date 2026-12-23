@@ -146,6 +146,21 @@ These locks protect one part of a namespace each:
 
 Do not acquire other minimega locks while you hold one of them.
 
+`scheduleMu` is not a small lock. `Schedule` holds it from the copy of the VM
+queue until the VMs leave the queue, so that two launches do not launch the same
+VMs. A dry run holds it until it stores the assignment. When the queue changes
+before that, the dry run makes a new assignment. The launch of the VMs runs
+without it. While `Schedule` holds it, `host` and `vm info` run on the
+hosts of the namespace. These commands acquire other locks, such as
+`namespaceLock` and `vmLock`. Do not hold a lock when you call `Schedule`, and
+do not call `Schedule` from a command that it runs.
+
+`launchEnded` is a condition variable of `configLock`, not a lock of its own. A
+different launch can take the VMs of a `vm launch` command from the queue. The
+command then calls `waitLaunch`, which waits on `launchEnded` until that launch
+ends. Do not hold a lock when you call `waitLaunch`, and do not call it from a
+launch.
+
 <a id="TOC_1.3."></a>
 
 ### Hierarchy of locks

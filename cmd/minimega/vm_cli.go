@@ -810,14 +810,20 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			return err
 		}
 
-		warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
+		q, warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
 		done()
 
 		resp.Response = strings.Join(warnings, "\n")
 
 		if err == nil && !ns.queueing() {
 			// no error queueing and user has disabled queueing -- launch now!
-			return ns.Schedule(false)
+			if err := ns.Schedule(false); err != nil && !errors.Is(err, errEmptyQueue) {
+				return err
+			}
+
+			// a different launch can have taken the VMs from the queue
+			ns.waitLaunch(q)
+			return nil
 		}
 
 		return err

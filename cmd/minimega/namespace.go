@@ -36,6 +36,9 @@ const (
 	DefaultNamespace = "minimega"
 )
 
+// errEmptyQueue is the error of Schedule when there is no VM to launch.
+var errEmptyQueue = errors.New("namespace must contain at least one queued VM to launch VMs")
+
 type scheduleStat struct {
 	start, end time.Time
 
@@ -54,6 +57,11 @@ type Namespace struct {
 
 	// Queued VMs to launch
 	queue []*QueuedVMs
+
+	// scheduleMu lets one Schedule at a time take the VMs in queue. Schedule runs
+	// commands while it holds the lock, so do not hold another lock when you
+	// call Schedule.
+	scheduleMu sync.Mutex
 
 	// Assignment created by dry-run that the user can tinker with. Used on the
 	// next call to Schedule() unless invalidated.
@@ -94,6 +102,9 @@ type Namespace struct {
 	// launching counts the queued VMs that are launching. These VMs can be
 	// absent from queue and from VMs.
 	launching map[*QueuedVMs]int
+
+	// launchEnded wakes waitLaunch. It uses configLock.
+	launchEnded sync.Cond
 
 	captures // embed captures for this namespace
 
@@ -301,19 +312,20 @@ func (n *Namespace) destroyTaps() error {
 }
 
 // Queue handles storing the current VM config to the namespace's queued VMs so
-// that we can launch it in the future. It returns a warning for each VM name
-// that minimega 4.0.0 will reject, and logs each warning.
-func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]string, error) {
+// that we can launch it in the future. It returns the new entry of the queue and a
+// warning for each VM name that minimega 4.0.0 will reject, and logs each
+// warning.
+func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) (*QueuedVMs, []string, error) {
 	// invalidate assignment
 	n.swapAssignment(nil)
 
 	names, warnings, err := expandLaunchNames(arg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if len(names) > 1 && vmConfig.UUID != "" {
-		return nil, errors.New("cannot launch multiple VMs with a pre-configured UUID")
+		return nil, nil, errors.New("cannot launch multiple VMs with a pre-configured UUID")
 	}
 
 	// look for name and UUID conflicts across the namespace. takenName maps
@@ -330,21 +342,21 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 	for _, name := range names {
 		warning, err := nameTaken(takenName, name, "exists")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		warnings = appendWarning(warnings, warning)
 
 		if name != "" {
 			warning, err := checkVMName(name)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			warnings = appendWarning(warnings, warning)
 		}
 	}
 
 	if takenUUID[vmConfig.UUID] && vmConfig.UUID != "" {
-		return nil, fmt.Errorf("vm already exists with UUID `%s`", vmConfig.UUID)
+		return nil, nil, fmt.Errorf("vm already exists with UUID `%s`", vmConfig.UUID)
 	}
 
 	// check the queued VM names only, so that an existing VM gives no second
@@ -364,29 +376,33 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 	for _, name := range names {
 		warning, err := nameTaken(takenName, name, "queued")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		warnings = appendWarning(warnings, warning)
 	}
 
 	if takenUUID[vmConfig.UUID] && vmConfig.UUID != "" {
-		return nil, fmt.Errorf("vm already queued with UUID `%s`", vmConfig.UUID)
+		return nil, nil, fmt.Errorf("vm already queued with UUID `%s`", vmConfig.UUID)
 	}
 
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
 
-	n.queue = append(n.queue, &QueuedVMs{
+	// a dry run can store an assignment without the new VMs after the first
+	// invalidation
+	n.assignment = nil
+	q := &QueuedVMs{
 		VMConfig: vmConfig,
 		VMType:   vmType,
 		Names:    names,
-	})
+	}
+	n.queue = append(n.queue, q)
 
 	for _, warning := range warnings {
 		log.Warn("%v", warning)
 	}
 
-	return warnings, nil
+	return q, warnings, nil
 }
 
 // appendWarning appends warning to warnings unless warning is empty.
@@ -525,23 +541,72 @@ func (n *Namespace) Schedule(dryRun bool) error {
 		return errors.New("namespace must contain at least one host to launch VMs")
 	}
 
+	n.scheduleMu.Lock()
+	unlock := sync.OnceFunc(n.scheduleMu.Unlock)
+	defer unlock()
+
+	if dryRun {
+		return n.dryRun()
+	}
+
 	// Keep the snapshot in launching because a flush can remove it from queue
 	queue, done := n.queuedLaunching()
 	defer done()
 
 	if len(queue) == 0 {
-		return errors.New("namespace must contain at least one queued VM to launch VMs")
+		return errEmptyQueue
 	}
 
-	// already have assignment so if we're not doing a dry run, run it
-	if !dryRun {
-		if assignment := n.swapAssignment(nil); assignment != nil {
-			return n.schedule(assignment, queue)
+	assignment := n.swapAssignment(nil)
+	if assignment == nil {
+		var err error
+		if assignment, err = n.assign(queue); err != nil {
+			return err
 		}
 	}
 
-	// otherwise, generate a fresh assignment from copies: the scheduler and
-	// Reschedule change them while "ns queue" reads the queue
+	return n.schedule(assignment, queue, unlock)
+}
+
+// dryRun stores an assignment for the VMs in queue. When another command changes
+// queue in the meantime, it makes the assignment again, because a launch removes
+// all the VMs in queue. The caller must hold scheduleMu.
+func (n *Namespace) dryRun() error {
+	try := func() (stored bool, err error) {
+		queue, done := n.queuedLaunching()
+		defer done()
+
+		if len(queue) == 0 {
+			return false, errEmptyQueue
+		}
+
+		assignment, err := n.assign(queue)
+		if err != nil {
+			return false, err
+		}
+
+		n.configLock.Lock()
+		defer n.configLock.Unlock()
+
+		if !slices.Equal(n.queue, queue) {
+			return false, nil
+		}
+
+		n.assignment = assignment
+		return true, nil
+	}
+
+	for {
+		if stored, err := try(); stored || err != nil {
+			return err
+		}
+	}
+}
+
+// assign returns a new assignment of the VMs in queue to the hosts.
+func (n *Namespace) assign(queue []*QueuedVMs) (map[string][]*QueuedVMs, error) {
+	// use copies: the scheduler and Reschedule change them while "ns queue"
+	// reads the queue
 	queued := make([]*QueuedVMs, len(queue))
 	for i, q := range queue {
 		q2 := *q
@@ -562,17 +627,7 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	}
 
 	// Create the host -> VMs assignment
-	assignment, err := schedule(queued, hostStats, hostSorter)
-	if err != nil {
-		return err
-	}
-
-	if dryRun {
-		n.swapAssignment(assignment)
-		return nil
-	}
-
-	return n.schedule(assignment, queue)
+	return schedule(queued, hostStats, hostSorter)
 }
 
 // swapAssignment sets the assignment and returns the old one.
@@ -586,8 +641,9 @@ func (n *Namespace) swapAssignment(assignment map[string][]*QueuedVMs) map[strin
 }
 
 // schedule launches the VMs in assignment. queue is the copy of the queue that
-// Schedule used to make the assignment.
-func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*QueuedVMs) error {
+// Schedule used to make the assignment. schedule calls dequeued after the VMs
+// leave the queue, before it launches them.
+func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*QueuedVMs, dequeued func()) error {
 	total := 0
 	for _, q := range queue {
 		total += len(q.Names)
@@ -601,6 +657,7 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 
 	n.startLaunch(launching, queue)
 	defer n.endLaunch(launching)
+	dequeued()
 
 	stats := &scheduleStat{
 		total: total,
@@ -795,6 +852,22 @@ func (n *Namespace) endLaunch(qs []*QueuedVMs) {
 		if n.launching[q] <= 0 {
 			delete(n.launching, q)
 		}
+	}
+
+	n.launchEnded.Broadcast()
+}
+
+// waitLaunch waits until no launch has q, an entry that left the queue. The
+// caller must not hold a lock.
+func (n *Namespace) waitLaunch(q *QueuedVMs) {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	if n.launchEnded.L == nil {
+		n.launchEnded.L = &n.configLock
+	}
+	for n.launching[q] > 0 {
+		n.launchEnded.Wait()
 	}
 }
 
