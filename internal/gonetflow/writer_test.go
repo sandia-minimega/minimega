@@ -7,6 +7,7 @@ package gonetflow
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -71,14 +72,21 @@ func sendPackets(t *testing.T, nf *Netflow, packets ...[]byte) {
 
 // Bug: the errors of a file writer were lost.
 func TestFileWriterError(t *testing.T) {
-	for _, compress := range []bool{false, true} {
+	for _, tc := range []struct {
+		compress bool
+		packets  [][]byte
+	}{
+		{false, [][]byte{testPacket(1)}},
+		{true, [][]byte{testPacket(1)}},
+		{true, nil}, // the close writes the header
+	} {
 		nf := newTestNetflow(t)
-		if err := nf.NewFileWriter("/dev/full", RAW, compress); err != nil {
+		if err := nf.NewFileWriter("/dev/full", RAW, tc.compress); err != nil {
 			t.Fatal(err)
 		}
-		sendPackets(t, nf, testPacket(1))
+		sendPackets(t, nf, tc.packets...)
 		if err := nf.RemoveWriter("/dev/full"); !errors.Is(err, syscall.ENOSPC) {
-			t.Errorf("compress %v: RemoveWriter = %v, want the write error", compress, err)
+			t.Errorf("compress %v, %d packets: RemoveWriter = %v, want the write error", tc.compress, len(tc.packets), err)
 		}
 	}
 }
@@ -198,5 +206,132 @@ func TestSocketWriterTwice(t *testing.T) {
 	}
 	if _, err := conn.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Errorf("write to the connection of the second writer = %v, want %v", err, io.ErrClosedPipe)
+	}
+}
+
+// The content of the output for each mode, with and without compression.
+func TestWriterModes(t *testing.T) {
+	packet := flowPacket()
+	start := time.Date(2026, 1, 2, 3, 4, 4, 0, time.UTC).Local().Format(time.RFC3339)
+	text := start + "\t500ms\t6\t10.0.0.1:1234\t<->\t10.0.0.2:80\t7\t900\n"
+
+	for _, tc := range []struct {
+		mode     Mode
+		compress bool
+		want     string
+	}{
+		{RAW, false, string(packet) + string(packet)},
+		{RAW, true, string(packet) + string(packet)},
+		{ASCII, false, text + text},
+		{ASCII, true, text + text},
+	} {
+		t.Run(fmt.Sprintf("%v, compress %v", tc.mode, tc.compress), func(t *testing.T) {
+			nf := newTestNetflow(t)
+			path := filepath.Join(t.TempDir(), "f")
+			if err := nf.NewFileWriter(path, tc.mode, tc.compress); err != nil {
+				t.Fatal(err)
+			}
+			sendPackets(t, nf, packet, packet)
+			if err := nf.RemoveWriter(path); err != nil {
+				t.Fatal(err)
+			}
+
+			read := os.ReadFile
+			if tc.compress {
+				read = gunzip
+			}
+			if got, err := read(path); err != nil || string(got) != tc.want {
+				t.Errorf("content %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// flowPacket returns a packet with one flow, from 1 s to 0.5 s before
+// 2026-01-02 03:04:05 UTC.
+func flowPacket() []byte {
+	b := make([]byte, NETFLOW_HEADER_LEN+NETFLOW_RECORD_LEN)
+	put := binary.BigEndian.PutUint32
+	b[1], b[3] = 5, 1
+	put(b[4:], 10000) // uptime, in ms
+	put(b[8:], uint32(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC).Unix()))
+	r := b[NETFLOW_HEADER_LEN:]
+	copy(r, []byte{10, 0, 0, 1, 10, 0, 0, 2})
+	put(r[16:], 7)
+	put(r[20:], 900)
+	put(r[24:], 9000)
+	put(r[28:], 9500)
+	binary.BigEndian.PutUint16(r[32:], 1234)
+	binary.BigEndian.PutUint16(r[34:], 80)
+	r[38] = 6
+
+	return b
+}
+
+func TestWriterOpenErrors(t *testing.T) {
+	// a port that nothing listens on
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := ln.Addr().String()
+	ln.Close()
+
+	nf := newTestNetflow(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f")
+	if err := nf.NewFileWriter(path, RAW, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := nf.NewFileWriter(filepath.Join(dir, "nosuch", "f"), RAW, false); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("file in a folder that does not exist: %v, want %v", err, os.ErrNotExist)
+	}
+	if err := nf.NewSocketWriter("tcp", refused, RAW); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("socket to a closed port: %v, want %v", err, syscall.ECONNREFUSED)
+	}
+	want := fmt.Sprintf("netflow writer %v already exists", path)
+	if err := nf.NewFileWriter(path, RAW, false); err == nil || err.Error() != want {
+		t.Errorf("second writer to a file: %v, want %v", err, want)
+	}
+
+	if err := nf.RemoveWriter(path); err != nil {
+		t.Error(err)
+	}
+	if err := nf.RemoveWriter(path); !errors.Is(err, ErrNoWriter) || err.Error() != "netflow writer "+path+" does not exist" {
+		t.Errorf("RemoveWriter of a removed writer = %v", err)
+	}
+	if nf.HasWriter() {
+		t.Error("a writer is left")
+	}
+}
+
+// The reader skips a datagram that is not a netflow version 5 packet.
+func TestReaderSkipsBadPackets(t *testing.T) {
+	nf := newTestNetflow(t)
+	path := filepath.Join(t.TempDir(), "f")
+	if err := nf.NewFileWriter(path, RAW, false); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", nf.GetPort()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	version9 := testPacket(1)
+	version9[1] = 9
+	for _, bad := range [][]byte{{0}, version9, testPacket(1)[:NETFLOW_HEADER_LEN+1]} {
+		if _, err := c.Write(bad); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sendPackets(t, nf, testPacket(2))
+
+	if err := nf.RemoveWriter(path); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, testPacket(2)) {
+		t.Errorf("the file has %x, %v, want only the good packet", got, err)
 	}
 }

@@ -8,16 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/gonetflow"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
 
 // capTNamespace registers a namespace with an empty list of captures. The IDs of
@@ -26,9 +30,7 @@ func capTNamespace(t *testing.T, name string) *Namespace {
 	t.Helper()
 
 	ns := cliTNamespace(t, name)
-	ns.captures.m = map[int]capture{}
-	ns.captures.counter = NewCounter()
-	t.Cleanup(ns.captures.counter.Stop)
+	capTCaptures(t, ns)
 	t.Cleanup(func() {
 		nsHeads.mu.Lock()
 		defer nsHeads.mu.Unlock()
@@ -38,13 +40,25 @@ func capTNamespace(t *testing.T, name string) *Namespace {
 	return ns
 }
 
-// capTBridge is a bridge with one netflow object. getErr and destroyErr are the
-// errors of GetNetflow and DestroyNetflow.
+// capTCaptures gives ns an empty list of captures.
+func capTCaptures(t *testing.T, ns *Namespace) {
+	t.Helper()
+
+	ns.captures.m = map[int]capture{}
+	ns.captures.counter = NewCounter()
+	t.Cleanup(ns.captures.counter.Stop)
+}
+
+// capTBridge is a bridge with one capture and one netflow object. getErr and
+// destroyErr are the errors of GetNetflow and DestroyNetflow.
 type capTBridge struct {
 	bridgeCaptures
+	info               bridge.CaptureInfo
 	nf                 *gonetflow.Netflow
 	getErr, destroyErr error
 }
+
+func (b capTBridge) CaptureInfo(int) (bridge.CaptureInfo, bool) { return b.info, true }
 
 func (b capTBridge) GetNetflow() (*gonetflow.Netflow, error) { return b.nf, b.getErr }
 func (b capTBridge) DestroyNetflow() error                   { return b.destroyErr }
@@ -445,6 +459,267 @@ func TestClearCapture(t *testing.T) {
 		}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("types of the captures after %v (-want +got):\n%v", cmd, diff)
+		}
+	}
+}
+
+func TestCaptureRowsRunning(t *testing.T) {
+	capTUseBridge(t, capTBridge{info: bridge.CaptureInfo{
+		Path: "/f.pcapng", Format: "pcapng", State: bridge.CaptureRunning, Start: time.Unix(1, 0),
+		Config:  bridge.CaptureConfig{SnapLen: 99, Filter: "tcp"},
+		Packets: 1, Bytes: 2, KernelDrops: 3, Size: 4,
+	}})
+	ns := capTNamespace(t, "capture-rows")
+	ns.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: captureTestVM("vm0"), Interface: 2})
+	ns.addCapture(&netflowCapture{Bridge: "br", Path: "f.nf", netflowConfig: netflowConfig{Mode: gonetflow.ASCII, Compress: true}})
+
+	want := [][]string{
+		{"br", "pcap", "vm0:2", "", "", "0", "running", "pcapng", "99", "tcp", "1", "2", "3", "4", "1970-01-01T00:00:01Z", "", "/f.pcapng"},
+		{"br", "netflow", "", "ascii", "true", "1", "running", "", "", "", "", "", "", "", "", "", "f.nf"},
+	}
+	r := runCmdOK(t, ns, "capture")[0]
+	if diff := cmp.Diff(want, r.Tabular); diff != "" {
+		t.Errorf("rows (-want +got):\n%v", diff)
+	}
+	if diff := cmp.Diff(captureHeader, r.Header); diff != "" {
+		t.Errorf("header (-want +got):\n%v", diff)
+	}
+}
+
+func TestCaptureCommandErrors(t *testing.T) {
+	noBridges(t)
+	ns := capTNamespace(t, "capture-errors")
+	ns.VMs.m = map[int]VM{0: captureTestVM("vm0")}
+	ns.addCapture(&netflowCapture{Bridge: "br", Path: "f"})
+
+	for _, tc := range []struct{ cmd, err string }{
+		{"capture pcap delete id x", "invalid capture ID: `x`"},
+		{"capture pcap delete id 4", "no capture with ID 4"},
+		{"capture pcap delete id 0", "capture 0 is not a pcap capture"},
+		{"capture pcap delete bridge br", "no pcap capture on bridge br"},
+		{"capture netflow delete bridge other", "no netflow capture on bridge other"},
+		{"capture pcap delete vm vm0 x", "invalid interface: `x`"},
+		{"capture pcap delete vm vm0 1", "no capture on interface 1 of VM vm0"},
+		{"capture pcap delete vm vm0", "no capture for VM vm0"},
+		{"capture pcap vm vm0 x f", "invalid interface: `x`"},
+		{"capture pcap vm nope 0 f", "vm not found: nope"},
+		{"capture pcap vm vm0 0 snaplen=99", errFilenameOption.Error()},
+		{"capture pcap vm vm0 0 f ports=edge", "option ports is not supported for vm captures"},
+		{"capture pcap bridge br snaplen=99", errFilenameOption.Error()},
+		{"capture pcap bridge br f direction=in", "option direction is not supported for bridge captures"},
+		{"capture pcap bridge capt_none f", `bridge "capt_none" does not exist`},
+		{"capture netflow bridge capt_none udp 127.0.0.1:1", `bridge "capt_none" does not exist`},
+		{"capture netflow timeout x", `strconv.ParseUint: parsing "x": invalid syntax`},
+	} {
+		if got := runCmd(t, ns, tc.cmd)[0].Error; got != tc.err {
+			t.Errorf("%v: error %q, want %q", tc.cmd, got, tc.err)
+		}
+	}
+
+	// "all" can match no capture
+	runCmdOK(t, ns, "capture pcap delete vm all")
+	runCmdOK(t, ns, "capture pcap delete bridge all")
+	if rows := runCmdOK(t, ns, "capture")[0].Tabular; len(rows) != 1 {
+		t.Errorf("captures %q, want the netflow capture", rows)
+	}
+}
+
+func TestCaptureOnBridge(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl")
+
+	const name = "mmcap_br"
+	br, err := bridges.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := bridges.DestroyBridge(name); err != nil {
+			t.Errorf("destroy %v: %v", name, err)
+		}
+	})
+	tap, err := br.CreateHostTap("mmcap_tap0", 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ns := vmcTNamespace(t, vmTKVM(t, 1, "vm0",
+		NetConfig{Alias: "lan1", VLAN: 101, Bridge: name, Tap: tap, IP4: "10.0.0.1"},
+		NetConfig{VLAN: DisconnectedVLAN},
+		NetConfig{VLAN: 101, Bridge: name, Tap: "gone"},
+	))
+	capTCaptures(t, ns)
+	dir := t.TempDir()
+	vmFile, brFile := filepath.Join(dir, "vm.pcapng"), filepath.Join(dir, "br.pcap")
+
+	runCmdOK(t, ns, "capture pcap vm vm0 0 "+vmFile+" format=pcapng")
+	runCmdOK(t, ns, "capture pcap bridge "+name+" "+brFile)
+	list := func() (res []string) {
+		for _, row := range runCmdOK(t, ns, "capture")[0].Tabular {
+			res = append(res, fmt.Sprintf("%v %v %q %v %v", row[5], row[0], row[2], row[6], row[16]))
+		}
+		return res
+	}
+	want := []string{
+		fmt.Sprintf("0 %v %q running %v", name, "vm0:0", vmFile),
+		fmt.Sprintf("1 %v %q running %v", name, "", brFile),
+	}
+	if diff := cmp.Diff(want, list()); diff != "" {
+		t.Errorf("captures (-want +got):\n%v", diff)
+	}
+
+	for _, tc := range []struct{ cmd, err string }{
+		{"capture pcap vm vm0 1 " + dir + "/x", "interface 1 of vm0 is disconnected"},
+		{"capture pcap vm vm0 2 " + dir + "/x", "unknown tap on bridge mmcap_br: gone"},
+		{"capture pcap vm vm0 9 " + dir + "/x", "no such interface"},
+		{"capture pcap bridge " + name + " " + brFile, "file " + brFile + " is in use by another capture"},
+	} {
+		if got := runCmd(t, ns, tc.cmd)[0].Error; !strings.Contains(got, tc.err) {
+			t.Errorf("%v: error %q, want %q", tc.cmd, got, tc.err)
+		}
+	}
+	if diff := cmp.Diff([]string{name}, cliTSuggest("capture pcap bridge mmcap")); diff != "" {
+		t.Errorf("suggestions for the bridge (-want +got):\n%v", diff)
+	}
+	if got := cliTSuggest("capture pcap delete id "); len(got) != 0 {
+		t.Errorf("suggestions for the ID: %q, want none", got)
+	}
+
+	runCmdOK(t, ns, "capture pcap delete vm vm0 0")
+	if diff := cmp.Diff(want[1:], list()); diff != "" {
+		t.Errorf("captures after the delete of the VM (-want +got):\n%v", diff)
+	}
+	runCmdOK(t, ns, "capture pcap delete id 1")
+	if got := list(); len(got) != 0 {
+		t.Errorf("captures after the deletes: %q", got)
+	}
+
+	b, err := os.ReadFile(vmFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"vm0 interface 0, VLAN lan1 (101)", "minimega capture of VM vm0 in namespace vmc-test", "\x0a\x00\x00\x01vm0\x00"} {
+		if !strings.Contains(string(b), s) {
+			t.Errorf("the file of the VM capture does not have %q", s)
+		}
+	}
+}
+
+func TestCaptureVMNoBridge(t *testing.T) {
+	o := capTNewOVS(t)
+	ns := capTNamespace(t, "capture-vm-no-bridge")
+	ns.VMs.m = map[int]VM{1: vmTKVM(t, 1, "vm0", NetConfig{VLAN: 101, Bridge: "capt_br", Tap: "t0"})}
+
+	o.fail(t, "add-br")
+	if got := runCmd(t, ns, "capture pcap vm vm0 0 f")[0].Error; got == "" {
+		t.Error("a start with no bridge succeeded")
+	}
+	if rows := runCmdOK(t, ns, "capture")[0].Tabular; len(rows) != 0 {
+		t.Errorf("captures %q, want none", rows)
+	}
+}
+
+func TestNetflowCaptureCommands(t *testing.T) {
+	o := capTNewOVS(t)
+	capTTimeout(t)
+	ns := capTNamespace(t, "netflow-commands")
+	path := filepath.Join(t.TempDir(), "f")
+
+	collector, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collector.Close()
+
+	runCmdOK(t, ns, "capture netflow timeout 33")
+	runCmdOK(t, ns, "capture netflow mode ascii")
+	o.fail(t, "create NetFlow")
+	if got := runCmd(t, ns, "capture netflow bridge lo "+path)[0].Error; !strings.HasPrefix(got, "enable netflow failed") {
+		t.Errorf("start with a failed ovs-vsctl: %q", got)
+	}
+	o.fail(t, "")
+
+	o.calls(t)
+	runCmdOK(t, ns, "capture netflow bridge lo udp "+collector.LocalAddr().String())
+	runCmdOK(t, ns, "capture netflow bridge lo "+path)
+	calls := o.calls(t)
+	if strings.Count(calls, "create NetFlow") != 1 || !strings.Contains(calls, "active-timeout=33") {
+		t.Errorf("ovs-vsctl calls %q, want one netflow object with the timeout 33", calls)
+	}
+	var got []string
+	for _, row := range runCmdOK(t, ns, "capture")[0].Tabular {
+		got = append(got, strings.Join([]string{row[5], row[0], row[1], row[3], row[16]}, " "))
+	}
+	want := []string{"0 lo netflow ascii udp:" + collector.LocalAddr().String(), "1 lo netflow ascii " + path}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("captures (-want +got):\n%v", diff)
+	}
+
+	// a flow goes to both writers
+	nf, err := o.br.GetNetflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", nf.GetPort()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	flow := make([]byte, gonetflow.NETFLOW_HEADER_LEN+gonetflow.NETFLOW_RECORD_LEN)
+	flow[1], flow[3] = 5, 1
+	if _, err := c.Write(flow); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1024)
+	if err := collector.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := collector.ReadFrom(buf)
+	if err != nil || !strings.Contains(string(buf[:n]), "0.0.0.0:0\t<->\t0.0.0.0:0") {
+		t.Errorf("the collector got %q, %v, want one flow", buf[:n], err)
+	}
+
+	// the captures leave the list, also when the bridge keeps the object
+	o.fail(t, "clear Bridge")
+	if got := runCmd(t, ns, "capture netflow delete bridge lo")[0].Error; !strings.HasPrefix(got, "destroy netflow failed") {
+		t.Errorf("delete with a failed ovs-vsctl: %q", got)
+	}
+	o.fail(t, "")
+	if rows := runCmdOK(t, ns, "capture")[0].Tabular; len(rows) != 0 {
+		t.Errorf("captures after the delete: %q", rows)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != string(buf[:n]) {
+		t.Errorf("the file has %q, %v, want %q", b, err, buf[:n])
+	}
+
+	// a delete gives the error of the file, and the object goes
+	runCmdOK(t, ns, "capture netflow gzip true")
+	runCmdOK(t, ns, "capture netflow bridge lo /dev/full")
+	if got := runCmd(t, ns, "capture netflow delete bridge lo")[0].Error; got != "write /dev/full: no space left on device" {
+		t.Errorf("delete of a capture to a full disk: %q", got)
+	}
+	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		t.Errorf("GetNetflow after the last delete = %v, want %v", err, bridge.ErrNoNetflow)
+	}
+}
+
+func TestParseCaptureVLANs(t *testing.T) {
+	vmTVLANs(t)
+	if err := vlans.Default.AddAlias("capture-vlans", "lan1", 101); err != nil {
+		t.Fatal(err)
+	}
+
+	for in, want := range map[string]struct {
+		ids []int
+		err string
+	}{
+		"lan1,,102": {ids: []int{101, 102}},
+		",":         {err: "vlans= needs one or more VLANs"},
+		"lan2":      {err: "unknown VLAN lan2 in namespace capture-vlans"},
+		"4096":      {err: "invalid VLAN 4096: use 1 to 4095"},
+	} {
+		ids, err := parseCaptureVLANs("capture-vlans", in)
+		if diff := cmp.Diff(want.ids, ids); diff != "" || (err == nil) != (want.err == "") || (err != nil && err.Error() != want.err) {
+			t.Errorf("%q: %v, %v, want %v, %q", in, ids, err, want.ids, want.err)
 		}
 	}
 }

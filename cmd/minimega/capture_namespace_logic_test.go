@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/nscapture"
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -70,12 +73,14 @@ func capTRun(t *testing.T, respond func(cmd string) minicli.Responses) func() []
 }
 
 // capTEdge is a fakeEdgeBridge with the given taps and captures. stopErrs gives
-// the result of each StopCapture call. configs records the streams.
+// the result of each StopCapture call, which waits until release is closed.
+// configs records the streams.
 type capTEdge struct {
 	*fakeEdgeBridge
 	taps     []bridge.Tap
 	info     bridge.CaptureInfo
 	applied  bool
+	release  chan struct{}
 	stopErrs []error
 	configs  []string
 }
@@ -90,6 +95,7 @@ func (b *capTEdge) StartEdgeStream(sel bridge.EdgeSelector, c bridge.CaptureConf
 }
 
 func (b *capTEdge) StopCapture(id int) error {
+	<-b.release
 	if err := b.fakeEdgeBridge.StopCapture(id); err != nil {
 		return err
 	}
@@ -103,6 +109,11 @@ func (b *capTEdge) StopCapture(id int) error {
 	}
 	return err
 }
+
+// capTClock is a clock that the test moves.
+type capTClock struct{ now time.Time }
+
+func (c *capTClock) Now() time.Time { return c.now }
 
 // capTHead starts a head capture of ns to path on hosts that answer nothing. It
 // has the ID 1. edit, when it is not nil, changes its options.
@@ -271,20 +282,61 @@ func TestNSCaptureSilentMember(t *testing.T) {
 func TestNSCaptureFIFO(t *testing.T) {
 	capTShort(t, 100*time.Millisecond, 100*time.Millisecond)
 	ns := capTNamespace(t, "nscapture-fifo")
-	path := filepath.Join(t.TempDir(), "fifo")
-	if err := syscall.Mkfifo(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	hc := capTHead(t, ns, path, nil, hostname)
-
-	// more than the FIFO holds
-	now := time.Now()
-	hc.inbox <- headBatch(hc, 0, 1, now, slices.Repeat([]time.Time{now.Add(-time.Second)}, 5000)...)
+	hc := capTFIFOHead(t, ns)
 
 	runCmdOK(t, ns, "capture pcap delete namespace 1")
 	polltest.Within(t, "the end of the capture", func() { <-hc.done })
 	if state, err := capTState(t, hc.rows()); state != nscapture.StateFailed || !strings.Contains(err, "i/o timeout") {
 		t.Errorf("state %v with error %q, want failed with the timeout of the write", state, err)
+	}
+}
+
+// capTFIFOHead is capTHead with a FIFO that nobody reads and more packets than the
+// FIFO holds.
+func capTFIFOHead(t *testing.T, ns *Namespace) *headCapture {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hc := capTHead(t, ns, path, nil, hostname)
+	now := time.Now()
+	hc.inbox <- headBatch(hc, 0, 1, now, slices.Repeat([]time.Time{now.Add(-time.Second)}, 5000)...)
+
+	return hc
+}
+
+// Bug: the write to a FIFO that nobody reads ended only after the stop of the
+// capture returned, so the stop did not have the error of the write.
+func TestNSCaptureFIFOStopError(t *testing.T) {
+	// no wait for the final batches; the write ends 2.5 s before the stop returns
+	capTShort(t, -2400*time.Millisecond, 5*time.Second)
+	ns := capTNamespace(t, "nscapture-fifo-error")
+
+	capTFIFOHead(t, ns)
+	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
+	if state, err := capTState(t, rows); state != nscapture.StateFailed || !strings.Contains(err, "i/o timeout") {
+		t.Errorf("state %v with error %q after the delete, want failed with the timeout of the write", state, err)
+	}
+
+	capTFIFOHead(t, ns)
+	resps := runCmd(t, ns, "clear capture")
+	if got := resps[len(resps)-1].Error; !strings.HasPrefix(got, "namespace capture 1 failed while it stopped: ") || !strings.Contains(got, "i/o timeout") {
+		t.Errorf("clear capture: %q, want the timeout of the write", got)
+	}
+}
+
+// Bug: a stop of more than one capture sometimes reported a capture that ended in
+// time as one that did not, and it then lost the error of the capture.
+func TestNSCaptureEndedBeforeDeadline(t *testing.T) {
+	hc := &headCapture{ns: "nscapture-ended", id: 1, done: make(chan struct{})}
+	close(hc.done)
+
+	for i := range 100 {
+		if !hc.waitStop(time.Now().Add(-time.Second)) {
+			t.Fatalf("wait %d: a capture that ended did not stop in time", i)
+		}
 	}
 }
 
@@ -437,6 +489,7 @@ func TestNSCaptureReconcileStreams(t *testing.T) {
 		fakeEdgeBridge: &fakeEdgeBridge{},
 		info:           bridge.CaptureInfo{KernelDrops: 9},
 		applied:        true,
+		release:        make(chan struct{}),
 		stopErrs:       []error{errors.New("disk full"), fmt.Errorf("%w: 1", bridge.ErrUnknownCapture)},
 	}
 	oldNames, oldLookup := nsBridgeNames, nsLookupBridge
@@ -476,7 +529,20 @@ func TestNSCaptureReconcileStreams(t *testing.T) {
 	s.started = time.Now().Add(-nsCaptureStatsCheck)
 	br.applied = false
 	reconcile(1)
-	polltest.Until(t, "the error of the stop is logged", func() bool { return logged("bridge br_a: disk full") == 1 })
+
+	// the member waits for the stop of the capture
+	var released atomic.Bool
+	time.AfterFunc(50*time.Millisecond, func() {
+		released.Store(true)
+		close(br.release)
+	})
+	polltest.Within(t, "the stop of the capture", m.wait)
+	if !released.Load() {
+		t.Error("the wait for the member ended before the stop of its capture")
+	}
+	if n := logged("bridge br_a: disk full"); n != 1 {
+		t.Errorf("%d log lines with the error of the stop, want 1", n)
+	}
 	reconcile(1)
 
 	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
@@ -500,6 +566,9 @@ func TestNSCaptureReconcileStreams(t *testing.T) {
 	if n := logged("unknown capture"); n != 0 {
 		t.Errorf("%d log lines about a capture that ended, want none", n)
 	}
+
+	// a member that stopped does not start a stream on another bridge
+	m.opts.bridges = nil
 	reconcile(1)
 	if br.starts != 1 {
 		t.Errorf("%d streams started, want 1", br.starts)
@@ -608,7 +677,9 @@ func TestNSCaptureStopWhileStarting(t *testing.T) {
 
 // A namespace capture from the start to the delete, with this host as its member.
 func TestNSCaptureStart(t *testing.T) {
-	useFakeEdgeBridges(t, map[string]*fakeEdgeBridge{"br": {}})
+	br := &fakeEdgeBridge{}
+	useFakeEdgeBridges(t, map[string]*fakeEdgeBridge{"br": br})
+	cliTMesh(t)
 	ns := capTNamespace(t, "nscapture-start")
 	old := *f_iomBase
 	*f_iomBase = t.TempDir()
@@ -645,6 +716,14 @@ func TestNSCaptureStart(t *testing.T) {
 		t.Errorf("header (-want +got):\n%v", diff)
 	}
 
+	// the captures run on this host
+	runCmdOK(t, ns, "ns add-hosts localhost")
+	br.mu.Lock()
+	if br.starts != 2 {
+		t.Errorf("%d streams after add-hosts, want 2", br.starts)
+	}
+	br.mu.Unlock()
+
 	// a delete selects a capture by its name or its ID
 	if got := runCmdErr(t, ns, "capture pcap delete namespace 7"); got != "no namespace capture 7" {
 		t.Errorf("delete of an unknown capture: %q", got)
@@ -678,5 +757,381 @@ func TestNSCaptureStart(t *testing.T) {
 		if b, err := os.ReadFile(p); err != nil || len(b) != 24 {
 			t.Errorf("file %v has %d bytes, error %v, want the header of a pcap file", p, len(b), err)
 		}
+	}
+}
+
+// The mesh gives a batch to its head and a stop to its member.
+func TestNSCaptureDeliver(t *testing.T) {
+	hc := newTestHead(t, "nscapture-deliver", 1, nil)
+	m := newTestMember(t, hc)
+
+	if nsCaptureDeliver(&meshage.Message{Body: "another body"}) {
+		t.Error("another body was taken as a capture message")
+	}
+
+	now := time.Now()
+	if !nsCaptureDeliver(&meshage.Message{Body: *headBatch(hc, 0, 1, now, now.Add(-time.Second))}) {
+		t.Error("a batch was not taken")
+	}
+	polltest.Until(t, "the head has the packet", func() bool {
+		hc.mu.Lock()
+		defer hc.mu.Unlock()
+		return hc.sum.Packets == 1
+	})
+
+	stop := nscapture.Control{Op: nscapture.OpStop, Namespace: hc.ns, Head: hostname, ID: hc.id, Token: hc.token}
+	if !nsCaptureDeliver(&meshage.Message{Body: stop}) {
+		t.Error("a stop was not taken")
+	}
+	polltest.Within(t, "the stop of the member", func() { <-m.done })
+	m.wait()
+}
+
+// The mesh does not wait for the capture code: a full queue drops the message.
+func TestNSCaptureDrop(t *testing.T) {
+	hc := newTestHead(t, "nscapture-drop", 1, nil)
+	m := newTestMember(t, hc)
+
+	// the two loops read their channels before they handle these messages
+	nsCaptureControls <- nscapture.Control{Op: nscapture.OpStop, Namespace: hc.ns, Head: hostname, ID: hc.id, Token: hc.token}
+	polltest.Within(t, "the stop of the member", func() { <-m.done })
+	m.wait()
+	if _, err := nsCaptureStopHead(hc.ns, Wildcard, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	hc.waitSends()
+	settleNSCapture(t)
+
+	oldInbox, oldControls := nsCaptureInbox, nsCaptureControls
+	t.Cleanup(func() { nsCaptureInbox, nsCaptureControls = oldInbox, oldControls })
+	nsCaptureInbox, nsCaptureControls = make(chan *nscapture.Batch), make(chan nscapture.Control)
+	nsCaptureDropLog.Store(0)
+	logged := cliTLog(t)
+
+	before := nsCaptureDropped.Load()
+	polltest.Within(t, "the delivery to full queues", func() {
+		for range 3 {
+			for _, body := range []any{nscapture.Batch{}, nscapture.Control{}} {
+				if !nsCaptureDeliver(&meshage.Message{Body: body}) {
+					t.Errorf("%T was not taken", body)
+				}
+			}
+		}
+	})
+	if n := nsCaptureDropped.Load() - before; n != 6 {
+		t.Errorf("%d drops, want 6", n)
+	}
+	if batches, all := logged("dropped a batch message"), logged("dropped a "); batches != 1 || all != 1 {
+		t.Errorf("%d log lines about batches and %d in total, want 1 and 1", batches, all)
+	}
+}
+
+func TestNSCaptureSendNoRoute(t *testing.T) {
+	setTestHostname()
+	cliTMesh(t)
+
+	none := &meshage.Node{}
+	for _, tc := range []struct {
+		node       *meshage.Node
+		host, want string
+	}{
+		{nil, "ghost", "meshage is not running"},
+		{none, "ghost", "no route to ghost"},
+		{none, "", "cannot mesh send yourself"},
+	} {
+		meshageNode = tc.node
+		if err := (nsSender{}).Send(tc.host, nscapture.Batch{}); err == nil || err.Error() != tc.want {
+			t.Errorf("Send(%q) with the node %v = %v, want %v", tc.host, tc.node != nil, err, tc.want)
+		}
+	}
+}
+
+// A start needs an answer to "capture pcap namespace" from each mesh node.
+func TestNSCaptureVersionGate(t *testing.T) {
+	old := nsPeers
+	t.Cleanup(func() { nsPeers = old })
+	nsPeers = func() []string { return []string{"h1", "h2", "h3"} }
+
+	resps := minicli.Responses{{Host: "h3", Error: "invalid command"}, {Host: "h2"}, {Host: "h1", Error: "invalid command"}}
+	cmds := capTRun(t, func(string) minicli.Responses { return resps })
+	ns := capTNamespace(t, "nscapture-gate")
+
+	path := filepath.Join(t.TempDir(), "f")
+	want := "mesh nodes h1, h3 do not support namespace captures; every node, relays included, must support them"
+	if got := runCmd(t, ns, "capture pcap namespace "+path)[0].Error; got != want {
+		t.Errorf("start: %q, want %q", got, want)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused start made its file: %v", err)
+	}
+
+	resps = minicli.Responses{{Host: "h1"}, {Host: "h2"}, {Host: "h3"}}
+	if err := nsCaptureVersionGate(); err != nil {
+		t.Errorf("with a good answer from each node: %v", err)
+	}
+	gate := "||mesh send all capture pcap namespace"
+	if diff := cmp.Diff([]string{gate, gate}, cmds()); diff != "" {
+		t.Errorf("commands (-want +got):\n%v", diff)
+	}
+}
+
+// An ack that does not reach the member does not stop the later acks.
+func TestNSCaptureAckFails(t *testing.T) {
+	sender := &flakySender{fails: 1}
+	old := nsHeadSender
+	nsHeadSender = sender
+	t.Cleanup(func() { nsHeadSender = old })
+	hc := newTestHead(t, "nscapture-ack-fails", 1, nil)
+
+	now := time.Now()
+	hc.inbox <- headBatch(hc, 0, 1, now)
+	polltest.Until(t, "the first ack fails", func() bool {
+		sender.mu.Lock()
+		defer sender.mu.Unlock()
+		return sender.fails == 0
+	})
+	hc.inbox <- headBatch(hc, 0, 2, now)
+
+	var acks []uint64
+	polltest.Until(t, "the head sends the second ack", func() bool {
+		sender.mu.Lock()
+		defer sender.mu.Unlock()
+		for _, body := range sender.bodies {
+			acks = append(acks, body.(nscapture.Control).Seq)
+		}
+		return len(acks) > 0
+	})
+	if !slices.Equal(acks, []uint64{2}) {
+		t.Errorf("acks of the batches %v, want 2", acks)
+	}
+}
+
+func TestNSCaptureStartErrors(t *testing.T) {
+	capTShort(t, 50*time.Millisecond, 5*time.Second)
+	cmds := capTRun(t, func(cmd string) minicli.Responses {
+		if strings.HasPrefix(cmd, "mesh send") {
+			return minicli.Responses{{Host: "h2", Error: "timed out"}, {Host: "h1", Error: "mirror limit"}}
+		}
+		return minicli.Responses{{Host: hostname}}
+	})
+	ns := capTNamespace(t, "nscapture-start-errors")
+	ns.setHosts(map[string]bool{hostname: true, "h1": true, "h2": true})
+	other := capTNamespace(t, "nscapture-start-other")
+	dir := t.TempDir()
+	used := filepath.Join(dir, "used")
+	capTHead(t, other, used, nil)
+
+	for _, tc := range []struct{ args, err string }{
+		{"snaplen=99", errFilenameOption.Error()},
+		{dir + "/x colour=red", "unknown option: colour"},
+		{"/dev/null/x/y", "mkdir /dev/null: not a directory"},
+		{dir, "open " + dir + ": is a directory"},
+		{used, "file " + used + " is in use by another capture"},
+		{"/dev/full", "write /dev/full: no space left on device"},
+	} {
+		if got := runCmd(t, ns, "capture pcap namespace "+tc.args)[0].Error; got != tc.err {
+			t.Errorf("start with %v: %q, want %q", tc.args, got, tc.err)
+		}
+	}
+	if got := cmds(); len(got) != 0 {
+		t.Errorf("commands of the starts that failed on this host: %q, want none", got)
+	}
+
+	path := filepath.Join(dir, "f")
+	if got, want := runCmd(t, ns, "capture pcap namespace "+path)[0].Error, "h1: mirror limit; h2: timed out"; got != want {
+		t.Errorf("start on hosts that fail: %q, want %q", got, want)
+	}
+	args := fmt.Sprintf(`capture pcap namespace %v snaplen=1600 head=%v id=N token=N format=pcap filter=`, path, hostname)
+	want := []string{
+		"nscapture-start-errors|nscapture-start-errors|" + args,
+		`nscapture-start-errors|nscapture-start-errors|mesh send "h1","h2" namespace "nscapture-start-errors" ` + args,
+	}
+	var got []string
+	for _, cmd := range cmds() {
+		got = append(got, regexp.MustCompile(` (id|token)=[0-9]+`).ReplaceAllString(cmd, " $1=N"))
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("commands (-want +got):\n%v", diff)
+	}
+
+	capTDeleteAll(t, ns)
+}
+
+func TestNSCaptureFullAndFailed(t *testing.T) {
+	ns := capTNamespace(t, "nscapture-full-failed")
+
+	for _, tc := range []struct {
+		state, err string
+		packets    string
+		close      bool
+	}{
+		{nscapture.StateFull, "file reached maxsize 100", "1", false},
+		{nscapture.StateFailed, "file already closed", "2", true},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			hc := capTHead(t, ns, filepath.Join(t.TempDir(), "f"), func(o *nsCaptureOptions) {
+				if !tc.close {
+					o.maxSize = 100 // the header and one record
+				}
+			}, hostname)
+			if tc.close {
+				if err := hc.file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			now := time.Now()
+			hc.inbox <- headBatch(hc, 0, 1, now, now.Add(-time.Second), now.Add(-time.Second))
+			capTWaitState(t, hc, tc.state)
+			endTestHead(hc, hostname)
+			polltest.Within(t, "the end of the capture", func() { <-hc.done })
+
+			row := runCmdOK(t, ns, "capture pcap namespace")[0].Tabular[0]
+			if row[3] != tc.state || !strings.Contains(row[19], tc.err) || row[5] != tc.packets {
+				t.Errorf("row %q, want %v with %v packets and the error %q", row, tc.state, tc.packets, tc.err)
+			}
+
+			// the error was in the list before the clear
+			for _, r := range runCmd(t, ns, "clear capture") {
+				if r.Error != "" {
+					t.Errorf("clear capture: %v", r.Error)
+				}
+			}
+		})
+	}
+}
+
+// A stream that sends nothing makes the capture stalled until its next batch.
+func TestNSCaptureStalledState(t *testing.T) {
+	setTestHostname()
+	clock := &capTClock{now: time.Now()}
+	w, err := pcapfile.NewClassic(&bytes.Buffer{}, bridge.DefaultSnapLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := &headCapture{ns: "nscapture-stalled", id: 1, token: 5, state: nscapture.StateRunning}
+	hc.merger = nscapture.NewMerger(nscapture.MergerConfig{Namespace: hc.ns, ID: hc.id, Token: hc.token}, w, clock)
+
+	for i, tc := range []struct {
+		after time.Duration
+		batch bool
+		want  string
+	}{
+		{0, true, nscapture.StateRunning},
+		{nscapture.StallTimeout - time.Millisecond, false, nscapture.StateRunning},
+		{time.Millisecond, false, nscapture.StateStalled},
+		{time.Second, false, nscapture.StateStalled},
+		{0, true, nscapture.StateRunning},
+	} {
+		clock.now = clock.now.Add(tc.after)
+		if tc.batch {
+			hc.merger.Add(headBatch(hc, 0, uint64(i+1), clock.now))
+		}
+		hc.snapshot()
+		if hc.state != tc.want {
+			t.Errorf("step %d: state %v, want %v", i, hc.state, tc.want)
+		}
+	}
+}
+
+// The loop of a member logs a reconcile that fails, and stops the member when
+// the head is gone for a long time.
+func TestNSCaptureLoop(t *testing.T) {
+	capTShort(t, 5*time.Second, time.Second)
+	cliTMesh(t)
+	logged := cliTLog(t)
+	idle := &fakeEdgeBridge{start: slices.Repeat([]error{bridge.ErrNoEdgePorts}, 10000)}
+	useFakeEdgeBridges(t, map[string]*fakeEdgeBridge{"br": {start: []error{errors.New("mirror limit")}}, "br_idle": idle})
+	sender := &flakySender{}
+	oldSender := nsCaptureSender
+	nsCaptureSender = sender
+	t.Cleanup(func() { nsCaptureSender = oldSender })
+	setTestHostname()
+
+	start := func(head string, seen time.Time, br string) *memberCapture {
+		m := &memberCapture{
+			key:      memberKey{ns: "nscapture-loop", head: head, id: 1, token: 5},
+			opts:     nsCaptureOptions{bridges: []string{br}, token: 5},
+			streams:  map[string]*memberStream{},
+			headSeen: seen,
+			stop:     make(chan struct{}),
+			done:     make(chan struct{}),
+		}
+		stopTestMember(t, m)
+		m.running.Add(1)
+		go func() {
+			defer m.running.Done()
+			m.loop()
+		}()
+		return m
+	}
+
+	// the start of the stream fails one time
+	failed := start(hostname, time.Now(), "br")
+	polltest.Until(t, "the error of the reconcile is logged", func() bool { return logged("bridge br: mirror limit") == 1 })
+	failed.requestStop("")
+	polltest.Within(t, "the end of the member", failed.wait)
+
+	// a head that is gone for a short time
+	waits := start("gone", time.Now(), "br_idle")
+	polltest.Until(t, "the member reconciles", func() bool {
+		idle.mu.Lock()
+		defer idle.mu.Unlock()
+		return idle.starts >= 3
+	})
+	select {
+	case <-waits.done:
+		t.Error("the member stopped before the orphan timeout")
+	default:
+	}
+	waits.requestStop("")
+	polltest.Within(t, "the end of the member", waits.wait)
+
+	orphan := start("gone", time.Now().Add(-nscapture.OrphanTimeout), "br_idle")
+	polltest.Within(t, "the stop of the orphan", orphan.wait)
+
+	var errs []string
+	for _, body := range sender.bodies {
+		if b := body.(nscapture.Batch); b.Final && b.Bridge == "" {
+			errs = append(errs, b.Err)
+		}
+	}
+	if diff := cmp.Diff([]string{"", "", "orphaned: head gone"}, errs); diff != "" {
+		t.Errorf("errors of the final batches (-want +got):\n%v", diff)
+	}
+}
+
+func TestNSCaptureMemberErrors(t *testing.T) {
+	capTShort(t, 50*time.Millisecond, time.Second)
+	logged := cliTLog(t)
+	useFakeEdgeBridges(t, nil)
+	ns := capTNamespace(t, "nscapture-member-errors")
+
+	// a member start needs the options that only a head gives
+	c := minicli.MustCompile("capture pcap namespace f")
+	c.SetNamespace(ns.Name)
+	c.SetSource(SourceMeshage)
+	for resps := range runCommands(c) {
+		if resps[0].Error == "" {
+			t.Error("a member start with no head succeeded")
+		}
+	}
+	nsMembers.mu.Lock()
+	for k := range nsMembers.m {
+		if k.ns == ns.Name {
+			t.Errorf("member %v runs after the failed start", k)
+		}
+	}
+	nsMembers.mu.Unlock()
+
+	// the head does not take the final batch
+	oldSender := nsCaptureSender
+	nsCaptureSender = &flakySender{fails: 1 << 30}
+	t.Cleanup(func() { nsCaptureSender = oldSender })
+	m := newTestMember(t, newTestHead(t, ns.Name, 1, nil))
+	m.requestStop("")
+	polltest.Within(t, "the end of the member", m.wait)
+	if n := logged("final batch to " + hostname + ": no route"); n != 1 {
+		t.Errorf("%d log lines about the final batch, want 1", n)
 	}
 }

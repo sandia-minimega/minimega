@@ -68,6 +68,10 @@ func TestParseNSCaptureOptions(t *testing.T) {
 		{"maxsize=1T"},
 		{"colour=blue"},
 		{"vlans=0"},
+		{"novalue"},
+		{"=blue"},
+		{"snaplen=99", "snaplen=99"},
+		{"format=pcapng", "attribute=vm"},
 	} {
 		if _, err := parseNSCaptureOptions(ns, opts, false); err == nil {
 			t.Errorf("options %q did not fail", opts)
