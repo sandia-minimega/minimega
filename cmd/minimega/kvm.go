@@ -960,6 +960,11 @@ func (vm *KvmVM) createBonds() error {
 	return nil
 }
 
+// diskSnapshotPath returns the path of the snapshot of the disk at index i.
+func (vm *KvmVM) diskSnapshotPath(i int) string {
+	return vm.path(fmt.Sprintf("disk-%v.qcow2", i))
+}
+
 // launch is the low-level launch function for KVM VMs. The caller should hold
 // the VM's lock.
 func (vm *KvmVM) launch() error {
@@ -976,20 +981,25 @@ func (vm *KvmVM) launch() error {
 			return vm.setErrorf("unable to create VM dir: %v", err)
 		}
 
-		// Create a snapshot of each disk image
-		if vm.Snapshot {
-			for i, d := range vm.Disks {
-				dst := vm.path(fmt.Sprintf("disk-%v.qcow2", i))
-				if err := diskSnapshot(d.Path, dst); err != nil {
-					return vm.setErrorf("unable to snapshot %v: %v", d, err)
-				}
-
-				vm.Disks[i].SnapshotPath = dst
-			}
-		}
-
 		if err := vm.createInstancePathAlias(); err != nil {
 			return vm.setErrorf("createInstancePathAlias: %v", err)
+		}
+	}
+
+	// Create a snapshot of each disk image that has none. Not gated on
+	// VM_BUILDING: an earlier launch can have failed at a snapshot.
+	if vm.Snapshot {
+		for i, d := range vm.Disks {
+			if d.SnapshotPath != "" {
+				continue
+			}
+
+			dst := vm.diskSnapshotPath(i)
+			if err := diskSnapshot(d.Path, dst); err != nil {
+				return vm.setErrorf("unable to snapshot %v: %v", d, err)
+			}
+
+			vm.Disks[i].SnapshotPath = dst
 		}
 	}
 

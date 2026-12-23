@@ -504,6 +504,68 @@ func TestRecoverRunningVM(t *testing.T) {
 	}
 }
 
+// Bug: a recovered VM started with the base image as its disk, and wrote to it.
+func TestRecoverSnapshotDisks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		snapshot bool
+		want     []string // the file of each disk that QEMU gets
+	}{
+		{"snapshot", true, []string{"7/disk-0.qcow2", "7/disk-1.qcow2"}},
+		{"no snapshot", false, []string{"a.qcow2", "b.qcow2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			seamTQemuImg(t)
+
+			qemu := filepath.Join(t.TempDir(), "qemu")
+			if err := os.WriteFile(qemu, []byte("#!/bin/sh\n"+seamTArgsScript+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			in := func(name string) string { return filepath.Join(*f_base, name) }
+			recTVM(t, ns, 7, map[string]string{
+				"name":  "vm7",
+				"state": "QUIT",
+				"config": "vm config backchannel false\nvm config snapshot " + strconv.FormatBool(tc.snapshot) +
+					"\nvm config qemu " + qemu + "\nvm config disks " + in("a.qcow2") + " " + in("b.qcow2") + "\n",
+				"disk-0.qcow2": "changes of the guest", // the VM has no snapshot of its second disk
+			})
+			for _, base := range []string{"a.qcow2", "b.qcow2"} {
+				if err := os.WriteFile(in(base), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recTQMP(t, in("7/qmp"), nil)
+
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+			vm := recTKVM(t, ns, 7)
+			if err := vm.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := vm.Kill(); err != nil {
+					t.Error(err)
+				}
+			})
+
+			args := seamTArgs(t, qemu)
+			if n := strings.Count(args, "media=disk"); n != len(tc.want) {
+				t.Errorf("QEMU arguments %q have %v disks, want %v", args, n, len(tc.want))
+			}
+			for _, disk := range tc.want {
+				if !strings.Contains(args, "file="+in(disk)+",") {
+					t.Errorf("QEMU arguments %q, want the disk %v", args, disk)
+				}
+			}
+			if got, err := os.ReadFile(in("7/disk-0.qcow2")); err != nil || string(got) != "changes of the guest" {
+				t.Errorf("snapshot after the start: %q, %v, want no change", got, err)
+			}
+		})
+	}
+}
+
 // Bug: the kill of a recovered VM with a QEMU and no start waited forever.
 func TestRecoverKillNotStartedVM(t *testing.T) {
 	ns := recTNamespace(t)

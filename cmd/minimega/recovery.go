@@ -163,6 +163,17 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		return err
 	}
 
+	// a snapshot has the changes of the guest, so a later start must not make it
+	// again
+	if kvm.Snapshot {
+		for i := range kvm.Disks {
+			path := kvm.diskSnapshotPath(i)
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				kvm.Disks[i].SnapshotPath = path
+			}
+		}
+	}
+
 	if err := saveRecoveredBonds(kvm); err != nil {
 		log.Warn("unable to save the bonds of vm %s: %v", vm.VMID, err)
 	}

@@ -427,6 +427,82 @@ func TestKVMRelaunch(t *testing.T) {
 	}
 }
 
+// seamTArgsScript is a QEMU that writes its arguments for seamTArgs.
+const seamTArgsScript = `echo "$*" > "$0.tmp"; mv "$0.tmp" "$0.args"; exec sleep 60`
+
+// seamTArgs waits for the arguments of the QEMU at path.
+func seamTArgs(t *testing.T, path string) string {
+	t.Helper()
+
+	var args []byte
+	polltest.Until(t, "QEMU wrote its arguments", func() bool {
+		var err error
+		args, err = os.ReadFile(path + ".args")
+		return err == nil
+	})
+	return string(args)
+}
+
+// seamTQemuImg puts a qemu-img on PATH that writes "new" to each image it makes.
+func seamTQemuImg(t *testing.T) {
+	t.Helper()
+
+	nsTTool(t, "qemu-img", `if [ "$1" = info ]; then
+	echo '{"filename":"base","format":"qcow2","virtual-size":1,"actual-size":1}'
+else
+	for a; do last=$a; done
+	echo new > "$last"
+fi`)
+}
+
+// Bug: a VM whose first launch failed at the snapshot of a disk started later
+// with the base image as its disk, and wrote to it.
+func TestKVMStartAfterSnapshotError(t *testing.T) {
+	dir := t.TempDir()
+	good, late := filepath.Join(dir, "good.qcow2"), filepath.Join(dir, "late.qcow2")
+	vm, _ := kvmTCanLaunch(t, seamTArgsScript, func(c *VMConfig) {
+		c.Snapshot, c.Disks = true, DiskConfigs{{Path: good}, {Path: late}}
+	})
+	seamTQemuImg(t)
+	if err := os.WriteFile(good, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := vm.Launch(); err == nil || !strings.Contains(err.Error(), "unable to snapshot "+late) {
+		t.Fatalf("launch: %v, want an error about the snapshot of %v", err, late)
+	}
+	// the later start must not make the first snapshot again
+	if err := os.WriteFile(vm.path("disk-0.qcow2"), []byte("kept"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(late, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	args := seamTArgs(t, vm.QemuPath)
+	for i, want := range []string{"kept", "new\n"} {
+		disk := vm.path(fmt.Sprintf("disk-%v.qcow2", i))
+		if !strings.Contains(args, "file="+disk+",") {
+			t.Errorf("QEMU arguments %q, want the disk %v", args, disk)
+		}
+		if got, err := os.ReadFile(disk); err != nil || string(got) != want {
+			t.Errorf("%v: %q, %v, want %q", disk, got, err, want)
+		}
+	}
+	if strings.Contains(args, dir) {
+		t.Errorf("QEMU arguments %q have a base image", args)
+	}
+	// recovery finds the VM with this link
+	alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
+	if got, err := os.Readlink(alias); err != nil || got != vm.instancePath {
+		t.Errorf("link to the folder: %q, %v, want %q", got, err, vm.instancePath)
+	}
+}
+
 // QEMU can exit during the launch. The VM then ends, leaves no VNC shim, and
 // can start again.
 func TestKVMRelaunchAfterExit(t *testing.T) {
