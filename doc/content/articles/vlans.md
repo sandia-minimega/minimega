@@ -1,3 +1,7 @@
+---
+description: Use names in place of VLAN numbers, let minimega allocate the VLANs, and set the range that a namespace uses.
+---
+
 # VLAN Aliases
 
 

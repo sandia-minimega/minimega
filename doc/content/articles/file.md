@@ -1,3 +1,7 @@
+---
+description: Transfer files between minimega nodes with iomeshage, through the file API or a prefix on a file name in any command.
+---
+
 # File transfer with minimega
 
 

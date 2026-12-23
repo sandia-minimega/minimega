@@ -1,3 +1,7 @@
+---
+description: Start minimega, enter commands, describe and launch VMs, connect them to networks, write scripts, and use multiple nodes.
+---
+
 # Using minimega
 
 

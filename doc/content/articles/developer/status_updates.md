@@ -1,3 +1,7 @@
+---
+description: How minimega code sends and receives periodic status updates for long commands, such as file transfers between nodes.
+---
+
 # Status Updates
 
 

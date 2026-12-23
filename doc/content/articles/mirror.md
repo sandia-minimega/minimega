@@ -1,3 +1,7 @@
+---
+description: Mirror the traffic of one VM tap to another, so that a monitor VM can inspect it with tcpdump or Bro.
+---
+
 # Tap mirroring
 
 

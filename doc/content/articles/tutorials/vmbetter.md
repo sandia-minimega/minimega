@@ -1,3 +1,7 @@
+---
+description: Use vmbetter to build a custom Debian-based LiveCD that starts Wireshark, then test the image in minimega.
+---
+
 # Make a Custom LiveCD with vmbetter
 
 

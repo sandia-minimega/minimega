@@ -1,3 +1,7 @@
+---
+description: Learn the command and control (cc) API through examples of miniccc, commands, file transfers, client filters, TCP tunnels, and tags.
+---
+
 # Command and Control API Tutorial
 
 

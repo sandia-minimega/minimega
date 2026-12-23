@@ -42,7 +42,7 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libpcap-dev
+          sudo apt-get install -y --no-install-recommends build-essential libpcap-dev pngquant
 
       - name: Build API documentation tools
         env:

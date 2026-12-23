@@ -1,3 +1,7 @@
+---
+description: Install minimega from a release package, from source, or as a container, and find its system requirements and runtime dependencies.
+---
+
 # Installing minimega
 
 

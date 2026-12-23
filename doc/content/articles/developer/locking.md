@@ -1,3 +1,7 @@
+---
+description: The locks in the minimega source code, the conventions for their use, and the order in which threads acquire them to prevent deadlocks.
+---
+
 # Locking
 
 

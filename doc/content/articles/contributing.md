@@ -1,3 +1,7 @@
+---
+description: Development practices for minimega contributors, which cover design discussions, code style, tests, documentation, and licenses.
+---
+
 # Contributing and Development Guide
 
 <a id="TOC_1."></a>
@@ -63,7 +67,8 @@ python3 -m pip install -r doc/requirements.txt
 ```
 
 Use `./scripts/zensical_build.py build --strict` to run Zensical's strict link and anchor
-validation without starting a preview server. Building generated API
+validation without starting a preview server. This command needs `pngquant` to
+optimize the images. Building generated API
 documentation requires Linux and the native minimega build dependencies.
 
 The

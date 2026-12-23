@@ -1,3 +1,7 @@
+---
+description: Download the current minimega release as a Debian package, an RPM package, a binaries archive, or a Python wheel, or find an older release.
+---
+
 # Download minimega
 
 ## Current release

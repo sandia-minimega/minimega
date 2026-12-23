@@ -1,3 +1,7 @@
+---
+description: Change the OSPF cost of a minirouter interface to control the path that traffic takes through a network.
+---
+
 # OSPF options
 
 

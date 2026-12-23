@@ -1,3 +1,7 @@
+---
+description: minimega launches and manages virtual machines on one host or across a cluster, for repeatable cyber-physical experiments.
+---
+
 # minimega
 
 minimega is a tool for launching and managing virtual machines. It can run on

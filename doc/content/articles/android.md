@@ -1,3 +1,7 @@
+---
+description: Configure and launch Android Emulator instances as minimega VMs, and control them from the web console in miniweb.
+---
+
 # Android Virtual Machines
 
 

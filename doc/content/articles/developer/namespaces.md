@@ -1,3 +1,7 @@
+---
+description: How minimega stores the active namespace, tracks the resources of each namespace, and sends commands to the nodes of a namespace.
+---
+
 # Namespaces
 
 

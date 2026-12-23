@@ -1,3 +1,7 @@
+---
+description: Turn cluster nodes on and off, or cycle their power, with powerbot and networked Power Distribution Units (PDUs).
+---
+
 # powerbot: A Power-Control Tool
 
 

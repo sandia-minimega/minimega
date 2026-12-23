@@ -1,3 +1,7 @@
+---
+description: Build a Linux VM image with vmbetter, launch the VM in minimega, and connect to it from a web browser or over SSH.
+---
+
 # minimega Quickstart
 
 

@@ -33,8 +33,9 @@ COPY zensical.toml ./
 COPY doc/requirements.txt ./doc/requirements.txt
 COPY scripts/zensical_build.py ./scripts/zensical_build.py
 COPY doc/pygments_minimega ./doc/pygments_minimega
+COPY misc/social ./misc/social
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git \
+  && apt-get install -y --no-install-recommends git pngquant \
   && rm -rf /var/lib/apt/lists/* \
   && pip install --no-cache-dir -r doc/requirements.txt
 
