@@ -20,6 +20,7 @@ exclude = { glob = [
   "web/css/bootstrap*",
   "web/css/font-awesome.css",
   "web/js/bootstrap*",
+  "doc/content/javascripts/mermaid.min.js",
   "cmd/protonuke/email.go",
   "cmd/protonuke/irc_data.go",
   "misc/vmbetter_configs/buildbot_overlay/usr/local/bin/gimme",
