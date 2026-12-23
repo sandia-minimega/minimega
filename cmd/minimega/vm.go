@@ -514,6 +514,9 @@ func (vm *BaseVM) GetCoschedule() int {
 }
 
 func (vm *BaseVM) GetPID() int {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
 	return vm.Pid
 }
 

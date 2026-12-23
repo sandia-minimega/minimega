@@ -5,12 +5,15 @@
 package main
 
 import (
+	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
 
@@ -75,6 +78,56 @@ func TestCloneBondRecord(t *testing.T) {
 			}
 		})
 	}
+}
+
+// vmTSlowVM is a VM whose first sample waits for release.
+type vmTSlowVM struct {
+	*KvmVM
+	sampled, release chan struct{}
+}
+
+func (v *vmTSlowVM) ProcStats() (map[int]*ProcStats, error) {
+	select {
+	case v.sampled <- struct{}{}:
+	default:
+	}
+	<-v.release
+	return v.KvmVM.ProcStats()
+}
+
+// Bug: "vm top" held the lock of the VMs while it sampled, so no other VM
+// command of the namespace could run.
+func TestVMTopDoesNotBlock(t *testing.T) {
+	slow := &vmTSlowVM{KvmVM: vmTKVM(t, 1, "slow"), sampled: make(chan struct{}, 1), release: make(chan struct{})}
+	slow.Pid = os.Getpid()
+	ns := vmcTNamespace(t, slow)
+	release := sync.OnceFunc(func() { close(slow.release) })
+	defer release()
+
+	rows := make(chan [][]string, 1)
+	go func() { rows <- runCmd(t, ns, "vm top 0")[0].Tabular }()
+	polltest.Within(t, "the start of the sample", func() { <-slow.sampled })
+	polltest.Within(t, "vm tag during the sample of vm top", func() { runCmd(t, ns, "vm tag slow k v") })
+	release()
+
+	if got := <-rows; len(got) != 1 || got[0][0] != "slow" || got[0][7] != "1" {
+		t.Errorf("rows of vm top = %q, want one of the VM slow with 1 process", got)
+	}
+}
+
+// Bug: the sample of "vm top" read the PID with no lock.
+func TestProcStatsPIDRace(t *testing.T) {
+	k := vmTKVM(t, 1, "k")
+	a := &AndroidVM{BaseVM: vmTKVM(t, 2, "a").BaseVM}
+	vms := &VMs{m: map[int]VM{1: k, 2: a}}
+
+	nsTRace(func(int) { vms.ProcStats(0) }, func(int) {
+		for _, vm := range []*BaseVM{k.BaseVM, a.BaseVM} {
+			vm.lock.Lock()
+			vm.Pid = os.Getpid()
+			vm.lock.Unlock()
+		}
+	})
 }
 
 // Bug: a saved configuration with a disconnected interface did not load, or it

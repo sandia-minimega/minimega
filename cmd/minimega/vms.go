@@ -7,7 +7,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -500,16 +502,19 @@ func (vms *VMs) flushAll(cc *ron.Server) error {
 	return makeErrSlice(errs)
 }
 
+// ProcStats samples the processes of the VMs twice, with d between the samples.
+// It does not hold the lock of vms while it samples.
 func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 	vms.mu.Lock()
-	defer vms.mu.Unlock()
+	sampled := slices.Collect(maps.Values(vms.m))
+	vms.mu.Unlock()
 
 	var res []*VMProcStats
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
-	for _, vm := range vms.m {
+	for _, vm := range sampled {
 		wg.Add(1)
 
 		go func(vm VM) {
@@ -535,9 +540,14 @@ func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 				return
 			}
 
-			// Update dynamic fields before querying info
+			// Update dynamic fields before querying info. A launch reads the
+			// networks of the VMs under vms.mu only.
+			vms.mu.Lock()
 			vm.UpdateNetworks()
-			for _, nic := range vm.GetNetworks() {
+			nics := vm.GetNetworks()
+			vms.mu.Unlock()
+
+			for _, nic := range nics {
 				p.RxRate += nic.RxRate
 				p.TxRate += nic.TxRate
 			}
