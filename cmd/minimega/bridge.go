@@ -331,17 +331,14 @@ func formatHostTaps(taps []bridge.Tap) string {
 
 	var o bytes.Buffer
 
-	w := new(tabwriter.Writer)
-	w.Init(&o, 5, 0, 1, ' ', 0)
-
-	fmt.Fprintf(w, "Bridge\tTap\tVLAN\tNamespace\n")
+	// no tabwriter: it writes a form feed of an alias as the end of the line
+	fmt.Fprintf(&o, "Bridge Tap VLAN Namespace\n")
 
 	for _, t := range taps {
 		alias := strings.TrimSuffix(vlans.PrintVLAN("", t.VLAN), fmt.Sprintf(" (%d)", t.VLAN))
-		fmt.Fprintf(w, "%v\t%v\t%v\t%v\n", t.Bridge, t.Name, quoteArg(alias), t.Namespace)
+		fmt.Fprintf(&o, "%v %v %v %v\n", t.Bridge, t.Name, quoteArg(alias), t.Namespace)
 	}
 
-	w.Flush()
 	return o.String()
 }
 

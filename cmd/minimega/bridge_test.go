@@ -109,6 +109,36 @@ func TestHostTapRecoveryAliasWithSpaces(t *testing.T) {
 	}
 }
 
+// A form feed in an alias added a line to the taps file, which a recovery read
+// as a host tap.
+func TestHostTapRecoveryAliasWithFormFeed(t *testing.T) {
+	original := vlans.Default
+	defer func() { vlans.Default = original }()
+
+	for _, tc := range []struct{ name, alias, want string }{
+		{"form feed", "ns//a 5\fmega_bridge evil_tap other//lan otherns # ", "\"ns//a 5\fmega_bridge evil_tap other//lan otherns # \""},
+		{"vertical tab", "ns//a\vb", "\"ns//a\vb\""},
+		{"normal alias", "ns//lan", "ns//lan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vlans.Default = vlans.NewVLANs()
+			if err := vlans.AddAlias("", tc.alias, 101); err != nil {
+				t.Fatal(err)
+			}
+
+			info := formatHostTaps([]bridge.Tap{{Bridge: "mega_bridge", Name: "mega_tap1", VLAN: 101, Namespace: "owner"}})
+			if want := "Bridge Tap VLAN Namespace\nmega_bridge mega_tap1 " + tc.want + " owner\n"; info != want {
+				t.Fatalf("got %q, want %q", info, want)
+			}
+
+			got, err := parseHostTap(strings.Split(info, "\n")[1])
+			if want := (hostTapRecord{"mega_bridge", "mega_tap1", tc.alias, "owner"}); err != nil || got != want {
+				t.Errorf("got %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
+
 // TestMirrorDeleteAllContinues checks that deleting all the mirrors of a
 // namespace tries each mirror after an error.
 func TestMirrorDeleteAllContinues(t *testing.T) {
