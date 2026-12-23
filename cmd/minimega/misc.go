@@ -153,17 +153,33 @@ func fieldsQuoteEscape(c string, input string) []string {
 	return ret
 }
 
-// splitArgs splits a line of arguments that quoteArg wrote. A line with no
-// argument that starts with a quote splits only at white space, because an older
-// version wrote arguments such as it's with no quotes.
+// splitArgs splits a line of arguments that quoteArg wrote. It takes the quotes
+// off an argument only when quoteArg writes them, because an older version wrote
+// arguments such as "a" and it's as they are.
 func splitArgs(line string) []string {
-	if strings.Contains(line, ` "`) {
-		if c, err := minicli.Compile("echo " + line); err == nil {
-			return c.ListArgs["args"]
+	var res []string
+
+	for line = strings.TrimSpace(line); line != ""; line = strings.TrimSpace(line) {
+		n := strings.IndexFunc(line, unicode.IsSpace)
+		if n < 0 {
+			n = len(line)
 		}
+		arg := line[:n]
+
+		if line[0] == '"' {
+			q, _ := strconv.QuotedPrefix(line)
+			v, err := strconv.Unquote(q)
+			rest := line[len(q):]
+			if err == nil && quoteArg(v) != v && (rest == "" || strings.IndexFunc(rest, unicode.IsSpace) == 0) {
+				arg, n = v, len(q)
+			}
+		}
+
+		res = append(res, arg)
+		line = line[n:]
 	}
 
-	return strings.Fields(line)
+	return res
 }
 
 func trimQuote(c string, input string) string {

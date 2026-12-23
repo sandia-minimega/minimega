@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -149,34 +150,35 @@ func vmcTRead(t testing.TB, b []byte) VMConfig {
 	return c
 }
 
-// Bug: a line with no value, which WriteConfig writes for an empty value, ended minimega.
+// Bug: a line with no value, which an older version wrote for an empty value, ended minimega.
 func TestReadConfigEmptyValue(t *testing.T) {
 	for _, tc := range []struct {
-		cmd string
-		get func(c *VMConfig) string
+		cmd, want string
+		get       func(c *VMConfig) string
 	}{
-		{`vm config vga ""`, func(c *VMConfig) string { return c.Vga }},
-		{`vm config uuid " "`, func(c *VMConfig) string { return c.UUID }},
-		{`vm config colocate " "`, func(c *VMConfig) string { return c.Colocate }},
-		{`vm config hostname " "`, func(c *VMConfig) string { return c.Hostname }},
-		{`vm config android-avd " "`, func(c *VMConfig) string { return c.AVDName }},
+		{`vm config vga ""`, "", func(c *VMConfig) string { return c.Vga }},
+		{`vm config uuid " "`, " ", func(c *VMConfig) string { return c.UUID }},
+		{`vm config colocate " "`, " ", func(c *VMConfig) string { return c.Colocate }},
+		{`vm config hostname " "`, " ", func(c *VMConfig) string { return c.Hostname }},
+		{`vm config android-avd " "`, " ", func(c *VMConfig) string { return c.AVDName }},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			ns := vmcTNamespace(t)
 			runCmdOK(t, ns, tc.cmd)
 
 			got := vmcTRead(t, vmcTWrite(t, ns.vmConfig))
-			if v := tc.get(&got); v != "" {
-				t.Errorf("read back %q, want an empty value", v)
+			if v := tc.get(&got); v != tc.want {
+				t.Errorf("read back %q, want %q", v, tc.want)
 			}
 		})
 	}
 
-	for _, line := range []string{"vm config", "vm configfoo"} {
+	for line, vga := range map[string]string{"vm config": "std", "vm configfoo": "std", "vm config vga ": ""} {
 		t.Run(line, func(t *testing.T) {
 			got := vmcTRead(t, []byte(line+"\nvm config memory 7\n"))
 
 			want := NewVMConfig()
+			want.Vga = vga
 			want.Memory = 7
 			if d := cmp.Diff(want, got, vmcTConfigOpts); d != "" {
 				t.Errorf("config (-want +got):\n%s", d)
@@ -345,6 +347,12 @@ func TestVMConfigMapFields(t *testing.T) {
 				}
 			}
 
+			if tc.field == "volume" {
+				if got := show(` /k1 ""`); got != "/v3" {
+					t.Errorf("an empty path shows %q, want /v3", got)
+				}
+			}
+
 			lines := strings.Split(strings.TrimSpace(show("")), "\n")
 			slices.Sort(lines)
 			if want := []string{"/k1 -> /v3", "/k2 -> " + tc.relative}; !slices.Equal(lines, want) {
@@ -370,6 +378,8 @@ func TestVMConfigMapFields(t *testing.T) {
 		{"clear vm config tag all", nil},
 		{"clear vm config tag a", nil},
 		{"vm config tags c 3", map[string]string{"c": "3"}},
+		{`vm config tags e ""`, map[string]string{"c": "3", "e": ""}},
+		{"vm config tags c", map[string]string{"c": "3", "e": ""}},
 	} {
 		runCmdOK(t, ns, tc.cmd)
 		if d := cmp.Diff(tc.want, ns.vmConfig.Tags, cmpopts.EquateEmpty()); d != "" {
@@ -385,7 +395,7 @@ func TestQemuOverrideEmptyValue(t *testing.T) {
 		want qemuOverride // after the read
 	}{
 		{`-nodefaults ""`, qemuOverride{"-nodefaults", ""}},
-		{`-nodefaults " "`, qemuOverride{"-nodefaults", ""}},
+		{`-nodefaults " "`, qemuOverride{"-nodefaults", " "}},
 		{`"" x`, qemuOverride{"", "x"}},
 		{`"" ""`, qemuOverride{"", ""}},
 		{`'""' x`, qemuOverride{`""`, "x"}},
@@ -415,8 +425,8 @@ func TestQemuOverrideEmptyValue(t *testing.T) {
 	}
 }
 
-// A config with no space in its words reads back as it was. A list element, a
-// tag, a volume, and a VLAN alias can have a space.
+// A config reads back as it was, and each written line is a command. The values
+// have any text, but a disk path has no text that ParseDiskConfig changes.
 func TestVMConfigRoundTrip(t *testing.T) {
 	vmcTNamespace(t)
 	cliTMesh(t)
@@ -426,10 +436,16 @@ func TestVMConfigRoundTrip(t *testing.T) {
 	alias := rapid.OneOf(rapid.SampledFrom([]string{"lan", "my lan", "a  b", `say "hi"`, "it's", "#1", `a\ b`}), rapid.String()).
 		// a comma ends the alias, // starts a namespace, and a number is a VLAN
 		Filter(func(s string) bool { return s != "" && !strings.ContainsAny(s, ",/+-0123456789") })
-	word := rapid.StringMatching(`[a-zA-Z0-9_./:=,-]{1,12}`)
-	path := rapid.StringMatching(`/[a-z0-9]{1,8}`)
-	text := rapid.String()
-	list := rapid.SliceOfN(rapid.StringMatching(`[a-z0-9=]{1,5}( [a-z0-9=]{1,5}){0,2}`), 0, 4)
+	text := rapid.OneOf(rapid.SampledFrom([]string{"", " ", "a b", "a\tb", "a\nb", "a\r", `a"b`, `a\nb`, "a\u00a0b", "it's", "#1"}), rapid.String())
+	disk := rapid.Map(text, func(s string) string {
+		return "/" + strings.Map(func(r rune) rune {
+			if strings.ContainsRune(",$:", r) {
+				return -1
+			}
+			return r
+		}, s)
+	})
+	list := rapid.SliceOfN(text, 0, 4)
 	num := rapid.Uint64()
 	rapid.Check(t, func(rt *rapid.T) {
 		c := NewVMConfig()
@@ -439,27 +455,27 @@ func TestVMConfigRoundTrip(t *testing.T) {
 				*p = g.Draw(rt, l)
 			}
 		}
-		s(word, "uuid", &c.UUID)
-		s(word, "schedule", &c.Schedule)
-		s(word, "colocate", &c.Colocate)
-		s(path, "kernel", &c.KernelPath)
-		s(path, "initrd", &c.InitrdPath)
-		s(path, "cdrom", &c.CdromPath)
-		s(path, "state", &c.MigratePath)
-		s(word, "cpu", &c.CPU)
-		s(word, "machine", &c.Machine)
-		s(word, "driver", &c.BaremetalNetworkDriver)
-		s(word, "virtio", &c.VirtioPorts)
-		s(rapid.SampledFrom([]string{"", "cirrus", "std"}), "vga", &c.Vga)
-		s(path, "tpm", &c.TpmSocketPath)
-		s(path, "fs", &c.FilesystemPath)
-		s(word, "hostname", &c.Hostname)
-		s(path, "preinit", &c.Preinit)
-		s(path, "sdk", &c.SDKPath)
-		s(word, "emu", &c.EmulatorPath)
-		s(word, "adb", &c.ADBPath)
-		s(word, "avd", &c.AVDName)
-		s(path, "avddir", &c.AVDDir)
+		s(text, "uuid", &c.UUID)
+		s(text, "schedule", &c.Schedule)
+		s(text, "colocate", &c.Colocate)
+		s(text, "kernel", &c.KernelPath)
+		s(text, "initrd", &c.InitrdPath)
+		s(text, "cdrom", &c.CdromPath)
+		s(text, "state", &c.MigratePath)
+		s(text, "cpu", &c.CPU)
+		s(text, "machine", &c.Machine)
+		s(text, "driver", &c.BaremetalNetworkDriver)
+		s(text, "virtio", &c.VirtioPorts)
+		s(text, "vga", &c.Vga)
+		s(text, "tpm", &c.TpmSocketPath)
+		s(text, "fs", &c.FilesystemPath)
+		s(text, "hostname", &c.Hostname)
+		s(text, "preinit", &c.Preinit)
+		s(text, "sdk", &c.SDKPath)
+		s(text, "emu", &c.EmulatorPath)
+		s(text, "adb", &c.ADBPath)
+		s(text, "avd", &c.AVDName)
+		s(text, "avddir", &c.AVDDir)
 		for i, p := range []*uint64{&c.VCPUs, &c.Memory, &c.Sockets, &c.Cores, &c.Threads, &c.SerialPorts, &c.Fifos, &c.ConsoleBasePort, &c.GRPCBasePort} {
 			*p = num.Draw(rt, fmt.Sprint("n", i))
 		}
@@ -473,7 +489,7 @@ func TestVMConfigRoundTrip(t *testing.T) {
 		}
 		c.Tags = rapid.MapOfN(text, text, 0, 4).Draw(rt, "tags")
 		c.VolumePaths = rapid.MapOfN(text, text, 0, 4).Draw(rt, "volumes")
-		for i, p := range rapid.SliceOfNDistinct(path, 0, 3, rapid.ID).Draw(rt, "disks") {
+		for i, p := range rapid.SliceOfNDistinct(disk, 0, 3, rapid.ID).Draw(rt, "disks") {
 			c.Disks = append(c.Disks, DiskConfig{Path: p, Interface: []string{"", "virtio", "ahci"}[i], Cache: []string{"", "none", ""}[i]})
 		}
 		names := rapid.SliceOfNDistinct(alias, 2, 2, rapid.ID).Draw(rt, "aliases")
@@ -488,7 +504,7 @@ func TestVMConfigRoundTrip(t *testing.T) {
 		}
 		c.QemuOverride = QemuOverrides{}
 		for i := range rapid.IntRange(0, 2).Draw(rt, "ov") {
-			c.QemuOverride = append(c.QemuOverride, qemuOverride{Match: word.Draw(rt, fmt.Sprint("m", i)), Repl: word.Draw(rt, fmt.Sprint("r", i))})
+			c.QemuOverride = append(c.QemuOverride, qemuOverride{Match: text.Draw(rt, fmt.Sprint("m", i)), Repl: text.Draw(rt, fmt.Sprint("r", i))})
 		}
 
 		vlans.Default = vlans.NewVLANs()
@@ -506,12 +522,17 @@ func TestVMConfigRoundTrip(t *testing.T) {
 
 		// "ns save" writes the same line, which minimega runs as a command
 		for _, line := range strings.Split(string(written), "\n") {
+			if line == "" {
+				continue
+			}
+			cmd, err := minicli.Compile(line)
+			if err != nil {
+				rt.Fatalf("%q does not compile: %v", line, err)
+			}
 			if !strings.HasPrefix(line, "vm config networks") {
 				continue
 			}
-			if cmd, err := minicli.Compile(line); err != nil {
-				rt.Fatalf("%q does not compile: %v", line, err)
-			} else if d := cmp.Diff(specs, cmd.ListArgs["netspec"]); d != "" {
+			if d := cmp.Diff(specs, cmd.ListArgs["netspec"]); d != "" {
 				rt.Fatalf("netspecs of %q (-want +got):\n%s", line, d)
 			}
 		}
@@ -532,8 +553,9 @@ func FuzzReadVMConfig(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, s string) {
 		// networks allocates VLANs and can start QEMU, disks can download a
-		// URL, and a written bond has no name that starts with mega_bond
-		if strings.Contains(s, "networks") || strings.Contains(s, "disks") || strings.Contains(s, "mega_bond") {
+		// URL, and a written bond has no name that starts with mega_bond. A write
+		// changes text that is not valid UTF-8.
+		if strings.Contains(s, "networks") || strings.Contains(s, "disks") || strings.Contains(s, "mega_bond") || !utf8.ValidString(s) {
 			t.Skip()
 		}
 
@@ -542,14 +564,8 @@ func FuzzReadVMConfig(f *testing.F) {
 			return
 		}
 
-		// a list element with a quote does not read back
-		lists := cmp.Options{
-			cmpopts.IgnoreFields(KVMConfig{}, "Append", "QemuAppend"),
-			cmpopts.IgnoreFields(ContainerConfig{}, "Init"),
-			cmpopts.IgnoreFields(AndroidConfig{}, "ExtraArgs"),
-		}
 		written := vmcTWrite(t, c)
-		if d := cmp.Diff(c, vmcTRead(t, written), vmcTConfigOpts, vmcTIgnoreRaw, lists); d != "" {
+		if d := cmp.Diff(c, vmcTRead(t, written), vmcTConfigOpts, vmcTIgnoreRaw); d != "" {
 			t.Fatalf("read back (-want +got):\n%s\nwritten:\n%s", d, written)
 		}
 	})

@@ -316,7 +316,7 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 			}
 
 			var ideCount int
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
 				disk, err := ParseDiskConfig(spec, false)
@@ -356,13 +356,12 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				continue
 			}
 
-			config := strings.Fields(line)[3:]
+			config := splitArgs(line)[3:]
 			if len(config) < 2 {
 				return fmt.Errorf("malformed qemu-override line: %q", line)
 			}
-			match, repl := unquoteOverride(config[0]), unquoteOverride(config[1])
 
-			vm.QemuOverride = append(vm.QemuOverride, qemuOverride{Match: match, Repl: repl})
+			vm.QemuOverride = append(vm.QemuOverride, qemuOverride{Match: config[0], Repl: config[1]})
 		}
 
 		if err := scanner.Err(); err != nil {
@@ -1792,34 +1791,9 @@ func (vm VMConfig) applyQemuOverrides(args []string) []string {
 	return fieldsQuoteEscape("\"", ret)
 }
 
-// quoteOverride returns the written form of a match or a replacement: "" for one
-// with no text, and an escaped form for one that is "" itself.
-func quoteOverride(s string) string {
-	if s == `""` {
-		return `"\"\""`
-	}
-	if strings.TrimSpace(s) == "" {
-		return `""`
-	}
-
-	return s
-}
-
-// unquoteOverride reads a word that quoteOverride wrote.
-func unquoteOverride(s string) string {
-	switch s {
-	case `""`:
-		return ""
-	case `"\"\""`:
-		return `""`
-	}
-
-	return s
-}
-
 func (c QemuOverrides) WriteConfig(w io.Writer) error {
 	for _, o := range c {
-		if _, err := fmt.Fprintf(w, "vm config qemu-override %v %v\n", quoteOverride(o.Match), quoteOverride(o.Repl)); err != nil {
+		if _, err := fmt.Fprintf(w, "vm config qemu-override %v %v\n", quoteArg(o.Match), quoteArg(o.Repl)); err != nil {
 			return err
 		}
 	}

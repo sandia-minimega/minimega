@@ -360,7 +360,7 @@ func (b BondConfigs) String() string {
 
 func (b BondConfigs) WriteConfig(w io.Writer) error {
 	if len(b) > 0 {
-		_, err := fmt.Fprintf(w, "vm config bonds %v\n", b)
+		_, err := fmt.Fprintf(w, "vm config bonds %v\n", quoteArgs(b))
 		return err
 	}
 

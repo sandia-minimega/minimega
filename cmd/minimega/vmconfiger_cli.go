@@ -453,7 +453,8 @@ Default: empty map
 				return nil
 			}
 
-			if c.StringArgs["value"] == "" {
+			value, ok := c.StringArgs["value"]
+			if !ok || value == "" {
 				if ns.vmConfig.VolumePaths != nil {
 					r.Response = ns.vmConfig.VolumePaths[c.StringArgs["key"]]
 				}
@@ -464,9 +465,7 @@ Default: empty map
 				ns.vmConfig.VolumePaths = make(map[string]string)
 			}
 
-			v := checkPath(c.StringArgs["value"])
-
-			ns.vmConfig.VolumePaths[c.StringArgs["key"]] = v
+			ns.vmConfig.VolumePaths[c.StringArgs["key"]] = checkPath(value)
 
 			return nil
 		}),
@@ -1229,7 +1228,7 @@ Default: true
 	{
 		HelpShort: "configures tags",
 		HelpLong: `Set tags in the same manner as "vm tag". These tags will apply to all
-newly launched VMs.
+newly launched VMs. To set an empty value, use "".
 
 Default: empty map
 `,
@@ -1250,7 +1249,8 @@ Default: empty map
 				return nil
 			}
 
-			if c.StringArgs["value"] == "" {
+			value, ok := c.StringArgs["value"]
+			if !ok {
 				if ns.vmConfig.Tags != nil {
 					r.Response = ns.vmConfig.Tags[c.StringArgs["key"]]
 				}
@@ -1261,7 +1261,7 @@ Default: empty map
 				ns.vmConfig.Tags = make(map[string]string)
 			}
 
-			ns.vmConfig.Tags[c.StringArgs["key"]] = c.StringArgs["value"]
+			ns.vmConfig.Tags[c.StringArgs["key"]] = value
 
 			return nil
 		}),
@@ -1407,19 +1407,19 @@ func (v *AndroidConfig) Clear(mask string) {
 
 func (v *AndroidConfig) WriteConfig(w io.Writer) error {
 	if v.SDKPath != "" {
-		fmt.Fprintf(w, "vm config android-sdk %v\n", v.SDKPath)
+		fmt.Fprintf(w, "vm config android-sdk %v\n", quoteArg(v.SDKPath))
 	}
 	if v.EmulatorPath != "" {
-		fmt.Fprintf(w, "vm config android-emulator %v\n", v.EmulatorPath)
+		fmt.Fprintf(w, "vm config android-emulator %v\n", quoteArg(v.EmulatorPath))
 	}
 	if v.ADBPath != "" {
-		fmt.Fprintf(w, "vm config android-adb %v\n", v.ADBPath)
+		fmt.Fprintf(w, "vm config android-adb %v\n", quoteArg(v.ADBPath))
 	}
 	if v.AVDName != "" {
-		fmt.Fprintf(w, "vm config android-avd %v\n", v.AVDName)
+		fmt.Fprintf(w, "vm config android-avd %v\n", quoteArg(v.AVDName))
 	}
 	if v.AVDDir != "" {
-		fmt.Fprintf(w, "vm config android-avd-dir %v\n", v.AVDDir)
+		fmt.Fprintf(w, "vm config android-avd-dir %v\n", quoteArg(v.AVDDir))
 	}
 	if v.NoWindow != true {
 		fmt.Fprintf(w, "vm config android-no-window %t\n", v.NoWindow)
@@ -1428,7 +1428,11 @@ func (v *AndroidConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config android-console-base-port %v\n", v.ConsoleBasePort)
 	}
 	if len(v.ExtraArgs) > 0 {
-		fmt.Fprintf(w, "vm config android-extra-args %v\n", quoteJoin(v.ExtraArgs, " "))
+		fmt.Fprint(w, "vm config android-extra-args")
+		for _, s := range v.ExtraArgs {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if v.WritableSystem != false {
 		fmt.Fprintf(w, "vm config android-writable-system %t\n", v.WritableSystem)
@@ -1450,12 +1454,12 @@ func (v *AndroidConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) e
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
 		if len(config) == 0 {
 			continue
 		}
 		if len(config) == 1 {
-			config = append(config, "") // WriteConfig writes an empty value as nothing
+			config = append(config, "") // an older version wrote an empty value as nothing
 		}
 		field := config[0]
 
@@ -1475,7 +1479,7 @@ func (v *AndroidConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) e
 		case "android-console-base-port":
 			v.ConsoleBasePort, _ = strconv.ParseUint(config[1], 10, 64)
 		case "android-extra-args":
-			v.ExtraArgs = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.ExtraArgs = config[1:]
 		case "android-writable-system":
 			v.WritableSystem, _ = strconv.ParseBool(config[1])
 		case "android-grpc-base-port":
@@ -1566,7 +1570,7 @@ func (v *BaseConfig) Clear(mask string) {
 
 func (v *BaseConfig) WriteConfig(w io.Writer) error {
 	if v.UUID != "" {
-		fmt.Fprintf(w, "vm config uuid %v\n", v.UUID)
+		fmt.Fprintf(w, "vm config uuid %v\n", quoteArg(v.UUID))
 	}
 	if v.VCPUs != 1 {
 		fmt.Fprintf(w, "vm config vcpus %v\n", v.VCPUs)
@@ -1578,10 +1582,10 @@ func (v *BaseConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config snapshot %t\n", v.Snapshot)
 	}
 	if v.Schedule != "" {
-		fmt.Fprintf(w, "vm config schedule %v\n", v.Schedule)
+		fmt.Fprintf(w, "vm config schedule %v\n", quoteArg(v.Schedule))
 	}
 	if v.Colocate != "" {
-		fmt.Fprintf(w, "vm config colocate %v\n", v.Colocate)
+		fmt.Fprintf(w, "vm config colocate %v\n", quoteArg(v.Colocate))
 	}
 	if v.Coschedule != -1 {
 		fmt.Fprintf(w, "vm config coschedule %v\n", v.Coschedule)
@@ -1596,7 +1600,7 @@ func (v *BaseConfig) WriteConfig(w io.Writer) error {
 		return err
 	}
 	for k, v := range v.Tags {
-		fmt.Fprintf(w, "vm config tags %q %q\n", k, v)
+		fmt.Fprintf(w, "vm config tags %v %v\n", forceQuoteArg(k), forceQuoteArg(v))
 	}
 
 	return nil
@@ -1612,12 +1616,12 @@ func (v *BaseConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) erro
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
 		if len(config) == 0 {
 			continue
 		}
 		if len(config) == 1 {
-			config = append(config, "") // WriteConfig writes an empty value as nothing
+			config = append(config, "") // an older version wrote an empty value as nothing
 		}
 		field := config[0]
 
@@ -1708,22 +1712,26 @@ func (v *ContainerConfig) Clear(mask string) {
 
 func (v *ContainerConfig) WriteConfig(w io.Writer) error {
 	if v.FilesystemPath != "" {
-		fmt.Fprintf(w, "vm config filesystem %v\n", v.FilesystemPath)
+		fmt.Fprintf(w, "vm config filesystem %v\n", quoteArg(v.FilesystemPath))
 	}
 	if v.Hostname != "" {
-		fmt.Fprintf(w, "vm config hostname %v\n", v.Hostname)
+		fmt.Fprintf(w, "vm config hostname %v\n", quoteArg(v.Hostname))
 	}
 	if len(v.Init) > 0 {
-		fmt.Fprintf(w, "vm config init %v\n", quoteJoin(v.Init, " "))
+		fmt.Fprint(w, "vm config init")
+		for _, s := range v.Init {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if v.Preinit != "" {
-		fmt.Fprintf(w, "vm config preinit %v\n", v.Preinit)
+		fmt.Fprintf(w, "vm config preinit %v\n", quoteArg(v.Preinit))
 	}
 	if v.Fifos != 0 {
 		fmt.Fprintf(w, "vm config fifos %v\n", v.Fifos)
 	}
 	for k, v := range v.VolumePaths {
-		fmt.Fprintf(w, "vm config volume %q %q\n", k, v)
+		fmt.Fprintf(w, "vm config volume %v %v\n", forceQuoteArg(k), forceQuoteArg(v))
 	}
 
 	return nil
@@ -1739,12 +1747,12 @@ func (v *ContainerConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig)
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
 		if len(config) == 0 {
 			continue
 		}
 		if len(config) == 1 {
-			config = append(config, "") // WriteConfig writes an empty value as nothing
+			config = append(config, "") // an older version wrote an empty value as nothing
 		}
 		field := config[0]
 
@@ -1754,7 +1762,7 @@ func (v *ContainerConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig)
 		case "hostname":
 			v.Hostname = config[1]
 		case "init":
-			v.Init = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.Init = config[1:]
 		case "preinit":
 			v.Preinit = config[1]
 		case "fifos":
@@ -1917,22 +1925,22 @@ func (v *KVMConfig) Clear(mask string) {
 
 func (v *KVMConfig) WriteConfig(w io.Writer) error {
 	if v.QemuPath != "kvm" {
-		fmt.Fprintf(w, "vm config qemu %v\n", v.QemuPath)
+		fmt.Fprintf(w, "vm config qemu %v\n", quoteArg(v.QemuPath))
 	}
 	if v.KernelPath != "" {
-		fmt.Fprintf(w, "vm config kernel %v\n", v.KernelPath)
+		fmt.Fprintf(w, "vm config kernel %v\n", quoteArg(v.KernelPath))
 	}
 	if v.InitrdPath != "" {
-		fmt.Fprintf(w, "vm config initrd %v\n", v.InitrdPath)
+		fmt.Fprintf(w, "vm config initrd %v\n", quoteArg(v.InitrdPath))
 	}
 	if v.CdromPath != "" {
-		fmt.Fprintf(w, "vm config cdrom %v\n", v.CdromPath)
+		fmt.Fprintf(w, "vm config cdrom %v\n", quoteArg(v.CdromPath))
 	}
 	if v.MigratePath != "" {
-		fmt.Fprintf(w, "vm config state %v\n", v.MigratePath)
+		fmt.Fprintf(w, "vm config state %v\n", quoteArg(v.MigratePath))
 	}
 	if v.CPU != "host" {
-		fmt.Fprintf(w, "vm config cpu %v\n", v.CPU)
+		fmt.Fprintf(w, "vm config cpu %v\n", quoteArg(v.CPU))
 	}
 	if v.Sockets != 0 {
 		fmt.Fprintf(w, "vm config sockets %v\n", v.Sockets)
@@ -1944,25 +1952,29 @@ func (v *KVMConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config threads %v\n", v.Threads)
 	}
 	if v.Machine != "" {
-		fmt.Fprintf(w, "vm config machine %v\n", v.Machine)
+		fmt.Fprintf(w, "vm config machine %v\n", quoteArg(v.Machine))
 	}
 	if v.Baremetal != false {
 		fmt.Fprintf(w, "vm config baremetal %t\n", v.Baremetal)
 	}
 	if v.BaremetalNetworkDriver != "" {
-		fmt.Fprintf(w, "vm config baremetal-network-driver %v\n", v.BaremetalNetworkDriver)
+		fmt.Fprintf(w, "vm config baremetal-network-driver %v\n", quoteArg(v.BaremetalNetworkDriver))
 	}
 	if v.SerialPorts != 0 {
 		fmt.Fprintf(w, "vm config serial-ports %v\n", v.SerialPorts)
 	}
 	if v.VirtioPorts != "" {
-		fmt.Fprintf(w, "vm config virtio-ports %v\n", v.VirtioPorts)
+		fmt.Fprintf(w, "vm config virtio-ports %v\n", quoteArg(v.VirtioPorts))
 	}
 	if v.Vga != "std" {
-		fmt.Fprintf(w, "vm config vga %v\n", v.Vga)
+		fmt.Fprintf(w, "vm config vga %v\n", quoteArg(v.Vga))
 	}
 	if len(v.Append) > 0 {
-		fmt.Fprintf(w, "vm config append %v\n", quoteJoin(v.Append, " "))
+		fmt.Fprint(w, "vm config append")
+		for _, s := range v.Append {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if err := v.Disks.WriteConfig(w); err != nil {
 		return err
@@ -1971,13 +1983,17 @@ func (v *KVMConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config usb-use-xhci %t\n", v.UsbUseXHCI)
 	}
 	if v.TpmSocketPath != "" {
-		fmt.Fprintf(w, "vm config tpm-socket %v\n", v.TpmSocketPath)
+		fmt.Fprintf(w, "vm config tpm-socket %v\n", quoteArg(v.TpmSocketPath))
 	}
 	if v.BidirectionalCopyPaste != false {
 		fmt.Fprintf(w, "vm config bidirectional-copy-paste %t\n", v.BidirectionalCopyPaste)
 	}
 	if len(v.QemuAppend) > 0 {
-		fmt.Fprintf(w, "vm config qemu-append %v\n", quoteJoin(v.QemuAppend, " "))
+		fmt.Fprint(w, "vm config qemu-append")
+		for _, s := range v.QemuAppend {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if err := v.QemuOverride.WriteConfig(w); err != nil {
 		return err
@@ -1996,12 +2012,12 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
 		if len(config) == 0 {
 			continue
 		}
 		if len(config) == 1 {
-			config = append(config, "") // WriteConfig writes an empty value as nothing
+			config = append(config, "") // an older version wrote an empty value as nothing
 		}
 		field := config[0]
 
@@ -2037,7 +2053,7 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 		case "vga":
 			v.Vga = config[1]
 		case "append":
-			v.Append = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.Append = config[1:]
 		case "disks":
 			if err := v.ReadFieldConfig(strings.NewReader(line), "disks", ns, vmConfig); err != nil {
 				return err
@@ -2049,7 +2065,7 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 		case "bidirectional-copy-paste":
 			v.BidirectionalCopyPaste, _ = strconv.ParseBool(config[1])
 		case "qemu-append":
-			v.QemuAppend = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.QemuAppend = config[1:]
 		case "qemu-override":
 			if err := v.ReadFieldConfig(strings.NewReader(line), "qemu-override", ns, vmConfig); err != nil {
 				return err

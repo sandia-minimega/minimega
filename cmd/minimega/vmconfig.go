@@ -101,7 +101,7 @@ type BaseConfig struct {
 	Bonds BondConfigs
 
 	// Set tags in the same manner as "vm tag". These tags will apply to all
-	// newly launched VMs.
+	// newly launched VMs. To set an empty value, use "".
 	//
 	// Default: empty map
 	Tags map[string]string
@@ -348,7 +348,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for i, spec := range specs {
 				bond, err := ParseBondConfig(spec)
@@ -448,7 +448,7 @@ func parseMapConfig(line string) (key, value string) {
 		}
 	}
 
-	// WriteConfig uses %q, so only a double-quoted key is the new format;
+	// WriteConfig always quotes, so only a double-quoted key is the new format;
 	// a legacy key can start with ' or ` and must stay literal
 	rest = strings.TrimSpace(rest)
 	if q, err := strconv.QuotedPrefix(rest); err == nil && rest[0] == '"' && (len(q) == len(rest) || unicode.IsSpace(rune(rest[len(q)]))) {

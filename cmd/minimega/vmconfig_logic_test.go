@@ -780,6 +780,112 @@ func TestVMConfigReadBondWarnings(t *testing.T) {
 	}
 }
 
+// A file that an older version wrote has no quotes around a value with a space,
+// and it has the quotes of a value as they are.
+func TestSavedFormOldVersion(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		set  func(c *VMConfig)
+	}{
+		{"hostname a b", func(c *VMConfig) { c.Hostname = "a" }},
+		{`hostname "x"`, func(c *VMConfig) { c.Hostname = `"x"` }},
+		{`hostname "a`, func(c *VMConfig) { c.Hostname = `"a` }},
+		{"vga ", func(c *VMConfig) { c.Vga = "" }},
+		{`append color=#fff "x y"`, func(c *VMConfig) { c.Append = []string{"color=#fff", "x y"} }},
+		{`append C:\new it's a"b "x y"`, func(c *VMConfig) { c.Append = []string{`C:\new`, "it's", `a"b`, "x y"} }},
+		{`append "a\u00a0b"`, func(c *VMConfig) { c.Append = []string{"a\u00a0b"} }},
+		{`append "a b"c`, func(c *VMConfig) { c.Append = []string{`"a`, `b"c`} }},
+		{"append `a b`", func(c *VMConfig) { c.Append = []string{"`a", "b`"} }},
+		{"append ", func(c *VMConfig) { c.Append = []string{""} }},
+		{"qemu-override a b c", func(c *VMConfig) { c.QemuOverride = QemuOverrides{{"a", "b"}} }},
+		{`qemu-override "" "\"\""`, func(c *VMConfig) { c.QemuOverride = QemuOverrides{{"", `""`}} }},
+		{"disks /a b", func(c *VMConfig) { c.Disks = DiskConfigs{{Path: "/a"}, {Path: filepath.Join(*f_iomBase, "b")}} }},
+		{"bonds 0,1,active-backup 2,3,balance-slb,off,up", func(c *VMConfig) {
+			c.Bonds = BondConfigs{
+				{Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}, VLAN: -1, Raw: "0,1,active-backup"},
+				{Mode: "balance-slb", LACP: "off", Fallback: true, Interfaces: []int{2, 3}, VLAN: -1, Name: "up", Raw: "2,3,balance-slb,off,up"},
+			}
+		}},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			vmcTNamespace(t)
+
+			want := NewVMConfig()
+			tc.set(&want)
+			if d := cmp.Diff(want, vmcTRead(t, []byte("vm config "+tc.line+"\n")), vmcTConfigOpts); d != "" {
+				t.Errorf("config (-want +got):\n%s", d)
+			}
+		})
+	}
+}
+
+// Bug: a saved value with a space, a quote, or a newline did not come back, or
+// its line was not the same command.
+func TestSavedFormExact(t *testing.T) {
+	cliTMesh(t)
+
+	for _, s := range []string{
+		"/a b", "/a\tb", "/a\nvm kill all", "/a\r", `/a"b`, `/a\nb`, "/a\u00a0b", "/a'b", "/a#b", `"/x"`, "", " ",
+	} {
+		t.Run(fmt.Sprintf("%q", s), func(t *testing.T) {
+			ns := vmcTNamespace(t)
+
+			want := NewVMConfig()
+			want.QemuPath = "no-such-qemu"
+			want.KernelPath, want.Vga, want.Hostname = s, s, s
+			want.Append, want.Init = []string{s, "x", s}, []string{s}
+			want.Tags = map[string]string{"k" + s: s}
+			want.VolumePaths = map[string]string{"/k" + s: "/v" + s}
+			want.QemuOverride = QemuOverrides{{Match: s, Repl: s}}
+			if filepath.IsAbs(s) {
+				want.Disks = DiskConfigs{{Path: s, Interface: "virtio"}, {Path: "/z"}}
+			}
+			want.Networks = NetConfigs{
+				{Alias: "100", VLAN: 100, Bridge: "br", Driver: DefaultKVMDriver},
+				{Alias: "100", VLAN: 100, Bridge: "br", Driver: DefaultKVMDriver},
+			}
+			want.Bonds = BondConfigs{{Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}, Bridge: "br", VLAN: 100, Name: "n" + s}}
+
+			written := vmcTWrite(t, want)
+			if d := cmp.Diff(want, vmcTRead(t, written), vmcTConfigOpts, vmcTIgnoreRaw); d != "" {
+				t.Errorf("read of the file (-want +got):\n%s\nwritten:\n%s", d, written)
+			}
+
+			for _, line := range strings.Split(strings.TrimSuffix(string(written), "\n"), "\n") {
+				// a command makes a relative path absolute
+				if strings.HasPrefix(line, "vm config qemu ") {
+					continue
+				}
+				if strings.HasPrefix(line, "vm config kernel ") && !filepath.IsAbs(s) {
+					ns.vmConfig.KernelPath = s
+					continue
+				}
+				runCmdOK(t, ns, line)
+			}
+			// the launch sets the bridge and the VLAN of a bond
+			for i := range ns.vmConfig.Bonds {
+				ns.vmConfig.Bonds[i].Bridge, ns.vmConfig.Bonds[i].VLAN = "br", 100
+			}
+			if d := cmp.Diff(want, ns.vmConfig, vmcTConfigOpts, vmcTIgnoreRaw); d != "" {
+				t.Errorf("run of the commands (-want +got):\n%s\nwritten:\n%s", d, written)
+			}
+		})
+	}
+}
+
+// The QEMU path has its own test, because a command makes it absolute.
+func TestSavedQemuPath(t *testing.T) {
+	vmcTNamespace(t)
+
+	want := NewVMConfig()
+	want.QemuPath = "/opt/my qemu/kvm"
+
+	written := vmcTWrite(t, want)
+	if got := vmcTRead(t, written).QemuPath; got != want.QemuPath {
+		t.Errorf("read back %q, want %q\nwritten:\n%s", got, want.QemuPath, written)
+	}
+}
+
 func TestParseMapConfig(t *testing.T) {
 	for _, tc := range []struct{ line, key, value string }{
 		{"vm config tags", "", ""},
