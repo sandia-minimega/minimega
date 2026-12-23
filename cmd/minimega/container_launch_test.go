@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -455,4 +456,39 @@ func TestContainerShimErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Bug: a container whose process still ran after an error raced with its next
+// start, which replaces the kill channel.
+func TestContainerStartAfterError(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+
+	vm.lock.Lock()
+	vm.setState(VM_ERROR)
+	vm.lock.Unlock()
+	// the next start fails before it makes a second process
+	if err := os.Remove(vm.path("uuid")); err != nil {
+		t.Fatal(err)
+	}
+	ctrTWrite(t, vm.path("uuid/file"), "")
+	if err := vm.Start(); err == nil || !strings.HasPrefix(err.Error(), "uuid: ") {
+		t.Errorf("start: %v, want an error for the UUID file", err)
+	}
+
+	if err := syscall.Kill(vm.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, "the cleanup of the first launch", func() bool {
+		links, err := os.ReadDir(containerNetnsDir)
+		return err == nil && len(links) == 0
+	})
+	// the cleanup holds the lock of the VM until its end
+	if got := vm.GetState(); got != VM_ERROR {
+		t.Errorf("state %v, want %v", got, VM_ERROR)
+	}
+	ctrTReaped(t, vm)
 }

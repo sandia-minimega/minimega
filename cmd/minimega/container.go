@@ -1067,6 +1067,9 @@ func (vm *ContainerVM) launch() error {
 		errChan <- cmd.Wait()
 	}()
 
+	// a later start replaces vm.kill
+	kill := vm.kill
+
 	go func() {
 		defer vm.cond.Signal()
 
@@ -1085,7 +1088,7 @@ func (vm *ContainerVM) launch() error {
 			if err != nil && vm.State != VM_ERROR {
 				vm.setErrorf("killed container: %v", err)
 			}
-		case <-vm.kill:
+		case <-kill:
 			log.Info("Killing VM %v", vm.ID)
 
 			vm.lock.Lock()
