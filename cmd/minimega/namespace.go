@@ -1203,6 +1203,11 @@ func SetNamespace(name string) error {
 		return nil
 	}
 
+	// "clear namespace" can remove the namespace before it becomes active
+	if _, ok := namespaces[name]; !ok && name != DefaultNamespace {
+		namespaces[name] = NewNamespace(name)
+	}
+
 	namespace = name
 	return nil
 }

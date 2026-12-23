@@ -255,3 +255,20 @@ func TestScheduleHostLeftMesh(t *testing.T) {
 		t.Errorf("error of dump = %q, want %q", got, want)
 	}
 }
+
+// "clear namespace x" between the two steps of "namespace x" made a namespace
+// active that does not exist, and the next command with no tag panicked.
+func TestSetNamespaceMakesMissing(t *testing.T) {
+	nsTNew(t, "x")
+	if err := DestroyNamespace("x"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetNamespace("x"); err != nil {
+		t.Fatal(err)
+	}
+
+	if ns := GetNamespace(); ns == nil || ns.Name != "x" {
+		t.Errorf("active namespace = %v, want x", ns)
+	}
+}
