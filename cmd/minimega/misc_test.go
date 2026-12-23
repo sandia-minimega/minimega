@@ -17,15 +17,11 @@ import (
 
 func TestHasCommand(t *testing.T) {
 	// Make some dummy commands with nested subcommands
-	strs := []string{"foo", "bar", "baz"}
+	strs := []string{"echo", ".record", "namespace"}
+	lines := []string{"ech foo", ".reco false ech foo", `"namespace" bar .reco false ech foo`}
 	cmds := []*minicli.Command{}
-	for i, str := range strs {
-		var sub *minicli.Command
-		if i != 0 {
-			sub = cmds[i-1]
-		}
-
-		cmds = append(cmds, &minicli.Command{Original: str, Subcommand: sub})
+	for _, line := range lines {
+		cmds = append(cmds, minicli.MustCompile(line))
 	}
 
 	for i := range cmds {

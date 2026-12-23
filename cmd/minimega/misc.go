@@ -256,11 +256,12 @@ func ppmToPng(src []byte, max int) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// hasCommand tests whether cmd or any of it's subcommand has the given prefix.
+// hasCommand tests whether the pattern of cmd or of any of its subcommands has
+// the given prefix. The typed text can be a short form, such as "rea f.mm".
 // This is used to ensure that certain commands don't get nested such as `read`
 // and `mesh send`.
 func hasCommand(cmd *minicli.Command, prefix string) bool {
-	return strings.HasPrefix(cmd.Original, prefix) ||
+	return strings.HasPrefix(cmd.Pattern(), prefix) ||
 		(cmd.Subcommand != nil && hasCommand(cmd.Subcommand, prefix))
 }
 

@@ -249,7 +249,10 @@ func TestNestedCommandLimits(t *testing.T) {
 		}
 	}
 
-	for _, line := range []string{"read f", "mesh send x version", "ns run version", "vm launch"} {
+	for _, line := range []string{
+		"read f", "mesh send x version", "ns run version", "vm launch",
+		"rea f", "mesh sen x version", "ns ru version", "vm laun",
+	} {
 		want := "|cannot run `" + line + "` using `ns run`"
 		if diff := cmp.Diff([]string{want}, cliTFlat(runCmd(t, ns, "ns run "+line))); diff != "" {
 			t.Errorf("ns run %q: responses (-want +got):\n%s", line, diff)
@@ -356,10 +359,14 @@ func TestReadErrors(t *testing.T) {
 	}{
 		{"nested read", "echo one\nread g\necho two\n", "", []string{"one|", "|f.mm:2 cannot run nested `read` commands"}},
 		{"nested read in a namespace", "namespace foo read g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
+		{"short nested read", "rea g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
+		{"quoted nested read", "\"read\" g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
+		{"short nested read in a namespace", "namespace foo rea g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
 		{"long line", strings.Repeat("x", 70000) + "\n", "", []string{"|bufio.Scanner: token too long"}},
 		{"check", "# note\n\n" + addVLAN, " check", nil},
 		{"check a bad line", addVLAN + "nosuch\n", " check", []string{"|f.mm:2 invalid command: `nosuch`"}},
 		{"check a nested read", addVLAN + "read g\n", " check", []string{"|f.mm:2 cannot run nested `read` commands"}},
+		{"check a short nested read", addVLAN + "rea g\n", " check", []string{"|f.mm:2 cannot run nested `read` commands"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := cliTFlat(runCmd(t, ns, "read "+cliTWrite(t, dir, "f.mm", tc.script)+tc.args))

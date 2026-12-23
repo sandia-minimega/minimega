@@ -90,3 +90,9 @@ func (c *Command) SetPreprocess(v bool) {
 		c.Subcommand.SetPreprocess(v)
 	}
 }
+
+// Pattern returns the pattern that the command matched, such as "ns run
+// (command)". It is empty for a command that Compile did not make.
+func (c *Command) Pattern() string {
+	return c.pattern
+}

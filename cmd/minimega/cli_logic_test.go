@@ -523,7 +523,8 @@ func TestCLILocal(t *testing.T) {
 	t.Cleanup(func() { runCmd(t, ns, ".unalias cli-local-echo") })
 
 	minicli.ClearHistory()
-	read := "read " + cliTWrite(t, t.TempDir(), "x.mm", "echo from the file\n")
+	file := cliTWrite(t, t.TempDir(), "x.mm", "echo from the file\n")
+	read, short := "read "+file, "rea "+file
 	p := &cliTPrompter{inputs: []any{
 		liner.ErrPromptAborted,
 		"",
@@ -533,6 +534,7 @@ func TestCLILocal(t *testing.T) {
 		"nosuch",
 		"# note",
 		read,
+		short,
 		"ns del-bridge missing",
 	}}
 
@@ -548,7 +550,7 @@ func TestCLILocal(t *testing.T) {
 			lines = append(lines, l)
 		}
 	}
-	if diff := cmp.Diff([]string{hostname + ": one", hostname + ": from the file"}, lines); diff != "" {
+	if diff := cmp.Diff([]string{hostname + ": one", hostname + ": from the file", hostname + ": from the file"}, lines); diff != "" {
 		t.Errorf("stdout (-want +got):\n%s", diff)
 	}
 	if want := "bridge is not associated with namespace"; !strings.Contains(stderr, want) || strings.Count(stderr, "\n") != 1 {
@@ -558,12 +560,13 @@ func TestCLILocal(t *testing.T) {
 		t.Errorf("the invalid command was logged %d times, want 1", n)
 	}
 
-	want := []string{".alias cli-local-echo=echo", "echo one", "# note", `namespace "cli-local" echo from the file`, "ns del-bridge missing"}
+	fromFile := `namespace "cli-local" echo from the file`
+	want := []string{".alias cli-local-echo=echo", "echo one", "# note", fromFile, fromFile, "ns del-bridge missing"}
 	if diff := cmp.Diff(want, strings.Split(minicli.History(), "\n")); diff != "" {
 		t.Errorf("history (-want +got):\n%s", diff)
 	}
 
-	want = []string{".alias cli-local-echo=echo", "cli-local-echo one", "nosuch", "# note", read, "ns del-bridge missing"}
+	want = []string{".alias cli-local-echo=echo", "cli-local-echo one", "nosuch", "# note", read, short, "ns del-bridge missing"}
 	if diff := cmp.Diff(want, p.history); diff != "" {
 		t.Errorf("history of the prompt (-want +got):\n%s", diff)
 	}

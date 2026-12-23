@@ -6,6 +6,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -405,12 +407,26 @@ func TestNamespaceRun(t *testing.T) {
 		t.Errorf("responses = %v, want hi from %v", r, hostname)
 	}
 
-	for _, cmd := range []string{"read f", "mesh send all echo hi", "ns run echo hi", "vm launch"} {
+	ns.QueueVMs = true // so that no VM launches
+	script := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(script, []byte("echo hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cmd := range []string{
+		"read f", "mesh send all echo hi", "ns run echo hi", "vm launch",
+		// short forms
+		"rea " + script, "mes send all echo hi", "ns ru echo hi", "vm lau kvm xx",
+	} {
 		for _, cmd := range []string{cmd, "namespace x " + cmd} {
-			if got, want := runCmdErr(t, ns, "ns run "+cmd), fmt.Sprintf("cannot run `%s` using `ns run`", cmd); got != want {
-				t.Errorf("error = %q, want %q", got, want)
+			want := fmt.Sprintf("cannot run `%s` using `ns run`", cmd)
+			if r := runCmd(t, ns, "ns run "+cmd); len(r) != 1 || r[0].Error != want {
+				t.Errorf("ns run %v: responses = %v, want the error %q", cmd, r, want)
 			}
 		}
+	}
+	if n := len(ns.queued()); n != 0 {
+		t.Errorf("the queue has %d entries, want 0", n)
 	}
 	if got := ListNamespaces(); slices.Contains(got, "x") {
 		t.Errorf("namespaces = %v, want no x", got)
