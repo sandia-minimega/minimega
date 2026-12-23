@@ -87,8 +87,8 @@ type netflowCapture struct {
 }
 
 type captures struct {
-	// mu guards m. Do not acquire another lock or stop a capture while you hold
-	// it.
+	// mu guards m and the two configs. Do not acquire another lock or stop a
+	// capture while you hold it.
 	mu sync.Mutex
 
 	m map[int]capture
@@ -322,17 +322,19 @@ func (c *captures) CaptureBridge(b, fname string, config bridge.CaptureConfig) (
 // CaptureNetflowFile starts a new netflow recorder for all the traffic on the
 // specified bridge, writing the netflow records to the specified filename.
 func (c *captures) CaptureNetflowFile(bridge, fname string) error {
+	config := c.newNetflowConfig()
+
 	nf, err := getOrCreateNetflow(bridge)
 	if err != nil {
 		return err
 	}
 
-	if err := nf.NewFileWriter(fname, c.Mode, c.Compress); err != nil {
+	if err := nf.NewFileWriter(fname, config.Mode, config.Compress); err != nil {
 		return err
 	}
 
 	c.addCapture(&netflowCapture{
-		netflowConfig: c.netflowConfig,
+		netflowConfig: config,
 		Bridge:        bridge,
 		Path:          fname,
 	})
@@ -344,17 +346,19 @@ func (c *captures) CaptureNetflowFile(bridge, fname string) error {
 // the specified bridge, writing the netflow record across the network to a
 // remote host.
 func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
+	config := c.newNetflowConfig()
+
 	nf, err := getOrCreateNetflow(bridge)
 	if err != nil {
 		return err
 	}
 
-	if err := nf.NewSocketWriter(transport, host, c.Mode); err != nil {
+	if err := nf.NewSocketWriter(transport, host, config.Mode); err != nil {
 		return err
 	}
 
 	c.addCapture(&netflowCapture{
-		netflowConfig: c.netflowConfig,
+		netflowConfig: config,
 		Bridge:        bridge,
 		Path:          fmt.Sprintf("%v:%v", transport, host),
 	})
@@ -373,6 +377,22 @@ func (c *captures) addCapture(v capture) int {
 	c.m[id] = v
 
 	return id
+}
+
+// newPcapConfig returns the settings for a new pcap capture.
+func (c *captures) newPcapConfig() bridge.CaptureConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.CaptureConfig
+}
+
+// newNetflowConfig returns the settings for a new netflow capture.
+func (c *captures) newNetflowConfig() netflowConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.netflowConfig
 }
 
 // StopAll stops all captures.

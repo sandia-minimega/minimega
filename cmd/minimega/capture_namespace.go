@@ -184,10 +184,11 @@ func nsFilterOK(f string) bool {
 }
 
 func parseNSCaptureOptions(ns *Namespace, opts []string, internal bool) (nsCaptureOptions, error) {
+	base := ns.captures.newPcapConfig()
 	o := nsCaptureOptions{
-		filter:    ns.captures.Filter,
-		snaplen:   ns.captures.SnapLen,
-		format:    ns.captures.Format,
+		filter:    base.Filter,
+		snaplen:   base.SnapLen,
+		format:    base.Format,
 		attribute: nscapture.AttributePort,
 		names:     true,
 		window:    nscapture.DefaultWindow,

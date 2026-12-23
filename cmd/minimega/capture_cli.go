@@ -283,6 +283,9 @@ func cliCapture(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 }
 
 func cliCaptureConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.captures.mu.Lock()
+	defer ns.captures.mu.Unlock()
+
 	if c.BoolArgs["snaplen"] {
 		if v, ok := c.StringArgs["size"]; ok {
 			i, err := strconv.ParseUint(v, 10, 32)
@@ -400,7 +403,7 @@ func cliCaptureVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	config, err := parseCaptureOptions(captureKindVM, ns.Name, ns.captures.CaptureConfig, c.ListArgs["option"])
+	config, err := parseCaptureOptions(captureKindVM, ns.Name, ns.captures.newPcapConfig(), c.ListArgs["option"])
 	if err != nil {
 		return err
 	}
@@ -458,7 +461,7 @@ func cliCapturePcap(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return err
 	}
 
-	config, err := parseCaptureOptions(captureKindBridge, ns.Name, ns.captures.CaptureConfig, c.ListArgs["option"])
+	config, err := parseCaptureOptions(captureKindBridge, ns.Name, ns.captures.newPcapConfig(), c.ListArgs["option"])
 	if err != nil {
 		return err
 	}
