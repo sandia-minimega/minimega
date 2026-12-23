@@ -199,6 +199,12 @@ Given those flags, you might start minimega like this (as root):
 $ /opt/minimega/bin/minimega -degree 3 -context john -nostdin &
 ```
 
+The mesh has no login and no encryption. Any host that can reach the mesh port
+(`-port`, 9000 by default) can join the mesh and send commands to every node.
+The `-context` string is not a password: it only keeps other minimega instances
+from joining your mesh by accident. Use a network that only trusted hosts can
+reach.
+
 <a id="TOC_3.2."></a>
 
 ### Start minimega on the other nodes

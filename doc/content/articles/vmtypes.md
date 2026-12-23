@@ -236,17 +236,28 @@ When the container shim is launched in a new set of namespaces, the following oc
 - The hostname is set
 - The rootfs is setup, including default mountpoints (dev, pts, sysfs, proc)
 - /dev is populated and pseudoterminals are created
-- Various symlinks and file masks are applied to prevent the container from having root access to the host
+- Various symlinks and file masks are applied to limit the access of the container to the host
 - The UUID is applied via a special bind mount in sysfs
 - cgroups are setup within the new mount namespace, applying memory and other provided restrictions
 - The container chroots into the rootfs (or overlayfs mount if snapshot mode is enabled)
-- root capabilities are applied to prevent the container from having root access to the host
+- root capabilities are applied to limit the access of the container to the host
 - The shim synchronizes with the parent (see above), and the parent minimega puts the container in the FREEZER state
 - When the container is "thawed", the provided init process is started with exec()
+
+**NOTE**: A container is not a security boundary. It shares the kernel with the
+host and has no user namespace, and its root user keeps capabilities such as
+`CAP_NET_ADMIN`, `CAP_MKNOD`, and `CAP_DAC_READ_SEARCH`. Do not run code that
+you do not trust in a container.
 
 <a id="TOC_4.2.3."></a>
 
 #### Notes
+
+minimega opens the console port of a container on all addresses of its host,
+with no login, because miniweb and phēnix connect to it from other hosts. Any
+host that can reach the port can use the console. If your network has hosts that
+you do not trust, use a firewall that lets only trusted hosts connect. The
+`console_port` column of `vm info` shows the port.
 
 minimega supports cgroup v1 and cgroup v2, and uses the one that is mounted at
 the path of the `-cgroup` flag (`/sys/fs/cgroup` by default).
