@@ -48,7 +48,8 @@ const (
 )
 
 type KVMConfig struct {
-	// Set the QEMU binary name to invoke. Relative paths are ok.
+	// Set the QEMU binary to invoke. A name or a relative path is a file in the
+	// files directory. minimega looks in $PATH only for the default, "kvm".
 	//
 	// Note: this configuration only applies to KVM-based VMs.
 	//

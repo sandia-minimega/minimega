@@ -474,7 +474,8 @@ Default: empty map
 	},
 	{
 		HelpShort: "configures qemu",
-		HelpLong: `Set the QEMU binary name to invoke. Relative paths are ok.
+		HelpLong: `Set the QEMU binary to invoke. A name or a relative path is a file in the
+files directory. minimega looks in $PATH only for the default, "kvm".
 
 Note: this configuration only applies to KVM-based VMs.
 
@@ -1230,7 +1231,8 @@ Default: true
 	{
 		HelpShort: "configures tags",
 		HelpLong: `Set tags in the same manner as "vm tag". These tags will apply to all
-newly launched VMs. To set an empty value, use "".
+newly launched VMs. Unlike in "vm tag", "all" is a normal key here. To set
+an empty value, use "".
 
 Default: empty map
 `,

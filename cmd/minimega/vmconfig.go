@@ -101,7 +101,8 @@ type BaseConfig struct {
 	Bonds BondConfigs
 
 	// Set tags in the same manner as "vm tag". These tags will apply to all
-	// newly launched VMs. To set an empty value, use "".
+	// newly launched VMs. Unlike in "vm tag", "all" is a normal key here. To set
+	// an empty value, use "".
 	//
 	// Default: empty map
 	Tags map[string]string
