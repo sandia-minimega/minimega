@@ -533,7 +533,7 @@ func (vm *KvmVM) Stop() error {
 
 	log.Info("stopping VM: %v", vm.ID)
 	if err := vm.q.Stop(); err != nil {
-		return vm.setErrorf("unstoppable: %v", vm.ID)
+		return vm.setErrorf("unstoppable: %v: %v", vm.ID, err)
 	}
 
 	vm.setState(VM_PAUSED)

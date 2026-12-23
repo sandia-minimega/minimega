@@ -188,6 +188,16 @@ func (q *Conn) Status() (map[string]interface{}, error) {
 	return r, nil
 }
 
+// refused returns the error msg for the reply v of a command that failed, with
+// the text of QEMU when v has one.
+func refused(msg string, v map[string]interface{}) error {
+	e, _ := v["error"].(map[string]interface{})
+	if desc, _ := e["desc"].(string); desc != "" {
+		return fmt.Errorf("%v: %v", msg, desc)
+	}
+	return errors.New(msg)
+}
+
 func (q *Conn) Start() error {
 	if !q.ready {
 		return ERR_READY
@@ -201,7 +211,7 @@ func (q *Conn) Start() error {
 	}
 	v := <-q.messageSync
 	if !success(v) {
-		return errors.New("could not start VM")
+		return refused("could not start VM", v)
 	}
 	return nil
 }
@@ -219,7 +229,7 @@ func (q *Conn) Stop() error {
 	}
 	v := <-q.messageSync
 	if !success(v) {
-		return errors.New("could not stop VM")
+		return refused("could not stop VM", v)
 	}
 	return nil
 }

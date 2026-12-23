@@ -545,7 +545,7 @@ func TestKVMStop(t *testing.T) {
 	refuse := true
 	vm, _ := newTestKVM(t, func(map[string]interface{}) interface{} {
 		if refuse {
-			return map[string]interface{}{"error": map[string]interface{}{}}
+			return map[string]interface{}{"error": map[string]interface{}{"class": "GenericError", "desc": "no luck"}}
 		}
 		return ret(map[string]interface{}{})
 	})
@@ -556,7 +556,7 @@ func TestKVMStop(t *testing.T) {
 	}
 
 	vm.State = VM_RUNNING
-	if err := vm.Stop(); err == nil || !strings.HasPrefix(err.Error(), "unstoppable: 3") || vm.State != VM_ERROR {
+	if err := vm.Stop(); err == nil || err.Error() != "unstoppable: 3: could not stop VM: no luck" || vm.State != VM_ERROR {
 		t.Errorf("QEMU refuses the stop: error %v, state %v", err, vm.State)
 	}
 
