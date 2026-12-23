@@ -33,7 +33,7 @@ With no arguments, "namespace" prints summary info about namespaces:
 - active : active or not
 
 When a namespace is specified, it changes the active namespace or runs a single
-command in the different namespace.`,
+command in the different namespace. The names "all" and ".." are reserved.`,
 		Patterns: []string{
 			"namespace [name]",
 			"namespace <name> (command)",
@@ -154,8 +154,8 @@ func cliNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	if name, ok := c.StringArgs["name"]; ok {
 		// check the name is sane
-		if !validName.MatchString(name) {
-			resp.Error = validNameErr.Error()
+		if err := checkNamespaceName(name); err != nil {
+			resp.Error = err.Error()
 			respChan <- minicli.Responses{resp}
 			return
 		}

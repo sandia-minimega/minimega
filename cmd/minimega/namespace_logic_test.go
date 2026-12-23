@@ -742,6 +742,65 @@ func TestNamespaceCommand(t *testing.T) {
 			t.Errorf("VLANs of foo = %q, want 200-300", row[1])
 		}
 	}
+
+	for _, name := range []string{Wildcard, ".."} {
+		script := filepath.Join(t.TempDir(), "ns.mm")
+		if err := os.WriteFile(script, []byte("namespace "+name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		want := fmt.Sprintf("`%s` is a reserved word -- cannot use for namespace name", name)
+		for _, cmd := range []string{"namespace " + name, "namespace " + name + " ns load", "read " + script} {
+			if r := runCmd(t, nil, cmd); len(r) != 1 || r[0].Error != want {
+				t.Errorf("%v: responses = %v, want the error %q", cmd, r, want)
+			}
+			check("foo", "bar", "foo", DefaultNamespace)
+		}
+
+		got := meshageExec(meshageCommand{Command: minicli.Command{Original: "echo hi", Namespace: name}})
+		if want := fmt.Sprintf("invalid namespace from mesh: `%s`", name); got.Error != want {
+			t.Errorf("error over the mesh = %q, want %q", got.Error, want)
+		}
+		check("foo", "bar", "foo", DefaultNamespace)
+	}
+}
+
+// A recovery can bring back a namespace "all" that an older version made. Each
+// command in it was refused, so its VMs were out of reach.
+func TestNamespaceReservedNameExists(t *testing.T) {
+	nsTRegistry(t)
+	ns := GetOrCreateNamespace(Wildcard)
+
+	runCmdOK(t, nil, "namespace all ns load netcommit")
+	if got := runCmdOK(t, ns, "ns load")[0].Response; got != "netcommit" {
+		t.Errorf("load of all = %q, want netcommit", got)
+	}
+
+	got := meshageExec(meshageCommand{Command: minicli.Command{Original: "ns load", Namespace: Wildcard}})
+	if got.Error != "" || got.Response.Response != "netcommit" {
+		t.Errorf("over the mesh: response %q, error %q; want netcommit", got.Response.Response, got.Error)
+	}
+
+	script := filepath.Join(t.TempDir(), "ns.mm")
+	if err := os.WriteFile(script, []byte("namespace all\nns load memcommit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, nil, "read "+script)
+	if got := GetNamespace(); got != ns {
+		t.Errorf("active namespace = %v, want all", got)
+	}
+	if got := runCmdOK(t, nil, "ns load")[0].Response; got != "memcommit" {
+		t.Errorf("load of all after the script = %q, want memcommit", got)
+	}
+
+	GetOrCreateNamespace("foo")
+	runCmdOK(t, nil, "clear namespace all")
+	if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+		t.Errorf("namespaces after the clear (-want +got):\n%s", diff)
+	}
+	if got := runCmdErr(t, nil, "namespace all"); !strings.Contains(got, "reserved word") {
+		t.Errorf("error after the clear = %q, want one about a reserved word", got)
+	}
 }
 
 func TestNamespaceListSorted(t *testing.T) {

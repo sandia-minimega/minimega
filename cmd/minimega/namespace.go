@@ -1362,6 +1362,21 @@ func resolveNamespace(c *minicli.Command) *Namespace {
 	return GetNamespace()
 }
 
+// checkNamespaceName returns an error for a name that a namespace cannot have.
+// A reserved name is valid when the namespace exists, because a recovery can
+// bring back one that an older version made.
+func checkNamespaceName(name string) error {
+	if !validName.MatchString(name) {
+		return validNameErr
+	}
+
+	if (isReserved(name) || name == "..") && !slices.Contains(ListNamespaces(), name) {
+		return fmt.Errorf("`%s` is a reserved word -- cannot use for namespace name", name)
+	}
+
+	return nil
+}
+
 // GetOrCreateNamespace returns the specified namespace, creating one if it
 // doesn't already exist.
 func GetOrCreateNamespace(name string) *Namespace {

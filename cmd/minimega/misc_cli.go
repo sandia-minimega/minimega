@@ -352,7 +352,7 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 			// update the namespace that we prepend to match the newly
 			// activated namespace
 			name = namespace
-			if validName.MatchString(name) {
+			if checkNamespaceName(name) == nil {
 				GetOrCreateNamespace(name)
 			}
 		}
