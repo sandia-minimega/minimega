@@ -1343,6 +1343,12 @@ func (ns *Namespace) Start(target string) error {
 			return true, err
 		}
 
+		// recovery needs the configuration, and a failed launch writes none
+		if err := writeVMConfig(vm); err != nil {
+			// don't propagate this error
+			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+		}
+
 		if err := vm.Connect(ns.ccServer); err != nil {
 			log.Warn("unable to connect to cc for vm %v: %v", vm.GetID(), err)
 		}

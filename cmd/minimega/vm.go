@@ -1148,6 +1148,9 @@ func (vm *BaseVM) createInstancePathAlias() error {
 func writeVMConfig(vm VM) error {
 	log.Info("writing vm config")
 
+	// cc or the exit of the VM can change the tags at the same time
+	vm = vm.Copy()
+
 	name := filepath.Join(vm.GetInstancePath(), "config")
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
 

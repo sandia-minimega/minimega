@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // kvmTNew returns a new VM whose QEMU is a shell script. The VM is locked, as
@@ -500,6 +501,80 @@ func TestKVMStartAfterSnapshotError(t *testing.T) {
 	alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
 	if got, err := os.Readlink(alias); err != nil || got != vm.instancePath {
 		t.Errorf("link to the folder: %q, %v, want %q", got, err, vm.instancePath)
+	}
+}
+
+// Bug: a VM whose first launch failed and whose later start worked had no saved
+// configuration, so recovery skipped it.
+func TestRecoverAfterLaunchError(t *testing.T) {
+	vm, _ := kvmTCanLaunch(t, "exec sleep 60", nil)
+	ns := GetOrCreateNamespace(vm.Namespace)
+	ns.VMs.m[vm.ID] = vm
+	ring := vmcTLog(t, log.WARN)
+
+	qemu := vm.QemuPath
+	vm.QemuPath = "/"
+	if err := vm.Launch(); err == nil {
+		t.Fatal("the launch with a bad QEMU succeeded")
+	}
+	runCmdErr(t, ns, "vm start vm0")
+	if _, err := os.Stat(vm.path("config")); !os.IsNotExist(err) {
+		t.Errorf("configuration of a VM that never ran: %v, want no file", err)
+	}
+
+	vm.QemuPath = qemu
+	runCmdOK(t, ns, "vm start vm0")
+	if err := vm.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	ns.VMs.m = map[int]VM{}
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if got := recTKVM(t, ns, vm.ID); got.Name != "vm0" || got.QemuPath != qemu || got.GetState() != VM_QUIT {
+		t.Errorf("recovered VM %v with QEMU %v and state %v, want vm0, %v, and QUIT", got.Name, got.QemuPath, got.GetState(), qemu)
+	}
+
+	// the start works also when it cannot write the configuration
+	ns.VMs.m = map[int]VM{vm.ID: vm}
+	if err := os.Remove(vm.path("config")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(vm.path("config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, ns, "vm start vm0")
+	if got, want := strings.Join(ring.Dump(), ""), fmt.Sprintf("unable to update vm config for %v: ", vm.ID); !strings.Contains(got, want) {
+		t.Errorf("log = %q, want %q", got, want)
+	}
+}
+
+// seamTTaggedVM is a VM that gets a tag from another goroutine after its start,
+// as a client of cc can do it.
+type seamTTaggedVM struct {
+	*KvmVM
+	tagged sync.WaitGroup
+}
+
+func (v *seamTTaggedVM) Start() error {
+	v.tagged.Add(1)
+	go func() {
+		defer v.tagged.Done()
+		v.SetTag("k", "v")
+	}()
+	return nil
+}
+
+// The write of the configuration after a start is no data race with a new tag.
+func TestStartWhileTagsChange(t *testing.T) {
+	vm := &seamTTaggedVM{KvmVM: vmTKVM(t, 1, "vm0")}
+	vm.State, vm.Backchannel, vm.Tags = VM_QUIT, false, map[string]string{"first": "x"}
+	ns := vmcTNamespace(t, vm)
+
+	runCmdOK(t, ns, "vm start vm0")
+	vm.tagged.Wait()
+	if config, _ := savedBonds(t, vm.instancePath); !strings.Contains(config, `vm config tags "first" "x"`) {
+		t.Errorf("saved configuration %q, want the first tag", config)
 	}
 }
 
