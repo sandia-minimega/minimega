@@ -775,20 +775,28 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 	dst.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
 
 	// Record updates to the VM config
-	nic.Alias = ""
-	if alias, err := vlans.GetAlias(vlan); err == nil {
-		if alias.Namespace != vm.Namespace {
-			nic.Alias = alias.String()
-		} else {
-			nic.Alias = alias.Value
-		}
-	}
+	nic.Alias = vlanAlias(vm.Namespace, vlan)
 	nic.VLAN = vlan
 	nic.Bridge = bridge
 
 	// TODO: what to do with nic.Raw?
 
 	return bondErr
+}
+
+// vlanAlias returns the text that lookupVLAN turns into vlan in the namespace:
+// the alias, or the number of a VLAN that has no alias.
+func vlanAlias(namespace string, vlan int) string {
+	alias, err := vlans.GetAlias(vlan)
+	if err != nil || alias == (vlans.Alias{Value: vlans.BlacklistedVLAN}) {
+		return strconv.Itoa(vlan)
+	}
+
+	if alias.Namespace != namespace {
+		return alias.String()
+	}
+
+	return alias.Value
 }
 
 // leaveBonds takes the interface at pos out of the bonds of the VM, as

@@ -60,3 +60,33 @@ func TestSavedDisconnectedNetwork(t *testing.T) {
 		})
 	}
 }
+
+// Bug: "vm net connect" to a VLAN with no alias saved the alias BLACKLISTED,
+// which is a different VLAN when it is read.
+func TestVLANAlias(t *testing.T) {
+	cliTMesh(t)
+	vmcTNamespace(t)
+	vmTVLANs(t)
+
+	for alias, vlan := range map[string]int{"vmc-test//lan1": 101, "other//lan1": 102} {
+		if err := vlans.Default.AddAlias("", alias, vlan); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct{ in, want string }{
+		{"lan1", "lan1"}, {"other//lan1", "other//lan1"}, {"101", "lan1"}, {"103", "103"}, {"new", "new"}, {vlans.BlacklistedVLAN, vlans.BlacklistedVLAN},
+	} {
+		vlan, err := lookupVLAN("vmc-test", tc.in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alias := vlanAlias("vmc-test", vlan)
+		if alias != tc.want {
+			t.Errorf("alias of VLAN %q (%v) = %q, want %q", tc.in, vlan, alias, tc.want)
+		}
+		if got, err := lookupVLAN("vmc-test", alias); got != vlan || err != nil {
+			t.Errorf("%q reads as VLAN %v, error %v, want %v", alias, got, err, vlan)
+		}
+	}
+}
