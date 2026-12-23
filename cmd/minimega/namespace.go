@@ -64,7 +64,7 @@ type Namespace struct {
 	Taps map[string]bool
 
 	// Names of bridges associated with this namespace and there associated
-	// tunnel keys
+	// tunnel keys, protected by configLock
 	Bridges map[string]uint32
 
 	// Names of mirrors associated with this namespace

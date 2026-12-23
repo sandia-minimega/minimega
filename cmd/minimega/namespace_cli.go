@@ -516,6 +516,9 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 	}
 
 	// track bridge for later
+	ns.configLock.Lock()
+	defer ns.configLock.Unlock()
+
 	ns.Bridges[b] = key
 
 	return nil
@@ -527,7 +530,11 @@ func cliNamespaceDelBridge(ns *Namespace, c *minicli.Command, resp *minicli.Resp
 		return errors.New("bridge name must not be empty string")
 	}
 
-	if _, ok := ns.Bridges[b]; !ok {
+	ns.configLock.Lock()
+	_, ok := ns.Bridges[b]
+	ns.configLock.Unlock()
+
+	if !ok {
 		return errors.New("bridge is not associated with namespace")
 	}
 
@@ -547,6 +554,9 @@ func cliNamespaceDelBridge(ns *Namespace, c *minicli.Command, resp *minicli.Resp
 	}
 
 	// stop tracking the bridge so clear namespace doesn't try to delete it again
+	ns.configLock.Lock()
+	defer ns.configLock.Unlock()
+
 	delete(ns.Bridges, b)
 
 	return nil
@@ -629,10 +639,12 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 		cmds := []*minicli.Command{}
 
+		ns.configLock.Lock()
 		for b := range ns.Bridges {
 			cmd := minicli.MustCompilef("namespace %q ns del-bridge %v", name, forceQuoteArg(b))
 			cmds = append(cmds, cmd)
 		}
+		ns.configLock.Unlock()
 
 		if err := consume(runCommands(cmds...)); err != nil {
 			respChan <- errResp(err)
