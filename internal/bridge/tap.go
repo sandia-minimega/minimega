@@ -243,13 +243,14 @@ func (b *Bridge) SetTapQinQ(tap string, outer int) error {
 }
 
 // DestroyTap removes a tap from the bridge and marks it as defunct. See
-// `Bridge.ReapTaps` to clean up defunct taps. If the tap is a mirror, it
-// cleans up the mirror too.
+// `Bridge.ReapTaps` to clean up defunct taps. The tap mirrors from and to the
+// tap go away. An error of a mirror from the tap is only in the log.
 func (b *Bridge) DestroyTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
 	mirrorErr := b.dropMirror(tap)
+	b.dropTapMirrors(tap)
 
 	// always destroy the tap, even if removing the mirror failed
 	if err := b.destroyTap(tap); err != nil {

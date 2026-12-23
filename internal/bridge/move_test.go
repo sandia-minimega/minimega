@@ -118,6 +118,44 @@ func TestRemoveTapDropsMirrors(t *testing.T) {
 	})
 }
 
+// Bug: the mirror from a tap that was destroyed stayed with no source, and it
+// blocked a new mirror to its destination.
+func TestDestroyTapDropsMirrors(t *testing.T) {
+	b, m := moveBridge(t, "src", "dst", "dst2", "all", "other")
+	for dst, src := range map[string]string{"dst": "src", "dst2": "src", "all": "", "other": "dst"} {
+		if err := b.CreateMirror(src, dst, "exp"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := b.DestroyTap("src"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := m.mirrorNames(), []string{"mirror-all", "mirror-other"}; !slices.Equal(got, want) || len(b.mirrors) != len(want) {
+		t.Errorf("mirrors %v in Open vSwitch, %v on the bridge, want %v", got, b.mirrors, want)
+	}
+
+	if err := b.AddTap("src", "", 5, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateMirror("src", "dst", "exp"); err != nil {
+		t.Errorf("CreateMirror from a new tap with the name = %v, want nil", err)
+	}
+
+	// Open vSwitch refuses the delete, and the reaper tries it again
+	m.fail = func(cmd []string) bool { return strings.HasPrefix(strings.Join(cmd, " "), "get mirror") }
+	if err := b.DestroyTap("src"); err != nil {
+		t.Errorf("DestroyTap = %v, want nil", err)
+	}
+	m.fail = nil
+	if err := b.ReapTaps(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := m.mirrorNames(), []string{"mirror-all", "mirror-other"}; !slices.Equal(got, want) {
+		t.Errorf("mirrors after the reap %v, want %v", got, want)
+	}
+}
+
 // Bug: a bond took the ports of its taps off the bridge and left the mirrors from
 // and to them, which get no frames and block a new mirror.
 func TestBondDropsMirrors(t *testing.T) {
