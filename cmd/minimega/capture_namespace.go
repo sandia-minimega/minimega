@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -610,7 +611,8 @@ func (c *headCapture) run() {
 	}
 
 	err := c.merger.Finish(c.getHosts())
-	if err2 := c.file.Sync(); err == nil {
+	// a file that is not a regular file, such as /dev/null, has no sync
+	if err2 := c.file.Sync(); err == nil && !errors.Is(err2, syscall.EINVAL) {
 		err = err2
 	}
 	if err2 := c.file.Close(); err == nil {
