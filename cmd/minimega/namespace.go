@@ -305,6 +305,14 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 		return nil, errors.New("cannot launch multiple VMs with a pre-configured UUID")
 	}
 
+	if vmType == ANDROID && vmConfig.VNCListenPort != 0 {
+		return nil, errAndroidVNCPort
+	}
+
+	if len(names) > 1 && vmType == KVM && vmConfig.VNCListenPort != 0 {
+		return nil, errors.New("cannot launch multiple VMs with a pre-configured VNC port")
+	}
+
 	// look for name and UUID conflicts across the namespace. takenName maps
 	// vmNameKey of each name to the names with that key.
 	takenName := map[string][]string{}
