@@ -100,10 +100,6 @@ func NewAndroid(name, namespace string, config VMConfig) (*AndroidVM, error) {
 	return vm, nil
 }
 
-func (vm *AndroidVM) Config() *BaseConfig {
-	return &vm.BaseConfig
-}
-
 func (vm *AndroidVM) Copy() VM {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -389,12 +385,6 @@ func (vm *AndroidVM) launch() error {
 	emulator, err := findAndroidTool(vm.EmulatorPath, "emulator")
 	if err != nil {
 		return vm.setErrorf("android emulator not found: %v", err)
-	}
-
-	// adb is not strictly required to exec the emulator, but validating it here
-	// catches common broken Android runtime configurations early.
-	if _, err := findAndroidTool(vm.ADBPath, "adb"); err != nil {
-		return vm.setErrorf("android adb not found: %v", err)
 	}
 
 	// Android reuses KVMConfig/qemuArgs for backend QEMU arguments, so apply
