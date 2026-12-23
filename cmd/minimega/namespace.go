@@ -952,6 +952,7 @@ func (n *Namespace) Save(dir string) error {
 	var respChan <-chan minicli.Responses
 	cmd := minicli.MustCompilef("vm stop all")
 	cmd.Record = false
+	cmd.SetNamespace(n.Name)
 
 	respChan = runCommands(cmd)
 
@@ -969,6 +970,7 @@ func (n *Namespace) Save(dir string) error {
 			diskDst := filepath.Join(dir, vm.GetName()) + ".hdd"
 			cmd = minicli.MustCompilef("vm save %q %v", vm.GetName(), vmDst)
 			cmd.Record = false
+			cmd.SetNamespace(n.Name)
 
 			respChan = runCommands(cmd)
 
