@@ -74,7 +74,7 @@ go vet -tags live ./tests/live/...
 
 Keep `topology.mm` and `topology_test.go` of each group in `tests/live/` in
 sync. Add a live test when a change affects VM lifecycle, networking,
-minirouter, miniccc, or container behavior.
+minirouter, miniccc, container, or pipe behavior.
 
 ## Generated files
 
