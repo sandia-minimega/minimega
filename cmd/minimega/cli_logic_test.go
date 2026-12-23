@@ -7,6 +7,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
@@ -96,4 +97,20 @@ func cliTFresh(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+// cliTParallel calls each of fns with 0 to n-1, each call in its own
+// goroutine, and waits for all of them.
+func cliTParallel(n int, fns ...func(i int)) {
+	var wg sync.WaitGroup
+	for i := range n {
+		for _, fn := range fns {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fn(i)
+			}()
+		}
+	}
+	wg.Wait()
 }

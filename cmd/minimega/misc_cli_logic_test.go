@@ -5,9 +5,16 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // A script with a namespace name that is not valid ended the daemon, or left a
@@ -35,5 +42,114 @@ func TestReadInvalidNamespace(t *testing.T) {
 				t.Errorf("read created the namespace %q", tc.name)
 			}
 		}
+	}
+}
+
+// Parallel starts and stops of the CPU profile were a data race, which could
+// end the daemon.
+func TestDebugCPUParallel(t *testing.T) {
+	cliTFiles(t)
+	ns := cliTNamespace(t, "debug-cpu-parallel")
+
+	cliTParallel(5, func(i int) {
+		runCmd(t, ns, fmt.Sprintf("debug cpu start c%d", i))
+	}, func(int) {
+		runCmd(t, ns, "debug cpu stop")
+	})
+
+	// fails when the last of the parallel commands was a stop
+	runCmd(t, ns, "debug cpu stop")
+
+	cpuProfileLock.Lock()
+	defer cpuProfileLock.Unlock()
+
+	if cpuProfileOut != nil {
+		t.Error("the CPU profile is still open after the last stop")
+	}
+}
+
+// cliTProfileOpen reports whether a CPU profile runs.
+func cliTProfileOpen() bool {
+	cpuProfileLock.Lock()
+	defer cpuProfileLock.Unlock()
+
+	return cpuProfileOut != nil
+}
+
+func TestStopCPUProfileAtExit(t *testing.T) {
+	base := cliTFiles(t)
+	ns := cliTNamespace(t, "debug-cpu-exit")
+
+	// with no profile, and then with one
+	stopCPUProfileAtExit()
+	runCmdOK(t, ns, "debug cpu start c")
+	stopCPUProfileAtExit()
+
+	if cliTProfileOpen() {
+		t.Error("the CPU profile is still open")
+	}
+	if b, err := os.ReadFile(filepath.Join(base, "c")); err != nil || !strings.HasPrefix(string(b), "\x1f\x8b") {
+		t.Errorf("profile starts with %q, %v; want a gzip header", b[:min(len(b), 10)], err)
+	}
+}
+
+// TestStopCPUProfileAtExitBlocked checks that a debug command that keeps the
+// lock does not stop the teardown.
+func TestStopCPUProfileAtExitBlocked(t *testing.T) {
+	cliTFiles(t)
+	ns := cliTNamespace(t, "debug-cpu-exit-blocked")
+
+	old := cpuProfileExitWait
+	cpuProfileExitWait = 20 * time.Millisecond
+	t.Cleanup(func() { cpuProfileExitWait = old })
+
+	runCmdOK(t, ns, "debug cpu start c")
+
+	func() {
+		cpuProfileLock.Lock()
+		defer cpuProfileLock.Unlock()
+
+		polltest.Within(t, "the stop at exit", stopCPUProfileAtExit)
+		if cpuProfileOut == nil {
+			t.Error("the stop at exit changed the profile without the lock")
+		}
+	}()
+
+	runCmdOK(t, ns, "debug cpu stop")
+}
+
+// The teardown did not wait for a "debug cpu stop" in progress, so the exit
+// left an empty profile.
+func TestStopCPUProfileAtExitWaits(t *testing.T) {
+	cliTFiles(t)
+	ns := cliTNamespace(t, "debug-cpu-exit-waits")
+
+	old := cpuProfileExitWait
+	cpuProfileExitWait = time.Minute
+	t.Cleanup(func() { cpuProfileExitWait = old })
+
+	runCmdOK(t, ns, "debug cpu start c")
+
+	done := make(chan struct{})
+	func() {
+		cpuProfileLock.Lock()
+		defer cpuProfileLock.Unlock()
+
+		go func() {
+			defer close(done)
+			stopCPUProfileAtExit()
+		}()
+
+		select {
+		case <-done:
+			t.Error("the stop at exit did not wait for the lock")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}()
+
+	polltest.Within(t, "the stop at exit", func() { <-done })
+	if cliTProfileOpen() {
+		t.Error("the CPU profile is still open")
+		runCmdOK(t, ns, "debug cpu stop")
 	}
 }

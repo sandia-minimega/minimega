@@ -12,7 +12,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -459,8 +458,5 @@ func teardown() {
 		log.Errorln(err)
 	}
 
-	if cpuProfileOut != nil {
-		pprof.StopCPUProfile()
-		cpuProfileOut.Close()
-	}
+	stopCPUProfileAtExit()
 }

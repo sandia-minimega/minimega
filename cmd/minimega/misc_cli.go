@@ -18,6 +18,7 @@ import (
 	"runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/version"
@@ -28,6 +29,33 @@ import (
 // cpuProfileOut is the output file for the active CPU profile. This is created
 // by `debug cpu start ...` and closed by `debug cpu stop` and teardown.
 var cpuProfileOut io.WriteCloser
+
+// cpuProfileLock guards cpuProfileOut.
+var cpuProfileLock sync.Mutex
+
+// cpuProfileExitWait is how long stopCPUProfileAtExit waits for the lock.
+var cpuProfileExitWait = 2 * time.Second
+
+// stopCPUProfileAtExit ends the CPU profile that runs. It waits for a stop that
+// is in progress, but not without a limit: a blocked debug command must not
+// stop the teardown.
+func stopCPUProfileAtExit() {
+	for deadline := time.Now().Add(cpuProfileExitWait); !cpuProfileLock.TryLock(); {
+		if time.Now().After(deadline) {
+			log.Warn("a debug command is blocked, the CPU profile can be incomplete")
+			return
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer cpuProfileLock.Unlock()
+
+	if cpuProfileOut != nil {
+		pprof.StopCPUProfile()
+		cpuProfileOut.Close()
+		cpuProfileOut = nil
+	}
+}
 
 var miscCLIHandlers = []minicli.Handler{
 	{ // quit
@@ -322,6 +350,11 @@ func cliStatusUpdates(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 
 func cliDebug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	dst := c.StringArgs["file"]
+
+	if c.BoolArgs["cpu"] {
+		cpuProfileLock.Lock()
+		defer cpuProfileLock.Unlock()
+	}
 
 	if c.BoolArgs["cpu"] && c.BoolArgs["start"] && cpuProfileOut != nil {
 		return errors.New("CPU profile still running")
