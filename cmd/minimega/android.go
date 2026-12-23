@@ -39,9 +39,12 @@ const (
 	// Android Emulator's QEMU backend does not support minimega's KVM default
 	// e1000 NIC. Use virtio-net-pci for Android tap-backed NICs.
 	DefaultAndroidNetDriver = "virtio-net-pci"
+)
 
-	AndroidQMPConnectRetry = 300
-	AndroidQMPConnectDelay = 100
+// The connection to QMP. These are variables so that tests can replace them.
+var (
+	androidQMPConnectRetry = 300
+	androidQMPConnectDelay = 100 * time.Millisecond
 )
 
 type AndroidVM struct {
@@ -584,9 +587,9 @@ func (vm *AndroidVM) androidEnv() []string {
 }
 
 func (vm *AndroidVM) connectQMP() (err error) {
-	delay := AndroidQMPConnectDelay * time.Millisecond
+	delay := androidQMPConnectDelay
 
-	for count := 0; count < AndroidQMPConnectRetry; count++ {
+	for count := 0; count < androidQMPConnectRetry; count++ {
 		vm.q, err = qmp.Dial(vm.path("qmp"))
 		if err == nil {
 			log.Debug("android qmp dial to %v successful", vm.ID)
