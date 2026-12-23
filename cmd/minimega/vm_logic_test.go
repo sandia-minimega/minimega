@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -16,7 +17,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // vmTKVM returns a running KVM VM with a temp instance folder.
@@ -317,5 +320,184 @@ func TestHostStatsMemoryBadLines(t *testing.T) {
 		if total != tc.total || used != tc.used || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
 			t.Errorf("%v: %v and %v, error %v, want %v and %v, error %q", tc.name, total, used, err, tc.total, tc.used, tc.err)
 		}
+	}
+}
+
+func TestVMTypes(t *testing.T) {
+	vmcTNamespace(t)
+
+	for _, want := range []VMType{KVM, CONTAINER, ANDROID} {
+		got, err := findVMType(map[string]bool{"other": true, want.String(): true})
+		if got != want || err != nil {
+			t.Errorf("type of %q = %v, error %v", want, got, err)
+		}
+	}
+	if _, err := findVMType(map[string]bool{"KVM": true}); err == nil || err.Error() != "invalid VMType" {
+		t.Errorf("unknown type: error %v", err)
+	}
+	if vm, err := NewVM("x", "vmc-test", 0, NewVMConfig()); vm != nil || err == nil || err.Error() != "unknown VM type" {
+		t.Errorf("new VM of type 0 = %v, error %v", vm, err)
+	}
+
+	old := validMACPrefix
+	validMACPrefix = nil
+	t.Cleanup(func() { validMACPrefix = old })
+	cfg := NewVMConfig()
+	cfg.Networks = NetConfigs{{VLAN: 100}}
+	_, err := NewVM("x", "vmc-test", CONTAINER, cfg)
+	wantErr(t, err, "no usable MAC prefixes")
+}
+
+// A VM keeps its record when the interface or its bridge is not usable.
+func TestVMNetworkErrors(t *testing.T) {
+	nets := NetConfigs{{VLAN: 1, Bridge: "br1", Tap: "t0"}, {VLAN: 1, Bridge: "br2", Tap: "t1"}, {VLAN: DisconnectedVLAN, Tap: "t2"}}
+	bonds := BondConfigs{{Name: "b0", Bridge: "br1", Interfaces: []int{0}}}
+
+	vm := vmTKVM(t, 1, "vm0", nets...)
+	vm.Bonds = slices.Clone(bonds)
+	ns := vmcTNamespace(t, vm)
+	nsTTool(t, "ovs-vsctl", "echo no switch; exit 1")
+
+	for _, tc := range []struct{ cmd, err string }{
+		{"vm net connect vm0 3 100", "no network 3, VM only has 3 networks"},
+		{"vm net connect vm0 0 100", "no switch"},
+		{"vm net connect vm0 2 100", "no switch"},
+		{"vm net connect vm0 0 5000", "invalid VLAN"},
+		{"vm net disconnect vm0 -1", "no network -1, VM only has 3 networks"},
+		{"vm net disconnect vm0 0", "no switch"},
+		{"vm net disconnect vm0 2", ""},
+		{"vm net bond vm0 0,1 active-backup active", "interfaces being bonded are not on the same bridge"},
+		{"vm net bond vm0 0,9 active-backup active", "interface 9 not found for vm vm0"},
+		{"vm net bond vm0 0 active-backup active", "no switch"},
+		{"clear vm net bond vm0 nosuch", "bond nosuch doesn't exist on VM vm0"},
+		{"clear vm net bond vm0", "no switch"},
+		{"qos add vm0 3 loss 5", "invalid tap index specified: 3"},
+		{"qos add vm0 0 loss 5", "no switch"},
+		{"clear qos vm0 3", "invalid tap index specified: 3"},
+		{"clear qos vm0 0", "no switch"},
+		{"clear qos vm0 all", "no switch"},
+	} {
+		if got := runCmd(t, ns, tc.cmd)[0].Error; (got == "") != (tc.err == "") || !strings.Contains(got, tc.err) {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+	}
+
+	if d := cmp.Diff(nets, vm.Networks); d != "" {
+		t.Errorf("networks (-want +got):\n%s", d)
+	}
+	if d := cmp.Diff(bonds, vm.Bonds, vmcTConfigOpts); d != "" {
+		t.Errorf("bonds (-want +got):\n%s", d)
+	}
+}
+
+// The path of the state, of the disks, and each other path of a saved
+// configuration can have a space.
+func TestSavedPathsWithSpace(t *testing.T) {
+	vmcTNamespace(t)
+
+	const p = "/my dir/a  b"
+	want := NewVMConfig()
+	for _, path := range []*string{&want.QemuPath, &want.KernelPath, &want.InitrdPath, &want.CdromPath, &want.MigratePath,
+		&want.TpmSocketPath, &want.FilesystemPath, &want.Preinit,
+		&want.SDKPath, &want.EmulatorPath, &want.ADBPath, &want.AVDDir} {
+		*path = p
+	}
+	want.Disks = DiskConfigs{{Path: p}, {Path: p + "2"}}
+
+	written := vmcTWrite(t, want)
+	if d := cmp.Diff(want, vmcTRead(t, written), vmcTConfigOpts); d != "" {
+		t.Errorf("read of the file (-want +got):\n%s\nwritten:\n%s", d, written)
+	}
+}
+
+func TestKillEndedVM(t *testing.T) {
+	vm := vmTKVM(t, 1, "vm0")
+	vm.State = VM_QUIT
+	wantErr(t, vm.Kill(), "invalid VM state to kill: 1 QUIT")
+}
+
+func TestVMInfoQinQ(t *testing.T) {
+	vm := vmTKVM(t, 1, "vm0", NetConfig{Tap: "t0", VLAN: 1, QinQ: true}, NetConfig{Tap: "t1", VLAN: 2},
+		NetConfig{Tap: "t2", VLAN: 3, QinQ: true}, NetConfig{Tap: "t3", VLAN: 4})
+	vm.Bonds = BondConfigs{{Name: "b0", VLAN: 3, QinQ: true, Interfaces: []int{1, 2}}, {Name: "b1", VLAN: 4, Interfaces: []int{3}}}
+
+	if got, err := vm.Info("qinq"); got != "[t0 (1), b0 (3)]" || err != nil {
+		t.Errorf("qinq column %q, error %v, want the free interface and the bond", got, err)
+	}
+}
+
+func TestVMConflictWarning(t *testing.T) {
+	ring := vmcTLog(t, log.WARN)
+	const mac = "00:00:00:00:00:0a"
+	a, b, c := vmTKVM(t, 1, "a", NetConfig{MAC: mac, VLAN: 1}), vmTKVM(t, 2, "b", NetConfig{MAC: mac, VLAN: 2}), vmTKVM(t, 3, "c", NetConfig{MAC: mac, VLAN: 1})
+	a.UUID, b.UUID, c.UUID = "a", "b", "c"
+
+	for _, tc := range []struct {
+		vm   *KvmVM
+		want bool
+	}{{b, false}, {c, true}} {
+		if err := a.conflicts(tc.vm.BaseVM); err != nil {
+			t.Errorf("VM %v: %v", tc.vm.Name, err)
+		}
+		if got := strings.Contains(strings.Join(ring.Dump(), ""), "duplicate MAC/VLAN: "+mac); got != tc.want {
+			t.Errorf("VM %v: warning %v, want %v", tc.vm.Name, got, tc.want)
+		}
+	}
+}
+
+// The files of a VM that cannot be written or removed are errors.
+func TestVMFileErrors(t *testing.T) {
+	vm := vmTKVM(t, 1, "vm0")
+	vmcTNamespace(t)
+	vm.UUID, vm.instancePath = "u", filepath.Join(*f_base, "gone")
+	alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
+
+	wantErr(t, vm.writeTaps(), "write instance taps file")
+	wantErr(t, writeVMConfig(vm), "no such file")
+
+	if err := os.WriteFile(filepath.Join(*f_base, "namespaces"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, vm.createInstancePathAlias(), "unable to create namespace dir")
+	if err := os.Remove(filepath.Join(*f_base, "namespaces")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := vm.createInstancePathAlias(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(alias); got != vm.instancePath || err != nil {
+		t.Errorf("alias %q, error %v, want %q", got, err, vm.instancePath)
+	}
+	// the alias has no target
+	wantErr(t, vm.createInstancePathAlias(), "file exists")
+	if err := os.Mkdir(vm.instancePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, vm.createInstancePathAlias(), "already exists")
+
+	// the os package refuses to remove a path that ends with a dot
+	vm.instancePath += "/."
+	wantErr(t, vm.Flush(), "invalid argument")
+}
+
+// vmTStuckVM is a VM that cannot leave cc.
+type vmTStuckVM struct{ *vmcTVM }
+
+func (v *vmTStuckVM) Disconnect(*ron.Server) error { return errors.New("stuck") }
+
+// Flush keeps a VM that cannot leave cc. FlushAll deletes it.
+func TestFlushDisconnectError(t *testing.T) {
+	rec := &vmcTCalls{}
+	k := vmTKVM(t, 1, "vm0")
+	k.State = VM_QUIT
+	ns := vmcTNamespace(t, &vmTStuckVM{&vmcTVM{KvmVM: k, rec: rec}})
+
+	if got := runCmdErr(t, ns, "vm flush vm0"); got != "stuck" || len(rec.calls) != 0 || len(vmcTIDs(ns)) != 1 {
+		t.Errorf("flush of one VM: error %q, calls %q, VMs %v", got, rec.calls, vmcTIDs(ns))
+	}
+	runCmdOK(t, ns, "vm flush")
+	if len(rec.calls) != 1 || len(vmcTIDs(ns)) != 0 {
+		t.Errorf("flush of all VMs: calls %q, VMs %v", rec.calls, vmcTIDs(ns))
 	}
 }

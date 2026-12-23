@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -47,4 +49,42 @@ func TestAffinityFilterLimits(t *testing.T) {
 			t.Errorf("filter %q: got filter %v and affinity %v, want no change", filter, ns.affinityFilter, ns.affinityEnabled)
 		}
 	}
+}
+
+func TestOptimizeCommand(t *testing.T) {
+	ns := nsTNew(t, "optimize")
+	old := ksmEnabled
+	t.Cleanup(func() { ksmEnabled = old })
+
+	check := func(want ...string) {
+		t.Helper()
+		if diff := cmp.Diff([][]string{want}, runCmdOK(t, ns, "optimize")[0].Tabular); diff != "" {
+			t.Errorf("optimize (-want +got):\n%s", diff)
+		}
+	}
+	ksmEnabled = false
+	check("disabled", "disabled", "disabled")
+	for _, cmd := range []string{"optimize ksm false", "clear optimize ksm"} {
+		if got := runCmdErr(t, ns, cmd); got != "ksm is not enabled" {
+			t.Errorf("%q: error %q", cmd, got)
+		}
+	}
+
+	ksmEnabled = true
+	if got := runCmdOK(t, ns, "optimize ksm")[0].Response; got != "true" {
+		t.Errorf("optimize ksm = %q", got)
+	}
+	runCmdOK(t, ns, "optimize hugepages /nosuch/pages")
+	check("enabled", "/nosuch/pages", "disabled")
+	if got := runCmdOK(t, ns, "optimize hugepages")[0].Response; got != "/nosuch/pages" {
+		t.Errorf("optimize hugepages = %q", got)
+	}
+
+	runCmdOK(t, ns, "clear optimize hugepages")
+	check("enabled", "disabled", "disabled")
+
+	ksmEnabled = false
+	runCmdOK(t, ns, "optimize hugepages /nosuch/pages")
+	runCmdOK(t, ns, "clear optimize")
+	check("disabled", "disabled", "disabled")
 }

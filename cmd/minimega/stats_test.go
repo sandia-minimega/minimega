@@ -217,3 +217,27 @@ func TestHostCommand(t *testing.T) {
 		t.Errorf("unknown field = %q", got)
 	}
 }
+
+func TestHostStatsErrors(t *testing.T) {
+	load := func() error { _, err := hostLoad(); return err }
+	mem := func() error { _, _, err := hostStatsMemory(); return err }
+	uptime := func() error { _, err := hostUptime(); return err }
+
+	for _, tc := range []struct {
+		file, in, err string
+		read          func() error
+	}{
+		{"loadavg", "0.31 0.28", "could not read loadavg", load},
+		{"uptime", "1", "malformed uptime", uptime},
+		{"uptime", "a b", "invalid duration", uptime},
+		{"meminfo", "MemTotal: x kB", "cannot parse meminfo MemTotal", mem},
+		{"meminfo", "MemFree: x kB", "cannot parse meminfo MemFree", mem},
+		{"meminfo", "Buffers: x kB", "cannot parse meminfo Buffers", mem},
+		{"meminfo", "Cached: x kB", "cannot parse meminfo Cached", mem},
+	} {
+		vmTHostProc(t, map[string]string{tc.file: tc.in})
+		wantErr(t, tc.read(), tc.err)
+		vmTHostProc(t, nil)
+		wantErr(t, tc.read(), "no such file")
+	}
+}

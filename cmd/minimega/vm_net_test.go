@@ -308,3 +308,26 @@ func TestClearBondOfOtherVM(t *testing.T) {
 		t.Error("the bond b0 of vm0 is gone")
 	}
 }
+
+func TestQosCommands(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+
+	runCmdOK(t, ns, "qos add vm0 1 loss 5")
+	runCmdOK(t, ns, "qos add vm0 1 delay 10ms")
+	if got, err := vm.Info("qos"); got != "[1: loss 5 delay 10ms]" || err != nil {
+		t.Errorf("qos column %q, error %v", got, err)
+	}
+	runCmdOK(t, ns, "qos add vm0 0 rate 2 mbit")
+	if got, err := vm.Info("qos"); got != "[0: rate 2mbit, 1: loss 5 delay 10ms]" || err != nil {
+		t.Errorf("qos column with a rate %q, error %v", got, err)
+	}
+	runCmdOK(t, ns, "clear qos vm0 0")
+	if got, err := vm.Info("qos"); got != "[1: loss 5 delay 10ms]" || err != nil {
+		t.Errorf("qos column after the clear of interface 0 %q, error %v", got, err)
+	}
+	runCmdOK(t, ns, "clear qos vm0 1")
+	if got, err := vm.Info("qos"); got != "[]" || err != nil {
+		t.Errorf("qos column after the clear %q, error %v", got, err)
+	}
+}
