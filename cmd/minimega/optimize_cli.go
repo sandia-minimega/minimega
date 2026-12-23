@@ -202,7 +202,9 @@ func cliOptimizeClear(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 			return ns.enableAffinity()
 		}
 	case c.BoolArgs["affinity"]:
-		ns.disableAffinity()
+		if ns.affinityOn() {
+			return ns.disableAffinity()
+		}
 	case c.BoolArgs["hugepages"]:
 		ns.hugepagesMountPath = ""
 	case c.BoolArgs["ksm"]:
@@ -216,7 +218,9 @@ func cliOptimizeClear(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 
 		ns.hugepagesMountPath = ""
 		ns.setAffinityFilter(nil)
-		ns.disableAffinity()
+		if ns.affinityOn() {
+			return ns.disableAffinity()
+		}
 	}
 
 	return nil

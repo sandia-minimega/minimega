@@ -197,3 +197,28 @@ func TestVLANAlias(t *testing.T) {
 		}
 	}
 }
+
+// Bug: "clear optimize" and "clear optimize affinity" reported success when the
+// affinity of a running VM did not change.
+func TestClearOptimizeAffinityError(t *testing.T) {
+	ns := nsTNew(t, "optimize")
+	nsTTaskset(t, "exit 0")
+	ns.VMs.m[1] = pidVM{VM: nsTVM(1, ns.Name, "a"), pid: os.Getpid()}
+
+	for _, cmd := range []string{"clear optimize affinity", "clear optimize"} {
+		nsTTaskset(t, "exit 0")
+		runCmdOK(t, ns, "optimize affinity true")
+		nsTTaskset(t, "exit 1")
+		if got := runCmd(t, ns, cmd)[0].Error; !strings.Contains(got, "unable to clear affinity") {
+			t.Errorf("%q: error %q, want one about the affinity", cmd, got)
+		}
+
+		nsTTaskset(t, "exit 0")
+		runCmdOK(t, ns, cmd)
+		if ns.affinityOn() {
+			t.Errorf("%q: affinity is still on", cmd)
+		}
+		// nothing to do is not an error
+		runCmdOK(t, ns, cmd)
+	}
+}
