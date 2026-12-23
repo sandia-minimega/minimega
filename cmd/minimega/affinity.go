@@ -145,11 +145,15 @@ func setAffinity(cpu string, pid int) error {
 	return nil
 }
 
+// allCPUs has each CPU number that Linux can have. taskset ignores the numbers
+// that the host does not have.
+const allCPUs = "0-8191"
+
 // clearAffinity removes the affinity for a PID.
 func clearAffinity(pid int) error {
 	log.Debug("clear affinity for %v", pid)
 
-	out, err := processWrapper("taskset", "-p", "0xffffffffffffffff", strconv.Itoa(pid))
+	out, err := processWrapper("taskset", "-a", "-c", "-p", allCPUs, strconv.Itoa(pid))
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, out)
 	}
