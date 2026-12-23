@@ -492,6 +492,8 @@ func TestStatusUpdates(t *testing.T) {
 		{"status updates", "status update frequency: 5s|"},
 		{"status updates x", "|invalid frequency duration provided"},
 		{"status updates", "status update frequency: 5s|"},
+		{"status updates -5s", "|invalid frequency duration provided"},
+		{"status updates", "status update frequency: 5s|"},
 		{"status updates 0", "|"},
 		{"status updates", "status updates disabled|"},
 	} {
@@ -532,15 +534,36 @@ func TestQuit(t *testing.T) {
 		closed(t)
 	})
 
-	t.Run("bad delay", func(t *testing.T) {
-		fresh(t)
-		runCmdErr(t, ns, "quit x")
-		select {
-		case <-shutdown:
-			t.Error("a bad delay started the shutdown")
-		default:
+	// "quit" with this delay leaves a goroutine that sleeps, so call the check
+	t.Run("longest delay", func(t *testing.T) {
+		if got, err := parseQuitDelay("9223372036"); int64(got) != 9223372036 || err != nil {
+			t.Errorf("got %v, %v; want 9223372036", got, err)
 		}
 	})
+
+	const rangeErr = "delay must be from 0 to 9223372036 seconds"
+
+	for _, tc := range []struct{ delay, want string }{
+		{"x", `strconv.Atoi: parsing "x": invalid syntax`},
+		{"-5", rangeErr},
+		{"9223372037", rangeErr},
+	} {
+		t.Run("bad delay "+tc.delay, func(t *testing.T) {
+			fresh(t)
+			resps := cliTFlat(runCmd(t, ns, "quit "+tc.delay))
+			if diff := cmp.Diff([]string{"|" + tc.want}, resps); diff != "" {
+				t.Errorf("responses (-want +got):\n%s", diff)
+			}
+			if resps[0] == "quitting after "+tc.delay+" seconds|" {
+				closed(t) // or it ends a later subtest
+			}
+			select {
+			case <-shutdown:
+				t.Error("a bad delay started the shutdown")
+			default:
+			}
+		})
+	}
 }
 
 func TestClearAll(t *testing.T) {

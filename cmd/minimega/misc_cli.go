@@ -97,7 +97,8 @@ var miscCLIHandlers = []minicli.Handler{
 		HelpShort: "quit minimega",
 		HelpLong: `
 Quit minimega. An optional integer argument X allows deferring the quit call
-for X seconds. This is useful for telling a mesh of minimega nodes to quit.
+for X seconds. This is useful for telling a mesh of minimega nodes to quit. X
+must be from 0 to 9223372036.
 
 quit will not return a response to the cli, control socket, or meshage, it will
 simply exit. meshage connected nodes catch this and will remove the quit node
@@ -158,7 +159,7 @@ caller to show progress.
 
 By default, the status update frequency is 3s. Status updates can be disabled by
 setting this value to 0. Otherwise, when setting update frequency, valid Go time
-units must be used ("5s", "1m", etc.).`,
+units must be used ("5s", "1m", etc.). The frequency cannot be negative.`,
 		Patterns: []string{
 			"status updates [frequency]",
 		},
@@ -221,9 +222,26 @@ If an argument was not set by CLI, the default value is displayed.`,
 	},
 }
 
+// maxQuitDelay is the longest delay of quit in seconds that a Duration can hold.
+const maxQuitDelay = int64(math.MaxInt64 / time.Second)
+
+// parseQuitDelay returns the delay of quit in seconds.
+func parseQuitDelay(v string) (int, error) {
+	delay, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, err
+	}
+
+	if delay < 0 || int64(delay) > maxQuitDelay {
+		return 0, fmt.Errorf("delay must be from 0 to %v seconds", maxQuitDelay)
+	}
+
+	return delay, nil
+}
+
 func cliQuit(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if v, ok := c.StringArgs["delay"]; ok {
-		delay, err := strconv.Atoi(v)
+		delay, err := parseQuitDelay(v)
 		if err != nil {
 			return err
 		}
@@ -392,7 +410,7 @@ func cliStatusUpdates(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 	freq := c.StringArgs["frequency"]
 
 	duration, err := time.ParseDuration(freq)
-	if err != nil {
+	if err != nil || duration < 0 {
 		return fmt.Errorf("invalid frequency duration provided")
 	}
 
