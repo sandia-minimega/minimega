@@ -547,3 +547,30 @@ func TestProcStatsOrder(t *testing.T) {
 		t.Errorf("VMs (-want +got):\n%s", d)
 	}
 }
+
+// Bug: with a base folder behind a link, each recovered VM had the ID 0, so only
+// one of them stayed.
+func TestRecoverLinkedBase(t *testing.T) {
+	ns := recTNamespace(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(*f_base, link); err != nil {
+		t.Fatal(err)
+	}
+	*f_base = link // the cleanup of ns sets the old value
+
+	for _, id := range []int{4, 9} {
+		recTVM(t, ns, id, map[string]string{"name": "vm" + strconv.Itoa(id), "config": "", "state": "QUIT"})
+	}
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := vmcTIDs(ns), []int{4, 9}; !slices.Equal(got, want) {
+		t.Fatalf("VMs = %v, want %v", got, want)
+	}
+	for id, vm := range ns.VMs.m {
+		if want := filepath.Join(link, strconv.Itoa(id)); vm.GetID() != id || vm.GetName() != "vm"+strconv.Itoa(id) || vm.GetInstancePath() != want {
+			t.Errorf("VM %v has the ID %v, the name %q, and the folder %v, want %v", id, vm.GetID(), vm.GetName(), vm.GetInstancePath(), want)
+		}
+	}
+}

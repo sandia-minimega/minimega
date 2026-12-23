@@ -994,3 +994,79 @@ func TestRecoverVMsNamespacesWalkError(t *testing.T) {
 		t.Errorf("RecoverVMs() = %v, want nil", got)
 	}
 }
+
+// Bug: with a root behind a link, no VM had its ID, and a VM with a QEMU was
+// skipped.
+func TestRecoverVMsLinkedRoot(t *testing.T) {
+	logs := captureLog(t, log.WARN)
+	fakeProc(t, map[string]string{
+		"100/stat":    qemuStat(100),
+		"100/cmdline": cmdline("qemu-system-x86_64", "-name", "1", "-uuid", "u-run"),
+	})
+
+	dir := newRoot(t)
+	root := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "base"), root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "base"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	addVM(t, root, "a", "u-quit", "2", ptr("QUIT"))
+	addVM(t, root, "a", "u-run", "1", ptr("RUNNING"))
+
+	got, err := RecoverVMs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]MinimegaQemuKVM{"a": {
+		{QemuProcess: QemuProcess{UUID: "u-quit", VMID: "2"}, Namespace: "a", State: "QUIT"},
+		{QemuProcess: QemuProcess{PID: 100, UUID: "u-run", VMID: "1"}, Namespace: "a", State: "RUNNING"},
+	}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RecoverVMs() mismatch (-want +got):\n%s", diff)
+	}
+	if logs.String() != "" {
+		t.Errorf("log = %q, want none", logs.String())
+	}
+}
+
+// Bug: a link to a folder that is not the folder of a VM gave a VM with the ID 0.
+func TestRecoverVMsNotAVMFolder(t *testing.T) {
+	logs := captureLog(t, log.ERROR)
+	fakeProc(t, nil)
+
+	root := newRoot(t)
+	addVM(t, root, "a", "u-good", "3", ptr("QUIT"))
+	outside := newRoot(t)
+
+	links := map[string]string{
+		"u-outside": outside,
+		"u-parent":  filepath.Dir(root),
+		"u-root":    root,
+		"u-deeper":  filepath.Join(root, "3", "4"),
+		"u-name":    filepath.Join(root, "namespaces"),
+	}
+	if err := os.Mkdir(links["u-deeper"], 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for uuid, target := range links {
+		if err := os.Symlink(target, filepath.Join(root, "namespaces", "a", uuid)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := RecoverVMs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]MinimegaQemuKVM{"a": {{QemuProcess: QemuProcess{UUID: "u-good", VMID: "3"}, Namespace: "a", State: "QUIT"}}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RecoverVMs() mismatch (-want +got):\n%s", diff)
+	}
+	for uuid, target := range links {
+		if want := fmt.Sprintf("vm %s in namespace a has the folder %s, which has no VM ID -- skipping", uuid, target); !strings.Contains(logs.String(), want) {
+			t.Errorf("log = %q, want it to contain %q", logs.String(), want)
+		}
+	}
+}

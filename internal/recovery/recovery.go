@@ -38,10 +38,10 @@ type MinimegaQemuKVM struct {
 // ERROR or QUIT whose QEMU runs is returned as PAUSED.
 //
 // RecoverVMs skips a path under the namespaces directory that it cannot read,
-// a VM whose state file it cannot read, and a VM in BUILDING, RUNNING, or
-// PAUSED whose QEMU process has another VM ID. It logs a warning for each one
-// and returns the other VMs. It returns an error only when it cannot read the
-// namespaces directory itself or the list of QEMU processes.
+// a link to a folder that has no VM ID, a VM whose state file it cannot read,
+// and a VM in BUILDING, RUNNING, or PAUSED whose QEMU process has another VM ID.
+// It logs each one and returns the other VMs. It returns an error only when it
+// cannot read the namespaces directory itself or the list of QEMU processes.
 func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 	nsDir := filepath.Join(root, "namespaces")
 
@@ -57,6 +57,14 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 	procs, err := processes()
 	if err != nil {
 		return nil, fmt.Errorf("discovering QEMU processes: %w", err)
+	}
+
+	// the link of each VM is resolved below, so its ID is relative to this path
+	base := root
+	if resolved, err := filepath.EvalSymlinks(root); err != nil {
+		log.Warn("cannot resolve the links of %s: %v", root, err)
+	} else {
+		base = resolved
 	}
 
 	// namespace --> slice of minimega KVMs
@@ -92,7 +100,14 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 			return nil
 		}
 
-		vmid, _ := filepath.Rel(root, link)
+		vmid, err := filepath.Rel(base, link)
+		if err == nil {
+			_, err = strconv.Atoi(vmid)
+		}
+		if err != nil {
+			log.Error("vm %s in namespace %s has the folder %s, which has no VM ID -- skipping", details[1], details[0], link)
+			return nil
+		}
 
 		vm := MinimegaQemuKVM{
 			QemuProcess: QemuProcess{
