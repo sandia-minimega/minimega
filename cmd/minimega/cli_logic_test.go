@@ -722,6 +722,33 @@ func TestCLIPreprocessHTTPErrors(t *testing.T) {
 	}
 }
 
+// "file:" read the name as a URL, so it cut the name at a "#" or a "?".
+func TestCLIPreprocessFileNames(t *testing.T) {
+	base := cliTFiles(t)
+
+	for _, tc := range []struct{ in, want string }{
+		{"file:a#b", base + "/a#b"},
+		{"file:a?b", base + "/a?b"},
+		{"file:a?", base + "/a?"},
+		{"file:#x", base + "/#x"},
+		{"file:a#100%", base + "/a#100%"},
+		{"FILE:a#b", base + "/a#b"},
+		{"file:a%20b", base + "/a%20b"},
+		{"file:", "file:"},
+		{"file:/abs#x", "file:/abs#x"},
+		{"file://h/x?y", "file://h/x?y"},
+	} {
+		if got, err := cliPreprocess(tc.in); err != nil || got != tc.want {
+			t.Errorf("%q: got %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+
+	disk, err := ParseDiskConfig("file:disk#1.qcow2,virtio", false)
+	if want := base + "/disk#1.qcow2"; err != nil || disk.Path != want {
+		t.Errorf("path of the disk = %q, %v; want %q", disk.Path, err, want)
+	}
+}
+
 func TestCLIPreprocessTarForms(t *testing.T) {
 	const topErr = "unable to handle tar without a single top-level directory"
 

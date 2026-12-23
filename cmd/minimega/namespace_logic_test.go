@@ -219,7 +219,7 @@ func TestSaveNameLoads(t *testing.T) {
 	ns := nsTNew(t, "saved")
 	useEmptyMesh(t)
 
-	for i, name := range []string{"plain", "a b", "it's", "\\", "a;b&c|d>e", "a*(b)[c]", "a\u200bb", "\U0001f468\u200d\U0001f4bb"} {
+	for i, name := range []string{"plain", "a b", "it's", "\\", "a;b&c|d>e", "a*(b)[c]", "a\u200bb", "\U0001f468\u200d\U0001f4bb", "a#b", "a?b", "a\x01b"} {
 		for _, abs := range []bool{false, true} {
 			t.Run(fmt.Sprint(strconv.QuoteToASCII(name), " ", abs), func(t *testing.T) {
 				vm, rec := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
@@ -341,7 +341,7 @@ func TestSaveNameRefused(t *testing.T) {
 	vm.Disks = DiskConfigs{{Path: "/one.qc2"}}
 	vms := []VM{nsTVM(2, ns.Name, "ct"), vm}
 
-	for _, name := range []string{`a"b`, "a,b", "a  b", "a\tb", "a\u00a0b", "a\x01b", "a#b", "a?b", "/x/a,b"} {
+	for _, name := range []string{`a"b`, "a,b", "a  b", "a\tb", "a\u00a0b", "/x/a,b"} {
 		if got, want := runCmdErr(t, ns, "ns save "+forceQuoteArg(name)), fmt.Sprintf("invalid name %q", name); !strings.HasPrefix(got, want) {
 			t.Errorf("error = %q, want %q", got, want)
 		}

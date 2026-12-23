@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1096,14 +1095,8 @@ func checkSaveName(name string, vms []VM) error {
 		ok = false
 	}
 
-	if !filepath.IsAbs(name) {
-		// the preprocessor parses "file:" paths as URLs
-		u, err := url.Parse("file:saved" + path)
-		ok = ok && err == nil && u.Opaque == "saved"+path
-	}
-
 	if !ok {
-		return fmt.Errorf("invalid name %q: the path of a KVM VM in the launch script cannot have a double quote, a variable such as $x, a tab, or repeated spaces, or a comma when a VM has a disk. A relative path also cannot have a #, a ?, or a control character", name)
+		return fmt.Errorf("invalid name %q: the path of a KVM VM in the launch script cannot have a double quote, a variable such as $x, a tab, or repeated spaces, or a comma when a VM has a disk", name)
 	}
 
 	return nil

@@ -123,8 +123,9 @@ vm config disk file:foo.qcow2
 ```
 
 This will transfer the file `foo.qcow2` to the local node, and block until the
-file transfer is complete. Once complete, the path will be replaced with local
-reference to the file:
+file transfer is complete. Put quotes around a name that contains a `#`, such as
+`"file:disk#1.qcow2"`, because `#` starts a comment. Once complete, the path
+will be replaced with local reference to the file:
 
 ```text
 minimega$ vm config disk file:foo.qcow2

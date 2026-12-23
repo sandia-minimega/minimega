@@ -565,22 +565,25 @@ func cliPreprocess(v string) (string, error) {
 	v = os.ExpandEnv(v)
 
 	u, err := url.Parse(v)
-	if n := len("tar:"); len(v) >= n && strings.EqualFold(v[:n], "tar:") {
-		// the name of an archive, such as /a/100%.tar, can be an invalid URL
-		u, err = &url.URL{Scheme: "tar"}, nil
+	for _, scheme := range []string{"file", "tar"} {
+		// a file name, such as a#b or /a/100%.tar, is not a URL
+		if n := len(scheme); len(v) > n && v[n] == ':' && strings.EqualFold(v[:n], scheme) {
+			u, err = &url.URL{Scheme: scheme}, nil
+		}
 	}
 
 	if err == nil {
 		switch u.Scheme {
 		case "file":
-			// iomeshage files are opaque ("file:name"). Leave "file://path",
-			// such as a plumber file terminal, to the command.
-			if u.Opaque == "" {
+			// iomeshage files have a relative name ("file:name"). Leave
+			// "file://path", such as a plumber file terminal, to the command.
+			name := v[len("file:"):]
+			if name == "" || name[0] == '/' {
 				return v, nil
 			}
 
 			log.Debug("file preprocessor")
-			return iomHelper(u.Opaque, "")
+			return iomHelper(name, "")
 		case "http", "https":
 			log.Debug("http/s preprocessor")
 
