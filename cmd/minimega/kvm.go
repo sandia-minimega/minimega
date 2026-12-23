@@ -44,8 +44,10 @@ const (
 	DEV_PER_VIRTIO = 30 // Max of 30 virtio ports/device (0 and 32 are reserved)
 
 	QMP_CONNECT_RETRY = 50
-	QMP_CONNECT_DELAY = 100
 )
+
+// qmpConnectDelay is the pause between two tries to connect to the QMP socket.
+var qmpConnectDelay = 100 * time.Millisecond
 
 type KVMConfig struct {
 	// Set the QEMU binary to invoke. A name or a relative path is a file in the
@@ -807,8 +809,6 @@ func (vm *KvmVM) Screenshot(size int) ([]byte, error) {
 }
 
 func (vm *KvmVM) connectQMP() (err error) {
-	delay := QMP_CONNECT_DELAY * time.Millisecond
-
 	for count := 0; count < QMP_CONNECT_RETRY; count++ {
 		vm.q, err = qmp.Dial(vm.path("qmp"))
 		if err == nil {
@@ -816,8 +816,8 @@ func (vm *KvmVM) connectQMP() (err error) {
 			return
 		}
 
-		log.Debug("qmp dial to %v : %v, redialing in %v", vm.ID, err, delay)
-		time.Sleep(delay)
+		log.Debug("qmp dial to %v : %v, redialing in %v", vm.ID, err, qmpConnectDelay)
+		time.Sleep(qmpConnectDelay)
 	}
 
 	// Never connected successfully
