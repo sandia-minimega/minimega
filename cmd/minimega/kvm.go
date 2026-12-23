@@ -1340,7 +1340,7 @@ func (vm *KvmVM) Hotplug(f, version, serial string) error {
 
 	r, err = vm.q.USBDeviceAdd(hid, bus, serial)
 	if err = hmpResult(r, err); err != nil {
-		if _, derr := vm.q.DriveDel(hid); derr != nil {
+		if derr := hmpResult(vm.q.DriveDel(hid)); derr != nil {
 			log.Error("unable to remove drive %v: %v", hid, derr)
 		}
 		return fmt.Errorf("device_add: %v", err)

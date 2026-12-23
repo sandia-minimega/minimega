@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // Bug: a launch did not wait for the files of a glob.
@@ -85,5 +87,43 @@ func TestSaveJobQueryError(t *testing.T) {
 				t.Errorf("%v drive-backup commands, want %v", n, tt.copies)
 			}
 		})
+	}
+}
+
+// kvmTVerbs returns the names of the HMP commands, and each delete in full.
+func kvmTVerbs(rec *qmpRecorder) []string {
+	var res []string
+	for _, line := range hmpLines(rec) {
+		verb, _, _ := strings.Cut(line, " ")
+		if strings.HasSuffix(verb, "_del") {
+			verb = line
+		}
+		res = append(res, verb)
+	}
+
+	return res
+}
+
+// Bug: when the removal of a drive failed after a failed hotplug, the log had
+// no word about it.
+func TestHotplugRollbackError(t *testing.T) {
+	logs := vmcTLog(t, log.ERROR)
+	vm, rec := newTestHotplugKVM(t, map[string]string{
+		"device_add ": "Error: Bus 'usb-bus.0' not found\r\n",
+		"drive_del ":  "Error: Device 'hotplug0' is in use\r\n",
+	})
+
+	if err := vm.Hotplug("/img", "", ""); err == nil || err.Error() != "device_add: Error: Bus 'usb-bus.0' not found" {
+		t.Errorf("error %v, want the one of device_add", err)
+	}
+	if len(vm.hotplug) != 0 {
+		t.Errorf("records %v, want none", vm.hotplug)
+	}
+	if d := cmp.Diff([]string{"drive_add", "device_add", "drive_del hotplug0"}, kvmTVerbs(rec)); d != "" {
+		t.Errorf("commands (-want +got):\n%s", d)
+	}
+	want := "unable to remove drive hotplug0: Error: Device 'hotplug0' is in use"
+	if got := strings.Join(logs.Dump(), ""); !strings.Contains(got, want) {
+		t.Errorf("log %q, want %q", got, want)
 	}
 }
