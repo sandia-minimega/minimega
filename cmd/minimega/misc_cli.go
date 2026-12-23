@@ -33,6 +33,31 @@ var cpuProfileOut io.WriteCloser
 // cpuProfileLock guards cpuProfileOut.
 var cpuProfileLock sync.Mutex
 
+// profileFile keeps the first write error for Close, because runtime/pprof
+// drops the write errors of the heap and CPU profiles.
+type profileFile struct {
+	*os.File
+	err error
+}
+
+func (p *profileFile) Write(b []byte) (int, error) {
+	n, err := p.File.Write(b)
+	if p.err == nil {
+		p.err = err
+	}
+
+	return n, err
+}
+
+func (p *profileFile) Close() error {
+	err := p.File.Close()
+	if p.err != nil {
+		return p.err
+	}
+
+	return err
+}
+
 // cpuProfileExitWait is how long stopCPUProfileAtExit waits for the lock.
 var cpuProfileExitWait = 2 * time.Second
 
@@ -55,6 +80,16 @@ func stopCPUProfileAtExit() {
 		cpuProfileOut.Close()
 		cpuProfileOut = nil
 	}
+}
+
+// writeProfile writes the named profile to f and closes f.
+func writeProfile(f *profileFile, name string, debug int) error {
+	err := pprof.Lookup(name).WriteTo(f, debug)
+	if err2 := f.Close(); err == nil {
+		err = err2
+	}
+
+	return err
 }
 
 var miscCLIHandlers = []minicli.Handler{
@@ -360,7 +395,7 @@ func cliDebug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		return errors.New("CPU profile still running")
 	}
 
-	var f *os.File
+	f := &profileFile{}
 	if dst != "" {
 		// make sure path is relative to files if not absolute
 		if !filepath.IsAbs(dst) {
@@ -370,20 +405,20 @@ func cliDebug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		log.Info("writing debug info to %v", dst)
 
 		var err error
-		if f, err = os.Create(dst); err != nil {
+		if f.File, err = os.Create(dst); err != nil {
 			return err
 		}
 	}
 
 	if c.BoolArgs["memory"] {
-		defer f.Close()
-
-		return pprof.Lookup("heap").WriteTo(f, 0)
+		return writeProfile(f, "heap", 0)
 	} else if c.BoolArgs["goroutine"] {
-		defer f.Close()
-
-		return pprof.Lookup("goroutine").WriteTo(f, 2)
+		return writeProfile(f, "goroutine", 2)
 	} else if c.BoolArgs["cpu"] && c.BoolArgs["start"] {
+		if f.File == nil {
+			return os.ErrInvalid
+		}
+
 		if err := pprof.StartCPUProfile(f); err != nil {
 			f.Close()
 			return err
@@ -397,12 +432,10 @@ func cliDebug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		}
 
 		pprof.StopCPUProfile()
-		if err := cpuProfileOut.Close(); err != nil {
-			return err
-		}
-
+		err := cpuProfileOut.Close()
 		cpuProfileOut = nil
-		return nil
+
+		return err
 	}
 
 	// Otherwise, return information about the runtime environment

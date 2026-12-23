@@ -68,6 +68,43 @@ func TestDebugCPUParallel(t *testing.T) {
 	}
 }
 
+// "debug" reported success for a profile that it did not write, and an empty
+// file name left a CPU profile that no stop could end.
+func TestDebugReportsWriteErrors(t *testing.T) {
+	cliTFiles(t)
+	ns := cliTNamespace(t, "debug-write-errors")
+
+	const (
+		invalid = "|invalid argument"
+		full    = "|write /dev/full: no space left on device"
+	)
+
+	for _, tc := range []struct {
+		cmds []string
+		want []string
+	}{
+		{[]string{"debug memory /dev/full"}, []string{full}},
+		{[]string{"debug goroutine /dev/full"}, []string{full}},
+		{[]string{"debug cpu start /dev/full", "debug cpu stop"}, []string{"|", full}},
+		{[]string{`debug memory ""`}, []string{invalid}},
+		{[]string{`debug goroutine ""`}, []string{invalid}},
+		{[]string{`debug cpu start ""`, "debug cpu stop"}, []string{invalid, "|CPU profile not running"}},
+	} {
+		t.Run(tc.cmds[0], func(t *testing.T) {
+			var got []string
+			for _, cmd := range tc.cmds {
+				got = append(got, cliTFlat(runCmd(t, ns, cmd))...)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("responses (-want +got):\n%s", diff)
+			}
+
+			runCmdOK(t, ns, "debug cpu start next")
+			runCmdOK(t, ns, "debug cpu stop")
+		})
+	}
+}
+
 // cliTProfileOpen reports whether a CPU profile runs.
 func cliTProfileOpen() bool {
 	cpuProfileLock.Lock()
