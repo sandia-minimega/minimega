@@ -59,7 +59,7 @@ newly-created namespace includes all nodes in the mesh **except** the local node
 which is treated as the head node. When there are not any nodes in the mesh, the
 namespace includes just the local node.
 
-The names `all` and `..` are reserved.
+The names `all`, `.`, and `..` are reserved.
 
 To return to the default namespace, use:
 

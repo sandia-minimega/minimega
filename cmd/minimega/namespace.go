@@ -1427,7 +1427,7 @@ func checkNamespaceName(name string) error {
 		return validNameErr
 	}
 
-	if (isReserved(name) || name == "..") && !slices.Contains(ListNamespaces(), name) {
+	if (isReserved(name) || name == "." || name == "..") && !slices.Contains(ListNamespaces(), name) {
 		return fmt.Errorf("`%s` is a reserved word -- cannot use for namespace name", name)
 	}
 

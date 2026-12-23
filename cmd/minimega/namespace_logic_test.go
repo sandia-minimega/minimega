@@ -744,7 +744,7 @@ func TestNamespaceCommand(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{Wildcard, ".."} {
+	for _, name := range []string{Wildcard, ".", ".."} {
 		script := filepath.Join(t.TempDir(), "ns.mm")
 		if err := os.WriteFile(script, []byte("namespace "+name+"\n"), 0o600); err != nil {
 			t.Fatal(err)

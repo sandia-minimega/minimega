@@ -33,7 +33,8 @@ With no arguments, "namespace" prints summary info about namespaces:
 - active : active or not
 
 When a namespace is specified, it changes the active namespace or runs a single
-command in the different namespace. The names "all" and ".." are reserved.`,
+command in the different namespace. The names "all", ".", and ".."
+are reserved.`,
 		Patterns: []string{
 			"namespace [name]",
 			"namespace <name> (command)",
