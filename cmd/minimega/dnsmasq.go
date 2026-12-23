@@ -307,6 +307,10 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		}
 	}
 
+	if err := checkSingleLine(c.StringArgs); err != nil {
+		return err
+	}
+
 	if c.BoolArgs["ip"] {
 		mac := c.StringArgs["mac"]
 		ip := c.StringArgs["ip"]
