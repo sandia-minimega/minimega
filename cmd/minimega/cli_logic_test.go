@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -719,6 +720,40 @@ func TestCLIPreprocessHTTPErrors(t *testing.T) {
 
 	if diff := cmp.Diff([]string{"reg"}, cliTDir(t, base)); diff != "" {
 		t.Errorf("files (-want +got):\n%s", diff)
+	}
+}
+
+// A URL with no file name gave the files folder, with no error.
+func TestCLIPreprocessURLWithoutFile(t *testing.T) {
+	base := cliTFiles(t)
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		io.WriteString(w, "data")
+	}))
+	defer srv.Close()
+
+	for _, path := range []string{"", "/", "/..", "/?a=b", base, base + "/", "-filepath with a slash"} {
+		in := srv.URL + path
+		if path == "-filepath with a slash" {
+			in, *f_iomBase = srv.URL+"/", base+"/"
+		}
+		got, err := cliPreprocess(in)
+		if want := "unable to download " + in + ": URL has no file name"; got != "" || err == nil || err.Error() != want {
+			t.Errorf("%q: got %q, %v; want no path and %q", path, got, err, want)
+		}
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("the server got %d requests, want 0", n)
+	}
+
+	got, err := cliPreprocess(srv.URL + "/ok/")
+	if want := filepath.Join(base, "ok"); err != nil || got != want {
+		t.Fatalf("got %q, %v; want %q", got, err, want)
+	}
+	if b, err := os.ReadFile(got); err != nil || string(b) != "data" {
+		t.Errorf("downloaded file = %q, %v; want data", b, err)
 	}
 }
 

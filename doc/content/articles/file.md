@@ -165,6 +165,7 @@ Similar to the `file:` prefix, an HTTP(s) URL can be supplied anywhere minimega
 expects a file on disk. minimega will block while it downloads the file to the
 iomeshage directory. If the file already exists in iomeshage (on any node), the
 iomeshage version will be fetched instead of requesting the file from the URL.
+A URL without a file name, such as `http://example.com/`, returns an error.
 For example, to create a VM based on an Ubuntu cloud image:
 
 ```text

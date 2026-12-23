@@ -588,6 +588,9 @@ func cliPreprocess(v string) (string, error) {
 			log.Debug("http/s preprocessor")
 
 			dst := downloadPath(u)
+			if dst == filepath.Clean(*f_iomBase) {
+				return "", fmt.Errorf("unable to download %v: URL has no file name", v)
+			}
 
 			// Check if we've already downloaded the file. On a single node,
 			// iomHelper succeeds whether or not the file exists.
