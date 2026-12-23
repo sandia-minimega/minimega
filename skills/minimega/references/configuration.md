@@ -66,8 +66,9 @@ These set the default of the flag with the same purpose: `MM_BASE`,
 
 ## Docker container
 
-The image starts Open vSwitch and miniweb, then runs minimega with `-nostdin`
-and flags made from these variables:
+minimega and miniweb have separate images and containers. The minimega image
+starts Open vSwitch, then runs minimega with `-nostdin`. The miniweb image runs
+only miniweb. The images make the flags from these variables:
 
 - `MM_BASE`, `MM_FILEPATH`, `MM_BROADCAST`, `MM_VLANRANGE`, `MM_PORT`,
   `MM_DEGREE`, `MM_CONTEXT`, `MM_LOGLEVEL`, `MM_LOGFILE`, `MM_FORCE`,
@@ -76,16 +77,21 @@ and flags made from these variables:
 - `MM_APPEND` adds flags that have no variable, such as `-hashfiles` or
   `-headnode=<node>`. It is split on spaces and comes last, so a flag in it
   replaces the same flag from a variable.
-- `MINIWEB_ROOT`, `MINIWEB_HOST`, and `MINIWEB_PORT` configure miniweb.
+- `MINIWEB_ROOT`, `MINIWEB_HOST`, `MINIWEB_PORT`, `MINIWEB_BASE`,
+  `MINIWEB_LOGLEVEL`, `MINIWEB_LOGFILE`, `MINIWEB_NAMESPACE`,
+  `MINIWEB_PASSWORDS`, `MINIWEB_CERT`, `MINIWEB_KEY`, and `MINIWEB_CONSOLE`
+  configure miniweb. `MINIWEB_APPEND` adds miniweb flags and is split on
+  spaces.
 - `OVS_APPEND` adds `ovs-ctl start` arguments. `OVS_HOST_IFACE` is
   `<bridge>:<port>[,<port>...]`.
 
 Set them with Docker `-e`, with Compose `environment` or `env_file`, or in a
-file mounted at `/etc/default/minimega`. For each variable the order is: a
-container environment value that is not empty, then the file, then the image
-default. The file holds plain `KEY=value` lines; only surrounding double
-quotes are removed. Only `MM_APPEND` and `OVS_APPEND` can contain spaces. No
-value can contain shell characters.
+file mounted at `/etc/default/minimega` in each container that uses it. For
+each variable the order is: a container environment value that is not empty,
+then the file, then the image default. The file holds plain `KEY=value` lines;
+only surrounding double quotes are removed. Of the `MM_*` and `OVS_*` values,
+only `MM_APPEND` and `OVS_APPEND` can contain spaces, and none can contain
+shell characters.
 
 - **The image defaults are not the binary defaults**: `MM_DEGREE=1`,
   `MM_LOGLEVEL=info`, `MM_LOGFILE=/var/log/minimega.log`, and `MM_FORCE=true`.
@@ -93,12 +99,21 @@ value can contain shell characters.
   minimega mm ...` and the Compose health check (`mm version`) read `MM_BASE`
   from the container environment, not from that file. Set `MM_BASE` in the
   container environment, or pass `mm -base=<path> ...` and change the health
-  check. Also change the `/tmp/minimega` volume in the Compose file when the
-  host needs the socket or the files.
-- A change to `MM_PORT` or `MINIWEB_PORT` needs the same change to the
-  published ports.
-- A command after the image name replaces the startup script, so Open vSwitch,
-  miniweb, and minimega do not start.
+  check. Also set `MINIWEB_BASE` to the same path, and change the
+  `/tmp/minimega` volume in the Compose file when the host or miniweb needs the
+  socket or the files.
+- **miniweb runs in the network namespace of the minimega container.** So the
+  minimega container publishes `MINIWEB_PORT`, and the miniweb container
+  publishes no ports. A change to `MM_PORT` or `MINIWEB_PORT` needs the same
+  change to the published ports.
+- **Restart miniweb after the minimega container restarts.** Until then,
+  miniweb stays in the old network namespace, and the published port does not
+  answer. Compose does this for its own restarts, but not after a crash.
+- `MINIWEB_CONSOLE=/console-attach.sh` turns on the web console: a full
+  minimega command line for anyone who can reach miniweb. The Compose file sets
+  it. Set `MINIWEB_PASSWORDS` with it.
+- A command after the image name replaces the startup script of that image, so
+  Open vSwitch and minimega, or miniweb, do not start.
 
 The deployment guide is `docker/README.md` in the minimega repository.
 

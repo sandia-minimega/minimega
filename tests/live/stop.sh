@@ -173,6 +173,7 @@ start_minimega() {
         docker run -d \
             --name "${CONTAINER}" \
             --hostname minimega \
+            --init \
             --privileged \
             --cap-add ALL \
             --cgroupns "${cgroupns}" \
@@ -194,7 +195,7 @@ start_minimega() {
     mm version
 }
 
-# daemon_pid prints the host PID of minimega, or of the entrypoint of its Docker container
+# daemon_pid prints the host PID of minimega, or of the init process of its Docker container
 daemon_pid() {
     if [[ "${MODE}" == "systemd" ]]; then
         systemctl show -p MainPID --value "${UNIT}"
@@ -278,7 +279,7 @@ run() {
         top="${CGROUP}$(sed -n 's/^0:://p' "/proc/$(daemon_pid)/cgroup")"
         top="${top%/init}"
     fi
-    # minimega (at its first container) or the entrypoint moved to a child cgroup init
+    # minimega (at its first container) or start-minimega.sh moved it to a child cgroup init
     pid="$(daemon_pid)"
     own="${CGROUP}$(sed -n 's/^0:://p' "/proc/${pid}/cgroup")"
     check "${pid} is in ${top}/init" test "${own}" == "${top}/init"
