@@ -15,9 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -572,5 +574,39 @@ func TestRecoverLinkedBase(t *testing.T) {
 		if want := filepath.Join(link, strconv.Itoa(id)); vm.GetID() != id || vm.GetName() != "vm"+strconv.Itoa(id) || vm.GetInstancePath() != want {
 			t.Errorf("VM %v has the ID %v, the name %q, and the folder %v, want %v", id, vm.GetID(), vm.GetName(), vm.GetInstancePath(), want)
 		}
+	}
+}
+
+// Bug: the launch of an Android VM whose emulator exits at once waited for the QMP
+// socket until the timeout.
+func TestAndroidEmulatorExitsAtOnce(t *testing.T) {
+	for _, tc := range []struct{ name, script, tag string }{
+		{"error", "exit 1", "android emulator exited: exit status 1"},
+		{"no error", "exit 0", "unable to connect to android QMP socket: android emulator exited before its QMP socket was ready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := recTAndroid(t, tc.script, nil)
+			androidQMPConnectRetry, androidQMPConnectDelay = 2, 30*time.Second
+			ring := vmcTLog(t, log.ERROR)
+			before := recTPorts()
+
+			var err error
+			polltest.Within(t, "the failed launch", func() { err = vm.Launch() })
+			if want := "unable to connect to android QMP socket: android emulator exited before its QMP socket was ready"; err == nil || err.Error() != want {
+				t.Fatalf("Launch() = %v, want %q", err, want)
+			}
+
+			polltest.Until(t, "ports are free", func() bool { return slices.Equal(recTPorts(), before) })
+			if got := vm.GetState(); got != VM_ERROR {
+				t.Errorf("state = %v, want ERROR", got)
+			}
+			// the exit sets the tag after the launch
+			if got := vm.Tag("error"); got != tc.tag {
+				t.Errorf("error tag = %q, want %q", got, tc.tag)
+			}
+			if got := strings.Join(ring.Dump(), ""); strings.Contains(got, "process already finished") {
+				t.Errorf("log = %q, want no error of a kill", got)
+			}
+		})
 	}
 }

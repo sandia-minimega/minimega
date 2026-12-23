@@ -462,7 +462,8 @@ func TestAndroidExitOfOldEmulator(t *testing.T) {
 			vm.cmd, vm.State = &exec.Cmd{}, VM_RUNNING // the new emulator
 			vm.lock.Unlock()
 
-			polltest.Within(t, "the exit", func() { <-vm.waitForExit(old, logFile, console, grpc) })
+			done, _ := vm.waitForExit(old, logFile, console, grpc)
+			polltest.Within(t, "the exit", func() { <-done })
 			if got := vm.GetState(); got != VM_RUNNING || vm.Tag("error") != "" {
 				t.Errorf("state %v and error tag %q after the exit of the old emulator, want RUNNING and none", got, vm.Tag("error"))
 			}

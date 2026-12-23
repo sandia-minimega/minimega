@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -454,15 +453,12 @@ func (vm *AndroidVM) launch() error {
 
 	log.Info("android vm %v has pid %v", vm.ID, vm.Pid)
 
-	waitChan := vm.waitForExit(cmd, logFile, console, grpcPort)
+	waitChan, exited := vm.waitForExit(cmd, logFile, console, grpcPort)
 
-	if err := vm.connectQMP(); err != nil {
+	if err := vm.connectQMP(exited); err != nil {
 		cmd.Process.Kill()
-		// waitForExit reaps the emulator before it takes vm.lock. Until then, a
-		// new start could share the disks with it.
-		for cmd.Process.Signal(syscall.Signal(0)) == nil {
-			time.Sleep(10 * time.Millisecond)
-		}
+		// until the emulator has ended, a new start could share the disks with it
+		<-exited
 		return vm.setErrorf("unable to connect to android QMP socket: %v", err)
 	}
 
@@ -577,7 +573,9 @@ func (vm *AndroidVM) androidEnv() []string {
 	return env
 }
 
-func (vm *AndroidVM) connectQMP() (err error) {
+// connectQMP connects to the QMP socket of the emulator. It stops trying when
+// exited is closed.
+func (vm *AndroidVM) connectQMP(exited <-chan struct{}) (err error) {
 	delay := androidQMPConnectDelay
 
 	for count := 0; count < androidQMPConnectRetry; count++ {
@@ -588,14 +586,22 @@ func (vm *AndroidVM) connectQMP() (err error) {
 		}
 
 		log.Debug("android qmp dial to %v: %v, redialing in %v", vm.ID, err, delay)
-		time.Sleep(delay)
+
+		select {
+		case <-exited:
+			return errors.New("android emulator exited before its QMP socket was ready")
+		case <-time.After(delay):
+		}
 	}
 
 	return errors.New("android qmp timeout")
 }
 
-func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, grpcPort int) chan struct{} {
-	done := make(chan struct{})
+// waitForExit waits for the end of cmd in a goroutine. It closes done after it
+// has set the state of the VM, which needs the VM lock. It closes exited before
+// that, so a caller that holds the lock can wait for exited only.
+func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, grpcPort int) (done, exited chan struct{}) {
+	done, exited = make(chan struct{}), make(chan struct{})
 
 	go func() {
 		defer close(done)
@@ -604,6 +610,7 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 		defer releaseAndroidGRPCPort(grpcPort)
 
 		err := cmd.Wait()
+		close(exited)
 
 		vm.lock.Lock()
 		defer vm.lock.Unlock()
@@ -621,7 +628,7 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 		}
 	}()
 
-	return done
+	return done, exited
 }
 
 func (vm *AndroidVM) waitToKill(cmd *exec.Cmd, done chan struct{}) {
