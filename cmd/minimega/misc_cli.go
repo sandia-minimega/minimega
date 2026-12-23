@@ -202,7 +202,8 @@ With arguments, debug writes files that can be read using "go tool pprof":
 		HelpShort: "reset all resettable ",
 		HelpLong: `
 Runs all the "clear ..." handlers on the local instance -- as close to nuke as
-you can get without restarting minimega. Restarting minimega is preferable.`,
+you can get without restarting minimega. Restarting minimega is preferable. To
+clear the other nodes, also run "mesh send all clear all".`,
 		Patterns: []string{
 			"clear all",
 		},
@@ -507,8 +508,8 @@ func cliClearAll(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	for _, v := range all {
 		cmd := minicli.MustCompile(v)
-		// keep the original source
-		cmd.SetSource(c.Source)
+		// with a source, "clear namespace all" does not go to the mesh
+		cmd.SetSource(SourceMeshage)
 		cmds = append(cmds, cmd)
 	}
 

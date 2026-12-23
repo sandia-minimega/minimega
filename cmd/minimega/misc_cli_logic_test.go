@@ -603,6 +603,41 @@ func TestClearAll(t *testing.T) {
 	}
 }
 
+// "clear all" at the prompt sent "clear namespace all" to each node of the mesh.
+func TestClearAllStaysLocal(t *testing.T) {
+	cliTFresh(t)
+	setTestHostname()
+	cliTActive(t, GetOrCreateNamespace(DefaultNamespace))
+
+	oldPlumber := plumber
+	plumber = miniplumber.New(nil)
+	t.Cleanup(func() { plumber = oldPlumber })
+
+	done := make(chan struct{})
+	meshageCommandLock.Lock()
+	defer func() {
+		meshageCommandLock.Unlock()
+		<-done
+	}()
+
+	go func() {
+		defer close(done)
+
+		if diff := cmp.Diff([]string{"|"}, cliTFlat(runCmd(t, nil, "clear all"))); diff != "" {
+			t.Errorf("responses (-want +got):\n%s", diff)
+		}
+	}()
+
+	polltest.Until(t, "clear all ends without a send to the mesh", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+}
+
 func TestHistoryCommands(t *testing.T) {
 	ns := cliTNamespace(t, "history")
 	dir := t.TempDir()
