@@ -439,3 +439,64 @@ func TestLaunchDisconnected(t *testing.T) {
 		})
 	}
 }
+
+// Bug: "vm net connect" of a QinQ interface made a normal port, and "vm info"
+// still showed QinQ.
+func TestNetConnectQinQ(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+	vm.Networks[0].QinQ = true
+	vm.Bonds = BondConfigs{{Name: "b0", Interfaces: []int{0}}}
+
+	for _, tc := range []struct {
+		cmd, fail string
+		errs      []string
+		blocked   bool // the bonds file cannot be written
+		vlan      int  // of interface 0
+		calls     []string
+	}{
+		{cmd: "vm net connect vm0 0 lan2", fail: "dot1q", blocked: true, errs: []string{"configuring port vmt0 as QinQ", "unable to write bonds"},
+			vlan: DisconnectedVLAN, calls: []string{"del-port lo vmt0", "add-port lo vmt0 tag=102", "set port vmt0 vlan_mode=dot1q-tunnel tag=102", "del-port lo vmt0"}},
+		// the tap stays on the bridge, so the next connect must remove it
+		{cmd: "vm net connect vm0 0 lan2 lo", fail: "dot1q\ndel-port", errs: []string{"configuring port vmt0 as QinQ", "remove port failed"},
+			vlan: 102, calls: []string{"add-port lo vmt0 tag=102", "set port vmt0 vlan_mode=dot1q-tunnel tag=102", "del-port lo vmt0"}},
+		{cmd: "vm net connect vm0 0 lan1", vlan: 101,
+			calls: []string{"del-port lo vmt0", "add-port lo vmt0 tag=101", "set port vmt0 vlan_mode=dot1q-tunnel tag=101"}},
+		{cmd: "vm net disconnect vm0 0", vlan: DisconnectedVLAN, calls: []string{"del-port lo vmt0"}},
+		{cmd: "vm net connect vm0 0 lan2 lo", vlan: 102, calls: []string{"add-port lo vmt0 tag=102", "set port vmt0 vlan_mode=dot1q-tunnel tag=102"}},
+		// a normal interface
+		{cmd: "vm net disconnect vm0 1", vlan: 102, calls: []string{"del-port lo vmt1"}},
+		{cmd: "vm net connect vm0 1 lan2 lo", vlan: 102, calls: []string{"add-port lo vmt1 tag=102"}},
+	} {
+		if tc.blocked {
+			blockBondsFile(t, vm.instancePath)
+		}
+		o.fail(t, tc.fail)
+		got := runCmd(t, ns, tc.cmd)[0].Error
+		if (got == "") != (tc.errs == nil) {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.errs)
+		}
+		for _, want := range tc.errs {
+			if !strings.Contains(got, want) {
+				t.Errorf("%q: error %q, want %q in it", tc.cmd, got, want)
+			}
+		}
+
+		if d := cmp.Diff(tc.calls, strings.Split(strings.TrimSpace(o.calls(t)), "\n")); d != "" {
+			t.Errorf("%q: Open vSwitch commands (-want +got):\n%s", tc.cmd, d)
+		}
+
+		nic := vm.Networks[0]
+		if nic.VLAN != tc.vlan || nic.VLAN == DisconnectedVLAN && (nic.Bridge != "" || nic.Alias != "") {
+			t.Errorf("%q: interface 0 has VLAN %v, bridge %q, and alias %q, want VLAN %v", tc.cmd, nic.VLAN, nic.Bridge, nic.Alias, tc.vlan)
+		}
+		tap, err := bridges.FindTap("vmt0")
+		if tc.vlan == DisconnectedVLAN {
+			if err == nil {
+				t.Errorf("%q: the tap is on VLAN %v of the bridge %v", tc.cmd, tap.VLAN, tap.Bridge)
+			}
+		} else if err != nil || tap.VLAN != tc.vlan || tap.Owner != "vm0" {
+			t.Errorf("%q: tap %+v, error %v, want VLAN %v of vm0", tc.cmd, tap, err, tc.vlan)
+		}
+	}
+}

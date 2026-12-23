@@ -832,22 +832,38 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 		bondErr = vm.leaveBonds(pos)
 	}
 
-	// Connect to the new bridge
-	if err := dst.AddTap(nic.Tap, nic.MAC, vlan, false); err != nil {
-		// the tap left its old bridge, so a second try must not remove it again
-		nic.Alias, nic.Bridge, nic.VLAN = "", "", DisconnectedVLAN
+	return errors.Join(vm.connectTap(dst, nic, vlan), bondErr)
+}
 
-		return errors.Join(err, bondErr)
+// connectTap puts the tap of nic, which is on no bridge, on dst and records that
+// in nic. It assumes that the VM lock is held.
+func (vm *BaseVM) connectTap(dst *bridge.Bridge, nic *NetConfig, vlan int) error {
+	// after an error, a second try must not remove the tap from its old bridge
+	nic.Alias, nic.Bridge, nic.VLAN = "", "", DisconnectedVLAN
+
+	if err := dst.AddTap(nic.Tap, nic.MAC, vlan, false); err != nil {
+		return err
 	}
 
 	dst.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
 
-	// Record updates to the VM config
-	nic.Alias = vlanAlias(vm.Namespace, vlan)
-	nic.VLAN = vlan
-	nic.Bridge = bridge
+	var err error
+	if nic.QinQ {
+		err = dst.SetTapQinQ(nic.Tap, vlan)
+	}
+	if err != nil {
+		rerr := dst.RemoveTap(nic.Tap)
+		if rerr == nil {
+			return err
+		}
 
-	return bondErr
+		// the tap is still on dst, so record that: a second try must remove it
+		err = errors.Join(err, rerr)
+	}
+
+	nic.Alias, nic.Bridge, nic.VLAN = vlanAlias(vm.Namespace, vlan), dst.Name, vlan
+
+	return err
 }
 
 // vlanAlias returns the text that lookupVLAN turns into vlan in the namespace:
