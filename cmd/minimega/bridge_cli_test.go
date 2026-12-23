@@ -78,6 +78,10 @@ func TestTapCreateIPFailureIsReported(t *testing.T) {
 	if ns.Taps["mmtap0"] {
 		t.Error("failed tap recorded in namespace")
 	}
+	// Bug: the taps file kept the row of the tap that is gone
+	if got := netTFile(t, "taps"); got != hostTapInfo() || strings.Contains(got, "mmtap0") {
+		t.Errorf("taps file %q, want no row of the failed tap", got)
+	}
 }
 
 // The bonds of a bridge were in a different order in each call.

@@ -151,6 +151,13 @@ var vlansCLISubHandlers = map[string]wrappedCLIFunc{
 	"blacklist": cliVLANsBlacklist,
 }
 
+// writeVLANState writes the files vlans and taps after an alias goes away. The
+// taps file has the VLANs by alias.
+func writeVLANState() {
+	writeState("vlans", vlanInfo)
+	writeState("taps", hostTapInfo)
+}
+
 func cliVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// Look for matching subhandler
 	if len(c.BoolArgs) > 0 {
@@ -238,7 +245,13 @@ func cliVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			return errors.New("expected integer VLAN")
 		}
 
-		return vlans.Blacklist(vlan)
+		if err := vlans.Blacklist(vlan); err != nil {
+			return err
+		}
+
+		// the VLAN lost its alias, if it had one
+		writeVLANState()
+		return nil
 	}
 
 	// Must want to display the blacklisted VLANs
@@ -269,7 +282,7 @@ func cliClearVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 	}
 
 	vlans.Delete(ns.Name, prefix)
-	writeState("vlans", vlanInfo)
+	writeVLANState()
 
 	return nil
 }

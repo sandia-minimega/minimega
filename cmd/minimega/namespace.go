@@ -291,13 +291,14 @@ func (n *Namespace) Destroy() error {
 	// the VM taps in one pass of the reaper
 	err := n.destroyTaps()
 	reapTaps()
+	writeState("taps", hostTapInfo)
 	if err != nil {
 		return err
 	}
 
 	// Free up any VLANs associated with the namespace
 	vlans.Delete(n.Name, "")
-	writeState("vlans", vlanInfo)
+	writeVLANState()
 
 	n.ccServer.Destroy()
 
@@ -313,6 +314,9 @@ func (n *Namespace) tapNames() []string {
 
 // destroyTaps marks the taps of the namespace as defunct.
 func (n *Namespace) destroyTaps() error {
+	// try every tap, so that one error does not keep the others
+	var errs []error
+
 	for _, t := range n.tapNames() {
 		tap, err := bridges.FindTap(t)
 		if err != nil {
@@ -321,16 +325,15 @@ func (n *Namespace) destroyTaps() error {
 		}
 
 		br, err := getBridge(tap.Bridge)
-		if err != nil {
-			return err
+		if err == nil {
+			err = br.DestroyTap(tap.Name)
 		}
-
-		if err := br.DestroyTap(tap.Name); err != nil {
-			return err
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // Queue handles storing the current VM config to the namespace's queued VMs so

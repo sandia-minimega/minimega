@@ -208,3 +208,125 @@ func TestHostTapsInParallel(t *testing.T) {
 		t.Errorf("mirrors of the namespace %v, want 8", ns.Mirrors)
 	}
 }
+
+// Bug: the state files kept the rows of things that are gone, so -recover made
+// them again, and nuke deleted a bridge by an old name.
+func TestStateFilesFollow(t *testing.T) {
+	// setup gives the bridge lo with the host taps netta and nettb on the VLAN lan1
+	setup := func(t *testing.T) (*vmTOVS, *Namespace) {
+		o, ns := netTBridge(t, 0)
+		netTLink(t, "netta", "nettb")
+		for _, tap := range []string{"netta", "nettb"} {
+			runCmdOK(t, ns, "tap create lan1 bridge lo name "+tap)
+		}
+		return o, ns
+	}
+	// check compares the files with the state, and wants no text of gone in them
+	check := func(t *testing.T, files map[string]func() string, gone ...string) {
+		t.Helper()
+		for name, info := range files {
+			got := netTFile(t, name)
+			if diff := cmp.Diff(netTLines(info()), netTLines(got)); diff != "" {
+				t.Errorf("%v file (-want +got):\n%s", name, diff)
+			}
+			for _, s := range gone {
+				if strings.Contains(got, s) {
+					t.Errorf("%v file %q, want no %v", name, got, s)
+				}
+			}
+		}
+	}
+	taps := map[string]func() string{"taps": hostTapInfo}
+	vlansAndTaps := map[string]func() string{"taps": hostTapInfo, "vlans": vlanInfo}
+	// remake makes the bridge again, because the clean-up destroys it
+	remake := func(t *testing.T) {
+		if _, err := bridges.Get("lo"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("tap whose mirror stays", func(t *testing.T) {
+		o, ns := setup(t)
+		runCmdOK(t, ns, "tap mirror netta nettb lo")
+		o.fail(t, "get mirror")
+		if got := runCmdErr(t, ns, "tap delete nettb"); !strings.Contains(got, "delete mirror failed") {
+			t.Errorf("error %q, want the error of the mirror", got)
+		}
+		check(t, taps, "nettb")
+		if diff := cmp.Diff(map[string]bool{"netta": true}, ns.Taps); diff != "" {
+			t.Errorf("host taps of the namespace (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("bridge destroy", func(t *testing.T) {
+		o, ns := setup(t)
+		files := map[string]func() string{"taps": hostTapInfo, "bridges": bridgeInfo}
+
+		// the taps go away also when the bridge stays
+		o.fail(t, "del-br")
+		if got := runCmdErr(t, ns, "bridge destroy lo"); !strings.Contains(got, "delete bridge failed") {
+			t.Errorf("error %q, want the error of the bridge", got)
+		}
+		check(t, files, "netta", "nettb")
+
+		o.fail(t, "")
+		remake(t)
+		runCmdOK(t, ns, "bridge destroy lo")
+		check(t, files, "lo")
+		remake(t)
+	})
+
+	t.Run("all bridges", func(t *testing.T) {
+		setup(t)
+		if err := bridgesDestroy(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(*f_base, "taps")); !os.IsNotExist(err) {
+			t.Errorf("taps file: %v, want no file", err)
+		}
+		remake(t)
+
+		// nuke removes the base folder before the bridges go away
+		*f_base = filepath.Join(*f_base, "gone")
+		if err := bridgesDestroy(); err != nil {
+			t.Errorf("with no base folder: %v", err)
+		}
+		remake(t)
+	})
+
+	t.Run("clear namespace", func(t *testing.T) {
+		nsTRegistry(t)
+		o, other := setup(t)
+		ns := GetOrCreateNamespace("cleared")
+		netTLink(t, "nettc", "nettd")
+		if err := vlans.AddAlias(ns.Name, "lan", 150); err != nil {
+			t.Fatal(err)
+		}
+		runCmdOK(t, ns, "tap create lan bridge lo name nettc")
+		runCmdOK(t, ns, "tap create lan bridge lo name nettd")
+		runCmdOK(t, ns, "tap mirror nettd nettc lo")
+
+		// the first tap has an error, and the second goes away too
+		o.fail(t, "get mirror")
+		if got := runCmdErr(t, other, "clear namespace cleared"); !strings.Contains(got, "delete mirror failed") {
+			t.Errorf("error %q, want the error of the mirror", got)
+		}
+		check(t, taps, "nettc", "nettd")
+
+		// the tap of the other namespace is on a VLAN whose alias goes away
+		o.fail(t, "")
+		netTLink(t, "nette")
+		runCmdOK(t, other, "tap create cleared//lan bridge lo name nette")
+		runCmdOK(t, other, "clear namespace cleared")
+		check(t, vlansAndTaps, "cleared//lan")
+	})
+
+	for _, cmd := range []string{"vlans blacklist 101", "clear vlans"} {
+		t.Run(cmd, func(t *testing.T) {
+			_, ns := setup(t)
+			writeState("vlans", vlanInfo)
+			runCmdOK(t, ns, cmd)
+			check(t, vlansAndTaps, "lan1")
+		})
+	}
+}

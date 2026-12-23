@@ -248,6 +248,7 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 			// Welp, we're boned
 			log.Error("zombie host tap -- %v %v", tap, cerr)
 		}
+		writeState("taps", hostTapInfo)
 		return err
 	}
 
@@ -403,7 +404,13 @@ func cliBridge(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	} else if c.BoolArgs["config"] {
 		return br.Config(c.StringArgs["config"])
 	} else if c.BoolArgs["destroy"] {
-		return bridges.DestroyBridge(c.StringArgs["bridge"])
+		err := bridges.DestroyBridge(c.StringArgs["bridge"])
+
+		// the taps can be gone also when the bridge gives an error
+		writeState("bridges", bridgeInfo)
+		writeState("taps", hostTapInfo)
+
+		return err
 	}
 
 	// Must want to list bridges

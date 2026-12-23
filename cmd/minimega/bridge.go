@@ -101,6 +101,12 @@ func bridgesDestroy() error {
 		return err
 	}
 
+	// the host taps went away with their bridges. Do not write the file: nuke
+	// removes the base directory before this.
+	if err := os.Remove(filepath.Join(*f_base, "taps")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("could not remove taps file: %v", err)
+	}
+
 	// Clean up bridges file
 	bridgeFile := filepath.Join(*f_base, "bridges")
 	if err := os.Remove(bridgeFile); err != nil && !os.IsNotExist(err) {
@@ -221,13 +227,15 @@ func hostTapDelete(ns *Namespace, s string) error {
 			return err
 		}
 
-		if err := br.DestroyTap(tap.Name); err != nil {
-			return err
+		err = br.DestroyTap(tap.Name)
+
+		// update the host taps for the namespace. The tap is also gone when only
+		// its mirror gave the error.
+		if _, ferr := bridges.FindTap(tap.Name); ferr != nil {
+			ns.delName(ns.Taps, tap.Name)
 		}
 
-		// update the host taps for the namespace
-		ns.delName(ns.Taps, tap.Name)
-		return nil
+		return err
 	}
 
 	var err error
@@ -242,10 +250,11 @@ func hostTapDelete(ns *Namespace, s string) error {
 		}
 
 		err = errors.Join(errs...)
-		writeState("taps", hostTapInfo)
-	} else if err = delTap(s); err == nil {
-		writeState("taps", hostTapInfo)
+	} else {
+		err = delTap(s)
 	}
+
+	writeState("taps", hostTapInfo)
 
 	// remove the deleted taps before the command returns
 	reapTaps()
