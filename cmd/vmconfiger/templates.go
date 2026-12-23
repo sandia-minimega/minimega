@@ -328,6 +328,12 @@ func (v *{{ $type }} ) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) er
 		}
 
 		config := strings.Fields(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // WriteConfig writes an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {

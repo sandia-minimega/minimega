@@ -1447,6 +1447,12 @@ func (v *AndroidConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) e
 		}
 
 		config := strings.Fields(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // WriteConfig writes an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
@@ -1603,6 +1609,12 @@ func (v *BaseConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) erro
 		}
 
 		config := strings.Fields(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // WriteConfig writes an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
@@ -1724,6 +1736,12 @@ func (v *ContainerConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig)
 		}
 
 		config := strings.Fields(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // WriteConfig writes an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
@@ -1975,6 +1993,12 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 		}
 
 		config := strings.Fields(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // WriteConfig writes an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
