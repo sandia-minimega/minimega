@@ -525,11 +525,6 @@ func mesh(vals []string, pairwise bool) map[string][]string {
 	for i, v := range vals {
 		for j := uint(0); j < n; j++ {
 			i2 := (i + 1<<j) % len(vals)
-			// make sure we don't connect to self
-			if i == i2 {
-				i2 = (i2 + 1) % len(vals)
-			}
-
 			res[v] = append(res[v], vals[i2])
 		}
 	}

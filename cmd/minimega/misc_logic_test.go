@@ -5,9 +5,20 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -151,5 +162,306 @@ func TestRecoverVLANsClosesFile(t *testing.T) {
 	}
 	if open != 0 {
 		t.Errorf("%d descriptors of %v are open, want 0", open, path)
+	}
+}
+
+// TestMeshLinks checks the count of links and that no endpoint has a link to
+// itself or two links to the same endpoint.
+func TestMeshLinks(t *testing.T) {
+	for n := range 65 {
+		var vals []string
+		for i := range n {
+			vals = append(vals, strconv.Itoa(i))
+		}
+
+		// the smallest count of links with 2^links >= n
+		log2 := 0
+		for 1<<log2 < n {
+			log2++
+		}
+
+		for pairwise, want := range map[bool]int{false: log2, true: max(n-1, 0)} {
+			res := mesh(vals, pairwise)
+
+			for _, v := range vals {
+				if len(res[v]) != want {
+					t.Errorf("size %d, pairwise %v: %v has %d links, want %d", n, pairwise, v, len(res[v]), want)
+				}
+
+				seen := map[string]bool{v: true}
+				for _, l := range res[v] {
+					if seen[l] {
+						t.Errorf("size %d, pairwise %v: %v links to itself or two times to %v: %v", n, pairwise, v, l, res[v])
+					}
+					seen[l] = true
+				}
+			}
+
+			if len(res) > n {
+				t.Errorf("size %d, pairwise %v: %d endpoints", n, pairwise, len(res))
+			}
+		}
+	}
+}
+
+// TestQuotingRoundTrip checks that the split of a joined list gives the list.
+func TestQuotingRoundTrip(t *testing.T) {
+	t.Run("unescapeString", func(t *testing.T) {
+		words := rapid.StringMatching(`[^\s\v"\x{85}\p{Z}]+( [^\s\v"\x{85}\p{Z}]+)*`)
+		rapid.Check(t, func(t *rapid.T) {
+			s := rapid.SliceOfN(words, 1, 6).Draw(t, "s")
+			if diff := cmp.Diff(s, fieldsQuoteEscape(`"`, unescapeString(s))); diff != "" {
+				t.Fatalf("fields (-want +got):\n%s", diff)
+			}
+		})
+	})
+
+	t.Run("quoteJoin", func(t *testing.T) {
+		// printable ASCII with no quote, backslash, or #
+		words := rapid.StringMatching(`[!$-&(-[\]-~]+([ \t\n]+[!$-&(-[\]-~]+)*`)
+		rapid.Check(t, func(t *rapid.T) {
+			s := rapid.SliceOfN(words, 1, 6).Draw(t, "s")
+			c, err := minicli.Compile("echo " + quoteJoin(s, " "))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(s, c.ListArgs["args"]); diff != "" {
+				t.Fatalf("arguments (-want +got):\n%s", diff)
+			}
+		})
+	})
+}
+
+func TestFieldsQuoteEscape(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{`a b "c d"`, []string{"a", "b", "c d"}},
+		{`"a b c" d`, []string{"a b c", "d"}},
+		{`"a"  b`, []string{"a", "b"}},
+		{`""`, []string{""}},
+		{`x"y z"w`, []string{"xy zw"}},
+	} {
+		if diff := cmp.Diff(tc.want, fieldsQuoteEscape(`"`, tc.in)); diff != "" {
+			t.Errorf("%s: fields (-want +got):\n%s", tc.in, diff)
+		}
+	}
+}
+
+func TestLookupVLAN(t *testing.T) {
+	setupClearVLANsBlacklist(t)
+	cliTMesh(t)
+	ns := cliTNamespace(t, "lookup-vlan")
+
+	if _, err := lookupVLAN(ns.Name, ""); err == nil || err.Error() != "VLAN must be non-empty string" {
+		t.Errorf("empty alias: error %v", err)
+	}
+
+	runCmdOK(t, ns, "vlans range 200 201")
+
+	for range 2 {
+		if vlan, err := lookupVLAN(ns.Name, "foo"); err != nil || vlan != 200 {
+			t.Errorf("foo = %v, %v; want 200", vlan, err)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(*f_base, "vlans"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"Alias", "VLAN", "lookup-vlan//foo", "200"}, strings.Fields(string(b))); diff != "" {
+		t.Errorf("vlans file (-want +got):\n%s", diff)
+	}
+
+	if vlan, err := lookupVLAN(ns.Name, "bar"); err != vlans.ErrOutOfVLANs {
+		t.Errorf("bar in a full range = %v, %v; want %v", vlan, err, vlans.ErrOutOfVLANs)
+	}
+}
+
+func TestRecoverVLANsErrors(t *testing.T) {
+	for _, tc := range []struct{ name, rows, want string }{
+		{"one column", "foo//a\n", "expected exactly two columns in vlans file: got 1"},
+		{"empty row", "\n", "expected exactly two columns in vlans file: got 0"},
+		{"not a number", "foo//a x\n", "invalid VLAN ID x for alias foo//a provided in vlans file"},
+		{"long line", strings.Repeat("x", 70000), "unable to process vlans file: bufio.Scanner: token too long"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupClearVLANsBlacklist(t)
+			cliTWrite(t, *f_base, "vlans", "Alias VLAN\n"+tc.rows)
+
+			wantErr(t, recoverVLANs(), tc.want)
+		})
+	}
+
+	t.Run("base is a file", func(t *testing.T) {
+		setupClearVLANsBlacklist(t)
+		*f_base = cliTWrite(t, *f_base, "file", "")
+
+		wantErr(t, recoverVLANs(), "unable to open vlans file")
+	})
+}
+
+func TestPPMToPNG(t *testing.T) {
+	src := []byte("P6\n4 2\n255\n" + strings.Repeat("\xff\x00\x00", 8))
+
+	for _, tc := range []struct {
+		max  int
+		want image.Point
+	}{
+		{0, image.Pt(4, 2)},
+		{2, image.Pt(2, 1)},
+	} {
+		b, err := ppmToPng(src, tc.max)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := img.Bounds().Size(); got != tc.want {
+			t.Errorf("max %d: size = %v, want %v", tc.max, got, tc.want)
+		}
+		if got := color.RGBAModel.Convert(img.At(0, 0)); got != (color.RGBA{R: 255, A: 255}) {
+			t.Errorf("max %d: pixel = %v, want red", tc.max, got)
+		}
+	}
+
+	if _, err := ppmToPng([]byte("junk"), 0); err != image.ErrFormat {
+		t.Errorf("junk: error %v, want %v", err, image.ErrFormat)
+	}
+}
+
+func TestHumanReadableBytes(t *testing.T) {
+	for b, want := range map[int64]string{
+		0:             "0 B",
+		1023:          "1023 B",
+		1024:          "1.0 KiB",
+		1536 << 20:    "1.5 GiB",
+		math.MaxInt64: "8.0 EiB",
+	} {
+		if got := humanReadableBytes(b); got != want {
+			t.Errorf("humanReadableBytes(%d) = %q, want %q", b, got, want)
+		}
+	}
+}
+
+func TestMarshal(t *testing.T) {
+	logged := cliTLog(t)
+
+	if got := marshal(nil); got != "" {
+		t.Errorf("marshal(nil) = %q, want no text", got)
+	}
+	if got := marshal([]int{1, 2}); got != "[1,2]" {
+		t.Errorf("marshal = %q, want [1,2]", got)
+	}
+	if n := logged("unable to marshal"); n != 0 {
+		t.Errorf("%d errors were logged, want none", n)
+	}
+
+	if got := marshal(make(chan int)); got != "" || logged("unable to marshal") != 1 {
+		t.Errorf("marshal of a channel = %q with %d errors in the log, want no text and 1", got, logged("unable to marshal"))
+	}
+}
+
+func TestWriteReadInt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "n")
+
+	_, err := readInt(path)
+	wantErr(t, err, "unable to read "+path)
+
+	if err := writeInt(path, -5); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readInt(path); err != nil || got != -5 {
+		t.Errorf("readInt = %v, %v; want -5", got, err)
+	}
+
+	cliTWrite(t, filepath.Dir(path), "n", " x\n")
+	_, err = readInt(path)
+	wantErr(t, err, "expected int from "+path+", not `x`")
+}
+
+func TestCheckPath(t *testing.T) {
+	base := cliTFiles(t)
+	sub := cliTWrite(t, base, "sub", "")
+	logged := cliTLog(t)
+
+	for _, tc := range []struct {
+		in, want string
+		warnings int
+	}{
+		{"sub", sub, 0},
+		{sub, sub, 0},
+		{"none", filepath.Join(base, "none"), 1},
+	} {
+		if got := checkPath(tc.in); got != tc.want {
+			t.Errorf("checkPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if n := logged("file does not exist"); n != tc.warnings {
+			t.Errorf("checkPath(%q): %d warnings, want %d", tc.in, n, tc.warnings)
+		}
+	}
+}
+
+func TestWildcardAndReserved(t *testing.T) {
+	for _, tc := range []struct {
+		names map[string]bool
+		want  bool
+	}{
+		{nil, false},
+		{map[string]bool{"foo": true}, false},
+		{map[string]bool{Wildcard: true}, true},
+		{map[string]bool{Wildcard: true, "foo": true}, true},
+	} {
+		if got := hasWildcard(tc.names); got != tc.want {
+			t.Errorf("hasWildcard(%v) = %v, want %v", tc.names, got, tc.want)
+		}
+	}
+
+	for name, want := range map[string]bool{Wildcard: true, "foo": false, "": false} {
+		if got := isReserved(name); got != want {
+			t.Errorf("isReserved(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestUnreachable(t *testing.T) {
+	if err := unreachable(); !regexp.MustCompile(`^unreachable .*/misc_logic_test\.go:\d+, please report\.$`).MatchString(err.Error()) {
+		t.Errorf("unreachable() = %q, want the file and the line of the caller", err)
+	}
+}
+
+func TestRandomMACNoUsablePrefix(t *testing.T) {
+	old := validMACPrefix
+	validMACPrefix = [][3]byte{{1, 0, 0}} // multicast
+	t.Cleanup(func() { validMACPrefix = old })
+
+	if mac, err := randomMac(); err == nil || err.Error() != "no usable MAC generated in 100 attempts" {
+		t.Errorf("randomMac() = %q, %v; want an error", mac, err)
+	}
+}
+
+func TestWgetErrors(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+
+	// a port that refuses connections
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := "http://" + ln.Addr().String()
+	ln.Close()
+
+	dir := t.TempDir()
+	file := cliTWrite(t, dir, "file", "")
+
+	wantErr(t, wget(srv.URL, filepath.Join(file, "x")), "not a directory")
+	wantErr(t, wget(refused, filepath.Join(dir, "x")), "connection refused")
+
+	if diff := cmp.Diff([]string{"file"}, cliTDir(t, dir)); diff != "" {
+		t.Errorf("files (-want +got):\n%s", diff)
 	}
 }
