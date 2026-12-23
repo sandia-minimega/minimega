@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
@@ -110,7 +111,7 @@ func TestBondConfigForms(t *testing.T) {
 			t.Errorf("%q: %v", spec, err)
 			return
 		}
-		if d := cmp.Diff(want, *got); d != "" {
+		if d := cmp.Diff(want, *got, cmpopts.IgnoreUnexported(BondConfig{})); d != "" {
 			t.Errorf("%q (-want +got):\n%s", spec, d)
 		}
 	}
@@ -118,6 +119,9 @@ func TestBondConfigForms(t *testing.T) {
 	for _, interfaces := range [][]int{{0}, {3, 1}, {0, 1, 2}} {
 		for _, mode := range bondModes {
 			for _, lacp := range lacpModes {
+				if mode == "balance-tcp" && lacp == "off" {
+					continue // not a valid pair
+				}
 				for _, fallback := range []bool{false, true} {
 					for _, qinq := range []bool{false, true} {
 						for _, name := range []string{"", "b0"} {
@@ -143,9 +147,19 @@ func TestBondConfigForms(t *testing.T) {
 		{"0,1", "malformed bondspec"},
 		{"0,1,foo", "malformed bondspec"},
 		{"a,1,active-backup", "invalid interface index a"},
+		{"active-backup,active,qinq", "malformed bondspec"},
+		{"0,0,active-backup", "interface index 0 appears twice in bondspec"},
+		{"1,0,01,active-backup", "interface index 1 appears twice in bondspec"},
+		{"0,1,balance-tcp,off", "LACP mode must be set to active or passive for balance-tcp bond mode"},
+		{"0,1,Balance-TCP,OFF,qinq,b0", "LACP mode must be set to active or passive for balance-tcp bond mode"},
+		{"0,1,active-backup,no-lacp-fallback", "no-lacp-fallback must follow the LACP mode in bondspec"},
+		{"0,1,active-backup,No-LACP-Fallback,qinq", "no-lacp-fallback must follow the LACP mode in bondspec"},
+		{"0,1,active-backup,active,qinq,no-lacp-fallback", "no-lacp-fallback must follow the LACP mode in bondspec"},
 	} {
-		_, err := ParseBondConfig(tc.spec)
-		wantErr(t, err, tc.want)
+		t.Run(tc.spec, func(t *testing.T) {
+			_, err := ParseBondConfig(tc.spec)
+			wantErr(t, err, tc.want)
+		})
 	}
 }
 
@@ -211,9 +225,13 @@ func FuzzParseBondConfig(f *testing.F) {
 			t.Fatalf("%q has a negative interface index: %v", s, c.Interfaces)
 		}
 
+		if len(c.Interfaces) == 0 {
+			t.Fatalf("%q has no interfaces", s)
+		}
+
 		// String loses the name when it looks like an option or a generated name
 		name := strings.ToLower(c.Name)
-		if len(c.Interfaces) == 0 || slices.Contains(lacpModes, name) || name == "no-lacp-fallback" || strings.HasPrefix(name, "mega_bond") {
+		if slices.Contains(lacpModes, name) || strings.HasPrefix(name, "mega_bond") {
 			return
 		}
 
@@ -221,7 +239,7 @@ func FuzzParseBondConfig(f *testing.F) {
 		if err != nil {
 			t.Fatalf("%q -> %q: %v", s, c, err)
 		}
-		if d := cmp.Diff(c, again); d != "" {
+		if d := cmp.Diff(c, again, cmpopts.IgnoreUnexported(BondConfig{})); d != "" {
 			t.Fatalf("%q -> %q (-first +second):\n%s", s, c, d)
 		}
 	})

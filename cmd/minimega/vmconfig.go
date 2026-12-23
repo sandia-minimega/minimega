@@ -350,7 +350,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 
 			specs := strings.Fields(line)[3:]
 
-			for _, spec := range specs {
+			for i, spec := range specs {
 				bond, err := ParseBondConfig(spec)
 				if err != nil {
 					log.Warnln(err) // ??
@@ -383,6 +383,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				}
 
 				bond.Raw = spec
+				bond.saved = i
 
 				vm.Bonds = append(vm.Bonds, *bond)
 			}

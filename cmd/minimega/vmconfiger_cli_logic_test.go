@@ -115,6 +115,7 @@ func vmcTInfo(c *VMConfig, field string) (string, error) {
 var vmcTConfigOpts = cmp.Options{
 	cmpopts.EquateEmpty(),
 	cmp.AllowUnexported(KVMConfig{}, qemuOverride{}),
+	cmpopts.IgnoreUnexported(BondConfig{}),
 }
 
 // vmcTIgnoreRaw ignores the text that a network or a bond came from.

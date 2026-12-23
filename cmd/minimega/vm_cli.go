@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1228,6 +1229,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			idx, err := strconv.Atoi(i)
 			if err != nil {
 				return fmt.Errorf("invalid interface index: %s", i)
+			}
+			if slices.Contains(ifaces, idx) {
+				return fmt.Errorf("interface index %d appears twice", idx)
 			}
 
 			ifaces = append(ifaces, idx)

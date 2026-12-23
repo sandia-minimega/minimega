@@ -114,14 +114,11 @@ func recoverState() error {
 
 				// length of bond names might be greater than length of network
 				// bonds if there's an empty line at the end of the file
-				if len(bonds) < len(cfg.Bonds) {
+				if !nameBonds(cfg.Bonds, bonds) {
 					return fmt.Errorf("mismatch between bond name and bond count for vm %s", vm.VMID)
 				}
 
-				for i, b := range cfg.Bonds {
-					b.Name = bonds[i]
-					cfg.Bonds[i] = b
-
+				for _, b := range cfg.Bonds {
 					br, err := bridges.Get(b.Bridge)
 					if err != nil {
 						return fmt.Errorf("unable to get bridge %s: %w", b.Bridge, err)
@@ -146,6 +143,10 @@ func recoverState() error {
 			// unlock the VM and reset VM ID and PID
 			if err := kvm.Recover(vm.VMID, vm.PID); err != nil {
 				return fmt.Errorf("unable to recover vm %s: %w", vm.VMID, err)
+			}
+
+			if err := saveRecoveredBonds(kvm); err != nil {
+				log.Warn("unable to save the bonds of vm %s: %v", vm.VMID, err)
 			}
 
 			// add VM to namespace
@@ -201,6 +202,49 @@ func recoverState() error {
 	}
 
 	return nil
+}
+
+// nameBonds sets the names of the bonds of a saved configuration. The names have
+// one entry for each saved bond, also for a bond that the reader skipped. It
+// returns false when a bond has no entry.
+func nameBonds(bonds BondConfigs, names []string) bool {
+	for i := range bonds {
+		if bonds[i].saved >= len(names) {
+			return false
+		}
+
+		bonds[i].Name = names[bonds[i].saved]
+	}
+
+	return true
+}
+
+// saveRecoveredBonds writes the configuration and the bonds file of a VM again
+// when the bonds file has other names than the bonds of the VM, as after a bond
+// that the reader skipped. nameBonds finds a name by the position of the bond,
+// so the two files must agree.
+func saveRecoveredBonds(vm *KvmVM) error {
+	body, err := os.ReadFile(vm.path("bonds"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+
+	var names []string
+	for _, bond := range vm.Bonds {
+		names = append(names, bond.Name)
+	}
+
+	if strings.TrimSuffix(string(body), "\n") == strings.Join(names, "\n") {
+		return nil
+	}
+
+	if err := writeVMConfig(vm); err != nil {
+		return err
+	}
+
+	return vm.writeBonds()
 }
 
 // reserveVMIDs moves the counter of VM IDs above the ID of each instance

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -289,6 +290,10 @@ type BondConfig struct {
 	// Created is true after the bond is added to its bridge. It is exported so
 	// that the VMs in mesh responses keep it.
 	Created bool `json:"-"`
+
+	// saved is the position in the saved configuration, which counts the bonds
+	// that the reader skipped. Only recovery uses it.
+	saved int
 }
 
 type BondConfigs []BondConfig
@@ -445,7 +450,7 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 		}
 	}
 
-	if ifaces == nil {
+	if len(ifaces) == 0 {
 		return nil, errors.New("malformed bondspec")
 	}
 
@@ -463,6 +468,10 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	if len(rest) > 0 {
 		n, rest = rest[0], rest[1:]
+
+		if isNoFallback(n) {
+			return nil, errors.New("no-lacp-fallback must follow the LACP mode in bondspec")
+		}
 	}
 
 	if len(rest) > 0 {
@@ -482,11 +491,19 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 			return nil, fmt.Errorf("invalid interface index %s provided in bondspec", iface)
 		}
 
+		if slices.Contains(indexes[:i], idx) {
+			return nil, fmt.Errorf("interface index %d appears twice in bondspec", idx)
+		}
+
 		indexes[i] = idx
 	}
 
 	if l == "" {
 		l = defaultLACP
+	}
+
+	if b == "balance-tcp" && l == "off" {
+		return nil, errors.New("LACP mode must be set to active or passive for balance-tcp bond mode")
 	}
 
 	return &BondConfig{

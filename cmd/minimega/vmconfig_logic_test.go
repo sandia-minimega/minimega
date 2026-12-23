@@ -250,6 +250,7 @@ func TestNegativeInterfaceIndex(t *testing.T) {
 		{"vm net connect vm0 -1 100", "no network -1, VM only has 1 networks"},
 		{"vm net disconnect vm0 -1", "no network -1, VM only has 1 networks"},
 		{"vm net bond vm0 -1,0 active-backup active", "interface -1 not found for vm vm0"},
+		{"vm net bond vm0 0,00 active-backup active", "interface index 0 appears twice"},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			vm := testVM(KVM, VM_QUIT).(*KvmVM)

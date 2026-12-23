@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
@@ -222,10 +223,10 @@ func TestLeaveBondsSharedInterfaces(t *testing.T) {
 		}
 	}
 
-	if diff := cmp.Diff(BondConfigs{{Name: "b0", Interfaces: []int{1, 2}}}, a.Bonds); diff != "" {
+	if diff := cmp.Diff(BondConfigs{{Name: "b0", Interfaces: []int{1, 2}}}, a.Bonds, cmpopts.IgnoreUnexported(BondConfig{})); diff != "" {
 		t.Errorf("bonds of the VM (-want +got):\n%v", diff)
 	}
-	if diff := cmp.Diff(bonds(), b.Bonds); diff != "" || !slices.Equal(interfaces, []int{0, 1, 2}) {
+	if diff := cmp.Diff(bonds(), b.Bonds, cmpopts.IgnoreUnexported(BondConfig{})); diff != "" || !slices.Equal(interfaces, []int{0, 1, 2}) {
 		t.Errorf("interfaces %v, bonds of the other VM (-want +got):\n%v", interfaces, diff)
 	}
 }
