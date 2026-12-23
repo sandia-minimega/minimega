@@ -503,8 +503,13 @@ func dnsmasqKill(id int) error {
 	return nil
 }
 
-func dnsmasqStart(ip, min, max, config string) error {
+func dnsmasqStart(ip, min, max, config string) (err error) {
 	path, err := dnsmasqPath()
+	defer func() {
+		if err != nil {
+			os.RemoveAll(path)
+		}
+	}()
 	if err != nil {
 		return err
 	}
@@ -632,9 +637,11 @@ func dnsmasqStart(ip, min, max, config string) error {
 
 func dnsmasqPath() (string, error) {
 	path, err := ioutil.TempDir(*f_base, "dnsmasq_")
-	os.Chmod(path, 0755)
+	if err != nil {
+		return "", err
+	}
 	log.Infoln("created dnsmasq server path: ", path)
-	return path, err
+	return path, os.Chmod(path, 0755)
 }
 
 func dnsmasqPID(id int) int {

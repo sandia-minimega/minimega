@@ -7,6 +7,7 @@ package main
 import (
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -232,5 +233,37 @@ func TestDnsmasqKillReapedProcess(t *testing.T) {
 	other.Process.Kill()
 	if err := other.Wait(); err == nil || err.Error() != "signal: killed" {
 		t.Errorf("the other process ended before the test killed it: %v", err)
+	}
+}
+
+// Bug: a start that failed left its folder.
+func TestDnsmasqStartErrorRemovesFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, base string)
+		want  string // BASE is the base folder
+	}{
+		{"no dnsmasq", func(t *testing.T, base string) { t.Setenv("PATH", t.TempDir()) }, "not found in $PATH"},
+		{"dnsmasq is not a program", func(t *testing.T, base string) {
+			dir := t.TempDir()
+			if err := os.Chmod(cliTWrite(t, dir, "dnsmasq", "x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+		}, "exec format error"},
+		{"no base folder", func(t *testing.T, base string) { *f_base = filepath.Join(base, "none") }, "BASE/none: no such file or directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := rtrTDnsmasq(t, rtrTServe)
+			tc.setup(t, base)
+
+			want := strings.Replace(tc.want, "BASE", base, 1)
+			if got := runCmdErr(t, nil, "dnsmasq start /c"); !strings.Contains(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+			if dirs := rtrTFolders(t, base); len(dirs) != 0 {
+				t.Errorf("the failed start left %v", dirs)
+			}
+		})
 	}
 }
