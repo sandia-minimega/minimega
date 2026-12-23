@@ -581,6 +581,66 @@ func removeInMount(mntDir, path string) error {
 	return os.RemoveAll(filepath.Join(parent, filepath.Base(full)))
 }
 
+// checkInject returns an error if a copy of source to target in the mounted
+// image at mntDir would write outside mntDir: through a "..", or through a
+// symlink in the image (etc -> /etc) to a host path. An absolute symlink that
+// is correct in the guest counts as an escape too, as in removeInMount. So does
+// a dangling symlink, because the copy can create the folder that it needs.
+func checkInject(mntDir, source, target string) error {
+	root, err := filepath.EvalSymlinks(mntDir)
+	if err != nil {
+		return err
+	}
+
+	// cp copies into a target that is a directory
+	dst := filepath.Join(mntDir, target)
+	if info, err := os.Stat(dst); err == nil && info.IsDir() && filepath.Base(source) != ".." {
+		dst = filepath.Join(dst, filepath.Base(source))
+	}
+
+	// WalkDir cleans the paths below its root, so link/.. needs its real path
+	walkRoot := source
+	if info, err := os.Lstat(source); err == nil && info.IsDir() {
+		if walkRoot, err = filepath.EvalSymlinks(source); err != nil {
+			return err
+		}
+	}
+
+	// cp reports a source that it cannot read, so ignore the error here. The
+	// check of target still runs, because diskInject makes its parent.
+	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, _ error) error {
+		rel, err := filepath.Rel(walkRoot, path)
+		if err != nil {
+			return err
+		}
+
+		p := filepath.Join(dst, rel)
+		if d != nil && !d.IsDir() && !d.Type().IsRegular() {
+			// cp replaces a link at p and does not follow it
+			p = filepath.Dir(p)
+		}
+
+		// the deepest part of the path that exists shows where cp writes
+		for ; ; p = filepath.Dir(p) {
+			resolved, err := filepath.EvalSymlinks(p)
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				if info, err := os.Lstat(p); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+					return fmt.Errorf("path escapes the image: %q", target)
+				}
+				continue
+			} else if err != nil {
+				return err
+			}
+
+			if in, err := filepath.Rel(root, resolved); err != nil || !filepath.IsLocal(in) {
+				return fmt.Errorf("path escapes the image: %q", target)
+			}
+
+			return nil
+		}
+	})
+}
+
 // diskInject injects files into or deletes files from a disk image.
 // dst/partition specify the image and the partition number. for injecting
 // files, pairs is the dst/src filepaths. for deleting files, paths is the
@@ -607,6 +667,10 @@ func diskInject(dst, partition string, pairs map[string]string, options []string
 	} else {
 		// copy files/folders into mntDir
 		for target, source := range pairs {
+			if err := checkInject(mi.mntDir, source, target); err != nil {
+				return fmt.Errorf("[image %s] error injecting '%s': %v", dst, target, err)
+			}
+
 			dir := filepath.Dir(filepath.Join(mi.mntDir, target))
 			os.MkdirAll(dir, 0o775)
 
