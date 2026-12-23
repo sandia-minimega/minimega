@@ -188,3 +188,78 @@ func TestStartRefusedAfterRelaunch(t *testing.T) {
 		})
 	}
 }
+
+// Bug: a container whose freezer refused a start or a stop got the state ERROR.
+// Then vm kill did not work, and the next start made a second process.
+func TestContainerFreezerErrors(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	pid := vm.GetPID()
+	t.Cleanup(func() {
+		if t.Failed() {
+			syscall.Kill(vm.GetPID(), syscall.SIGKILL)
+		}
+		recTStopped(t, "(*ContainerVM).launch")
+	})
+
+	// a folder in the place of the file makes each write fail
+	freezer := filepath.Join(vm.cgroup("freezer"), "freezer.state")
+	block := func() {
+		t.Helper()
+		if err := os.Remove(freezer); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(freezer, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unblock := func() {
+		t.Helper()
+		if err := os.Remove(freezer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fails := func(name string, run func() error, want string, state VMState) {
+		t.Helper()
+		if err := run(); err == nil || !strings.HasPrefix(err.Error(), want) || vm.Tag("error") != err.Error() {
+			t.Errorf("%v: %v with the tag %q, want %q", name, err, vm.Tag("error"), want)
+		}
+		if got := vm.GetState(); got != state {
+			t.Fatalf("state after the %v: %v, want %v", name, got, state)
+		}
+	}
+	start := func() {
+		t.Helper()
+		if err := vm.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if got := vm.GetState(); got != VM_RUNNING {
+			t.Fatalf("state after the start: %v, want %v", got, VM_RUNNING)
+		}
+	}
+
+	block()
+	fails("refused start", vm.Start, "unstartable: freezer: ", VM_BUILDING)
+	unblock()
+	start()
+	block()
+	fails("refused stop", vm.Stop, "unstoppable: freezer: ", VM_RUNNING)
+	start()
+	if got := vm.GetPID(); got != pid {
+		t.Errorf("PID after the refused stop and a start: %v, want %v", got, pid)
+	}
+	unblock()
+	ctrTKill(t, vm)
+	ctrTReaped(t, vm)
+
+	// the thaw of the second process can also fail, so the state changes before it
+	start()
+	if !strings.Contains(logs.String(), "state: QUIT -> PAUSED") {
+		t.Error("the start of a container that quit did not set the state PAUSED before the thaw")
+	}
+	ctrTKill(t, vm)
+	ctrTReaped(t, vm)
+}

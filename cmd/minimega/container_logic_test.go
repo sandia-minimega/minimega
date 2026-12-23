@@ -572,19 +572,19 @@ func TestContainerStartStopErrors(t *testing.T) {
 	if err := os.Mkdir(freezer, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fails := func(name string, run func() error, want string) {
+	fails := func(name string, run func() error, want string, state VMState) {
 		t.Helper()
 		if err := run(); err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("%v: %v, want %q", name, err, want)
 		}
-		if got := vm.GetState(); got != VM_ERROR {
-			t.Errorf("state after the %v: %v, want %v", name, got, VM_ERROR)
+		if got := vm.GetState(); got != state {
+			t.Errorf("state after the %v: %v, want %v", name, got, state)
 		}
 	}
-	fails("stop", vm.Stop, "unstoppable: freezer: ")
-	fails("second stop", vm.Stop, fmt.Sprintf("vm not running: %v", vm.ID))
+	fails("refused stop", vm.Stop, "unstoppable: freezer: ", VM_RUNNING)
 	vm.State = VM_PAUSED
-	fails("start", vm.Start, "unstartable: freezer: ")
+	fails("refused start", vm.Start, "unstartable: freezer: ", VM_PAUSED)
+	fails("stop of a paused container", vm.Stop, fmt.Sprintf("vm not running: %v", vm.ID), VM_PAUSED)
 }
 
 func TestContainerConflicts(t *testing.T) {

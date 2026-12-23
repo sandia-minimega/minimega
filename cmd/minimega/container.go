@@ -741,11 +741,14 @@ func (vm *ContainerVM) Start() (err error) {
 		if err := vm.launch(); err != nil {
 			return err
 		}
+
+		// the process runs now, so vm kill must work when the start below fails
+		vm.setState(VM_PAUSED)
 	}
 
 	log.Info("starting VM: %v", vm.ID)
 	if err := vm.thaw(); err != nil {
-		return vm.setErrorf("unstartable: %v", err)
+		return vm.setRecoverableErrorf("unstartable: %v", err)
 	}
 
 	vm.setState(VM_RUNNING)
@@ -767,7 +770,7 @@ func (vm *ContainerVM) Stop() error {
 
 	log.Info("stopping VM: %v", vm.ID)
 	if err := vm.freeze(); err != nil {
-		return vm.setErrorf("unstoppable: %v", err)
+		return vm.setRecoverableErrorf("unstoppable: %v", err)
 	}
 
 	vm.setState(VM_PAUSED)
