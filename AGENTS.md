@@ -1,8 +1,8 @@
 # AGENTS.md
 
-minimega is a Go platform that launches and manages KVM virtual machines,
-containers, and Android emulators on one host or a cluster. The module is
-`github.com/sandia-minimega/minimega/v2`.
+This repository holds minimega, a Go platform that launches and manages KVM
+virtual machines, containers, and Android emulators on one host or a cluster.
+The module is `github.com/sandia-minimega/minimega/v2`.
 
 ## Read first
 
@@ -93,7 +93,9 @@ Regenerate these files; do not edit them.
 types need hand-written handlers and `WriteConfig` code. The field's
 comment becomes the help text, and a last comment line `Default: <value>` sets
 the default. Also add the field to the `String()` method of the struct, or
-`vm config` does not print it.
+`vm config` does not print it. For a slice or map field, also make a deep copy
+in the `Copy()` method of the struct, or a later `vm config` can change VMs
+that exist.
 
 ## Rules
 
@@ -103,6 +105,9 @@ the default. Also add the field to the `String()` method of the struct, or
   behavior. Update
   `skills/minimega/` only when a statement in it becomes false; the skill
   points to the help and the articles and does not repeat them.
+- **Skills.** When you add, remove, or rename a skill, update
+  `.claude-plugin/marketplace.json`, and the commands in
+  `doc/content/articles/ai-agents.md` and `README.md`.
 - **Command output is an interface.** phēnix, FIREWHEEL, and user scripts
   parse it. Keep the columns and formats of existing commands, or state the
   change in the pull request.

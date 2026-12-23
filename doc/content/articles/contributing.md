@@ -54,8 +54,8 @@ Write runtime tests using [minitest](minitest.md).
 Always include updates and additions to the documents, API help, and tutorials
 (when appropriate) in your change.
 
-Documentation is built with [Zensical](https://zensical.org/). Build and preview
-it locally with:
+Documentation is built with [Zensical](https://zensical.org/). The build needs
+Python 3.11 or later. Build and preview it locally with:
 
 ```bash
 python3 -m pip install -r doc/requirements.txt

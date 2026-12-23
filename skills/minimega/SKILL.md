@@ -14,7 +14,7 @@ The help in the binary is the authority for syntax:
 ```bash
 minimega -h                  # startup flags and their defaults
 minimega -e help             # every runtime command
-minimega -e help vm config   # one command, with its full description
+minimega -e help vm launch   # one command, with its full description
 ```
 
 The same help is at <https://sandia-minimega.github.io/minimega/reference/minimega/>.
@@ -46,7 +46,7 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
   `check` to only check the syntax. The daemon opens the file, so the path must
   exist where the daemon runs (inside the container, for Docker). `read` stops
   at a syntax error, but continues after a command that returns an error.
-  [examples/minimal-kvm.mm](examples/minimal-kvm.mm) is a complete file.
+  [assets/minimal-kvm.mm](assets/minimal-kvm.mm) is a complete file.
 - Put an output modifier before a command to get stable output:
   `.columns name,state vm info`, `.filter state=running vm info`,
   `.json true vm info`, `.csv true vm info`. A modifier with no command, such
@@ -59,7 +59,8 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 - **Base, file path, context.** `-base` holds the runtime state and the
   socket. `-filepath` (default `<base>/files`) holds the files that minimega
   shares across the cluster. A relative file path in `vm config`, such as a
-  disk or a kernel, is under it. Android SDK paths are not.
+  disk or a kernel, is under it. Android SDK paths and `vm config preinit` are
+  not: give them an absolute path.
   `-context` limits automatic peer discovery to daemons with the same context.
 - **Namespace.** A namespace is one experiment inside a running cluster. It
   scopes VMs, `vm config`, VLAN aliases, taps, and captures. The default is
@@ -81,6 +82,11 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 
 - **`-force` and `-recover` each take a base directory that looks in use.**
   Make sure that no daemon owns it first.
+- **Some commands reach past the namespace.** `quit` stops the daemon and its
+  VMs. `nuke` and `clear all` destroy every namespace. `shell` and `background`
+  run a program on the host as the user of the daemon, which is normally root.
+  `mesh send` runs a command on other nodes. Run one of these only when the user
+  agrees, or when it only reads state, such as `mesh send all vm info`.
 - **`clear vlans all` clears the VLAN state of every namespace.** To remove one
   blacklisted VLAN, use `clear vlans blacklist <vlan>`. The blacklist is local
   to each node.
