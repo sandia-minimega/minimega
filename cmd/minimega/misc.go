@@ -410,6 +410,7 @@ func recoverVLANs() error {
 		var (
 			scanner = bufio.NewScanner(f)
 			skip    = true
+			lost    []int // the VLANs of the skipped rows
 		)
 
 		for scanner.Scan() {
@@ -420,12 +421,25 @@ func recoverVLANs() error {
 			}
 
 			if err := recoverVLAN(scanner.Text()); err != nil {
-				return err
+				log.Error("skipping row %q of the vlans file: %v", scanner.Text(), err)
+
+				if f := strings.Fields(scanner.Text()); len(f) > 0 {
+					if vlan, err := strconv.Atoi(f[len(f)-1]); err == nil {
+						lost = append(lost, vlan)
+					}
+				}
 			}
 		}
 
 		if err := scanner.Err(); err != nil {
 			return fmt.Errorf("unable to process vlans file: %w", err)
+		}
+
+		// a VM can still use such a VLAN; a later row can have an alias for it
+		for _, vlan := range lost {
+			if _, err := vlans.GetAlias(vlan); err == vlans.ErrUnallocated && vlans.Blacklist(vlan) == nil {
+				log.Warn("blacklisting VLAN %v of a skipped row of the vlans file", vlan)
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("unable to open vlans file: %w", err)
@@ -450,10 +464,7 @@ func recoverVLAN(row string) error {
 		return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", id, alias, err)
 	}
 
-	if err := vlans.AddAlias("", alias, vlan); errors.Is(err, vlans.ErrInvalidVLAN) {
-		// an older version accepted such a VLAN
-		log.Error("skipping VLAN alias %s (ID %d) from vlans file: %v", alias, vlan, err)
-	} else if err != nil {
+	if err := vlans.AddAlias("", alias, vlan); err != nil {
 		return fmt.Errorf("unable to add VLAN alias %s (ID %d): %w", alias, vlan, err)
 	}
 

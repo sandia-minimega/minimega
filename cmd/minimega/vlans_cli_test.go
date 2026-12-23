@@ -86,10 +86,9 @@ func TestVLANsCLILimits(t *testing.T) {
 
 func TestRecoverVLANs(t *testing.T) {
 	tests := []struct {
-		name    string
-		rows    string
-		want    map[string]int // by alias, 0 for an alias that is not recovered
-		wantErr string
+		name string
+		rows string
+		want map[string]int // by alias, 0 for an alias that is not recovered
 	}{
 		{
 			name: "VLANs that do not exist",
@@ -97,10 +96,9 @@ func TestRecoverVLANs(t *testing.T) {
 			want: map[string]int{"foo//a": 101, "foo//old": 0, "foo//b": 102, "foo//neg": 0, "bar//c": 4095},
 		},
 		{
-			name:    "VLAN with two aliases",
-			rows:    "foo//a 101\nfoo//b 101\n",
-			want:    map[string]int{"foo//a": 101, "foo//b": 0},
-			wantErr: "unable to add VLAN alias foo//b (ID 101): vlan already in use",
+			name: "VLAN with two aliases",
+			rows: "foo//a 101\nfoo//b 101\nfoo//c 102\n",
+			want: map[string]int{"foo//a": 101, "foo//b": 0, "foo//c": 102},
 		},
 	}
 
@@ -112,12 +110,8 @@ func TestRecoverVLANs(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			got := ""
 			if err := recoverVLANs(); err != nil {
-				got = err.Error()
-			}
-			if got != tt.wantErr {
-				t.Errorf("recoverVLANs() error = %q, want %q", got, tt.wantErr)
+				t.Errorf("recoverVLANs() error = %v, want nil", err)
 			}
 
 			for alias, want := range tt.want {

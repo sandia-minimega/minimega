@@ -47,7 +47,9 @@ startup, although the usage line shows `[file]...`. Run one after startup with
 - `-recover` skips each container, each Android VM, and a VM that it cannot
   recover. The log has the reason. The folder of the VM stays in the base
   directory, and its process can still run. Its network interfaces go when its
-  namespace is cleared or minimega stops.
+  namespace is cleared or minimega stops. `-recover` also skips a row of the
+  `vlans` or `taps` file that it cannot use, and the log has the reason. The
+  VLAN number of a skipped `vlans` row goes to the blacklist (`vlans blacklist`).
 - `-degree 0` stops this node from soliciting peers. It still joins when other
   nodes solicit.
 - `minimega -cli` prints the runtime commands as JSON. `minimega -completion

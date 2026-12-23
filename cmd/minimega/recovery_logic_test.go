@@ -1366,16 +1366,13 @@ func TestRecoverStateErrors(t *testing.T) {
 		t.Run(tc.file, func(t *testing.T) {
 			recTNamespace(t)
 
+			// a link to itself cannot be read
 			path := filepath.Join(*f_base, tc.file)
-			var err error
-			if tc.file == "namespaces" {
-				err = os.Symlink(path, path) // a link to itself cannot be read
-			} else {
-				err = os.WriteFile(path, []byte("header\nbad\n"), 0o644)
-			}
-			if err != nil {
+			if err := os.Symlink(path, path); err != nil {
 				t.Fatal(err)
 			}
+			// the clean-up of the namespace writes the files
+			t.Cleanup(func() { os.Remove(path) })
 
 			if err := recoverState(); err == nil || !strings.HasPrefix(err.Error(), tc.want) {
 				t.Errorf("recoverState() = %v, want %q", err, tc.want)

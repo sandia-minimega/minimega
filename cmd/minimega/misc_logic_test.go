@@ -280,19 +280,36 @@ func TestLookupVLAN(t *testing.T) {
 }
 
 func TestRecoverVLANsErrors(t *testing.T) {
-	for _, tc := range []struct{ name, rows, want string }{
-		{"one column", "foo//a\n", "expected exactly two columns in vlans file: got 1"},
-		{"empty row", "\n", "expected exactly two columns in vlans file: got 0"},
-		{"not a number", "foo//a x\n", "invalid VLAN ID x for alias foo//a provided in vlans file"},
-		{"long line", strings.Repeat("x", 70000), "unable to process vlans file: bufio.Scanner: token too long"},
+	// Bug: the first bad row ended the recovery and the daemon.
+	for _, tc := range []struct{ name, row, want string }{
+		{"one column", "foo//a", `skipping row "foo//a" of the vlans file: expected exactly two columns in vlans file: got 1`},
+		{"empty row", "", `skipping row "" of the vlans file: expected exactly two columns in vlans file: got 0`},
+		{"not a number", "foo//a x", `skipping row "foo//a x" of the vlans file: invalid VLAN ID x for alias foo//a provided in vlans file`},
+		{"no such VLAN", "foo//a 5000", `skipping row "foo//a 5000" of the vlans file: unable to add VLAN alias foo//a (ID 5000): invalid VLAN`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupClearVLANsBlacklist(t)
-			cliTWrite(t, *f_base, "vlans", "Alias VLAN\n"+tc.rows)
+			logged := cliTLog(t)
+			cliTWrite(t, *f_base, "vlans", "Alias VLAN\n"+tc.row+"\nfoo//good 102\n")
 
-			wantErr(t, recoverVLANs(), tc.want)
+			if err := recoverVLANs(); err != nil {
+				t.Errorf("recoverVLANs() = %v, want nil", err)
+			}
+			if n := logged(tc.want); n != 1 {
+				t.Errorf("%d messages with %q, want 1", n, tc.want)
+			}
+			if diff := cmp.Diff([][]string{{"foo//good", "102"}}, vlans.Tabular("")); diff != "" {
+				t.Errorf("aliases (-want +got):\n%s", diff)
+			}
 		})
 	}
+
+	t.Run("long line", func(t *testing.T) {
+		setupClearVLANsBlacklist(t)
+		cliTWrite(t, *f_base, "vlans", "Alias VLAN\n"+strings.Repeat("x", 70000))
+
+		wantErr(t, recoverVLANs(), "unable to process vlans file: bufio.Scanner: token too long")
+	})
 
 	t.Run("base is a file", func(t *testing.T) {
 		setupClearVLANsBlacklist(t)

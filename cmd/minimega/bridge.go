@@ -237,7 +237,7 @@ func recoverHostTaps() error {
 			}
 
 			if err := recoverHostTap(scanner.Text()); err != nil {
-				return err
+				log.Error("skipping row %q of the taps file: %v", scanner.Text(), err)
 			}
 		}
 
@@ -258,14 +258,15 @@ func recoverHostTap(line string) error {
 		return err
 	}
 
-	br, err := bridges.Get(r.bridge)
-	if err != nil {
-		return fmt.Errorf("unable to get bridge %s for host tap %s: %w", r.bridge, r.tap, err)
-	}
-
+	// find the VLAN first, so that a bad row makes no bridge
 	vlan, err := vlans.GetVLAN("", r.alias)
 	if err != nil {
 		return fmt.Errorf("unable to get VLAN ID for alias %s on host tap %s: %w", r.alias, r.tap, err)
+	}
+
+	br, err := bridges.Get(r.bridge)
+	if err != nil {
+		return fmt.Errorf("unable to get bridge %s for host tap %s: %w", r.bridge, r.tap, err)
 	}
 
 	br.RecoverTap(r.tap, "", vlan, true)
