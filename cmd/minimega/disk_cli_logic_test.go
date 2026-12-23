@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // diskTInfo is the output of qemu-img info for one image.
@@ -64,6 +66,67 @@ func TestDiskCommandArgs(t *testing.T) {
 			want := "qemu-img " + strings.ReplaceAll(tc.want, "FILES", "DIR/base/files")
 			if got != want {
 				t.Errorf("got  %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
+func TestDiskInfoRows(t *testing.T) {
+	// a qemu-img that fails only for the chain
+	const failChain = `#!/bin/sh
+case "$*" in *--backing-chain*) printf "%%s" "%s"; exit 1;; esac
+cat '%s/info.json'
+`
+	const gone = "Could not open '/gone'"
+	top, base := diskTInfo("FILES/top", "qcow2"), diskTInfo("FILES/base", "raw")
+	topRow := []string{"FILES/top", "qcow2", "1.0 MiB", "2.0 KiB", "b.qcow2", "false"}
+	baseRow := []string{"FILES/base", "raw", "1.0 MiB", "2.0 KiB", "b.qcow2", "false"}
+
+	for _, tc := range []struct {
+		name, cmd string
+		info      string // output of qemu-img info
+		chainErr  string // the error of qemu-img for the chain
+		want      [][]string
+		wantErr   string
+	}{
+		{name: "one image", cmd: "disk info top", info: top, want: [][]string{topRow}},
+		{name: "chain", cmd: "disk info top recursive", info: "[" + top + "," + base + "]", want: [][]string{topRow, baseRow}},
+		{name: "backing image gone", cmd: "disk info top recursive", info: top, chainErr: gone, want: [][]string{topRow}},
+
+		{name: "other error in a chain", cmd: "disk info top recursive", info: top, chainErr: "boom", wantErr: "FILES/top] boom: exit status 1"},
+		{name: "backing image gone and bad JSON", cmd: "disk info top recursive", info: "{", chainErr: gone, wantErr: "FILES/top] unexpected end of JSON input"},
+		{name: "bad JSON", cmd: "disk info top", info: "{", wantErr: "FILES/top] unexpected end of JSON input"},
+		{name: "bad JSON in a chain", cmd: "disk info top recursive", info: "[", wantErr: "FILES/top] unexpected end of JSON input"},
+		{name: "missing key", cmd: "disk info top", info: `{"filename":"x"}`, wantErr: "FILES/top] missing key 'format'"},
+		{name: "missing key in a chain", cmd: "disk info top recursive", info: `[{"filename":"x"}]`, wantErr: "FILES/top] missing key 'format'"},
+		{name: "missing file", cmd: "disk info none", info: top, wantErr: "could not check if image in use"},
+		{name: "missing file in a chain", cmd: "disk info top recursive", info: "[" + diskTInfo("FILES/none", "raw") + "]", wantErr: "could not check if image in use"},
+		// the error was "<nil>"
+		{name: "empty chain", cmd: "disk info top recursive", info: "[]", wantErr: "FILES/top] no image in the output of qemu-img"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := diskTNew(t)
+			h.write(t, "base/files/top", "")
+			h.write(t, "base/files/base", "")
+			h.write(t, "info.json", strings.ReplaceAll(tc.info, "FILES", h.files))
+			if tc.chainErr != "" {
+				h.write(t, "bin/qemu-img", fmt.Sprintf(failChain, tc.chainErr, h.dir))
+			}
+
+			if tc.wantErr != "" {
+				got := strings.ReplaceAll(runCmdErr(t, h.ns, tc.cmd), h.files, "FILES")
+				if !strings.Contains(got, tc.wantErr) {
+					t.Errorf("error = %q, want it to contain %q", got, tc.wantErr)
+				}
+				return
+			}
+
+			rows := runCmdOK(t, h.ns, tc.cmd)[0].Tabular
+			for _, row := range rows {
+				row[0] = strings.ReplaceAll(row[0], h.files, "FILES")
+			}
+			if d := cmp.Diff(tc.want, rows); d != "" {
+				t.Errorf("rows (-want +got):\n%s", d)
 			}
 		})
 	}

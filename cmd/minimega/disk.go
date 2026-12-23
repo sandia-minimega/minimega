@@ -81,8 +81,11 @@ func diskChainInfo(image string) ([]DiskInfo, error) {
 	jsonOut := []map[string]interface{}{}
 	err = json.Unmarshal([]byte(out), &jsonOut)
 
-	if err != nil || len(jsonOut) == 0 {
+	if err != nil {
 		return infos, fmt.Errorf("[image %s] %v", image, err)
+	}
+	if len(jsonOut) == 0 {
+		return infos, fmt.Errorf("[image %s] no image in the output of qemu-img", image)
 	}
 
 	for _, d := range jsonOut {
