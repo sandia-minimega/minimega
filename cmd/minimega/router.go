@@ -421,7 +421,7 @@ func (r *Router) writeConfig(w io.Writer) error {
 			fmt.Fprintf(w, "bird ospf %v %v\n", o.area, iface)
 			// set all the options
 			for k, v := range options {
-				fmt.Fprintf(w, "bird ospf %v %v %q %q\n", o.area, iface, k, v)
+				fmt.Fprintf(w, "bird ospf %v %v %v %v\n", o.area, iface, forceQuoteArg(k), forceQuoteArg(v))
 			}
 		}
 		for filter := range o.prefixes {

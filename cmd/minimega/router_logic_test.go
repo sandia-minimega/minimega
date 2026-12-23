@@ -7,7 +7,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -115,6 +123,168 @@ func rtrTLines(t rapid.TB, r *Router) []string {
 	return lines
 }
 
+// rtrTGuestEnv makes this test binary run as the guest of rtrTGuest.
+const rtrTGuestEnv = "MM_TEST_RTR_GUEST"
+
+// rtrTGuestReply is what the guest reads from one line.
+type rtrTGuestReply struct {
+	Err     string
+	Pattern string
+	Args    map[string]string
+}
+
+// init runs the guest: it reads the patterns, and then replies to each line.
+func init() {
+	if os.Getenv(rtrTGuestEnv) != "1" {
+		return
+	}
+
+	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.NewFile(3, "replies"))
+
+	var patterns [][]string
+	if err := in.Decode(&patterns); err != nil {
+		os.Exit(2)
+	}
+	minicli.Reset()
+	for _, p := range patterns {
+		minicli.MustRegister(&minicli.Handler{Patterns: p, Call: func(*minicli.Command, chan<- minicli.Responses) {}})
+	}
+
+	for {
+		var line string
+		if in.Decode(&line) != nil {
+			os.Exit(0)
+		}
+
+		var r rtrTGuestReply
+		if c, err := minicli.Compile(line); err != nil {
+			r.Err = err.Error()
+		} else if c == nil {
+			r.Err = "empty line"
+		} else {
+			r.Pattern, r.Args = c.Pattern(), c.StringArgs
+		}
+		if out.Encode(r) != nil {
+			os.Exit(3)
+		}
+	}
+}
+
+// rtrTGuestPatterns reads the pattern list of each handler from the source of
+// cmd/minirouter.
+func rtrTGuestPatterns(t testing.TB) [][]string {
+	t.Helper()
+
+	names, err := filepath.Glob("../minirouter/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var res [][]string
+	inspect := func(n ast.Node) bool {
+		kv, ok := n.(*ast.KeyValueExpr)
+		if !ok {
+			return true
+		}
+		if k, ok := kv.Key.(*ast.Ident); !ok || k.Name != "Patterns" {
+			return true
+		}
+
+		list, ok := kv.Value.(*ast.CompositeLit)
+		if !ok {
+			t.Fatalf("the patterns are a %T, want a list", kv.Value)
+		}
+		var patterns []string
+		for _, e := range list.Elts {
+			lit, ok := e.(*ast.BasicLit)
+			if !ok {
+				t.Fatalf("a pattern is a %T, want a string", e)
+			}
+			p, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			patterns = append(patterns, p)
+		}
+		res = append(res, patterns)
+
+		return true
+	}
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, inspect)
+	}
+	if len(res) == 0 {
+		t.Fatal("no patterns in ../minirouter")
+	}
+
+	return res
+}
+
+// rtrTGuest starts a guest with the patterns of cmd/minirouter. It returns a
+// function that gives a line to the guest.
+func rtrTGuest(t testing.TB) func(line string) rtrTGuestReply {
+	t.Helper()
+
+	patterns := rtrTGuestPatterns(t)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { replies.Close() })
+
+	cmd := exec.Command(exe)
+	// a race build waits 1 s before it exits
+	cmd.Env = append(os.Environ(), rtrTGuestEnv+"=1", "GORACE=atexit_sleep_ms=0")
+	// stdout has the log
+	cmd.ExtraFiles = []*os.File{w}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Start()
+	w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("guest: %v", err)
+		}
+	})
+
+	enc, dec := json.NewEncoder(stdin), json.NewDecoder(replies)
+	if err := enc.Encode(patterns); err != nil {
+		t.Fatal(err)
+	}
+
+	return func(line string) rtrTGuestReply {
+		t.Helper()
+
+		var r rtrTGuestReply
+		if err := enc.Encode(line); err != nil {
+			t.Fatal(err)
+		}
+		if err := dec.Decode(&r); err != nil {
+			t.Fatal(err)
+		}
+
+		return r
+	}
+}
+
 // Bug: the router commands used the routers of a namespace with no lock.
 func TestRouterConcurrentCommands(t *testing.T) {
 	const runs = 20
@@ -203,4 +373,55 @@ func TestRouterArgsSingleLine(t *testing.T) {
 	if n != 1 {
 		t.Errorf("the config has %d lines %q, want 1", n, "bird flush")
 	}
+}
+
+// The config does not have the name of the VM, so the name can have a backslash.
+func TestRouterVMNameBackslash(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	vm.Name = `a\b`
+
+	runCmdOK(t, ns, `router "a\\b" interface 0 10.0.0.1/24`)
+	runCmdOK(t, ns, `router "a\\b" commit`)
+
+	got := readFile(t, filepath.Join(*f_iomBase, ns.Name, `minirouter-a\b`))
+	if !strings.Contains(got, "\nip add 0 10.0.0.1/24\n") {
+		t.Errorf("the commit has no addresses:\n%s", got)
+	}
+}
+
+// rtrTOptionProperty checks that the guest reads an OSPF option, its value, and
+// a custom dnsmasq line as the user gave them.
+func rtrTOptionProperty(guest func(string) rtrTGuestReply) func(*rapid.T) {
+	return func(t *rapid.T) {
+		option := rapid.StringN(1, 20, -1).Draw(t, "option")
+		value := rapid.String().Draw(t, "value")
+		custom := rapid.StringN(1, 20, -1).Draw(t, "custom")
+
+		r := NewRouter(1)
+		r.RouteOSPFOption("0", "0", option, value)
+		want := []map[string]string{{"area": "0", "network": "0", "option": option, "value": value}}
+		if r.DnsmasqAdd(custom) == nil {
+			want = append([]map[string]string{{"line": strings.TrimSpace(custom)}}, want...)
+		}
+
+		var got []map[string]string
+		for _, l := range rtrTLines(t, r) {
+			reply := guest(l)
+			if reply.Err != "" {
+				t.Fatalf("the guest refuses %q: %v", l, reply.Err)
+			}
+			if reply.Args["option"] != "" || reply.Args["line"] != "" {
+				got = append(got, reply.Args)
+			}
+		}
+		if d := cmp.Diff(want, got); d != "" {
+			t.Errorf("arguments on the guest (-want +got):\n%s", d)
+		}
+	}
+}
+
+// Bug: an OSPF option with a character such as U+00A0 got an escape that the
+// guest refuses.
+func TestRouterOSPFOptionOnGuest(t *testing.T) {
+	rapid.Check(t, rtrTOptionProperty(rtrTGuest(t)))
 }
