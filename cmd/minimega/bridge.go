@@ -45,18 +45,32 @@ var bridges = bridge.NewBridges(DefaultBridge, TapFmt, BondFmt)
 // reapTaps removes the defunct taps on all bridges now. It logs an error because
 // the work that marked the taps is already done and the periodic reaper retries.
 func reapTaps() {
-	if err := bridges.ReapTaps(); err != nil {
+	if err := runReaper(); err != nil {
 		log.Error("reaping taps: %v", err)
 	}
 }
 
-// tapReaperStart periodically calls bridges.ReapTaps
+// runReaper calls bridges.ReapTaps. The reaper can finish the destroy of a bridge
+// that failed before, and then runReaper takes the bridge out of the bridges file.
+func runReaper() error {
+	before := bridges.Names()
+	err := bridges.ReapTaps()
+	after := bridges.Names()
+
+	if slices.ContainsFunc(before, func(name string) bool { return !slices.Contains(after, name) }) {
+		writeState("bridges", bridgeInfo)
+	}
+
+	return err
+}
+
+// tapReaperStart periodically calls runReaper
 func tapReaperStart() {
 	go func() {
 		for {
 			time.Sleep(TapReapRate)
 			log.Debugln("periodic reapTaps")
-			if err := bridges.ReapTaps(); err != nil {
+			if err := runReaper(); err != nil {
 				log.Errorln(err)
 			}
 		}
