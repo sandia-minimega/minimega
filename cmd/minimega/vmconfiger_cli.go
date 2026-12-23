@@ -1177,8 +1177,8 @@ Note: Cannot specify Colocate and Schedule in the same
 		HelpShort: "configures coschedule",
 		HelpLong: `Set a limit on the number of VMs that should be scheduled on the same
 host as the VM. A limit of zero means that the VM should be scheduled by
-itself. A limit of -1 means that there is no limit. This is only used
-when launching VMs in a namespace.
+itself. A limit of -1 means that there is no limit, and a lower value is
+an error. This is only used when launching VMs in a namespace.
 
 Default: -1
 `,
@@ -1194,6 +1194,10 @@ Default: -1
 
 			i, err := strconv.ParseInt(c.StringArgs["value"], 10, 64)
 			if err != nil {
+				return err
+			}
+
+			if err := validCoschedule(ns.vmConfig, i); err != nil {
 				return err
 			}
 

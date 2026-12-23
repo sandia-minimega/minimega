@@ -83,11 +83,11 @@ type BaseConfig struct {
 
 	// Set a limit on the number of VMs that should be scheduled on the same
 	// host as the VM. A limit of zero means that the VM should be scheduled by
-	// itself. A limit of -1 means that there is no limit. This is only used
-	// when launching VMs in a namespace.
+	// itself. A limit of -1 means that there is no limit, and a lower value is
+	// an error. This is only used when launching VMs in a namespace.
 	//
 	// Default: -1
-	Coschedule int64
+	Coschedule int64 `validate:"validCoschedule"`
 
 	// Enable/disable serial command and control layer for this VM.
 	//
@@ -422,6 +422,14 @@ func validColocate(vmConfig VMConfig, s string) error {
 	}
 
 	// TODO: could check if s is a known VM
+	return nil
+}
+
+func validCoschedule(_ VMConfig, n int64) error {
+	if n < -1 {
+		return fmt.Errorf("invalid coschedule limit: %v (must be >= -1)", n)
+	}
+
 	return nil
 }
 

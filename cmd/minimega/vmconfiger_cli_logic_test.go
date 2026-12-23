@@ -34,7 +34,7 @@ var vmcTFields = []struct {
 	{"snapshot", "true", "false", "false", "", ""},
 	{"schedule", "", "localhost", "localhost", "nosuch", "host is not in namespace: nosuch"},
 	{"colocate", "", "vm9", "vm9", "", ""},
-	{"coschedule", "-1", "2", "2", "x", "invalid syntax"},
+	{"coschedule", "-1", "2", "2", "-2", "invalid coschedule limit: -2 (must be >= -1)"},
 	{"backchannel", "true", "false", "false", "", ""},
 	{"networks", "[]", "100 br1,200,00:11:22:33:44:55", "[100 br1,200,00:11:22:33:44:55]", "a,b,c,d,e,f", "malformed netspec"},
 	{"bonds", "[]", "0,1,active-backup,off", "[0,1,active-backup,off]", "0,1", "malformed bondspec"},
@@ -218,7 +218,7 @@ func TestVMConfigFields(t *testing.T) {
 			if tc.err != "" {
 				bad[tc.bad] = tc.err
 			}
-			if strings.HasSuffix(tc.name, "-base-port") {
+			if strings.HasSuffix(tc.name, "-base-port") || tc.name == "coschedule" {
 				bad["x"] = "invalid syntax"
 			}
 			for value, want := range bad {
@@ -239,6 +239,30 @@ func TestVMConfigFields(t *testing.T) {
 	c := NewVMConfig()
 	if got, err := vmcTInfo(&c, "nosuch"); err == nil {
 		t.Errorf("info of an unknown field = %q, want an error", got)
+	}
+}
+
+func TestVMConfigCoscheduleLimit(t *testing.T) {
+	ns := vmcTNamespace(t)
+	for _, tc := range []struct {
+		value, err string
+		want       int64
+	}{
+		{"3", "", 3},
+		{"-5", "invalid coschedule limit: -5 (must be >= -1)", 3},
+		{"0", "", 0},
+		{"-1", "", -1},
+	} {
+		got := ""
+		for _, r := range runCmd(t, ns, "vm config coschedule "+tc.value) {
+			got += r.Error
+		}
+		if got != tc.err {
+			t.Errorf("%v: error %q, want %q", tc.value, got, tc.err)
+		}
+		if ns.vmConfig.Coschedule != tc.want {
+			t.Errorf("%v: limit %v, want %v", tc.value, ns.vmConfig.Coschedule, tc.want)
+		}
 	}
 }
 
