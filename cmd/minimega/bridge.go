@@ -503,19 +503,15 @@ func mirrorDeleteVM(ns *Namespace, svm, si string) error {
 
 	// delete all mirrors for all interfaces
 	if si == Wildcard {
-		networks := vm.GetNetworks()
-
-		for _, nic := range networks {
-			if !ns.hasName(ns.Mirrors, nic.Tap) {
-				continue
-			}
-
-			if err := mirrorDelete(ns, nic.Tap); err != nil {
-				return err
+		// try every mirror, so that one error does not keep the others
+		var errs []error
+		for _, nic := range vm.GetNetworks() {
+			if ns.liveMirror(nic.Tap) {
+				errs = append(errs, mirrorDelete(ns, nic.Tap))
 			}
 		}
 
-		return nil
+		return errors.Join(errs...)
 	}
 
 	i, err := strconv.Atoi(si)

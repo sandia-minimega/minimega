@@ -528,3 +528,24 @@ func TestClearTapGoesOn(t *testing.T) {
 		t.Errorf("host taps of the namespace %v, want none", ns.Taps)
 	}
 }
+
+// Bug: "clear tap mirror <vm> all" stopped at the first error.
+func TestClearTapMirrorVMGoesOn(t *testing.T) {
+	o, ns := netTBridge(t, 3)
+	runCmdOK(t, ns, "tap mirror vm0 2 vm0 0")
+	runCmdOK(t, ns, "tap mirror vm0 2 vm0 1")
+
+	o.fail(t, "mirror-vmt0")
+	if got := runCmdErr(t, ns, "clear tap mirror vm0 all"); !strings.HasPrefix(got, "delete mirror failed: ") {
+		t.Errorf("error %q, want only the error of the mirror", got)
+	}
+	if diff := cmp.Diff(map[string]bool{"vmt0": true}, ns.Mirrors); diff != "" {
+		t.Errorf("mirrors that stay (-want +got):\n%s", diff)
+	}
+
+	o.fail(t, "")
+	runCmdOK(t, ns, "clear tap mirror vm0 all")
+	if len(ns.Mirrors) != 0 {
+		t.Errorf("mirrors %v, want none", ns.Mirrors)
+	}
+}
