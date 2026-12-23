@@ -412,12 +412,42 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 	}
 
 	if bond.QinQ {
-		br.SetTapQinQ(bond.Name, bond.VLAN)
+		if err := br.SetTapQinQ(bond.Name, bond.VLAN); err != nil {
+			// "vm net bond" does not record this bond, so nothing else would delete it
+			if err := br.DeleteBond(bond.Name); err != nil {
+				log.Error("unable to delete bond %v: %v", bond.Name, err)
+			} else {
+				for _, err := range vm.restoreQinQ(br, *bond) {
+					log.Error("unable to restore QinQ after the delete of bond %v: %v", bond.Name, err)
+				}
+			}
+
+			return err
+		}
 	}
 
 	bond.Created = true
 
 	return nil
+}
+
+// restoreQinQ sets QinQ again on the taps of a bond that DeleteBond removed,
+// which puts them back as normal ports. It returns the error of each tap that
+// failed. It assumes that the VM lock is held.
+func (vm *BaseVM) restoreQinQ(br *bridge.Bridge, bond BondConfig) []string {
+	var errs []string
+
+	for _, idx := range bond.Interfaces {
+		cfg, _ := vm.getNetwork(idx)
+
+		if cfg.QinQ {
+			if err := br.SetTapQinQ(cfg.Tap, cfg.VLAN); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+	}
+
+	return errs
 }
 
 func (vm *BaseVM) ClearBond(name string) error {
@@ -442,17 +472,7 @@ func (vm *BaseVM) ClearBond(name string) error {
 			return err
 		}
 
-		var errs []string
-
-		for _, idx := range bond.Interfaces {
-			cfg, _ := vm.getNetwork(idx)
-
-			if cfg.QinQ {
-				if err := br.SetTapQinQ(cfg.Tap, cfg.VLAN); err != nil {
-					errs = append(errs, err.Error())
-				}
-			}
-		}
+		errs := vm.restoreQinQ(br, bond)
 
 		// Delete bond even if setting QinQ for any of the taps failed above.
 		vm.Bonds = append(vm.Bonds[:i], vm.Bonds[i+1:]...)

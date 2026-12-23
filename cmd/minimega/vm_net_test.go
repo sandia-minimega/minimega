@@ -1,0 +1,157 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
+)
+
+// vmTOVS is a fake Open vSwitch. Its one bridge is the loopback interface.
+type vmTOVS struct {
+	br       *bridge.Bridge
+	log, bad string
+}
+
+// vmTNewOVS puts fake Open vSwitch tools first on PATH and makes the bridge lo.
+func vmTNewOVS(t *testing.T) *vmTOVS {
+	t.Helper()
+	testenv.RequirePrivileged(t)
+
+	dir := t.TempDir()
+	o := &vmTOVS{log: filepath.Join(dir, "log"), bad: filepath.Join(dir, "bad")}
+	nsTTool(t, "ovs-ofctl", "exit 0")
+	nsTTool(t, "tc", "exit 0")
+	nsTTool(t, "ovs-vsctl", `echo "$*" >> `+o.log+`
+if [ -s `+o.bad+` ] && echo "$*" | grep -qf `+o.bad+`; then echo refused; exit 1; fi`)
+
+	br, err := bridges.Get("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.br = br
+	t.Cleanup(func() {
+		o.fail(t, "")
+		if err := bridges.DestroyBridge("lo"); err != nil {
+			t.Errorf("destroy the bridge: %v", err)
+		}
+	})
+
+	return o
+}
+
+// fail makes each ovs-vsctl command with the text s fail. The empty text ends that.
+func (o *vmTOVS) fail(t *testing.T, s string) {
+	t.Helper()
+	if err := os.WriteFile(o.bad, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// calls returns the ovs-vsctl commands since the last call.
+func (o *vmTOVS) calls(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(o.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(o.log, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// vmTOnBridge returns a VM with n interfaces on VLAN 101 (lan1) of the bridge lo.
+func vmTOnBridge(t *testing.T, o *vmTOVS, n int) (*Namespace, *KvmVM) {
+	t.Helper()
+
+	vm := vmTKVM(t, 1, "vm0")
+	for i := range n {
+		tap := "vmt" + string(rune('0'+i))
+		if err := o.br.RecoverTap(tap, "", 101, true); err != nil {
+			t.Fatal(err)
+		}
+		vm.Networks = append(vm.Networks, NetConfig{Alias: "lan1", VLAN: 101, Bridge: "lo", Tap: tap, Driver: DefaultKVMDriver})
+	}
+	ns := vmcTNamespace(t, vm)
+	vmTVLANs(t)
+	for alias, vlan := range map[string]int{"vmc-test//lan1": 101, "vmc-test//lan2": 102, "other//lan": 103} {
+		if err := vlans.Default.AddAlias("", alias, vlan); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o.calls(t)
+
+	return ns, vm
+}
+
+// Bug: a bond whose QinQ failed counted as a good bond.
+func TestBondErrorsOnBridge(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+
+	const add = "vm net bond vm0 0,1 active-backup active name b0"
+	for _, tc := range []struct{ cmd, fail, err, info string }{
+		{add, "add-bond", "add bond failed", "[]"},
+		{add + " qinq", "dot1q", "configuring port b0 as QinQ", "[]"},
+		{add + " qinq", "", "", "[b0 (101)]"},
+		{"clear vm net bond vm0", "del-port", "failed to delete bond b0", "[b0 (101)]"},
+		{"clear vm net bond vm0 b0", "", "", "[]"},
+	} {
+		o.fail(t, tc.fail)
+		if got := runCmd(t, ns, tc.cmd)[0].Error; (got == "") != (tc.err == "") || !strings.Contains(got, tc.err) {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+		if got, err := vm.Info("qinq"); got != tc.info || err != nil {
+			t.Errorf("%q: qinq column %q, error %v, want %q", tc.cmd, got, err, tc.info)
+		}
+		for _, info := range bridges.Info() {
+			if _, ok := info.Bonds["b0"]; info.Name == "lo" && ok != (tc.info != "[]") {
+				t.Errorf("%q: bonds of the bridge %v", tc.cmd, info.Bonds)
+			}
+		}
+	}
+
+	// a bond with a QinQ interface is QinQ, and each interface gets its QinQ
+	// back, also when the bond fails
+	vm.Networks[0].QinQ = true
+	vm.Networks[1].VLAN = 102
+	o.calls(t)
+	o.fail(t, "port b0 vlan_mode")
+	if got := runCmdErr(t, ns, add); !strings.Contains(got, "configuring port b0 as QinQ") {
+		t.Errorf("error %q, want one about the QinQ of b0", got)
+	}
+	if _, got, _ := strings.Cut(o.calls(t), "del-port lo b0"); !strings.Contains(got, "set port vmt0 vlan_mode=dot1q-tunnel tag=101") || strings.Contains(got, "set port vmt1") {
+		t.Errorf("commands after the bond is gone %q, want QinQ for vmt0 only", got)
+	}
+	o.fail(t, "")
+	runCmdOK(t, ns, add)
+	if !strings.Contains(o.calls(t), "set port b0 vlan_mode=dot1q-tunnel tag=101") {
+		t.Error("the bond is not QinQ on VLAN 101")
+	}
+	o.fail(t, "dot1q")
+	if got := runCmdErr(t, ns, "clear vm net bond vm0"); !strings.Contains(got, "configuring port vmt0 as QinQ") {
+		t.Errorf("error %q, want one about the QinQ of vmt0", got)
+	}
+	if got, _ := vm.Info("qinq"); got != "[vmt0 (101)]" {
+		t.Errorf("qinq column %q, want the interface vmt0", got)
+	}
+
+	// the bonds file cannot be written
+	o.fail(t, "")
+	blockBondsFile(t, vm.instancePath)
+	for _, cmd := range []string{add, "clear vm net bond vm0"} {
+		vm.Tags, vm.State = map[string]string{}, VM_RUNNING
+		if got := runCmdErr(t, ns, cmd); !strings.Contains(got, "unable to write bonds") || vm.State != VM_ERROR {
+			t.Errorf("%q: error %q and state %v", cmd, got, vm.State)
+		}
+	}
+}
