@@ -445,7 +445,7 @@ func TestDefault(t *testing.T) {
 			t.Errorf("alias of VLAN 300 = %v, %v, want bar//b, nil", got, err)
 		}
 	}
-	if diff := cmp.Diff([]string{"b"}, GetAliases("bar//")); diff != "" {
+	if diff := cmp.Diff([]string{"bar//b"}, GetAliases("bar//")); diff != "" {
 		t.Errorf("GetAliases() mismatch (-want +got):\n%s", diff)
 	}
 	if got, want := PrintVLAN("foo", 200), "a (200)"; got != want {

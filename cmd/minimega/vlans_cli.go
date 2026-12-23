@@ -528,11 +528,11 @@ func bondsUseVLAN(bonds []BondConfig, vlan int) bool {
 // current namespace (completes across namespaces if prefix includes
 // vlans.AliasSep).
 func cliVLANSuggest(ns *Namespace, prefix string) []string {
-	if !strings.Contains(prefix, vlans.AliasSep) {
-		prefix = ns.Name + vlans.AliasSep + prefix
+	if strings.Contains(prefix, vlans.AliasSep) {
+		return vlans.GetAliases(prefix)
 	}
 
-	res := vlans.GetAliases(ns.Name)
+	res := vlans.GetAliases(ns.Name + vlans.AliasSep + prefix)
 
 	for i, v := range res {
 		res[i] = strings.TrimPrefix(v, ns.Name+vlans.AliasSep)

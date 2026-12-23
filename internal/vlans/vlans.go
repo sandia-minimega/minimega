@@ -197,15 +197,16 @@ func (v *VLANs) GetAlias(vlan int) (Alias, error) {
 	return Alias{}, ErrUnallocated
 }
 
-// GetAliases returns a list of aliases with the given prefix.
+// GetAliases returns the aliases that start with the given prefix, each with its
+// namespace.
 func (v *VLANs) GetAliases(prefix string) []string {
 	v.Lock()
 	defer v.Unlock()
 
 	res := []string{}
 	for a := range v.byAlias {
-		if strings.HasPrefix(a.String(), prefix) {
-			res = append(res, a.Value)
+		if s := a.String(); strings.HasPrefix(s, prefix) {
+			res = append(res, s)
 		}
 	}
 

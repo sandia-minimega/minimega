@@ -167,7 +167,7 @@ func (m *vlansModel) checkNamespace(t *rapid.T, v *VLANs, namespace string) {
 		}
 
 		if a.Namespace == namespace {
-			wantNames = append(wantNames, a.Value)
+			wantNames = append(wantNames, a.String())
 		}
 	}
 	slices.Sort(wantRows)

@@ -24,8 +24,12 @@ func TestVMNetSuggest(t *testing.T) {
 	ns := vmcTNamespace(t, vm)
 	cliTActive(t, ns)
 	vmTVLANs(t)
-	if err := vlans.Default.AddAlias("", ns.Name+"//lan1", 101); err != nil {
-		t.Fatal(err)
+	// Bug: the suggestions had each alias of the namespace, and those of a
+	// namespace whose name starts with the same text.
+	for i, alias := range []string{ns.Name + "//lan1", ns.Name + "//other", ns.Name + "2//x", ns.Name + "2//lan2"} {
+		if err := vlans.Default.AddAlias("", alias, 101+i); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	for _, tc := range []struct {
@@ -34,6 +38,8 @@ func TestVMNetSuggest(t *testing.T) {
 	}{
 		{"vm net connect we", []string{"web1"}},
 		{"vm net connect web1 0 lan", []string{"lan1"}},
+		{"vm net connect web1 0 ", []string{"lan1", "other"}},
+		{"vm net connect web1 0 " + ns.Name + "2//", []string{ns.Name + "2//lan2", ns.Name + "2//x"}},
 		{"vm net connect web1 0 lan1 nosuch", []string{}},
 		{"vm net disconnect web1 ", []string{}},
 	} {
