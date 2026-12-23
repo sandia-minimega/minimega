@@ -11,11 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
 // rtrTServe is a dnsmasq that writes its arguments to $RTR_ARGS and its PID to
@@ -265,5 +267,180 @@ func TestDnsmasqStartErrorRemovesFolder(t *testing.T) {
 				t.Errorf("the failed start left %v", dirs)
 			}
 		})
+	}
+}
+
+// dnsmasq accepts the arguments of each form of the start command.
+func TestDnsmasqStartArgs(t *testing.T) {
+	testenv.RequireCommands(t, "dnsmasq")
+
+	dnsmasq, err := exec.LookPath("dnsmasq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := cliTWrite(t, t.TempDir(), "extra.conf", "log-dhcp\n")
+
+	for _, tc := range []struct {
+		name, args string
+		want       []string
+	}{
+		{"range", "10.0.0.1 10.0.0.2 10.0.0.9", []string{"10.0.0.1", "10.0.0.2,10.0.0.9"}},
+		{"range and config", "10.0.0.1 10.0.0.2 10.0.0.9 " + conf, []string{"10.0.0.1", "10.0.0.2,10.0.0.9", "--conf-file=" + conf}},
+		{"config", conf, []string{"--conf-file=" + conf}},
+		{"IPv6 range", "2001:db8::1 2001:db8::2 2001:db8::9", []string{"2001:db8::1", "2001:db8::2,2001:db8::9"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rtrTDnsmasq(t, rtrTServe)
+			file := filepath.Join(t.TempDir(), "args")
+			t.Setenv("RTR_ARGS", file)
+			runCmdOK(t, nil, "dnsmasq start "+tc.args)
+
+			args := strings.Split(strings.TrimSpace(readFile(t, file)), "\n")
+			for _, a := range tc.want {
+				if !slices.Contains(args, a) {
+					t.Errorf("no argument %q in %q", a, args)
+				}
+			}
+			if out, err := exec.Command(dnsmasq, append([]string{"--test"}, args...)...).CombinedOutput(); err != nil {
+				t.Errorf("dnsmasq --test %q: %v: %s", args, err, out)
+			}
+		})
+	}
+}
+
+// Each configure command changes the file and the list of its servers only.
+func TestDnsmasqConfigureFiles(t *testing.T) {
+	rtrTDnsmasq(t, rtrTServe)
+	runCmdOK(t, nil, "dnsmasq start 10.0.0.1 10.0.0.2 10.0.0.9")
+	runCmdOK(t, nil, "dnsmasq start 10.0.1.1 10.0.1.2 10.0.1.9")
+
+	servers := dnsmasqRows(t)
+	slices.SortFunc(servers, func(a, b []string) int { return strings.Compare(a[1], b[1]) })
+	one, other := servers[0][0], servers[1][0]
+
+	// one gets the lines 1 and 2, and the other server gets only the line 2
+	for _, tc := range []struct {
+		args, file, line, show string // # is the number of the line
+		header, row            []string
+	}{
+		{"ip 00:11:22:33:44:5# 10.0.0.5#", "dhcpdir/dhcp", "00:11:22:33:44:5#,10.0.0.5#",
+			"ip", []string{"id", "mac", "ip"}, []string{"00:11:22:33:44:5#", "10.0.0.5#"}},
+		{"dns 10.0.0.5# h#.example", "hostdir/hosts", "10.0.0.5#\th#.example",
+			"dns", []string{"id", "ip", "hostname"}, []string{"10.0.0.5#", "h#.example"}},
+		{"dns upstream server 1.1.1.#", "resolv.conf", "nameserver 1.1.1.#",
+			"dns upstream", []string{"id", "upstream server"}, []string{"1.1.1.#"}},
+		{"options option:dns-server,10.0.0.#", "dhcpoptsdir/dhcp-options", "option:dns-server,10.0.0.#",
+			"options", []string{"id", "option"}, []string{"option:dns-server,10.0.0.#"}},
+	} {
+		num := func(s, n string) string { return strings.ReplaceAll(s, "#", n) }
+		runCmdOK(t, nil, "dnsmasq configure "+one+" "+num(tc.args, "1"))
+		runCmdOK(t, nil, "dnsmasq configure all "+num(tc.args, "2"))
+
+		for i, want := range [][]string{{num(tc.line, "1"), num(tc.line, "2")}, {num(tc.line, "2")}} {
+			got := strings.Split(strings.TrimSpace(readFile(t, filepath.Join(servers[i][4], tc.file))), "\n")
+			slices.Sort(got)
+			if d := cmp.Diff(want, got); d != "" {
+				t.Errorf("%v of server %d (-want +got):\n%s", tc.file, i, d)
+			}
+		}
+
+		row := func(id, n string) []string {
+			res := []string{id}
+			for _, v := range tc.row {
+				res = append(res, num(v, n))
+			}
+			return res
+		}
+		for id, want := range map[string][][]string{
+			one:      {row(one, "1"), row(one, "2")},
+			Wildcard: {row(one, "1"), row(one, "2"), row(other, "2")},
+		} {
+			resp := runCmdOK(t, nil, "dnsmasq configure "+id+" "+tc.show)[0]
+			if d := cmp.Diff(tc.header, resp.Header); d != "" {
+				t.Errorf("%v %v: header (-want +got):\n%s", id, tc.show, d)
+			}
+			slices.SortFunc(want, slices.Compare)
+			slices.SortFunc(resp.Tabular, slices.Compare)
+			if d := cmp.Diff(want, resp.Tabular); d != "" {
+				t.Errorf("%v %v: rows (-want +got):\n%s", id, tc.show, d)
+			}
+		}
+	}
+}
+
+// dnsmasq accepts the lines of the DHCP files.
+func TestDnsmasqFilesParse(t *testing.T) {
+	testenv.RequireCommands(t, "dnsmasq")
+
+	dnsmasq, err := exec.LookPath("dnsmasq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtrTDnsmasq(t, rtrTServe)
+	runCmdOK(t, nil, "dnsmasq start 10.0.0.1 10.0.0.2 10.0.0.9")
+	path := dnsmasqRows(t)[0][4]
+
+	for _, args := range []string{
+		"ip 00:11:22:33:44:55 10.0.0.5",
+		"ip 00:11:22:33:44:56 10.0.0.6",
+		"options option:dns-server,10.0.0.1",
+		"options 3,10.0.0.1",
+	} {
+		runCmdOK(t, nil, "dnsmasq configure all "+args)
+	}
+
+	// "dnsmasq --test" does not read the files, so give it their lines as options
+	var conf strings.Builder
+	for file, option := range map[string]string{"dhcpdir/dhcp": "dhcp-host", "dhcpoptsdir/dhcp-options": "dhcp-option"} {
+		for _, l := range strings.Split(strings.TrimSpace(readFile(t, filepath.Join(path, file))), "\n") {
+			fmt.Fprintf(&conf, "%v=%v\n", option, l)
+		}
+	}
+	file := cliTWrite(t, t.TempDir(), "test.conf", conf.String())
+	if out, err := exec.Command(dnsmasq, "--test", "-C", file).CombinedOutput(); err != nil {
+		t.Errorf("dnsmasq --test: %v: %s\n%s", err, out, conf.String())
+	}
+}
+
+func TestDnsmasqErrors(t *testing.T) {
+	rtrTDnsmasq(t, rtrTServe)
+	logged := cliTLog(t)
+	runCmdOK(t, nil, "dnsmasq start 10.0.0.1 10.0.0.2 10.0.0.9")
+	if n := logged("has no PID file"); n != 0 {
+		t.Errorf("%d warnings that the start did not see the PID file, want 0", n)
+	}
+
+	for _, tc := range []struct{ cmd, want string }{
+		{"dnsmasq kill x", `strconv.Atoi: parsing "x": invalid syntax`},
+		{"dnsmasq kill 99999", "invalid id"},
+		{"dnsmasq configure x ip", "invalid dnsmasq ID"},
+		{"dnsmasq configure 99999 ip", "invalid dnsmasq ID"},
+	} {
+		if got := runCmdErr(t, nil, tc.cmd); got != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+
+	var want [][]string
+	var path string
+	dnsmasqLock.Lock()
+	for id, d := range dnsmasqServers {
+		path = d.Path
+		want = append(want, []string{strconv.Itoa(id), "10.0.0.1", "10.0.0.2", "10.0.0.9", path, strconv.Itoa(d.proc.Pid)})
+	}
+	dnsmasqLock.Unlock()
+
+	resp := runCmdOK(t, nil, "dnsmasq")[0]
+	if d := cmp.Diff([]string{"id", "address", "min", "max", "path", "pid"}, resp.Header); d != "" {
+		t.Errorf("header (-want +got):\n%s", d)
+	}
+	if d := cmp.Diff(want, resp.Tabular); d != "" {
+		t.Errorf("servers (-want +got):\n%s", d)
+	}
+
+	cliTWrite(t, path, "dnsmasq.pid", "x")
+	want[0][5] = "-1"
+	if d := cmp.Diff(want, dnsmasqRows(t)); d != "" {
+		t.Errorf("servers with a wrong PID file (-want +got):\n%s", d)
 	}
 }

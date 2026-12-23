@@ -74,6 +74,58 @@ fw chain mid default action drop
 fw chain web apply in 0
 fw chain web apply out 2`
 
+// rtrTAllConfig is the config of a router after the commands of rtrTAll.
+const rtrTAllConfig = `log level debug
+ip flush
+ip add 0 10.0.0.1/24
+ip add 1 dhcp
+ip add 2 2001:db8::1/64
+ip add lo 11.0.0.1/32
+dnsmasq flush
+dnsmasq dhcp range 10.0.0.1 10.0.0.2 10.0.0.9
+dnsmasq dhcp netmask 10.0.0.1 255.255.255.0
+dnsmasq dhcp option router 10.0.0.1 10.0.0.1
+dnsmasq dhcp option dns 10.0.0.1 10.0.0.3
+dnsmasq dhcp static 10.0.0.1 00:11:22:33:44:55 10.0.0.5
+dnsmasq dhcp relay 10.0.1.1 10.0.0.2
+dnsmasq dns 10.0.0.5 h.example
+dnsmasq dns 10.0.0.5 i.example
+dnsmasq upstream 8.8.8.8
+route add default gw 10.0.0.254
+dnsmasq ra 2001:db8::
+dnsmasq custom "address=/x.example/10.0.0.6"
+dnsmasq custom "txt-record=a,\"b # c\""
+dnsmasq commit
+bird flush
+bird static 12.0.0.0/24 10.0.0.7 null
+bird static 13.0.0.0/24 null out
+bird static 14.0.0.0/24 10.0.0.8 out
+bird ospf 0 1
+bird ospf 0 1 "cost" "10"
+bird ospf 0 1 "password" "\"a b\""
+bird ospf 0 filter 10.0.0.0/24
+bird ospf 0 filter out
+bird bgp b local 10.0.0.1 100
+bird bgp b neighbor 20.0.0.1 200
+bird bgp b rrclient
+bird bgp b filter all
+bird bgp b filter out
+bird routerid 1.1.1.1
+bird commit
+fw flush
+fw default drop
+fw chain web action accept 10.0.0.5:443 tcp
+fw chain web action drop 10.0.0.9:1 10.0.0.5:2 tcp
+fw chain web action reject 10.0.0.9 tcp
+fw chain web default action accept
+fw chain low default action reject
+fw chain mid default action drop
+fw accept in 0 10.0.0.5:80 tcp
+fw chain web apply in 0
+fw reject out 1 10.0.0.0/24 10.0.0.5 udp
+fw drop out 1 10.0.0.0/24:99 10.0.0.5 udp
+fw chain web apply out 2`
+
 // rtrTNamespace returns a namespace with a cc server and the VM rtr, which has
 // 3 interfaces.
 func rtrTNamespace(t *testing.T) (*Namespace, *KvmVM) {
@@ -124,6 +176,21 @@ func rtrTLines(t rapid.TB, r *Router) []string {
 	}
 
 	return lines
+}
+
+// rtrTSorted sorts the lines between the flush and commit lines of a config,
+// because writeConfig writes its maps in a random order.
+func rtrTSorted(lines []string) []string {
+	res, start := slices.Clone(lines), 0
+	for i, l := range res {
+		if strings.HasSuffix(l, " flush") || strings.HasSuffix(l, " commit") {
+			slices.Sort(res[start:i])
+			start = i + 1
+		}
+	}
+	slices.Sort(res[start:])
+
+	return res
 }
 
 // rtrTGuestEnv makes this test binary run as the guest of rtrTGuest.
@@ -273,18 +340,33 @@ func rtrTGuest(t testing.TB) func(line string) rtrTGuestReply {
 		t.Fatal(err)
 	}
 
+	// the target of a fuzz test cannot use t, so an error goes in the reply
 	return func(line string) rtrTGuestReply {
-		t.Helper()
-
 		var r rtrTGuestReply
 		if err := enc.Encode(line); err != nil {
-			t.Fatal(err)
-		}
-		if err := dec.Decode(&r); err != nil {
-			t.Fatal(err)
+			r.Err = err.Error()
+		} else if err := dec.Decode(&r); err != nil {
+			r.Err = err.Error()
 		}
 
 		return r
+	}
+}
+
+// The guest reads each line of a config that has each router feature.
+func TestRouterConfigOnGuest(t *testing.T) {
+	_, r := rtrTFull(t)
+
+	got := rtrTLines(t, r)
+	if d := cmp.Diff(rtrTSorted(strings.Split(rtrTAllConfig, "\n")), rtrTSorted(got)); d != "" {
+		t.Errorf("config (-want +got):\n%s", d)
+	}
+
+	guest := rtrTGuest(t)
+	for _, l := range got {
+		if reply := guest(l); reply.Err != "" {
+			t.Errorf("the guest refuses %q: %v", l, reply.Err)
+		}
 	}
 }
 
@@ -427,6 +509,10 @@ func rtrTOptionProperty(guest func(string) rtrTGuestReply) func(*rapid.T) {
 // guest refuses.
 func TestRouterOSPFOptionOnGuest(t *testing.T) {
 	rapid.Check(t, rtrTOptionProperty(rtrTGuest(t)))
+}
+
+func FuzzRouterOptionOnGuest(f *testing.F) {
+	f.Fuzz(rapid.MakeFuzz(rtrTOptionProperty(rtrTGuest(f))))
 }
 
 // Bug: a commit that did not write the whole config succeeded.
