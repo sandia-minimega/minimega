@@ -7,9 +7,11 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -81,6 +83,17 @@ func ctrTUseHostTools(vm *ContainerVM) {
 	vm.Init = []string{"/bin/sleep", "1000"}
 }
 
+// ctrTPreinit gives the container a preinit program that runs the shell script.
+func ctrTPreinit(t *testing.T, vm *ContainerVM, script string) {
+	t.Helper()
+
+	vm.Preinit = filepath.Join(t.TempDir(), "preinit")
+	ctrTWrite(t, vm.Preinit, "#!/bin/sh\n"+script+"\n")
+	if err := os.Chmod(vm.Preinit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // ctrTKill kills a launched container. The kernel does not take its process out
 // of cgroup.procs, which is a plain file, so ctrTKill does it.
 func ctrTKill(t *testing.T, vm *ContainerVM) {
@@ -94,6 +107,16 @@ func ctrTKill(t *testing.T, vm *ContainerVM) {
 	}
 	if got := vm.GetState(); got != VM_QUIT {
 		t.Fatalf("state after the kill: got %v, want %v", got, VM_QUIT)
+	}
+}
+
+// ctrTReaped fails the test when the process of the container still exists, or
+// is a zombie.
+func ctrTReaped(t *testing.T, vm *ContainerVM) {
+	t.Helper()
+
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", vm.Pid)); !os.IsNotExist(err) {
+		t.Errorf("process of the container: %v, want it reaped", err)
 	}
 }
 
@@ -279,4 +302,82 @@ func TestContainerRestartDisconnected(t *testing.T) {
 		t.Fatalf("start after the kill: %v", err)
 	}
 	ctrTKill(t, vm)
+}
+
+// A container whose init does not exist ends right after its launch. The launch
+// sets the error state and removes what it made.
+// Bug: the log did not have the reason, because the shim closed it before the
+// exec of init.
+func TestContainerInitMissing(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	vm.Init = []string{"/no-such-init"}
+	vm.Fifos = 2
+	ctrTPreinit(t, vm, "echo from the preinit")
+
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	polltest.Until(t, "the end of the container", func() bool { return vm.GetState() != VM_BUILDING })
+
+	if got := vm.GetState(); got != VM_ERROR {
+		t.Errorf("state %v, want %v", got, VM_ERROR)
+	}
+	if got, want := vm.Tag("error"), "killed container: exit status 1"; got != want {
+		t.Errorf("error tag %q, want %q", got, want)
+	}
+	ctrTReaped(t, vm)
+	polltest.Until(t, "the reason in the log", func() bool {
+		return strings.Contains(logs.String(), "Exec: no such file or directory")
+	})
+	if !strings.Contains(logs.String(), "containerPreinit: from the preinit") {
+		t.Error("the log does not have the output of the preinit program")
+	}
+
+	// the shim is the process 1 of its pid namespace
+	id := strconv.Itoa(vm.ID)
+	for file, want := range map[string]string{
+		filepath.Join(cgroupDir("cpu", id), "cpu.cfs_quota_us"):         "2000000",
+		filepath.Join(cgroupDir("memory", id), "memory.limit_in_bytes"): "64M",
+		filepath.Join(cgroupDir("freezer", id), "cgroup.procs"):         "1",
+	} {
+		if got, err := os.ReadFile(file); err != nil || string(got) != want {
+			t.Errorf("%v: %q, %v, want %q", file, got, err, want)
+		}
+	}
+
+	if links, err := os.ReadDir(containerNetnsDir); err != nil || len(links) != 0 {
+		t.Errorf("links to network namespaces: %v, %v, want none", links, err)
+	}
+	if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", vm.ConsolePort)); err == nil {
+		c.Close()
+		t.Error("the console still accepts connections")
+	}
+}
+
+// Bug: init kept the file that the shim waits on open.
+func TestContainerInitFiles(t *testing.T) {
+	vm, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(vm)
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("launch: %v\n%v", err, logs)
+	}
+	defer ctrTKill(t, vm)
+
+	proc := fmt.Sprintf("/proc/%d", vm.Pid)
+	polltest.Until(t, "the start of init", func() bool {
+		comm, err := os.ReadFile(filepath.Join(proc, "comm"))
+		return err == nil && string(comm) == "sleep\n"
+	})
+	// init opens and closes its libraries at first
+	polltest.Until(t, "init has only the files 0, 1, and 2 open", func() bool {
+		files, err := os.ReadDir(filepath.Join(proc, "fd"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fds []string
+		for _, f := range files {
+			fds = append(fds, f.Name())
+		}
+		return slices.Equal(fds, []string{"0", "1", "2"})
+	})
 }

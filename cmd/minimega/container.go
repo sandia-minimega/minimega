@@ -392,9 +392,10 @@ func containerTeardown() {
 //
 // A number of fds get passed to the child on specific fd numbers:
 //
-//	3: logging port, closed just before exec into init
+//	3: logging port, closed by the exec into init
 //	4: closed by the child before exec to elect to be frozen
-//	5: closed by the parent when the child returns to allow calling exec
+//	5: closed by the parent when the child returns to allow calling exec, and
+//	   by the exec in the child
 //	6: stdin
 //	7: stdout
 //	8: stderr
@@ -422,7 +423,7 @@ func containerShim() {
 		os.Exit(1)
 	}
 
-	// we log to fd(3), and close it before we move on to exec ourselves
+	// we log to fd(3), which the exec of init closes
 	logFile := os.NewFile(uintptr(3), "")
 	log.AddLogger("file", logFile, log.DEBUG, false)
 
@@ -602,8 +603,9 @@ func containerShim() {
 	sync2.Read(buf)
 	log.Debug("vm %v unfrozen", vmID)
 
-	// close fds we don't want in init
-	logFile.Close()
+	// close fds we don't want in init, but keep the log for a failed exec
+	syscall.CloseOnExec(3)
+	syscall.CloseOnExec(5)
 
 	// GO!
 	log.Debug("vm %v exec: %v", vmID, vmInit)

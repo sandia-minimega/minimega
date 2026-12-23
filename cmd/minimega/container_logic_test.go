@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,6 +39,12 @@ func ctrTContainer(t *testing.T, state VMState) *ContainerVM {
 	}
 
 	return vm
+}
+
+// ctrTWrite writes the file, and makes its folder.
+func ctrTWrite(t *testing.T, path, text string) {
+	t.Helper()
+	fakeCgroup(t, filepath.Dir(path), filepath.Base(path), text)
 }
 
 // Bug: a container that does not run kept its old VLAN alias after vm net
