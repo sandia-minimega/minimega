@@ -601,8 +601,13 @@ func removeInMount(mntDir, path string) error {
 // image at mntDir would write outside mntDir: through a "..", or through a
 // symlink in the image (etc -> /etc) to a host path. An absolute symlink that
 // is correct in the guest counts as an escape too, as in removeInMount. So does
-// a dangling symlink, because the copy can create the folder that it needs.
+// a dangling symlink, because the copy can create the folder that it needs. A
+// path through a place where the copy puts a symlink is an error too.
 func checkInject(mntDir, source, target string) error {
+	mntDir, err := filepath.Abs(mntDir)
+	if err != nil {
+		return err
+	}
 	root, err := filepath.EvalSymlinks(mntDir)
 	if err != nil {
 		return err
@@ -622,9 +627,12 @@ func checkInject(mntDir, source, target string) error {
 		}
 	}
 
+	links := map[string]bool{} // the places where the copy puts a link
+	var dsts []string          // the part of each destination that exists
+
 	// cp reports a source that it cannot read, so ignore the error here. The
 	// check of target still runs, because diskInject makes its parent.
-	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, _ error) error {
+	err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, _ error) error {
 		rel, err := filepath.Rel(walkRoot, path)
 		if err != nil {
 			return err
@@ -632,6 +640,14 @@ func checkInject(mntDir, source, target string) error {
 
 		p := filepath.Join(dst, rel)
 		if d != nil && !d.IsDir() && !d.Type().IsRegular() {
+			if d.Type() == fs.ModeSymlink {
+				// a link in a new folder is on no path of the image, and a link
+				// that the image has already changes no path
+				if place, err := resolveInRoot("/", p); err == nil && !sameLink(path, place) {
+					links[place] = true
+				}
+			}
+
 			// cp replaces a link at p and does not follow it
 			p = filepath.Dir(p)
 		}
@@ -652,9 +668,38 @@ func checkInject(mntDir, source, target string) error {
 				return fmt.Errorf("path escapes the image: %q", target)
 			}
 
+			dsts = append(dsts, p)
 			return nil
 		}
 	})
+	if err != nil || len(links) == 0 {
+		return err
+	}
+
+	for _, p := range dsts {
+		// the host follows an absolute link from its own root
+		_, err := walkInRoot("/", p, func(place string) error {
+			if links[place] {
+				return fmt.Errorf("a link of the source can redirect %q: the copy puts a link at %q", target, strings.TrimPrefix(place, root))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// sameLink returns true if a and b are symlinks with the same text.
+func sameLink(a, b string) bool {
+	x, err := os.Readlink(a)
+	if err != nil {
+		return false
+	}
+	y, err := os.Readlink(b)
+	return err == nil && x == y
 }
 
 // diskInject injects files into or deletes files from a disk image.
@@ -792,13 +837,20 @@ func extractSource(root, source string) (string, error) {
 	return mntPath, nil
 }
 
-// maxSymlinks limits the symbolic links that resolveInRoot follows, so that a
+// maxSymlinks limits the symbolic links that walkInRoot follows, so that a
 // link loop fails.
 const maxSymlinks = 255
 
 // resolveInRoot resolves path with root as "/", so it cannot escape root.
 // The final component is followed only if path ends with a slash.
 func resolveInRoot(root, path string) (string, error) {
+	return walkInRoot(root, path, nil)
+}
+
+// walkInRoot is resolveInRoot with an optional visit function. With visit, it
+// also follows a final link, and it calls visit with each file, folder, and
+// link on the way. An error of visit ends the walk.
+func walkInRoot(root, path string, visit func(place string) error) (string, error) {
 	resolved := "/"
 	remaining := path
 	links := 0
@@ -821,7 +873,11 @@ func resolveInRoot(root, path string) (string, error) {
 
 		next := filepath.Join(resolved, comp)
 
-		if !more {
+		if visit != nil {
+			if err := visit(filepath.Join(root, next)); err != nil {
+				return "", err
+			}
+		} else if !more {
 			return filepath.Join(root, next), nil
 		}
 
@@ -831,6 +887,10 @@ func resolveInRoot(root, path string) (string, error) {
 		}
 
 		if info.Mode()&fs.ModeSymlink == 0 {
+			if !more {
+				return filepath.Join(root, next), nil
+			}
+
 			if !info.IsDir() {
 				return "", fmt.Errorf("'%s' is not a directory", next)
 			}
@@ -854,7 +914,10 @@ func resolveInRoot(root, path string) (string, error) {
 		if filepath.IsAbs(target) {
 			resolved = "/"
 		}
-		remaining = target + "/" + remaining
+		if more {
+			target += "/" + remaining
+		}
+		remaining = target
 	}
 }
 

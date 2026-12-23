@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
 )
 
 // diskTHost is a fake host for the disk commands. The programs that the
@@ -299,6 +301,227 @@ func TestDiskInjectStaysInImage(t *testing.T) {
 				t.Errorf("host folder (-want +got):\n%s", d)
 			}
 		})
+	}
+}
+
+// disk inject wrote to the host when a link of the source replaced a file that
+// a link of the image names.
+func TestDiskInjectLinkOfSource(t *testing.T) {
+	setup := func(t *testing.T) *diskTHost {
+		h := diskTNew(t)
+		h.write(t, "host/f", "old")
+		h.write(t, "host/d/f", "old")
+		h.write(t, "tree/etc/localtime", "old")
+		h.write(t, "tree/etc/f", "old")
+		h.write(t, "tree/f", "old")
+		h.link(t, "localtime", "tree/etc/hostname")
+		h.link(t, "etc", "tree/conf")
+		h.write(t, "tree/usr/zone/UTC", "old")
+
+		// a relative -base gives a relative mount point
+		t.Chdir(h.dir)
+		*f_base = "base"
+
+		return h
+	}
+
+	for _, tc := range []struct{ name, imageLink, to, srcLink, srcTo, srcFile, dst, place string }{
+		{"one link", "", "", "etc/localtime", "host/f", "etc/hostname", "/", "/etc/localtime"},
+		{"last of two links", "etc/a", "hostname", "etc/localtime", "host/f", "etc/a", "/", "/etc/localtime"},
+		{"first of two links", "etc/a", "hostname", "etc/hostname", "host/f", "etc/a", "/", "/etc/hostname"},
+		{"link to a folder", "motd", "conf/f", "conf", "host", "motd", "/", "/conf"},
+		{"dot-dot after a link to a folder", "usr/a", "../conf/../f", "conf", "host/d", "usr/a", "/", "/conf"},
+		{"destination below a link", "", "", "localtime", "host/f", "hostname", "/conf", "/etc/localtime"},
+		{"link in the destination", "etc/self", ".", "self", "host", "f", "/etc/self", "/etc/self"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setup(t)
+			if tc.imageLink != "" {
+				h.link(t, tc.to, "tree/"+tc.imageLink)
+			}
+			h.link(t, filepath.Join(h.dir, tc.srcTo), "src/"+tc.srcLink)
+			h.write(t, "src/"+tc.srcFile, "new")
+
+			got := runCmd(t, h.ns, fmt.Sprintf("disk inject img files %s/src/.:%s", h.dir, tc.dst))[0].Error
+			want := fmt.Sprintf("[image %s/img] error injecting '%s': a link of the source can redirect %q: the copy puts a link at %q", h.files, tc.dst, tc.dst, tc.place)
+			if got != want {
+				t.Errorf("error = %q, want %q", got, want)
+			}
+			if got := readFile(t, filepath.Join(h.dir, "host/f")); got != "old" {
+				t.Errorf("host file = %q", got)
+			}
+			if d := cmp.Diff([]string{"d", "d/f", "f"}, h.list(t, "host")); d != "" {
+				t.Errorf("host folder (-want +got):\n%s", d)
+			}
+		})
+	}
+
+	// a link of the source on no path that the copy uses
+	for _, tc := range []struct{ name, srcLink, srcFile, want string }{
+		{"link in a wants folder", "etc/systemd/multi-user.target.wants/a", "etc/zone", "usr/zone/UTC"},
+		{"same name in another folder", "usr/localtime", "etc/hostname", "etc/localtime"},
+		{"link onto the link of the image", "etc/hostname", "etc/localtime", "etc/localtime"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setup(t)
+			h.link(t, "../usr/zone/UTC", "tree/etc/zone")
+			h.link(t, filepath.Join(h.dir, "host/f"), "src/"+tc.srcLink)
+			h.write(t, "src/"+tc.srcFile, "new")
+
+			runCmdOK(t, h.ns, fmt.Sprintf("disk inject img files %s/src/.:/", h.dir))
+			if got := readFile(t, filepath.Join(h.tree, tc.want)); got != "new" {
+				t.Errorf("%s = %q, want %q", tc.want, got, "new")
+			}
+			if got, err := os.Readlink(filepath.Join(h.tree, "etc/zone")); err != nil || got != "../usr/zone/UTC" {
+				t.Errorf("link of the image = %q, %v", got, err)
+			}
+			if got, err := os.Readlink(filepath.Join(h.tree, tc.srcLink)); err != nil || got != filepath.Join(h.dir, "host/f") {
+				t.Errorf("link of the source = %q, %v", got, err)
+			}
+			if got := readFile(t, filepath.Join(h.dir, "host/f")); got != "old" {
+				t.Errorf("host file = %q", got)
+			}
+		})
+	}
+}
+
+// TestDiskInjectSameLink checks that a source with a link that the image has
+// already, such as lib in /, can put a file on a path through that link.
+func TestDiskInjectSameLink(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "tree/usr/lib/os", "old")
+	h.link(t, "usr/lib", "tree/lib")
+	h.link(t, "../lib/os", "tree/etc/os")
+	h.link(t, "usr/lib", "src/lib")
+	h.write(t, "src/etc/os", "new")
+
+	runCmdOK(t, h.ns, fmt.Sprintf("disk inject img files %s/src/.:/", h.dir))
+	if got := readFile(t, filepath.Join(h.tree, "usr/lib/os")); got != "new" {
+		t.Errorf("usr/lib/os = %q, want %q", got, "new")
+	}
+}
+
+// TestDiskInjectChecksEachPair checks that the check of a pair sees the links
+// that the pairs before it copied. The order of the pairs is random.
+func TestDiskInjectChecksEachPair(t *testing.T) {
+	const escape = `path escapes the image: "/etc/hostname"`
+
+	h := diskTNew(t)
+	h.write(t, "host/f", "old")
+	h.write(t, "src/hostname", "new")
+	h.link(t, filepath.Join(h.dir, "host/f"), "src/localtime")
+
+	refused := 0
+	for range 30 {
+		if err := os.RemoveAll(filepath.Join(h.tree, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		h.write(t, "tree/etc/localtime", "old")
+		h.link(t, "localtime", "tree/etc/hostname")
+
+		got := runCmd(t, h.ns, fmt.Sprintf("disk inject img files %[1]s/src/localtime:/etc/localtime %[1]s/src/hostname:/etc/hostname", h.dir))[0].Error
+		if strings.Contains(got, escape) {
+			refused++
+		} else if got != "" {
+			t.Fatalf("error = %q", got)
+		}
+		if got := readFile(t, filepath.Join(h.dir, "host/f")); got != "old" {
+			t.Fatalf("host file = %q", got)
+		}
+	}
+	if refused == 0 {
+		t.Error("no inject copied the link first")
+	}
+}
+
+// TestCheckInjectRandom checks that a copy that checkInject accepts does not
+// change the host, for random links in the image and in the source.
+func TestCheckInjectRandom(t *testing.T) {
+	base := t.TempDir()
+	names := []string{"a", "b", "c", "d/a", "d/b"}
+	run := 0
+
+	check := func(t *rapid.T) {
+		run++
+		dir := filepath.Join(base, fmt.Sprint(run))
+		mnt, src, host := filepath.Join(dir, "mnt"), filepath.Join(dir, "src"), filepath.Join(dir, "host")
+		defer os.RemoveAll(dir)
+
+		must := func(err error) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, d := range []string{filepath.Join(mnt, "d"), filepath.Join(src, "d"), host} {
+			must(os.MkdirAll(d, 0o755))
+		}
+		write := func(path, data string) { must(os.WriteFile(path, []byte(data), 0o644)) }
+		write(filepath.Join(host, "a"), "host")
+		write(filepath.Join(host, "b"), "host")
+
+		// the image: l is a link to the folder d, and many names are links to
+		// the names before them, so that few links dangle
+		must(os.Symlink(rapid.SampledFrom([]string{"d", "d/../d", "../mnt/d"}).Draw(t, "l"), filepath.Join(mnt, "l")))
+		var made []string
+		for _, name := range rapid.Permutation(names).Draw(t, "image") {
+			path := filepath.Join(mnt, name)
+			switch kind := rapid.IntRange(0, 19).Draw(t, "image "+name); {
+			case kind == 0:
+				far := []string{filepath.Join(host, "a"), filepath.Join(mnt, "a"), "../host/a", "none"}
+				must(os.Symlink(rapid.SampledFrom(far).Draw(t, "far"), path))
+			case kind < 8 || len(made) == 0:
+				write(path, "image")
+			default:
+				near, err := filepath.Rel(filepath.Dir(name), rapid.SampledFrom(made).Draw(t, "near"))
+				must(err)
+				must(os.Symlink(near, path))
+			}
+
+			made = append(made, name)
+			if in, ok := strings.CutPrefix(name, "d/"); ok {
+				made = append(made, "l/"+in)
+			}
+		}
+
+		// the source: cp can read a folder in the order that filled it
+		for _, name := range rapid.Permutation(append(names, "l")).Draw(t, "source") {
+			path := filepath.Join(src, name)
+			switch kind := rapid.IntRange(0, 9).Draw(t, "source "+name); {
+			case kind < 4:
+				to := rapid.SampledFrom([]string{"a", "b", "a", "b", ".", "new"}).Draw(t, "to")
+				must(os.Symlink(filepath.Join(host, to), path))
+			case kind < 9 && name != "l":
+				write(path, "source")
+			}
+		}
+
+		pairs := [][2]string{{"/.", "/"}, {"/.", "/"}, {"/.", "/"}, {"/d", "/"}, {"/d/.", "/l"}, {"/a", "/l"}, {"/a", "/b"}, {"/.", "/new/x"}}
+		pair := rapid.SampledFrom(pairs).Draw(t, "pair")
+		source, target := src+pair[0], filepath.Join(mnt, pair[1])
+		if checkInject(mnt, source, pair[1]) != nil {
+			return
+		}
+
+		// cp can fail, for example when it puts a folder onto a link
+		must(os.MkdirAll(filepath.Dir(target), 0o775))
+		out, _ := exec.Command("cp", "-fr", "--", source, target).CombinedOutput()
+
+		got := map[string]string{}
+		entries, err := os.ReadDir(host)
+		must(err)
+		for _, e := range entries {
+			b, err := os.ReadFile(filepath.Join(host, e.Name()))
+			must(err)
+			got[e.Name()] = string(b)
+		}
+		if d := cmp.Diff(map[string]string{"a": "host", "b": "host"}, got); d != "" {
+			t.Fatalf("host folder after cp %s %s (-want +got):\n%s\n%s", pair[0], pair[1], d, out)
+		}
+	}
+
+	// without the check of the links of the source, one tree in 20 fails
+	for range 5 {
+		rapid.Check(t, check)
 	}
 }
 
