@@ -2033,7 +2033,9 @@ func containerNukeWalker(path string, info os.FileInfo, err error) error {
 				log.Debugln(err)
 			}
 
-			if i, err := strconv.Atoi(pid); err == nil {
+			// a process outside the pid namespace of minimega has the pid 0
+			// here, and a kill of 0 ends the process group of minimega
+			if i, err := strconv.Atoi(pid); err == nil && i > 0 {
 				log.Info("killing process: %v", i)
 				if err := containerKill(i, syscall.SIGKILL); err == nil {
 					continue

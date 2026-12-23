@@ -13,9 +13,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/kr/pty"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -45,6 +47,17 @@ func ctrTContainer(t *testing.T, state VMState) *ContainerVM {
 func ctrTWrite(t *testing.T, path, text string) {
 	t.Helper()
 	fakeCgroup(t, filepath.Dir(path), filepath.Base(path), text)
+}
+
+// ctrTErrorLog returns the log at the level error.
+func ctrTErrorLog(t *testing.T) *syncBuffer {
+	t.Helper()
+
+	var logs syncBuffer
+	log.AddLogger("ctr-test", &logs, log.ERROR, false)
+	t.Cleanup(func() { log.DelLogger("ctr-test") })
+
+	return &logs
 }
 
 // Bug: a container that does not run kept its old VLAN alias after vm net
@@ -234,5 +247,112 @@ func TestContainerConsoleStalledClient(t *testing.T) {
 		if _, err := io.Copy(io.Discard, c); err != nil {
 			t.Errorf("console of client %d: %v, want the end", i, err)
 		}
+	}
+}
+
+// ctrTNukeSeams keeps containerNuke away from the host: it has no wait, an
+// empty folder of links, no mounts file, and functions that fail the test.
+func ctrTNukeSeams(t *testing.T) {
+	t.Helper()
+
+	delay, mounts, unmount, kill, netns := containerNukeDelay, containerMounts, containerUnmount, containerKill, containerNetnsDir
+	t.Cleanup(func() {
+		containerNukeDelay, containerMounts, containerUnmount, containerKill, containerNetnsDir = delay, mounts, unmount, kill, netns
+	})
+
+	setCgroup(t, t.TempDir())
+	containerNukeDelay = 0
+	containerMounts = filepath.Join(t.TempDir(), "mounts")
+	containerNetnsDir = t.TempDir()
+	containerUnmount = func(path string, _ int) error {
+		t.Errorf("unmount of %v", path)
+		return nil
+	}
+	containerKill = func(pid int, sig syscall.Signal) error {
+		t.Errorf("kill of %v with %v", pid, sig)
+		return nil
+	}
+}
+
+// containerNuke kills the processes in the cgroups, unmounts the overlays, and
+// removes the links to network namespaces. It goes on after each error.
+// Bug: it killed the process group of minimega for a process outside the pid
+// namespace of minimega, which has the pid 0 in cgroup.procs.
+func TestContainerNuke(t *testing.T) {
+	ctrTNukeSeams(t)
+	logs := ctrTErrorLog(t)
+
+	type call struct {
+		Pid    int
+		Signal syscall.Signal
+	}
+	var kills []call
+	containerKill = func(pid int, sig syscall.Signal) error {
+		kills = append(kills, call{pid, sig})
+		switch pid {
+		case 101:
+			return syscall.ESRCH
+		case 102:
+			return syscall.EPERM
+		}
+		return nil
+	}
+	freezer := cgroupDir("freezer", "1")
+	ctrTWrite(t, filepath.Join(freezer, "cgroup.procs"), "0\n-1\n101\n102\n103\n")
+	ctrTWrite(t, filepath.Join(freezer, "freezer.state"), "FROZEN")
+	// a process list that minimega cannot read
+	if err := os.MkdirAll(filepath.Join(cgroupDir("memory", "1"), "cgroup.procs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrTWrite(t, containerMounts, "proc /proc proc rw 0 0\nmegamount_1 /b/1/fs overlay rw 0 0\nmegamount_2 /b/2/fs overlay rw 0 0\n")
+	var unmounts []string
+	containerUnmount = func(path string, _ int) error {
+		unmounts = append(unmounts, path)
+		if path == "/b/1/fs" {
+			return syscall.EBUSY
+		}
+		return nil
+	}
+
+	// a folder with a file stands for a link that minimega cannot remove
+	ctrTWrite(t, filepath.Join(containerNetnsDir, "meganet_1", "file"), "")
+	ctrTWrite(t, filepath.Join(containerNetnsDir, "meganet_2"), "")
+	ctrTWrite(t, filepath.Join(containerNetnsDir, "other"), "")
+
+	containerNuke()
+
+	if diff := cmp.Diff([]call{{101, syscall.SIGKILL}, {102, syscall.SIGKILL}, {103, syscall.SIGKILL}}, kills); diff != "" {
+		t.Errorf("killed processes (-want +got):\n%v", diff)
+	}
+	if got, err := os.ReadFile(filepath.Join(freezer, "freezer.state")); err != nil || string(got) != "THAWED" {
+		t.Errorf("freezer.state: %q, %v, want THAWED", got, err)
+	}
+	if diff := cmp.Diff([]string{"/b/1/fs", "/b/2/fs"}, unmounts); diff != "" {
+		t.Errorf("unmounts (-want +got):\n%v", diff)
+	}
+
+	entries, err := os.ReadDir(containerNetnsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var links []string
+	for _, e := range entries {
+		links = append(links, e.Name())
+	}
+	if diff := cmp.Diff([]string{"meganet_1", "other"}, links); diff != "" {
+		t.Errorf("links that stay (-want +got):\n%v", diff)
+	}
+	if _, err := os.Stat(cgroupDir("memory")); !os.IsNotExist(err) {
+		t.Errorf("cgroup with no process: %v, want it removed", err)
+	}
+
+	for _, want := range []string{"unable to kill 102", "overlay unmount megamount_1", "meganet_1"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log does not have %q: %v", want, logs)
+		}
+	}
+	if strings.Contains(logs.String(), "unable to kill 101") {
+		t.Error("the log has an error for a process that is gone")
 	}
 }
