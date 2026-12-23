@@ -505,14 +505,10 @@ func cliCaptureNetflow(ns *Namespace, c *minicli.Command, resp *minicli.Response
 				return err
 			}
 
-			captureNFTimeout = int(i)
-
-			updateNetflowTimeouts()
-
-			return nil
+			return setNetflowTimeout(int(i))
 		}
 
-		resp.Response = strconv.Itoa(captureNFTimeout)
+		resp.Response = strconv.Itoa(netflowTimeout())
 		return nil
 	default:
 		return unreachable()

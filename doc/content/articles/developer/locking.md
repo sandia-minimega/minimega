@@ -173,8 +173,8 @@ launch.
 
 #### `netflowLock`
 
-`netflowLock` protects the creation and the removal of the netflow objects of
-all bridges. It also protects the count of the captures that start on each
+`netflowLock` protects the netflow timeout, and the creation and the removal of
+the netflow objects of all bridges. It also protects the count of the captures that start on each
 object, so that the stop of one capture does not remove the object of a capture
 that starts. Acquire it before the locks of the `bridge` and `gonetflow`
 packages. The removal of a namespace acquires it while it holds `namespaceLock`,

@@ -62,6 +62,14 @@ func capTNewOVS(t *testing.T) *vmTOVS {
 	return vmTNewOVS(t)
 }
 
+// capTTimeout restores the netflow timeout when the test ends.
+func capTTimeout(t *testing.T) {
+	t.Helper()
+
+	old := captureNFTimeout
+	t.Cleanup(func() { captureNFTimeout = old })
+}
+
 // Bug: the commands of a namespace used its list of captures with no lock.
 func TestCaptureConcurrentCommands(t *testing.T) {
 	noBridges(t)
@@ -343,5 +351,26 @@ func TestNetflowStartFailure(t *testing.T) {
 	}
 	if rows := runCmdOK(t, ns, "capture")[0].Tabular; len(rows) != 0 {
 		t.Errorf("captures %q, want none", rows)
+	}
+}
+
+// Bug: "capture netflow timeout" succeeded when Open vSwitch refused the timeout.
+func TestNetflowTimeoutError(t *testing.T) {
+	o := capTNewOVS(t)
+	capTTimeout(t)
+	ns := capTNamespace(t, "netflow-timeout-error")
+	runCmdOK(t, ns, "capture netflow bridge lo "+filepath.Join(t.TempDir(), "f"))
+	t.Cleanup(func() { runCmdOK(t, ns, "clear capture netflow") })
+
+	o.fail(t, "active_timeout")
+	got := runCmd(t, ns, "capture netflow timeout 20")[0].Error
+	if !strings.HasPrefix(got, "bridge lo: set netflow timeout failed") || !strings.Contains(got, "refused") {
+		t.Errorf("timeout 20: %q, want the error of ovs-vsctl", got)
+	}
+
+	// a later netflow object uses the timeout
+	o.fail(t, "")
+	if got := runCmdOK(t, ns, "capture netflow timeout")[0].Response; got != "20" {
+		t.Errorf("timeout = %v, want 20", got)
 	}
 }

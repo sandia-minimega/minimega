@@ -100,7 +100,7 @@ type captures struct {
 }
 
 // Active timeout for connections in seconds. Due to a limitation with Open
-// vSwitch, this has to be shared across namespaces.
+// vSwitch, this has to be shared across namespaces. netflowLock guards it.
 var captureNFTimeout = 10
 
 // netflowLock is held while a capture creates or destroys a netflow object. The
@@ -572,8 +572,8 @@ func (c *captures) stop(fn func(capture) bool) error {
 	return errors.Join(errs...)
 }
 
-// getOrCreateNetflow wraps calls to getBridge and getNetflowFromBridge,
-// creating the netflow object if needed. The bridge itself must already exist.
+// getOrCreateNetflow returns an existing bridge and its netflow object, creating
+// the object if needed. The bridge itself must already exist.
 //
 // Note that we cannot have a separate netflow object per namespace because OVS
 // doesn't support more than one netflow object per bridge. Assumes that
@@ -592,18 +592,34 @@ func getOrCreateNetflow(b string) (bridgeCaptures, *gonetflow.Netflow, error) {
 	return br, nf, err
 }
 
-// updateNetflowTimeouts updates the timeouts for all netflow objects
-func updateNetflowTimeouts() {
+// netflowTimeout returns the timeout of netflow objects.
+func netflowTimeout() int {
+	netflowLock.Lock()
+	defer netflowLock.Unlock()
+
+	return captureNFTimeout
+}
+
+// setNetflowTimeout sets the timeout of all netflow objects, also of later
+// ones.
+func setNetflowTimeout(timeout int) error {
+	netflowLock.Lock()
+	defer netflowLock.Unlock()
+
+	captureNFTimeout = timeout
+
+	var errs []error
 	for _, b := range bridges.Names() {
-		br, err := getBridge(b)
-		if err != nil {
-			log.Error("could not get bridge: %v", err)
+		br, ok := bridges.Lookup(b)
+		if !ok {
 			continue
 		}
 
-		err = br.SetNetflowTimeout(captureNFTimeout)
-		if err != nil && err != bridge.ErrNoNetflow {
-			log.Error("unable to update netflow timeout: %v", err)
+		err := br.SetNetflowTimeout(timeout)
+		if err != nil && !errors.Is(err, bridge.ErrNoNetflow) {
+			errs = append(errs, fmt.Errorf("bridge %v: %w", b, err))
 		}
 	}
+
+	return errors.Join(errs...)
 }
