@@ -1521,12 +1521,13 @@ func TestSave(t *testing.T) {
 	}
 	ns.QueueVMs = true
 
-	abs := filepath.Join(t.TempDir(), "abs")
+	abs, slash := filepath.Join(t.TempDir(), "abs"), filepath.Join(t.TempDir(), "slash")
 	for _, tc := range []struct {
 		name, arg, dir, prefix string
 	}{
 		{"relative", "rel", filepath.Join(*f_iomBase, "saved", "rel"), "file:saved/rel/"},
 		{"absolute", abs, abs, abs + "/"},
+		{"slash at the end", slash + "/", slash, slash + "/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backups, migrates := len(rec.executed("drive-backup")), len(rec.executed("migrate"))
@@ -1615,11 +1616,22 @@ func TestSaveErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	saved := filepath.Join(*f_iomBase, "saved")
+	if err := os.MkdirAll(filepath.Join(saved, "old"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(saved, "old", "launch.mm"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tc := range []struct {
 		name, arg string
 		setup     func(t *testing.T)
 		want      string
 	}{
+		{"folder exists", "old", func(*testing.T) {}, "saved VM with this name already exists"},
+		// only Mkdir finds this one, as for a folder that another save just made
+		{"folder exists after Stat", saved + "/nosuch/../old", func(*testing.T) {}, "saved VM with this name already exists"},
 		{"parent is a file", file + "/x", func(*testing.T) {}, "not a directory"},
 		{"no launch file", "create", func(t *testing.T) {
 			nsTLaunchFile(t, func(string) (io.WriteCloser, error) { return nil, errors.New("create failed") })
@@ -1642,8 +1654,26 @@ func TestSaveErrors(t *testing.T) {
 			tc.setup(t)
 			t.Cleanup(func() { ns.VMs.m = map[int]VM{}; delete(ns.Hosts, "h[") })
 
-			if got := runCmdErr(t, ns, "ns save "+tc.arg); !strings.Contains(got, tc.want) {
-				t.Errorf("error = %q, want %q", got, tc.want)
+			// the second save gives the same error
+			for range 2 {
+				if got := runCmdErr(t, ns, "ns save "+tc.arg); !strings.Contains(got, tc.want) {
+					t.Errorf("error = %q, want %q", got, tc.want)
+				}
+
+				entries, err := os.ReadDir(saved)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, e := range entries {
+					got = append(got, e.Name())
+				}
+				if diff := cmp.Diff([]string{"old"}, got); diff != "" {
+					t.Errorf("saved folders (-want +got):\n%s", diff)
+				}
+				if _, err := os.Stat(filepath.Join(saved, "old", "launch.mm")); err != nil {
+					t.Errorf("the save removed a file of an older save: %v", err)
+				}
 			}
 		})
 	}

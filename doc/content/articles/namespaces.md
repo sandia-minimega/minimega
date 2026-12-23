@@ -387,7 +387,8 @@ the background until finished. Progress can be monitored by running
 `ns save` or `vm save` without arguments. This command does not
 restart any VMs after it completes, so they will be left in a paused state. The
 saved experiment can be restarted using the `read` command and passing it
-the generated minimega script.
+the generated minimega script. If `ns save` fails, minimega deletes the folder
+of the saved experiment on the local node.
 
 Warning: The process of saving both disk and memory state for an entire
 experiment can result in large files created on the host filesystem. Before

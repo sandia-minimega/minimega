@@ -1143,7 +1143,7 @@ func checkSaveName(name string, vms []VM) error {
 // Android Emulator runtime state, AVD data changes, and guest-side network
 // configuration are not captured. If dir is not an absolute path, it will be a
 // subdirectory of iomBase.
-func (n *Namespace) Save(dir string) error {
+func (n *Namespace) Save(dir string) (err error) {
 	if err := checkSaveName(dir, globalVMs(n)); err != nil {
 		return err
 	}
@@ -1158,9 +1158,23 @@ func (n *Namespace) Save(dir string) error {
 		return errors.New("saved VM with this name already exists")
 	}
 
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	// make only the last folder with Mkdir, so that two saves cannot share it
+	dir = filepath.Clean(dir)
+	if err := os.MkdirAll(filepath.Dir(dir), 0755); err != nil {
 		return err
 	}
+	if err := os.Mkdir(dir, 0755); errors.Is(err, os.ErrExist) {
+		return errors.New("saved VM with this name already exists")
+	} else if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if err := os.RemoveAll(dir); err != nil {
+				log.Error("unable to remove the failed save %v: %v", dir, err)
+			}
+		}
+	}()
 
 	out, err := createLaunchFile(filepath.Join(dir, "launch.mm"))
 	if err != nil {
