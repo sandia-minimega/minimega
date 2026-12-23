@@ -885,7 +885,7 @@ func (vm *ContainerVM) launch() error {
 		return vm.setErrorf("cgroups are not initialized, cannot continue: %v", err)
 	}
 
-	mustWrite(vm.path("name"), vm.Name)
+	saveFile(vm.path("name"), vm.Name)
 
 	// create the uuid path that will bind mount into sysfs in the
 	// container

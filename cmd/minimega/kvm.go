@@ -1037,7 +1037,7 @@ func (vm *KvmVM) launch() error {
 		}
 	}
 
-	mustWrite(vm.path("name"), vm.Name)
+	saveFile(vm.path("name"), vm.Name)
 
 	if err := vm.createTaps(); err != nil {
 		return err

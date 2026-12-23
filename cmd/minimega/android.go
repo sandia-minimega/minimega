@@ -365,7 +365,7 @@ func (vm *AndroidVM) launch() error {
 		}
 	}
 
-	mustWrite(vm.path("name"), vm.Name)
+	saveFile(vm.path("name"), vm.Name)
 
 	// From this point forward, vm.setErrorf() is safe because the instance
 	// directory exists and the state file can be written.

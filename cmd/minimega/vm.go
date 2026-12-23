@@ -1073,7 +1073,7 @@ func (vm *BaseVM) setState(s VMState) {
 	log.Debug("updating vm %v state: %v -> %v", vm.ID, vm.State, s)
 	vm.State = s
 
-	mustWrite(vm.path("state"), s.String())
+	saveFile(vm.path("state"), s.String())
 }
 
 // setErrorf logs the error, updates the vm state, and records the error in the
@@ -1172,8 +1172,7 @@ func (vm *BaseVM) makeInstancePath() (bool, error) {
 	}
 
 	if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-		// setErrorf writes the state in the folder, and a failed write ends
-		// minimega
+		// setErrorf also writes the state in the folder, which does not exist
 		vm.State = VM_ERROR
 		return false, vm.setRecoverableErrorf("unable to create VM dir: %v", err)
 	}
