@@ -270,9 +270,10 @@ func releaseNetflow(br bridgeCaptures, nf *gonetflow.Netflow) error {
 }
 
 // startNetflow adds a writer with add to the netflow object of the bridge b.
+// When add fails, it destroys the object if nothing else uses it.
 func startNetflow(b string, add func(*gonetflow.Netflow) error) error {
 	netflowLock.Lock()
-	nf, err := getOrCreateNetflow(b)
+	br, nf, err := getOrCreateNetflow(b)
 	if err == nil {
 		netflowStarts[nf]++
 	}
@@ -285,14 +286,16 @@ func startNetflow(b string, add func(*gonetflow.Netflow) error) error {
 	err = add(nf)
 
 	netflowLock.Lock()
-	defer netflowLock.Unlock()
-
 	netflowStarts[nf]--
 	if netflowStarts[nf] == 0 {
 		delete(netflowStarts, nf)
 	}
+	netflowLock.Unlock()
 
-	return err
+	if err != nil {
+		return errors.Join(err, releaseNetflow(br, nf))
+	}
+	return nil
 }
 
 // Rows returns the listing rows of all captures, sorted by ID.
@@ -575,18 +578,18 @@ func (c *captures) stop(fn func(capture) bool) error {
 // Note that we cannot have a separate netflow object per namespace because OVS
 // doesn't support more than one netflow object per bridge. Assumes that
 // netflowLock is held.
-func getOrCreateNetflow(b string) (*gonetflow.Netflow, error) {
+func getOrCreateNetflow(b string) (bridgeCaptures, *gonetflow.Netflow, error) {
 	br, err := getExistingBridge(b)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	nf, err := br.GetNetflow()
 	if errors.Is(err, bridge.ErrNoNetflow) {
-		return br.NewNetflow(captureNFTimeout)
+		nf, err = br.NewNetflow(captureNFTimeout)
 	}
 
-	return nf, err
+	return br, nf, err
 }
 
 // updateNetflowTimeouts updates the timeouts for all netflow objects

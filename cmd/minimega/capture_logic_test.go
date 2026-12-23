@@ -326,3 +326,22 @@ func TestNetflowParallelStarts(t *testing.T) {
 		t.Errorf("GetNetflow after the last stop = %v, want %v", err, bridge.ErrNoNetflow)
 	}
 }
+
+// Bug: a netflow capture whose file did not open left the netflow object of the
+// bridge with its socket and its reader.
+func TestNetflowStartFailure(t *testing.T) {
+	o := capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-start-failure")
+
+	path := filepath.Join(t.TempDir(), "nosuch", "f")
+	want := fmt.Sprintf("open %v: no such file or directory", path)
+	if got := runCmd(t, ns, "capture netflow bridge lo "+path)[0].Error; got != want {
+		t.Errorf("start: %q, want %q", got, want)
+	}
+	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		t.Errorf("GetNetflow = %v, want no netflow object", err)
+	}
+	if rows := runCmdOK(t, ns, "capture")[0].Tabular; len(rows) != 0 {
+		t.Errorf("captures %q, want none", rows)
+	}
+}
