@@ -292,6 +292,97 @@ func TestRecoverVMThatExits(t *testing.T) {
 	recTShimClosed(t, vm)
 }
 
+// recTStopped waits until no goroutine runs fn.
+func recTStopped(t *testing.T, fn string) {
+	t.Helper()
+
+	polltest.Until(t, "no goroutine runs "+fn, func() bool {
+		buf := make([]byte, 1<<20)
+		return !strings.Contains(string(buf[:runtime.Stack(buf, true)]), fn)
+	})
+}
+
+func TestRecoverSkipsVMWithoutQMP(t *testing.T) {
+	timeout := recoverQMPTimeout
+	recoverQMPTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { recoverQMPTimeout = timeout })
+
+	for _, tc := range []struct {
+		name   string
+		listen bool
+		want   string
+	}{
+		{"no socket", false, "no such file or directory"},
+		// Bug: a QEMU that accepted the connection and did not answer blocked the recovery forever.
+		{"no greeting", true, "i/o timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			ring := vmcTLog(t, log.ERROR)
+
+			recTVM(t, ns, 1, map[string]string{"name": "good", "config": "", "state": "QUIT"})
+			uuid := recTVM(t, ns, 2, map[string]string{"name": "bad", "config": "vm config backchannel false\n", "state": "RUNNING"})
+			recTQEMU(t, 2, uuid)
+			if tc.listen {
+				// the kernel completes the connection with no accept
+				l, err := net.Listen("unix", filepath.Join(*f_base, "2", "qmp"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { l.Close() })
+			}
+
+			polltest.Within(t, "recovery", func() {
+				if err := recoverState(); err != nil {
+					t.Errorf("recoverState() = %v", err)
+				}
+			})
+
+			if got := vmcTIDs(ns); !slices.Equal(got, []int{1}) {
+				t.Errorf("VMs = %v, want 1", got)
+			}
+			got := strings.Join(ring.Dump(), "")
+			if !strings.Contains(got, "skipping recovery of vm 2 ") || !strings.Contains(got, "unable to connect QMP: ") || !strings.Contains(got, tc.want) {
+				t.Errorf("log = %q, want a skip of vm 2 with %q", got, tc.want)
+			}
+			recTStopped(t, "(*KvmVM).connectVNC")
+		})
+	}
+}
+
+// Bug: recovery kept the QMP connection of a VM that it skipped because the VNC shim had no port.
+func TestRecoverSkipsVMWithoutVNC(t *testing.T) {
+	testenv.NetNS(t)
+	ns := recTNamespace(t)
+	ring := vmcTLog(t, log.ERROR)
+
+	uuid := recTVM(t, ns, 7, map[string]string{"name": "vm7", "config": "vm config backchannel false\n", "state": "RUNNING"})
+	recTQEMU(t, 7, uuid)
+	recTQMP(t, filepath.Join(*f_base, "7", "qmp"), nil)
+
+	// the network namespace of the test has one port, and l holds it
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_local_port_range", []byte("40000 40000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := vmcTIDs(ns); len(got) != 0 {
+		t.Errorf("VMs = %v, want none", got)
+	}
+	if got, want := strings.Join(ring.Dump(), ""), "unable to connect VNC: "; !strings.Contains(got, want) {
+		t.Errorf("log = %q, want %q", got, want)
+	}
+	recTStopped(t, "qmp.(*Conn).reader")
+}
+
 // Bug: one VM that recovery could not recover ended minimega.
 func TestRecoverSkipsBadVM(t *testing.T) {
 	const (

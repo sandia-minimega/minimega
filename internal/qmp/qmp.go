@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -35,17 +36,27 @@ func (q *Conn) Message() map[string]interface{} {
 
 // Connect to a qmp socket.
 func Dial(s string) (Conn, error) {
+	return DialDeadline(s, time.Time{})
+}
+
+// DialDeadline is Dial with an absolute time limit for the handshake. A zero
+// deadline is no limit. The deadline has no effect on a Conn that is ready.
+func DialDeadline(s string, deadline time.Time) (Conn, error) {
 	var q Conn
-	err := q.connect(s)
+	err := q.connect(s, deadline)
 	return q, err
 }
 
-func (q *Conn) connect(s string) error {
+func (q *Conn) connect(s string, deadline time.Time) error {
 	log.Debug("qmp connect: %v", s)
 
 	q.socket = s
 	conn, err := net.Dial("unix", q.socket)
 	if err != nil {
+		return err
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
 		return err
 	}
 	q.conn = conn
@@ -78,6 +89,10 @@ func (q *Conn) connect(s string) error {
 	if !success(v) {
 		conn.Close()
 		return errors.New("failed success")
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return err
 	}
 
 	go q.reader()

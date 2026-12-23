@@ -11,10 +11,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/internal/recovery"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// recoverQMPTimeout is how long recovery waits for the QMP of one QEMU.
+var recoverQMPTimeout = 10 * time.Second
 
 // recoverState recovers the VLANs, taps, VMs, bridges, and mirrors of a minimega
 // that ended before this one.
@@ -177,14 +182,7 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		return fmt.Errorf("unable to find QEMU process: %w", err)
 	}
 
-	log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
-
-	if err := kvm.connectQMP(); err != nil {
-		return fmt.Errorf("unable to connect QMP: %w", err)
-	}
-
-	go kvm.qmpLogger()
-
+	// a QMP connection cannot be closed, so connect to QMP last
 	if !kvm.Baremetal {
 		log.Info("connecting to VNC for vm %s (ID: %s)", name, vm.VMID)
 	}
@@ -192,6 +190,17 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	if err := kvm.connectVNC(); err != nil {
 		return fmt.Errorf("unable to connect VNC: %w", err)
 	}
+
+	log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
+
+	if err := recoverQMP(kvm); err != nil {
+		if kvm.vncShim != nil {
+			kvm.vncShim.Close()
+		}
+		return fmt.Errorf("unable to connect QMP: %w", err)
+	}
+
+	go kvm.qmpLogger()
 
 	addRecoveredVM(ns, kvm)
 
@@ -205,6 +214,26 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	kvm.Connect(ns.ccServer)
 
 	return nil
+}
+
+// recoverQMP connects vm to its QEMU. A launch has no time limit, because QEMU
+// answers only when its machine is ready. A recovered QEMU is normally ready.
+func recoverQMP(vm *KvmVM) error {
+	const delay = 100 * time.Millisecond
+
+	deadline := time.Now().Add(recoverQMPTimeout)
+	for {
+		var err error
+		if vm.q, err = qmp.DialDeadline(vm.path("qmp"), deadline); err == nil {
+			return nil
+		}
+		if time.Until(deadline) <= delay {
+			return err
+		}
+
+		log.Debug("qmp dial to %v: %v, redialing in %v", vm.ID, err, delay)
+		time.Sleep(delay)
+	}
 }
 
 // addRecoveredVM adds vm to ns. Commands from the mesh can use ns at the same
