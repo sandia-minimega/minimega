@@ -132,6 +132,33 @@ func capTHead(t *testing.T, ns *Namespace, path string, edit func(*nsCaptureOpti
 	return hc
 }
 
+// capTDeleteAll deletes the captures of ns with the command, waits for their
+// members on this host, and returns the rows.
+func capTDeleteAll(t *testing.T, ns *Namespace) [][]string {
+	t.Helper()
+
+	heads := nsHeads.list(ns.Name)
+	var members []*memberCapture
+	nsMembers.mu.Lock()
+	for k, m := range nsMembers.m {
+		if k.ns == ns.Name {
+			members = append(members, m)
+		}
+	}
+	nsMembers.mu.Unlock()
+
+	rows := runCmdOK(t, ns, "capture pcap delete namespace all")[0].Tabular
+	for _, m := range members {
+		polltest.Within(t, "the end of the member", m.wait)
+	}
+	for _, hc := range heads {
+		hc.waitSends()
+	}
+	settleNSCapture(t)
+
+	return rows
+}
+
 // capTState returns the state and the error of the capture in the first row.
 func capTState(t *testing.T, rows [][]string) (state, err string) {
 	t.Helper()
@@ -400,7 +427,7 @@ func TestNSCaptureReconcileStreams(t *testing.T) {
 		fakeEdgeBridge: &fakeEdgeBridge{},
 		info:           bridge.CaptureInfo{KernelDrops: 9},
 		applied:        true,
-		stopErrs:       []error{errors.New("disk full"), fmt.Errorf("%w: 1", bridge.ErrUnknownCapture), errors.New("no room")},
+		stopErrs:       []error{errors.New("disk full"), fmt.Errorf("%w: 1", bridge.ErrUnknownCapture)},
 	}
 	oldNames, oldLookup := nsBridgeNames, nsLookupBridge
 	t.Cleanup(func() { nsBridgeNames, nsLookupBridge = oldNames, oldLookup })
@@ -500,5 +527,71 @@ func TestNSCaptureUnknownAck(t *testing.T) {
 	}
 	if n := logged(hostname + " does not know the capture"); n != 1 {
 		t.Errorf("%d log lines about the stream that did not send its batches, want 1", n)
+	}
+}
+
+// Bug: a start read the hosts of the capture with no lock, while "ns del-hosts"
+// changed them.
+func TestNSCaptureStartWhileDelHosts(t *testing.T) {
+	const starts = 20
+
+	useFakeEdgeBridges(t, nil)
+	ns := capTNamespace(t, "nscapture-start-delhosts")
+	dir := t.TempDir()
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				nsCaptureDelHosts(ns.Name, []string{"ghost"})
+			}
+		}
+	}()
+	for i := range starts {
+		if got := runCmd(t, ns, fmt.Sprintf("capture pcap namespace %v/%d", dir, i))[0].Error; got != "" {
+			t.Errorf("start %d: %v", i, got)
+		}
+	}
+	close(stop)
+	<-stopped
+
+	rows := capTDeleteAll(t, ns)
+	if len(rows) != starts {
+		t.Errorf("%d rows, want %d", len(rows), starts)
+	}
+	for _, row := range rows {
+		if row[3] != nscapture.StateStopped {
+			t.Errorf("row %q, want a stopped capture", row)
+		}
+	}
+}
+
+// Bug: a start that ended after a delete of its capture set the state running.
+func TestNSCaptureStopWhileStarting(t *testing.T) {
+	ns := capTNamespace(t, "nscapture-stop-starting")
+	ns.setHosts(map[string]bool{"ghost": true})
+
+	var hc *headCapture
+	capTRun(t, func(string) minicli.Responses {
+		hc = nsHeads.list(ns.Name)[0]
+		hc.signalStop()
+		return minicli.Responses{{Host: "ghost"}}
+	})
+	runCmdOK(t, ns, "capture pcap namespace "+filepath.Join(t.TempDir(), "f"))
+
+	if state, _ := capTState(t, hc.rows()); state != nscapture.StateStopping {
+		t.Errorf("state %v after the start, want %v", state, nscapture.StateStopping)
+	}
+	if add, _ := hc.addHosts([]string{"other"}); len(add) != 0 {
+		t.Errorf("a capture that stops got the hosts %v", add)
+	}
+
+	endTestHead(hc, "ghost")
+	if state, err := capTState(t, capTDeleteAll(t, ns)); state != nscapture.StateStopped || err != "" {
+		t.Errorf("state %v with error %q after the delete, want stopped", state, err)
 	}
 }

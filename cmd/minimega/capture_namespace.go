@@ -511,6 +511,11 @@ func (c *headCapture) setState(state, err string) {
 		return
 	}
 
+	// a delete can stop a capture that still starts
+	if state == nscapture.StateRunning && c.state == nscapture.StateStopping {
+		return
+	}
+
 	c.state = state
 	if err != "" && c.err == "" {
 		c.err = err
@@ -789,6 +794,13 @@ func (c *headCapture) waitStop(deadline time.Time) bool {
 	case <-c.done:
 		return true
 	case <-time.After(time.Until(deadline)):
+	}
+
+	// when both were ready, select took one of them at random
+	select {
+	case <-c.done:
+		return true
+	default:
 		log.Warn("namespace capture %v of %v did not stop in time", c.id, c.ns)
 		return false
 	}
@@ -877,7 +889,7 @@ func cliNSCaptureStart(ns *Namespace, c *minicli.Command, resp *minicli.Response
 		return err
 	}
 
-	if err := nsCaptureFanOut(ns, hc, hc.hosts, 0); err != nil {
+	if err := nsCaptureFanOut(ns, hc, hc.getHosts(), 0); err != nil {
 		hc.setState(nscapture.StateFailed, err.Error())
 		hc.requestStop(nsCaptureStopWait + nsCaptureStopGrace)
 		return err
