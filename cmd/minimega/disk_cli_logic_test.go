@@ -123,6 +123,22 @@ func TestDiskSnapshotFailsKeepsDestination(t *testing.T) {
 	}
 }
 
+// disk set-backing with no backing file removed the reference and lost its data.
+func TestDiskSetBackingNeedsBase(t *testing.T) {
+	for _, cmd := range []string{"disk set-backing a", "disk set-backing a ", `disk set-backing a ""`} {
+		t.Run(cmd, func(t *testing.T) {
+			h := diskTNew(t)
+
+			if got := runCmdErr(t, h.ns, cmd); !strings.Contains(got, "loses the data of its old backing file") {
+				t.Errorf("error = %q, want the loss of the data", got)
+			}
+			if got := h.calls(t); len(got) != 0 {
+				t.Errorf("calls = %q, want no call of qemu-img", got)
+			}
+		})
+	}
+}
+
 func TestDiskCommandErrors(t *testing.T) {
 	for _, tc := range []struct {
 		cmd  string
