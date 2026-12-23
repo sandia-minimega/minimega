@@ -180,6 +180,11 @@ func TestNamespaceHosts(t *testing.T) {
 		{"ns add-hosts all", "", ""}, // the mesh has no peers
 		{"ns add-hosts " + hostname, hostname, ""},
 		{"ns del-hosts all", "", ""},
+		{"ns add-hosts localhost,all", hostname, ""},
+		{"ns del-hosts all", "", ""},
+		{"ns add-hosts all,localhost", hostname, ""},
+		{"ns del-hosts all", "", ""},
+		{"ns add-hosts all,nosuch", "", "unknown host: `nosuch`"},
 	} {
 		if tc.err == "" {
 			runCmdOK(t, ns, tc.cmd)
@@ -189,6 +194,36 @@ func TestNamespaceHosts(t *testing.T) {
 		if got := runCmdOK(t, ns, "ns hosts")[0].Response; got != tc.want {
 			t.Errorf("hosts after %q = %q, want %q", tc.cmd, got, tc.want)
 		}
+	}
+}
+
+func TestAddHostsList(t *testing.T) {
+	setTestHostname()
+	peers := map[string]bool{"p1": true, "p2": true}
+
+	for _, tc := range []struct {
+		names string
+		want  []string
+		err   string
+	}{
+		{"p1", []string{"p1"}, ""},
+		{"localhost", []string{hostname}, ""},
+		{"all", []string{"p1", "p2"}, ""},
+		{"localhost,all", []string{hostname, "p1", "p2"}, ""},
+		{"all,localhost", []string{hostname, "p1", "p2"}, ""},
+		{"all,nosuch", nil, "unknown host: `nosuch`"},
+	} {
+		t.Run(tc.names, func(t *testing.T) {
+			got, err := addHostsList(strings.Split(tc.names, ","), peers)
+			if (err != nil || tc.err != "") && fmt.Sprint(err) != tc.err {
+				t.Errorf("error = %v, want %q", err, tc.err)
+			}
+			slices.Sort(got)
+			slices.Sort(tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("hosts (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

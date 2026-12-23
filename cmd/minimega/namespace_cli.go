@@ -221,6 +221,41 @@ func cliNamespaceHosts(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	return nil
 }
 
+// addHostsList returns the hosts that "ns add-hosts" adds for the given names:
+// each listed host, plus all peers when the wildcard is one of the names.
+func addHostsList(names []string, peers map[string]bool) ([]string, error) {
+	var hosts []string
+	var all bool
+
+	// Test that the host is actually in the mesh. If it's not, we could
+	// try to mesh dial it... Returning an error is simpler, for now.
+	for _, host := range names {
+		if host == Wildcard {
+			all = true
+			continue
+		}
+
+		// Resolve `localhost` to actual hostname
+		if host == Localhost {
+			host = hostname
+		}
+
+		// Otherwise, ensure that the peer is in the mesh
+		if host != hostname && !peers[host] {
+			return nil, fmt.Errorf("unknown host: `%v`", host)
+		}
+
+		hosts = append(hosts, host)
+	}
+
+	// Add all the peers if we saw a wildcard
+	if all {
+		hosts = slices.AppendSeq(hosts, maps.Keys(peers))
+	}
+
+	return hosts, nil
+}
+
 func cliNamespaceAddHost(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	hosts, err := ranges.SplitList(c.StringArgs["hostname"])
 	if err != nil {
@@ -232,28 +267,13 @@ func cliNamespaceAddHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		peers[peer] = true
 	}
 
+	hosts, err = addHostsList(hosts, peers)
+	if err != nil {
+		return err
+	}
+
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
-
-	// Test that the host is actually in the mesh. If it's not, we could
-	// try to mesh dial it... Returning an error is simpler, for now.
-	for i := range hosts {
-		// Add all the peers if we see a wildcard
-		if hosts[i] == Wildcard {
-			hosts = slices.Collect(maps.Keys(peers))
-			break
-		}
-
-		// Resolve `localhost` to actual hostname
-		if hosts[i] == Localhost {
-			hosts[i] = hostname
-		}
-
-		// Otherwise, ensure that the peer is in the mesh
-		if hosts[i] != hostname && !peers[hosts[i]] {
-			return fmt.Errorf("unknown host: `%v`", hosts[i])
-		}
-	}
 
 	// other commands read the present map
 	next := maps.Clone(ns.hostSet())
