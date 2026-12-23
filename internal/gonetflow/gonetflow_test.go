@@ -90,7 +90,7 @@ func TestRawPacketsNotAliased(t *testing.T) {
 	}
 }
 
-// A writer that stops draining its queue must not block RemoveWriter.
+// A socket writer that stops draining its queue must not block RemoveWriter.
 func TestStalledWriterDoesNotBlockRemove(t *testing.T) {
 	nf, port, err := NewNetflow()
 	if err != nil {

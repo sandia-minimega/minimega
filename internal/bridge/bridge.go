@@ -62,6 +62,10 @@ type Bridge struct {
 
 	nf *gonetflow.Netflow
 
+	// netflowErr has the errors of the netflow files that destroy closed. They
+	// do not keep the bridge, because nothing is left to clean up.
+	netflowErr error
+
 	// tapChan is a reference to the tapChan from the Bridges struct that
 	// this Bridge was created on.
 	tapChan chan string
@@ -238,8 +242,10 @@ func (b *Bridge) finishDestroy() error {
 	}
 
 	if b.nf != nil {
-		if err := b.destroyNetflow(); err != nil {
+		if err := b.destroyNetflow(); b.nf != nil {
 			errs = append(errs, err)
+		} else {
+			b.netflowErr = err
 		}
 	}
 
@@ -268,7 +274,7 @@ func (b *Bridge) finishDestroy() error {
 		clear(b.trunks)
 		clear(b.tunnels)
 		if b.nf != nil {
-			b.nf.Stop()
+			b.netflowErr = b.nf.Stop()
 			b.nf = nil
 		}
 

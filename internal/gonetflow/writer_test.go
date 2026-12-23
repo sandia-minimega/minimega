@@ -14,11 +14,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // newTestNetflow returns a netflow object that stops when the test ends.
@@ -29,7 +31,11 @@ func newTestNetflow(t *testing.T) *Netflow {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(nf.Stop)
+	t.Cleanup(func() {
+		if err := nf.Stop(); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+	})
 
 	return nf
 }
@@ -89,6 +95,19 @@ func TestFileWriterError(t *testing.T) {
 			t.Errorf("compress %v, %d packets: RemoveWriter = %v, want the write error", tc.compress, len(tc.packets), err)
 		}
 	}
+
+	// the close of the file fails
+	nf := newTestNetflow(t)
+	path := filepath.Join(t.TempDir(), "f")
+	if err := nf.NewFileWriter(path, RAW, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := nf.writers[path].out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := nf.RemoveWriter(path); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("RemoveWriter = %v, want the error of the close", err)
+	}
 }
 
 // Bug: RemoveWriter returned before the file was complete.
@@ -118,6 +137,119 @@ func TestGzipFileComplete(t *testing.T) {
 	}
 }
 
+// Bug: Stop returned before the files of its writers were complete, and it lost
+// their errors.
+func TestStopCompletesFiles(t *testing.T) {
+	const files = 50
+
+	nf := newTestNetflow(t)
+	dir := t.TempDir()
+	for i := range files {
+		if err := nf.NewFileWriter(filepath.Join(dir, fmt.Sprint(i)), RAW, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nf.NewFileWriter("/dev/full", RAW, true); err != nil {
+		t.Fatal(err)
+	}
+	sendPackets(t, nf, testPacket(1), testPacket(2), testPacket(3))
+
+	if err := nf.Stop(); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("Stop = %v, want the write error", err)
+	}
+	bad := 0
+	want := bytes.Join([][]byte{testPacket(1), testPacket(2), testPacket(3)}, nil)
+	for i := range files {
+		if got, err := gunzip(filepath.Join(dir, fmt.Sprint(i))); err != nil || !bytes.Equal(got, want) {
+			bad++
+		}
+	}
+	if bad > 0 {
+		t.Errorf("%d of %d files are not complete after Stop", bad, files)
+	}
+}
+
+// Bug: a writer that opened its output during Stop started after it, and then its
+// goroutine and its connection never ended.
+func TestWriterAfterStop(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nf := newTestNetflow(t)
+	if err := nf.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := nf.NewSocketWriter("tcp", ln.Addr().String(), RAW); !errors.Is(err, errStopped) {
+		t.Errorf("NewSocketWriter after Stop = %v, want %v", err, errStopped)
+	}
+	if nf.HasWriter() {
+		t.Error("a stopped object has a writer")
+	}
+
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("read from the refused writer = %v, want a closed connection", err)
+	}
+}
+
+// A removal does not hold the lock of the object while it waits for a file.
+func TestRemovalReleasesLock(t *testing.T) {
+	const size = 1 << 20 // more than a FIFO holds
+
+	for name, remove := range map[string]func(*Netflow, string) error{
+		"RemoveWriter": (*Netflow).RemoveWriter,
+		"Stop":         func(nf *Netflow, _ string) error { return nf.Stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fifo := filepath.Join(t.TempDir(), "fifo")
+			if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			nf := newTestNetflow(t)
+			if err := nf.NewFileWriter(fifo, RAW, false); err != nil {
+				t.Fatal(err)
+			}
+			w := nf.writers[fifo]
+			w.c <- &Packet{Raw: make([]byte, size)}
+
+			removed := make(chan error, 1)
+			go func() { removed <- remove(nf, fifo) }()
+			polltest.Until(t, "the object has no writer", func() bool { return !nf.HasWriter() })
+			select {
+			case <-w.done:
+				t.Fatal("the lock was free only after the end of the writer")
+			case err := <-removed:
+				t.Fatalf("the removal returned %v before the end of the writer", err)
+			default:
+			}
+
+			// the writer ends when the test reads the FIFO
+			f, err := os.Open(fifo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if n, err := io.Copy(io.Discard, f); n != size || err != nil {
+				t.Errorf("read %d bytes from the FIFO, error %v, want %d bytes", n, err, size)
+			}
+			polltest.Within(t, "the removal", func() { err = <-removed })
+			if err != nil {
+				t.Errorf("the removal returned %v", err)
+			}
+		})
+	}
+}
+
 // gunzip returns the content of a compressed file.
 func gunzip(path string) ([]byte, error) {
 	f, err := os.Open(path)
@@ -139,6 +271,9 @@ func TestRemovedWriterEnds(t *testing.T) {
 	old := closeLimit
 	closeLimit = 50 * time.Millisecond
 	t.Cleanup(func() { closeLimit = old })
+	ring := log.NewRing(16)
+	log.AddLogRing(t.Name(), ring, log.ERROR)
+	defer log.DelLogger(t.Name())
 
 	fifo := filepath.Join(t.TempDir(), "fifo")
 	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
@@ -177,6 +312,10 @@ func TestRemovedWriterEnds(t *testing.T) {
 		if !errors.Is(w.err, os.ErrDeadlineExceeded) {
 			t.Errorf("the writer of %v ended with %v, want a timeout", tc.name, w.err)
 		}
+		// for a socket, only the log has the error
+		if n := strings.Count(strings.Join(ring.Dump(), ""), "netflow writer "+tc.name+": "); n != 1 {
+			t.Errorf("%d log lines with the error of %v, want 1", n, tc.name)
+		}
 	}
 }
 
@@ -204,6 +343,7 @@ func TestSocketWriterTwice(t *testing.T) {
 	if err := nf.startWriter("tcp:"+ln.Addr().String(), conn, RAW, false); err == nil || err.Error() != want {
 		t.Errorf("second startWriter: %v, want %v", err, want)
 	}
+	conn.SetWriteDeadline(time.Now().Add(time.Second)) // an open pipe that nobody reads blocks the write
 	if _, err := conn.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Errorf("write to the connection of the second writer = %v, want %v", err, io.ErrClosedPipe)
 	}

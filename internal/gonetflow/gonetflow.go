@@ -40,8 +40,9 @@ const (
 type Netflow struct {
 	port          int
 	conn          *net.UDPConn
-	mu            sync.Mutex // guards writers; held while sending (non-blocking) so a channel is never closed mid-send
+	mu            sync.Mutex // guards writers and stopped; held while sending (non-blocking) so a channel is never closed mid-send
 	writers       map[string]*writer
+	stopped       bool // set by Stop
 	statFlows     uint64
 	statBytes     uint64
 	statPackets   uint64
@@ -51,6 +52,9 @@ type Netflow struct {
 
 // ErrNoWriter is returned by RemoveWriter for a writer that is not in use.
 var ErrNoWriter = errors.New("does not exist")
+
+// errStopped is the error of a writer that starts after Stop.
+var errStopped = errors.New("netflow object is stopped")
 
 // closeLimit is how long a removed writer can write the rest of its queue. A
 // write to a FIFO or a socket that nobody reads has no end without it. Tests
@@ -162,15 +166,26 @@ func (nf *Netflow) GetPort() int {
 	return nf.port
 }
 
-// stop and exit the reader goroutine for this object
-func (nf *Netflow) Stop() {
+// stop and exit the reader goroutine for this object. Stop also stops the
+// writers. It waits until each file is closed and returns the errors of the
+// files. No writer can start after it.
+func (nf *Netflow) Stop() error {
 	log.Debugln("Stop")
 	nf.mu.Lock()
-	for k := range nf.writers {
+	nf.stopped = true
+	var writers []*writer
+	for k, w := range nf.writers {
 		nf.unregisterWriter(k)
+		writers = append(writers, w)
 	}
 	nf.mu.Unlock()
 	nf.conn.Close()
+
+	var errs []error
+	for _, w := range writers {
+		errs = append(errs, w.wait())
+	}
+	return errors.Join(errs...)
 }
 
 // Date flow start          Duration Proto      Src IP Addr:Port           Dst IP Addr:Port   Out Pkt   In Pkt Out Byte  In Byte Flows
@@ -228,13 +243,13 @@ func writerExists(name string) error {
 	return fmt.Errorf("netflow writer %v already exists", name)
 }
 
-// startWriter registers a writer to out and starts it. It closes out when name
-// has a writer.
+// startWriter registers a writer to out and starts it. It closes out when it
+// cannot register the writer.
 func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool) error {
 	w := &writer{c: make(chan *Packet, BUFFER_DEPTH), out: out, done: make(chan struct{})}
-	if !nf.registerWriter(name, w) {
+	if err := nf.registerWriter(name, w); err != nil {
 		out.Close()
-		return writerExists(name)
+		return err
 	}
 
 	go w.run(name, mode, compress)
@@ -280,9 +295,19 @@ func (w *writer) run(name string, mode Mode, compress bool) {
 	}
 }
 
+// wait waits until the file of a removed writer is closed and returns its first
+// error. It does not wait for a socket, because the remote host can stop reading.
+func (w *writer) wait() error {
+	if _, ok := w.out.(*os.File); !ok {
+		return nil
+	}
+
+	<-w.done
+	return w.err
+}
+
 // RemoveWriter stops the writer of path. For a file, it waits until the file
-// is closed and returns the first error of its writes. It does not wait for a
-// socket, because the remote host can stop reading.
+// is closed and returns the first error of its writes.
 func (nf *Netflow) RemoveWriter(path string) error {
 	log.Debug("RemoveWriter %v", path)
 	nf.mu.Lock()
@@ -296,12 +321,7 @@ func (nf *Netflow) RemoveWriter(path string) error {
 		return fmt.Errorf("netflow writer %v %w", path, ErrNoWriter)
 	}
 
-	if _, ok := w.out.(*os.File); !ok {
-		return nil
-	}
-
-	<-w.done
-	return w.err
+	return w.wait()
 }
 
 // HasWriter returns true if we have any writers
@@ -327,16 +347,20 @@ func (nf *Netflow) unregisterWriter(path string) {
 	delete(nf.writers, path)
 }
 
-// registerWriter adds w, and reports false when path has a writer.
-func (nf *Netflow) registerWriter(path string, w *writer) bool {
+// registerWriter adds w. It returns an error when nf is stopped or path has a
+// writer.
+func (nf *Netflow) registerWriter(path string, w *writer) error {
 	log.Debug("registerWriter %v", path)
 	nf.mu.Lock()
 	defer nf.mu.Unlock()
+	if nf.stopped {
+		return fmt.Errorf("netflow writer %v: %w", path, errStopped)
+	}
 	if _, ok := nf.writers[path]; ok {
-		return false
+		return writerExists(path)
 	}
 	nf.writers[path] = w
-	return true
+	return nil
 }
 
 func (nf *Netflow) reader() {

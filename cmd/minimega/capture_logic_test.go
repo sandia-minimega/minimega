@@ -280,6 +280,27 @@ func TestNetflowStopAlreadyEnded(t *testing.T) {
 	}
 }
 
+// Bug: a netflow capture whose bridge was destroyed while it opened its output
+// started, and its writer never ended.
+func TestNetflowStartDuringDestroy(t *testing.T) {
+	capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-start-destroy")
+	path := filepath.Join(t.TempDir(), "f")
+
+	err := startNetflow("lo", func(nf *gonetflow.Netflow) error {
+		runCmdOK(t, ns, "bridge destroy lo")
+		return nf.NewFileWriter(path, gonetflow.RAW, false)
+	})
+	if want := "netflow writer " + path + ": netflow object is stopped"; err == nil || err.Error() != want {
+		t.Errorf("start = %v, want %v", err, want)
+	}
+
+	// capTNewOVS destroys the bridge at the end
+	if _, err := bridges.Get("lo"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A stop does not destroy a netflow object that replaced the object of its capture.
 func TestNetflowReleaseReplaced(t *testing.T) {
 	var objects []*gonetflow.Netflow
