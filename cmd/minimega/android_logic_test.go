@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -334,4 +335,52 @@ func TestCheckAndroidRuntime(t *testing.T) {
 	check("android runtime unavailable: android adb not found")
 	nsTTool(t, "adb", "exit 0")
 	check("android runtime available")
+}
+
+// Bug: a relaunch replaced the kill channel while the goroutine of the old
+// emulator read it, which was a data race.
+func TestAndroidRelaunchWhileExiting(t *testing.T) {
+	end := filepath.Join(t.TempDir(), "end")
+	vm := recTAndroid(t, "[ -e "+end+" ] && exec sleep 60; while [ ! -e "+end+" ]; do sleep 0.01; done; exit 3", nil)
+	if err := os.Mkdir(vm.instancePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recTQMP(t, vm.path("qmp"), nil)
+	if err := vm.Launch(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first emulator cannot release its ports, so the goroutines of its
+	// launch do not end before the relaunch.
+	androidPortMu.Lock()
+	unlock := sync.OnceFunc(androidPortMu.Unlock)
+	defer unlock()
+
+	if err := os.WriteFile(end, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, "state ERROR", func() bool { return vm.GetState() == VM_ERROR })
+	if err := os.Remove(vm.path("name")); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan error, 1)
+	go func() { started <- vm.Start() }()
+	polltest.Until(t, "relaunch wrote the VM name", func() bool {
+		_, err := os.Stat(vm.path("name"))
+		return err == nil
+	})
+	unlock()
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+
+	polltest.Within(t, "kill", func() {
+		if err := vm.Kill(); err != nil {
+			t.Error(err)
+		}
+	})
+	if got := vm.GetState(); got != VM_QUIT {
+		t.Errorf("state after the kill = %v, want QUIT", got)
+	}
 }

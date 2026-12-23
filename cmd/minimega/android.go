@@ -633,13 +633,16 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 }
 
 func (vm *AndroidVM) waitToKill(cmd *exec.Cmd, done chan struct{}) {
+	// a relaunch replaces vm.kill
+	kill := vm.kill
+
 	go func() {
 		defer vm.cond.Signal()
 
 		select {
 		case <-done:
 			log.Info("android VM %v exited", vm.ID)
-		case <-vm.kill:
+		case <-kill:
 			log.Info("killing android VM %v", vm.ID)
 
 			if cmd.Process != nil {
