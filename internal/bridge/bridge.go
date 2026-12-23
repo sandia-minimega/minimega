@@ -215,17 +215,14 @@ func (b *Bridge) destroy() error {
 func (b *Bridge) finishDestroy() error {
 	var errs []error
 
+	// the removal of a trunk or tunnel whose port is already gone succeeds
 	for v := range b.trunks {
-		if err := b.removeTrunk(v); errors.Is(err, errNoSuchPort) {
-			delete(b.trunks, v)
-		} else if err != nil {
+		if err := b.removeTrunk(v); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	for v := range b.tunnels {
-		if err := b.removeTunnel(v); errors.Is(err, errNoSuchPort) {
-			delete(b.tunnels, v)
-		} else if err != nil {
+		if err := b.removeTunnel(v); err != nil {
 			errs = append(errs, err)
 		}
 	}
