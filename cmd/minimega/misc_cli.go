@@ -203,8 +203,12 @@ With arguments, debug writes files that can be read using "go tool pprof":
 		HelpShort: "reset all resettable ",
 		HelpLong: `
 Runs all the "clear ..." handlers on the local instance -- as close to nuke as
-you can get without restarting minimega. Restarting minimega is preferable. To
-clear the other nodes, also run "mesh send all clear all".`,
+you can get without restarting minimega. Restarting minimega is preferable.
+
+"clear all" includes "clear namespace all", which also runs on each other node
+in the mesh. So it kills the VMs and deletes the namespaces of all users of the
+mesh. The other handlers run only on the local instance. To run them on the
+other nodes too, use "mesh send all clear all".`,
 		Patterns: []string{
 			"clear all",
 		},
@@ -526,8 +530,9 @@ func cliClearAll(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	for _, v := range all {
 		cmd := minicli.MustCompile(v)
-		// with a source, "clear namespace all" does not go to the mesh
-		cmd.SetSource(SourceMeshage)
+		// With no source, "clear namespace all" also goes to the mesh. The help
+		// describes this, and the VLANs that this node frees depend on it.
+		cmd.SetSource(c.Source)
 		cmds = append(cmds, cmd)
 	}
 

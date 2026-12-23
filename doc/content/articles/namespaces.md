@@ -107,7 +107,14 @@ minimega$ clear namespace foo
 
 Deleting a namespace will clean up all state associated with the namespace
 including: killing VMs, stopping captures, deleting VLAN aliases, removing
-host taps.
+host taps. It does this on every node in the mesh.
+
+`clear namespace all` deletes every namespace. `clear all` runs this command
+too, so it kills the VMs of every namespace on every node in the mesh, including
+the VMs of other users. This is a known behavior. If `clear all` cleared only the
+local node, the VMs on the other nodes would keep running with VLANs that the
+local node then assigns to new VMs. The rest of `clear all` runs only on the
+local node.
 
 <a id="TOC_2.3."></a>
 

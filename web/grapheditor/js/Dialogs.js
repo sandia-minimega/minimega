@@ -3872,7 +3872,7 @@ var EditMiniConfigDialog = function(editorUi,vertices,edges)
                       };
                     });
 
-                    var resetmm = [{command: "clear namespace all"}, {command: "clear all"}];
+                    var resetmm = [{command: "clear all"}];
                     if (checkbox.checked) {
                       var tmp = [];
                       tmp.push(...resetmm);

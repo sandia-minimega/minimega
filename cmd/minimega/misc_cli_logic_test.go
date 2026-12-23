@@ -626,39 +626,39 @@ func TestClearAll(t *testing.T) {
 	}
 }
 
-// "clear all" at the prompt sent "clear namespace all" to each node of the mesh.
-func TestClearAllStaysLocal(t *testing.T) {
+// "clear all" at the prompt sends "clear namespace all" to the mesh. If it did
+// not, a VM on another node would keep a VLAN that this node gives away again.
+func TestClearAllGoesToMesh(t *testing.T) {
 	cliTFresh(t)
 	setTestHostname()
 	cliTActive(t, GetOrCreateNamespace(DefaultNamespace))
+	GetOrCreateNamespace("clear-all")
 
 	oldPlumber := plumber
 	plumber = miniplumber.New(nil)
 	t.Cleanup(func() { plumber = oldPlumber })
 
-	done := make(chan struct{})
+	// a send to the mesh waits for this lock
 	meshageCommandLock.Lock()
-	defer func() {
-		meshageCommandLock.Unlock()
-		<-done
-	}()
 
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
-
-		if diff := cmp.Diff([]string{"|"}, cliTFlat(runCmd(t, nil, "clear all"))); diff != "" {
-			t.Errorf("responses (-want +got):\n%s", diff)
-		}
+		runCmd(t, nil, "clear all")
 	}()
 
-	polltest.Until(t, "clear all ends without a send to the mesh", func() bool {
-		select {
-		case <-done:
-			return true
-		default:
-			return false
-		}
+	polltest.Until(t, "the local namespace to go", func() bool {
+		return !slices.Contains(ListNamespaces(), "clear-all")
 	})
+
+	select {
+	case <-done:
+		t.Error("clear all ended with no send to the mesh")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	meshageCommandLock.Unlock()
+	polltest.Within(t, "clear all to end", func() { <-done })
 }
 
 func TestHistoryCommands(t *testing.T) {
