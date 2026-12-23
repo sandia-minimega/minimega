@@ -367,6 +367,44 @@ func TestAddBondOptions(t *testing.T) {
 	}
 }
 
+// Bug: the counter of the bond names starts again after a restart, so AddBond took
+// the name of a recovered bond and failed.
+func TestAddBondSkipsUsedNames(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		use  func(b, other *Bridge) error // mega_bond0
+	}{
+		{"bond", func(b, _ *Bridge) error { return b.RecoverBond("mega_bond0", map[string]int{"t0": 10}) }},
+		{"bond of a second bridge", func(_, other *Bridge) error { return other.RecoverBond("mega_bond0", map[string]int{"x0": 10}) }},
+		{"tap", func(b, _ *Bridge) error { return b.RecoverTap("mega_bond0", "", 5, true) }},
+		{"tap of a second bridge", func(_, other *Bridge) error { return other.RecoverTap("mega_bond0", "", 5, true) }},
+		{"trunk", func(b, _ *Bridge) error { b.trunks["mega_bond0"] = true; return nil }},
+		{"trunk of a second bridge", func(_, other *Bridge) error { other.trunks["mega_bond0"] = true; return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, m, vlans := bondModel(t)
+			other := newTestBridge(ovsReaper{})
+			other.Name = "other"
+			other.taps["x0"] = &Tap{Name: "x0"}
+			bridgesWith(b, other)
+			b.bondChan = make(chan string, 2)
+			b.bondChan <- "mega_bond0"
+			b.bondChan <- "mega_bond1"
+			if err := tc.use(b, other); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := b.AddBond("", "active-backup", "off", false, vlans, 40)
+			if err != nil || got != "mega_bond1" {
+				t.Errorf("AddBond = %q, %v, want mega_bond1", got, err)
+			}
+			if p, ok := m.port("mega_bond1"); !ok || len(p.ifaces) != len(vlans) {
+				t.Errorf("port mega_bond1 = %+v, %v, want the taps %v", p, ok, vlans)
+			}
+		})
+	}
+}
+
 // Destroy of a bond member keeps the bond until its last tap goes.
 func TestDestroyBondedTaps(t *testing.T) {
 	b, m, _ := bondModel(t)

@@ -590,6 +590,44 @@ func TestOVSBonds(t *testing.T) {
 	checkTaps()
 }
 
+// Bug: Open vSwitch refused a bond whose generated name a bond of a second bridge
+// had, as after a restart of minimega.
+func TestOVSBondNameInUse(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl", "ovs-ofctl")
+
+	bs, br := newOVSBridge(t, "mmtbn")
+	other, err := bs.Get("mmtbn2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addTaps := func(b *Bridge) map[string]int {
+		t.Helper()
+		vlans := map[string]int{}
+		for range 2 {
+			tap, err := b.CreateTap("", "", 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cleanupLinks(t, tap)
+			vlans[tap] = 10
+		}
+		return vlans
+	}
+
+	if _, err := other.AddBond("mmtbn_b0", "active-backup", "off", false, addTaps(other), 10); err != nil {
+		t.Fatal(err)
+	}
+	vlans := addTaps(br)
+	if _, err := br.AddBond("mmtbn_b0", "active-backup", "off", false, maps.Clone(vlans), 10); err == nil {
+		t.Error("a bond with the name of a bond on a second bridge did not fail")
+	}
+	if got, err := br.AddBond("", "active-backup", "off", false, vlans, 10); err != nil || got != "mmtbn_b1" {
+		t.Errorf("AddBond = %q, %v, want mmtbn_b1", got, err)
+	}
+	wantPorts(t, br.Name, "mmtbn_b1")
+	wantPorts(t, other.Name, "mmtbn_b0")
+}
+
 func TestOVSTapMirror(t *testing.T) {
 	testenv.RequirePrivileged(t, "ovs-vsctl", "ovs-ofctl")
 

@@ -21,6 +21,7 @@ func bridgesWith(brs ...*Bridge) Bridges {
 	b := Bridges{bridges: map[string]*Bridge{}, captureIDs: map[string]*int{}}
 	for _, br := range brs {
 		b.bridges[br.Name] = br
+		br.bridges = b.bridges
 	}
 
 	return b
