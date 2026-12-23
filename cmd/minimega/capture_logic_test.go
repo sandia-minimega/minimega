@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/gonetflow"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
@@ -25,6 +27,26 @@ func capTNamespace(t *testing.T, name string) *Namespace {
 	t.Cleanup(ns.captures.counter.Stop)
 
 	return ns
+}
+
+// capTBridge is a bridge with one netflow object. getErr and destroyErr are the
+// errors of GetNetflow and DestroyNetflow.
+type capTBridge struct {
+	bridgeCaptures
+	nf                 *gonetflow.Netflow
+	getErr, destroyErr error
+}
+
+func (b capTBridge) GetNetflow() (*gonetflow.Netflow, error) { return b.nf, b.getErr }
+func (b capTBridge) DestroyNetflow() error                   { return b.destroyErr }
+
+// capTUseBridge makes br each bridge that a capture looks up.
+func capTUseBridge(t *testing.T, br capTBridge) {
+	t.Helper()
+
+	old := lookupBridge
+	t.Cleanup(func() { lookupBridge = old })
+	lookupBridge = func(string) (bridgeCaptures, bool) { return br, true }
 }
 
 // capTNewOVS is vmTNewOVS with a base folder of the test: a missing base folder
@@ -185,5 +207,44 @@ func TestNetflowSocketTwice(t *testing.T) {
 	}
 	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
 		t.Errorf("GetNetflow after the delete = %v, want %v", err, bridge.ErrNoNetflow)
+	}
+}
+
+// Bug: a stop of a netflow capture failed when a bridge destroy had already ended
+// the capture.
+func TestNetflowStopAlreadyEnded(t *testing.T) {
+	refused := errors.New("refused")
+
+	for _, tc := range []struct {
+		name               string
+		getErr, destroyErr error
+		writer             bool // the netflow object has the writer of the capture
+		want               error
+	}{
+		{"no netflow object", bridge.ErrNoNetflow, nil, false, nil},
+		{"no writer", nil, nil, false, nil},
+		{"the object goes after the writer", nil, bridge.ErrNoNetflow, true, nil},
+		{"the destroy fails", nil, refused, true, refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nf, _, err := gonetflow.NewNetflow()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer nf.Stop()
+			path := filepath.Join(t.TempDir(), "f")
+			if tc.writer {
+				if err := nf.NewFileWriter(path, gonetflow.RAW, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			capTUseBridge(t, capTBridge{nf: nf, getErr: tc.getErr, destroyErr: tc.destroyErr})
+
+			c := newTestCaptures(t)
+			c.addCapture(&netflowCapture{Bridge: "br", Path: path})
+			if err := c.StopAll(); !errors.Is(err, tc.want) {
+				t.Errorf("StopAll = %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

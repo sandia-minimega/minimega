@@ -7,6 +7,7 @@ package gonetflow
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -47,6 +48,9 @@ type Netflow struct {
 	statNFBytes   uint64
 	statNFRecords uint64
 }
+
+// ErrNoWriter is returned by RemoveWriter for a writer that is not in use.
+var ErrNoWriter = errors.New("does not exist")
 
 // closeLimit is how long a removed writer can write the rest of its queue. A
 // write to a FIFO or a socket that nobody reads has no end without it. Tests
@@ -289,7 +293,7 @@ func (nf *Netflow) RemoveWriter(path string) error {
 	nf.mu.Unlock()
 
 	if !ok {
-		return fmt.Errorf("netflow writer %v does not exist", path)
+		return fmt.Errorf("netflow writer %v %w", path, ErrNoWriter)
 	}
 
 	if _, ok := w.out.(*os.File); !ok {

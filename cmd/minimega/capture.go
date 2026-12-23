@@ -214,6 +214,8 @@ func (c *netflowCapture) Row(id int) []string {
 	return row
 }
 
+// Stop stops the capture. As for a pcap capture, a missing bridge, netflow
+// object or writer means that the capture already ended.
 func (c *netflowCapture) Stop() error {
 	br, ok := lookupBridge(c.Bridge)
 	if !ok {
@@ -222,15 +224,24 @@ func (c *netflowCapture) Stop() error {
 
 	// get the netflow object associated with this bridge
 	nf, err := br.GetNetflow()
-	if err != nil {
+	if errors.Is(err, bridge.ErrNoNetflow) {
+		log.Debug("netflow capture %v on %v already ended", c.Path, c.Bridge)
+		return nil
+	} else if err != nil {
 		return err
 	}
 
 	err = nf.RemoveWriter(c.Path)
+	if errors.Is(err, gonetflow.ErrNoWriter) {
+		log.Debug("netflow capture %v on %v already ended", c.Path, c.Bridge)
+		err = nil
+	}
 
 	// we were the last writer -- clean up the netflow object
 	if !nf.HasWriter() {
-		err = errors.Join(err, br.DestroyNetflow())
+		if err2 := br.DestroyNetflow(); !errors.Is(err2, bridge.ErrNoNetflow) {
+			err = errors.Join(err, err2)
+		}
 	}
 
 	return err
