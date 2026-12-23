@@ -215,6 +215,9 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
+	// add the name now, so that "clear tap" finds the tap while dhclient runs
+	ns.addName(ns.Taps, tap)
+
 	// The bridge lists the tap in HostTaps now, so do not wait for dhclient
 	done()
 
@@ -248,11 +251,10 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 			// Welp, we're boned
 			log.Error("zombie host tap -- %v %v", tap, cerr)
 		}
+		ns.delName(ns.Taps, tap)
 		writeState("taps", hostTapInfo)
 		return err
 	}
-
-	ns.addName(ns.Taps, tap)
 
 	resp.Response = tap
 

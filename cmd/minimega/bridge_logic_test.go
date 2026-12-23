@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/vishvananda/netlink"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
 
@@ -329,4 +331,75 @@ func TestStateFilesFollow(t *testing.T) {
 			check(t, vlansAndTaps, "lan1")
 		})
 	}
+}
+
+// Bug: the namespace got the name of a tap only after dhclient ended, so "clear
+// namespace" before that left the tap for ever.
+func TestTapDHCP(t *testing.T) {
+	const create = "tap create lan1 bridge lo dhcp nett0"
+
+	for _, tc := range []struct {
+		name string
+		// while runs while dhclient waits
+		while func(t *testing.T, ns *Namespace)
+		want  map[string]bool
+	}{
+		{"list", func(t *testing.T, ns *Namespace) {
+			if diff := cmp.Diff([][]string{{"lo", "nett0", "lan1 (101)"}}, runCmdOK(t, ns, "tap")[0].Tabular); diff != "" {
+				t.Errorf("host taps while dhclient runs (-want +got):\n%s", diff)
+			}
+		}, map[string]bool{"nett0": true}},
+		{"clear", func(t *testing.T, ns *Namespace) {
+			runCmdOK(t, ns, "clear tap")
+			if _, err := bridges.FindTap("nett0"); err == nil {
+				t.Error("clear tap left the tap")
+			}
+		}, map[string]bool{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ns := netTBridge(t, 0)
+			netTLink(t, "nett0")
+
+			dir := t.TempDir()
+			started, end := filepath.Join(dir, "started"), filepath.Join(dir, "end")
+			nsTTool(t, "dhclient", "echo $1 > "+started+"; while [ ! -e "+end+" ]; do sleep 0.01; done")
+
+			got := make(chan string, 1)
+			go func() {
+				resp := runCmd(t, ns, create)[0]
+				got <- resp.Response + "|" + resp.Error
+			}()
+			finish := sync.OnceValue(func() string {
+				cliTWrite(t, dir, "end", "")
+				return <-got
+			})
+			t.Cleanup(func() { finish() })
+			polltest.Until(t, "dhclient to run", func() bool {
+				b, _ := os.ReadFile(started)
+				return string(b) == "nett0\n"
+			})
+
+			tc.while(t, ns)
+
+			if res := finish(); res != "nett0|" {
+				t.Errorf("%q = %q, want the name nett0 and no error", create, res)
+			}
+			if diff := cmp.Diff(tc.want, ns.Taps); diff != "" {
+				t.Errorf("host taps of the namespace (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("dhclient fails", func(t *testing.T) {
+		_, ns := netTBridge(t, 0)
+		netTLink(t, "nett0")
+		nsTTool(t, "dhclient", "echo no lease; exit 2")
+
+		if got := runCmdErr(t, ns, create); got != "dhcp error exit status 2: `no lease\n`" {
+			t.Errorf("error %q, want the output of dhclient", got)
+		}
+		if _, err := bridges.FindTap("nett0"); err == nil || len(ns.Taps) != 0 {
+			t.Errorf("host taps of the namespace %v, and the tap has the error %v, want none", ns.Taps, err)
+		}
+	})
 }
