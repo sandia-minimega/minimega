@@ -41,7 +41,7 @@ func recoverState() error {
 
 		for _, vm := range vms {
 			if err := recoverVM(ns, vm); err != nil {
-				return err
+				log.Error("skipping recovery of vm %s (PID: %d) in namespace %s: %v", vm.VMID, vm.PID, namespace, err)
 			}
 		}
 	}
@@ -55,11 +55,12 @@ func recoverState() error {
 	return nil
 }
 
-// recoverVM adds a VM of a previous minimega to ns.
+// recoverVM adds a VM of a previous minimega to ns. On an error, ns does not have
+// the VM, and its folder stays.
 func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	body, err := os.ReadFile(filepath.Join(*f_base, vm.VMID, "name"))
 	if err != nil {
-		return fmt.Errorf("unable to read name file for vm %s: %w", vm.VMID, err)
+		return fmt.Errorf("unable to read name file: %w", err)
 	}
 
 	name := strings.TrimSpace(string(body))
@@ -68,13 +69,13 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	f, err := os.Open(filepath.Join(*f_base, vm.VMID, "config"))
 	if err != nil {
-		return fmt.Errorf("unable to open config file for vm %s: %w", vm.VMID, err)
+		return fmt.Errorf("unable to open config file: %w", err)
 	}
 	defer f.Close()
 
 	cfg := NewVMConfig()
 	if err := cfg.ReadConfig(f, ns.Name); err != nil {
-		return fmt.Errorf("unable to read config for vm %s: %w", vm.VMID, err)
+		return fmt.Errorf("unable to read config: %w", err)
 	}
 
 	// Android recovery is intentionally unsupported for now. Android VMs do not
@@ -90,10 +91,15 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		return nil
 	}
 
+	state, err := VMStateFromString(vm.State)
+	if err != nil {
+		return fmt.Errorf("unable to parse state: %w", err)
+	}
+
 	if len(cfg.Networks) > 0 {
 		body, err = os.ReadFile(filepath.Join(*f_base, vm.VMID, "taps"))
 		if err != nil {
-			return fmt.Errorf("unable to read taps file for vm %s: %w", vm.VMID, err)
+			return fmt.Errorf("unable to read taps file: %w", err)
 		}
 
 		taps := strings.Split(string(body), "\n")
@@ -101,7 +107,7 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		// length of taps might be greater than length of network configs if
 		// there's an empty line at the end of the file
 		if len(taps) < len(cfg.Networks) {
-			return fmt.Errorf("mismatch between tap and interface count for vm %s", vm.VMID)
+			return errors.New("mismatch between tap and interface count")
 		}
 
 		for i, c := range cfg.Networks {
@@ -121,7 +127,7 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	if len(cfg.Bonds) > 0 {
 		body, err = os.ReadFile(filepath.Join(*f_base, vm.VMID, "bonds"))
 		if err != nil {
-			return fmt.Errorf("unable to read bonds file for vm %s: %w", vm.VMID, err)
+			return fmt.Errorf("unable to read bonds file: %w", err)
 		}
 
 		bonds := strings.Split(string(body), "\n")
@@ -129,7 +135,7 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		// length of bond names might be greater than length of network
 		// bonds if there's an empty line at the end of the file
 		if !nameBonds(cfg.Bonds, bonds) {
-			return fmt.Errorf("mismatch between bond name and bond count for vm %s", vm.VMID)
+			return errors.New("mismatch between bond name and bond count")
 		}
 
 		for _, b := range cfg.Bonds {
@@ -151,21 +157,16 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	kvm, err := NewKVM(name, ns.Name, cfg)
 	if err != nil {
-		return fmt.Errorf("unable to create new vm %s: %w", vm.VMID, err)
+		return fmt.Errorf("unable to create new vm: %w", err)
 	}
 
 	// unlock the VM and reset VM ID and PID
 	if err := kvm.Recover(vm.VMID, vm.PID); err != nil {
-		return fmt.Errorf("unable to recover vm %s: %w", vm.VMID, err)
+		return err
 	}
 
 	if err := saveRecoveredBonds(kvm); err != nil {
 		log.Warn("unable to save the bonds of vm %s: %v", vm.VMID, err)
-	}
-
-	state, err := VMStateFromString(vm.State)
-	if err != nil {
-		return fmt.Errorf("unable to parse state for vm %s: %w", vm.VMID, err)
 	}
 
 	kvm.State = state
@@ -179,13 +180,13 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	proc, err := os.FindProcess(vm.PID)
 	if err != nil {
-		return fmt.Errorf("unable to find QEMU process for vm %s: %w", vm.VMID, err)
+		return fmt.Errorf("unable to find QEMU process: %w", err)
 	}
 
 	log.Info("connecting to QEMU QMP for vm %s (ID: %s)", name, vm.VMID)
 
 	if err := kvm.connectQMP(); err != nil {
-		return fmt.Errorf("unable to connect QMP for vm %s: %w", vm.VMID, err)
+		return fmt.Errorf("unable to connect QMP: %w", err)
 	}
 
 	go kvm.qmpLogger()
@@ -195,7 +196,7 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 	}
 
 	if err := kvm.connectVNC(); err != nil {
-		return fmt.Errorf("unable to connect VNC for vm %s: %w", vm.VMID, err)
+		return fmt.Errorf("unable to connect VNC: %w", err)
 	}
 
 	addRecoveredVM(ns, kvm)

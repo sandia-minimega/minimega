@@ -182,14 +182,6 @@ func recoverTBonds(t *testing.T, specs, names string) (*KvmVM, error) {
 	return vm, err
 }
 
-// A recovery with fewer names than saved bonds gave a bond the name of another.
-func TestRecoverBondMismatch(t *testing.T) {
-	_, err := recoverTBonds(t, "0,0,active-backup 0,1,active-backup", "b0")
-	if want := "mismatch between bond name and bond count for vm 7"; err == nil || err.Error() != want {
-		t.Errorf("recover = %v, want %q", err, want)
-	}
-}
-
 // After a recovery that skipped a bond, the next write of the configuration
 // left out the bond, but the bonds file kept its name. The recovery after that
 // gave the name to the next bond.

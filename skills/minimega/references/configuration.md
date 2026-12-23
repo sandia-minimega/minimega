@@ -44,6 +44,8 @@ startup, although the usage line shows `[file]...`. Run one after startup with
   path becomes `<base>/files`. A `MM_FILEPATH` value counts as `-filepath`.
 - `-recover=true` runs recovery with or without `-force`. A `-h` text that
   says "only if -force is not set" is wrong.
+- `-recover` skips a VM that it cannot recover, and logs an error. The folder of
+  the VM stays in the base directory, and its QEMU can still run.
 - `-degree 0` stops this node from soliciting peers. It still joins when other
   nodes solicit.
 - `minimega -cli` prints the runtime commands as JSON. `minimega -completion

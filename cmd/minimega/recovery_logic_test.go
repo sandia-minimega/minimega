@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // recTNamespace gives a namespace with its own registry and VM IDs.
@@ -167,4 +169,56 @@ func TestRecoverVMThatExits(t *testing.T) {
 	vm := recTKVM(t, ns, 7)
 	polltest.Until(t, "state QUIT", func() bool { return vm.GetState() == VM_QUIT })
 	recTShimClosed(t, vm)
+}
+
+// Bug: one VM that recovery could not recover ended minimega.
+func TestRecoverSkipsBadVM(t *testing.T) {
+	const (
+		skipped = "skipping recovery of vm 2 (PID: 0) in namespace rec-test: "
+		nets    = "vm config qemu no-such-qemu\nvm config networks br,100 br,100\n"
+	)
+
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"no name", map[string]string{"config": ""}, skipped + "unable to read name file"},
+		{"no config", map[string]string{"name": "bad"}, skipped + "unable to open config file"},
+		{"bond on two bridges", map[string]string{"name": "bad", "config": "vm config qemu no-such-qemu\nvm config networks a,100 b,100\nvm config bonds 0,1,active-backup\n"},
+			skipped + "unable to read config: "},
+		{"no taps", map[string]string{"name": "bad", "config": nets}, skipped + "unable to read taps file"},
+		{"short taps", map[string]string{"name": "bad", "config": nets, "taps": "t0"}, skipped + "mismatch between tap and interface count"},
+		{"no bridge", map[string]string{"name": "bad", "config": nets, "taps": "t0\nt1"}, skipped + "unable to get bridge br"},
+		{"no bonds", map[string]string{"name": "bad", "config": "vm config bonds 0,1,active-backup\n"}, skipped + "unable to read bonds file"},
+		{"short bonds", map[string]string{"name": "bad", "config": "vm config bonds 0,0,active-backup 0,1,active-backup\n", "bonds": "b0"},
+			skipped + "mismatch between bond name and bond count"},
+		{"bare metal with no kernel", map[string]string{"name": "bad", "config": "vm config baremetal true\n"}, skipped + "unable to create new vm: "},
+		{"state", map[string]string{"name": "bad", "config": "", "state": "ODD"}, skipped + "unable to parse state: "},
+		{"android", map[string]string{"name": "bad", "config": "vm config android-avd x\n"}, "skipping recovery of Android VM bad (ID: 2, PID: 0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			ring := vmcTLog(t, log.WARN)
+
+			good := map[string]string{"name": "good", "config": "", "state": "QUIT"}
+			recTVM(t, ns, 1, good)
+			recTVM(t, ns, 2, tc.files)
+			recTVM(t, ns, 3, good)
+
+			if err := recoverState(); err != nil {
+				t.Fatalf("recoverState() = %v", err)
+			}
+
+			if got := vmcTIDs(ns); !slices.Equal(got, []int{1, 3}) {
+				t.Errorf("VMs = %v, want 1 and 3", got)
+			}
+			if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, tc.want) {
+				t.Errorf("log = %q, want %q", got, tc.want)
+			}
+			if _, err := os.Stat(filepath.Join(*f_base, "2")); err != nil {
+				t.Errorf("folder of the skipped VM: %v", err)
+			}
+		})
+	}
 }
