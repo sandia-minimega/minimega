@@ -253,7 +253,7 @@ func iomWait(file, updatee string, w *iomeshage.Waiter) error {
 outer:
 	for {
 		for _, f := range iomStatus() {
-			if strings.Contains(f.Filename, file) {
+			if strings.Contains(f.Filename, file) || w.Matches(f.Filename) {
 				log.Debug("iomHelper waiting on %v: %v/%v", f.Filename, len(f.Parts), f.NumParts)
 
 				if updatee != "" && time.Since(lastStatus) >= period {

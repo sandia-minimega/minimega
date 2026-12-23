@@ -245,7 +245,7 @@ func TestWaiterExactName(t *testing.T) {
 	}
 
 	ws := map[string]*Waiter{}
-	for _, file := range []string{"vm.qcow2", "images/vm", "mages", "images/vm.qcow", "images/./vm.qcow2", "images"} {
+	for _, file := range []string{"vm.qcow2", "images/vm", "mages", "images/vm.qcow", "images/./vm.qcow2", "images", "images/vm[1].qcow2"} {
 		ws[file] = iom.AddWaiter(file)
 	}
 
@@ -262,6 +262,80 @@ func TestWaiterExactName(t *testing.T) {
 	}
 	if err := ws["images"].Err(); err == nil || err.Error() != "vm\nbak" { // sorted by file name
 		t.Errorf("directory: got %v", err)
+	}
+
+	// as a glob, this name does not match itself
+	fail(iom, t, "images/vm[1].qcow2", errors.New("bracket"))
+	if err := ws["images/vm[1].qcow2"].Err(); err == nil || err.Error() != "bracket" {
+		t.Errorf("name with brackets: got %v", err)
+	}
+}
+
+// Bug: a waiter of a glob got no error of the files that match the glob.
+func TestWaiterGlob(t *testing.T) {
+	iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for glob, want := range map[string]bool{
+		"images/*.qcow2":    true,
+		"images/v?.qcow2":   true,
+		"images/[v]m.*":     true,
+		"im*":               true, // a directory
+		"*":                 true,
+		"?":                 false,
+		"*.qcow2":           false,
+		"images/*.img":      false,
+		"other/*":           false,
+		"images/vm.qcow2/*": false,
+		"[":                 false, // not a valid pattern
+	} {
+		w := iom.AddWaiter(glob)
+		fail(iom, t, "images/vm.qcow2", errors.New("vm"))
+		if got := w.Err() != nil; got != want {
+			t.Errorf("waiter of %q has an error: %v, want %v", glob, got, want)
+		}
+		w.Release()
+	}
+}
+
+// Bug: a waiter of a local file whose name is also a glob got the error of
+// another file, but Get starts no transfer for a local file.
+func TestWaiterLocalFile(t *testing.T) {
+	for _, tt := range []struct {
+		name, head, file string
+		want             bool // the waiter waits for images/vm1.qcow2
+	}{
+		{"local file", "", "images/vm[1].qcow2", false},
+		{"local directory", "", "image[s]", true},
+		{"no local file", "", "images/v[m]1.qcow2", true},
+		{"file of the head node", "head", "images/vm[1].qcow2", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			iom, err := New(t.TempDir(), &meshage.Node{}, tt.head, tt.head != "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{"images", "image[s]"} {
+				if err := os.Mkdir(filepath.Join(iom.base, dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(iom.base, "images/vm[1].qcow2"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			w := iom.AddWaiter(tt.file)
+			defer w.Release()
+			fail(iom, t, "images/vm1.qcow2", errors.New("vm"))
+			if got := w.Matches("images/vm1.qcow2"); got != tt.want {
+				t.Errorf("waiter of %q matches: %v, want %v", tt.file, got, tt.want)
+			}
+			if got := w.Err() != nil; got != tt.want {
+				t.Errorf("waiter of %q has an error: %v, want %v", tt.file, got, tt.want)
+			}
+		})
 	}
 }
 
