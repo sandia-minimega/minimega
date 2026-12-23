@@ -234,24 +234,8 @@ func recoverHostTaps() error {
 				continue
 			}
 
-			r, err := parseHostTap(scanner.Text())
-			if err != nil {
+			if err := recoverHostTap(scanner.Text()); err != nil {
 				return err
-			}
-
-			br, err := bridges.Get(r.bridge)
-			if err != nil {
-				return fmt.Errorf("unable to get bridge %s for host tap %s: %w", r.bridge, r.tap, err)
-			}
-
-			vlan, err := vlans.GetVLAN("", r.alias)
-			if err != nil {
-				return fmt.Errorf("unable to get VLAN ID for alias %s on host tap %s: %w", r.alias, r.tap, err)
-			}
-
-			br.RecoverTap(r.tap, "", vlan, true)
-			if r.namespace != "" {
-				br.SetTapOwner(r.tap, r.namespace, "")
 			}
 		}
 
@@ -260,6 +244,31 @@ func recoverHostTaps() error {
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("unable to open taps file: %w", err)
+	}
+
+	return nil
+}
+
+// recoverHostTap adds the host tap of one row of the taps file to its bridge.
+func recoverHostTap(line string) error {
+	r, err := parseHostTap(line)
+	if err != nil {
+		return err
+	}
+
+	br, err := bridges.Get(r.bridge)
+	if err != nil {
+		return fmt.Errorf("unable to get bridge %s for host tap %s: %w", r.bridge, r.tap, err)
+	}
+
+	vlan, err := vlans.GetVLAN("", r.alias)
+	if err != nil {
+		return fmt.Errorf("unable to get VLAN ID for alias %s on host tap %s: %w", r.alias, r.tap, err)
+	}
+
+	br.RecoverTap(r.tap, "", vlan, true)
+	if r.namespace != "" {
+		br.SetTapOwner(r.tap, r.namespace, "")
 	}
 
 	return nil

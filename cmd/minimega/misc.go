@@ -419,25 +419,8 @@ func recoverVLANs() error {
 				continue
 			}
 
-			// an alias can have spaces, so the ID is the text after the last one
-			row := strings.Trim(scanner.Text(), " \t")
-
-			i := strings.LastIndexAny(row, " \t")
-			if i < 0 {
-				return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(strings.Fields(row)))
-			}
-
-			alias, id := strings.TrimRight(row[:i], " \t"), row[i+1:]
-			vlan, err := strconv.Atoi(id)
-			if err != nil {
-				return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", id, alias, err)
-			}
-
-			if err := vlans.AddAlias("", alias, vlan); errors.Is(err, vlans.ErrInvalidVLAN) {
-				// an older version accepted such a VLAN
-				log.Error("skipping VLAN alias %s (ID %d) from vlans file: %v", alias, vlan, err)
-			} else if err != nil {
-				return fmt.Errorf("unable to add VLAN alias %s (ID %d): %w", alias, vlan, err)
+			if err := recoverVLAN(scanner.Text()); err != nil {
+				return err
 			}
 		}
 
@@ -446,6 +429,32 @@ func recoverVLANs() error {
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("unable to open vlans file: %w", err)
+	}
+
+	return nil
+}
+
+// recoverVLAN adds the alias of one row of the vlans file.
+func recoverVLAN(row string) error {
+	// an alias can have spaces, so the ID is the text after the last one
+	row = strings.Trim(row, " \t")
+
+	i := strings.LastIndexAny(row, " \t")
+	if i < 0 {
+		return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(strings.Fields(row)))
+	}
+
+	alias, id := strings.TrimRight(row[:i], " \t"), row[i+1:]
+	vlan, err := strconv.Atoi(id)
+	if err != nil {
+		return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", id, alias, err)
+	}
+
+	if err := vlans.AddAlias("", alias, vlan); errors.Is(err, vlans.ErrInvalidVLAN) {
+		// an older version accepted such a VLAN
+		log.Error("skipping VLAN alias %s (ID %d) from vlans file: %v", alias, vlan, err)
+	} else if err != nil {
+		return fmt.Errorf("unable to add VLAN alias %s (ID %d): %w", alias, vlan, err)
 	}
 
 	return nil
