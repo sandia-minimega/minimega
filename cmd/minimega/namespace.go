@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -130,6 +131,9 @@ var (
 	namespaces    = map[string]*Namespace{}
 	namespaceLock sync.Mutex
 )
+
+// createLaunchFile is a variable so that tests can replace it.
+var createLaunchFile = func(name string) (io.WriteCloser, error) { return os.Create(name) }
 
 func NewNamespace(name string) *Namespace {
 	log.Info("creating new namespace -- `%v`", name)
@@ -935,7 +939,7 @@ func (n *Namespace) Save(dir string) error {
 		return err
 	}
 
-	f, err := os.Create(filepath.Join(dir, "launch.mm"))
+	f, err := createLaunchFile(filepath.Join(dir, "launch.mm"))
 	if err != nil {
 		return err
 	}
