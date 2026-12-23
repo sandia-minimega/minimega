@@ -234,6 +234,11 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 func (c NetConfig) String() string {
 	parts := []string{}
 
+	if c.VLAN == DisconnectedVLAN {
+		// a container that does not run keeps the alias of its old VLAN
+		c.Bridge, c.Alias = "", ""
+	}
+
 	if c.Bridge != "" && c.Bridge != DefaultBridge {
 		parts = append(parts, c.Bridge)
 	}
