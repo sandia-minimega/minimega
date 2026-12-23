@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,9 +17,14 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
+	"pgregory.net/rapid"
 )
 
 // nsTRegistry gives the test its own namespaces, folders, and mesh with no
@@ -27,11 +33,12 @@ func nsTRegistry(t *testing.T) {
 	t.Helper()
 	setTestHostname()
 
-	base, iomBase, node := *f_base, *f_iomBase, meshageNode
+	base, iomBase, node, table := *f_base, *f_iomBase, meshageNode, vlans.Default
 	*f_base = t.TempDir()
 	*f_iomBase = filepath.Join(*f_base, "files")
 	meshageNode = &meshage.Node{}
-	t.Cleanup(func() { *f_base, *f_iomBase, meshageNode = base, iomBase, node })
+	vlans.Default = vlans.NewVLANs()
+	t.Cleanup(func() { *f_base, *f_iomBase, meshageNode, vlans.Default = base, iomBase, node, table })
 
 	nsTTool(t, "ovs-vsctl", "exit 1")
 	nsTTool(t, "kvm", "exit 1")
@@ -489,7 +496,627 @@ func TestRescheduleKeepsQueue(t *testing.T) {
 	}
 }
 
+// nsTLog returns the log text from the given level up until the test ends.
+func nsTLog(t *testing.T, level log.Level) *syncBuffer {
+	t.Helper()
+
+	buf := &syncBuffer{}
+	name := "nsTLog:" + t.Name()
+	log.AddLogger(name, buf, level, false)
+	t.Cleanup(func() { log.DelLogger(name) })
+	return buf
+}
+
+// nsTActive returns the namespaces that "namespace" shows as active.
+func nsTActive(t *testing.T) []string {
+	t.Helper()
+
+	var res []string
+	for _, row := range runCmdOK(t, nil, "namespace")[0].Tabular {
+		if row[2] == "true" {
+			res = append(res, row[0])
+		}
+	}
+	return res
+}
+
+func TestNamespaceCommand(t *testing.T) {
+	nsTRegistry(t)
+	t.Cleanup(func() { vlans.Delete("foo", "") })
+	if err := vlans.SetRange("foo", 200, 300); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(active string, names ...string) {
+		t.Helper()
+		if diff := cmp.Diff([]string{active}, nsTActive(t)); diff != "" {
+			t.Errorf("active namespaces (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(names, ListNamespaces()); diff != "" {
+			t.Errorf("namespaces (-want +got):\n%s", diff)
+		}
+	}
+	check(DefaultNamespace, DefaultNamespace)
+
+	runCmdOK(t, nil, "namespace foo")
+	check("foo", "foo", DefaultNamespace)
+
+	// the active namespace again
+	runCmdOK(t, nil, "namespace foo")
+	check("foo", "foo", DefaultNamespace)
+
+	runCmdOK(t, nil, "namespace bar ns load netcommit")
+	check("foo", "bar", "foo", DefaultNamespace)
+	if got := runCmdOK(t, nil, "namespace bar ns load")[0].Response; got != "netcommit" {
+		t.Errorf("load of bar = %q, want netcommit", got)
+	}
+	if got := runCmdOK(t, nil, "ns load")[0].Response; got != "cpucommit" {
+		t.Errorf("load of foo = %q, want cpucommit", got)
+	}
+
+	if got := runCmdErr(t, nil, "namespace a/b"); got != validNameErr.Error() {
+		t.Errorf("error = %q, want %q", got, validNameErr)
+	}
+	if err := SetNamespace(""); err == nil {
+		t.Error("SetNamespace of an empty name succeeded")
+	}
+	check("foo", "bar", "foo", DefaultNamespace)
+
+	for _, row := range runCmdOK(t, nil, "namespace")[0].Tabular {
+		if row[0] == "foo" && row[1] != "200-300" {
+			t.Errorf("VLANs of foo = %q, want 200-300", row[1])
+		}
+	}
+}
+
+func TestClearNamespace(t *testing.T) {
+	// setup makes foo active, with a VLAN, and bar
+	setup := func(t *testing.T) *Namespace {
+		nsTRegistry(t)
+		GetOrCreateNamespace("bar")
+		runCmdOK(t, nil, "namespace foo")
+		if err := vlans.AddAlias("foo", "lan", 150); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { vlans.Delete("foo", "") })
+		return GetNamespace()
+	}
+	hasVLAN := func() bool {
+		_, err := vlans.GetVLAN("foo", "lan")
+		return err == nil
+	}
+
+	for _, tc := range []struct {
+		name, cmd string
+		want      []string
+		vlan      bool
+	}{
+		{"no name", "clear namespace", []string{"bar", "foo", DefaultNamespace}, true},
+		{"active", "clear namespace foo", []string{"bar", DefaultNamespace}, false},
+		{"all", "clear namespace all", []string{DefaultNamespace}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			runCmdOK(t, nil, tc.cmd)
+
+			if diff := cmp.Diff([]string{DefaultNamespace}, nsTActive(t)); diff != "" {
+				t.Errorf("active namespaces (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, ListNamespaces()); diff != "" {
+				t.Errorf("namespaces (-want +got):\n%s", diff)
+			}
+			if got := hasVLAN(); got != tc.vlan {
+				t.Errorf("foo has its VLAN = %v, want %v", got, tc.vlan)
+			}
+		})
+	}
+
+	t.Run("scheduler runs", func(t *testing.T) {
+		ns := setup(t)
+		ns.scheduleStats = []*scheduleStat{{state: SchedulerRunning}}
+
+		if got, want := runCmdErr(t, nil, "clear namespace foo"), "scheduler still running for namespace"; got != want {
+			t.Errorf("error = %q, want %q", got, want)
+		}
+		if GetNamespace() != ns || !hasVLAN() {
+			t.Error("foo changed after an error")
+		}
+	})
+
+	t.Run("mirror with no tap", func(t *testing.T) {
+		setup(t).Mirrors["gone"] = true
+		logs := nsTLog(t, log.ERROR)
+
+		runCmdOK(t, nil, "clear namespace foo")
+		if got := logs.String(); !strings.Contains(got, "unable to delete mirrors: gone: ") {
+			t.Errorf("errors in the log: %q, want the error of the mirror", got)
+		}
+	})
+}
+
+func TestDestroyUnknownNamespace(t *testing.T) {
+	nsTRegistry(t)
+
+	if err := DestroyNamespace("x"); err == nil || err.Error() != "unknown namespace: x" {
+		t.Errorf("error = %v, want unknown namespace: x", err)
+	}
+}
+
+func TestQueueUUID(t *testing.T) {
+	ns := nsTNew(t, "uuid")
+	vm := nsTVM(1, ns.Name, "launched")
+	ns.VMs.m[1] = vm
+
+	queued := NewVMConfig()
+	queued.UUID = generateUUID()
+	if _, err := ns.Queue("queued", KVM, queued); err != nil {
+		t.Fatal(err)
+	}
+	launched := NewVMConfig()
+	launched.UUID = vm.UUID
+
+	for _, tc := range []struct {
+		name, arg string
+		config    VMConfig
+		want      string
+	}{
+		{"two names", "a[1-2]", queued, "cannot launch multiple VMs with a pre-configured UUID"},
+		{"launched VM", "a", launched, fmt.Sprintf("vm already exists with UUID `%s`", launched.UUID)},
+		{"queued VM", "a", queued, fmt.Sprintf("vm already queued with UUID `%s`", queued.UUID)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ns.Queue(tc.arg, KVM, tc.config); err == nil || err.Error() != tc.want {
+				t.Errorf("error = %v, want %v", err, tc.want)
+			}
+			if got := ns.queued(); len(got) != 1 || !slices.Equal(got[0].Names, []string{"queued"}) {
+				t.Errorf("queue has %d entries after an error, want only queued", len(got))
+			}
+		})
+	}
+}
+
+// No VM is lost or doubled, and each moved VM is on its new host.
+func TestRescheduleRules(t *testing.T) {
+	hosts := []string{"h0", "h1", "h2"}
+
+	rapid.Check(t, func(t *rapid.T) {
+		ns := &Namespace{Hosts: map[string]bool{"h0": true, "h1": true, "h2": true}, assignment: map[string][]*QueuedVMs{}}
+		want := map[string]string{}
+		var all []string
+		for _, host := range hosts {
+			for range rapid.IntRange(0, 3).Draw(t, "entries") {
+				q := &QueuedVMs{}
+				for range rapid.IntRange(1, 3).Draw(t, "names") {
+					name := fmt.Sprintf("v%d", len(all))
+					q.Names = append(q.Names, name)
+					all = append(all, name)
+					want[name] = host
+				}
+				ns.assignment[host] = append(ns.assignment[host], q)
+			}
+		}
+		if len(all) == 0 {
+			t.Skip("no VMs")
+		}
+
+		for range rapid.IntRange(1, 4).Draw(t, "moves") {
+			mv := rapid.SliceOfNDistinct(rapid.SampledFrom(all), 1, len(all), rapid.ID[string]).Draw(t, "vms")
+			dst := rapid.SampledFrom(hosts).Draw(t, "dst")
+			if err := ns.Reschedule(strings.Join(mv, ","), dst); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range mv {
+				want[name] = dst
+			}
+
+			got := map[string]string{}
+			for host, qs := range ns.assignment {
+				for _, q := range qs {
+					for _, name := range q.Names {
+						if got[name] != "" {
+							t.Fatalf("%v is on %v and %v", name, got[name], host)
+						}
+						got[name] = host
+					}
+				}
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Fatalf("assignment (-want +got):\n%s", diff)
+			}
+		}
+	})
+}
+
+func TestScheduleFails(t *testing.T) {
+	ns := nsTNew(t, "android")
+	q := nsTQueue(ns, "")
+	q.VMType = ANDROID
+	for i := range MaxAndroidVMsPerHost + 1 {
+		q.Names = append(q.Names, fmt.Sprintf("a%d", i))
+	}
+
+	if got, want := runCmdErr(t, ns, "ns schedule"), fmt.Sprintf("cannot schedule %d Android VMs", len(q.Names)); !strings.HasPrefix(got, want) {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if got := ns.queued(); len(got) != 1 || got[0] != q {
+		t.Errorf("queue has %d entries, want the entry that failed", len(got))
+	}
+	if got := runCmdOK(t, ns, "ns schedule status")[0].Tabular; len(got) != 0 {
+		t.Errorf("status = %v, want no row", got)
+	}
+}
+
+func TestScheduleNames(t *testing.T) {
+	ns := nsTNew(t, "names")
+	ns.vmConfig.QemuPath = "/no/such/qemu"
+
+	// the VMs stay in the namespace, in the error state
+	runCmd(t, ns, "vm launch kvm 2")
+
+	var got []string
+	for _, vm := range ns.VMs.m {
+		got = append(got, vm.GetName())
+	}
+	slices.Sort(got)
+	if diff := cmp.Diff([]string{"vm-0", "vm-1"}, got); diff != "" {
+		t.Errorf("VMs (-want +got):\n%s", diff)
+	}
+	if rows := runCmdOK(t, ns, "ns schedule status")[0].Tabular; len(rows) != 1 || rows[0][2] != SchedulerCompleted || rows[0][5] != "2" {
+		t.Errorf("status = %v, want 1 completed row with a total of 2", rows)
+	}
+	if got := runCmdOK(t, ns, "ns queue")[0].Response; got != "" {
+		t.Errorf("queue = %q, want an empty queue", got)
+	}
+}
+
+// A VM that is colocated with a launched VM goes to its host, and the queue
+// does not change.
+func TestScheduleColocateLaunched(t *testing.T) {
+	ns := nsTNew(t, "colocated")
+	ns.VMs.m[1] = nsTVM(1, ns.Name, "ct")
+	nsTQueue(ns, "ct", "a")
+
+	runCmdOK(t, ns, "ns schedule dry-run")
+
+	if got := ns.assignment[hostname]; len(got) != 1 || got[0].Schedule != hostname {
+		t.Errorf("assignment = %v, want a with the schedule %v", ns.assignment, hostname)
+	}
+	if got := ns.queued()[0].Schedule; got != "" {
+		t.Errorf("schedule of the queued VM = %q, want none", got)
+	}
+}
+
+func TestHostStats(t *testing.T) {
+	ns := nsTNew(t, "stats")
+	ct := nsTVM(1, ns.Name, "ct")
+	ct.VCPUs, ct.Memory = 2, 100
+	ns.VMs.m[1] = ct
+	ns.VMs.m[2] = &AndroidVM{BaseVM: &BaseVM{ID: 2, Name: "phone", Type: ANDROID, State: VM_RUNNING, BaseConfig: nsTBase()}}
+	ns.VMs.m[2].(*AndroidVM).VCPUs, ns.VMs.m[2].(*AndroidVM).Memory = 1, 50
+	ns.Hosts["h["] = true
+
+	for _, tc := range []struct {
+		coschedule int64
+		limit      int
+	}{{-1, -1}, {0, 1}} {
+		ct.Coschedule = tc.coschedule
+
+		got := ns.hostStats()
+		if len(got) != 1 {
+			t.Fatalf("got the stats of %d hosts, want only this host", len(got))
+		}
+
+		type stats struct {
+			Name                   string
+			VMs, AndroidVMs, Limit int
+			CPU, Mem               uint64
+		}
+		h := got[0]
+		if diff := cmp.Diff(stats{hostname, 2, 1, tc.limit, 3, 150}, stats{h.Name, h.VMs, h.AndroidVMs, h.Limit, h.CPUCommit, h.MemCommit}); diff != "" {
+			t.Errorf("coschedule %d: stats (-want +got):\n%s", tc.coschedule, diff)
+		}
+	}
+}
+
+func TestVMConfigSpecs(t *testing.T) {
+	ns := nsTNew(t, "specs")
+
+	runCmdOK(t, ns, "vm config disks /old")
+	if got := runCmdErr(t, ns, "vm config disks /a /a"); got != "disk conflict: /a" {
+		t.Errorf("error = %q, want a disk conflict", got)
+	}
+	if got := ns.vmConfig.Disks; len(got) != 1 || got[0].Path != "/old" {
+		t.Errorf("disks after an error = %v, want /old", got)
+	}
+
+	logs := nsTLog(t, log.WARN)
+	runCmdOK(t, ns, "vm config disks /a,ide /b,ide /c,ide")
+	if got := logs.String(); strings.Contains(got, "too many IDE devices") {
+		t.Errorf("3 IDE disks gave the warning %q", got)
+	}
+	runCmdOK(t, ns, "vm config disks /a,ide /b,ide /c,ide /d,ide")
+	if got := logs.String(); !strings.Contains(got, "too many IDE devices, one for cdrom and 4 for disks") {
+		t.Errorf("warnings = %q, want too many IDE devices", got)
+	}
+	if got := len(ns.vmConfig.Disks); got != 4 {
+		t.Errorf("the configuration has %d disks, want 4", got)
+	}
+
+	const bond = "0,1,balance-tcp,active,no-lacp-fallback,qinq"
+	runCmdOK(t, ns, "vm config bonds "+bond)
+	if got := ns.vmConfig.Bonds; len(got) != 1 || got[0].Raw != bond {
+		t.Errorf("bonds = %v, want %v", got, bond)
+	}
+
+	ns.vmConfig.QemuPath = filepath.Join(t.TempDir(), "qemu")
+	if err := os.WriteFile(ns.vmConfig.QemuPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCmdErr(t, ns, "vm config networks 100"); !strings.Contains(got, "unable to determine valid QEMU nics") {
+		t.Errorf("error = %q, want an error of QEMU", got)
+	}
+	if got := len(ns.vmConfig.Networks); got != 0 {
+		t.Errorf("the configuration has %d networks after an error, want 0", got)
+	}
+}
+
+// nsTBlockHandler is a QMP handler for a VM with a disk in its folder. Each
+// command in fail gets an error.
+func nsTBlockHandler(id int, fail ...string) func(map[string]interface{}) interface{} {
+	return func(cmd map[string]interface{}) interface{} {
+		name, _ := cmd["execute"].(string)
+		switch {
+		case slices.Contains(fail, name):
+			return map[string]interface{}{"error": map[string]interface{}{"class": "GenericError", "desc": "failed"}}
+		case name == "query-block":
+			return ret([]interface{}{map[string]interface{}{
+				"device":   "drive0",
+				"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/%d/disk0", *f_base, id)},
+			}})
+		case name == "query-block-jobs":
+			return ret([]interface{}{})
+		}
+		return ret(map[string]interface{}{})
+	}
+}
+
+func TestSave(t *testing.T) {
+	ns := nsTNew(t, "save")
+	vm, rec := nsTKVM(t, ns, 1, "vm-k", VM_RUNNING, nsTBlockHandler(1))
+	vm.Disks = DiskConfigs{{Path: "/one.qc2"}, {Path: "/two.qc2"}}
+	ns.VMs.m[2] = nsTVM(2, ns.Name, "vm-c")
+	ns.VMs.m[3] = &AndroidVM{
+		BaseVM:        &BaseVM{ID: 3, Name: "vm-a", Namespace: ns.Name, Host: hostname, Type: ANDROID, State: VM_QUIT, BaseConfig: nsTBase()},
+		AndroidConfig: testAndroidConfig().AndroidConfig,
+	}
+	ns.QueueVMs = true
+
+	abs := filepath.Join(t.TempDir(), "abs")
+	for _, tc := range []struct {
+		name, arg, dir, prefix string
+	}{
+		{"relative", "rel", filepath.Join(*f_iomBase, "saved", "rel"), "file:saved/rel/"},
+		{"absolute", abs, abs, abs + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backups, migrates := len(rec.executed("drive-backup")), len(rec.executed("migrate"))
+			runCmdOK(t, ns, "ns save "+tc.arg)
+
+			b, err := os.ReadFile(filepath.Join(tc.dir, "launch.mm"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var launched, disks []string
+			var state string
+			for _, line := range strings.Split(string(b), "\n") {
+				c, err := minicli.Compile(line)
+				if err != nil {
+					t.Errorf("%q does not compile: %v", line, err)
+				}
+				if c == nil {
+					continue
+				}
+				switch {
+				case strings.HasPrefix(line, "vm config state "):
+					state = c.StringArgs["value"]
+				case strings.HasPrefix(line, "vm config disks "):
+					// a later line replaces the disks
+					disks = c.ListArgs["diskspec"]
+				case strings.HasPrefix(line, "vm launch "):
+					launched = append(launched, strings.TrimPrefix(line, "vm launch "))
+				}
+			}
+
+			slices.Sort(launched)
+			if diff := cmp.Diff([]string{`android "vm-a"`, `container "vm-c"`, `kvm "vm-k"`}, launched); diff != "" {
+				t.Errorf("launched VMs (-want +got):\n%s", diff)
+			}
+			if want := tc.prefix + "vm-k.state"; state != want {
+				t.Errorf("state = %q, want %q", state, want)
+			}
+			if diff := cmp.Diff([]string{tc.prefix + "vm-k.hdd", "/two.qc2"}, disks); diff != "" {
+				t.Errorf("disks (-want +got):\n%s", diff)
+			}
+			// the VMs are queued, so a launch with no name must follow
+			if !strings.Contains(string(b), "\nns queueing true\n") || !strings.Contains(string(b), "\nvm launch\nvm start all\n") {
+				t.Errorf("the script does not launch the queued VMs:\n%s", b)
+			}
+
+			if n := len(rec.executed("drive-backup")) - backups; n != 1 {
+				t.Errorf("the save made %d disk copies, want 1", n)
+			}
+			if n := len(rec.executed("migrate")) - migrates; n != 1 {
+				t.Errorf("the save made %d state copies, want 1", n)
+			}
+
+			if got := runCmdErr(t, ns, "ns save "+tc.arg); !strings.Contains(got, "already exists") {
+				t.Errorf("error of the second save = %q, want already exists", got)
+			}
+		})
+	}
+}
+
 // nsTCloseError is a file that reports its write error at the close.
 type nsTCloseError struct{ io.Writer }
 
 func (nsTCloseError) Close() error { return errors.New("close failed") }
+
+func TestSaveErrors(t *testing.T) {
+	ns := nsTNew(t, "saveerr")
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, arg string
+		setup     func(t *testing.T)
+		want      string
+	}{
+		{"parent is a file", file + "/x", func(*testing.T) {}, "not a directory"},
+		{"no launch file", "create", func(t *testing.T) {
+			nsTLaunchFile(t, func(string) (io.WriteCloser, error) { return nil, errors.New("create failed") })
+		}, "create failed"},
+		{"close", "close", func(t *testing.T) {
+			nsTLaunchFile(t, func(string) (io.WriteCloser, error) { return nsTCloseError{io.Discard}, nil })
+		}, "close failed"},
+		{"mesh error", "mesh", func(*testing.T) { ns.Hosts["h["] = true }, "unterminated '['"},
+		{"unknown VM type", "type", func(*testing.T) {
+			vm := nsTVM(1, ns.Name, "x")
+			vm.Type = VMType(99)
+			ns.VMs.m[1] = vm
+		}, "namespace save does not support VM type"},
+		{"disk copy", "disk", func(t *testing.T) {
+			vm, _ := nsTKVM(t, ns, 1, "x", VM_PAUSED, nsTBlockHandler(1, "drive-backup"))
+			vm.Disks = DiskConfigs{{Path: "/one.qc2"}}
+		}, "error in qmp SaveDisk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup(t)
+			t.Cleanup(func() { ns.VMs.m = map[int]VM{}; delete(ns.Hosts, "h[") })
+
+			if got := runCmdErr(t, ns, "ns save "+tc.arg); !strings.Contains(got, tc.want) {
+				t.Errorf("error = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStart(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		state   VMState
+		target  string
+		taskset string // affinity is on when it is not empty
+		fail    []string
+		cont    int
+		want    VMState
+		wantErr string
+	}{
+		{"building", VM_BUILDING, "x", "", nil, 1, VM_RUNNING, ""},
+		{"paused, all", VM_PAUSED, Wildcard, "", nil, 1, VM_RUNNING, ""},
+		{"running", VM_RUNNING, "x", "", nil, 0, VM_RUNNING, "vm is already running"},
+		{"running, all", VM_RUNNING, Wildcard, "", nil, 0, VM_RUNNING, ""},
+		{"quit, all", VM_QUIT, Wildcard, "", nil, 0, VM_QUIT, ""},
+		{"error, all", VM_ERROR, Wildcard, "", nil, 0, VM_ERROR, ""},
+		{"affinity", VM_BUILDING, "x", "exit 0", nil, 1, VM_RUNNING, ""},
+		{"affinity fails", VM_BUILDING, "x", "echo bad mask; exit 1", nil, 0, VM_BUILDING, "bad mask"},
+		{"cont fails", VM_PAUSED, "x", "", []string{"cont"}, 1, VM_ERROR, "unable to start"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "start")
+			vm, rec := nsTKVM(t, ns, 1, "x", tc.state, nsTBlockHandler(1, tc.fail...))
+			vm.Pid = 1001
+			if tc.taskset != "" {
+				nsTTaskset(t, tc.taskset)
+				ns.affinityEnabled = true
+				ns.affinityCPUSets = map[string][]int{"0": {}}
+			}
+
+			err := ns.Start(tc.target)
+			if tc.wantErr != "" {
+				wantErr(t, err, tc.wantErr)
+			} else if err != nil {
+				t.Errorf("Start: %v", err)
+			}
+
+			if got := vm.GetState(); got != tc.want {
+				t.Errorf("state = %v, want %v", got, tc.want)
+			}
+			if got := len(rec.executed("cont")); got != tc.cont {
+				t.Errorf("the VM got %d cont commands, want %d", got, tc.cont)
+			}
+			if tc.taskset != "" && tc.wantErr == "" && !slices.Equal(ns.affinityCPUSets["0"], []int{1001}) {
+				t.Errorf("PIDs of CPU 0 = %v, want [1001]", ns.affinityCPUSets["0"])
+			}
+		})
+	}
+}
+
+// nsTNoConnect is a VM that cannot connect to cc.
+type nsTNoConnect struct{ VM }
+
+func (nsTNoConnect) Connect(*ron.Server) error { return errors.New("no serial port") }
+
+func TestStartConnectError(t *testing.T) {
+	ns := nsTNew(t, "connect")
+	vm, _ := nsTKVM(t, ns, 1, "x", VM_PAUSED, nil)
+	ns.VMs.m[1] = nsTNoConnect{vm}
+	logs := nsTLog(t, log.WARN)
+
+	if err := ns.Start("x"); err != nil {
+		t.Errorf("Start: %v", err)
+	}
+	if got := vm.GetState(); got != VM_RUNNING {
+		t.Errorf("state = %v, want %v", got, VM_RUNNING)
+	}
+	if got := logs.String(); !strings.Contains(got, "unable to connect to cc for vm 1: no serial port") {
+		t.Errorf("warnings = %q, want the error of the connection", got)
+	}
+}
+
+func TestClearCCMount(t *testing.T) {
+	ns := nsTNew(t, "mounts")
+	vm := nsTVM(1, ns.Name, "local")
+	ns.VMs.m[1] = vm
+	dir := t.TempDir()
+
+	for _, tc := range []struct{ name, arg, gone string }{
+		{"UUID", "uuid-a", "uuid-a"},
+		{"name", "name-b", "uuid-b"},
+		{"path of a folder that is not a mount", dir, ""},
+		{"local VM", "local", vm.UUID},
+		{"no match", "nothing", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns.ccMounts = map[string]ccMount{
+				"uuid-a": {Name: "name-a"},
+				"uuid-b": {Name: "name-b"},
+				vm.UUID:  {Name: "local"},
+				"uuid-d": {Name: "name-d", Path: dir},
+			}
+			want := maps.Clone(ns.ccMounts)
+			delete(want, tc.gone)
+			logs := nsTLog(t, log.ERROR)
+
+			err := ns.clearCCMount(tc.arg)
+			if err != nil && tc.arg != dir {
+				t.Errorf("clearCCMount: %v", err)
+			}
+			if tried := err != nil || strings.Contains(logs.String(), "unable to unmount "+dir); tried != (tc.arg == dir) {
+				t.Errorf("unmount of %v tried = %v, want %v", dir, tried, tc.arg == dir)
+			}
+
+			got := maps.Clone(ns.ccMounts)
+			if tc.arg == dir {
+				// the unmount fails, so only the other records matter
+				delete(got, "uuid-d")
+				delete(want, "uuid-d")
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("mounts (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
