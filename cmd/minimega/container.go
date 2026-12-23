@@ -1299,6 +1299,7 @@ func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 	nic := &vm.Networks[pos]
 
 	nic.VLAN = vlan
+	nic.Alias = vlanAlias(vm.Namespace, vlan)
 
 	if bridge != "" {
 		nic.Bridge = bridge
@@ -1327,6 +1328,7 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 
 	nic := &vm.Networks[pos]
 
+	nic.Alias = ""
 	nic.Bridge = ""
 	nic.VLAN = DisconnectedVLAN
 
