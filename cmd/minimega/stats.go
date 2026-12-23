@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -161,8 +162,11 @@ func cliHost(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	return nil
 }
 
+// hostProc is the folder of the host statistics. Tests replace it.
+var hostProc = "/proc"
+
 func hostLoad() (string, error) {
-	load, err := ioutil.ReadFile("/proc/loadavg")
+	load, err := ioutil.ReadFile(filepath.Join(hostProc, "loadavg"))
 	if err != nil {
 		return "", err
 	}
@@ -178,7 +182,7 @@ func hostLoad() (string, error) {
 }
 
 func hostStatsMemory() (int, int, error) {
-	memory, err := os.Open("/proc/meminfo")
+	memory, err := os.Open(filepath.Join(hostProc, "meminfo"))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -232,7 +236,7 @@ func hostStatsMemory() (int, int, error) {
 }
 
 func hostUptime() (time.Duration, error) {
-	data, err := ioutil.ReadFile("/proc/uptime")
+	data, err := ioutil.ReadFile(filepath.Join(hostProc, "uptime"))
 	if err != nil {
 		return 0, err
 	}
