@@ -260,6 +260,10 @@ func recoverHostTap(line string) error {
 
 	// find the VLAN first, so that a bad row makes no bridge
 	vlan, err := vlans.GetVLAN("", r.alias)
+	if err == vlans.ErrUnallocated {
+		// the number of a VLAN with no alias; an alias can look like a number
+		vlan, err = vlans.ParseVLAN("", r.alias)
+	}
 	if err != nil {
 		return fmt.Errorf("unable to get VLAN ID for alias %s on host tap %s: %w", r.alias, r.tap, err)
 	}

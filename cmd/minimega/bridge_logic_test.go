@@ -56,15 +56,20 @@ func TestRecoverTapsRows(t *testing.T) {
 	nsTRegistry(t)
 	o := vmTNewOVS(t)
 	logged := cliTLog(t)
-	if err := vlans.AddAlias("ns", "lan", 101); err != nil {
-		t.Fatal(err)
+	for alias, vlan := range map[string]int{"lan": 101, "200": 301} {
+		if err := vlans.AddAlias("ns", alias, vlan); err != nil {
+			t.Fatal(err)
+		}
 	}
 
+	// Bug: a VLAN with no alias, such as 300, did not resolve.
 	cliTWrite(t, *f_base, "taps", "Bridge Tap VLAN Namespace\n"+
 		"lo two\n"+
 		"nobr nett0 ns//gone ns\n"+
 		"other nett1 ns//lan ns\n"+
-		"lo nett2 ns//lan ns\n")
+		"lo nett2 ns//lan ns\n"+
+		"lo nett3 300 ns\n"+
+		"lo nett4 ns//200 ns\n")
 	o.calls(t)
 	o.fail(t, "add-br other")
 	if err := recoverHostTaps(); err != nil {
@@ -80,7 +85,7 @@ func TestRecoverTapsRows(t *testing.T) {
 			t.Errorf("%d messages with %q, want 1", n, want)
 		}
 	}
-	if diff := cmp.Diff(map[string]int{"lo nett2": 101}, netTHostTaps()); diff != "" {
+	if diff := cmp.Diff(map[string]int{"lo nett2": 101, "lo nett3": 300, "lo nett4": 301}, netTHostTaps()); diff != "" {
 		t.Errorf("host taps (-want +got):\n%s", diff)
 	}
 	if got := o.calls(t); strings.Contains(got, "add-br nobr") {
