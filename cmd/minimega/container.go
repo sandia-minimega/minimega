@@ -622,7 +622,10 @@ func containerFifos(vmFSPath string, vmInstancePath string, vmFifos int) error {
 	err := os.Mkdir(filepath.Join(vmFSPath, "/dev/fifos"), 0755)
 	if err != nil {
 		log.Errorln(err)
-		return nil
+		if vmFifos == 0 {
+			return nil
+		}
+		return err
 	}
 	for i := 0; i < vmFifos; i++ {
 		src := filepath.Join(vmInstancePath, fmt.Sprintf("fifo%v", i))

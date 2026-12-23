@@ -381,3 +381,78 @@ func TestContainerInitFiles(t *testing.T) {
 		return slices.Equal(fds, []string{"0", "1", "2"})
 	})
 }
+
+// A step of the shim that fails ends the launch with an error, and the log has
+// the step and the reason.
+func TestContainerShimErrors(t *testing.T) {
+	file := func(name string) func(*testing.T, *ContainerVM) {
+		return func(t *testing.T, vm *ContainerVM) { ctrTWrite(t, vm.FilesystemPath+name, "") }
+	}
+	volume := func(name string) func(*testing.T, *ContainerVM) {
+		return func(t *testing.T, vm *ContainerVM) { vm.VolumePaths[name] = t.TempDir() }
+	}
+
+	for _, tt := range []struct {
+		name    string
+		prepare func(t *testing.T, vm *ContainerVM)
+		reason  string
+	}{
+		{"hostname too long", func(_ *testing.T, vm *ContainerVM) {
+			vm.Hostname = strings.Repeat("h", 65)
+		}, "set hostname: invalid argument"},
+		{"no filesystem", func(_ *testing.T, vm *ContainerVM) {
+			vm.FilesystemPath += "/missing"
+		}, "containerSetupRoot: no such file or directory"},
+		{"proc is a file", file("/proc"), "containerMountDefaults: mkdir"},
+		{"dev is a file", file("/dev"), "containerMountDefaults: mkdir"},
+		{"sys is a file", file("/sys"), "containerMountDefaults: mkdir"},
+		{"volume with a colon", volume("/a:b"), "containerMountVolumes: invalid volume"},
+		{"volume below a file", func(t *testing.T, vm *ContainerVM) {
+			file("/f")(t, vm)
+			volume("/f/v")(t, vm)
+		}, "containerMountVolumes: mkdir"},
+		{"volume on a device", volume("/dev/null"), "containerMknodDevices: file exists"},
+		{"volume on ptmx", volume("/dev/ptmx"), "containerPtmx: symlink"},
+		{"volume on console", volume("/dev/console"), "containerPtmx: open"},
+		{"volume on fd", volume("/dev/fd"), "containerSymlinks: symlink"},
+		{"preinit fails", func(t *testing.T, vm *ContainerVM) {
+			ctrTPreinit(t, vm, "echo no luck; exit 3")
+		}, "containerPreinit: exit status 3: no luck"},
+		{"fifo is gone", func(t *testing.T, vm *ContainerVM) {
+			vm.Fifos = 1
+			ctrTPreinit(t, vm, "rm "+vm.path("fifo0"))
+		}, "containerFifos: stat"},
+		// Bug: the container started without its fifos.
+		{"volume on fifos", func(t *testing.T, vm *ContainerVM) {
+			vm.Fifos = 1
+			volume("/dev/fifos")(t, vm)
+		}, "containerFifos: mkdir"},
+		{"cgroup below a file", func(t *testing.T, vm *ContainerVM) {
+			ctrTWrite(t, vm.cgroup("cpu"), "")
+		}, "containerPopulateCgroups: mkdir"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm, logs := ctrTLaunchable(t)
+			tt.prepare(t, vm)
+
+			err := vm.Launch()
+			if err == nil {
+				// init does not exist, so the container ends without a kill
+				polltest.Until(t, "the end of the container", func() bool { return vm.GetState() != VM_BUILDING })
+				t.Fatal("the launch succeeded")
+			}
+			if want := "container shim exited during setup"; !strings.Contains(err.Error(), want) {
+				t.Errorf("launch: %v, want %q", err, want)
+			}
+			if got := vm.GetState(); got != VM_ERROR {
+				t.Errorf("state %v, want %v", got, VM_ERROR)
+			}
+			ctrTReaped(t, vm)
+
+			polltest.Until(t, "the end of the shim in the log", func() bool { return strings.Contains(logs.String(), "FATAL") })
+			if !strings.Contains(logs.String(), tt.reason) {
+				t.Errorf("the log does not have the reason %q:\n%v", tt.reason, logs)
+			}
+		})
+	}
+}
