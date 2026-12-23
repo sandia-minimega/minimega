@@ -5,20 +5,169 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
+
+	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// vmcTCalls records the calls to the VMs of vmcTStates.
+type vmcTCalls struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+// vmcTVM is a VM that records the calls to it and does nothing.
+type vmcTVM struct {
+	*KvmVM
+	rec  *vmcTCalls
+	fail error // the result of each call
+}
+
+func (v *vmcTVM) record(call string) error {
+	v.rec.mu.Lock()
+	defer v.rec.mu.Unlock()
+
+	v.rec.calls = append(v.rec.calls, call+" "+v.Name)
+	return v.fail
+}
+
+func (v *vmcTVM) Start() error                 { return v.record("start") }
+func (v *vmcTVM) Stop() error                  { return v.record("stop") }
+func (v *vmcTVM) Kill() error                  { return v.record("kill") }
+func (v *vmcTVM) Flush() error                 { return v.record("flush") }
+func (v *vmcTVM) Connect(*ron.Server) error    { return nil }
+func (v *vmcTVM) Disconnect(*ron.Server) error { return nil }
+
+// vmcTStates returns a namespace with one VM for each state. The IDs start at
+// 1, and the name of each VM is its state.
+func vmcTStates(t *testing.T) (*Namespace, *vmcTCalls) {
+	t.Helper()
+
+	rec := &vmcTCalls{}
+	var vms []VM
+	for i, state := range []VMState{VM_BUILDING, VM_RUNNING, VM_PAUSED, VM_QUIT, VM_ERROR} {
+		vm := testVM(KVM, state).(*KvmVM)
+		vm.ID, vm.Name = i+1, strings.ToLower(state.String())
+		vms = append(vms, &vmcTVM{KvmVM: vm, rec: rec})
+	}
+
+	return vmcTNamespace(t, vms...), rec
+}
 
 // vmcTIDs returns the sorted IDs of the VMs of ns.
 func vmcTIDs(ns *Namespace) []int {
 	return slices.Sorted(maps.Keys(ns.VMs.m))
+}
+
+// vmcTLog returns the log messages from now on, at level and above.
+func vmcTLog(t *testing.T, level log.Level) *log.Ring {
+	t.Helper()
+
+	ring := log.NewRing(256)
+	log.AddLogRing(t.Name(), ring, level)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	return ring
+}
+
+// vmcTStrings returns the texts of errs.
+func vmcTStrings(errs []error) []string {
+	var res []string
+	for _, err := range errs {
+		res = append(res, err.Error())
+	}
+
+	return res
+}
+
+func TestVMCommandTargets(t *testing.T) {
+	all := []int{1, 2, 3, 4, 5}
+
+	for _, tc := range []struct {
+		cmd, err string
+		calls    []string // sorted
+		stay     []int
+	}{
+		{"vm start all", "", []string{"start building", "start paused"}, all},
+		{"vm start building", "", []string{"start building"}, all},
+		{"vm start 4", "", []string{"start quit"}, all},
+		{"vm start error", "", []string{"start error"}, all},
+		{"vm start running", "vm is already running", nil, all},
+		{"vm start building,quit,error", "", []string{"start building", "start error", "start quit"}, all},
+		{"vm stop all", "", []string{"stop running"}, all},
+		{"vm stop paused", "VM state error: paused", nil, all},
+		{"vm stop building,running", "", []string{"stop running"}, all},
+		{"vm stop 2", "", []string{"stop running"}, all},
+		{"vm kill all", "", []string{"kill building", "kill paused", "kill running"}, all},
+		{"vm kill quit", "VM state error: quit", nil, all},
+		{"vm kill nosuch", "vm not found: nosuch", nil, all},
+		{"vm kill 99", "vm not found: 99", nil, all},
+		{"vm kill nosuch,99", "", nil, all},
+		{"vm kill nosuch,running", "", []string{"kill running"}, all},
+		{"vm kill foo[", "unterminated '['", nil, all},
+		{"vm flush", "", []string{"flush error", "flush quit"}, []int{1, 2, 3}},
+		{"vm flush all", "", []string{"flush error", "flush quit"}, []int{1, 2, 3}},
+		{"vm flush running", "VM state error: running", nil, all},
+		{"vm flush [4-5]", "", []string{"flush error", "flush quit"}, []int{1, 2, 3}},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			ns, rec := vmcTStates(t)
+
+			got := ""
+			for _, r := range runCmd(t, ns, tc.cmd) {
+				got += r.Error
+			}
+			if got != tc.err {
+				t.Errorf("error %q, want %q", got, tc.err)
+			}
+
+			slices.Sort(rec.calls)
+			if !slices.Equal(rec.calls, tc.calls) {
+				t.Errorf("calls %q, want %q", rec.calls, tc.calls)
+			}
+			if ids := vmcTIDs(ns); !slices.Equal(ids, tc.stay) {
+				t.Errorf("VMs that stay = %v, want %v", ids, tc.stay)
+			}
+		})
+	}
+}
+
+// An error of a VM is the error of the command.
+func TestVMCommandErrors(t *testing.T) {
+	for _, tc := range []struct{ cmd, call string }{
+		{"vm stop all", "stop running"},
+		{"vm kill running", "kill running"},
+		{"vm kill all", "kill running"},
+		{"vm start building", "start building"},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			ns, rec := vmcTStates(t)
+			_, name, _ := strings.Cut(tc.call, " ")
+			ns.VMs.findVM(name).(*vmcTVM).fail = errors.New("no luck")
+
+			if got := runCmdErr(t, ns, tc.cmd); got != "no luck" {
+				t.Errorf("error %q, want %q", got, "no luck")
+			}
+			if !slices.Contains(rec.calls, tc.call) {
+				t.Errorf("calls %q, want %q", rec.calls, tc.call)
+			}
+		})
+	}
 }
 
 // Bug: the conflict check compared each name with each name, and a count had no limit.
@@ -88,5 +237,372 @@ func TestVMFlushReportsError(t *testing.T) {
 				t.Errorf("VMs that stay = %v, want %v", ids, tc.want)
 			}
 		})
+	}
+}
+
+// The names stay in their order. Two names that differ only in letter case
+// give a warning, and two equal names give an error.
+func TestExpandLaunchNamesRules(t *testing.T) {
+	name := rapid.SampledFrom([]string{"a", "A", "b", "B", "ab", "Ab", "aB", "web-1"})
+
+	rapid.Check(t, func(t *rapid.T) {
+		names := rapid.SliceOfN(name, 1, 6).Draw(t, "names")
+
+		equal := false
+		var want []string
+		for i, a := range names {
+			for _, b := range names[i+1:] {
+				if a == b {
+					equal = true
+				} else if strings.EqualFold(a, b) {
+					want = append(want, caseConflictWarning(fmt.Sprintf("`%s` and `%s` conflict in VMs to launch", a, b)))
+				}
+			}
+		}
+
+		got, warnings, err := expandLaunchNames(strings.Join(names, ","))
+		if equal {
+			if err == nil || !strings.Contains(err.Error(), "is specified twice in VMs to launch") {
+				t.Fatalf("%q: error %v, want a name that is specified twice", names, err)
+			}
+			return
+		}
+
+		if err != nil || !slices.Equal(got, names) {
+			t.Fatalf("got %q and error %v, want %q", got, err, names)
+		}
+		if !slices.Equal(warnings, want) {
+			t.Fatalf("%q: warnings %q, want %q", names, warnings, want)
+		}
+	})
+}
+
+func TestExpandLaunchNamesForms(t *testing.T) {
+	for _, tc := range []struct {
+		arg  string
+		want []string
+		err  string
+	}{
+		{"3", []string{"", "", ""}, ""},
+		{"foo[1-3],bar", []string{"foo1", "foo2", "foo3", "bar"}, ""},
+		{"web[08-10]", []string{"web08", "web09", "web10"}, ""},
+		{"0", nil, "invalid number of vms (must be > 0)"},
+		{"-1", nil, "invalid number of vms (must be > 0)"},
+		{"", nil, "no VMs to launch"},
+		{"foo[", nil, "unterminated '['"},
+		{"all", nil, "invalid vm name, `all` is a reserved word"},
+		{"a,all", nil, "invalid vm name, `all` is a reserved word"},
+		{"[5]", nil, "invalid vm name, `5` is an integer"},
+		{"vince", []string{"vince"}, ""},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			ring := vmcTLog(t, log.WARN)
+
+			got, _, err := expandLaunchNames(tc.arg)
+			if tc.err != "" && (err == nil || err.Error() != tc.err) || tc.err == "" && err != nil {
+				t.Errorf("error %v, want %q", err, tc.err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("names %q, want %q", got, tc.want)
+			}
+
+			warned := strings.Contains(strings.Join(ring.Dump(), ""), "vince is unstoppable")
+			if warned != (tc.arg == "vince") {
+				t.Errorf("warning about vince = %v", warned)
+			}
+		})
+	}
+}
+
+func FuzzExpandLaunchNames(f *testing.F) {
+	for _, s := range []string{"3", "a,b", "foo[1-3]", "A,a", "all", "[0]", ",", "a,,b", "0", "-1", "foo["} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, s string) {
+		// each range can give 1048576 names, so more of them take long
+		if len(s) > 64 || strings.Count(s, "-") > 2 {
+			t.Skip()
+		}
+
+		names, _, err := expandLaunchNames(s)
+		if err != nil {
+			if names != nil {
+				t.Fatalf("%v names with the error %v", len(names), err)
+			}
+			return
+		}
+
+		if len(names) == 0 || len(names) > maxLaunchVMs {
+			t.Fatalf("%v names, want 1 to %v", len(names), maxLaunchVMs)
+		}
+
+		seen := map[string]bool{}
+		for _, name := range names {
+			if name != "" && seen[name] {
+				t.Fatalf("the name %q is there twice", name)
+			}
+			if isReserved(name) {
+				t.Fatalf("the name %q is reserved", name)
+			}
+			seen[name] = true
+		}
+	})
+}
+
+func TestVMLaunchQueue(t *testing.T) {
+	ns := vmcTNamespace(t)
+
+	if got, want := runCmdErr(t, ns, "vm launch"), "namespace must contain at least one queued VM to launch VMs"; got != want {
+		t.Errorf("empty queue: error %q, want %q", got, want)
+	}
+
+	for _, cmd := range []string{
+		"ns queueing true",
+		"vm config memory 777",
+		"vm config save big",
+		"vm config memory 512",
+		"vm launch kvm b[1-3],web",
+		"vm config memory 1024",
+		"vm config tags k v",
+		"vm launch container c1 big",
+	} {
+		runCmdOK(t, ns, cmd)
+	}
+
+	// a refused launch adds nothing to the queue
+	if got, want := runCmdErr(t, ns, "vm launch kvm d1 nosuch"), "config nosuch does not exist"; got != want {
+		t.Errorf("unknown config: error %q, want %q", got, want)
+	}
+	runCmdOK(t, ns, "vm config uuid u-1")
+	if got, want := runCmdErr(t, ns, "vm launch kvm 2"), "cannot launch multiple VMs with a pre-configured UUID"; got != want {
+		t.Errorf("two VMs with one UUID: error %q, want %q", got, want)
+	}
+
+	type entry struct {
+		Names  []string
+		Type   VMType
+		Memory uint64
+		Tags   int
+	}
+	var got []entry
+	for _, q := range ns.queued() {
+		got = append(got, entry{q.Names, q.VMType, q.Memory, len(q.Tags)})
+	}
+	want := []entry{
+		{[]string{"b1", "b2", "b3", "web"}, KVM, 512, 0},
+		{[]string{"c1"}, CONTAINER, 777, 0},
+	}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Errorf("queue (-want +got):\n%s", d)
+	}
+
+	ns.Hosts = map[string]bool{}
+	if got, want := runCmdErr(t, ns, "vm launch"), "namespace must contain at least one host to launch VMs"; got != want {
+		t.Errorf("no hosts: error %q, want %q", got, want)
+	}
+
+	// with queueing off, a launch does not wait for a "vm launch"
+	runCmdOK(t, ns, "clear vm config")
+	runCmdOK(t, ns, "ns queueing false")
+	if got, want := runCmdErr(t, ns, "vm launch kvm e1"), "namespace must contain at least one host to launch VMs"; got != want {
+		t.Errorf("no queueing and no hosts: error %q, want %q", got, want)
+	}
+}
+
+// Each VM of these launches has a conflict, so that no QEMU starts.
+func TestNamespaceLaunchConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		names []string
+		typ   VMType
+		set   func(c *VMConfig)
+		want  []string
+	}{
+		{"name", []string{"quit", "paused"}, KVM, func(*VMConfig) {},
+			[]string{"duplicate VM name: quit", "duplicate VM name: paused"}},
+		{"UUID", []string{"a"}, KVM, func(c *VMConfig) { c.UUID = "u-1" },
+			[]string{"duplicate VM UUID: u-1"}},
+		{"disk", []string{"a", "b"}, KVM, func(c *VMConfig) {
+			c.Disks = DiskConfigs{{Path: "/d.qc2"}}
+			c.Snapshot = false
+		}, []string{"disk conflict with vm running: /d.qc2", "disk conflict with vm running: /d.qc2"}},
+		{"no AVD", []string{"a"}, ANDROID, func(*VMConfig) {},
+			[]string{"unable to create android VM without a configured android-avd"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns, _ := vmcTStates(t)
+			vm := ns.VMs.m[2].(*vmcTVM)
+			vm.UUID, vm.Disks, vm.Snapshot = "u-1", DiskConfigs{{Path: "/d.qc2"}}, true
+
+			q := &QueuedVMs{Names: tc.names, VMType: tc.typ, VMConfig: NewVMConfig()}
+			tc.set(&q.VMConfig)
+
+			if got := vmcTStrings(ns.Launch("", q)); !slices.Equal(got, tc.want) {
+				t.Errorf("errors %q, want %q", got, tc.want)
+			}
+			if ids := vmcTIDs(ns); !slices.Equal(ids, []int{1, 2, 3, 4, 5}) {
+				t.Errorf("VMs after the launch = %v, want 1 to 5", ids)
+			}
+		})
+	}
+}
+
+func TestVMsCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		coschedule []int64
+		want       int
+	}{
+		{nil, -1},
+		{[]int64{-1}, -1},
+		{[]int64{-1, -1}, -1},
+		{[]int64{3, -1}, 3},
+		{[]int64{5, 3}, 3},
+		{[]int64{-1, 3, 0}, 0},
+	} {
+		vms := &VMs{m: map[int]VM{}}
+		for i, v := range tc.coschedule {
+			vm := testVM(KVM, VM_RUNNING).(*KvmVM)
+			vm.Coschedule = v
+			vms.m[i] = vm
+		}
+
+		// Limit visits the VMs in a random order
+		for range 50 {
+			if got := vms.Limit(); got != tc.want {
+				t.Errorf("limit of %v = %v, want %v", tc.coschedule, got, tc.want)
+				break
+			}
+		}
+	}
+
+	a, b := testVM(KVM, VM_RUNNING).(*KvmVM), testVM(CONTAINER, VM_QUIT).(*ContainerVM)
+	a.VCPUs, a.Memory, a.Networks = 2, 100, NetConfigs{{}, {}}
+	b.VCPUs, b.Memory, b.Networks = 1, 50, NetConfigs{{}}
+	vms := &VMs{m: map[int]VM{1: a, 2: b}}
+	if cpu, mem, net := vms.Commit(); cpu != 3 || mem != 150 || net != 3 {
+		t.Errorf("commit = %v CPUs, %v MB, %v NICs, want 3, 150, 3", cpu, mem, net)
+	}
+}
+
+func TestFindContainerVM(t *testing.T) {
+	k, c := testVM(KVM, VM_RUNNING).(*KvmVM), testVM(CONTAINER, VM_RUNNING).(*ContainerVM)
+	k.ID, k.Name, k.UUID = 1, "k1", "u-k"
+	c.ID, c.Name, c.UUID = 2, "c1", "u-c"
+	vms := &VMs{m: map[int]VM{1: k, 2: c}}
+
+	for _, tc := range []struct{ target, err string }{
+		{"2", ""},
+		{"c1", ""},
+		{"u-c", ""},
+		{"k1", "vm not container: k1"},
+		{"1", "vm not container: 1"},
+		{"9", "vm not found: 9"},
+		{"nosuch", "vm not found: nosuch"},
+	} {
+		got, err := vms.FindContainerVM(tc.target)
+		if tc.err == "" {
+			if got != c || err != nil {
+				t.Errorf("%v: got %v and error %v, want c1", tc.target, got, err)
+			}
+		} else if got != nil || err == nil || err.Error() != tc.err {
+			t.Errorf("%v: got %v and error %v, want %q", tc.target, got, err, tc.err)
+		}
+	}
+}
+
+// vmcTExitingVM is a VM whose process ends after the first statistics.
+type vmcTExitingVM struct {
+	*KvmVM
+	calls int
+}
+
+func (v *vmcTExitingVM) ProcStats() (map[int]*ProcStats, error) {
+	v.calls++
+	if v.calls > 1 {
+		return nil, errors.New("no process")
+	}
+	return map[int]*ProcStats{}, nil
+}
+
+// A VM with no process has no statistics, and the other VMs still have them.
+func TestVMsProcStats(t *testing.T) {
+	self, gone := testVM(KVM, VM_RUNNING).(*KvmVM), testVM(KVM, VM_RUNNING).(*KvmVM)
+	self.ID, self.Name, self.Pid = 1, "self", os.Getpid()
+	self.Networks = NetConfigs{{RxRate: 1, TxRate: 1}} // no tap, so its rates go to 0
+	gone.ID, gone.Name, gone.Pid = 2, "gone", 1<<30    // above the largest PID of Linux
+	exiting := &vmcTExitingVM{KvmVM: testVM(KVM, VM_RUNNING).(*KvmVM)}
+	exiting.ID, exiting.Name = 3, "exiting"
+	vms := &VMs{m: map[int]VM{1: self, 2: gone, 3: exiting}}
+
+	got := vms.ProcStats(1)
+	if len(got) != 1 || got[0].Name != "self" {
+		t.Fatalf("got %+v, want one result, of the VM self", got)
+	}
+	if got[0].A[self.Pid] == nil || got[0].B[self.Pid] == nil {
+		t.Errorf("got A %v and B %v, want the statistics of the process", got[0].A, got[0].B)
+	}
+	if exiting.calls != 2 {
+		t.Errorf("%v reads of the VM exiting, want 2", exiting.calls)
+	}
+	if got[0].RxRate != 0 || got[0].TxRate != 0 {
+		t.Errorf("rates %v and %v, want 0", got[0].RxRate, got[0].TxRate)
+	}
+}
+
+func TestQueuedVMsGetFiles(t *testing.T) {
+	ns := vmcTNamespace(t)
+	in := func(name string) string { return filepath.Join(*f_iomBase, name) }
+
+	var calls []string
+	var fail error
+	old := getFile
+	getFile = func(file, updatee string) (string, error) {
+		calls = append(calls, updatee+" "+file)
+		return "", fail
+	}
+	t.Cleanup(func() { getFile = old })
+
+	q := &QueuedVMs{Names: []string{"a"}, VMType: KVM, VMConfig: NewVMConfig()}
+	q.KernelPath, q.InitrdPath, q.CdromPath = in("kernel"), "/other/initrd", in("cdrom")
+	q.MigratePath, q.Preinit = in("state"), in("preinit")
+	q.Disks = DiskConfigs{{Path: in("disk")}, {Path: "/other/disk"}}
+
+	if err := q.GetFiles("node"); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, name := range []string{"cdrom", "disk", "kernel", "preinit", "state"} {
+		want = append(want, "node "+in(name))
+	}
+	slices.Sort(calls)
+	if !slices.Equal(calls, want) {
+		t.Errorf("fetched %q, want %q", calls, want)
+	}
+
+	calls, fail = nil, errors.New("no such file")
+	if got := vmcTStrings(ns.Launch("node", q)); !slices.Equal(got, []string{"no such file"}) {
+		t.Errorf("launch errors %q, want the error of the first file", got)
+	}
+	if len(calls) != 1 {
+		t.Errorf("fetched %q, want a stop at the first error", calls)
+	}
+	if len(ns.VMs.m) != 0 {
+		t.Errorf("the launch made the VMs %v, want none", vmcTIDs(ns))
+	}
+}
+
+func TestMeshageVMReply(t *testing.T) {
+	ns, _ := vmcTStates(t)
+
+	got := meshageVMReply(&meshage.Message{Source: "head", Body: meshageVMLaunch{
+		QueuedVMs: &QueuedVMs{Names: []string{"quit", "error"}, VMType: KVM, VMConfig: NewVMConfig()},
+		Namespace: ns.Name,
+		TID:       42,
+	}})
+
+	want := meshageVMResponse{TID: 42, Errors: []string{"duplicate VM name: quit", "duplicate VM name: error"}}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Errorf("reply (-want +got):\n%s", d)
 	}
 }

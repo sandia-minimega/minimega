@@ -6,8 +6,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/gob"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,8 +17,12 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/iotest"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // vmcTNamespace registers a namespace with vms, whose files are under a temp folder.
@@ -332,5 +338,480 @@ func TestWriteVMConfigFullDisk(t *testing.T) {
 	}
 	if err := writeVMConfig(vm); !errors.Is(err, syscall.ENOSPC) {
 		t.Errorf("full disk: error %v, want %v", err, syscall.ENOSPC)
+	}
+}
+
+// vmcTDeepCopy copies c without VMConfig.Copy, which is under test.
+func vmcTDeepCopy(t *testing.T, c VMConfig) VMConfig {
+	t.Helper()
+
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(c); err != nil {
+		t.Fatal(err)
+	}
+
+	var res VMConfig
+	if err := gob.NewDecoder(&b).Decode(&res); err != nil {
+		t.Fatal(err)
+	}
+
+	return res
+}
+
+// Only one of schedule and colocate can be set, and a host must be in the namespace.
+func TestVMConfigPlacement(t *testing.T) {
+	ns := vmcTNamespace(t)
+	ns.Hosts["host2"] = true
+
+	for _, tc := range []struct{ cmd, err, schedule, colocate string }{
+		{"vm config schedule nosuch", "host is not in namespace: nosuch", "", ""},
+		{"vm config schedule localhost", "", "localhost", ""},
+		{"vm config schedule host2", "", "host2", ""},
+		{"vm config colocate vm9", "cannot specify colocate and schedule in the same config", "host2", ""},
+		{"clear vm config schedule", "", "", ""},
+		{"vm config colocate vm9", "", "", "vm9"},
+		{"vm config schedule localhost", "cannot specify schedule and colocate in the same config", "", "vm9"},
+		{"clear vm config colocate", "", "", ""},
+		{"vm config schedule localhost", "", "localhost", ""},
+	} {
+		got := ""
+		for _, r := range runCmd(t, ns, tc.cmd) {
+			got += r.Error
+		}
+		if got != tc.err {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+		if ns.vmConfig.Schedule != tc.schedule || ns.vmConfig.Colocate != tc.colocate {
+			t.Errorf("after %q: schedule %q and colocate %q, want %q and %q",
+				tc.cmd, ns.vmConfig.Schedule, ns.vmConfig.Colocate, tc.schedule, tc.colocate)
+		}
+	}
+}
+
+// A saved config, the active config, and a restored config share no data.
+func TestVMConfigSaveRestore(t *testing.T) {
+	ns := vmcTNamespace(t)
+
+	set := func(v string) {
+		t.Helper()
+		for _, cmd := range []string{
+			"vm config memory 10" + v,
+			"vm config tags k " + v,
+			"vm config volume /k /" + v,
+			"vm config append a" + v,
+			"vm config qemu-append -a" + v,
+			"vm config init /i" + v,
+			"vm config android-extra-args -e" + v,
+			"vm config disks /d" + v,
+			"vm config networks 10" + v,
+			"vm config bonds 0,1,active-backup,b" + v,
+			"vm config qemu-override a" + v + " b",
+		} {
+			runCmdOK(t, ns, cmd)
+		}
+	}
+	check := func(what string, want, got VMConfig) {
+		t.Helper()
+		if d := cmp.Diff(want, got, vmcTConfigOpts); d != "" {
+			t.Errorf("%v (-want +got):\n%s", what, d)
+		}
+	}
+
+	if got, want := runCmdErr(t, ns, "vm config restore"), "no vm configs saved"; got != want {
+		t.Errorf("list of no configs: error %q, want %q", got, want)
+	}
+
+	set("1")
+	runCmdOK(t, ns, "vm config save a")
+	a := vmcTDeepCopy(t, ns.vmConfig)
+
+	set("2")
+	runCmdOK(t, ns, "vm config save b")
+	b := vmcTDeepCopy(t, ns.vmConfig)
+	if cmp.Equal(a, b, vmcTConfigOpts) {
+		t.Fatal("the two configs are equal, so the test proves nothing")
+	}
+
+	runCmdOK(t, ns, "vm config restore a")
+	check("restored config", a, ns.vmConfig)
+
+	set("3")
+	runCmdOK(t, ns, "clear vm config tag k")
+	active := vmcTDeepCopy(t, ns.vmConfig)
+	check("saved config a after a change", a, ns.savedVMConfig["a"])
+	check("saved config b after a change", b, ns.savedVMConfig["b"])
+
+	if got, want := runCmdErr(t, ns, "vm config restore nosuch"), "config nosuch does not exist"; got != want {
+		t.Errorf("unknown config: error %q, want %q", got, want)
+	}
+
+	names := strings.Fields(runCmdOK(t, ns, "vm config restore")[0].Response)
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"a", "b"}) {
+		t.Errorf("list of the configs = %q, want a and b", names)
+	}
+	check("active config after the list and the unknown name", active, ns.vmConfig)
+}
+
+func TestVMConfigClone(t *testing.T) {
+	base := func(id int, name string) BaseConfig {
+		c := NewVMConfig().BaseConfig
+		c.UUID = "u-" + name
+		c.Memory = uint64(4096 + id)
+		c.Tags["k"] = name
+		// the VLAN is stale: only Raw is right
+		c.Networks = NetConfigs{
+			{VLAN: 5, Alias: "old", Raw: "100"},
+			{VLAN: 6, Alias: "old", Raw: "br1,200"},
+		}
+		c.Bonds = BondConfigs{{Mode: "active-backup", Interfaces: []int{0, 1}, Raw: "0,1,balance-slb,off"}}
+		return c
+	}
+	kvmConfig := NewVMConfig().KVMConfig
+	kvmConfig.QemuPath = "no-such-qemu"
+	kvmConfig.Disks = DiskConfigs{{Path: "/d", SnapshotPath: "/snap"}}
+
+	k, c, a := testVM(KVM, VM_RUNNING).(*KvmVM), testVM(CONTAINER, VM_RUNNING).(*ContainerVM), testVM(ANDROID, VM_RUNNING).(*AndroidVM)
+	k.ID, k.Name, k.BaseConfig = 1, "k1", base(1, "k1")
+	k.KVMConfig = kvmConfig.Copy()
+	k.KernelPath = "/kernel"
+	c.ID, c.Name, c.BaseConfig = 2, "c1", base(2, "c1")
+	c.ContainerConfig = NewVMConfig().ContainerConfig
+	c.FilesystemPath = "/fs"
+	c.VolumePaths = map[string]string{"/v": "/w"}
+	a.ID, a.Name, a.BaseConfig = 3, "a1", base(3, "a1")
+	a.KVMConfig = kvmConfig.Copy()
+	a.AndroidConfig = NewVMConfig().AndroidConfig
+	a.AVDName = "avd"
+
+	for _, tc := range []struct {
+		target, name string
+		config       func() VMConfig // of the VM
+	}{
+		{"k1", "k1", func() VMConfig { return VMConfig{BaseConfig: k.BaseConfig, KVMConfig: k.KVMConfig} }},
+		{"1", "k1", func() VMConfig { return VMConfig{BaseConfig: k.BaseConfig, KVMConfig: k.KVMConfig} }},
+		{"c1", "c1", func() VMConfig { return VMConfig{BaseConfig: c.BaseConfig, ContainerConfig: c.ContainerConfig} }},
+		{"2", "c1", func() VMConfig { return VMConfig{BaseConfig: c.BaseConfig, ContainerConfig: c.ContainerConfig} }},
+		{"a1", "a1", func() VMConfig {
+			return VMConfig{BaseConfig: a.BaseConfig, KVMConfig: a.KVMConfig, AndroidConfig: a.AndroidConfig}
+		}},
+		{"3", "a1", func() VMConfig {
+			return VMConfig{BaseConfig: a.BaseConfig, KVMConfig: a.KVMConfig, AndroidConfig: a.AndroidConfig}
+		}},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			ns := vmcTNamespace(t, k, c, a)
+			ns.vmConfig.Hostname = "keep"
+			vmConfig := vmcTDeepCopy(t, tc.config())
+
+			// the parts of the config that the type of the VM does not have stay
+			want := vmcTDeepCopy(t, ns.vmConfig)
+			want.BaseConfig = vmConfig.BaseConfig
+			switch tc.name {
+			case "k1":
+				want.KVMConfig = vmConfig.KVMConfig
+			case "c1":
+				want.ContainerConfig = vmConfig.ContainerConfig
+			case "a1":
+				want.KVMConfig, want.AndroidConfig = vmConfig.KVMConfig, vmConfig.AndroidConfig
+			}
+			want = vmcTDeepCopy(t, want)
+			want.UUID = ""
+			for i := range want.Disks {
+				want.Disks[i].SnapshotPath = ""
+			}
+			want.Networks = NetConfigs{
+				{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: DefaultKVMDriver, Raw: "100"},
+				{Alias: "200", VLAN: 200, Bridge: "br1", Driver: DefaultKVMDriver, Raw: "br1,200"},
+			}
+			want.Bonds = BondConfigs{{Mode: "balance-slb", LACP: "off", Fallback: true, Interfaces: []int{0, 1}, Raw: "0,1,balance-slb,off"}}
+
+			runCmdOK(t, ns, "vm config clone "+tc.target)
+			if d := cmp.Diff(want, ns.vmConfig, vmcTConfigOpts); d != "" {
+				t.Errorf("clone (-want +got):\n%s", d)
+			}
+
+			runCmdOK(t, ns, "vm config tags k changed")
+			runCmdOK(t, ns, "vm config volume /v /changed")
+			ns.vmConfig.Networks[0].VLAN = 1
+			ns.vmConfig.Bonds[0].Interfaces[0] = 7
+			if d := cmp.Diff(vmConfig, tc.config(), vmcTConfigOpts); d != "" {
+				t.Errorf("a change of the clone changed the VM (-want +got):\n%s", d)
+			}
+		})
+	}
+
+	ns := vmcTNamespace(t, k, c, a)
+	want := vmcTDeepCopy(t, ns.vmConfig)
+	for _, target := range []string{"nosuch", "9"} {
+		if got := runCmdErr(t, ns, "vm config clone "+target); got != "vm not found: "+target {
+			t.Errorf("error %q, want %q", got, "vm not found: "+target)
+		}
+	}
+	if d := cmp.Diff(want, ns.vmConfig, vmcTConfigOpts); d != "" {
+		t.Errorf("the clone of an unknown VM changed the config (-want +got):\n%s", d)
+	}
+}
+
+// The second override matches the result of the first.
+func TestVMConfigQemuOverride(t *testing.T) {
+	ns := vmcTNamespace(t)
+
+	show := func() (table, before, after string) {
+		t.Helper()
+		s := runCmdOK(t, ns, "vm config qemu-override")[0].Response
+		table, rest, ok := strings.Cut(s, "\nBefore overrides:\n")
+		before, after, ok2 := strings.Cut(rest, "\nAfter overrides:\n")
+		if !ok || !ok2 {
+			t.Fatalf("the response has no args before and after the overrides: %q", s)
+		}
+		return table, strings.TrimSpace(before), strings.TrimSpace(after)
+	}
+
+	const header = "id\tmatch\treplacement\n"
+
+	table, plain, after := show()
+	if table != header || after != plain || !strings.Contains(plain, "-m 2048 ") {
+		t.Errorf("no override: table %q, args %q, then %q", table, plain, after)
+	}
+
+	runCmdOK(t, ns, `vm config qemu-override "-m 2048" "-m 111"`)
+	runCmdOK(t, ns, `vm config qemu-override "-m 111" "-m 222"`)
+
+	table, before, after := show()
+	want := header + "0\t\"-m 2048\"\t\"-m 111\"\n1\t\"-m 111\"\t\"-m 222\"\n"
+	if table != want {
+		t.Errorf("table = %q, want %q", table, want)
+	}
+	if before != plain {
+		t.Errorf("args before the overrides = %q, want %q", before, plain)
+	}
+	if want := strings.Replace(plain, "-m 2048", "-m 222", 1); after != want {
+		t.Errorf("args after the overrides = %q, want %q", after, want)
+	}
+
+	runCmdOK(t, ns, "clear vm config qemu-override")
+	if table, _, after := show(); table != header || after != plain {
+		t.Errorf("after the clear: table %q and args %q", table, after)
+	}
+}
+
+func TestVMConfigString(t *testing.T) {
+	labels := map[string]string{
+		"uuid":                      "UUID",
+		"vcpus":                     "VCPUs",
+		"memory":                    "Memory",
+		"snapshot":                  "Snapshot",
+		"schedule":                  "Schedule host",
+		"colocate":                  "Colocate",
+		"coschedule":                "Coschedule limit",
+		"backchannel":               "Backchannel",
+		"networks":                  "Networks",
+		"bonds":                     "Bonds",
+		"qemu":                      "QEMU Path",
+		"kernel":                    "Kernel Path",
+		"initrd":                    "Initrd Path",
+		"cdrom":                     "CDROM Path",
+		"state":                     "State Path",
+		"migrate":                   "State Path",
+		"cpu":                       "CPU",
+		"sockets":                   "Sockets",
+		"cores":                     "Cores",
+		"threads":                   "Threads",
+		"machine":                   "Machine",
+		"baremetal":                 "Bare metal",
+		"baremetal-network-driver":  "Bare metal network driver",
+		"serial-ports":              "Serial Ports",
+		"virtio-ports":              "Virtio-Serial Ports",
+		"vga":                       "VGA",
+		"append":                    "Kernel Append",
+		"disks":                     "Disks",
+		"usb-use-xhci":              "Usb Use XHCI",
+		"tpm-socket":                "TPM Socket",
+		"bidirectional-copy-paste":  "Bidirectional Copy Paste",
+		"qemu-append":               "QEMU Append",
+		"filesystem":                "Filesystem Path",
+		"hostname":                  "Hostname",
+		"init":                      "Init",
+		"preinit":                   "Pre-init",
+		"fifos":                     "FIFOs",
+		"android-sdk":               "SDK Path",
+		"android-emulator":          "Emulator Path",
+		"android-adb":               "ADB Path",
+		"android-avd":               "AVD Name",
+		"android-avd-dir":           "AVD Dir",
+		"android-no-window":         "No Window",
+		"android-console-base-port": "Console Base Port",
+		"android-extra-args":        "Extra Args",
+		"android-writable-system":   "Writable System",
+		"android-grpc-base-port":    "GRPC Base Port",
+	}
+
+	// value returns the value on the line of label in the output of "vm config"
+	value := func(out, label string) string {
+		for _, line := range strings.Split(out, "\n") {
+			if v, ok := strings.CutPrefix(line, label+":"); ok {
+				return strings.TrimSpace(v)
+			}
+		}
+		return "no line for " + label
+	}
+
+	for _, tc := range vmcTFields {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := vmcTNamespace(t)
+			ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
+			runCmdOK(t, ns, "vm config "+tc.name+" "+tc.set)
+
+			out := strings.ReplaceAll(runCmdOK(t, ns, "vm config")[0].Response, *f_iomBase, "FILES")
+			if got := value(out, labels[tc.name]); got != tc.shown {
+				t.Errorf("%q shows %q, want %q", labels[tc.name], got, tc.shown)
+			}
+		})
+	}
+
+	ns := vmcTNamespace(t)
+	runCmdOK(t, ns, "vm config tags k v")
+	runCmdOK(t, ns, "vm config volume /k /v")
+	out := runCmdOK(t, ns, "vm config")[0].Response
+	if got := value(out, "Tags"); got != `{"k":"v"}` {
+		t.Errorf("tags = %q", got)
+	}
+	if !strings.Contains(out, " /k -> /v\n") {
+		t.Errorf("the volume is not in the output:\n%s", out)
+	}
+
+	if got := value((&BaseConfig{}).String(""), "Tags"); got != "{}" {
+		t.Errorf("nil tags = %q, want {}", got)
+	}
+}
+
+// vmcTSeeker is a reader that cannot go back to its start.
+type vmcTSeeker struct{ io.Reader }
+
+func (vmcTSeeker) Seek(int64, int) (int64, error) { return 0, errors.New("no seek") }
+
+// vmcTFullWriter is a writer that always fails.
+type vmcTFullWriter struct{}
+
+func (vmcTFullWriter) Write([]byte) (int, error) { return 0, errors.New("no space") }
+
+func TestVMConfigReadErrors(t *testing.T) {
+	vmcTNamespace(t)
+
+	broken := filepath.Join(t.TempDir(), "qemu")
+	if err := os.WriteFile(broken, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const qemu = "vm config qemu no-such-qemu\n"
+
+	for _, tc := range []struct{ name, in, err string }{
+		{"network", qemu + "vm config networks a,b,c,d,e,f\n", `invalid network "a,b,c,d,e,f": malformed netspec`},
+		{"VLAN", qemu + "vm config networks br,\n", `invalid VLAN "": VLAN must be non-empty string`},
+		{"QEMU", "vm config qemu " + broken + "\nvm config networks 100\n", "exit status 1"},
+		{"override", "vm config qemu-override a\n", "malformed qemu-override line"},
+		{"bond on two bridges", qemu + "vm config networks a,100 b,100\nvm config bonds 0,1,active-backup\n",
+			"interfaces being bonded are not on the same bridge"},
+	} {
+		c := NewVMConfig()
+		if err := c.ReadConfig(strings.NewReader(tc.in), "vmc-test"); err == nil || !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%v: error %v, want %q", tc.name, err, tc.err)
+		}
+	}
+
+	c := NewVMConfig()
+	if err := c.ReadConfig(vmcTSeeker{strings.NewReader("")}, "vmc-test"); err == nil || err.Error() != "no seek" {
+		t.Errorf("failed seek: error %v", err)
+	}
+
+	// each reader returns the error of its input
+	for name, read := range map[string]func(r io.Reader) error{
+		"base":      func(r io.Reader) error { return c.BaseConfig.ReadConfig(r, "vmc-test", &c) },
+		"KVM":       func(r io.Reader) error { return c.KVMConfig.ReadConfig(r, "vmc-test", &c) },
+		"container": func(r io.Reader) error { return c.ContainerConfig.ReadConfig(r, "vmc-test", &c) },
+		"android":   func(r io.Reader) error { return c.AndroidConfig.ReadConfig(r, "vmc-test", &c) },
+		"networks":  func(r io.Reader) error { return c.BaseConfig.ReadFieldConfig(r, "networks", "vmc-test", nil) },
+		"bonds":     func(r io.Reader) error { return c.BaseConfig.ReadFieldConfig(r, "bonds", "vmc-test", nil) },
+	} {
+		if err := read(iotest.ErrReader(errors.New("no input"))); err == nil || err.Error() != "no input" {
+			t.Errorf("failed read of %v: error %v", name, err)
+		}
+	}
+
+	for name, set := range map[string]func(c *VMConfig){
+		"networks":  func(c *VMConfig) { c.Networks = NetConfigs{{Alias: "100"}} },
+		"bonds":     func(c *VMConfig) { c.Bonds = BondConfigs{{Mode: "active-backup"}} },
+		"disks":     func(c *VMConfig) { c.Disks = DiskConfigs{{Path: "/d"}} },
+		"overrides": func(c *VMConfig) { c.QemuOverride = QemuOverrides{{"a", "b"}} },
+	} {
+		c := NewVMConfig()
+		set(&c)
+		if err := c.WriteConfig(vmcTFullWriter{}); err == nil || err.Error() != "no space" {
+			t.Errorf("failed write of %v: error %v", name, err)
+		}
+	}
+}
+
+// A bond with an unknown interface, or with interfaces on two VLANs, is only a warning.
+func TestVMConfigReadBondWarnings(t *testing.T) {
+	for _, tc := range []struct{ name, networks, spec, warning string }{
+		{"unknown interface", "br1,100", "0,5,active-backup", "no such interface 5 for vm u-1"},
+		{"two VLANs", "br1,100 br1,200,qinq", "0,1,active-backup", "interface 1 on vm u-1 is not on VLAN 100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vmcTNamespace(t)
+			ring := vmcTLog(t, log.WARN)
+
+			c := vmcTRead(t, []byte("vm config qemu no-such-qemu\nvm config uuid u-1\nvm config networks "+tc.networks+"\nvm config bonds "+tc.spec+"\n"))
+			if len(c.Bonds) != 1 {
+				t.Fatalf("bonds = %+v, want one bond", c.Bonds)
+			}
+
+			b := c.Bonds[0]
+			if b.Raw != tc.spec || b.Bridge != "br1" || b.VLAN != 100 || b.QinQ != strings.Contains(tc.networks, "qinq") {
+				t.Errorf("bond = %+v", b)
+			}
+			if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, tc.warning) {
+				t.Errorf("warnings %q, want %q", got, tc.warning)
+			}
+		})
+	}
+}
+
+func TestParseMapConfig(t *testing.T) {
+	for _, tc := range []struct{ line, key, value string }{
+		{"vm config tags", "", ""},
+		{"vm config", "", ""},
+		{`vm config tags "a b" "c \"d\""`, "a b", `c "d"`},
+		{`vm config tags "a b"`, "a b", ""},
+		{`vm config tags "a" b c`, "a", "b c"},
+		{"vm config tags a", "a", ""},
+		{"vm config tags a b  c", "a", "b  c"},
+		{`vm config tags 'a' "b"`, "'a'", `"b"`},
+		{`vm config tags "a"b c`, `"a"b`, "c"},
+		{"vm\tconfig\ttags\ta\tb c ", "a", "b c"},
+		{"vm config tags\t\"a\"\t\"b\"", "a", "b"},
+	} {
+		if key, value := parseMapConfig(tc.line); key != tc.key || value != tc.value {
+			t.Errorf("%q: key %q and value %q, want %q and %q", tc.line, key, value, tc.key, tc.value)
+		}
+	}
+}
+
+// With no config, the NIC drivers come from the QEMU of the namespace.
+func TestReadNetworksNamespaceConfig(t *testing.T) {
+	ns := vmcTNamespace(t)
+	ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
+
+	var c BaseConfig
+	if err := c.ReadFieldConfig(strings.NewReader("vm config networks 100,e1000\n"), "networks", ns.Name, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// without the drivers, the spec is the bridge 100 and the VLAN e1000
+	want := NetConfigs{{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: "e1000", Raw: "100,e1000"}}
+	if d := cmp.Diff(want, c.Networks); d != "" {
+		t.Errorf("networks (-want +got):\n%s", d)
 	}
 }

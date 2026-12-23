@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,62 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"pgregory.net/rapid"
 )
+
+// vmcTFields has a row for each "vm config" field with one value or a list.
+// FILES is the files folder.
+var vmcTFields = []struct {
+	name, def  string // def is what the default shows
+	set, shown string // shown is what set shows
+	bad, err   string // a value that the field refuses, and a part of the error
+}{
+	{"uuid", "", "u-1", "u-1", "", ""},
+	{"vcpus", "1", "3", "3", "x", "invalid syntax"},
+	{"memory", "2048", "512", "512", "-1", "invalid syntax"},
+	{"snapshot", "true", "false", "false", "", ""},
+	{"schedule", "", "localhost", "localhost", "nosuch", "host is not in namespace: nosuch"},
+	{"colocate", "", "vm9", "vm9", "", ""},
+	{"coschedule", "-1", "2", "2", "x", "invalid syntax"},
+	{"backchannel", "true", "false", "false", "", ""},
+	{"networks", "[]", "100 br1,200,00:11:22:33:44:55", "[100 br1,200,00:11:22:33:44:55]", "a,b,c,d,e,f", "malformed netspec"},
+	{"bonds", "[]", "0,1,active-backup,off", "[0,1,active-backup,off]", "0,1", "malformed bondspec"},
+	{"qemu", "kvm", "/bin/q", "/bin/q", "", ""},
+	{"kernel", "", "k", "FILES/k", "", ""},
+	{"initrd", "", "/i", "/i", "", ""},
+	{"cdrom", "", "c", "FILES/c", "", ""},
+	{"state", "", "s", "FILES/s", "", ""},
+	{"migrate", "", "m", "FILES/m", "", ""},
+	{"cpu", "host", "cpu1", "cpu1", "cpu9", "invalid QEMU CPU"},
+	{"sockets", "0", "2", "2", "x", "invalid syntax"},
+	{"cores", "0", "2", "2", "x", "invalid syntax"},
+	{"threads", "0", "2", "2", "x", "invalid syntax"},
+	{"machine", "", "mach1", "mach1", "mach9", "invalid QEMU machine"},
+	{"baremetal", "false", "true", "true", "", ""},
+	{"baremetal-network-driver", "", "lan9118", "lan9118", "", ""},
+	{"serial-ports", "0", "2", "2", "x", "invalid syntax"},
+	{"virtio-ports", "", "a,b", "a,b", "", ""},
+	{"vga", "std", "cirrus", "cirrus", "", ""},
+	{"append", "", `quiet "x y"`, "[quiet x y]", "", ""},
+	{"disks", "[]", "d1 /d2,virtio,none", "[FILES/d1 /d2,virtio,none]", "/d,x", "malformed diskspec"},
+	{"usb-use-xhci", "true", "false", "false", "", ""},
+	{"tpm-socket", "", "/t", "/t", "", ""},
+	{"bidirectional-copy-paste", "false", "true", "true", "", ""},
+	{"qemu-append", "", `-k "en us"`, "[-k en us]", "", ""},
+	{"filesystem", "", "fs", "FILES/fs", "", ""},
+	{"hostname", "", "h", "h", "", ""},
+	{"init", "[/init]", "/sbin/init 3", "[/sbin/init 3]", "", ""},
+	{"preinit", "", "/p", "/p", "", ""},
+	{"fifos", "0", "2", "2", "x", "invalid syntax"},
+	{"android-sdk", "", "/sdk", "/sdk", "", ""},
+	{"android-emulator", "", "emu", "emu", "", ""},
+	{"android-adb", "", "adb", "adb", "", ""},
+	{"android-avd", "", "avd", "avd", "", ""},
+	{"android-avd-dir", "", "/avd", "/avd", "", ""},
+	{"android-no-window", "true", "false", "false", "", ""},
+	{"android-console-base-port", "0", "5556", "5556", "5557", "even port"},
+	{"android-extra-args", "", `-a "b c"`, "[-a b c]", "", ""},
+	{"android-writable-system", "false", "true", "true", "", ""},
+	{"android-grpc-base-port", "0", "8555", "8555", "1", "android-grpc-base-port"},
+}
 
 // vmcTFakeQEMU writes a QEMU that knows one machine, one CPU, and one NIC.
 // internal/qemu caches by path, so each test needs its own.
@@ -38,10 +95,29 @@ esac
 	return p
 }
 
+// vmcTInfo returns the info of field from the config that has it.
+func vmcTInfo(c *VMConfig, field string) (string, error) {
+	var res string
+	err := fmt.Errorf("no config has the field %v", field)
+	for _, info := range []func(string) (string, error){c.BaseConfig.Info, c.KVMConfig.Info, c.ContainerConfig.Info, c.AndroidConfig.Info} {
+		if s, err2 := info(field); err2 == nil {
+			res, err = s, nil
+		}
+	}
+
+	return res, err
+}
+
 // vmcTConfigOpts compares VMConfigs. A nil list and an empty list are equal.
 var vmcTConfigOpts = cmp.Options{
 	cmpopts.EquateEmpty(),
 	cmp.AllowUnexported(KVMConfig{}, qemuOverride{}),
+}
+
+// vmcTIgnoreRaw ignores the text that a network or a bond came from.
+var vmcTIgnoreRaw = cmp.Options{
+	cmpopts.IgnoreFields(NetConfig{}, "Raw"),
+	cmpopts.IgnoreFields(BondConfig{}, "Raw"),
 }
 
 // vmcTWrite returns the written form of c.
@@ -104,6 +180,152 @@ func TestReadConfigEmptyValue(t *testing.T) {
 	}
 }
 
+func TestVMConfigFields(t *testing.T) {
+	for _, tc := range vmcTFields {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := vmcTNamespace(t)
+			if tc.name == "qemu" {
+				ns.vmConfig = NewVMConfig()
+			} else {
+				ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
+			}
+			ns.vmConfig.Tags["keep"] = "x"
+			before := vmcTDeepCopy(t, ns.vmConfig)
+
+			files := func(s string) string { return strings.ReplaceAll(s, *f_iomBase, "FILES") }
+			check := func(when, want string) {
+				t.Helper()
+				if got := files(runCmdOK(t, ns, "vm config "+tc.name)[0].Response); got != want {
+					t.Errorf("%v: shows %q, want %q", when, got, want)
+				}
+			}
+
+			check("default", tc.def)
+			runCmdOK(t, ns, "vm config "+tc.name+" "+tc.set)
+			check("after the set", tc.shown)
+
+			// Info shows some lists without the brackets
+			got, err := vmcTInfo(&ns.vmConfig, tc.name)
+			if err != nil || strings.Trim(files(got), "[]") != strings.Trim(tc.shown, "[]") {
+				t.Errorf("info = %q and error %v, want %q", got, err, tc.shown)
+			}
+
+			bad := map[string]string{}
+			if tc.err != "" {
+				bad[tc.bad] = tc.err
+			}
+			if strings.HasSuffix(tc.name, "-base-port") {
+				bad["x"] = "invalid syntax"
+			}
+			for value, want := range bad {
+				if got := runCmdErr(t, ns, "vm config "+tc.name+" "+value); !strings.Contains(got, want) {
+					t.Errorf("value %q: error %q, want %q", value, got, want)
+				}
+				check("after a bad value", tc.shown)
+			}
+
+			runCmdOK(t, ns, "clear vm config "+tc.name)
+			check("after the clear", tc.def)
+			if d := cmp.Diff(before, ns.vmConfig, vmcTConfigOpts); d != "" {
+				t.Errorf("config after the clear (-before +after):\n%s", d)
+			}
+		})
+	}
+
+	c := NewVMConfig()
+	if got, err := vmcTInfo(&c, "nosuch"); err == nil {
+		t.Errorf("info of an unknown field = %q, want an error", got)
+	}
+}
+
+// A field that a change adds needs a row in vmcTFields.
+func TestVMConfigFieldsComplete(t *testing.T) {
+	have := map[string]bool{"tags": true, "volume": true, "qemu-override": true} // these have their own tests
+	for _, f := range vmcTFields {
+		have[f.name] = true
+	}
+
+	found := 0
+	for i := range vmconfigerCLIHandlers {
+		for _, p := range vmconfigerCLIHandlers[i].Patterns {
+			field, ok := strings.CutPrefix(p, "clear vm config <")
+			if !ok {
+				continue
+			}
+			found++
+			if name, _, _ := strings.Cut(field, ","); !have[name] {
+				t.Errorf("no row for the field %q", name)
+			}
+		}
+	}
+	if found != len(have) {
+		t.Errorf("the clear handler has %v fields, want %v", found, len(have))
+	}
+}
+
+func TestVMConfigMapFields(t *testing.T) {
+	for _, tc := range []struct {
+		field    string
+		get      func(c *VMConfig) *map[string]string
+		relative string // what the value "rel" shows
+	}{
+		{"tags", func(c *VMConfig) *map[string]string { return &c.Tags }, "rel"},
+		{"volume", func(c *VMConfig) *map[string]string { return &c.VolumePaths }, "FILES/rel"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			ns := vmcTNamespace(t)
+			show := func(args string) string {
+				t.Helper()
+				return strings.ReplaceAll(runCmdOK(t, ns, "vm config "+tc.field+args)[0].Response, *f_iomBase, "FILES")
+			}
+
+			*tc.get(&ns.vmConfig) = nil
+			if got := show(" /k1"); got != "" {
+				t.Errorf("a key of a nil map shows %q", got)
+			}
+
+			for _, args := range []string{" /k1 /v1", " /k2 rel", " /k1 /v3"} {
+				show(args)
+			}
+			for key, want := range map[string]string{"/k1": "/v3", "/k2": tc.relative, "/k3": ""} {
+				if got := show(" " + key); got != want {
+					t.Errorf("%v shows %q, want %q", key, got, want)
+				}
+			}
+
+			lines := strings.Split(strings.TrimSpace(show("")), "\n")
+			slices.Sort(lines)
+			if want := []string{"/k1 -> /v3", "/k2 -> " + tc.relative}; !slices.Equal(lines, want) {
+				t.Errorf("all = %q, want %q", lines, want)
+			}
+
+			runCmdOK(t, ns, "clear vm config "+tc.field)
+			if got := show(""); got != "" {
+				t.Errorf("after the clear: %q", got)
+			}
+		})
+	}
+
+	ns := vmcTNamespace(t)
+	for _, tc := range []struct {
+		cmd  string
+		want map[string]string
+	}{
+		{"vm config tags a 1", map[string]string{"a": "1"}},
+		{"vm config tags b 2", map[string]string{"a": "1", "b": "2"}},
+		{"clear vm config tag a", map[string]string{"b": "2"}},
+		{"clear vm config tag nosuch", map[string]string{"b": "2"}},
+		{"clear vm config tag all", nil},
+		{"clear vm config tag a", nil},
+		{"vm config tags c 3", map[string]string{"c": "3"}},
+	} {
+		runCmdOK(t, ns, tc.cmd)
+		if d := cmp.Diff(tc.want, ns.vmConfig.Tags, cmpopts.EquateEmpty()); d != "" {
+			t.Errorf("tags after %q (-want +got):\n%s", tc.cmd, d)
+		}
+	}
+}
+
 // Bug: -recover failed on an override with an empty match or replacement.
 func TestQemuOverrideEmptyValue(t *testing.T) {
 	for _, tc := range []struct {
@@ -139,4 +361,109 @@ func TestQemuOverrideEmptyValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A config with no space in its words reads back as it was. A list element, a
+// tag, and a volume can have a space.
+func TestVMConfigRoundTrip(t *testing.T) {
+	vmcTNamespace(t)
+	word := rapid.StringMatching(`[a-zA-Z0-9_./:=,-]{1,12}`)
+	path := rapid.StringMatching(`/[a-z0-9]{1,8}`)
+	text := rapid.String()
+	list := rapid.SliceOfN(rapid.StringMatching(`[a-z0-9=]{1,5}( [a-z0-9=]{1,5}){0,2}`), 0, 4)
+	num := rapid.Uint64()
+	rapid.Check(t, func(rt *rapid.T) {
+		c := NewVMConfig()
+		c.QemuPath = "no-such-qemu"
+		s := func(g *rapid.Generator[string], l string, p *string) {
+			if rapid.Bool().Draw(rt, l+"?") {
+				*p = g.Draw(rt, l)
+			}
+		}
+		s(word, "uuid", &c.UUID)
+		s(word, "schedule", &c.Schedule)
+		s(word, "colocate", &c.Colocate)
+		s(path, "kernel", &c.KernelPath)
+		s(path, "initrd", &c.InitrdPath)
+		s(path, "cdrom", &c.CdromPath)
+		s(path, "state", &c.MigratePath)
+		s(word, "cpu", &c.CPU)
+		s(word, "machine", &c.Machine)
+		s(word, "driver", &c.BaremetalNetworkDriver)
+		s(word, "virtio", &c.VirtioPorts)
+		s(rapid.SampledFrom([]string{"", "cirrus", "std"}), "vga", &c.Vga)
+		s(path, "tpm", &c.TpmSocketPath)
+		s(path, "fs", &c.FilesystemPath)
+		s(word, "hostname", &c.Hostname)
+		s(path, "preinit", &c.Preinit)
+		s(path, "sdk", &c.SDKPath)
+		s(word, "emu", &c.EmulatorPath)
+		s(word, "adb", &c.ADBPath)
+		s(word, "avd", &c.AVDName)
+		s(path, "avddir", &c.AVDDir)
+		for i, p := range []*uint64{&c.VCPUs, &c.Memory, &c.Sockets, &c.Cores, &c.Threads, &c.SerialPorts, &c.Fifos, &c.ConsoleBasePort, &c.GRPCBasePort} {
+			*p = num.Draw(rt, fmt.Sprint("n", i))
+		}
+		c.Coschedule = rapid.Int64().Draw(rt, "co")
+		for i, p := range []*bool{&c.Snapshot, &c.Backchannel, &c.Baremetal, &c.UsbUseXHCI, &c.BidirectionalCopyPaste, &c.NoWindow, &c.WritableSystem} {
+			*p = rapid.Bool().Draw(rt, fmt.Sprint("b", i))
+		}
+		c.Append, c.QemuAppend, c.ExtraArgs = list.Draw(rt, "append"), list.Draw(rt, "qappend"), list.Draw(rt, "extra")
+		if l := list.Draw(rt, "init"); len(l) > 0 {
+			c.Init = l
+		}
+		c.Tags = rapid.MapOfN(text, text, 0, 4).Draw(rt, "tags")
+		c.VolumePaths = rapid.MapOfN(text, text, 0, 4).Draw(rt, "volumes")
+		for i, p := range rapid.SliceOfNDistinct(path, 0, 3, rapid.ID).Draw(rt, "disks") {
+			c.Disks = append(c.Disks, DiskConfig{Path: p, Interface: []string{"", "virtio", "ahci"}[i], Cache: []string{"", "none", ""}[i]})
+		}
+		for i := range rapid.IntRange(0, 3).Draw(rt, "nets") {
+			c.Networks = append(c.Networks, NetConfig{Alias: fmt.Sprint(100 + i%2), VLAN: 100 + i%2, Bridge: "br", Driver: DefaultKVMDriver, QinQ: i == 1, MAC: "00:11:22:33:44:55"})
+		}
+		if len(c.Networks) > 1 {
+			c.Bonds = BondConfigs{{Mode: "balance-tcp", LACP: "passive", Fallback: rapid.Bool().Draw(rt, "fb"), Interfaces: []int{0, 1}, Bridge: "br", VLAN: 100, QinQ: true, Name: "up"}}
+		}
+		c.QemuOverride = QemuOverrides{}
+		for i := range rapid.IntRange(0, 2).Draw(rt, "ov") {
+			c.QemuOverride = append(c.QemuOverride, qemuOverride{Match: word.Draw(rt, fmt.Sprint("m", i)), Repl: word.Draw(rt, fmt.Sprint("r", i))})
+		}
+
+		written := vmcTWrite(rt, c)
+		got := NewVMConfig()
+		if err := got.ReadConfig(bytes.NewReader(written), "vmc-test"); err != nil {
+			rt.Fatalf("%v\nwritten:\n%s", err, written)
+		}
+		if d := cmp.Diff(c, got, vmcTConfigOpts, vmcTIgnoreRaw); d != "" {
+			rt.Fatalf("read back (-want +got):\n%s\nwritten:\n%s", d, written)
+		}
+	})
+}
+
+func FuzzReadVMConfig(f *testing.F) {
+	f.Add("vm config vga \nvm config\nvm config tags \"a\" \"b\"\nvm config bonds -1,0,active-backup\n")
+	f.Add("vm config qemu-override a b\nvm config append a \"b c\"\nvm config volume x y")
+
+	f.Fuzz(func(t *testing.T, s string) {
+		// networks allocates VLANs and can start QEMU, disks can download a
+		// URL, and a written bond has no name that starts with mega_bond
+		if strings.Contains(s, "networks") || strings.Contains(s, "disks") || strings.Contains(s, "mega_bond") {
+			t.Skip()
+		}
+
+		c := NewVMConfig()
+		if err := c.ReadConfig(strings.NewReader(s), "vmc-test"); err != nil {
+			return
+		}
+
+		// a list element with a quote does not read back
+		lists := cmp.Options{
+			cmpopts.IgnoreFields(KVMConfig{}, "Append", "QemuAppend"),
+			cmpopts.IgnoreFields(ContainerConfig{}, "Init"),
+			cmpopts.IgnoreFields(AndroidConfig{}, "ExtraArgs"),
+		}
+		written := vmcTWrite(t, c)
+		if d := cmp.Diff(c, vmcTRead(t, written), vmcTConfigOpts, vmcTIgnoreRaw, lists); d != "" {
+			t.Fatalf("read back (-want +got):\n%s\nwritten:\n%s", d, written)
+		}
+	})
 }
