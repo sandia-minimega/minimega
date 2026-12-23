@@ -158,6 +158,17 @@ func writeVLANState() {
 	writeState("taps", hostTapInfo)
 }
 
+// deleteVLANs removes the VLAN aliases of the namespace that start with prefix.
+// With no prefix, it also removes the range of the namespace.
+func (n *Namespace) deleteVLANs(prefix string) {
+	vlans.Delete(n.Name, prefix)
+
+	if prefix == "" && n.Name == DefaultNamespace {
+		// this namespace sets the default range, see cliVLANsRange
+		vlans.ResetRange()
+	}
+}
+
 func cliVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// Look for matching subhandler
 	if len(c.BoolArgs) > 0 {
@@ -282,7 +293,7 @@ func cliClearVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		return nil
 	}
 
-	vlans.Delete(ns.Name, prefix)
+	ns.deleteVLANs(prefix)
 	writeVLANState()
 
 	return nil

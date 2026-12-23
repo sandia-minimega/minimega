@@ -152,6 +152,10 @@ namespace | alias | vlan
 dev3      | DMZ   | 1000
 ```
 
+With no arguments, `clear vlans` also removes the range of the active namespace.
+With `all`, it removes the ranges of all namespaces. The range of the default
+namespace goes back to the value of `-vlanrange`.
+
 <a id="TOC_1.3."></a>
 
 ### Other APIs

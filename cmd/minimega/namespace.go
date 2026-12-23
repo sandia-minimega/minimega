@@ -297,7 +297,7 @@ func (n *Namespace) Destroy() error {
 	}
 
 	// Free up any VLANs associated with the namespace
-	vlans.Delete(n.Name, "")
+	n.deleteVLANs("")
 	writeVLANState()
 
 	n.ccServer.Destroy()

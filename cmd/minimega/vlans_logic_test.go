@@ -172,3 +172,25 @@ func TestClearVLANsAllRace(t *testing.T) {
 		func(int) { vlans.GetBlacklist() },
 	)
 }
+
+// Bug: "clear vlans" in the default namespace kept its range.
+func TestClearVLANsDefaultRange(t *testing.T) {
+	def, ns := &Namespace{Name: DefaultNamespace}, &Namespace{Name: "ns"}
+	setupClearVLANsBlacklist(t, def, ns)
+	runCmdOK(t, def, "vlans range 300 310")
+
+	for _, tc := range []struct {
+		ns   *Namespace
+		cmd  string
+		want []string
+	}{
+		{def, "clear vlans x", []string{"300", "310", "300"}},
+		{ns, "clear vlans", []string{"300", "310", "300"}},
+		{def, "clear vlans", []string{"101", "4096", "101"}},
+	} {
+		runCmdOK(t, tc.ns, tc.cmd)
+		if diff := cmp.Diff([][]string{tc.want}, runCmdOK(t, def, "vlans range")[0].Tabular); diff != "" {
+			t.Errorf("default range after %q in %v (-want +got):\n%s", tc.cmd, tc.ns, diff)
+		}
+	}
+}

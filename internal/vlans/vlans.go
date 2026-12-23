@@ -40,7 +40,7 @@ type VLANs struct {
 
 	ranges map[string]*Range
 
-	// start is the default range after Reset
+	// start is the default range after Reset and ResetRange
 	start Range
 
 	// held contains the blacklisted VLANs that are being removed from the
@@ -300,7 +300,7 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 	return nil
 }
 
-// SetStartRange sets the default range, and Reset goes back to it.
+// SetStartRange sets the default range. Reset and ResetRange go back to it.
 func (v *VLANs) SetStartRange(min, max int) error {
 	if err := v.SetRange("", min, max); err != nil {
 		return err
@@ -314,18 +314,31 @@ func (v *VLANs) SetStartRange(min, max int) error {
 	return nil
 }
 
-// Reset removes the aliases, the blacklist, the holds, and the ranges, and sets
-// the default range to the start range.
+// Reset removes the aliases, the blacklist, and the ranges, and sets the default
+// range to the start range. It keeps the holds, so ParseVLAN still refuses the
+// number of a held VLAN. Unblacklist by the owner of a hold then returns an error,
+// because the VLAN is not blacklisted any more, and an alias can get the VLAN.
 func (v *VLANs) Reset() {
 	v.Lock()
 	defer v.Unlock()
 
-	// keep holdID, so that the release of an old hold does not end a new one
 	clear(v.byVLAN)
 	clear(v.byAlias)
-	clear(v.held)
 	clear(v.ranges)
+	v.resetRange()
+}
 
+// ResetRange sets the default range to the start range. It does not check the
+// ranges of the namespaces, which the default range skips.
+func (v *VLANs) ResetRange() {
+	v.Lock()
+	defer v.Unlock()
+
+	v.resetRange()
+}
+
+// resetRange should only be invoked if the caller has acquired the lock for v.
+func (v *VLANs) resetRange() {
 	start := v.start
 	v.ranges[""] = &start
 }
@@ -580,6 +593,9 @@ func SetStartRange(min, max int) error {
 }
 func Reset() {
 	Default.Reset()
+}
+func ResetRange() {
+	Default.ResetRange()
 }
 func GetRanges() map[string]Range {
 	return Default.GetRanges()

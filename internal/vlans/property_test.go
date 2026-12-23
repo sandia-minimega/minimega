@@ -110,9 +110,6 @@ func (m *vlansModel) reset() {
 	clear(m.aliases)
 	clear(m.black)
 	m.ranges = map[string][2]int{"": m.start}
-	for vlan := range m.held {
-		m.endHold(vlan)
-	}
 }
 
 // rangeErr returns true if the range is not valid for the namespace.
@@ -289,8 +286,11 @@ func TestVLANsStateMachine(t *testing.T) {
 					t.Fatalf("Unblacklist(%v) error = %v, want an error: %v", vlan, err, wantErr)
 				}
 
-				delete(m.black, vlan)
-				m.endHold(vlan)
+				// after a reset, a held VLAN is not in the blacklist
+				if !wantErr {
+					delete(m.black, vlan)
+					m.endHold(vlan)
+				}
 			},
 			"hold": func(t *rapid.T) {
 				vlan := vlans.Draw(t, "vlan")
@@ -387,6 +387,10 @@ func TestVLANsStateMachine(t *testing.T) {
 					m.start = [2]int{lo, hi}
 					m.ranges[""] = m.start
 				}
+			},
+			"reset range": func(t *rapid.T) {
+				v.ResetRange()
+				m.ranges[""] = m.start
 			},
 			"reset": func(t *rapid.T) {
 				v.Reset()

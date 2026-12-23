@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -339,27 +340,8 @@ func main() {
 	SetNamespace(DefaultNamespace)
 
 	// set default VLAN range
-	vlanRange := strings.Split(*f_vlanRange, "-")
-	if len(vlanRange) != 2 {
-		log.Fatal("invalid VLAN range provided")
-	}
-
-	min, err := strconv.Atoi(vlanRange[0])
-	if err != nil {
-		log.Fatal("expected integer values for VLAN range")
-	}
-
-	max, err := strconv.Atoi(vlanRange[1])
-	if err != nil {
-		log.Fatal("expected integer values for VLAN range")
-	}
-
-	if max <= min {
-		log.Fatal("expected min < max for VLAN range")
-	}
-
-	if err := vlans.SetStartRange(min, max); err != nil {
-		log.Fatal("unable to set default VLAN range to %s: %v", *f_vlanRange, err)
+	if err := setStartVLANs(*f_vlanRange); err != nil {
+		log.Fatalln(err)
 	}
 
 	commandSocketStart()
@@ -406,6 +388,34 @@ func main() {
 	}
 
 	teardown()
+}
+
+// setStartVLANs sets the default range of the VLANs from the value of -vlanrange.
+func setStartVLANs(value string) error {
+	vlanRange := strings.Split(value, "-")
+	if len(vlanRange) != 2 {
+		return errors.New("invalid VLAN range provided")
+	}
+
+	min, err := strconv.Atoi(vlanRange[0])
+	if err != nil {
+		return errors.New("expected integer values for VLAN range")
+	}
+
+	max, err := strconv.Atoi(vlanRange[1])
+	if err != nil {
+		return errors.New("expected integer values for VLAN range")
+	}
+
+	if max <= min {
+		return errors.New("expected min < max for VLAN range")
+	}
+
+	if err := vlans.SetStartRange(min, max); err != nil {
+		return fmt.Errorf("unable to set default VLAN range to %s: %w", value, err)
+	}
+
+	return nil
 }
 
 func Shutdown(format string, args ...interface{}) {
