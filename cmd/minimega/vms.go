@@ -439,22 +439,23 @@ func (vms *VMs) Flush(target string, cc *ron.Server) error {
 // from the provided ron.Server first. FlushAll destroys the taps of the VMs
 // before it returns.
 func (vms *VMs) FlushAll(cc *ron.Server) error {
-	vms.flushAll(cc)
+	err := vms.flushAll(cc)
 
 	// destroy the taps of all the flushed VMs in one pass of the reaper
 	reapTaps()
 
-	return nil
+	return err
 }
 
 // flushAll deletes VMs like FlushAll but leaves their taps for the reaper.
-func (vms *VMs) flushAll(cc *ron.Server) {
+func (vms *VMs) flushAll(cc *ron.Server) error {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
 
 	var wg sync.WaitGroup
 	var mapLock sync.Mutex
 	var flushed []int
+	var errs []error
 
 	for i, vm := range vms.m {
 		if vm.GetState()&(VM_QUIT|VM_ERROR) != 0 {
@@ -467,7 +468,8 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 					log.Error("unable to disconnect to cc for vm %v: %v", vm.GetID(), err)
 				}
 
-				if err := vm.Flush(); err != nil {
+				err := vm.Flush()
+				if err != nil {
 					log.Error("clogged vm %v: %v", vm.GetID(), err)
 				}
 
@@ -476,6 +478,9 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 				mapLock.Lock()
 				defer mapLock.Unlock()
 				flushed = append(flushed, i)
+				if err != nil {
+					errs = append(errs, err)
+				}
 				wg.Done()
 			}(i, vm)
 		}
@@ -485,6 +490,8 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 	for _, i := range flushed {
 		delete(vms.m, i)
 	}
+
+	return makeErrSlice(errs)
 }
 
 func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
