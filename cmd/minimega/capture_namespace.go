@@ -1013,8 +1013,10 @@ func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64)
 }
 
 // nsCaptureAddHosts starts the running captures of ns on hosts that ns
-// add-hosts added.
-func nsCaptureAddHosts(ns *Namespace, hosts []string) {
+// add-hosts added. The error has each capture that did not start on them.
+func nsCaptureAddHosts(ns *Namespace, hosts []string) error {
+	var errs []error
+
 	for _, hc := range nsHeads.list(ns.Name) {
 		add, gen := hc.addHosts(hosts)
 		if len(add) == 0 {
@@ -1023,8 +1025,11 @@ func nsCaptureAddHosts(ns *Namespace, hosts []string) {
 
 		if err := nsCaptureFanOut(ns, hc, add, gen); err != nil {
 			log.Error("namespace capture %v: start on new hosts: %v", hc.id, err)
+			errs = append(errs, fmt.Errorf("namespace capture %v: start on new hosts: %w", hc.id, err))
 		}
 	}
+
+	return errors.Join(errs...)
 }
 
 // addHosts adds the hosts that a running capture does not have, with a new

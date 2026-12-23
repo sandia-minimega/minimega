@@ -291,8 +291,8 @@ func cliNamespaceAddHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 	}
 	ns.setHosts(next)
 
-	nsCaptureAddHosts(ns, hosts)
-	return ns.sendCCAutoUpdate(added)
+	err = nsCaptureAddHosts(ns, hosts)
+	return errors.Join(err, ns.sendCCAutoUpdate(added))
 }
 
 // sendCCAutoUpdate sends the cc auto-update setting of the namespace to hosts

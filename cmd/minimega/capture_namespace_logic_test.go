@@ -5,6 +5,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/nscapture"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -317,5 +320,25 @@ func TestNSCaptureStopMembersTimeout(t *testing.T) {
 	reconciles.Wait()
 	for _, m := range members {
 		polltest.Within(t, "the end of the member", m.wait)
+	}
+}
+
+// Bug: "ns add-hosts" succeeded when a namespace capture did not start on a new
+// host.
+func TestNSCaptureAddHostsError(t *testing.T) {
+	useFakeEdgeBridges(t, map[string]*fakeEdgeBridge{"br": {start: []error{errors.New("mirror limit")}}})
+	cliTMesh(t)
+	ns := capTNamespace(t, "nscapture-addhosts-error")
+	ns.setHosts(map[string]bool{})
+	ns.ccServer = &ron.Server{}
+	ns.ccAutoUpdate.Store(ccAutoUpdateTrue)
+	newTestHead(t, ns.Name, 1, nil)
+
+	want := fmt.Sprintf("namespace capture 1: start on new hosts: %v: bridge br: mirror limit", hostname)
+	if got := runCmd(t, ns, "ns add-hosts localhost")[0].Error; got != want {
+		t.Errorf("add-hosts: %q, want %q", got, want)
+	}
+	if !ns.hostSet()[hostname] || !ns.ccServer.AutoUpdate() {
+		t.Errorf("hosts %v with auto-update %v, want this host and its setting", ns.hostSet(), ns.ccServer.AutoUpdate())
 	}
 }
