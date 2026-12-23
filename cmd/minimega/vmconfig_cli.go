@@ -385,19 +385,13 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		// The VM can stop using its VLANs, so look up the VLANs again before use
 		ns.vmConfig.Networks = NetConfigs{}
 
+		for i, bond := range ns.vmConfig.Bonds {
+			ns.vmConfig.Bonds[i] = bond.config()
+		}
+
 		ns.configLock.Unlock()
 
-		if err := ns.processVMNets(nets); err != nil {
-			return err
-		}
-
-		// reprocess the bond configs from their original input
-		bonds := []string{}
-		for _, bond := range ns.activeVMConfig().Bonds {
-			bonds = append(bonds, bond.Raw)
-		}
-
-		return ns.processVMBonds(bonds)
+		return ns.processVMNets(nets)
 	}
 
 	// Print the config

@@ -314,6 +314,29 @@ func (old BondConfig) Copy() BondConfig {
 	return cfg
 }
 
+// config returns the bond as it was configured, without what the launch of the
+// VM or "vm net bond" set, so that another VM can make the same bond.
+func (old BondConfig) config() BondConfig {
+	cfg := old.Copy()
+
+	// a generated name is mega_bond and a number
+	if n, ok := strings.CutPrefix(cfg.Name, "mega_bond"); ok {
+		if _, err := strconv.ParseUint(n, 10, 64); err == nil {
+			cfg.Name = ""
+		}
+	}
+
+	// QinQ can come from an interface, and only the original text shows it
+	if raw, err := ParseBondConfig(old.Raw); err == nil {
+		cfg.QinQ = raw.QinQ
+	}
+
+	cfg.Bridge, cfg.VLAN, cfg.Created, cfg.saved = "", 0, false, 0
+	cfg.Raw = cfg.String()
+
+	return cfg
+}
+
 func (c BondConfig) Contains(index int) bool {
 	for _, idx := range c.Interfaces {
 		if idx == index {

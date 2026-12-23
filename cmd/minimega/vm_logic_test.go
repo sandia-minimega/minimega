@@ -14,6 +14,16 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
 
+// vmTKVM returns a running KVM VM with a temp instance folder.
+func vmTKVM(t *testing.T, id int, name string, nets ...NetConfig) *KvmVM {
+	t.Helper()
+
+	cfg := NewVMConfig()
+	cfg.Networks = nets
+	return &KvmVM{BaseVM: &BaseVM{BaseConfig: cfg.BaseConfig, ID: id, Name: name, Namespace: "vmc-test", Type: KVM,
+		State: VM_RUNNING, instancePath: t.TempDir()}, KVMConfig: cfg.KVMConfig}
+}
+
 // vmTVLANs gives the test its own VLAN table.
 func vmTVLANs(t *testing.T) {
 	t.Helper()
@@ -21,6 +31,50 @@ func vmTVLANs(t *testing.T) {
 	old := vlans.Default
 	vlans.Default = vlans.NewVLANs()
 	t.Cleanup(func() { vlans.Default = old })
+}
+
+// Bug: "vm config clone" failed for a bond of "vm net bond", and it used the
+// first text of a bond that an interface left later.
+func TestCloneBondRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bond BondConfig
+		want string
+	}{
+		{"vm net bond", BondConfig{Name: "b0", Mode: "balance-slb", LACP: "off", Fallback: true, Interfaces: []int{0, 1}, Bridge: "br1", VLAN: 100, Created: true}, "0,1,balance-slb,off,b0"},
+		{"generated name", BondConfig{Name: "mega_bond3", Mode: "active-backup", LACP: "active", Interfaces: []int{0, 1}, Created: true}, "0,1,active-backup,active,no-lacp-fallback"},
+		{"an interface left", BondConfig{Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{1}, Raw: "0,1,active-backup"}, "1,active-backup,active"},
+		{"qinq of an interface", BondConfig{Mode: "active-backup", LACP: "active", Fallback: true, QinQ: true, Interfaces: []int{0, 1}, Raw: "0,1,active-backup"}, "0,1,active-backup"},
+		{"qinq of the bond", BondConfig{Mode: "active-backup", LACP: "active", Fallback: true, QinQ: true, Interfaces: []int{0, 1}, Raw: "0,1,active-backup,qinq"}, "0,1,active-backup,qinq"},
+		{"qinq of vm net bond", BondConfig{Mode: "active-backup", LACP: "active", Fallback: true, QinQ: true, Interfaces: []int{0, 1}}, "0,1,active-backup,qinq"},
+		{"name like a generated one", BondConfig{Name: "mega_bond_wan", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}, "0,1,active-backup,mega_bond_wan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := vmTKVM(t, 1, "vm0", NetConfig{Raw: "100"}, NetConfig{Raw: "100"})
+			vm.Bonds = BondConfigs{tc.bond.Copy()}
+			ns := vmcTNamespace(t, vm)
+
+			runCmdOK(t, ns, "vm config clone vm0")
+			want, err := ParseBondConfig(tc.want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want.Raw = strings.TrimSuffix(tc.want, ",mega_bond_wan") // the text of a bond never has such a name
+			if d := cmp.Diff(BondConfigs{*want}, ns.vmConfig.Bonds, vmcTConfigOpts); d != "" {
+				t.Errorf("bonds of the clone (-want +got):\n%s", d)
+			}
+			if d := cmp.Diff(BondConfigs{tc.bond}, vm.Bonds, vmcTConfigOpts); d != "" {
+				t.Errorf("bonds of the VM (-want +got):\n%s", d)
+			}
+
+			// a failed clone must not leave a bond that a launch does not create
+			vm.Networks[0].Raw = "a,b,c,d,e,f"
+			runCmdErr(t, ns, "vm config clone vm0")
+			if ns.vmConfig.Bonds[0].Created {
+				t.Error("the bond of a failed clone counts as created")
+			}
+		})
+	}
 }
 
 // Bug: a saved configuration with a disconnected interface did not load, or it

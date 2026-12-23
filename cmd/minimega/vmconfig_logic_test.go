@@ -458,12 +458,12 @@ func TestVMConfigClone(t *testing.T) {
 		c.UUID = "u-" + name
 		c.Memory = uint64(4096 + id)
 		c.Tags["k"] = name
-		// the VLAN is stale: only Raw is right
+		// the VLAN of a network and the text of a bond are stale
 		c.Networks = NetConfigs{
 			{VLAN: 5, Alias: "old", Raw: "100"},
 			{VLAN: 6, Alias: "old", Raw: "br1,200"},
 		}
-		c.Bonds = BondConfigs{{Mode: "active-backup", Interfaces: []int{0, 1}, Raw: "0,1,balance-slb,off"}}
+		c.Bonds = BondConfigs{{Mode: "active-backup", LACP: "off", Fallback: true, Interfaces: []int{0, 1}, Raw: "0,1,2,balance-slb,active"}}
 		return c
 	}
 	kvmConfig := NewVMConfig().KVMConfig
@@ -523,7 +523,7 @@ func TestVMConfigClone(t *testing.T) {
 				{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: DefaultKVMDriver, Raw: "100"},
 				{Alias: "200", VLAN: 200, Bridge: "br1", Driver: DefaultKVMDriver, Raw: "br1,200"},
 			}
-			want.Bonds = BondConfigs{{Mode: "balance-slb", LACP: "off", Fallback: true, Interfaces: []int{0, 1}, Raw: "0,1,balance-slb,off"}}
+			want.Bonds = BondConfigs{{Mode: "active-backup", LACP: "off", Fallback: true, Interfaces: []int{0, 1}, Raw: "0,1,active-backup,off"}}
 
 			runCmdOK(t, ns, "vm config clone "+tc.target)
 			if d := cmp.Diff(want, ns.vmConfig, vmcTConfigOpts); d != "" {
