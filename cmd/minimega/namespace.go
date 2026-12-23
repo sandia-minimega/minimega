@@ -279,7 +279,8 @@ func (n *Namespace) destroyTaps() error {
 	for t := range n.Taps {
 		tap, err := bridges.FindTap(t)
 		if err != nil {
-			return err
+			// tap went away with its bridge, nothing left to delete
+			continue
 		}
 
 		br, err := getBridge(tap.Bridge)

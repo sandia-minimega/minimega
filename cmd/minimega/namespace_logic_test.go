@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -198,5 +199,29 @@ func TestSaveNameWithEscape(t *testing.T) {
 				t.Errorf("migrate arguments = %q, want the path %q", args, want)
 			}
 		})
+	}
+}
+
+// "clear namespace" failed when a tap went away with its bridge, and the next
+// try panicked: "close of closed channel".
+func TestClearNamespaceTapGone(t *testing.T) {
+	ns := nsTNew(t, "tapped")
+	ns.Taps["gone"] = true
+
+	runCmdOK(t, ns, "clear namespace tapped")
+
+	if got := ListNamespaces(); slices.Contains(got, "tapped") {
+		t.Errorf("namespaces = %v, want no tapped", got)
+	}
+}
+
+// The second Destroy of a namespace panicked.
+func TestDestroyNamespaceTwice(t *testing.T) {
+	ns := nsTNew(t, "twice")
+
+	for i := range 2 {
+		if err := ns.Destroy(); err != nil {
+			t.Errorf("Destroy call %d: %v", i+1, err)
+		}
 	}
 }
