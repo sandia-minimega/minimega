@@ -130,7 +130,11 @@ run in a different namespace than originally intended, read records the active
 namespace when it starts and prepends that namespace to all commands that it
 reads from the file. If it reads a command that would change the active
 namespace, read updates its state so that the new namespace is prepended
-instead.
+instead. "clear namespace" without a name changes it to minimega. "clear
+namespace <name>" and "clear all" do not change it, but "clear all" changes the
+active namespace to minimega. After "ns run clear namespace", read
+keeps its namespace, but the active namespace of each host in the namespace
+changes to minimega.
 
 If the optional argument check is specified then read doesn't execute any of
 the commands in the file. Instead, it checks that all the commands are
@@ -309,12 +313,7 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 		var namespace string
 
 		if !cmd.Nop {
-			for cmd := cmd; cmd != nil; cmd = cmd.Subcommand {
-				// found command to change namespace
-				if strings.HasPrefix(cmd.Original, "namespace") && cmd.Subcommand == nil {
-					namespace = cmd.StringArgs["name"]
-				}
-			}
+			namespace = scriptNamespace(cmd)
 
 			if namespace == "" {
 				// no change in namespace so recompile the command to execute in
@@ -349,6 +348,29 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 		resp.Error = err.Error()
 		respChan <- minicli.Responses{resp}
 	}
+}
+
+// scriptNamespace returns the namespace that cmd changes a script to, or "" if
+// cmd does not change it.
+func scriptNamespace(cmd *minicli.Command) string {
+	last := cmd
+	for last.Subcommand != nil {
+		last = last.Subcommand
+	}
+
+	name := last.StringArgs["name"]
+
+	if hasCommand(last, "namespace") {
+		return name
+	}
+
+	// "mesh send" clears the active namespace of other hosts. "ns run" can also
+	// clear it on this node, but the script keeps its namespace.
+	if hasCommand(last, "clear namespace") && name == "" && !hasCommand(cmd, "mesh send") && !hasCommand(cmd, "ns run") {
+		return DefaultNamespace
+	}
+
+	return ""
 }
 
 func cliStatusUpdates(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {

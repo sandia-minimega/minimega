@@ -344,6 +344,50 @@ func TestReadNamespacePrefix(t *testing.T) {
 	}
 }
 
+// A script stayed in its namespace after a short or quoted form of "namespace"
+// and after "clear namespace".
+func TestReadFollowsNamespace(t *testing.T) {
+	names := []string{"read-ns-a", "read-ns-b", "read-ns-c", DefaultNamespace}
+
+	for _, tc := range []struct{ line, want string }{
+		{"namespace read-ns-b", "read-ns-b"},
+		{"namesp read-ns-b", "read-ns-b"},
+		{`"namespace" read-ns-b`, "read-ns-b"},
+		{".record false namesp read-ns-b", "read-ns-b"},
+		{"clear namespace", DefaultNamespace},
+		{"clear namesp", DefaultNamespace},
+		{".record false clear namespace", DefaultNamespace},
+		{"mesh send all clear namespace", "read-ns-a"},
+		{"ns run clear namespace", "read-ns-a"},
+		{"clear namespace read-ns-c", "read-ns-a"},
+		{"namespace", "read-ns-a"},
+		{"namespace read-ns-b echo x", "read-ns-a"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			cliTFresh(t)
+			ns := cliTNamespace(t, "read-ns-a")
+			cliTActive(t, ns)
+			GetOrCreateNamespace("read-ns-c")
+
+			for _, resp := range cliTRead(t, ns, tc.line+"\nvlans add foo 105\n") {
+				if resp.Error != "" {
+					t.Errorf("error = %q, want none", resp.Error)
+				}
+			}
+
+			var got []string
+			for _, name := range names {
+				if _, err := vlans.GetVLAN(name, "foo"); err == nil {
+					got = append(got, name)
+				}
+			}
+			if diff := cmp.Diff([]string{tc.want}, got); diff != "" {
+				t.Errorf("namespaces with the alias (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestReadErrors(t *testing.T) {
 	cliTFresh(t)
 	ns := cliTNamespace(t, "read-errors")
