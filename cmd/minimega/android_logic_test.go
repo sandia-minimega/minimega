@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -422,6 +423,53 @@ func TestAndroidRelaunchWhileExiting(t *testing.T) {
 	})
 	if got := vm.GetState(); got != VM_QUIT {
 		t.Errorf("state after the kill = %v, want QUIT", got)
+	}
+}
+
+// Bug: the exit of the emulator of a failed launch set the state of the VM after
+// a new start, so a VM with a running emulator had the state QUIT.
+func TestAndroidExitOfOldEmulator(t *testing.T) {
+	for _, tc := range []struct{ name, script string }{
+		{"killed", "kill -9 $$"},
+		{"error", "exit 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := recTAndroid(t, "", nil)
+			if err := os.Mkdir(vm.instancePath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			before := recTPorts()
+			console, _, err := reserveAndroidPortPair(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grpc, err := reserveAndroidGRPCPort(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logFile, err := os.Create(filepath.Join(t.TempDir(), "log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			old := exec.Command("sh", "-c", tc.script)
+			if err := old.Start(); err != nil {
+				t.Fatal(err)
+			}
+			vm.cmd, vm.State = &exec.Cmd{}, VM_RUNNING // the new emulator
+			vm.lock.Unlock()
+
+			polltest.Within(t, "the exit", func() { <-vm.waitForExit(old, logFile, console, grpc) })
+			if got := vm.GetState(); got != VM_RUNNING || vm.Tag("error") != "" {
+				t.Errorf("state %v and error tag %q after the exit of the old emulator, want RUNNING and none", got, vm.Tag("error"))
+			}
+			if diff := cmp.Diff(before, recTPorts()); diff != "" {
+				t.Errorf("reserved ports (-want +got):\n%s", diff)
+			}
+			if err := logFile.Close(); !errors.Is(err, os.ErrClosed) {
+				t.Errorf("close of the log file: %v, want %v", err, os.ErrClosed)
+			}
+		})
 	}
 }
 

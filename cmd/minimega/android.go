@@ -611,6 +611,11 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 		vm.lock.Lock()
 		defer vm.lock.Unlock()
 
+		// after a new start, the state is that of the new emulator
+		if vm.cmd != cmd {
+			return
+		}
+
 		// Check if the process quit for some reason other than being killed.
 		if err != nil && err.Error() != "signal: killed" {
 			vm.setErrorf("android emulator exited: %v", err)
