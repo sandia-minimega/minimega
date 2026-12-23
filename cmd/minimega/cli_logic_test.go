@@ -435,6 +435,48 @@ func TestCLIPreprocessTarRenameFails(t *testing.T) {
 	}
 }
 
+// Bug: an archive whose one member is a link, such as one to /etc, put the link
+// in the files folder, and the command used its target.
+func TestCLIPreprocessTarMemberType(t *testing.T) {
+	testenv.RequireCommands(t, "tar")
+
+	for _, tc := range []struct {
+		name string
+		h    tar.Header
+		want string
+	}{
+		{"link to a folder", tar.Header{Typeflag: tar.TypeSymlink, Linkname: "/etc"}, "a symbolic link"},
+		{"link to nothing", tar.Header{Typeflag: tar.TypeSymlink, Linkname: "none"}, "a symbolic link"},
+		{"FIFO", tar.Header{Typeflag: tar.TypeFifo}, "a FIFO"},
+		{"character device", tar.Header{Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3}, "a device node"},
+		{"block device", tar.Header{Typeflag: tar.TypeBlock, Devmajor: 7}, "a device node"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.want == "a device node" {
+				testenv.RequirePrivileged(t) // tar makes the node
+			}
+
+			var b strings.Builder
+			w := tar.NewWriter(&b)
+			tc.h.Name, tc.h.Mode = "rootfs", 0o644
+			if err := errors.Join(w.WriteHeader(&tc.h), w.Close()); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			path := cliTWrite(t, dir, "a.tar", b.String())
+
+			got, err := cliPreprocess("tar:" + path)
+			wantErr(t, err, "unable to use tar "+path+`: its top-level member "rootfs" is `+tc.want+", want a folder or a regular file")
+			if got != "tar:"+path {
+				t.Errorf("got %q, want the input", got)
+			}
+			if diff := cmp.Diff([]string{"a.tar"}, cliTDir(t, dir)); diff != "" {
+				t.Errorf("files (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestRenameOrReuse(t *testing.T) {
 	dir := t.TempDir()
 	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")

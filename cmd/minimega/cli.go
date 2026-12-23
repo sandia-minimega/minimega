@@ -606,6 +606,22 @@ func renameOrReuse(src, dst string) error {
 	return err
 }
 
+// specialFileType describes a file that is not a folder or a regular file.
+func specialFileType(mode os.FileMode) string {
+	switch {
+	case mode&os.ModeSymlink != 0:
+		return "a symbolic link"
+	case mode&os.ModeDevice != 0:
+		return "a device node"
+	case mode&os.ModeNamedPipe != 0:
+		return "a FIFO"
+	case mode&os.ModeSocket != 0:
+		return "a socket"
+	}
+
+	return "a special file"
+}
+
 // cliPreprocess performs expansion on a single string and returns the update
 // string or an error.
 func cliPreprocess(v string) (string, error) {
@@ -714,6 +730,14 @@ func cliPreprocess(v string) (string, error) {
 			_, err = processWrapper("tar", "-C", tmp, "-xf", path)
 			if err != nil {
 				return v, err
+			}
+
+			fi, err := os.Lstat(filepath.Join(tmp, out))
+			if err != nil {
+				return v, err
+			}
+			if !fi.IsDir() && !fi.Mode().IsRegular() {
+				return v, fmt.Errorf("unable to use tar %v: its top-level member %q is %v, want a folder or a regular file", path, fi.Name(), specialFileType(fi.Mode()))
 			}
 
 			if err := renameOrReuse(filepath.Join(tmp, out), dst); err != nil {
