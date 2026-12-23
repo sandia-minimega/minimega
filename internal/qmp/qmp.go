@@ -312,27 +312,88 @@ func (q *Conn) Screendump(path string) error {
 	return nil
 }
 
-func (q *Conn) SaveDisk(path, device string) error {
+// execute sends a command and returns the "return" member of the reply. It
+// returns the error that QEMU reports, and an error when the connection closes.
+func (q *Conn) execute(command string, args map[string]interface{}) (interface{}, error) {
 	if !q.ready {
-		return ERR_READY
+		return nil, ERR_READY
 	}
 	s := map[string]interface{}{
-		"execute": "drive-backup",
-		"arguments": map[string]interface{}{
-			"device": device,
-			"sync":   "top",
-			"target": path,
-		},
+		"execute": command,
 	}
-	err := q.write(s)
+	if args != nil {
+		s["arguments"] = args
+	}
+	if err := q.write(s); err != nil {
+		return nil, err
+	}
+
+	v, ok := <-q.messageSync
+	if !ok {
+		return nil, fmt.Errorf("%v: qmp connection closed", command)
+	}
+	if e, ok := v["error"]; ok {
+		if m, ok := e.(map[string]interface{}); ok {
+			if desc, ok := m["desc"].(string); ok {
+				return nil, fmt.Errorf("%v: %v", command, desc)
+			}
+		}
+		return nil, fmt.Errorf("%v: %v", command, e)
+	}
+	r, ok := v["return"]
+	if !ok {
+		return nil, fmt.Errorf("%v: reply has no return: %v", command, v)
+	}
+	return r, nil
+}
+
+// BlockdevAdd adds a block node with the blockdev-add options.
+func (q *Conn) BlockdevAdd(options map[string]interface{}) error {
+	_, err := q.execute("blockdev-add", options)
+	return err
+}
+
+// BlockdevDel removes the block node that blockdev-add added.
+func (q *Conn) BlockdevDel(node string) error {
+	_, err := q.execute("blockdev-del", map[string]interface{}{
+		"node-name": node,
+	})
+	return err
+}
+
+// BlockdevBackup starts the job id that copies device to the target node with
+// the sync mode. The job stays in query-jobs after it concludes, until
+// JobDismiss removes it.
+func (q *Conn) BlockdevBackup(id, device, target, sync string) error {
+	_, err := q.execute("blockdev-backup", map[string]interface{}{
+		"job-id":       id,
+		"device":       device,
+		"target":       target,
+		"sync":         sync,
+		"auto-dismiss": false,
+	})
+	return err
+}
+
+// QueryJobs returns the jobs that QEMU has.
+func (q *Conn) QueryJobs() ([]interface{}, error) {
+	r, err := q.execute("query-jobs", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	v := <-q.messageSync
-	if !success(v) {
-		return errors.New("error in qmp SaveDisk")
+	jobs, ok := r.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("query-jobs: unexpected reply: %v", r)
 	}
-	return nil
+	return jobs, nil
+}
+
+// JobDismiss removes the concluded job id.
+func (q *Conn) JobDismiss(id string) error {
+	_, err := q.execute("job-dismiss", map[string]interface{}{
+		"id": id,
+	})
+	return err
 }
 
 func (q *Conn) MigrateDisk(path string) error {
@@ -388,26 +449,6 @@ func (q *Conn) QueryBlock() ([]interface{}, error) {
 		return nil, err
 	}
 	v := <-q.messageSync
-	status := v["return"]
-	if status == nil {
-		return nil, errors.New("received nil status")
-	}
-	return status.([]interface{}), nil
-}
-
-func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
-	if !q.ready {
-		return nil, ERR_READY
-	}
-	s := map[string]interface{}{
-		"execute": "query-block-jobs",
-	}
-	err := q.write(s)
-	if err != nil {
-		return nil, err
-	}
-	v := <-q.messageSync
-
 	status := v["return"]
 	if status == nil {
 		return nil, errors.New("received nil status")
