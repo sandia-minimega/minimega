@@ -162,18 +162,10 @@ func dnsmasqUpstreamInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-
-		if _, ok := dnsmasqServers[id]; ok {
-			for _, upstream := range dnsmasqServers[id].UpstreamServers {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), upstream})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for _, upstream := range dnsmasqServers[id].UpstreamServers {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), upstream})
 		}
 	}
 }
@@ -189,17 +181,10 @@ func dnsmasqHostInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-		if _, ok := dnsmasqServers[id]; ok {
-			for mac, ip := range dnsmasqServers[id].DHCPhosts {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), mac, ip})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for mac, ip := range dnsmasqServers[id].DHCPhosts {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), mac, ip})
 		}
 	}
 }
@@ -215,17 +200,10 @@ func dnsmasqDNSInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-		if _, ok := dnsmasqServers[id]; ok {
-			for ip, host := range dnsmasqServers[id].Hostnames {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ip, host})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for ip, host := range dnsmasqServers[id].Hostnames {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ip, host})
 		}
 	}
 }
@@ -240,17 +218,10 @@ func dnsmasqDHCPOptionInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-		if _, ok := dnsmasqServers[id]; ok {
-			for _, ent := range dnsmasqServers[id].DHCPopts {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ent})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for _, ent := range dnsmasqServers[id].DHCPopts {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ent})
 		}
 	}
 }
