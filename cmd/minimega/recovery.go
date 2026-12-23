@@ -94,6 +94,12 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	cfg, err := readSavedConfig(ns, vm.VMID)
 
+	// a start with no recovery uses the IDs again, so a link can lead to the
+	// folder of a newer VM
+	if cfg.UUID != "" && cfg.UUID != vm.UUID {
+		return fmt.Errorf("its folder has the vm %s now", cfg.UUID)
+	}
+
 	// only the configuration of a container has a filesystem path
 	if cfg.FilesystemPath != "" {
 		log.Warn("skipping recovery of container %s (ID: %s): container recovery is not supported", name, vm.VMID)

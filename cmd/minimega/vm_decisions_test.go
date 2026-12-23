@@ -294,7 +294,7 @@ func TestCloneMACAfterRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			vm.lock.Unlock()
-			recTVM(t, ns, 7, map[string]string{"name": "vm7", "state": "QUIT", "taps": "cft0\ncft1\ncft2"})
+			vm.UUID = recTVM(t, ns, 7, map[string]string{"name": "vm7", "state": "QUIT", "taps": "cft0\ncft1\ncft2"})
 			vm.instancePath = filepath.Join(*f_base, "7")
 			if err := writeVMConfig(vm); err != nil {
 				t.Fatal(err)

@@ -853,6 +853,31 @@ func TestRecoverSkippedVMOldLink(t *testing.T) {
 	}
 }
 
+// Bug: a link of an older minimega to the folder of a newer VM recovered that VM
+// in two namespaces, and "clear namespace" of the older one removed its folder.
+func TestRecoverOldLink(t *testing.T) {
+	old := recTNamespace(t)
+	ns := GetOrCreateNamespace(old.Name + "-new")
+	files := map[string]string{"name": "vm7", "config": "", "state": "QUIT"}
+	recTVM(t, old, 7, files)
+	uuid := recTVM(t, ns, 7, files)
+	config := filepath.Join(*f_base, "7", "config")
+	if err := os.WriteFile(config, []byte("vm config backchannel false\nvm config uuid "+uuid+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := recTKVM(t, ns, 7).GetUUID(); got != uuid {
+		t.Errorf("UUID of the recovered VM = %v, want %v", got, uuid)
+	}
+	if len(old.VMs.m) != 0 {
+		t.Errorf("VMs of the older namespace = %v, want none", old.VMs.m)
+	}
+}
+
 // Bug: the port of a skipped VM stayed on a bridge that existed before minimega
 // when minimega stopped.
 func TestRecoverSkippedVMStop(t *testing.T) {
