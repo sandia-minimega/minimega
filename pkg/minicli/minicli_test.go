@@ -7,6 +7,7 @@ package minicli_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -329,5 +330,87 @@ func TestCompileCommentRecorded(t *testing.T) {
 
 	if got, want := History(), "# configure rack 3"; got != want {
 		t.Errorf("got history %q, want %q", got, want)
+	}
+}
+
+// TestHistoryConcurrent processes recorded commands at the same time, as
+// separate command socket connections do. Run with -race.
+func TestHistoryConcurrent(t *testing.T) {
+	Reset()
+	defer Reset()
+
+	MustRegister(&Handler{
+		Patterns: []string{"noop"},
+		Call:     func(c *Command, out chan<- Responses) { out <- Responses{&Response{}} },
+	})
+
+	const n = 50
+
+	done := make(chan struct{})
+
+	for i := 0; i < n; i++ {
+		go func() {
+			defer func() { done <- struct{}{} }()
+
+			c, err := Compile("noop")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+
+			c.Record = true
+
+			for range ProcessCommand(c) {
+			}
+
+			History()
+		}()
+	}
+
+	for i := 0; i < n; i++ {
+		<-done
+	}
+
+	// ProcessCommand records the command after it closes the channel
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		got := strings.Count(History(), "noop")
+		if got == n {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("history has %d commands, want %d", got, n)
+		}
+	}
+}
+
+// A compiled command knows the handler of each of its levels.
+func TestCommandHandler(t *testing.T) {
+	Reset()
+	defer Reset()
+
+	outer := &Handler{
+		Patterns: []string{"wrap (command)"},
+		Call:     func(c *Command, out chan<- Responses) {},
+	}
+	inner := &Handler{
+		Patterns: []string{"noop", "noop <again,>"},
+		Call:     func(c *Command, out chan<- Responses) {},
+	}
+
+	MustRegister(outer)
+	MustRegister(inner)
+
+	c, err := Compile("wrap noop again")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if c.Handler() != outer || c.Subcommand.Handler() != inner {
+		t.Errorf("handlers = %p, %p, want %p, %p", c.Handler(), c.Subcommand.Handler(), outer, inner)
+	}
+
+	if got := (&Command{}).Handler(); got != nil {
+		t.Errorf("handler of a command that was not compiled = %p, want nil", got)
 	}
 }

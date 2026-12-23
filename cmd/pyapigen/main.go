@@ -77,6 +77,12 @@ func main() {
 		for _, pattern := range h.PatternItems {
 			name := genName(pattern)
 
+			// The cc_with_filter method of the template sends these commands
+			// and quotes the filter, see template.go.
+			if strings.HasPrefix(name, "cc_with_filter") {
+				continue
+			}
+
 			if _, ok := cmds[name]; !ok {
 				cmds[name] = &Command{
 					Name: name,

@@ -105,6 +105,10 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 - **Text pasted through VNC is typed as keys** (printable ASCII, about 50
   characters each second), unless the VM was launched with
   `vm config bidirectional-copy-paste true`. Bare-metal VMs have no VNC.
+- **A `cc` command with the wrong filter gives no error.** A connection that has
+  not set or cleared a `cc filter`, such as each `minimega -e`, uses the one
+  that any connection set last in the namespace. In a program, name the filter
+  in the command: `cc with-filter uuid=<uuid> exec <command>`.
 - **`cc auto-update` updates only clients that show `auto-update`** in the
   `capabilities` column of `cc clients`.
 - **One host runs at most 64 Android VMs.**

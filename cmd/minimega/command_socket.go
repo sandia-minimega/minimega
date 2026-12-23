@@ -48,6 +48,12 @@ func commandSocketRemove() {
 }
 
 func commandSocketHandle(c net.Conn) {
+	// The commands of this connection are one session, see ccFilters. The
+	// connection is closed before the session is dropped, which can wait for
+	// the namespaces.
+	session := newSocketSession()
+	defer dropCCSession(session)
+
 	defer c.Close()
 
 	// mu guards enc and inflight. The status goroutine checks inflight and
@@ -174,6 +180,8 @@ func commandSocketHandle(c net.Conn) {
 		if hasCommand(cmd, "read") {
 			cmd.SetRecord(false)
 		}
+
+		cmd.SetSession(session)
 
 		mu.Lock()
 		inflight = true
