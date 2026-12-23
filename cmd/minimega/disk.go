@@ -195,8 +195,7 @@ func lockedInode(locks string, dev, ino uint64) bool {
 func diskCreate(format, dst, size string) error {
 	out, err := processWrapper("qemu-img", "create", "-f", format, "--", dst, size)
 	if err != nil {
-		log.Error("diskCreate: %v", out)
-		return err
+		return fmt.Errorf("[image %s] %v: %v", dst, out, err)
 	}
 	return nil
 }

@@ -291,7 +291,7 @@ func cliDiskSnapshot(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 	if dst == "" {
 		f, err := os.CreateTemp(*f_iomBase, "snapshot")
 		if err != nil {
-			return errors.New("could not create a dst image")
+			return fmt.Errorf("could not create a dst image: %w", err)
 		}
 
 		dst = f.Name()

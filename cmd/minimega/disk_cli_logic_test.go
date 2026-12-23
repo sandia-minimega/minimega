@@ -96,7 +96,7 @@ func TestDiskCommandErrors(t *testing.T) {
 		fail string // the subcommand of qemu-img that fails
 		want string
 	}{
-		{"disk create raw a 1G", "create", ""},
+		{"disk create raw a 1G", "create", "[image FILES/a] boom: exit status 1"},
 		{"disk commit a", "commit", "[image FILES/a] boom: exit status 1"},
 		{"disk resize a 1G", "resize", "[image FILES/a] boom: exit status 1"},
 		{"disk rebase a", "rebase", "[image FILES/a] boom: exit status 1"},
@@ -138,7 +138,10 @@ func TestDiskCommandErrors(t *testing.T) {
 		h := diskTNew(t)
 		*f_iomBase = h.dir + "/none"
 
-		runCmdErr(t, h.ns, "disk snapshot base")
+		got := runCmdErr(t, h.ns, "disk snapshot base")
+		if want := "could not create a dst image: open " + *f_iomBase + "/snapshot"; !strings.HasPrefix(got, want) || !strings.Contains(got, "no such file or directory") {
+			t.Errorf("error = %q, want it to start with %q and to give the reason", got, want)
+		}
 		if calls := h.calls(t); calls != nil {
 			t.Errorf("calls = %q, want none", calls)
 		}
