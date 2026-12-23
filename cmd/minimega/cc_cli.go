@@ -1337,6 +1337,16 @@ func ccMountOpts(port int) string {
 	return fmt.Sprintf("trans=tcp,port=%v,version=9p2000,msize=%v", port, ccMountMsize)
 }
 
+// ccMountCommand returns the command that makes the host of the VM with the UUID
+// serve the files of the VM.
+func ccMountCommand(ns *Namespace, uuid string) *minicli.Command {
+	cmd := minicli.MustCompilef("namespace %v cc mount %v", ns.Name, quoteArg(uuid))
+	cmd.SetSource(ns.Name)
+	cmd.SetRecord(false)
+
+	return cmd
+}
+
 func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 	ns := resolveNamespace(c)
 
@@ -1455,11 +1465,7 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	// VM is running on a remote host
-	cmd := minicli.MustCompilef("namespace %v cc mount %v", ns.Name, vm.GetUUID())
-	cmd.SetSource(ns.Name)
-	cmd.SetRecord(false)
-
-	respChan2, err := meshageSend(cmd, vm.GetHost())
+	respChan2, err := meshageSend(ccMountCommand(ns, vm.GetUUID()), vm.GetHost())
 	if err != nil {
 		resp.Error = err.Error()
 
@@ -1529,7 +1535,7 @@ func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts m
 	for uuid, mnt := range mounts {
 		host, _, _ := strings.Cut(mnt.Addr, ":")
 		if _, ok := ns.ccMounts[uuid]; !ok {
-			gone[host] = append(gone[host], "clear cc mount "+uuid)
+			gone[host] = append(gone[host], "clear cc mount "+quoteArg(uuid))
 		} else if host != hostname && mnt.matches(uuid, id) {
 			busy[host] = true
 		}

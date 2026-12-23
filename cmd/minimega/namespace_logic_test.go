@@ -2136,3 +2136,42 @@ func TestClearCCMountRemote(t *testing.T) {
 		}
 	})
 }
+
+// Bug: the host of a VM looked for a different UUID when the UUID had a "#" or a
+// space, so "cc mount" failed and "clear cc mount" kept the connection.
+func TestCCMountQuotesUUID(t *testing.T) {
+	for _, uuid := range []string{"7#x", "a b", `a"b`} {
+		t.Run(uuid, func(t *testing.T) {
+			ns := nsTNew(t, "mountquote")
+			vm := nsTVM(1, ns.Name, "vm")
+			vm.UUID = uuid
+			ns.VMs.m[1] = vm
+
+			// the host finds the VM, which has no miniccc client
+			got := meshageExec(meshageCommand{Command: *ccMountCommand(ns, uuid)})
+			if want := "no such client: " + uuid; got.Error != want {
+				t.Errorf("error of cc mount = %q, want %q", got.Error, want)
+			}
+
+			// the unmount of uuid-a failed, and the one of the VM did not
+			ns.setHosts(map[string]bool{"busy": true})
+			mounts := map[string]ccMount{"uuid-a": {Name: "a", Addr: "busy:1"}, uuid: {Name: "vm", Addr: "busy:2"}}
+			ns.ccMounts = map[string]ccMount{"uuid-a": mounts["uuid-a"]}
+			cmds := clearCCMountCommands(ns, minicli.MustCompile("clear cc mount"), "", mounts)
+			if len(cmds) != 1 {
+				t.Fatalf("got %d commands, want 1", len(cmds))
+			}
+
+			// the host busy has both mounts
+			ns.ccMounts = maps.Clone(mounts)
+			cmd := cmds[0].Subcommand
+			cmd.SetSource(ns.Name)
+			if got := meshageExec(meshageCommand{Command: *cmd}); got.Error != "" {
+				t.Errorf("%v: %v", cmd.Original, got.Error)
+			}
+			if diff := cmp.Diff([]string{"uuid-a"}, slices.Sorted(maps.Keys(ns.ccMounts))); diff != "" {
+				t.Errorf("mounts after %v (-want +got):\n%s", cmd.Original, diff)
+			}
+		})
+	}
+}
