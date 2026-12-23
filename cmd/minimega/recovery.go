@@ -17,7 +17,9 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-func recover() error {
+// recoverState recovers the VLANs, taps, VMs, bridges, and mirrors of a minimega
+// that ended before this one.
+func recoverState() error {
 	log.Info("attempting to recover any vms from previous minimega instances")
 
 	if err := recoverVLANs(); err != nil {

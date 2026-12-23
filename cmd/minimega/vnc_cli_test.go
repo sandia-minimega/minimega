@@ -550,7 +550,7 @@ func TestVNCRecordingsStopOnRecoveredVMExit(t *testing.T) {
 		namespaceLock.Unlock()
 	})
 
-	if err := recover(); err != nil {
+	if err := recoverState(); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 

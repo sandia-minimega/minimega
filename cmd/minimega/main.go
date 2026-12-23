@@ -330,7 +330,7 @@ func main() {
 	}
 
 	if *f_recover { // has to happen after meshageNode is created
-		if err := recover(); err != nil {
+		if err := recoverState(); err != nil {
 			log.Fatal("recovery failed: %v", err)
 		}
 	}
