@@ -235,3 +235,66 @@ func TestVMConfigOverrideCopy(t *testing.T) {
 		t.Errorf("saved overrides = %v, want %v", got, want)
 	}
 }
+
+// Bug: a negative interface index ended minimega.
+func TestNegativeInterfaceIndex(t *testing.T) {
+	for _, tc := range []struct{ cmd, err string }{
+		{"vm net connect vm0 -1 100", "no network -1, VM only has 1 networks"},
+		{"vm net disconnect vm0 -1", "no network -1, VM only has 1 networks"},
+		{"vm net bond vm0 -1,0 active-backup active", "interface -1 not found for vm vm0"},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			vm := testVM(KVM, VM_QUIT).(*KvmVM)
+			vm.Name = "vm0"
+			vm.instancePath = t.TempDir()
+			vm.Networks = NetConfigs{{VLAN: 100, Bridge: "b", Tap: "t"}}
+			ns := vmcTNamespace(t, vm)
+
+			if got := runCmdErr(t, ns, tc.cmd); got != tc.err {
+				t.Errorf("error %q, want %q", got, tc.err)
+			}
+			if len(vm.Bonds) != 0 {
+				t.Errorf("the VM has the bonds %v", vm.Bonds)
+			}
+		})
+	}
+
+	// a container that did not start has checks of its own
+	for _, cmd := range []string{"vm net connect ct0 -1 100", "vm net disconnect ct0 -1"} {
+		t.Run(cmd, func(t *testing.T) {
+			vm := testVM(CONTAINER, VM_BUILDING).(*ContainerVM)
+			vm.Name = "ct0"
+			vm.instancePath = t.TempDir()
+			vm.Networks = NetConfigs{{VLAN: 100, Bridge: "b"}}
+			ns := vmcTNamespace(t, vm)
+
+			if got, want := runCmdErr(t, ns, cmd), "no network -1, container only has 1 networks"; got != want {
+				t.Errorf("error %q, want %q", got, want)
+			}
+		})
+	}
+
+	const line = "vm config bonds -1,0,active-backup"
+
+	t.Run(line, func(t *testing.T) {
+		ns := vmcTNamespace(t)
+		runCmdOK(t, ns, "vm config bonds 0,1,active-backup")
+
+		want := "invalid interface index -1 provided in bondspec"
+		if got := runCmdErr(t, ns, line); got != want {
+			t.Errorf("error %q, want %q", got, want)
+		}
+		if b := ns.vmConfig.Bonds; len(b) != 1 || b[0].Raw != "0,1,active-backup" {
+			t.Errorf("bonds = %+v, want the bonds from before", b)
+		}
+	})
+
+	t.Run("read", func(t *testing.T) {
+		vmcTNamespace(t)
+
+		c := vmcTRead(t, []byte("vm config qemu no-such-qemu\nvm config networks 100\n"+line+"\n"))
+		if len(c.Networks) != 1 || len(c.Bonds) != 0 {
+			t.Errorf("read networks %v and bonds %v, want one network and no bond", c.Networks, c.Bonds)
+		}
+	})
+}

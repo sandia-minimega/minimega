@@ -1292,7 +1292,7 @@ func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 		return vm.BaseVM.networkConnect(pos, vlan, bridge)
 	}
 
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, container only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -1321,7 +1321,7 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 		return vm.BaseVM.networkDisconnect(pos)
 	}
 
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, container only has %v networks", pos, len(vm.Networks))
 	}
 
