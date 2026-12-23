@@ -479,7 +479,7 @@ func (vm *AndroidVM) launch() error {
 		return vm.setErrorf("unable to connect to android QMP socket: %v", err)
 	}
 
-	go vm.qmpLogger()
+	go vm.qmpLogger(vm.q)
 
 	vm.waitToKill(cmd, waitChan)
 
@@ -651,8 +651,9 @@ func (vm *AndroidVM) waitToKill(cmd *exec.Cmd, done chan struct{}) {
 	}()
 }
 
-func (vm *AndroidVM) qmpLogger() {
-	for v := vm.q.Message(); v != nil; v = vm.q.Message() {
+// qmpLogger logs the messages of q, because a relaunch replaces vm.q.
+func (vm *AndroidVM) qmpLogger(q qmp.Conn) {
+	for v := q.Message(); v != nil; v = q.Message() {
 		log.Info("Android VM %v received asynchronous QMP message: %v", vm.ID, v)
 	}
 }

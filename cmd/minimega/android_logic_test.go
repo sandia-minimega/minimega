@@ -5,12 +5,18 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
@@ -57,6 +63,14 @@ fi`)
 	}
 
 	return vm
+}
+
+// recTPorts lists the ports that Android VMs hold.
+func recTPorts() []int {
+	androidPortMu.Lock()
+	defer androidPortMu.Unlock()
+
+	return slices.Sorted(maps.Keys(androidReservedPort))
 }
 
 // Bug: a launch that could not make the folder of the VM left it in BUILDING, and
@@ -136,4 +150,126 @@ func recTLaunchWithoutFolder(t *testing.T, file string) {
 			t.Error(err)
 		}
 	})
+}
+
+// Bug: after a relaunch, the QMP logger of the old emulator read the new
+// connection, which was a data race.
+func TestAndroidLifecycle(t *testing.T) {
+	disk, sdk := filepath.Join(t.TempDir(), "disk.qcow2"), t.TempDir()
+	if err := os.WriteFile(disk, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LD_LIBRARY_PATH", "/no/lib")
+
+	vm := recTAndroid(t, `echo "args $*"; echo "sdk $ANDROID_SDK_ROOT"; echo "lib $LD_LIBRARY_PATH"; echo end; exec sleep 60`, func(c *VMConfig) {
+		c.Disks = DiskConfigs{{Path: disk}}
+		c.Snapshot = true
+		c.SDKPath = sdk
+	})
+	if err := os.Mkdir(vm.instancePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := recTQMP(t, vm.path("qmp"), nil)
+	before := recTPorts()
+
+	if err := vm.Launch(); err != nil {
+		t.Fatal(err)
+	}
+	pid := vm.GetPID()
+
+	ports := append([]int{vm.ConsolePort, vm.ConsolePort + 1, vm.GRPCPort}, before...)
+	slices.Sort(ports)
+	if diff := cmp.Diff(ports, recTPorts()); diff != "" {
+		t.Errorf("reserved ports (-want +got):\n%s", diff)
+	}
+
+	var out string
+	polltest.Until(t, "emulator printed its arguments", func() bool {
+		b, err := os.ReadFile(vm.path("android-emulator.log"))
+		out = string(b)
+		return err == nil && strings.HasSuffix(out, "\nend\n")
+	})
+	lib := filepath.Join(sdk, "emulator", "lib")
+	for _, want := range []string{
+		fmt.Sprintf("args -avd Pixel_9a -port %d ", vm.ConsolePort),
+		fmt.Sprintf(" -grpc %d ", vm.GRPCPort),
+		vm.path("disk-0.qcow2"),
+		"\nsdk " + sdk + "\n",
+		"\nlib /no/lib:" + lib + ":" + lib + "64:" + filepath.Join(lib+"64", "qt", "lib") + "\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the emulator printed %q, want %q in it", out, want)
+		}
+	}
+	if _, err := os.Stat(vm.path("disk-0.qcow2")); err != nil {
+		t.Errorf("snapshot of the disk: %v", err)
+	}
+
+	info := func(field, want string) {
+		t.Helper()
+		if got, err := vm.Info(field); err != nil || got != want {
+			t.Errorf("Info(%q) = %q, %v; want %q", field, got, err, want)
+		}
+	}
+	info("android_serial", fmt.Sprintf("emulator-%d", vm.ConsolePort))
+	info("pid", strconv.Itoa(pid))
+	info("android-no-window", "true")
+	if stats, err := vm.ProcStats(); err != nil || stats[pid] == nil {
+		t.Errorf("ProcStats() = %v, %v; want the stats of process %v", stats, err, pid)
+	}
+
+	if err := vm.Stop(); err == nil {
+		t.Error("Stop() before the first start succeeded")
+	}
+	for range 2 {
+		if err := vm.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := vm.GetState(); got != VM_RUNNING {
+		t.Errorf("state after the start = %v, want RUNNING", got)
+	}
+	if err := vm.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := vm.GetState(); got != VM_PAUSED {
+		t.Errorf("state after the stop = %v, want PAUSED", got)
+	}
+	if cont, stop := len(f.executed("cont")), len(f.executed("stop")); cont != 1 || stop != 1 {
+		t.Errorf("QMP got cont %v times and stop %v times, want 1 and 1", cont, stop)
+	}
+
+	polltest.Within(t, "kill", func() {
+		if err := vm.Kill(); err != nil {
+			t.Error(err)
+		}
+	})
+	if got := vm.GetState(); got != VM_QUIT {
+		t.Errorf("state after the kill = %v, want QUIT", got)
+	}
+	polltest.Until(t, "ports are free", func() bool { return slices.Equal(recTPorts(), before) })
+	vm.GRPCPort = 0
+	info("android_grpc_port", "")
+
+	// the emulator of the relaunch fails
+	end := filepath.Join(t.TempDir(), "end")
+	nsTTool(t, "emulator", "while [ ! -e "+end+" ]; do sleep 0.01; done; exit 3")
+	if err := vm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(end, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, "state ERROR", func() bool { return vm.GetState() == VM_ERROR })
+	if got, want := vm.Tag("error"), "android emulator exited: exit status 3"; got != want {
+		t.Errorf("error tag = %q, want %q", got, want)
+	}
+	polltest.Until(t, "ports are free", func() bool { return slices.Equal(recTPorts(), before) })
+
+	if err := vm.Flush(); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(vm.instancePath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("VM folder after the flush: %v", err)
+	}
 }
