@@ -118,7 +118,7 @@ func getBridge(b string) (*bridge.Bridge, error) {
 		return nil, err
 	}
 
-	mustWrite(filepath.Join(*f_base, "bridges"), bridgeInfo())
+	writeState("bridges", bridgeInfo)
 
 	return br, nil
 }
@@ -131,7 +131,7 @@ func getExistingBridge(b string) (*bridge.Bridge, error) {
 		return nil, err
 	}
 
-	mustWrite(filepath.Join(*f_base, "bridges"), bridgeInfo())
+	writeState("bridges", bridgeInfo)
 
 	return br, nil
 }
@@ -177,7 +177,7 @@ func hostTapCreate(ns, b, tap string, v int) (string, error) {
 	tap, err = br.CreateHostTap(tap, v)
 	if err == nil {
 		br.SetTapOwner(tap, ns, "")
-		mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+		writeState("taps", hostTapInfo)
 	}
 
 	return tap, err
@@ -242,9 +242,9 @@ func hostTapDelete(ns *Namespace, s string) error {
 		}
 
 		err = errors.Join(errs...)
-		mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+		writeState("taps", hostTapInfo)
 	} else if err = delTap(s); err == nil {
-		mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+		writeState("taps", hostTapInfo)
 	}
 
 	// remove the deleted taps before the command returns

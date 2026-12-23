@@ -188,6 +188,16 @@ The destroy of a bridge also removes the netflow object of the bridge. It does
 not acquire `netflowLock`, and holds only the lock of the `bridge` package. A
 writer that opens its output during that time does not start.
 
+<a id="TOC_1.2.11."></a>
+
+#### `stateMu`
+
+`stateMu` lets one write of the state files `vlans`, `taps`, and `bridges` run at
+a time. `writeState` holds it while it makes the text and writes the file. While
+you hold it, take only the lock of the bridges or the lock of the VLANs, which
+the texts need. You can hold `namespaceLock` or `VM.lock` when you call
+`writeState`. Do not hold `tapMu`.
+
 <a id="TOC_1.3."></a>
 
 ### Hierarchy of locks

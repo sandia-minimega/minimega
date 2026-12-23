@@ -5,8 +5,9 @@
 package main
 
 import (
-	"path/filepath"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -14,6 +15,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // netTAliases returns the sorted rows of the VLAN table, with the namespaces.
@@ -36,7 +38,7 @@ func TestVLANsFileRoundTrip(t *testing.T) {
 			}
 		}
 		want := netTAliases()
-		mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+		writeState("vlans", vlanInfo)
 
 		vlans.Default = vlans.NewVLANs()
 		if err := recoverVLANs(); err != nil {
@@ -68,4 +70,34 @@ func TestVLANsFileRoundTrip(t *testing.T) {
 			t.Errorf("recovered aliases (-want +got):\n%s", diff)
 		}
 	})
+}
+
+// netTLines returns the sorted lines of s. The rows of a state file have no order.
+func netTLines(s string) []string {
+	lines := strings.Split(s, "\n")
+	slices.Sort(lines)
+	return lines
+}
+
+// Bug: two commands wrote a state file at the same time, so that it missed the
+// newest row or mixed two texts.
+func TestStateFilesInParallel(t *testing.T) {
+	setupClearVLANsBlacklist(t)
+	ns := &Namespace{Name: "ns"}
+
+	for i := range 100 {
+		cliTParallel(8, func(n int) {
+			// with a source, the command does not tell the mesh
+			c := &minicli.Command{Source: ns.Name, StringArgs: map[string]string{
+				"alias": fmt.Sprintf("lan%d", 8*i+n), "vlan": fmt.Sprint(8*i + n),
+			}}
+			if err := cliVLANsAdd(ns, c, &minicli.Response{}); err != nil {
+				t.Error(err)
+			}
+		})
+
+		if diff := cmp.Diff(netTLines(vlanInfo()), netTLines(netTFile(t, "vlans"))); diff != "" {
+			t.Fatalf("vlans file after round %d (-want +got):\n%s", i, diff)
+		}
+	}
 }

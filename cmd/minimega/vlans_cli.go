@@ -7,7 +7,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -181,7 +180,7 @@ func cliVLANsAdd(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	err = vlans.AddAlias(ns.Name, alias, vlan)
 	if err == nil {
 		// update file so that we have a copy of the vlans if minimega crashes
-		mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+		writeState("vlans", vlanInfo)
 
 		if c.Source == "" {
 			broadcastVLANAlias(ns.Name, alias, vlan)
@@ -270,7 +269,7 @@ func cliClearVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 	}
 
 	vlans.Delete(ns.Name, prefix)
-	mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+	writeState("vlans", vlanInfo)
 
 	return nil
 }
@@ -311,7 +310,7 @@ func cliClearVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Res
 		return err
 	}
 
-	mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+	writeState("vlans", vlanInfo)
 
 	return nil
 }

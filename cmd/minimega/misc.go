@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 	"unicode"
@@ -312,6 +313,20 @@ func mustWrite(fpath, data string) {
 	}
 }
 
+// stateMu lets one write of the files vlans, taps, and bridges run at a time.
+// Take only the locks that the texts of these files need while you hold it.
+var stateMu sync.Mutex
+
+// writeState writes the text of info to the state file name in the base
+// directory. It calls info with stateMu held, so the last write has the newest
+// state.
+func writeState(name string, info func() string) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+
+	mustWrite(filepath.Join(*f_base, name), info())
+}
+
 // marshal returns the JSON-marshaled version of `v`. If we are unable to
 // marshal it for whatever reason, we log an error and return an empty string.
 func marshal(v interface{}) string {
@@ -368,7 +383,7 @@ func lookupVLAN(namespace, alias string) (int, error) {
 
 	if created {
 		// update file so that we have a copy of the vlans if minimega crashes
-		mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+		writeState("vlans", vlanInfo)
 
 		broadcastVLANAlias(namespace, alias, vlan)
 	}
