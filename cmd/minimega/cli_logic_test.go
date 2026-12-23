@@ -1,0 +1,67 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package main
+
+import (
+	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+)
+
+// cliTNamespace registers a new namespace that has only this host.
+func cliTNamespace(t *testing.T, name string) *Namespace {
+	t.Helper()
+
+	setTestHostname()
+	ns := &Namespace{Name: name, Hosts: map[string]bool{hostname: true}, Bridges: map[string]uint32{}}
+	addTestNamespace(t, ns)
+
+	return ns
+}
+
+// cliTMesh sets meshageNode to a node with no peers. The restore takes
+// meshageCommandLock, because meshageSend reads meshageNode under it.
+func cliTMesh(t *testing.T) {
+	t.Helper()
+
+	old := meshageNode
+	meshageNode = &meshage.Node{}
+	t.Cleanup(func() {
+		meshageCommandLock.Lock()
+		defer meshageCommandLock.Unlock()
+
+		meshageNode = old
+	})
+}
+
+// cliTFiles gives the test an empty files folder and an iom with no files. It
+// returns the folder.
+func cliTFiles(t *testing.T) string {
+	t.Helper()
+
+	useEmptyMesh(t)
+
+	old := *f_iomBase
+	*f_iomBase = t.TempDir()
+	t.Cleanup(func() { *f_iomBase = old })
+
+	return *f_iomBase
+}
+
+// cliTFresh gives the test its own namespaces, VLANs, and base folder, a mesh
+// with no peers, and an empty files folder. It destroys each namespace that a
+// command makes. Handmade namespaces must be added after it.
+func cliTFresh(t *testing.T) {
+	t.Helper()
+
+	cliTFiles(t)
+	setupClearVLANsBlacklist(t)
+	cliTMesh(t)
+	t.Cleanup(func() {
+		if err := DestroyNamespace(Wildcard); err != nil {
+			t.Error(err)
+		}
+	})
+}

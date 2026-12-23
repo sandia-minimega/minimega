@@ -342,7 +342,7 @@ func lookupVLAN(namespace, alias string) (int, error) {
 // broadcastVLANAlias sends an alias update to all mesh nodes. The source
 // marker prevents recipients from broadcasting the update again.
 func broadcastVLANAlias(namespace, alias string, vlan int) {
-	cmd := minicli.MustCompilef("namespace %v vlans add %q %v", namespace, alias, vlan)
+	cmd := minicli.MustCompilef("namespace %v vlans add %v %v", namespace, quoteArg(alias), vlan)
 	cmd.SetRecord(false)
 	cmd.SetSource(namespace)
 

@@ -486,20 +486,22 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 	// create a random key for these tunnels
 	key := rand.Uint32()
 
+	quoted := forceQuoteArg(b)
+
 	// compute targets for each host, pairwise for now
 	for host, hosts := range mesh(hosts, true) {
 		// enable rstp before creating any tunnels because loops are bad
-		cmd := minicli.MustCompilef("mesh send %q bridge config %q rstp_enable=true", host, b)
+		cmd := minicli.MustCompilef("mesh send %q bridge config %v rstp_enable=true", host, quoted)
 		if host == hostname {
-			cmd = minicli.MustCompilef("bridge config %q rstp_enable=true", b)
+			cmd = minicli.MustCompilef("bridge config %v rstp_enable=true", quoted)
 		}
 
 		cmds = append(cmds, cmd)
 
 		for _, host2 := range hosts {
-			cmd := minicli.MustCompilef("mesh send %q bridge tunnel %v %q %v %v", host, tunnel, b, ips[host2], key)
+			cmd := minicli.MustCompilef("mesh send %q bridge tunnel %v %v %v %v", host, tunnel, quoted, ips[host2], key)
 			if host == hostname {
-				cmd = minicli.MustCompilef("bridge tunnel %v %q %v %v", tunnel, b, ips[host2], key)
+				cmd = minicli.MustCompilef("bridge tunnel %v %v %v %v", tunnel, quoted, ips[host2], key)
 			}
 
 			cmds = append(cmds, cmd)
@@ -529,9 +531,9 @@ func cliNamespaceDelBridge(ns *Namespace, c *minicli.Command, resp *minicli.Resp
 	cmds := []*minicli.Command{}
 
 	for host := range ns.Hosts {
-		cmd := minicli.MustCompilef("mesh send %q bridge destroy %q", host, b)
+		cmd := minicli.MustCompilef("mesh send %q bridge destroy %v", host, forceQuoteArg(b))
 		if host == hostname {
-			cmd = minicli.MustCompilef("bridge destroy %q", b)
+			cmd = minicli.MustCompilef("bridge destroy %v", forceQuoteArg(b))
 		}
 
 		cmds = append(cmds, cmd)
@@ -625,7 +627,7 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 		cmds := []*minicli.Command{}
 
 		for b := range ns.Bridges {
-			cmd := minicli.MustCompilef("namespace %q ns del-bridge %q", name, b)
+			cmd := minicli.MustCompilef("namespace %q ns del-bridge %v", name, forceQuoteArg(b))
 			cmds = append(cmds, cmd)
 		}
 
