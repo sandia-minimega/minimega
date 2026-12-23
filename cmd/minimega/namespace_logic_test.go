@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -169,48 +170,221 @@ func TestSaveUsesItsNamespace(t *testing.T) {
 	}
 }
 
-// "ns save" of a name with a space ended the process.
-func TestSaveNameWithSpace(t *testing.T) {
+// nsTSaved returns the state path and the disks that a launch script gives, and
+// checks that each line compiles.
+func nsTSaved(t *testing.T, dir string) (state string, disks []string) {
+	t.Helper()
+
+	b, err := os.ReadFile(filepath.Join(dir, "launch.mm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		c, err := minicli.Compile(line)
+		if err != nil {
+			t.Errorf("%q does not compile: %v", line, err)
+		}
+		if c == nil {
+			continue
+		}
+		// a later line replaces the values
+		if strings.HasPrefix(line, "vm config state ") {
+			state = c.StringArgs["value"]
+		} else if strings.HasPrefix(line, "vm config disks ") {
+			disks = c.ListArgs["diskspec"]
+		}
+	}
+	return state, disks
+}
+
+// nsTShellPath returns the path that the shell gives to cat for an exec URI.
+func nsTShellPath(t *testing.T, uri, prefix string) string {
+	t.Helper()
+
+	arg, ok := strings.CutPrefix(uri, prefix)
+	if !ok {
+		t.Fatalf("URI = %q, want the start %q", uri, prefix)
+	}
+	out, err := exec.Command("/bin/sh", "-c", "printf '%s|' "+arg).Output()
+	if err != nil {
+		t.Fatalf("%q: %v", uri, err)
+	}
+	return strings.TrimSuffix(string(out), "|")
+}
+
+// "ns save" of a name with a space ended the process, and then gave a script
+// that does not load and a state file at a different path. It also refused a path
+// with a character that %q writes as an escape, such as an emoji with a joiner.
+func TestSaveNameLoads(t *testing.T) {
 	ns := nsTNew(t, "saved")
-	_, rec := nsTKVM(t, ns, 1, "x", VM_RUNNING, nil)
+	useEmptyMesh(t)
 
-	runCmdOK(t, ns, `ns save "a b"`)
+	for i, name := range []string{"plain", "a b", "it's", "\\", "a;b&c|d>e", "a*(b)[c]", "a\u200bb", "\U0001f468\u200d\U0001f4bb"} {
+		for _, abs := range []bool{false, true} {
+			t.Run(fmt.Sprint(strconv.QuoteToASCII(name), " ", abs), func(t *testing.T) {
+				vm, rec := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
+				vm.Disks = DiskConfigs{{Path: "/one.qc2", Interface: "ahci"}, {Path: "/two disks.qc2", Cache: "none"}}
+				t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
 
-	dir := filepath.Join(*f_iomBase, "saved", "a b")
-	if _, err := os.Stat(filepath.Join(dir, "launch.mm")); err != nil {
-		t.Error(err)
-	}
+				arg, dir := name, filepath.Join(*f_iomBase, "saved", name)
+				written := "file:saved/" + name
+				if abs {
+					dir = filepath.Join(t.TempDir(), name)
+					arg, written = dir, dir
+				}
+				runCmdOK(t, ns, "ns save "+quoteMinicli(arg))
 
-	got := rec.executed("migrate")
-	if len(got) != 1 {
-		t.Fatalf("the VM got %d migrate commands, want 1", len(got))
-	}
-	if args := fmt.Sprint(got[0]["arguments"]); !strings.Contains(args, filepath.Join(dir, "x.state")) {
-		t.Errorf("migrate arguments = %v, want the path %v", args, filepath.Join(dir, "x.state"))
+				got := rec.executed("migrate")
+				if len(got) != 1 {
+					t.Fatalf("the VM got %d migrate commands, want 1", len(got))
+				}
+				uri := got[0]["arguments"].(map[string]interface{})["uri"].(string)
+				if got, want := nsTShellPath(t, uri, "exec:cat > "), dir+"/x.state"; got != want {
+					t.Errorf("%q writes to %q, want %q", uri, got, want)
+				}
+				if want := "exec:cat > " + dir + "/x.state"; name == "plain" && uri != want {
+					t.Errorf("URI = %q, want %q", uri, want)
+				}
+
+				state, disks := nsTSaved(t, dir)
+				if want := written + "/x.state"; state != want {
+					t.Errorf("state = %q, want %q", state, want)
+				}
+				if diff := cmp.Diff([]string{written + "/x.hdd,ahci", "/two disks.qc2,none"}, disks); diff != "" {
+					t.Fatalf("disks (-want +got):\n%s", diff)
+				}
+
+				// load the saved VM, as the script does
+				runCmdOK(t, ns, "vm config state "+quoteArg(state))
+				runCmdOK(t, ns, "vm config disks "+quoteArg(disks[0]))
+				t.Cleanup(func() { ns.vmConfig = NewVMConfig() })
+
+				args := ns.vmConfig.applyQemuOverrides(ns.vmConfig.qemuArgs(1, "/i"))
+				incoming := args[slices.Index(args, "-incoming")+1]
+				if got, want := nsTShellPath(t, incoming, "exec:cat "), dir+"/x.state"; got != want {
+					t.Errorf("%q reads from %q, want %q", incoming, got, want)
+				}
+				if want := "exec:cat " + dir + "/x.state"; name == "plain" && incoming != want {
+					t.Errorf("-incoming %q, want %q", incoming, want)
+				}
+				if !slices.ContainsFunc(args, func(s string) bool { return strings.Contains(s, "file="+dir+"/x.hdd,") }) {
+					t.Errorf("no argument has the disk %q: %q", dir+"/x.hdd", args)
+				}
+			})
+		}
 	}
 }
 
-// "ns save" refused a path with a character that %q writes as an escape, such
-// as an emoji with a joiner, after it stopped the VMs.
-func TestSaveNameWithEscape(t *testing.T) {
+// The save of a VM that came from "ns save" of a name with a space gave a script
+// that does not load, because it has the old state path with no quotes.
+func TestSaveLoadedVM(t *testing.T) {
 	ns := nsTNew(t, "saved")
+	useEmptyMesh(t)
 
-	for i, name := range []string{"a\u200bb", "\U0001f468\u200d\U0001f4bb", "a\x01b", `a\b"c#d`} {
-		t.Run(strconv.QuoteToASCII(name), func(t *testing.T) {
-			_, rec := nsTKVM(t, ns, i, "x\u200b", VM_RUNNING, nil)
+	for i, disks := range []DiskConfigs{{{Path: "/one.qc2"}, {Path: "/two disks.qc2", Interface: "ide"}}, nil} {
+		t.Run(fmt.Sprint(len(disks), " disks"), func(t *testing.T) {
+			vm, _ := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
 			t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
+			vm.Disks, vm.Memory, vm.CPU = disks, 4096, "cpu1"
 
-			runCmdOK(t, ns, "ns save "+quoteMinicli(name))
+			first := fmt.Sprint("a b", i)
+			runCmdOK(t, ns, fmt.Sprintf("ns save %q", first))
+			state, specs := nsTSaved(t, filepath.Join(*f_iomBase, "saved", first))
 
-			got := rec.executed("migrate")
-			if len(got) != 1 {
-				t.Fatalf("the VM got %d migrate commands, want 1", len(got))
+			// load the script into the VM
+			t.Cleanup(func() { ns.vmConfig = NewVMConfig() })
+			runCmdOK(t, ns, "vm config state "+quoteArg(state))
+			for j, s := range specs {
+				specs[j] = quoteArg(s)
 			}
-			want := filepath.Join(*f_iomBase, "saved", name, "x\u200b.state")
-			if args := got[0]["arguments"].(map[string]interface{}); !strings.Contains(fmt.Sprint(args), want) {
-				t.Errorf("migrate arguments = %q, want the path %q", args, want)
+			runCmdOK(t, ns, "vm config disks "+strings.Join(specs, " "))
+			vm.MigratePath, vm.Disks = ns.vmConfig.MigratePath, ns.vmConfig.Disks
+			if want := filepath.Join(*f_iomBase, "saved", first, "x.state"); vm.MigratePath != want || len(vm.Disks) != len(disks) {
+				t.Fatalf("the loaded VM has the state %q and the disks %v, want %q and %d disks", vm.MigratePath, vm.Disks, want, len(disks))
+			}
+
+			second := fmt.Sprint("second", i)
+			runCmdOK(t, ns, "ns save "+second)
+			dir := filepath.Join(*f_iomBase, "saved", second)
+			state, specs = nsTSaved(t, dir)
+			if want := "file:saved/" + second + "/x.state"; state != want {
+				t.Errorf("state = %q, want %q", state, want)
+			}
+			var want []string
+			if disks != nil {
+				want = []string{"file:saved/" + second + "/x.hdd", "/two disks.qc2,ide"}
+			}
+			if !slices.Equal(specs, want) {
+				t.Errorf("disks = %q, want %q", specs, want)
+			}
+
+			b, err := os.ReadFile(filepath.Join(dir, "launch.mm"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range []string{"vm config state ", "vm config disks ", "vm config memory 4096\n", "vm config cpu cpu1\n"} {
+				if n := strings.Count(string(b), "\n"+line); n != 1 {
+					t.Errorf("the script has %d lines %q, want 1:\n%s", n, line, b)
+				}
+			}
+			if vm.MigratePath == "" || len(vm.Disks) != len(disks) {
+				t.Error("the save changed the configuration of the VM")
 			}
 		})
+	}
+}
+
+// "ns save" gave a script that does not load for these names.
+func TestSaveNameRefused(t *testing.T) {
+	ns := nsTNew(t, "saved")
+	vm, rec := nsTKVM(t, ns, 1, "x", VM_RUNNING, nil)
+	vm.Disks = DiskConfigs{{Path: "/one.qc2"}}
+	vms := []VM{nsTVM(2, ns.Name, "ct"), vm}
+
+	for _, name := range []string{`a"b`, "a,b", "a  b", "a\tb", "a\u00a0b", "a\x01b", "a#b", "a?b", "/x/a,b"} {
+		if got, want := runCmdErr(t, ns, "ns save "+forceQuoteArg(name)), fmt.Sprintf("invalid name %q", name); !strings.HasPrefix(got, want) {
+			t.Errorf("error = %q, want %q", got, want)
+		}
+		if _, err := os.Stat(filepath.Join(*f_iomBase, "saved", name)); err == nil {
+			t.Errorf("a refused save made the folder %q", name)
+		}
+	}
+	// the command line expands these variables, so call the check
+	for _, name := range []string{"a$b", "a${b}c"} {
+		if err := checkSaveName(name, vms); err == nil {
+			t.Errorf("checkSaveName accepted %q", name)
+		}
+	}
+	for _, name := range []string{"/x/a#b?c", "a$", "a$.b"} {
+		if err := checkSaveName(name, vms); err != nil {
+			t.Error(err)
+		}
+	}
+	if n := len(rec.executed("stop")); n != 0 {
+		t.Errorf("the VM got %d stop commands, want 0", n)
+	}
+
+	// the script has no disk path
+	vm.Disks = nil
+	runCmdOK(t, ns, `ns save "a,b"`)
+	if got, _ := nsTSaved(t, filepath.Join(*f_iomBase, "saved", "a,b")); got != "file:saved/a,b/x.state" {
+		t.Errorf("state = %q, want file:saved/a,b/x.state", got)
+	}
+}
+
+// "ns save" refused these names also for containers and Android VMs, whose
+// script has no saved path.
+func TestSaveNameNoPaths(t *testing.T) {
+	ns := nsTNew(t, "saved")
+	ns.VMs.m[1] = nsTVM(1, ns.Name, "ct")
+	ns.VMs.m[2] = &AndroidVM{
+		BaseVM:        &BaseVM{ID: 2, Name: "phone", Namespace: ns.Name, Host: hostname, Type: ANDROID, State: VM_QUIT, BaseConfig: nsTBase()},
+		AndroidConfig: testAndroidConfig().AndroidConfig,
+	}
+
+	for _, name := range []string{"a,b", "a#b", "a  b", "a$", "a?b", `a"b`} {
+		runCmdOK(t, ns, "ns save "+forceQuoteArg(name))
+		nsTSaved(t, filepath.Join(*f_iomBase, "saved", name))
 	}
 }
 

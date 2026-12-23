@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -342,6 +343,16 @@ func (q *Conn) SaveDisk(path, device string) error {
 	return nil
 }
 
+// ShellQuote quotes path for the shell that runs an "exec:" URI. It returns a
+// path with no character that is special to the shell as it is.
+func ShellQuote(path string) string {
+	if path != "" && !strings.ContainsAny(path, " \t\n|&;<>()$`\\\"'*?[]{}#~!^") {
+		return path
+	}
+
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
 func (q *Conn) MigrateDisk(path string) error {
 	if !q.ready {
 		return ERR_READY
@@ -349,7 +360,7 @@ func (q *Conn) MigrateDisk(path string) error {
 	s := map[string]interface{}{
 		"execute": "migrate",
 		"arguments": map[string]interface{}{
-			"uri": fmt.Sprintf("exec:cat > %v", path),
+			"uri": fmt.Sprintf("exec:cat > %v", ShellQuote(path)),
 		},
 	}
 	err := q.write(s)

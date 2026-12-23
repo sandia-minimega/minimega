@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1072,6 +1073,42 @@ func (n *Namespace) processVMBonds(vals []string) error {
 	return nil
 }
 
+// checkSaveName returns an error for a name of "ns save" that would give a
+// launch script with paths that minimega does not read back. The script has a
+// state path for each KVM VM in vms, and a disk path for each that has a disk.
+func checkSaveName(name string, vms []VM) error {
+	var state, disk bool
+	for _, vm := range vms {
+		if kvm, ok := vm.(*KvmVM); ok {
+			state = true
+			disk = disk || len(kvm.Disks) > 0
+		}
+	}
+	if !state {
+		return nil
+	}
+
+	// a disk spec splits at a comma, the preprocessor expands variables, and
+	// applyQemuOverrides drops double quotes and changes white space
+	path := "/" + name + "/"
+	ok := !strings.Contains(name, `"`) && os.ExpandEnv(path) == path && strings.Join(strings.Fields(path), " ") == path
+	if disk && strings.Contains(name, ",") {
+		ok = false
+	}
+
+	if !filepath.IsAbs(name) {
+		// the preprocessor parses "file:" paths as URLs
+		u, err := url.Parse("file:saved" + path)
+		ok = ok && err == nil && u.Opaque == "saved"+path
+	}
+
+	if !ok {
+		return fmt.Errorf("invalid name %q: the path of a KVM VM in the launch script cannot have a double quote, a variable such as $x, a tab, or repeated spaces, or a comma when a VM has a disk. A relative path also cannot have a #, a ?, or a control character", name)
+	}
+
+	return nil
+}
+
 // Save creates a restorable namespace launch script and saves runtime state for
 // VM types that support minimega save semantics. KVM VMs have state and disk
 // files saved. Container and Android VMs are saved as configuration only.
@@ -1079,6 +1116,10 @@ func (n *Namespace) processVMBonds(vals []string) error {
 // configuration are not captured. If dir is not an absolute path, it will be a
 // subdirectory of iomBase.
 func (n *Namespace) Save(dir string) error {
+	if err := checkSaveName(dir, globalVMs(n)); err != nil {
+		return err
+	}
+
 	var useIOM bool
 	if !filepath.IsAbs(dir) {
 		useIOM = true
@@ -1121,7 +1162,7 @@ func (n *Namespace) Save(dir string) error {
 
 	for _, vm := range globalVMs(n) {
 		// only save KVMs
-		if vm.GetType() == KVM {
+		if kvm, ok := vm.(*KvmVM); ok {
 			// save all vms
 			vmDst := filepath.Join(dir, vm.GetName())
 			stateDst := filepath.Join(dir, vm.GetName()) + ".state"
@@ -1142,49 +1183,37 @@ func (n *Namespace) Save(dir string) error {
 
 			fmt.Fprintf(f, "clear vm config\n")
 
-			if err := vm.WriteConfig(f); err != nil {
+			// write the state and disk paths below, not the ones that the VM has
+			config := kvm.KVMConfig
+			config.MigratePath, config.Disks = "", nil
+			if err := kvm.BaseConfig.WriteConfig(f); err != nil {
+				return err
+			}
+			if err := config.WriteConfig(f); err != nil {
 				return err
 			}
 
-			// override the state and disk paths;
-			disks, err := vm.Info("disks")
-			if err != nil {
-				return err
-			}
-			var diskConfigs DiskConfigs
-			// Parse the disk configuration and update the disk path
-			// This will skip disks if using kernel/initrd or CDROM as boot device
-			if disks != "" {
-				diskSpecs := strings.Split(disks, " ")
-				for index, spec := range diskSpecs {
-					diskConfig, err := ParseDiskConfig(spec, false)
-					if err != nil {
-						return err
-					}
-
-					// This assumes that the first disk should be replaced with the
-					// newly saved disk. All other disks will remain unchanged.
-					if index == 0 {
-						if useIOM {
-							rel, _ := filepath.Rel(*f_iomBase, diskDst)
-							diskConfig.Path = fmt.Sprintf("file:%v", rel)
-						} else {
-							diskConfig.Path = diskDst
-						}
-					}
-
-					diskConfigs = append(diskConfigs, *diskConfig)
+			// This skips the disks if using kernel/initrd or CDROM as boot device
+			diskConfigs := slices.Clone(kvm.Disks)
+			if len(diskConfigs) > 0 {
+				// This assumes that the first disk should be replaced with the
+				// newly saved disk. All other disks will remain unchanged.
+				if useIOM {
+					rel, _ := filepath.Rel(*f_iomBase, diskDst)
+					diskConfigs[0].Path = fmt.Sprintf("file:%v", rel)
+				} else {
+					diskConfigs[0].Path = diskDst
 				}
 			}
 
 			if useIOM {
 				rel, _ := filepath.Rel(*f_iomBase, stateDst)
-				fmt.Fprintf(f, "vm config state file:%v\n", rel)
+				fmt.Fprintf(f, "vm config state %v\n", quoteArg("file:"+rel))
 			} else {
-				fmt.Fprintf(f, "vm config state %v\n", stateDst)
+				fmt.Fprintf(f, "vm config state %v\n", quoteArg(stateDst))
 			}
 
-			fmt.Fprintf(f, "vm config disks %s\n", diskConfigs.String())
+			fmt.Fprintf(f, "vm config disks %s\n", quoteArgs(diskConfigs))
 
 		} else if vm.GetType() == CONTAINER {
 			log.Warn("Saving configuration only for container: %q\n", vm.GetName())

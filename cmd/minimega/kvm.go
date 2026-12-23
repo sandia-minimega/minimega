@@ -1572,7 +1572,7 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 
 	if vm.MigratePath != "" {
 		args = append(args, "-incoming")
-		args = append(args, fmt.Sprintf("exec:cat %v", vm.MigratePath))
+		args = append(args, fmt.Sprintf("exec:cat %v", qmp.ShellQuote(vm.MigratePath)))
 	}
 
 	if !vm.Baremetal {

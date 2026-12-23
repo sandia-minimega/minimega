@@ -323,6 +323,12 @@ func TestCommands(t *testing.T) {
 		{"SaveDisk", saveDisk, saveDiskCmd, okReply, nil, ""},
 		{"SaveDisk error", saveDisk, saveDiskCmd, errorReply, nil, "error in qmp SaveDisk"},
 		{"MigrateDisk", migrateDisk, migrateCmd, okReply, nil, ""},
+		// Bug: the shell that writes the file split the path at a space.
+		{
+			"MigrateDisk path with a space and quotes",
+			noResult(func(q *Conn) error { return q.MigrateDisk(`/tmp/a b/it's.state`) }),
+			`{"execute":"migrate","arguments":{"uri":"exec:cat > '/tmp/a b/it'\\''s.state'"}}`, okReply, nil, "",
+		},
 		{"MigrateDisk error", migrateDisk, migrateCmd, errorReply, nil, "migrate"},
 		{
 			"QueryMigrate", func(q *Conn) (any, error) { return q.QueryMigrate() }, `{"execute":"query-migrate"}`,
