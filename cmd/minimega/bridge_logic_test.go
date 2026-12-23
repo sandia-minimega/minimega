@@ -346,6 +346,24 @@ func TestStateFilesFollow(t *testing.T) {
 		remake(t)
 	})
 
+	t.Run("bridge that cannot be made again", func(t *testing.T) {
+		o, ns := setup(t)
+		files := map[string]func() string{"bridges": bridgeInfo}
+
+		for _, get := range []func(string) (*bridge.Bridge, error){getBridge, getExistingBridge} {
+			o.fail(t, "del-br")
+			runCmdErr(t, ns, "bridge destroy lo")
+			// Bug: the file kept the row of a bridge that the next command destroyed
+			o.fail(t, "add-br")
+			if _, err := get("lo"); err == nil || !strings.Contains(err.Error(), "add bridge failed") {
+				t.Errorf("error %v, want the error of add-br", err)
+			}
+			check(t, files, "lo")
+			o.fail(t, "")
+			remake(t)
+		}
+	})
+
 	t.Run("all bridges", func(t *testing.T) {
 		setup(t)
 		if err := bridgesDestroy(); err != nil {

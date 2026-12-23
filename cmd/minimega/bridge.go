@@ -166,11 +166,13 @@ func bridgesDestroy() error {
 // updates the bridges state file on disk.
 func getBridge(b string) (*bridge.Bridge, error) {
 	br, err := bridges.Get(b)
+
+	// before an error, Get can finish the destroy of an old bridge
+	writeState("bridges", bridgeInfo)
+
 	if err != nil {
 		return nil, err
 	}
-
-	writeState("bridges", bridgeInfo)
 
 	return br, nil
 }
@@ -179,11 +181,13 @@ func getBridge(b string) (*bridge.Bridge, error) {
 // creating a bridge that does not exist.
 func getExistingBridge(b string) (*bridge.Bridge, error) {
 	br, err := bridges.GetExisting(b)
+
+	// see getBridge
+	writeState("bridges", bridgeInfo)
+
 	if err != nil {
 		return nil, err
 	}
-
-	writeState("bridges", bridgeInfo)
 
 	return br, nil
 }

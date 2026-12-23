@@ -359,6 +359,7 @@ func TestCapturePatterns(t *testing.T) {
 
 func TestCaptureBridgeRefusesMissingBridge(t *testing.T) {
 	const name = "mm_no_such_bridge"
+	capTBase(t)
 	for _, f := range []func() error{
 		func() error {
 			_, err := (&captures{}).CaptureBridge(name, "x.pcap", bridge.CaptureConfig{})
