@@ -1143,14 +1143,12 @@ func (vm *KvmVM) waitForExit(p *os.Process, wait chan bool) {
 		defer close(wait)
 		_, err := p.Wait()
 
-		if err != nil && err.Error() == "waitid: no child processes" {
-			for {
-				time.Sleep(1 * time.Second)
-
-				if err = p.Signal(syscall.Signal(0)); err != nil {
-					break
-				}
+		// a recovered QEMU is not a child, so its exit status is not known
+		if errors.Is(err, syscall.ECHILD) {
+			for p.Signal(syscall.Signal(0)) == nil {
+				time.Sleep(time.Second)
 			}
+			err = nil
 		}
 
 		// Stop VNC work before the state change, so that no relaunch of the name
