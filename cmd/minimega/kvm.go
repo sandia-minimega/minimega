@@ -708,7 +708,11 @@ func (vm *KvmVM) Save(filename string) error {
 
 		// wait for drive-backup to finish
 		for {
-			if r, _ := vm.q.QueryBlockJobs(); len(r) == 0 {
+			r, err := vm.q.QueryBlockJobs()
+			if err != nil {
+				return err
+			}
+			if len(r) == 0 {
 				break
 			}
 			time.Sleep(time.Second * 1)

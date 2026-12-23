@@ -54,3 +54,36 @@ func TestIOMWaitGlob(t *testing.T) {
 		})
 	}
 }
+
+// Bug: vm save reported success when QEMU could not say if the copy of a disk
+// had ended.
+func TestSaveJobQueryError(t *testing.T) {
+	for _, tt := range []struct {
+		refuse string
+		copies int
+	}{
+		{"query-block", 0},
+		{"query-block-jobs", 1},
+	} {
+		t.Run(tt.refuse, func(t *testing.T) {
+			vm, rec := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
+				switch cmd["execute"] {
+				case tt.refuse:
+					return map[string]interface{}{"error": map[string]interface{}{"desc": "gone"}}
+				case "query-block":
+					return ret([]interface{}{map[string]interface{}{
+						"device": "ide0-hd0", "inserted": map[string]interface{}{"file": *f_base + "/9/disk-0.qcow2"}}})
+				}
+				return ret(map[string]interface{}{})
+			})
+			vm.ID, vm.Disks = 9, DiskConfigs{{}}
+
+			if err := vm.Save("/out/vm.qcow2"); err == nil {
+				t.Error("save with no answer of QEMU succeeded")
+			}
+			if n := len(rec.executed("drive-backup")); n != tt.copies {
+				t.Errorf("%v drive-backup commands, want %v", n, tt.copies)
+			}
+		})
+	}
+}
