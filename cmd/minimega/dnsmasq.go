@@ -487,14 +487,20 @@ func dnsmasqKillAll() error {
 }
 
 func dnsmasqKill(id int) error {
-	pid := dnsmasqPID(id)
-	log.Debug("dnsmasq id %v has pid %v", id, pid)
-	if pid == -1 {
+	d, ok := dnsmasqServers[id]
+	if !ok {
 		return fmt.Errorf("invalid id")
 	}
 
-	log.Infoln("killing dnsmasq server:", pid)
-	return syscall.Kill(pid, syscall.SIGTERM)
+	log.Infoln("killing dnsmasq server:", d.proc.Pid)
+
+	// os.Process sends nothing after Wait reaped the child, whose PID the OS
+	// can give to another process
+	if err := d.proc.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+
+	return nil
 }
 
 func dnsmasqStart(ip, min, max, config string) error {

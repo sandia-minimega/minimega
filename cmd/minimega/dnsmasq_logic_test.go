@@ -7,10 +7,12 @@ package main
 import (
 	"fmt"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -177,5 +179,58 @@ func TestDnsmasqStartExits(t *testing.T) {
 			}
 			waitFor(t, "the folder of the failed start is gone", func() bool { return len(rtrTFolders(t, base)) == 0 })
 		})
+	}
+}
+
+// Bug: the kill of a server with no PID file gave "invalid id".
+func TestDnsmasqKillNoPIDFile(t *testing.T) {
+	rtrTDnsmasq(t, "exec sleep 60")
+	logged := cliTLog(t)
+
+	old := dnsmasqStartTimeout
+	dnsmasqStartTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { dnsmasqStartTimeout = old })
+
+	runCmdOK(t, nil, "dnsmasq start /c")
+	if n := logged("has no PID file after 20ms"); n != 1 {
+		t.Errorf("%d warnings about the PID file, want 1", n)
+	}
+	rows := dnsmasqRows(t)
+	if len(rows) != 1 || rows[0][5] != "-1" {
+		t.Fatalf("servers = %v, want one with the PID -1", rows)
+	}
+
+	runCmdOK(t, nil, "dnsmasq kill "+rows[0][0])
+	waitFor(t, "the server is gone", func() bool { return len(dnsmasqRows(t)) == 0 })
+}
+
+// Bug: the kill of an ended server sent the signal to the process that has its
+// PID now.
+func TestDnsmasqKillReapedProcess(t *testing.T) {
+	rtrTDnsmasq(t, rtrTServe)
+
+	other := exec.Command("sleep", "60")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ended := exec.Command("true")
+	if err := ended.Run(); err != nil {
+		t.Error(err)
+	}
+
+	dir := t.TempDir()
+	cliTWrite(t, dir, "dnsmasq.pid", fmt.Sprintln(other.Process.Pid))
+	dnsmasqLock.Lock()
+	dnsmasqServers[7] = &dnsmasqServer{Path: dir, proc: ended.Process}
+	dnsmasqLock.Unlock()
+
+	if got := runCmd(t, nil, "dnsmasq kill 7")[0].Error; got != "" {
+		t.Errorf("kill of the ended server: %v", got)
+	}
+
+	// the first fatal signal sets the status of the process
+	other.Process.Kill()
+	if err := other.Wait(); err == nil || err.Error() != "signal: killed" {
+		t.Errorf("the other process ended before the test killed it: %v", err)
 	}
 }
