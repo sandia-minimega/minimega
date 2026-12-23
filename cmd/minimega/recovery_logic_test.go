@@ -478,6 +478,35 @@ func TestRecoverSkipsContainer(t *testing.T) {
 	}
 }
 
+// Bug: recovery replaced a VM that the mesh launched before the recovery read
+// its folder.
+func TestRecoverKeepsLaunchedVM(t *testing.T) {
+	ns := recTNamespace(t)
+	ring := vmcTLog(t, log.INFO)
+
+	launched := vmTKVM(t, 7, "vm-4")
+	ns.VMs.m[7] = launched
+	recTVM(t, ns, 7, map[string]string{"name": "vm-4", "config": "", "state": "RUNNING"})
+	recTVM(t, ns, 8, map[string]string{"name": "old", "config": "", "state": "QUIT"})
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+
+	if ns.VMs.m[7] != VM(launched) || launched.GetState() != VM_RUNNING {
+		t.Errorf("VM 7 = %p in the state %v, want %p and RUNNING", ns.VMs.m[7], launched.GetState(), launched)
+	}
+	if got := vmcTIDs(ns); !slices.Equal(got, []int{7, 8}) {
+		t.Errorf("VMs = %v, want 7 and 8", got)
+	}
+	if got, want := strings.Join(ring.Dump(), ""), "vm 7 is already in namespace rec-test"; !strings.Contains(got, want) {
+		t.Errorf("log = %q, want %q", got, want)
+	}
+	if got := ns.vmID.Next(); got != 0 {
+		t.Errorf("next name = vm-%v, want vm-0", got)
+	}
+}
+
 func TestRecoverRunningVM(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -59,6 +59,12 @@ func recoverState() error {
 // recoverVM adds a VM of a previous minimega to ns. On an error, ns does not have
 // the VM, and its folder stays.
 func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
+	// the mesh can launch VMs before recoverState reads the folders
+	if ns.VMs.FindVM(vm.VMID) != nil {
+		log.Info("vm %s is already in namespace %s, no recovery", vm.VMID, ns.Name)
+		return nil
+	}
+
 	body, err := os.ReadFile(filepath.Join(*f_base, vm.VMID, "name"))
 	if err != nil {
 		return fmt.Errorf("unable to read name file: %w", err)
