@@ -99,7 +99,7 @@ type KVMConfig struct {
 	// Note: this configuration only applies to KVM-based VMs.
 	//
 	// Default: "host"
-	CPU string `validate:"validCPU" suggest:"wrapSuggest(suggestCPU)"`
+	CPU string `validate:"validCPU" validate-unlocked:"true" suggest:"wrapSuggest(suggestCPU)"`
 
 	// Set the number of CPU sockets. If unspecified, QEMU will calculate
 	// missing values based on vCPUs, cores, and threads.
@@ -120,7 +120,7 @@ type KVMConfig struct {
 	// name specified by 'vm config qemu'.
 	//
 	// Note: this configuration only applies to KVM-based VMs.
-	Machine string `validate:"validMachine" suggest:"wrapSuggest(suggestMachine)"`
+	Machine string `validate:"validMachine" validate-unlocked:"true" suggest:"wrapSuggest(suggestMachine)"`
 
 	// Launch QEMU with only the devices required for a bare-metal firmware.
 	// This suppresses the PC-oriented display, VNC, USB, CD-ROM, keyboard,
@@ -1865,7 +1865,8 @@ func qemuSuggest(vals map[string]bool, prefix string) []string {
 }
 
 func suggestCPU(ns *Namespace, val, prefix string) []string {
-	cpus, err := qemu.CPUs(ns.vmConfig.QemuPath, ns.vmConfig.Machine)
+	config := ns.activeVMConfig()
+	cpus, err := qemu.CPUs(config.QemuPath, config.Machine)
 	if err != nil {
 		log.Info("suggest failed: %v", err)
 		return nil
@@ -1875,7 +1876,7 @@ func suggestCPU(ns *Namespace, val, prefix string) []string {
 }
 
 func suggestMachine(ns *Namespace, val, prefix string) []string {
-	machines, err := qemu.Machines(ns.vmConfig.QemuPath)
+	machines, err := qemu.Machines(ns.activeVMConfig().QemuPath)
 	if err != nil {
 		log.Info("suggest failed: %v", err)
 		return nil

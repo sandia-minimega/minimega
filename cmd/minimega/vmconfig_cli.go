@@ -263,7 +263,7 @@ Note: this configuration only applies to KVM-based VMs.`,
 			"vm config qemu-override",
 			"vm config qemu-override <match> <replacement>",
 		},
-		Call: wrapSimpleCLI(cliVMConfigQemuOverride),
+		Call: wrapVMConfigCLI(cliVMConfigQemuOverride),
 	},
 	{ // clear vm config tag
 		HelpShort: "remove tags for newly launched VMs",
@@ -272,8 +272,27 @@ Remove tags in the same manner as "clear vm tag".`,
 		Patterns: []string{
 			"clear vm config tag <key>",
 		},
-		Call: wrapSimpleCLI(cliClearVMConfigTag),
+		Call: wrapVMConfigCLI(cliClearVMConfigTag),
 	},
+}
+
+// wrapVMConfigCLI is wrapSimpleCLI for a handler that uses the active vmConfig.
+// It holds configLock while the handler runs.
+func wrapVMConfigCLI(fn wrappedCLIFunc) minicli.CLIFunc {
+	return wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+		ns.configLock.Lock()
+		defer ns.configLock.Unlock()
+
+		return fn(ns, c, resp)
+	})
+}
+
+// activeVMConfig returns a copy of the active vmConfig.
+func (n *Namespace) activeVMConfig() VMConfig {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	return n.vmConfig.Copy()
 }
 
 func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -372,7 +391,7 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 		// reprocess the bond configs from their original input
 		bonds := []string{}
-		for _, bond := range ns.vmConfig.Bonds {
+		for _, bond := range ns.activeVMConfig().Bonds {
 			bonds = append(bonds, bond.Raw)
 		}
 
@@ -380,7 +399,7 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	}
 
 	// Print the config
-	resp.Response = ns.vmConfig.String(ns.Name)
+	resp.Response = ns.activeVMConfig().String(ns.Name)
 	return nil
 }
 
@@ -394,7 +413,8 @@ func (n *Namespace) clearVMConfig(mask string) {
 
 func cliVMConfigDisk(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.ListArgs) == 0 {
-		resp.Response = ns.vmConfig.DiskString(ns.Name)
+		config := ns.activeVMConfig()
+		resp.Response = config.DiskString(ns.Name)
 		return nil
 	}
 
@@ -403,7 +423,8 @@ func cliVMConfigDisk(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 
 func cliVMConfigNet(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.ListArgs) == 0 {
-		resp.Response = ns.vmConfig.NetworkString(ns.Name)
+		config := ns.activeVMConfig()
+		resp.Response = config.NetworkString(ns.Name)
 		return nil
 	}
 
@@ -412,7 +433,8 @@ func cliVMConfigNet(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 
 func cliVMConfigBond(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.ListArgs) == 0 {
-		resp.Response = ns.vmConfig.BondString(ns.Name)
+		config := ns.activeVMConfig()
+		resp.Response = config.BondString(ns.Name)
 		return nil
 	}
 

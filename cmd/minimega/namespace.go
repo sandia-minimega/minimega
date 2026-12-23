@@ -86,11 +86,10 @@ type Namespace struct {
 	vmConfig      VMConfig
 	savedVMConfig map[string]VMConfig
 
-	// configLock protects savedVMConfig, queue, launching, and the writes that
-	// replace vmConfig, its BaseConfig, or its Networks. Hold it to read them
-	// from a different goroutine. "ns add-hosts" and "ns del-hosts" also hold it
-	// when they change Hosts, and vmInfoCommands holds it to read Hosts. Other
-	// readers of Hosts do not hold it.
+	// configLock protects vmConfig, savedVMConfig, queue, and launching. Hold it
+	// to read them from a different goroutine. "ns add-hosts" and "ns del-hosts"
+	// also hold it when they change Hosts, and vmInfoCommands holds it to read
+	// Hosts. Other readers of Hosts do not hold it.
 	configLock sync.Mutex
 
 	// launching counts the queued VMs that are launching. These VMs can be
@@ -871,8 +870,10 @@ func (n *Namespace) processVMDisks(vals []string) error {
 
 	var ideCount int
 
+	snapshot := n.activeVMConfig().Snapshot
+
 	for _, spec := range vals {
-		disk, err := ParseDiskConfig(spec, n.vmConfig.Snapshot)
+		disk, err := ParseDiskConfig(spec, snapshot)
 		if err != nil {
 			return err
 		}
@@ -891,7 +892,9 @@ func (n *Namespace) processVMDisks(vals []string) error {
 		disks = append(disks, *disk)
 	}
 
+	n.configLock.Lock()
 	n.vmConfig.Disks = disks
+	n.configLock.Unlock()
 
 	if ideCount > 3 {
 		// Warn or return an error? Maybe some systems support more than four?
@@ -908,7 +911,7 @@ func (n *Namespace) processVMDisks(vals []string) error {
 // the NetConfigs.
 func (n *Namespace) parseVMNets(vals []string) ([]NetConfig, error) {
 	// get valid NIC drivers for current qemu/machine
-	nics, err := qemuNICsForConfig(n.vmConfig)
+	nics, err := qemuNICsForConfig(n.activeVMConfig())
 
 	// warn on not finding kvm because we may just be using containers,
 	// otherwise throw a regular error
@@ -989,6 +992,9 @@ func (n *Namespace) processVMBonds(vals []string) error {
 	if err != nil {
 		return err
 	}
+
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
 
 	n.vmConfig.Bonds = BondConfigs(bonds)
 	return nil

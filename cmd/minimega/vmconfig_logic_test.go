@@ -1,0 +1,215 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+)
+
+// vmcTNamespace registers a namespace with vms, whose files are under a temp folder.
+func vmcTNamespace(t *testing.T, vms ...VM) *Namespace {
+	t.Helper()
+
+	setTestHostname()
+
+	oldBase, oldIOM := *f_base, *f_iomBase
+	*f_base = t.TempDir()
+	*f_iomBase = filepath.Join(*f_base, "files")
+	t.Cleanup(func() { *f_base, *f_iomBase = oldBase, oldIOM })
+
+	ns := &Namespace{
+		Name:          "vmc-test",
+		Hosts:         map[string]bool{hostname: true},
+		VMs:           VMs{m: map[int]VM{}},
+		vmConfig:      NewVMConfig(),
+		savedVMConfig: map[string]VMConfig{},
+	}
+	ns.vmConfig.QemuPath = "no-such-qemu" // a missing name is only a warning
+	for _, vm := range vms {
+		ns.VMs.m[vm.GetID()] = vm
+	}
+	addTestNamespace(t, ns)
+
+	return ns
+}
+
+// Bug: the vm config commands used the active config with no lock.
+func TestVMConfigConcurrentCommands(t *testing.T) {
+	const runs = 200
+
+	for _, tc := range []struct {
+		name string
+		cmds [2]string // %v is the number of the run
+	}{
+		{"tags and tags", [2]string{"vm config tags a%v x", "vm config tags b%v x"}},
+		{"tags and save", [2]string{"vm config tags a%v x", "vm config save s%v"}},
+		{"memory and show", [2]string{"vm config memory 1%v", "vm config"}},
+		{"disks and save", [2]string{"vm config disks /a%v", "vm config save s%v"}},
+		{"bonds and save", [2]string{"vm config bonds 0,1,active-backup,x%v", "vm config save s%v"}},
+		{"clear tag and tags", [2]string{"clear vm config tag a%v", "vm config tags b%v x"}},
+		{"qemu-override and save", [2]string{"vm config qemu-override a%v x", "vm config save s%v"}},
+		{"tags and show", [2]string{"vm config tags a%v x", "vm config"}},
+		{"snapshot and disks", [2]string{"vm config snapshot false", "vm config disks /a%v"}},
+		{"memory and networks", [2]string{"vm config memory 1%v", "vm config networks 100"}},
+		{"disks and show disks", [2]string{"vm config disks /a%v", "vm config disks"}},
+		{"networks and show networks", [2]string{"vm config networks 1%v", "vm config networks"}},
+		{"bonds and show bonds", [2]string{"vm config bonds 0,1,active-backup,x%v", "vm config bonds"}},
+		{"bonds and clone", [2]string{"vm config bonds 0,1,active-backup,x%v", "vm config clone ct0"}},
+		{"hostname and save", [2]string{"vm config hostname h%v", "vm config save s%v"}},
+		{"append and save", [2]string{"vm config append a%v", "vm config save s%v"}},
+		{"snapshot and save", [2]string{"vm config snapshot false", "vm config save s%v"}},
+		{"cpu and save", [2]string{"vm config cpu cpu1", "vm config save s%v"}},
+		{"cpu and show cpu", [2]string{"vm config cpu cpu1", "vm config cpu"}},
+		{"machine and show machine", [2]string{"vm config machine mach1", "vm config machine"}},
+		{"cpu and machine", [2]string{"vm config cpu cpu1", "vm config machine mach1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := testVM(CONTAINER, VM_QUIT).(*ContainerVM)
+			ct.ID, ct.Name = 1, "ct0"
+			ct.Networks = NetConfigs{{Raw: "100"}, {Raw: "100"}}
+			ct.Bonds = BondConfigs{{Raw: "0,1,active-backup"}}
+			ns := vmcTNamespace(t, ct)
+			ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
+
+			var wg sync.WaitGroup
+			for _, format := range tc.cmds {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+
+					for i := range runs {
+						cmd := strings.ReplaceAll(format, "%v", fmt.Sprint(i))
+						for _, r := range runCmd(t, ns, cmd) {
+							if r.Error != "" {
+								t.Errorf("%q: %v", cmd, r.Error)
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+
+			if tc.name == "tags and tags" && len(ns.vmConfig.Tags) != 2*runs {
+				t.Errorf("%v tags, want %v", len(ns.vmConfig.Tags), 2*runs)
+			}
+		})
+	}
+}
+
+// Bug: the suggestions read the active config with no lock.
+func TestVMConfigConcurrentSuggest(t *testing.T) {
+	ns := vmcTNamespace(t)
+	ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
+	cmd := "vm config qemu " + ns.vmConfig.QemuPath
+
+	var wg sync.WaitGroup
+	for _, fn := range []func(){
+		func() {
+			for _, r := range runCmd(t, ns, cmd) {
+				if r.Error != "" {
+					t.Errorf("%q: %v", cmd, r.Error)
+				}
+			}
+		},
+		func() {
+			if got := suggestMachine(ns, "", "mach"); !slices.Equal(got, []string{"mach1"}) {
+				t.Errorf("machines = %q, want mach1", got)
+			}
+		},
+		func() {
+			if got := suggestCPU(ns, "", "cpu"); !slices.Equal(got, []string{"cpu1"}) {
+				t.Errorf("CPUs = %q, want cpu1", got)
+			}
+		},
+	} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			for range 200 {
+				fn()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Bug: a QEMU that hangs in the check of a value blocked each vm config command.
+func TestVMConfigHungQEMU(t *testing.T) {
+	for _, field := range []string{"cpu", "machine"} {
+		t.Run(field, func(t *testing.T) {
+			ns := vmcTNamespace(t)
+			ns.vmConfig.Machine = "mach0"
+
+			dir := t.TempDir()
+			started, release := filepath.Join(dir, "started"), filepath.Join(dir, "release")
+			if err := syscall.Mkfifo(release, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// with both ends open, neither side waits for the other to open it
+			fifo, err := os.OpenFile(release, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns.vmConfig.QemuPath = filepath.Join(dir, "qemu")
+			script := fmt.Sprintf("#!/bin/sh\n: > %v\nread x < %v\necho released\nexit 1\n", started, release)
+			if err := os.WriteFile(ns.vmConfig.QemuPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			var wg sync.WaitGroup
+			end := sync.OnceFunc(func() {
+				if _, err := fifo.WriteString("\n"); err != nil {
+					t.Error(err)
+				}
+				wg.Wait()
+				fifo.Close()
+			})
+			t.Cleanup(end)
+
+			var hung string
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for _, r := range runCmd(t, ns, "vm config "+field+" new") {
+					hung += r.Error
+				}
+			}()
+			polltest.Until(t, "QEMU runs", func() bool {
+				_, err := os.Stat(started)
+				return err == nil
+			})
+
+			wg.Add(1)
+			polltest.Within(t, "a vm config command beside a hung QEMU", func() {
+				defer wg.Done()
+				for _, cmd := range []string{"vm config memory 512", "vm config " + field, "vm config"} {
+					for _, r := range runCmd(t, ns, cmd) {
+						if r.Error != "" {
+							t.Errorf("%q: %v", cmd, r.Error)
+						}
+					}
+				}
+			})
+
+			end()
+			if !strings.Contains(hung, "released") {
+				t.Errorf("vm config %v: error %q, want the output of QEMU", field, hung)
+			}
+			if ns.vmConfig.Memory != 512 || ns.vmConfig.CPU != "host" || ns.vmConfig.Machine != "mach0" {
+				t.Errorf("memory %v, CPU %q, machine %q; want 512, host, mach0", ns.vmConfig.Memory, ns.vmConfig.CPU, ns.vmConfig.Machine)
+			}
+		})
+	}
+}
