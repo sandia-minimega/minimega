@@ -6,7 +6,10 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // Bug: vm flush could not remove a VM whose launch failed at its bridge.
@@ -51,5 +54,23 @@ func TestKVMRelaunchHasNoHotplug(t *testing.T) {
 	}
 	if got := vm.HotplugInfo(); len(got) != 0 {
 		t.Errorf("drives of the new QEMU: %v, want none", got)
+	}
+}
+
+// Bug: the error of a bare-metal QEMU that refused its arguments had no output
+// of QEMU, and did not name the log that has it.
+func TestKVMLaunchBaremetalNoQMP(t *testing.T) {
+	vm := kvmTNew(t, `echo "no such machine" >&2; echo > "$0.ready"; exit 1`, func(c *VMConfig) {
+		c.Baremetal, c.KernelPath = true, "/kernel"
+	})
+	kvmTRefuseQMP(t, vm)
+
+	var err error
+	polltest.Within(t, "the launch to fail", func() { err = vm.Launch() })
+	if want := "qmp timeout. qemu output: see " + vm.path("qemu.log"); err == nil || !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("launch error %v, want %q at its end", err, want)
+	}
+	if got, err := os.ReadFile(vm.path("qemu.log")); err != nil || string(got) != "no such machine\n" {
+		t.Errorf("log of QEMU: %q, %v, want its error", got, err)
 	}
 }

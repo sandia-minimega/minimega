@@ -1090,7 +1090,11 @@ func (vm *KvmVM) launch() error {
 		cmd.Process.Kill()
 		cmd.Wait()
 		// Qemu stderr likely contains reason
-		return vm.setErrorf("unable to connect to qmp socket: %v. qemu output: %v", err, sErr.String())
+		output := sErr.String()
+		if vm.Baremetal {
+			output = "see " + vm.path("qemu.log")
+		}
+		return vm.setErrorf("unable to connect to qmp socket: %v. qemu output: %v", err, output)
 	}
 
 	go vm.qmpLogger()
