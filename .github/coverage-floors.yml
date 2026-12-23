@@ -91,7 +91,7 @@ override:
   - path: ^cmd/vmconfiger$
     threshold: 0
   - path: ^internal/gonetflow$
-    threshold: 56
+    threshold: 88
   - path: ^internal/pcapfile$
     threshold: 95
   - path: ^tests/live/harness$
