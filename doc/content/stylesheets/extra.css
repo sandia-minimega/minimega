@@ -12,3 +12,9 @@
   margin: 0 auto 1em;
   text-align: center;
 }
+
+/* The build generates these pages, so the repository has no source file to edit. */
+a[rel="edit"][href$="/reference/minimega.md"],
+a[rel="edit"][href$="/reference/minirouter.md"] {
+  display: none;
+}

@@ -1,3 +1,7 @@
+---
+description: Connect a VM to the Internet through NAT on the host, with a minimega tap, IP forwarding, and iptables rules.
+---
+
 # Connecting to the Internet
 
 

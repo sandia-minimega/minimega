@@ -1,3 +1,7 @@
+---
+description: The spelling of project names in documentation, such as minimega, miniccc, and vmbetter, which are always lowercase.
+---
+
 # Project Naming Conventions
 
 

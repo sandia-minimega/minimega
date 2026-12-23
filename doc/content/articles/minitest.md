@@ -1,3 +1,7 @@
+---
+description: Test minimega with minitest, which runs the commands of each test case and compares the output with the expected output.
+---
+
 # Testing with minitest
 
 

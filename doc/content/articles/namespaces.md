@@ -1,3 +1,7 @@
+---
+description: Use namespaces to pool the nodes of a cluster, schedule VMs across those nodes, and keep experiments separate.
+---
+
 # Namespaces
 
 

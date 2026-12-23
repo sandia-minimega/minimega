@@ -131,11 +131,16 @@ font = false
 favicon = "static/favicon.png"
 logo = "static/favicon.png"
 features = [
+  "content.action.copy",
+  "content.action.edit",
   "content.code.copy",
+  "navigation.footer",
   "navigation.sections",
   "navigation.top",
+  "navigation.tracking",
   "search.highlight",
   "search.suggest",
+  "toc.follow",
 ]
 
 [[project.theme.palette]]
@@ -179,6 +184,32 @@ Training = ["training/*.md"]
   "screenshots/*.md",
   "releases/*.md",
 ]
+
+[project.plugins.meta-descriptions]
+fallback_if_short = true
+min_length = 30
+trim = true
+
+# Add the old path here when you rename, move, or delete a page.
+[project.plugins.redirects.redirect_maps]
+"articles/developer/vendoring.md" = "articles/developer/dependencies.md"
+
+[project.plugins.glightbox]
+
+# Needs pngquant for the build command.
+[project.plugins.optimize]
+print_gain = false
+
+[project.plugins.minify]
+minify_css = true
+minify_js = true
+minify_inline_css = true
+minify_inline_js = true
+css_files = ["stylesheets/extra.css"]
+
+# The fonts of the cards are in cache_dir, so the build does not download them.
+[project.plugins.social]
+cache_dir = "misc/social"
 
 [project.markdown_extensions]
 admonition = {}

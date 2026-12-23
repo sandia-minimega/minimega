@@ -1,3 +1,7 @@
+---
+description: Find out why VMs cannot connect to one another, with ping, ip neighbor, and tcpdump tests for subnet and routing issues.
+---
+
 # Network Troubleshooting
 
 

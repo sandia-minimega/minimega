@@ -1,3 +1,7 @@
+---
+description: A list of papers and talks by the minimega team, sorted by year.
+---
+
 # Publications
 
 

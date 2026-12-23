@@ -1,3 +1,7 @@
+---
+description: Control minimega from Python scripts with the generated bindings, which connect to the minimega domain socket.
+---
+
 # Python bindings
 
 

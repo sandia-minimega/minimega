@@ -1,3 +1,7 @@
+---
+description: Install the minimega skill so that an AI coding agent can write command files, launch VMs, and debug experiments, and give the agent safe access.
+---
+
 # AI Agents
 
 An AI coding agent, such as Claude Code, Codex, GitHub Copilot, Cursor, or

@@ -1,3 +1,7 @@
+---
+description: Connect VMs, processes, and minimega instances with named pipes and pipelines that work across a cluster.
+---
+
 # Plumbing with minimega
 
 

@@ -1,3 +1,7 @@
+---
+description: Record and play back the display, keyboard, and mouse of a VM over VNC, and copy text to a VM.
+---
+
 # VNC recording and playback
 
 

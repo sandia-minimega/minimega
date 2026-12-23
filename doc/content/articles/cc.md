@@ -1,3 +1,7 @@
+---
+description: An overview of the minimega command and control (cc) API, which runs commands, transfers files, opens TCP tunnels, and mounts guest filesystems.
+---
+
 # minimega command and control
 
 

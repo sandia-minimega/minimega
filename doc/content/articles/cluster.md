@@ -1,3 +1,7 @@
+---
+description: Set up passwordless SSH logins and the network of a cluster, then start minimega on a head node and deploy it to the other nodes.
+---
+
 # Running minimega on a cluster
 
 

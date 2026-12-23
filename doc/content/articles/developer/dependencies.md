@@ -1,3 +1,7 @@
+---
+description: How to add, patch, and update the Go modules that minimega uses, and how the build collects their licenses.
+---
+
 # Dependencies
 
 

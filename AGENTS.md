@@ -128,6 +128,8 @@ that exist.
   gives.
 - **Errors.** Report invalid configuration and failed operations through the
   response and log patterns of the nearby code. Add no silent fallback.
+- **Documentation paths.** When you rename, move, or delete a page in
+  `doc/content/`, add its old path to the redirects table in `zensical.toml`.
 - **Legacy documentation.** Leave `doc/content/releases/` and
   `doc/content/presentations/` as they are.
 - **Dependencies.** Run `go mod tidy` or change a dependency only when that is

@@ -1,3 +1,7 @@
+---
+description: Run minirouter in a VM to provide DHCP, DNS, IPv6 router advertisements, static routes, OSPF, and BGP to an experiment.
+---
+
 # Creating routers with minimega
 
 

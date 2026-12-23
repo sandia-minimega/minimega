@@ -1,3 +1,7 @@
+---
+description: Build a VM disk image from an install CD, add miniccc to the image, and prepare it for use in experiments.
+---
+
 # Building VMs with vmbetter
 
 
