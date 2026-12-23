@@ -1337,6 +1337,15 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 // where the ip command finds them. Tests replace it.
 var containerNetnsDir = "/var/run/netns"
 
+// Tests replace these, because containerNuke acts on the whole host.
+var (
+	containerMounts     = "/proc/mounts"
+	containerUnmount    = syscall.Unmount
+	containerKill       = syscall.Kill
+	containerRetryDelay = time.Second // before the next unmount of a busy overlay
+	containerNukeDelay  = time.Second // for udev, before the unmounts of nuke
+)
+
 // symlinkNetns links the network namespace of the container into
 // containerNetnsDir. It replaces a link that has no target, which a container
 // that exited without cleanup leaves. It keeps a link with a target, which is
@@ -1431,7 +1440,7 @@ func (vm *ContainerVM) overlayUnmount() error {
 	}
 
 	for i := 0; i < UnmountRetries; i++ {
-		err := syscall.Unmount(vm.effectivePath, 0)
+		err := containerUnmount(vm.effectivePath, 0)
 		if err == nil {
 			vm.overlay = false
 			return nil
@@ -1439,7 +1448,7 @@ func (vm *ContainerVM) overlayUnmount() error {
 
 		if err, ok := err.(syscall.Errno); ok && err == syscall.EBUSY {
 			log.Info("filesystem busy for vm %v, sleeping", vm.ID)
-			time.Sleep(time.Second)
+			time.Sleep(containerRetryDelay)
 			continue
 		}
 
@@ -1885,10 +1894,10 @@ func containerNuke() {
 	}
 
 	// Allow udev to sync
-	time.Sleep(time.Second * 1)
+	time.Sleep(containerNukeDelay)
 
 	// umount megamount_*, this include overlayfs mounts
-	d, err := ioutil.ReadFile("/proc/mounts")
+	d, err := ioutil.ReadFile(containerMounts)
 	if err != nil {
 		log.Errorln(err)
 	} else {
@@ -1896,7 +1905,7 @@ func containerNuke() {
 		for _, m := range mounts {
 			if strings.Contains(m, "megamount") {
 				mount := strings.Split(m, " ")[1]
-				if err := syscall.Unmount(mount, 0); err != nil {
+				if err := containerUnmount(mount, 0); err != nil {
 					log.Error("overlay unmount %s: %v", m, err)
 				}
 			}
@@ -1906,14 +1915,14 @@ func containerNuke() {
 	containerCleanCgroupDirs()
 
 	// remove meganet_* from /var/run/netns
-	if _, err := os.Stat("/var/run/netns"); err == nil {
-		netns, err := ioutil.ReadDir("/var/run/netns")
+	if _, err := os.Stat(containerNetnsDir); err == nil {
+		netns, err := ioutil.ReadDir(containerNetnsDir)
 		if err != nil {
 			log.Errorln(err)
 		} else {
 			for _, n := range netns {
 				if strings.Contains(n.Name(), "meganet") {
-					err := os.Remove(filepath.Join("/var/run/netns", n.Name()))
+					err := os.Remove(filepath.Join(containerNetnsDir, n.Name()))
 					if err != nil {
 						log.Errorln(err)
 					}
@@ -1951,7 +1960,7 @@ func containerNukeWalker(path string, info os.FileInfo, err error) error {
 
 			if i, err := strconv.Atoi(pid); err == nil {
 				log.Info("killing process: %v", i)
-				if err := syscall.Kill(i, syscall.SIGKILL); err == nil {
+				if err := containerKill(i, syscall.SIGKILL); err == nil {
 					continue
 				} else if !strings.Contains(err.Error(), "no such process") {
 					log.Error("unable to kill %v: %v", i, err)
