@@ -318,7 +318,6 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				continue
 			}
 
-			var ideCount int
 			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
@@ -326,10 +325,6 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				if err != nil {
 					log.Warnln(err) // ??
 					continue
-				}
-
-				if disk.Interface == "ide" || (disk.Interface == "" && DefaultKVMDiskInterface == "ide") {
-					ideCount += 1
 				}
 
 				// check for disk conflicts in a single VM
@@ -488,10 +483,6 @@ func (vm *KvmVM) Flush() error {
 	return vm.BaseVM.Flush()
 }
 
-func (vm *KvmVM) Config() *BaseConfig {
-	return &vm.BaseConfig
-}
-
 func (vm *KvmVM) Start() (err error) {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -561,8 +552,6 @@ func (vm *KvmVM) Info(field string) (string, error) {
 	switch field {
 	case "vnc_port":
 		return strconv.Itoa(vm.VNCPort), nil
-	case "pid":
-		return strconv.Itoa(vm.Pid), nil
 	case "save":
 		return vm.MigratePath, nil
 	}

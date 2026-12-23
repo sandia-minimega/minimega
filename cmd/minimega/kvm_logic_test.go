@@ -5,11 +5,14 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
+	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -189,6 +192,133 @@ func TestKVMReadFieldConfig(t *testing.T) {
 				if !strings.Contains(line, tt.log) {
 					t.Errorf("log line %q, want %q", line, tt.log)
 				}
+			}
+		})
+	}
+}
+
+func TestHotplugAdd(t *testing.T) {
+	type devs = map[int]vmHotplug
+
+	for _, tt := range []struct {
+		name, version string
+		xhci          bool
+		have          devs
+		driveAdd      string // the reply of QEMU, or "" for "OK"
+		err, bus      string
+		id            int
+	}{
+		{name: "default", bus: "usb-bus.0"},
+		{name: "1.1", version: "1.1", xhci: true, bus: "usb-bus.0"},
+		{name: "2.0 ehci", version: "2.0", bus: "ehci.0"},
+		{name: "2.0 xhci", version: "2.0", xhci: true, bus: "xhci.0"},
+		{name: "3.0", version: "3.0", xhci: true, bus: "xhci.0"},
+		{name: "next ID", have: devs{0: {}, 4: {}}, bus: "usb-bus.0", id: 5},
+		{name: "3.0 ehci", version: "3.0", err: "invalid version: `3.0`. VM configured for EHCI instead of XHCI"},
+		{name: "bad version", version: "4", err: "invalid version: `4`"},
+		{name: "drive refused", driveAdd: "Could not open '/img'", err: "drive_add: Could not open '/img'"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reply := tt.driveAdd
+			if reply == "" {
+				reply = "OK\r\n"
+			}
+			vm, rec := newTestHotplugKVM(t, map[string]string{"drive_add ": reply})
+			vm.UsbUseXHCI = tt.xhci
+			for id, d := range tt.have {
+				vm.hotplug[id] = d
+			}
+
+			err := vm.Hotplug("/img", tt.version, "sn1")
+
+			if tt.err != "" {
+				if err == nil || err.Error() != tt.err {
+					t.Errorf("error %v, want %q", err, tt.err)
+				}
+				if len(vm.hotplug) != 0 {
+					t.Errorf("records %v, want none", vm.hotplug)
+				}
+				for _, verb := range kvmTVerbs(rec) {
+					if verb != "drive_add" {
+						t.Errorf("sent %q after the error", verb)
+					}
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+			hid := fmt.Sprintf("hotplug%v", tt.id)
+			want := []string{
+				"drive_add 0 id=" + hid + ",if=none,file=/img",
+				"device_add usb-storage,id=" + hid + ",drive=" + hid + ",bus=" + tt.bus + ",serial=sn1",
+			}
+			if d := cmp.Diff(want, hmpLines(rec)); d != "" {
+				t.Errorf("commands (-want +got):\n%s", d)
+			}
+			version := tt.version
+			if version == "" {
+				version = "1.1"
+			}
+			if got := vm.HotplugInfo()[tt.id]; got != (vmHotplug{"/img", version}) {
+				t.Errorf("record %v, want /img with the version %v", got, version)
+			}
+		})
+	}
+}
+
+func TestQMPAddNICRefused(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		fail map[string]string
+		want []string
+	}{
+		{"netdev", map[string]string{"netdev_add": "no tap"}, []string{"netdev_add"}},
+		{"device", map[string]string{"device_add": "no slot"}, []string{"netdev_add", "device_add", "netdev_del t0"}},
+		{"device and delete", map[string]string{"device_add": "no slot", "netdev_del": "busy"}, []string{"netdev_add", "device_add", "netdev_del t0"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm, rec := newTestHotplugKVM(t, tt.fail)
+			// the error is the first one of QEMU, not the one of the delete
+			if err := vm.qmpAddNIC(NetConfig{Tap: "t0", Driver: "e1000"}); err == nil || !strings.HasPrefix(err.Error(), "no ") {
+				t.Errorf("error %v, want the reply to the add", err)
+			}
+			if d := cmp.Diff(tt.want, kvmTVerbs(rec)); d != "" {
+				t.Errorf("commands (-want +got):\n%s", d)
+			}
+		})
+	}
+
+	if err := (&KvmVM{}).qmpAddNIC(NetConfig{}); !errors.Is(err, qmp.ERR_READY) {
+		t.Errorf("VM with no QEMU: error %v, want %v", err, qmp.ERR_READY)
+	}
+}
+
+func TestBaremetalRefusals(t *testing.T) {
+	for _, tt := range []struct {
+		name, want string
+		change     func(c *VMConfig)
+	}{
+		{"valid", "", func(c *VMConfig) {}},
+		{"kernel", "firmware image", func(c *VMConfig) { c.KernelPath = "" }},
+		{"backchannel", "MiniCCC backchannel", func(c *VMConfig) { c.Backchannel = true }},
+		{"copy and paste", "bidirectional copy and paste", func(c *VMConfig) { c.BidirectionalCopyPaste = true }},
+		{"ports", "virtio serial ports", func(c *VMConfig) { c.VirtioPorts = "1" }},
+		{"cdrom", "disks, CD-ROMs, or migrated VM state", func(c *VMConfig) { c.CdromPath = "/a" }},
+		{"disk", "disks, CD-ROMs, or migrated VM state", func(c *VMConfig) { c.Disks = DiskConfigs{{Path: "/a"}} }},
+		{"migrate", "disks, CD-ROMs, or migrated VM state", func(c *VMConfig) { c.MigratePath = "/a" }},
+		{"tpm", "TPM devices", func(c *VMConfig) { c.TpmSocketPath = "/a" }},
+		{"nic", "bare-metal NIC driver", func(c *VMConfig) { c.Networks = NetConfigs{{Driver: "lan9118"}} }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewVMConfig()
+			c.Baremetal, c.Backchannel, c.KernelPath = true, false, "/firmware/RTOSDemo.out"
+			tt.change(&c)
+
+			_, err := NewKVM("rtos", "test", c)
+			if (tt.want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %v, want %q", err, tt.want)
 			}
 		})
 	}

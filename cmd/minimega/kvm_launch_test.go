@@ -273,6 +273,33 @@ func kvmTCanLaunch(t *testing.T, script string, change func(c *VMConfig)) (*KvmV
 	return vm, rec
 }
 
+// The output of a bare-metal QEMU goes to its log, and the VM has no VNC.
+func TestKVMLaunchBaremetal(t *testing.T) {
+	vm, rec := kvmTCanLaunch(t, `echo out; echo err >&2; exec sleep 60`, func(c *VMConfig) {
+		c.Baremetal, c.KernelPath = true, "/kernel"
+	})
+	if err := vm.Launch(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	polltest.Until(t, "the log of QEMU", func() bool {
+		data, _ := os.ReadFile(vm.path("qemu.log"))
+		return string(data) == "out\nerr\n"
+	})
+	if vm.VNCPort != 0 || vm.vncShim != nil {
+		t.Errorf("VNC shim on port %v, want none", vm.VNCPort)
+	}
+	if n := len(rec.executed("cont")); n != 1 {
+		t.Errorf("%v cont commands, want 1", n)
+	}
+	if data, err := os.ReadFile(vm.path("name")); string(data) != "vm0" {
+		t.Errorf("name file %q, error %v, want vm0", data, err)
+	}
+}
+
 // kvmTStartAgain starts a VM in the state ERROR, and checks that it has a QEMU.
 func kvmTStartAgain(t *testing.T, vm *KvmVM) {
 	t.Helper()
