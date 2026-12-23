@@ -611,3 +611,51 @@ func TestRecoveredBondIsCreated(t *testing.T) {
 		t.Errorf("createBonds() = %v", err)
 	}
 }
+
+// Bug: recovery put the tap of a disconnected interface on the default bridge.
+func TestRecoverDisconnectedNetwork(t *testing.T) {
+	const disconnected = "vm config qemu no-such-qemu\nvm config networks ,00:00:00:00:00:0a"
+
+	for _, tc := range []struct {
+		name    string
+		root    bool
+		config  string
+		taps    string
+		bridges []string
+	}{
+		{"alone", false, disconnected + "\n", "rect0", nil},
+		{"with a connected interface", true, disconnected + " lo,100\n", "rect0\nrect1", []string{"lo"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			before := bridges.Names()
+			if tc.root {
+				recTBridge(t)
+			}
+			recTVM(t, ns, 7, map[string]string{"name": "vm7", "state": "QUIT", "config": tc.config, "taps": tc.taps})
+
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+
+			nets := recTKVM(t, ns, 7).Networks
+			if nets[0].VLAN != DisconnectedVLAN || nets[0].Tap != "rect0" {
+				t.Errorf("interface 0 has VLAN %v and tap %q, want %v and rect0", nets[0].VLAN, nets[0].Tap, DisconnectedVLAN)
+			}
+			if tap, err := bridges.FindTap("rect0"); err == nil {
+				t.Errorf("the disconnected tap is on bridge %v", tap.Bridge)
+			}
+			if tc.root {
+				if tap, err := bridges.FindTap("rect1"); err != nil || tap.Bridge != "lo" || tap.VLAN != 100 || tap.Owner != "vm7" {
+					t.Errorf("connected tap = %+v, %v; want VLAN 100 of vm7 on lo", tap, err)
+				}
+			}
+			got, want := bridges.Names(), append(before, tc.bridges...)
+			slices.Sort(got)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("bridges = %q, want %q", got, want)
+			}
+		})
+	}
+}

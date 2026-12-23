@@ -112,6 +112,11 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 			c.Tap = taps[i]
 			cfg.Networks[i] = c
 
+			// a disconnected interface has no bridge
+			if c.VLAN == DisconnectedVLAN {
+				continue
+			}
+
 			br, err := bridges.Get(c.Bridge)
 			if err != nil {
 				return fmt.Errorf("unable to get bridge %s: %w", c.Bridge, err)
