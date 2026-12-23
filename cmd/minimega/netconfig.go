@@ -184,7 +184,7 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 			return nil, errors.New("malformed netspec")
 		}
 	case 4:
-		if isQinQ(f[3]) && isMAC(f[1]) {
+		if isQinQ(f[3]) && isMAC(f[1]) && isDriver(f[2]) {
 			// vlan, mac, driver, qinq
 			v, m, d, q = f[0], f[1], f[2], true
 		} else if isQinQ(f[3]) && isMAC(f[2]) {

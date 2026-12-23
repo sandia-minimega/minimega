@@ -26,6 +26,8 @@ func TestParseNetConfigErrors(t *testing.T) {
 		// (driver,qinq) or (mac,qinq) combination
 		"my_bridge,foo,bar,baz",
 		"foo,bar,baz,qux",
+		// 4 fields with a MAC and qinq, but the driver is not known
+		"foo,de:ad:be:ef:ca:fe,bar,qinq",
 		// 5 fields: doesn't match bridge,vlan,mac,driver,qinq
 		"my_bridge,foo,bar,virtio-net-pci,qinq",
 		"my_bridge,foo,de:ad:be:ef:ca:fe,bar,qinq",
