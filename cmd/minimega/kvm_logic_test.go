@@ -5,15 +5,27 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
+	"pgregory.net/rapid"
 )
 
 // Bug: a launch did not wait for the files of a glob.
@@ -268,6 +280,21 @@ func TestHotplugAdd(t *testing.T) {
 	}
 }
 
+func TestHotplugRemoveNoDevice(t *testing.T) {
+	vm, rec := newTestHotplugKVM(t, nil)
+
+	if err := vm.HotplugRemoveAll(); err == nil || err.Error() != "no hotplug devices to remove" {
+		t.Errorf("remove all: error %v", err)
+	}
+	vm.hotplug[0] = vmHotplug{"/img", "1.1"}
+	if err := vm.HotplugRemove(3); err == nil || err.Error() != "no such hotplug device" {
+		t.Errorf("remove an unknown device: error %v", err)
+	}
+	if lines := hmpLines(rec); len(lines) != 0 {
+		t.Errorf("sent %q, want nothing", lines)
+	}
+}
+
 func TestQMPAddNICRefused(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -322,4 +349,387 @@ func TestBaremetalRefusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKVMConflicts(t *testing.T) {
+	disks := func(paths []string) (res DiskConfigs) {
+		for _, p := range paths {
+			res = append(res, DiskConfig{Path: p})
+		}
+		return res
+	}
+	base := func(name string, snapshot bool) *BaseVM {
+		vm := &BaseVM{Name: name}
+		vm.UUID, vm.Snapshot = name, snapshot
+		return vm
+	}
+	kvm := func(name string, snapshot bool, paths ...string) *KvmVM {
+		return &KvmVM{BaseVM: base(name, snapshot), KVMConfig: KVMConfig{Disks: disks(paths)}}
+	}
+	android := func(name string, snapshot bool, paths ...string) *AndroidVM {
+		vm := &AndroidVM{BaseVM: base(name, snapshot)}
+		vm.Disks = disks(paths)
+		return vm
+	}
+
+	for _, tt := range []struct {
+		name string
+		a    *KvmVM
+		b    VM
+		want string
+	}{
+		{"kvm, no common disk", kvm("a", false, "/1"), kvm("b", false, "/2"), ""},
+		{"kvm, both snapshot", kvm("a", true, "/1"), kvm("b", true, "/1"), ""},
+		{"kvm, one writes", kvm("a", true, "/0", "/1"), kvm("b", false, "/1"), "disk conflict with vm a: /1"},
+		{"kvm, the other writes", kvm("a", false, "/1"), kvm("b", true, "/1"), "disk conflict with vm a: /1"},
+		{"kvm, name", kvm("a", true), kvm("a", true), "duplicate VM name: a"},
+		{"android, no common disk", kvm("a", false, "/1"), android("b", false, "/2"), ""},
+		{"android, both snapshot", kvm("a", true, "/1"), android("b", true, "/1"), ""},
+		{"android, one writes", kvm("a", false, "/1"), android("b", true, "/2", "/1"), "disk conflict with android vm b: /1"},
+		{"android, the other writes", kvm("a", true, "/1"), android("b", false, "/1"), "disk conflict with android vm b: /1"},
+		{"android, name", kvm("a", true), android("a", true), "duplicate VM name: a"},
+		{"container", kvm("a", true), &ContainerVM{BaseVM: base("b", true)}, ""},
+		{"container, name", kvm("a", true), &ContainerVM{BaseVM: base("a", true)}, "duplicate VM name: a"},
+		{"no VM", kvm("a", true), nil, "unknown VM type"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ""
+			if err := tt.a.Conflicts(tt.b); err != nil {
+				got = err.Error()
+			}
+			if got != tt.want {
+				t.Errorf("error %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestKVMCdrom(t *testing.T) {
+	refuse := "" // the command that QEMU refuses
+	vm, rec := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
+		if cmd["execute"] == refuse {
+			return map[string]interface{}{"error": map[string]interface{}{"desc": "locked"}}
+		}
+		return ret(map[string]interface{}{})
+	})
+
+	if err := vm.EjectCD(false); err == nil || err.Error() != "no cdrom inserted" {
+		t.Errorf("eject of nothing: error %v", err)
+	}
+
+	// CdromPath is what saved configurations and vm info show
+	for _, step := range []struct {
+		name, refuse, change string // no change is an eject
+		force, fails         bool
+		path                 string
+		ejects, changes      int
+	}{
+		{name: "insert", change: "/a.iso", path: "/a.iso", changes: 1},
+		{name: "change with a locked tray", refuse: "eject", change: "/b.iso", fails: true, path: "/a.iso", ejects: 1, changes: 1},
+		{name: "change to a bad image", refuse: "blockdev-change-medium", change: "/b.iso", force: true, fails: true, ejects: 2, changes: 2},
+		{name: "insert again", change: "/b.iso", path: "/b.iso", ejects: 2, changes: 3},
+		{name: "change", change: "/c.iso", force: true, path: "/c.iso", ejects: 3, changes: 4},
+		{name: "eject", force: true, ejects: 4, changes: 4},
+	} {
+		refuse = step.refuse
+		var err error
+		if step.change != "" {
+			err = vm.ChangeCD(step.change, step.force)
+		} else {
+			err = vm.EjectCD(step.force)
+		}
+		if (err != nil) != step.fails || vm.CdromPath != step.path {
+			t.Errorf("%v: error %v, path %q, want %q", step.name, err, vm.CdromPath, step.path)
+		}
+		ejects, changes := rec.executed("eject"), rec.executed("blockdev-change-medium")
+		if len(ejects) != step.ejects || len(changes) != step.changes {
+			t.Fatalf("%v: %v ejects and %v changes, want %v and %v", step.name, len(ejects), len(changes), step.ejects, step.changes)
+		}
+	}
+
+	var force []interface{}
+	for _, c := range rec.executed("eject") {
+		force = append(force, c["arguments"].(map[string]interface{})["force"])
+	}
+	if d := cmp.Diff([]interface{}{false, true, true, true}, force); d != "" {
+		t.Errorf("force of the ejects (-want +got):\n%s", d)
+	}
+}
+
+// A relative name is a file in the files folder. The save waits for the end of
+// the copy job.
+func TestKVMRelativeNames(t *testing.T) {
+	jobs := []interface{}{map[string]interface{}{"device": "ide0-hd0"}}
+	vm, rec := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
+		switch cmd["execute"] {
+		case "query-block":
+			return ret([]interface{}{map[string]interface{}{
+				"device": "ide0-hd0", "inserted": map[string]interface{}{"file": *f_base + "/9/disk-0.qcow2"}}})
+		case "query-block-jobs":
+			r := ret(jobs)
+			jobs = []interface{}{} // the job ends after the first query
+			return r
+		}
+		return ret(map[string]interface{}{})
+	})
+	vm.ID, vm.Disks = 9, DiskConfigs{{}}
+
+	if err := vm.Save("saved/a.hdd"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(rec.executed("query-block-jobs")); n != 2 {
+		t.Errorf("%v queries of the copy job, want 2", n)
+	}
+	if err := vm.Migrate("saved/a.state"); err != nil {
+		t.Fatal(err)
+	}
+
+	for cmd, name := range map[string]string{"drive-backup": "saved/a.hdd", "migrate": "saved/a.state"} {
+		b, err := json.Marshal(rec.executed(cmd))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(*f_iomBase, name); !strings.Contains(string(b), want) {
+			t.Errorf("%v commands %s, want the path %v", cmd, b, want)
+		}
+	}
+}
+
+func TestKVMScreenshotErrors(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+
+	ok := ret(map[string]interface{}{})
+	for _, tt := range []struct {
+		name  string
+		reply interface{}
+		file  string // what QEMU writes, or "" for no file
+		want  string
+	}{
+		{"good file", ok, "P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00", ""},
+		{"refused", map[string]interface{}{"error": map[string]interface{}{}}, "", "screendump"},
+		{"no file", ok, "", "no such file"},
+		{"bad file", ok, "P6 x", "could not read image width"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm, _ := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
+				if tt.file != "" {
+					name := cmd["arguments"].(map[string]interface{})["filename"].(string)
+					if err := os.WriteFile(name, []byte(tt.file), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+				return tt.reply
+			})
+			if _, err := vm.Screenshot(0); err == nil || err.Error() != vmNotRunning("0").Error() {
+				t.Errorf("VM that does not run: error %v", err)
+			}
+
+			vm.State = VM_RUNNING
+			img, err := vm.Screenshot(0)
+			if (tt.want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error %v, want %q", err, tt.want)
+			}
+			if err == nil {
+				if p, err := png.Decode(bytes.NewReader(img)); err != nil || p.Bounds().Dx() != 2 || p.Bounds().Dy() != 1 {
+					t.Errorf("image %v, error %v, want a size of 2x1", p, err)
+				}
+			}
+			if files, _ := filepath.Glob(os.TempDir() + "/minimega_screenshot_*"); len(files) != 0 {
+				t.Errorf("files left: %v", files)
+			}
+		})
+	}
+}
+
+func TestKVMStop(t *testing.T) {
+	refuse := true
+	vm, _ := newTestKVM(t, func(map[string]interface{}) interface{} {
+		if refuse {
+			return map[string]interface{}{"error": map[string]interface{}{}}
+		}
+		return ret(map[string]interface{}{})
+	})
+	vm.ID = 3
+
+	if err := vm.Stop(); err == nil || err.Error() != vmNotRunning("3").Error() {
+		t.Errorf("VM that does not run: error %v", err)
+	}
+
+	vm.State = VM_RUNNING
+	if err := vm.Stop(); err == nil || !strings.HasPrefix(err.Error(), "unstoppable: 3") || vm.State != VM_ERROR {
+		t.Errorf("QEMU refuses the stop: error %v, state %v", err, vm.State)
+	}
+
+	refuse, vm.State = false, VM_RUNNING
+	if err := vm.Stop(); err != nil || vm.State != VM_PAUSED {
+		t.Errorf("stop: error %v, state %v", err, vm.State)
+	}
+
+	refuse = true
+	if err := vm.Start(); err == nil || !strings.HasPrefix(err.Error(), "unable to start: ") || vm.State != VM_ERROR {
+		t.Errorf("QEMU refuses the start: error %v, state %v", err, vm.State)
+	}
+}
+
+func TestSuggestNoQEMU(t *testing.T) {
+	ns := vmcTNamespace(t)
+	ns.vmConfig.QemuPath = filepath.Join(t.TempDir(), "none")
+
+	if got := append(suggestCPU(ns, "", ""), suggestMachine(ns, "", "")...); got != nil {
+		t.Errorf("suggestions %q, want none", got)
+	}
+}
+
+func TestNewKVMNoMAC(t *testing.T) {
+	old := validMACPrefix
+	validMACPrefix = nil
+	t.Cleanup(func() { validMACPrefix = old })
+
+	const want = "no usable MAC prefixes"
+
+	c := NewVMConfig()
+	c.Networks = NetConfigs{{}}
+	if _, err := NewKVM("a", "test", c); err == nil || err.Error() != want {
+		t.Errorf("new VM: error %v, want %q", err, want)
+	}
+
+	vm := &KvmVM{BaseVM: &BaseVM{}}
+	if err := vm.AddNIC(NetConfig{}); err == nil || err.Error() != want || len(vm.Networks) != 0 {
+		t.Errorf("new NIC: error %v, NICs %v, want %q and none", err, vm.Networks, want)
+	}
+}
+
+type kvmTBadWriter struct{}
+
+func (kvmTBadWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestKVMWriteConfigError(t *testing.T) {
+	c := NewVMConfig()
+	c.Networks = NetConfigs{{Alias: "1"}}
+	vm := &KvmVM{BaseVM: &BaseVM{BaseConfig: c.BaseConfig}, KVMConfig: c.KVMConfig}
+
+	if err := vm.WriteConfig(kvmTBadWriter{}); err == nil || err.Error() != "disk full" {
+		t.Errorf("error %v, want the one of the writer", err)
+	}
+}
+
+func TestProxyVNCNoSocket(t *testing.T) {
+	vm := &KvmVM{BaseVM: &BaseVM{Name: "vm0", instancePath: t.TempDir()}}
+	client, remote := net.Pipe()
+	defer client.Close()
+
+	polltest.Within(t, "the proxy to end", func() { vm.proxyVNC(&Namespace{}, "", remote) })
+	client.SetReadDeadline(time.Now().Add(time.Second)) // an error for a closed pipe
+	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("client: %v, want a closed connection", err)
+	}
+}
+
+func TestKVMQemuArgsOptions(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		change func(c *VMConfig)
+		want   []string // sequences of arguments, joined with spaces
+		not    string
+	}{
+		{"topology", func(c *VMConfig) { c.VCPUs, c.Cores, c.Threads, c.Sockets = 8, 2, 2, 2 },
+			[]string{"-smp 8,cores=2,threads=2,sockets=2"}, ""},
+		{"vga", func(c *VMConfig) { c.Vga = "qxl" }, []string{"-vga qxl"}, "-vga std"},
+		{"no vga", func(c *VMConfig) { c.Vga = "" }, []string{"-vga std"}, ""},
+		{"ehci", func(c *VMConfig) { c.UsbUseXHCI = false }, []string{"-device usb-ehci,id=ehci"}, "xhci"},
+		{"tpm", func(c *VMConfig) { c.TpmSocketPath = "/run/tpm" },
+			[]string{"-chardev socket,id=chrtpm,path=/run/tpm -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0"}, ""},
+		{"cdrom", func(c *VMConfig) { c.CdromPath = "/a.iso" }, []string{"-drive file=/a.iso,media=cdrom -boot once=d"}, "-drive media=cdrom"},
+		{"disk with no snapshot", func(c *VMConfig) { c.Snapshot, c.Disks = false, DiskConfigs{{Path: "/a", SnapshotPath: "/s"}} },
+			[]string{"-drive file=/a,media=disk,if=ide,cache=writeback"}, "file=/s"},
+		{"disk with a snapshot", func(c *VMConfig) { c.Snapshot, c.Disks = true, DiskConfigs{{Path: "/a", SnapshotPath: "/s"}} },
+			[]string{"-drive file=/s,media=disk,if=ide,cache=unsafe"}, "file=/a"},
+		{"copy and paste", func(c *VMConfig) { c.Backchannel, c.BidirectionalCopyPaste = false, true },
+			[]string{"-device virtio-serial-pci,id=virtio-serial0,bus=pci.1,addr=0x1 -chardev qemu-vdagent,id=vdagent,clipboard=on -device virtserialport,bus=virtio-serial0.0,chardev=vdagent,name=com.redhat.spice.0"}, ""},
+		{"named ports", func(c *VMConfig) { c.VirtioPorts = "cc,b" },
+			[]string{"virtserialport,bus=virtio-serial1.0,chardev=charvserial0,id=charvserial0,name=cc",
+				"virtserialport,bus=virtio-serial1.0,chardev=charvserial1,id=charvserial1,name=b"}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewVMConfig()
+			tt.change(&c)
+
+			args := " " + strings.Join(c.qemuArgs(3, "/vm/3"), " ") + " "
+			for _, want := range tt.want {
+				if !strings.Contains(args, " "+want+" ") {
+					t.Errorf("no %q in %q", want, args)
+				}
+			}
+			if tt.not != "" && strings.Contains(args, tt.not) {
+				t.Errorf("%q in %q", tt.not, args)
+			}
+		})
+	}
+}
+
+// Each PCI device has a slot of its own on a bridge that comes before it, and
+// each virtio port is on a device that comes before it and has at most 30 ports.
+func TestKVMQemuArgsSlots(t *testing.T) {
+	slot := regexp.MustCompile(`bus=(pci\.\d+),addr=0x([0-9a-f]+)$`)
+
+	rapid.Check(t, func(r *rapid.T) {
+		c := NewVMConfig()
+		nics := rapid.IntRange(0, 70).Draw(r, "nics")
+		ports := rapid.IntRange(0, 70).Draw(r, "ports")
+		c.Backchannel = rapid.Bool().Draw(r, "backchannel")
+		c.BidirectionalCopyPaste = rapid.Bool().Draw(r, "paste")
+		c.VirtioPorts = strconv.Itoa(ports)
+		for i := range nics {
+			c.Networks = append(c.Networks, NetConfig{Tap: fmt.Sprintf("t%v", i), Driver: "e1000"})
+		}
+
+		var (
+			bridges = map[string]bool{}
+			slots   = map[string]bool{}
+			serials = map[string]int{} // the ports of each virtio-serial device
+			names   = map[string]bool{}
+
+			gotNICs, gotPorts int
+		)
+		for _, arg := range c.qemuArgs(1, "/vm/1") {
+			if m := slot.FindStringSubmatch(arg); m != nil {
+				addr, err := strconv.ParseInt(m[2], 16, 64)
+				if err != nil || addr < 1 || addr > 31 || !bridges[m[1]] || slots[m[0]] {
+					r.Fatalf("bad slot in %q", arg)
+				}
+				slots[m[0]] = true
+			}
+
+			driver, rest, _ := strings.Cut(arg, ",")
+			first, _, _ := strings.Cut(rest, ",")
+			switch driver {
+			case "pci-bridge":
+				bridges[strings.TrimPrefix(first, "id=")] = true
+			case "driver=e1000":
+				gotNICs++
+			case "virtio-serial-pci":
+				serials[strings.TrimPrefix(first, "id=")] = 0
+			case "virtserialport":
+				bus := strings.TrimSuffix(strings.TrimPrefix(first, "bus="), ".0")
+				if n, ok := serials[bus]; !ok || n == 30 {
+					r.Fatalf("%v ports on its device (known: %v) before %q", n, ok, arg)
+				}
+				if names[rest] {
+					r.Fatalf("two times %q", arg)
+				}
+				serials[bus]++
+				names[rest] = true
+				gotPorts++
+			}
+		}
+
+		for _, on := range []bool{c.Backchannel, c.BidirectionalCopyPaste} {
+			if on {
+				ports++
+			}
+		}
+		if gotNICs != nics || gotPorts != ports {
+			r.Fatalf("%v NICs and %v ports, want %v and %v", gotNICs, gotPorts, nics, ports)
+		}
+	})
 }

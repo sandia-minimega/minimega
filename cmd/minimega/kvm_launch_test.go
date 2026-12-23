@@ -6,10 +6,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -300,6 +302,75 @@ func TestKVMLaunchBaremetal(t *testing.T) {
 	}
 }
 
+// kvmTShimCloses waits until nothing listens on the VNC port.
+func kvmTShimCloses(t *testing.T, port int) {
+	t.Helper()
+
+	polltest.Until(t, "the VNC shim to close", func() bool {
+		c, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err == nil {
+			c.Close()
+		}
+		return err != nil
+	})
+}
+func TestKVMLaunchErrors(t *testing.T) {
+	mkdir := func(name string) func(*testing.T, *KvmVM) {
+		return func(t *testing.T, vm *KvmVM) {
+			if err := os.Mkdir(vm.path(name), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	baremetal := func(c *VMConfig) { c.Baremetal, c.KernelPath = true, "/kernel" }
+
+	for _, tt := range []struct {
+		name   string
+		change func(c *VMConfig)
+		setup  func(t *testing.T, vm *KvmVM)
+		want   string
+	}{
+		{"snapshot", func(c *VMConfig) { c.Snapshot, c.Disks = true, DiskConfigs{{Path: "/none"}} },
+			func(t *testing.T, vm *KvmVM) { nsTTool(t, "qemu-img", "echo no image; exit 1") }, "unable to snapshot /none"},
+		{"alias", nil, func(t *testing.T, vm *KvmVM) {
+			if err := vm.createInstancePathAlias(); err != nil {
+				t.Fatal(err)
+			}
+		}, "already exists"},
+		{"bridge", func(c *VMConfig) { c.Networks = NetConfigs{{Bridge: "br", VLAN: 1}} }, nil,
+			"unable to create tap 0: unable to get bridge br"},
+		{"taps file", func(c *VMConfig) { c.Networks = NetConfigs{{Bridge: "br", VLAN: 1, Tap: "t0"}} }, mkdir("taps"),
+			"unable to write taps"},
+		{"bond", func(c *VMConfig) { c.Bonds = BondConfigs{{Interfaces: []int{0}}} }, nil,
+			"unable to create bond 0: interface 0 not found"},
+		{"bonds file", func(c *VMConfig) { c.Bonds = BondConfigs{{Name: "b0", Created: true}} }, mkdir("bonds"),
+			"unable to write bonds"},
+		{"QEMU not on PATH", func(c *VMConfig) { c.QemuPath = "no-such-qemu" }, nil,
+			`unable to launch VM: exec: "no-such-qemu"`},
+		{"QEMU is a folder", func(c *VMConfig) { c.QemuPath = "/" }, nil, "unable to start qemu"},
+		{"bare metal, QEMU is a folder", func(c *VMConfig) { baremetal(c); c.QemuPath = "/" }, nil, "unable to start qemu"},
+		{"bare metal, log", baremetal, mkdir("qemu.log"), "unable to create bare-metal QEMU log"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vm := kvmTNew(t, "exit 1", tt.change)
+			if tt.setup != nil {
+				tt.setup(t, vm)
+			}
+
+			err := vm.Launch()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error %v, want %q", err, tt.want)
+			}
+			if s := vm.GetState(); s != VM_ERROR || vm.Tag("error") != err.Error() {
+				t.Errorf("state %v with the tag %q, want %v with the error", s, vm.Tag("error"), VM_ERROR)
+			}
+			if vm.Pid != 0 {
+				t.Errorf("PID %v, want no QEMU", vm.Pid)
+			}
+		})
+	}
+}
+
 // kvmTStartAgain starts a VM in the state ERROR, and checks that it has a QEMU.
 func kvmTStartAgain(t *testing.T, vm *KvmVM) {
 	t.Helper()
@@ -313,5 +384,138 @@ func kvmTStartAgain(t *testing.T, vm *KvmVM) {
 	}
 	if s := vm.GetState(); s != VM_RUNNING {
 		t.Errorf("start after the error: state %v, want %v", s, VM_RUNNING)
+	}
+}
+
+func TestKVMRelaunch(t *testing.T) {
+	vm, rec := kvmTCanLaunch(t, "exec sleep 60", nil)
+	if err := vm.Launch(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 1; i <= 3; i++ {
+		for range 2 { // the second start has no effect
+			if err := vm.Start(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := len(rec.executed("cont")); n != i {
+			t.Errorf("%v cont commands, want %v", n, i)
+		}
+		if err := vm.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if s := vm.GetState(); s != VM_QUIT {
+			t.Fatalf("state %v, want %v", s, VM_QUIT)
+		}
+		kvmTShimCloses(t, vm.VNCPort)
+	}
+
+	qemu := vm.QemuPath
+	vm.QemuPath = "/"
+	if err := vm.Start(); err == nil || !strings.HasPrefix(err.Error(), "unable to start qemu") {
+		t.Errorf("start with a bad QEMU: error %v", err)
+	}
+	if s := vm.GetState(); s != VM_ERROR {
+		t.Errorf("start with a bad QEMU: state %v, want %v", s, VM_ERROR)
+	}
+
+	vm.QemuPath, vm.ccDialed = qemu, true
+	kvmTStartAgain(t, vm)
+	if vm.ccDialed {
+		t.Error("cc does not dial the serial port of the new QEMU")
+	}
+}
+
+// QEMU can exit during the launch. The VM then ends, leaves no VNC shim, and
+// can start again.
+func TestKVMRelaunchAfterExit(t *testing.T) {
+	vm, _ := kvmTCanLaunch(t, "exit 0", nil)
+	if err := vm.Launch(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 4 {
+		if i > 0 {
+			if err := vm.Start(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		polltest.Until(t, "QEMU to exit", func() bool { return vm.GetState() == VM_QUIT })
+		kvmTShimCloses(t, vm.VNCPort)
+	}
+}
+
+// QEMU is not a child of a minimega that recovered it.
+func TestKVMWaitForExitOfNoChild(t *testing.T) {
+	vm := kvmTNew(t, "", nil)
+	vm.State = VM_RUNNING
+	vm.lock.Unlock()
+
+	// the shell is the parent of the sleep, and reaps it
+	sh := exec.Command("sh", "-c", "sleep 60 & echo $!; wait; exit 0")
+	out, err := sh.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sh.Process.Kill() })
+	var pid int
+	if _, err := fmt.Fscan(out, &pid); err != nil {
+		t.Fatal(err)
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wait := make(chan bool)
+	vm.waitForExit(p, wait)
+	vm.waitToKill(p, wait)
+	select { // waitForExit looks for the process each second
+	case <-wait:
+		t.Fatalf("state %v while QEMU runs, want %v", vm.GetState(), VM_RUNNING)
+	case <-time.After(1200 * time.Millisecond):
+	}
+	if s := vm.GetState(); s != VM_RUNNING {
+		t.Errorf("state %v while QEMU runs, want %v", s, VM_RUNNING)
+	}
+
+	polltest.Within(t, "the kill", func() { err = vm.Kill() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Wait(); err != nil {
+		t.Errorf("the shell of QEMU: %v", err)
+	}
+	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+		t.Errorf("signal to QEMU: %v, want no process", err)
+	}
+	if s := vm.GetState(); s&(VM_QUIT|VM_ERROR) == 0 {
+		t.Errorf("state %v, want %v or %v", s, VM_QUIT, VM_ERROR)
+	}
+}
+
+// The exit of QEMU does not hide an earlier error of the VM.
+func TestKVMExitKeepsError(t *testing.T) {
+	vm := kvmTNew(t, "", nil)
+	vm.State = VM_ERROR
+	vm.lock.Unlock()
+
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	wait := make(chan bool)
+	vm.waitForExit(cmd.Process, wait)
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+
+	polltest.Within(t, "the exit", func() { <-wait })
+	if s := vm.GetState(); s != VM_ERROR {
+		t.Errorf("state %v, want %v", s, VM_ERROR)
 	}
 }
