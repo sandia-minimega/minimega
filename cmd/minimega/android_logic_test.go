@@ -381,8 +381,10 @@ func TestCheckAndroidRuntime(t *testing.T) {
 // Bug: a relaunch replaced the kill channel while the goroutine of the old
 // emulator read it, which was a data race.
 func TestAndroidRelaunchWhileExiting(t *testing.T) {
-	end := filepath.Join(t.TempDir(), "end")
-	vm := recTAndroid(t, "[ -e "+end+" ] && exec sleep 60; while [ ! -e "+end+" ]; do sleep 0.01; done; exit 3", nil)
+	dir := t.TempDir()
+	first, end := filepath.Join(dir, "first"), filepath.Join(dir, "end")
+	// the first emulator waits for the file end, and the second one runs
+	vm := recTAndroid(t, "[ -e "+first+" ] && exec sleep 60; : > "+first+"; while [ ! -e "+end+" ]; do sleep 0.01; done; exit 3", nil)
 	if err := os.Mkdir(vm.instancePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
