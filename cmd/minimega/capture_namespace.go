@@ -1238,7 +1238,7 @@ type memberCapture struct {
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
-	running  sync.WaitGroup // loop and shutdown
+	running  sync.WaitGroup // loop, shutdown, and the stops of failed mirrors
 }
 
 func (r *memberRegistry) get(k memberKey) *memberCapture {
@@ -1474,7 +1474,11 @@ func (m *memberCapture) reconcile() error {
 				s.checked = true
 				if applied, err := br.MirrorApplied(s.capID); err == nil && !applied {
 					s.stream.Fail("Open vSwitch did not apply the mirror")
-					go br.StopCapture(s.capID)
+					m.running.Add(1)
+					go func() {
+						defer m.running.Done()
+						m.stopStreamCapture(br, s)
+					}()
 				}
 			}
 			continue
@@ -1607,10 +1611,12 @@ func (m *memberCapture) shutdown(reason string) {
 			defer wg.Done()
 
 			if br, ok := nsLookupBridge(s.bridge); ok && !s.failed {
-				br.StopCapture(s.capID)
+				m.stopStreamCapture(br, s)
 			}
 			// the engine closes the stream; close it here when the engine ended
-			s.stream.Close()
+			if err := s.stream.Close(); err != nil {
+				log.Warn("namespace capture %v of %v: %v", m.key.id, m.key.ns, err)
+			}
 
 			finalsLock.Lock()
 			finals[s.bridge] = s.stream.FinalSeq()
@@ -1636,6 +1642,14 @@ func (m *memberCapture) shutdown(reason string) {
 
 	if err := nsSendRetry(sender, m.key.head, final, nsCaptureStopWait); err != nil {
 		log.Warn("namespace capture %v: final batch to %v: %v", m.key.id, m.key.head, err)
+	}
+}
+
+// stopStreamCapture stops the capture of s on br and logs its error. A capture
+// that is not known already ended: at an earlier stop, or with its bridge.
+func (m *memberCapture) stopStreamCapture(br edgeBridge, s *memberStream) {
+	if err := br.StopCapture(s.capID); err != nil && !errors.Is(err, bridge.ErrUnknownCapture) {
+		log.Warn("namespace capture %v of %v: bridge %v: %v", m.key.id, m.key.ns, s.bridge, err)
 	}
 }
 
