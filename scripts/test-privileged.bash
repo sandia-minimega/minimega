@@ -13,6 +13,8 @@
 # and runs under sudo in its package folder, as go test runs it. sudo keeps CI
 # and MM_TEST_PRIVILEGED, so a missing privilege or tool fails the test. sudo
 # keeps PATH too, so the tests find the same tools as the unprivileged run.
+# The profile also has the counters of each process that a test starts from its
+# own binary, as with "go test". A process that ends with an exec writes none.
 # A test that the privileged gate skips fails the run: the gate variable did
 # not reach it.
 
@@ -94,8 +96,10 @@ for pkg in "${PACKAGES[@]}"; do
         continue
     fi
     echo "TESTING $pkg (privileged)"
-    if ! (cd "$ROOT_DIR/$pkg" && "${RUN[@]}" "$bin" -test.v -test.shuffle=on -test.timeout=10m \
-        -test.coverprofile="$WORK/$n.out" 2>&1 | tee "$WORK/$n.log"); then
+    mkdir "$WORK/$n.cover"
+    if ! (cd "$ROOT_DIR/$pkg" && "${RUN[@]}" env GOCOVERDIR="$WORK/$n.cover" \
+        "$bin" -test.v -test.shuffle=on -test.timeout=10m \
+        -test.gocoverdir="$WORK/$n.cover" -test.coverprofile="$WORK/$n.out" 2>&1 | tee "$WORK/$n.log"); then
         status=1
     fi
     if [[ -f $WORK/$n.out ]]; then
