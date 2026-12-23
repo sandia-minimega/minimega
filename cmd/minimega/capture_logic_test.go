@@ -13,12 +13,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/gonetflow"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
-// capTNamespace registers a namespace with an empty list of captures.
+// capTNamespace registers a namespace with an empty list of captures. The IDs of
+// its namespace captures start at 1.
 func capTNamespace(t *testing.T, name string) *Namespace {
 	t.Helper()
 
@@ -26,6 +29,11 @@ func capTNamespace(t *testing.T, name string) *Namespace {
 	ns.captures.m = map[int]capture{}
 	ns.captures.counter = NewCounter()
 	t.Cleanup(ns.captures.counter.Stop)
+	t.Cleanup(func() {
+		nsHeads.mu.Lock()
+		defer nsHeads.mu.Unlock()
+		delete(nsHeads.next, name)
+	})
 
 	return ns
 }
@@ -372,5 +380,71 @@ func TestNetflowTimeoutError(t *testing.T) {
 	o.fail(t, "")
 	if got := runCmdOK(t, ns, "capture netflow timeout")[0].Response; got != "20" {
 		t.Errorf("timeout = %v, want 20", got)
+	}
+}
+
+// The settings of new captures: a value that is not valid keeps the present one.
+func TestCaptureConfigCommands(t *testing.T) {
+	ns := capTNamespace(t, "capture-config")
+
+	for get, want := range map[string]string{
+		"capture pcap snaplen": "0",
+		"capture pcap filter":  "",
+		"capture pcap format":  "pcap",
+		"capture netflow mode": "raw",
+		"capture netflow gzip": "false",
+	} {
+		if got := runCmdOK(t, ns, get)[0].Response; got != want {
+			t.Errorf("default of %v = %q, want %q", get, got, want)
+		}
+	}
+
+	for _, tc := range []struct{ get, value, err, want string }{
+		{"capture pcap snaplen", "128", "", "128"},
+		{"capture pcap snaplen", "13", "snaplen must be from 14 to 262144", "128"},
+		{"capture pcap snaplen", "262145", "snaplen must be from 14 to 262144", "128"},
+		{"capture pcap snaplen", "x", `invalid snaplen "x"`, "128"},
+		{"capture pcap snaplen", "0", "", "0"},
+		{"capture pcap filter", "tcp", "", "tcp"},
+		{"capture pcap filter", `"tcp port eighty"`, "invalid filter", "tcp"},
+		{"capture pcap filter", `""`, "", ""},
+		{"capture pcap format", "pcapng", "", "pcapng"},
+		{"capture pcap format", "text", "invalid format", "pcapng"},
+		{"capture netflow mode", "ascii", "", "ascii"},
+		{"capture netflow mode", "raw", "", "raw"},
+		{"capture netflow gzip", "true", "", "true"},
+		{"capture netflow gzip", "false", "", "false"},
+	} {
+		cmd := tc.get + " " + tc.value
+		if got := runCmd(t, ns, cmd)[0].Error; (got == "") != (tc.err == "") || !strings.Contains(got, tc.err) {
+			t.Errorf("%v: error %q, want %q", cmd, got, tc.err)
+		}
+		if got := runCmdOK(t, ns, tc.get)[0].Response; got != tc.want {
+			t.Errorf("after %v: %q, want %q", cmd, got, tc.want)
+		}
+	}
+}
+
+func TestClearCapture(t *testing.T) {
+	noBridges(t)
+
+	for cmd, want := range map[string][]string{
+		"clear capture pcap":    {"netflow"},
+		"clear capture netflow": {"pcap", "pcap"},
+		"clear capture":         nil,
+	} {
+		ns := capTNamespace(t, "clear-capture")
+		ns.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
+		ns.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: captureTestVM("vm0")})
+		ns.addCapture(&netflowCapture{Bridge: "br", Path: "f"})
+
+		runCmdOK(t, ns, cmd)
+		var got []string
+		for _, row := range runCmdOK(t, ns, "capture")[0].Tabular {
+			got = append(got, row[1])
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("types of the captures after %v (-want +got):\n%v", cmd, diff)
+		}
 	}
 }

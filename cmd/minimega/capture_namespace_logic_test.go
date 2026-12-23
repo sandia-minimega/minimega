@@ -159,6 +159,16 @@ func capTDeleteAll(t *testing.T, ns *Namespace) [][]string {
 	return rows
 }
 
+// capTCols returns the named columns of a row, each as "name=value".
+func capTCols(row []string, names ...string) []string {
+	var res []string
+	for _, name := range names {
+		res = append(res, name+"="+row[slices.Index(nsCaptureHeader, name)])
+	}
+
+	return res
+}
+
 // capTState returns the state and the error of the capture in the first row.
 func capTState(t *testing.T, rows [][]string) (state, err string) {
 	t.Helper()
@@ -593,5 +603,80 @@ func TestNSCaptureStopWhileStarting(t *testing.T) {
 	endTestHead(hc, "ghost")
 	if state, err := capTState(t, capTDeleteAll(t, ns)); state != nscapture.StateStopped || err != "" {
 		t.Errorf("state %v with error %q after the delete, want stopped", state, err)
+	}
+}
+
+// A namespace capture from the start to the delete, with this host as its member.
+func TestNSCaptureStart(t *testing.T) {
+	useFakeEdgeBridges(t, map[string]*fakeEdgeBridge{"br": {}})
+	ns := capTNamespace(t, "nscapture-start")
+	old := *f_iomBase
+	*f_iomBase = t.TempDir()
+	t.Cleanup(func() { *f_iomBase = old })
+
+	if rows := runCmdOK(t, ns, "capture pcap namespace")[0].Tabular; len(rows) != 0 {
+		t.Errorf("captures before the start: %q", rows)
+	}
+
+	path := filepath.Join(t.TempDir(), "new", "a.pcap")
+	relative := filepath.Join(*f_iomBase, "b.pcap")
+	for i, cmd := range []string{
+		"capture pcap namespace " + path + ` vlans=101,102 filter="tcp"`,
+		"capture pcap namespace b.pcap",
+	} {
+		if got, want := runCmdOK(t, ns, cmd)[0].Response, fmt.Sprint(i+1); got != want {
+			t.Errorf("ID of %q = %q, want %v", cmd, got, want)
+		}
+	}
+
+	list := runCmdOK(t, ns, "capture pcap namespace")[0]
+	var got [][]string
+	for _, row := range list.Tabular {
+		got = append(got, capTCols(row, "id", "member", "state", "path", "vlans", "filter", "error"))
+	}
+	want := [][]string{
+		{"id=1", "member=", "state=running", "path=" + path, "vlans=101,102", "filter=tcp", "error="},
+		{"id=2", "member=", "state=running", "path=" + relative, "vlans=", "filter=", "error="},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("captures (-want +got):\n%v", diff)
+	}
+	if diff := cmp.Diff(nsCaptureHeader, list.Header); diff != "" {
+		t.Errorf("header (-want +got):\n%v", diff)
+	}
+
+	// a delete selects a capture by its name or its ID
+	if got := runCmdErr(t, ns, "capture pcap delete namespace 7"); got != "no namespace capture 7" {
+		t.Errorf("delete of an unknown capture: %q", got)
+	}
+	heads := nsHeads.list(ns.Name)
+	var members []*memberCapture
+	for _, hc := range heads {
+		members = append(members, nsMembers.get(memberKey{ns: ns.Name, head: hostname, id: hc.id, token: hc.token}))
+	}
+	for i, target := range []string{path, "b.pcap"} {
+		got = nil
+		for _, row := range runCmdOK(t, ns, "capture pcap delete namespace "+target)[0].Tabular {
+			got = append(got, capTCols(row, "id", "member", "bridge", "state", "ports", "error"))
+		}
+		id := fmt.Sprintf("id=%d", i+1)
+		want := [][]string{
+			{id, "member=", "bridge=", "state=stopped", "ports=1", "error="},
+			{id, "member=" + hostname, "bridge=br", "state=stopped", "ports=1", "error="},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("rows of the delete of %v (-want +got):\n%v", target, diff)
+		}
+		polltest.Within(t, "the end of the member", members[i].wait)
+		heads[i].waitSends()
+	}
+	if rows := capTDeleteAll(t, ns); len(rows) != 0 {
+		t.Errorf("captures after the deletes: %q", rows)
+	}
+
+	for _, p := range []string{path, relative} {
+		if b, err := os.ReadFile(p); err != nil || len(b) != 24 {
+			t.Errorf("file %v has %d bytes, error %v, want the header of a pcap file", p, len(b), err)
+		}
 	}
 }

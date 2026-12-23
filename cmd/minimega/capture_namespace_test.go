@@ -197,23 +197,6 @@ func TestPortTableVMIface(t *testing.T) {
 	}
 }
 
-func TestNSCapturePatterns(t *testing.T) {
-	for in, want := range map[string]string{
-		"capture pcap namespace":                     "",
-		"capture pcap namespace exp/files/a.pcap":    "exp/files/a.pcap",
-		"capture pcap delete namespace all":          "",
-		`capture pcap namespace a.pcap filter="tcp"`: "a.pcap",
-	} {
-		c, err := minicli.Compile(in)
-		if err != nil || c == nil {
-			t.Fatalf("Compile(%q): %v", in, err)
-		}
-		if c.StringArgs["filename"] != want {
-			t.Errorf("%q: filename %q", in, c.StringArgs["filename"])
-		}
-	}
-}
-
 // TestNSCaptureInProcess runs a capture with this node as head and member:
 // member streams send through the local sender, the head merges and stops.
 func TestNSCaptureInProcess(t *testing.T) {

@@ -180,22 +180,6 @@ func TestCaptureStopErrors(t *testing.T) {
 	}
 }
 
-func TestCaptureStopType(t *testing.T) {
-	noBridges(t)
-
-	c := newTestCaptures(t)
-	c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
-	c.addCapture(&netflowCapture{Bridge: "br", Path: "x"})
-
-	if err := c.StopType("pcap"); err != nil {
-		t.Fatal(err)
-	}
-
-	if len(c.m) != 1 || c.m[1].Type() != "netflow" {
-		t.Errorf("clear capture pcap left %v", c.m)
-	}
-}
-
 func TestCaptureRows(t *testing.T) {
 	noBridges(t)
 
