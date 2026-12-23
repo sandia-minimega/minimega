@@ -5,6 +5,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -297,4 +299,38 @@ func TestNegativeInterfaceIndex(t *testing.T) {
 			t.Errorf("read networks %v and bonds %v, want one network and no bond", c.Networks, c.Bonds)
 		}
 	})
+}
+
+// Bug: writeVMConfig returned no error when the disk was full.
+func TestWriteVMConfigFullDisk(t *testing.T) {
+	ns := vmcTNamespace(t)
+	vm := testFlushableKVM(t, 0, "vm0", ns.Name, VM_QUIT)
+	vm.Memory = 4096
+
+	name := filepath.Join(vm.instancePath, "config")
+	if err := writeVMConfig(vm); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var want bytes.Buffer
+	if err := vm.WriteConfig(&want); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want.String() || !strings.Contains(string(got), "vm config memory 4096\n") {
+		t.Errorf("the file holds %q, want %q", got, want.String())
+	}
+
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/full", name); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeVMConfig(vm); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("full disk: error %v, want %v", err, syscall.ENOSPC)
+	}
 }

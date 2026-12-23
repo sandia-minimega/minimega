@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -1086,7 +1087,13 @@ func writeVMConfig(vm VM) error {
 	}
 	defer f.Close()
 
-	return vm.WriteConfig(f)
+	// the buffer keeps the first write error, which WriteConfig ignores
+	w := bufio.NewWriter(f)
+	if err := vm.WriteConfig(w); err != nil {
+		return err
+	}
+
+	return w.Flush()
 }
 
 func vmNotFound(name string) error {
