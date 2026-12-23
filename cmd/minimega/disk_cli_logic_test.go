@@ -59,7 +59,10 @@ func TestDiskCommandArgs(t *testing.T) {
 			h.write(t, "out/base", "")
 			h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), tc.format))
 
-			runCmdOK(t, h.ns, strings.ReplaceAll(tc.cmd, "DIR", h.dir))
+			// only a snapshot with no destination gives a path
+			if got := runCmdOK(t, h.ns, strings.ReplaceAll(tc.cmd, "DIR", h.dir))[0].Response; got != "" {
+				t.Errorf("response = %q, want none", got)
+			}
 
 			calls := h.calls(t)
 			if len(calls) == 0 {
@@ -87,6 +90,36 @@ func TestDiskSnapshotNoDestination(t *testing.T) {
 	want := "qemu-img create -f qcow2 -b base -F raw " + strings.ReplaceAll(dst, h.dir, "DIR")
 	if got := calls[len(calls)-1]; got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A failed snapshot gave the path of the file that it removed.
+func TestDiskSnapshotNoDestinationFails(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), "raw"))
+	h.write(t, "fail-create", "boom")
+
+	resp := runCmd(t, h.ns, "disk snapshot base")[0]
+	if !strings.Contains(resp.Error, "boom: exit status 1") || resp.Response != "" {
+		t.Errorf("response = %q, error = %q; want no response and the error of qemu-img", resp.Response, resp.Error)
+	}
+	if d := cmp.Diff([]string{"base"}, h.list(t, "base/files")); d != "" {
+		t.Errorf("files (-want +got):\n%s", d)
+	}
+}
+
+// A failed snapshot does not remove a destination that the user gave.
+func TestDiskSnapshotFailsKeepsDestination(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), "raw"))
+	h.write(t, "base/files/existing", "")
+	h.write(t, "fail-create", "boom")
+
+	if got := runCmdErr(t, h.ns, "disk snapshot base existing"); !strings.Contains(got, "boom: exit status 1") {
+		t.Errorf("error = %q, want the error of qemu-img", got)
+	}
+	if d := cmp.Diff([]string{"base", "existing"}, h.list(t, "base/files")); d != "" {
+		t.Errorf("files (-want +got):\n%s", d)
 	}
 }
 

@@ -296,7 +296,6 @@ func cliDiskSnapshot(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 
 		dst = f.Name()
 		f.Close()
-		resp.Response = dst
 		tmp = true
 	} else if !path.IsAbs(dst) {
 		dst = path.Join(*f_iomBase, dst)
@@ -304,12 +303,18 @@ func cliDiskSnapshot(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 
 	log.Debug("destination image: %v", dst)
 
-	err := diskSnapshot(image, dst)
-	if err != nil && tmp {
-		os.Remove(dst)
+	if err := diskSnapshot(image, dst); err != nil {
+		if tmp {
+			os.Remove(dst)
+		}
+		return err
 	}
 
-	return err
+	if tmp {
+		resp.Response = dst
+	}
+
+	return nil
 }
 
 func cliDiskInfo(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
