@@ -38,7 +38,8 @@ const (
 
 // Tests make these shorter.
 var (
-	nsCaptureStopWait    = 15 * time.Second
+	nsCaptureStopWait    = 15 * time.Second // the head waits this long for the final batches
+	nsCaptureStopGrace   = 5 * time.Second  // after that, for the end of the file
 	nsCaptureDestroyWait = 5 * time.Second
 	nsCaptureReconcile   = 2 * time.Second
 )
@@ -859,7 +860,7 @@ func cliNSCaptureStart(ns *Namespace, c *minicli.Command, resp *minicli.Response
 
 	if err := nsCaptureFanOut(ns, hc, hc.hosts, 0); err != nil {
 		hc.setState(nscapture.StateFailed, err.Error())
-		hc.requestStop(nsCaptureStopWait)
+		hc.requestStop(nsCaptureStopWait + nsCaptureStopGrace)
 		return err
 	}
 
@@ -1129,7 +1130,7 @@ func cliNSCapture(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 	switch {
 	case c.BoolArgs["delete"]:
 		resp.Header = nsCaptureHeader
-		resp.Tabular = nsCaptureStopHead(ns.Name, c.StringArgs["id"], nsCaptureStopWait)
+		resp.Tabular = nsCaptureStopHead(ns.Name, c.StringArgs["id"], nsCaptureStopWait+nsCaptureStopGrace)
 		if len(resp.Tabular) == 0 && c.StringArgs["id"] != Wildcard {
 			return fmt.Errorf("no namespace capture %v", c.StringArgs["id"])
 		}

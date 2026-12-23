@@ -8,12 +8,56 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/nscapture"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
+
+// capTShort makes the waits of namespace captures shorter. Call it first in a
+// test, so that its restore runs after each capture ended.
+func capTShort(t *testing.T, wait, grace time.Duration) {
+	t.Helper()
+
+	oldWait, oldGrace, oldDestroy, oldReconcile := nsCaptureStopWait, nsCaptureStopGrace, nsCaptureDestroyWait, nsCaptureReconcile
+	t.Cleanup(func() {
+		nsCaptureStopWait, nsCaptureStopGrace, nsCaptureDestroyWait, nsCaptureReconcile = oldWait, oldGrace, oldDestroy, oldReconcile
+	})
+	nsCaptureStopWait, nsCaptureStopGrace, nsCaptureDestroyWait, nsCaptureReconcile = wait, grace, wait, 10*time.Millisecond
+}
+
+// capTRun replaces the hosts of a capture start: respond gives the responses to
+// each command. The result returns the commands, each as "source|namespace|text".
+func capTRun(t *testing.T, respond func(cmd string) minicli.Responses) func() []string {
+	t.Helper()
+
+	var mu sync.Mutex
+	var cmds []string
+
+	old := nsRunCommands
+	t.Cleanup(func() { nsRunCommands = old })
+	nsRunCommands = func(cs ...*minicli.Command) <-chan minicli.Responses {
+		mu.Lock()
+		defer mu.Unlock()
+
+		out := make(chan minicli.Responses, len(cs))
+		for _, c := range cs {
+			cmds = append(cmds, c.Source+"|"+c.Namespace+"|"+c.Original)
+			out <- respond(c.Original)
+		}
+		close(out)
+		return out
+	}
+
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return cmds
+	}
+}
 
 // capTHead starts a head capture of ns to path on hosts that answer nothing. It
 // has the ID 1.
@@ -95,4 +139,44 @@ func TestNSCaptureFullFileError(t *testing.T) {
 	if n := logged("file already closed"); n != 1 {
 		t.Errorf("%d log lines with the error, want 1", n)
 	}
+}
+
+// Bug: a stop of a capture with a host that does not answer returned before the
+// capture ended, so the last row was "stopping".
+func TestNSCaptureSilentMember(t *testing.T) {
+	capTShort(t, 100*time.Millisecond, 5*time.Second)
+	ns := capTNamespace(t, "nscapture-silent")
+	ended := func(cmd string, hc *headCapture) {
+		t.Helper()
+		select {
+		case <-hc.done:
+		default:
+			t.Errorf("%v returned before the capture ended", cmd)
+		}
+	}
+
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "delete"), 0, "ghost")
+	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
+	if state, err := capTState(t, rows); state != nscapture.StateStopped || err != "" {
+		t.Errorf("state %v with error %q after the delete, want stopped", state, err)
+	}
+	ended("the delete", hc)
+
+	hc = capTHead(t, ns, filepath.Join(t.TempDir(), "clear"), 0, "ghost")
+	runCmdOK(t, ns, "clear capture")
+	ended("clear capture", hc)
+
+	// a start that fails stops the capture
+	capTRun(t, func(string) minicli.Responses { return minicli.Responses{{Host: "ghost", Error: "refused"}} })
+	ns.setHosts(map[string]bool{"ghost": true})
+	if got := runCmdErr(t, ns, "capture pcap namespace "+filepath.Join(t.TempDir(), "start")); got != "ghost: refused" {
+		t.Errorf("start: %q, want the error of the host", got)
+	}
+	list := nsHeads.list(ns.Name)
+	if len(list) != 1 {
+		t.Fatalf("%d captures after the failed start, want 1", len(list))
+	}
+	ended("the failed start", list[0])
+	runCmdOK(t, ns, "capture pcap delete namespace all")
+	list[0].waitSends()
 }
