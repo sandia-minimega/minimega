@@ -299,3 +299,11 @@ func TestDiskInjectStaysInImage(t *testing.T) {
 		})
 	}
 }
+
+// disk inject gave the source --help to cp as an option and reported success.
+func TestDiskInjectOptionSource(t *testing.T) {
+	h := diskTNew(t)
+	if got := runCmdErr(t, h.ns, "disk inject img files --help:/x"); !strings.Contains(got, "cannot stat '--help'") {
+		t.Errorf("error = %q", got)
+	}
+}

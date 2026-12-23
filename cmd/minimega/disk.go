@@ -674,7 +674,7 @@ func diskInject(dst, partition string, pairs map[string]string, options []string
 			dir := filepath.Dir(filepath.Join(mi.mntDir, target))
 			os.MkdirAll(dir, 0o775)
 
-			out, err := processWrapper("cp", "-fr", source, filepath.Join(mi.mntDir, target))
+			out, err := processWrapper("cp", "-fr", "--", source, filepath.Join(mi.mntDir, target))
 			if err != nil {
 				return fmt.Errorf("[image %s] %v: %v", dst, out, err)
 			}
