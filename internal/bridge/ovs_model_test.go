@@ -167,6 +167,20 @@ func (tx *modelTx) setTag(port string, columns []string) {
 	}
 }
 
+// modelName returns the name of the column name=<name>. ovs-vsctl takes any name
+// in quotes, and refuses some characters in a name with no quotes.
+func modelName(column string) (string, error) {
+	name := strings.TrimPrefix(column, "name=")
+	if strings.HasPrefix(name, `"`) {
+		return strconv.Unquote(name)
+	}
+	if strings.ContainsAny(name, ":=[ ") {
+		return "", fmt.Errorf("%s: trailing garbage", column)
+	}
+
+	return name, nil
+}
+
 func (tx *modelTx) run(cmd []string) (string, error) {
 	var ifExists bool
 	var id string
@@ -242,7 +256,10 @@ func (tx *modelTx) run(cmd []string) (string, error) {
 		return "", nil
 
 	case key == "create interface" && len(cmd) == 3:
-		name := strings.TrimPrefix(cmd[2], "name=")
+		name, err := modelName(cmd[2])
+		if err != nil {
+			return "", err
+		}
 		if err := tx.conflict("an interface", name); err != nil {
 			return "", err
 		}
@@ -251,7 +268,10 @@ func (tx *modelTx) run(cmd []string) (string, error) {
 		return "", nil
 
 	case key == "create port" && len(cmd) == 4:
-		name := strings.TrimPrefix(cmd[2], "name=")
+		name, err := modelName(cmd[2])
+		if err != nil {
+			return "", err
+		}
 		if err := tx.conflict("a port", name); err != nil {
 			return "", err
 		}

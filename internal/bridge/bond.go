@@ -76,11 +76,12 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 	}
 
 	if len(interfaces) == 1 {
-		// add-bond wants two interfaces or more, and a bond can lose all but one
+		// add-bond wants two interfaces or more, and a bond can lose all but one.
+		// ovs-vsctl refuses a name such as a:b with no quotes.
 		iface := bond[len(bond)-1]
 		bond = []string{
-			"--", "--id=@i", "create", "interface", "name=" + iface,
-			"--", "--id=@p", "create", "port", "name=" + name, "interfaces=@i",
+			"--", "--id=@i", "create", "interface", fmt.Sprintf("name=%q", iface),
+			"--", "--id=@p", "create", "port", fmt.Sprintf("name=%q", name), "interfaces=@i",
 			"--", "add", "bridge", b.Name, "ports", "@p",
 		}
 	}
