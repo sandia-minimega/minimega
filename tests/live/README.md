@@ -29,7 +29,7 @@ flowchart LR
    pushed (its immutable short-SHA tag). A pull request cannot push, so the
    live job builds the pull request's code from `docker/Dockerfile` and tests
    that image in the same job. A pull request that changes only documentation
-   starts no live tests (see `paths-ignore` in
+   starts no live tests, unless it changes a `.mm` script (see `paths` in
    `.github/workflows/docker.yml`). Run by hand (`gh workflow run live.yml --ref
    <branch>`, also on a fork) the workflow builds the dispatched branch the
    same way; its optional `image` input tests an existing image instead.

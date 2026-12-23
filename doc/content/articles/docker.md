@@ -105,6 +105,21 @@ The `latest` tag moves to each new release, so for a deployment that must not
 change, set a release tag, for example
 `ghcr.io/sandia-minimega/minimega:3.4.0`.
 
+To build the image from a checkout of the repository in place of a pull, add
+`--build` and give the image a name of its own:
+
+```bash
+MINIMEGA_IMAGE=minimega docker compose -f docker/docker-compose.yml up -d --build
+```
+
+The build downloads the base images, apt and Python packages, and Go modules.
+On a closed network, it needs mirrors of them.
+
+The Compose file of release 3.4.0 and earlier built an image with the name
+`minimega`. See
+[`docker/README.md`](https://github.com/sandia-minimega/minimega/blob/master/docker/README.md#using-docker-compose)
+before you move from it to the new file.
+
 With `docker run`, the entry point, `/start-minimega.sh`, runs as PID 1. It
 removes a stale socket and PID file that a previous run left, starts Open
 vSwitch with `ovs-ctl`, and waits up to thirty seconds for `ovs-vsctl show` to
