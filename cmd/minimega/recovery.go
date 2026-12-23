@@ -63,6 +63,8 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 
 	log.Info("recovering vm %s (ID: %s)", name, vm.VMID)
 
+	reserveVMName(ns, name)
+
 	f, err := os.Open(filepath.Join(*f_base, vm.VMID, "config"))
 	if err != nil {
 		return fmt.Errorf("unable to open config file: %w", err)
@@ -218,6 +220,19 @@ func addRecoveredVM(ns *Namespace, vm *KvmVM) {
 
 	ns.VMs.m[vm.ID] = vm
 	ns.VMs.hookExit(vm)
+}
+
+// reserveVMName moves the counter of ns that makes the names vm-N above name, so
+// that an unnamed VM does not get the name of a recovered VM.
+func reserveVMName(ns *Namespace, name string) {
+	number, ok := strings.CutPrefix(name, "vm-")
+	if !ok {
+		return
+	}
+
+	if n, err := strconv.Atoi(number); err == nil {
+		ns.vmID.SkipTo(n + 1)
+	}
 }
 
 // nameBonds sets the names of the bonds of a saved configuration. The names have

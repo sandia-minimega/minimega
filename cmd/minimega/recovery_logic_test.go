@@ -499,3 +499,20 @@ func TestMeshageStartReservesVMIDs(t *testing.T) {
 	}
 	start("unable to reserve the IDs of previous vms: ")
 }
+
+// Bug: after a recovery, a launch with no name got the name of a recovered VM.
+func TestRecoverReservesVMNames(t *testing.T) {
+	ns := recTNamespace(t)
+	for id, name := range map[int]string{1: "vm-2", 2: "9", 3: "vm-x", 4: "vm-1"} {
+		recTVM(t, ns, id, map[string]string{"name": name, "config": "", "state": "QUIT"})
+	}
+	// recovery skips this VM, but its folder keeps its name
+	recTVM(t, ns, 5, map[string]string{"name": "vm-4"})
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ns.vmID.Next(); got != 5 {
+		t.Errorf("next name = vm-%v, want vm-5", got)
+	}
+}
