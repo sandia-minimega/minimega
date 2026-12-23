@@ -21,6 +21,7 @@ jobs:
     uses: ./.github/workflows/build.yml
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: binary-build
     # Must match the environment in the PyPI trusted publisher settings.
     environment:
