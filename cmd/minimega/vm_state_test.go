@@ -390,6 +390,38 @@ func TestContainerKillThawFails(t *testing.T) {
 	}
 }
 
+// Bug: vm save of a VM that ended gave it the state PAUSED, so vm start and vm
+// flush did not work on it. When the VM had no folder, the save ended minimega.
+func TestVMSaveOfEndedVM(t *testing.T) {
+	for _, tc := range []struct {
+		state  VMState
+		folder string // below the folder of the test
+	}{
+		{VM_QUIT, ""},
+		{VM_ERROR, "gone"},
+	} {
+		t.Run(tc.state.String(), func(t *testing.T) {
+			ns := nsTNew(t, "save-ended")
+			vm, rec := nsTKVM(t, ns, 1, "vm0", tc.state, nil)
+			vm.instancePath = filepath.Join(vm.instancePath, tc.folder)
+
+			if got, want := runCmdErr(t, ns, "vm save vm0"), "vm not running: 1"; got != want {
+				t.Errorf("error %q, want %q", got, want)
+			}
+			if got := vm.GetState(); got != tc.state {
+				t.Errorf("state %v, want %v", got, tc.state)
+			}
+			if got := rec.executed("migrate"); len(got) != 0 {
+				t.Errorf("migrations %v, want none", got)
+			}
+			runCmdOK(t, ns, "vm flush vm0")
+			if len(ns.VMs.m) != 0 {
+				t.Errorf("VMs after the flush: %v, want none", ns.VMs.m)
+			}
+		})
+	}
+}
+
 // Bug: recovery gave a VM in ERROR or QUIT no process, also when its QEMU ran.
 // The next vm start then made a second QEMU.
 func TestRecoverQEMUOfEndedState(t *testing.T) {

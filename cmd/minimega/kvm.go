@@ -727,6 +727,11 @@ func (vm *KvmVM) Migrate(filename string) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	// PAUSED is only for a VM that has a process
+	if vm.State == VM_QUIT || vm.State == VM_ERROR {
+		return vmNotRunning(strconv.Itoa(vm.ID))
+	}
+
 	// migrating the VM will pause it
 	vm.setState(VM_PAUSED)
 
