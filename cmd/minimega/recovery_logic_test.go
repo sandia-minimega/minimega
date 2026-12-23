@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -657,5 +659,60 @@ func TestRecoverDisconnectedNetwork(t *testing.T) {
 				t.Errorf("bridges = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestRecoverStateErrors(t *testing.T) {
+	for _, tc := range []struct{ file, want string }{
+		{"vlans", "unable to recover VLANs: "},
+		{"taps", "unable to recover host taps: "},
+		{"namespaces", "unable to recover previous vms: "},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			recTNamespace(t)
+
+			path := filepath.Join(*f_base, tc.file)
+			var err error
+			if tc.file == "namespaces" {
+				err = os.Symlink(path, path) // a link to itself cannot be read
+			} else {
+				err = os.WriteFile(path, []byte("header\nbad\n"), 0o644)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := recoverState(); err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Errorf("recoverState() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSaveRecoveredBondsError(t *testing.T) {
+	recTNamespace(t)
+
+	dir := filepath.Join(*f_base, "7")
+	if err := os.MkdirAll(filepath.Join(dir, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bonds"), []byte("b0\nb1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	vm, err := NewKVM("vm7", "rec-test", NewVMConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Recover("7", 0); err != nil {
+		t.Fatal(err)
+	}
+	vm.Bonds = BondConfigs{{Name: "b1"}}
+
+	if err := saveRecoveredBonds(vm); !errors.Is(err, syscall.EISDIR) {
+		t.Errorf("saveRecoveredBonds() with a folder as the configuration = %v, want %v", err, syscall.EISDIR)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "bonds")); err != nil || string(got) != "b0\nb1" {
+		t.Errorf("bonds file = %q, %v; want no change", got, err)
 	}
 }
