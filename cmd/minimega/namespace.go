@@ -756,6 +756,10 @@ func (n *Namespace) Reschedule(target, dst string) error {
 		return errors.New("must run dry-run first")
 	}
 
+	if dst == Localhost {
+		dst = hostname
+	}
+
 	if !n.hostSet()[dst] {
 		return errors.New("new dst host is not in namespace")
 	}
@@ -763,6 +767,21 @@ func (n *Namespace) Reschedule(target, dst string) error {
 	vals, err := ranges.SplitList(target)
 	if err != nil {
 		return err
+	}
+
+	// find all the VMs before the first move
+	names := map[string]bool{}
+	for _, qs := range n.assignment {
+		for _, q := range qs {
+			for _, name := range q.Names {
+				names[name] = true
+			}
+		}
+	}
+	for _, v := range vals {
+		if !names[v] {
+			return fmt.Errorf("reassign %v: vm not found", v)
+		}
 	}
 
 Outer:
@@ -794,9 +813,6 @@ Outer:
 				}
 			}
 		}
-
-		// didn't find vm -- strange
-		return fmt.Errorf("reassign %v: vm not found", v)
 	}
 
 	return nil

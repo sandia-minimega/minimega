@@ -321,6 +321,17 @@ func TestScheduleCommand(t *testing.T) {
 		t.Errorf("schedule after the errors (-want +got):\n%s", diff)
 	}
 
+	ns.setHosts(map[string]bool{hostname: true, "h2": true})
+	runCmdOK(t, ns, "ns schedule mv vm-1 h2")
+	fails("ns schedule mv vm-2,nosuch h2", "reassign nosuch: vm not found")
+	if diff := cmp.Diff(map[string]string{"vm-1": "h2", "vm-2": hostname}, nsTDump(t, ns)); diff != "" {
+		t.Errorf("schedule after an unknown VM (-want +got):\n%s", diff)
+	}
+	runCmdOK(t, ns, "ns schedule mv vm-1 localhost")
+	if diff := cmp.Diff(map[string]string{"vm-1": hostname, "vm-2": hostname}, nsTDump(t, ns)); diff != "" {
+		t.Errorf("schedule after a move to localhost (-want +got):\n%s", diff)
+	}
+
 	// a new queue entry makes the schedule invalid
 	runCmdOK(t, ns, "vm launch kvm vm-3")
 	fails("ns schedule dump", "must run dry-run first")
