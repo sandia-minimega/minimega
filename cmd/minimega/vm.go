@@ -86,6 +86,10 @@ type VM interface {
 
 	UpdateNetworks()
 
+	// updateVLANAliases replaces the aliases of the networks that do not give
+	// their VLAN any more. It returns true if it replaced one.
+	updateVLANAliases() bool
+
 	// NetworkConnect updates the VM's config to reflect that it has been
 	// connected to the specified VLAN and Bridge.
 	NetworkConnect(int, int, string) error
@@ -1212,6 +1216,9 @@ func (vm *BaseVM) createInstancePathAlias() error {
 
 func writeVMConfig(vm VM) error {
 	log.Info("writing vm config")
+
+	// a VM can start after the alias of its VLAN goes away
+	vm.updateVLANAliases()
 
 	// cc or the exit of the VM can change the tags at the same time
 	vm = vm.Copy()

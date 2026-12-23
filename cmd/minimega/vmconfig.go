@@ -19,6 +19,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/qemu"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -159,6 +160,8 @@ func newConfigScanner(r io.Reader) *bufio.Scanner {
 	return s
 }
 
+// ReadConfig reads a written VM config. An alias with no VLAN gives an error after
+// the read: vm then has the whole config, with UnknownVLAN for that interface.
 func (vm *VMConfig) ReadConfig(r io.ReadSeeker, ns string) error {
 	readers := []func(io.Reader, string, *VMConfig) error{
 		vm.KVMConfig.ReadConfig,
@@ -175,6 +178,12 @@ func (vm *VMConfig) ReadConfig(r io.ReadSeeker, ns string) error {
 			if _, err := r.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
+		}
+	}
+
+	for _, nic := range vm.Networks {
+		if nic.VLAN == UnknownVLAN {
+			return fmt.Errorf("invalid VLAN %q: %w", nic.Alias, vlans.ErrUnallocated)
 		}
 	}
 
@@ -329,8 +338,12 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 					continue
 				}
 
-				vlan, err := lookupVLAN(namespace, nic.Alias)
-				if err != nil {
+				// the VM uses the old VLAN of the alias, so do not allocate a new one
+				vlan, err := parseVLAN(namespace, nic.Alias)
+				if errors.Is(err, vlans.ErrUnallocated) {
+					// VMConfig.ReadConfig returns the error when it has the rest
+					vlan = UnknownVLAN
+				} else if err != nil {
 					return fmt.Errorf("invalid VLAN %q: %w", nic.Alias, err)
 				}
 

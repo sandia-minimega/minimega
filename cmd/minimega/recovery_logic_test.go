@@ -8,6 +8,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -426,6 +427,9 @@ func TestRecoverSkipsBadVM(t *testing.T) {
 		{"no config", map[string]string{"name": "bad"}, skipped + "unable to open config file"},
 		{"bond on two bridges", map[string]string{"name": "bad", "config": "vm config qemu no-such-qemu\nvm config networks a,100 b,100\nvm config bonds 0,1,active-backup\n"},
 			skipped + "unable to read config: "},
+		// Bug: the VM came back on a new VLAN, which the mesh got as the alias
+		{"alias that is gone", map[string]string{"name": "bad", "config": "vm config qemu no-such-qemu\nvm config networks br,gone\n", "taps": "t0"},
+			skipped + `unable to read config: invalid VLAN "gone": unallocated`},
 		{"no taps", map[string]string{"name": "bad", "config": nets}, skipped + "unable to read taps file"},
 		{"short taps", map[string]string{"name": "bad", "config": nets, "taps": "t0"}, skipped + "mismatch between tap and interface count"},
 		{"no bridge", map[string]string{"name": "bad", "config": nets, "taps": "t0\nt1"}, skipped + "unable to get bridge br"},
@@ -595,17 +599,66 @@ func TestRecoverSkippedVMPorts(t *testing.T) {
 	}
 }
 
+// Bug: the ports of a skipped VM stayed on their bridge after "clear namespace",
+// from its first interface with an alias that has no VLAN on.
+func TestRecoverSkippedVMUnknownVLAN(t *testing.T) {
+	ns := recTNamespace(t)
+	o := vmTNewOVS(t)
+	recTLinks(t, "rect0", "rect1", "rect2")
+	recTVM(t, ns, 7, map[string]string{
+		"name":   "c1",
+		"state":  "RUNNING",
+		"config": "vm config filesystem /rootfs\nvm config qemu no-such-qemu\nvm config networks lo,gone lo,101 lo,other//gone\n",
+		"taps":   "rect0\nrect1\nrect2",
+	})
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if got := vmcTIDs(ns); len(got) != 0 {
+		t.Errorf("VMs = %v, want none", got)
+	}
+	want := []string{"rect0 of c1 on lo,-2", "rect1 of c1 on lo,101", "rect2 of c1 on lo,-2"}
+	if d := cmp.Diff(want, recTOwned(ns, o.br)); d != "" {
+		t.Errorf("recorded taps (-want +got):\n%s", d)
+	}
+	for _, info := range bridges.Info() {
+		if info.Name == "lo" && !slices.Equal(info.VLANs, []int{101}) {
+			t.Errorf("VLANs of the bridge = %v, want only 101", info.VLANs)
+		}
+	}
+	if got := vlans.Tabular(""); len(got) != 0 {
+		t.Errorf("aliases = %v, want none", got)
+	}
+
+	if err := DestroyNamespace(ns.Name); err != nil {
+		t.Fatal(err)
+	}
+	got := o.calls(t)
+	for _, tap := range []string{"rect0", "rect1", "rect2"} {
+		if !strings.Contains(got, "del-port lo "+tap) {
+			t.Errorf("the end of the namespace does not delete the port %v: commands %q", tap, got)
+		}
+		if _, err := netlink.LinkByName(tap); err == nil {
+			t.Errorf("device %v exists after the end of the namespace", tap)
+		}
+	}
+}
+
 // Bug: the bond of a VM that recovery skipped stayed on its bridge after "clear
 // namespace", also when one of its devices was gone.
 func TestRecoverSkippedVMBond(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
+		vlan  string   // of the bond
 		links []string // the devices that exist
 		want  bool     // the port of the bond goes with the namespace
 	}{
-		{"all devices", []string{"rect0", "rect1", "rect2"}, true},
-		{"one device is gone", []string{"rect1", "rect2"}, true},
-		{"no device of the bond", []string{"rect2"}, false},
+		{"all devices", "101", []string{"rect0", "rect1", "rect2"}, true},
+		{"one device is gone", "101", []string{"rect1", "rect2"}, true},
+		{"no device of the bond", "101", []string{"rect2"}, false},
+		// Bug: the reader stopped at the alias, before the bonds
+		{"alias that is gone", "gone", []string{"rect0", "rect1", "rect2"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns := recTNamespace(t)
@@ -616,7 +669,7 @@ func TestRecoverSkippedVMBond(t *testing.T) {
 				"name":  "c1",
 				"state": "RUNNING",
 				"config": "vm config filesystem /rootfs\nvm config qemu no-such-qemu\n" +
-					"vm config networks lo,101 lo,101 lo,101\nvm config bonds 0,1,active-backup\n",
+					"vm config networks lo," + tc.vlan + " lo," + tc.vlan + " lo,101\nvm config bonds 0,1,active-backup\n",
 				"taps":  "rect0\nrect1\nrect2",
 				"bonds": "b0",
 			})
@@ -820,36 +873,46 @@ func TestRecoverSkippedVMDisconnectedTap(t *testing.T) {
 }
 
 // Bug: an old link to the folder of a newer VM gave the taps of that VM to the
-// namespace of the link.
+// namespace of the link, also when the newer VM had an alias that is gone.
 func TestRecoverSkippedVMOldLink(t *testing.T) {
-	ns := recTNamespace(t)
-	other := GetOrCreateNamespace("rec-other")
-	o := vmTNewOVS(t)
-	recTLinks(t, "rect0")
+	for alias, vlan := range map[string]int{"101": 101, "gone": UnknownVLAN} {
+		t.Run(alias, func(t *testing.T) {
+			ns := recTNamespace(t)
+			other := GetOrCreateNamespace("rec-other")
+			o := vmTNewOVS(t)
+			recTLinks(t, "rect0")
 
-	config := "vm config filesystem /rootfs\nvm config qemu no-such-qemu\nvm config networks lo,101\n"
-	uuid := recTVM(t, other, 7, map[string]string{"name": "new", "state": "RUNNING", "taps": "rect0"})
-	old := recTVM(t, ns, 7, map[string]string{"config": config + "vm config uuid " + uuid + "\n"})
+			config := "vm config filesystem /rootfs\nvm config qemu no-such-qemu\nvm config networks lo," + alias + "\n"
+			uuid := recTVM(t, other, 7, map[string]string{"name": "new", "state": "RUNNING", "taps": "rect0"})
+			old := recTVM(t, ns, 7, map[string]string{"config": config + "vm config uuid " + uuid + "\n"})
 
-	vms, err := recovery.RecoverVMs(*f_base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(vms[ns.Name]) != 1 || vms[ns.Name][0].UUID != old || len(vms[other.Name]) != 1 {
-		t.Fatalf("saved VMs = %+v, want one in each namespace", vms)
-	}
+			vms, err := recovery.RecoverVMs(*f_base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(vms[ns.Name]) != 1 || vms[ns.Name][0].UUID != old || len(vms[other.Name]) != 1 {
+				t.Fatalf("saved VMs = %+v, want one in each namespace", vms)
+			}
+			if err := recoverVM(ns, vms[ns.Name][0]); err == nil || err.Error() != "its folder has the vm "+uuid+" now" {
+				t.Errorf("recoverVM of the old link = %v, want the UUID of the newer VM", err)
+			}
 
-	// recoverState reads the namespaces in a random order
-	recordSkippedTaps(append(vms[ns.Name], vms[other.Name]...), map[string]bool{})
+			// recoverState reads the namespaces in a random order
+			recordSkippedTaps(append(vms[ns.Name], vms[other.Name]...), map[string]bool{})
 
-	if d := cmp.Diff([]string{"rect0 of new on lo,101"}, recTOwned(other, o.br)); d != "" {
-		t.Errorf("recorded taps (-want +got):\n%s", d)
-	}
-	if err := DestroyNamespace(ns.Name); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := netlink.LinkByName("rect0"); err != nil {
-		t.Errorf("device of the newer VM after the end of the other namespace: %v", err)
+			if d := cmp.Diff([]string{fmt.Sprintf("rect0 of new on lo,%d", vlan)}, recTOwned(other, o.br)); d != "" {
+				t.Errorf("recorded taps (-want +got):\n%s", d)
+			}
+			if got := recTOwned(ns, o.br); len(got) != 0 {
+				t.Errorf("recorded taps of the older namespace = %v, want none", got)
+			}
+			if err := DestroyNamespace(ns.Name); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := netlink.LinkByName("rect0"); err != nil {
+				t.Errorf("device of the newer VM after the end of the other namespace: %v", err)
+			}
+		})
 	}
 }
 

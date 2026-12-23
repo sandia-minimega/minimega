@@ -691,7 +691,12 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	// destroy the namespace locally first
-	if err := DestroyNamespace(name); err != nil {
+	err := DestroyNamespace(name)
+	if name == Wildcard {
+		// a VM of a namespace that stays can use an alias that is gone now
+		writeVLANState()
+	}
+	if err != nil {
 		respChan <- errResp(err)
 		return
 	}

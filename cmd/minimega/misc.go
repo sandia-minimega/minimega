@@ -363,14 +363,20 @@ func checkPath(v string) string {
 // errEmptyVLAN is the error for an interface with no VLAN.
 var errEmptyVLAN = errors.New("VLAN must be non-empty string")
 
-// lookupVLAN uses the vlans and active namespace to turn a string into a VLAN.
-// If the VLAN didn't already exist, broadcasts the update to the cluster.
-func lookupVLAN(namespace, alias string) (int, error) {
+// parseVLAN turns a string into a VLAN. Unlike lookupVLAN, it returns
+// vlans.ErrUnallocated for an alias that does not exist.
+func parseVLAN(namespace, alias string) (int, error) {
 	if alias == "" {
 		return 0, errEmptyVLAN
 	}
 
-	vlan, err := vlans.ParseVLAN(namespace, alias)
+	return vlans.ParseVLAN(namespace, alias)
+}
+
+// lookupVLAN uses the vlans and active namespace to turn a string into a VLAN.
+// If the VLAN didn't already exist, broadcasts the update to the cluster.
+func lookupVLAN(namespace, alias string) (int, error) {
+	vlan, err := parseVLAN(namespace, alias)
 	if err != vlans.ErrUnallocated {
 		// nil or other error
 		return vlan, err

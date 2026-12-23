@@ -302,10 +302,10 @@ func (b Bridges) Info() []BridgeInfo {
 		}
 		sort.Strings(info.Mirrors)
 
-		// Populate VLANs
+		// Populate VLANs. A recovered tap with an unknown VLAN has a negative one.
 		vlans := map[int]bool{}
 		for _, tap := range br.taps {
-			if !tap.capture && !tap.Defunct {
+			if !tap.capture && !tap.Defunct && tap.VLAN >= 0 {
 				vlans[tap.VLAN] = true
 			}
 		}

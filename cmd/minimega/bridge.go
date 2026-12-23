@@ -26,6 +26,10 @@ import (
 
 const (
 	DisconnectedVLAN = -1
+
+	// UnknownVLAN is the VLAN of a connected interface in a saved configuration
+	// whose alias has no entry. Open vSwitch refuses it as a tag.
+	UnknownVLAN = -2
 )
 
 const (
