@@ -347,7 +347,7 @@ func main() {
 	commandSocketStart()
 
 	// set up signal handling
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	notifyShutdown()
 
 	if !*f_nostdin {
 		// start status handler
@@ -416,6 +416,11 @@ func setStartVLANs(value string) error {
 	}
 
 	return nil
+}
+
+// notifyShutdown sends SIGINT and SIGTERM to shutdown.
+func notifyShutdown() {
+	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
 }
 
 func Shutdown(format string, args ...interface{}) {

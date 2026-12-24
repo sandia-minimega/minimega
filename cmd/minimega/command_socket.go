@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,18 +26,23 @@ func commandSocketStart() {
 		log.Fatal("commandSocketStart: %v", err)
 	}
 
-	go func() {
-		for {
-			conn, err := l.Accept()
-			if err != nil {
-				log.Error("commandSocketStart: accept: %v", err)
-				continue
-			}
-			log.Debugln("client connected")
+	go commandSocketAccept(l)
+}
 
-			go commandSocketHandle(conn)
+// commandSocketAccept handles each client of l until l closes.
+func commandSocketAccept(l net.Listener) {
+	for {
+		conn, err := l.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		} else if err != nil {
+			log.Error("commandSocketStart: accept: %v", err)
+			continue
 		}
-	}()
+		log.Debugln("client connected")
+
+		go commandSocketHandle(conn)
+	}
 }
 
 func commandSocketRemove() {
