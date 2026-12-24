@@ -656,6 +656,9 @@ func (vm *KvmVM) QMPRaw(input string) (string, error) {
 	return vm.q.Raw(input)
 }
 
+// saveJobPoll is the time between two looks at the copy of a disk.
+var saveJobPoll = time.Second
+
 func (vm *KvmVM) Save(filename string) error {
 	// skip save if using kernel/initrd or cdrom as boot device
 	if len(vm.KVMConfig.Disks) == 0 {
@@ -726,7 +729,7 @@ func (vm *KvmVM) Save(filename string) error {
 			if len(r) == 0 {
 				break
 			}
-			time.Sleep(time.Second * 1)
+			time.Sleep(saveJobPoll)
 		}
 	}
 
