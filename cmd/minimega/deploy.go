@@ -40,6 +40,10 @@ providing a username. If using a different username, you can optionally specify
 the use of sudo when launching minimega (you typically need to run minimega as
 root).
 
+deploy gives an error for a host that does not answer for 30 seconds at the
+start of a connection. If a host stops answering later, the limit is about 45
+seconds.
+
 In order to override the flags passed to remote minimega instances, provide
 flags with 'deploy flags'. For example:
 
@@ -81,6 +85,15 @@ var (
 	deployStdout string
 	deployStderr string
 )
+
+// deploySSHOptions are for scp and ssh. A host that does not answer ends the
+// connection: after 30 seconds at the start, and after 45 seconds (three times
+// the interval) later.
+var deploySSHOptions = []string{
+	"-o", "StrictHostKeyChecking=no",
+	"-o", "ConnectTimeout=30",
+	"-o", "ServerAliveInterval=15",
+}
 
 func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	hosts := c.StringArgs["hosts"]
@@ -163,7 +176,8 @@ func deployCopy(hosts []string, user, remotePath string) ([]string, []error) {
 	log.Debug("minimega binary: %v", minimegaBinary)
 
 	for _, host := range hosts {
-		command := []string{"scp", "-B", "-o", "StrictHostKeyChecking=no", minimegaBinary}
+		command := append([]string{"scp", "-B"}, deploySSHOptions...)
+		command = append(command, minimegaBinary)
 		if user != "" {
 			command = append(command, fmt.Sprintf("%v@%v:%v", user, host, remotePath))
 		} else {
@@ -173,7 +187,7 @@ func deployCopy(hosts []string, user, remotePath string) ([]string, []error) {
 
 		out, err := processWrapper(command...)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			errs = append(errs, fmt.Errorf("%v: %v: %v", host, err, out))
 			continue
 		}
 		copied = append(copied, host)
@@ -190,7 +204,7 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 	minimegaCommand := deployCommand(remotePath, sudo)
 
 	for _, host := range hosts {
-		command := []string{"ssh", "-o", "StrictHostKeyChecking=no"}
+		command := append([]string{"ssh"}, deploySSHOptions...)
 		if user != "" {
 			command = append(command, fmt.Sprintf("%v@%v", user, host))
 		} else {
@@ -201,7 +215,7 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 
 		out, err := processWrapper(command...)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			errs = append(errs, fmt.Errorf("%v: %v: %v", host, err, out))
 		}
 	}
 

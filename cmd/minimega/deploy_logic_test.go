@@ -26,6 +26,7 @@ func meshTDeploySettings(t *testing.T) {
 // meshTDeploy puts a fake scp, ssh, and sudo first on PATH. It returns the folder
 // that is the remote host, which has a space in its name:
 //   - log has a line for each call of the three tools
+//   - commands has the arguments of each call of scp and ssh
 //   - args has the arguments of the minimega that started, one on each line
 //   - starts has a line for each minimega that started
 //   - with a file broken, minimega cannot run, and with a file nosudo, sudo
@@ -51,11 +52,14 @@ echo to stdout
 echo to stderr >&2
 printf '%s\n' "$@" > "$MESHT/args.tmp" && mv "$MESHT/args.tmp" "$MESHT/args"
 `)
-	nsTTool(t, "scp", `for last; do :; done
+	nsTTool(t, "scp", `echo "scp $*" >> "$MESHT/commands"
+for last; do :; done
 echo "scp ${last%%:*}" >> "$MESHT/log"
 case $last in bad:*) echo "no route to bad"; exit 1 ;; esac
 cp "$MESHT/minimega" "${last#*:}" && chmod +x "${last#*:}"`)
-	nsTTool(t, "ssh", `echo "ssh $3" >> "$MESHT/log"
+	nsTTool(t, "ssh", `echo "ssh $*" >> "$MESHT/commands"
+while [ "$1" = -o ]; do shift 2; done
+echo "ssh $1" >> "$MESHT/log"
 for last; do :; done
 case $last in "sh -c "*) ;; *) echo "the login shell is not sh" >&2; exit 1 ;; esac
 exec sh -c "$last"`)
@@ -131,6 +135,10 @@ func TestDeployLaunchErrors(t *testing.T) {
 			if !strings.Contains(got, tc.want) || strings.Count(got, "exit status") > 1 {
 				t.Errorf("error = %q, want one error with %q", got, tc.want)
 			}
+			// Bug: the error did not name the host
+			if tc.log != nil && !strings.HasPrefix(got, "h1: exit status ") {
+				t.Errorf("error = %q, want it to start with the host", got)
+			}
 			if diff := cmp.Diff(tc.log, meshTLines(dir, "log")); diff != "" {
 				t.Errorf("calls (-want +got):\n%s", diff)
 			}
@@ -146,7 +154,7 @@ func TestDeployLaunchErrors(t *testing.T) {
 		runCmdOK(t, ns, "deploy flags -level=debug")
 
 		got := runCmd(t, ns, "deploy launch bad,h1")[0].Error
-		if want := "exit status 1: no route to bad\n"; got != want {
+		if want := "bad: exit status 1: no route to bad\n"; got != want {
 			t.Errorf("error = %q, want %q", got, want)
 		}
 		if diff := cmp.Diff([]string{"scp bad", "scp h1", "ssh h1"}, meshTLines(dir, "log")); diff != "" {
@@ -156,6 +164,28 @@ func TestDeployLaunchErrors(t *testing.T) {
 			t.Errorf("arguments of minimega (-want +got):\n%s", diff)
 		}
 	})
+}
+
+// Bug: scp and ssh waited with no limit for a host that did not answer.
+func TestDeployLaunchTimeLimit(t *testing.T) {
+	dir := meshTDeploy(t)
+	ns := cliTNamespace(t, "deploy-limit")
+	runCmdOK(t, ns, "deploy flags -level=debug")
+
+	runCmdOK(t, ns, "deploy launch h1")
+	meshTArgs(t, dir)
+
+	cmds := meshTLines(dir, "commands")
+	if len(cmds) != 2 {
+		t.Fatalf("calls = %q, want one of scp and one of ssh", cmds)
+	}
+	for _, cmd := range cmds {
+		for _, option := range []string{" -o ConnectTimeout=30 ", " -o ServerAliveInterval=15 "} {
+			if !strings.Contains(cmd, option) {
+				t.Errorf("%q does not have the option%s", cmd, option)
+			}
+		}
+	}
 }
 
 // Bug: the default flags had no quotes for the shell, so a value with a space or

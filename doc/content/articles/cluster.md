@@ -228,8 +228,10 @@ you specify using `scp`, then launches them with `ssh` using the same
 set of command line flags as the minimega instance that ran `deploy`.
 
 `deploy launch` gives an error when the binary cannot run on a node, when
-`sudo` needs a password, or when an output file cannot be opened. It does not
-see a minimega that ends later.
+`sudo` needs a password, or when an output file cannot be opened. It also gives
+an error when a node does not answer for 30 seconds at the start of a
+connection. If a node stops answering later, the limit is about 45 seconds.
+`deploy launch` does not see a minimega that ends later.
 
 On each node, `sh` reads the text of `deploy flags`, `deploy stdout`, and
 `deploy stderr`. A variable that only `bash` sets, such as `$HOSTNAME`, can be
