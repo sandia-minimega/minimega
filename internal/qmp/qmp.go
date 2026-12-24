@@ -257,8 +257,25 @@ func rawCommand(input string) (string, time.Duration) {
 	return v.Execute, LongReplyLimit
 }
 
+// checkRaw returns an error when the input is not one JSON object. QEMU does not
+// answer null or an object with no end, and it can answer other input more than one
+// time.
+func checkRaw(input string) error {
+	var v map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(input), &v); err != nil {
+		return fmt.Errorf("the QMP command must be one JSON object: %w", err)
+	} else if v == nil {
+		return errors.New("the QMP command must be one JSON object, not null")
+	}
+
+	return nil
+}
+
 func (q *Conn) Raw(input string) (string, error) {
 	log.Debug("qmp write: %v", input)
+	if err := checkRaw(input); err != nil {
+		return "", err
+	}
 	if !q.ready {
 		return "", ERR_READY
 	}
