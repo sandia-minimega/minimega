@@ -226,6 +226,141 @@ func TestCCMountKernel(t *testing.T) {
 	}
 }
 
+// Bug: "clear namespace" succeeded, and a mount that was in use stayed with no
+// server and no record.
+func TestDestroyDetachesCCMounts(t *testing.T) {
+	ns := nsTNew(t, "mountgone")
+	g := &ccTGuest{root: t.TempDir()}
+	vm := ccTVM(t, ns, 1, "vm", g)
+	ccTMount(t, func(string, int, string) error { return nil })
+	dir := t.TempDir()
+	runCmdOK(t, ns, "cc mount vm "+dir)
+	ns.ccMounts["uuid-b"] = ccMount{Name: "b", Addr: "b:1", Path: "/b"} // a VM on another host
+	ns.ccMounts["uuid-c"] = ccMount{Name: "c", Addr: "b:1"}
+	ccTMounts(t, dir, "/b")
+
+	old := unmount
+	t.Cleanup(func() { unmount = old })
+	var got []string
+	unmount = func(path string, flags int) error {
+		if path == dir {
+			// the server is gone, so the unmount does not wait for the guest
+			if err := ns.ccServer.DisconnectUFS(vm.UUID); err == nil || err.Error() != "ufs is not running" {
+				t.Errorf("session during the unmount: %v, want none", err)
+			}
+			// the end of the namespace waits for its clients
+			g.conn.Close()
+			polltest.Until(t, "the client is gone", func() bool { return !ns.ccServer.HasClient(vm.UUID) })
+		}
+		if flags != syscall.MNT_DETACH {
+			return syscall.EBUSY
+		}
+		got = append(got, path)
+		return nil
+	}
+
+	vm.State = VM_QUIT // a fake VM has no process to kill
+	runCmdOK(t, nil, "clear namespace mountgone")
+	slices.Sort(got)
+	if want := []string{"/b", dir}; !slices.Equal(got, want) {
+		t.Errorf("detached %v, want %v", got, want)
+	}
+	if len(ns.ccMounts) != 0 || len(ns.ccBusy) != 0 {
+		t.Errorf("mounts after the clear = %v, claims = %v, want none", ns.ccMounts, ns.ccBusy)
+	}
+}
+
+// ccTMounts replaces the list of the mounts with a 9p mount at each path.
+func ccTMounts(t *testing.T, paths ...string) {
+	t.Helper()
+
+	old := containerMounts
+	t.Cleanup(func() { containerMounts = old })
+	containerMounts = filepath.Join(t.TempDir(), "mounts")
+	var mounts string
+	for _, path := range paths {
+		mounts += "127.0.0.1 " + path + " 9p rw,trans=tcp 0 0\n"
+	}
+	if err := os.WriteFile(containerMounts, []byte(mounts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A user who owns a parent folder of the mount point can replace it with a link.
+// The path then leads to a different mount, which must stay when it is in use.
+func TestDetachCCMountOnlyOurs(t *testing.T) {
+	dir := t.TempDir()
+	if err := errors.Join(os.Mkdir(dir+"/real", 0o755), os.Symlink("real", dir+"/link")); err != nil {
+		t.Fatal(err)
+	}
+	ccTMounts(t, dir+"/real/a", dir+`/real/a\040b`, "/mnt")
+	f, err := os.OpenFile(containerMounts, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "/dev/sda1 %v/real/home ext4 rw 0 0\n", dir)
+
+	flags := -1
+	old := unmount
+	t.Cleanup(func() { unmount = old })
+	unmount = func(_ string, f int) error {
+		flags = f
+		return nil
+	}
+	for path, want := range map[string]int{
+		dir + "/real/a":    syscall.MNT_DETACH,
+		dir + "/link/a/":   syscall.MNT_DETACH, // a link that was there before
+		dir + "/link/a b":  syscall.MNT_DETACH,
+		"/mnt":             syscall.MNT_DETACH,
+		dir + "/link/home": 0,
+		dir + "/real/b":    0,
+		dir + "/nosuch/a":  0,
+	} {
+		if detachCCMount(path); flags != want {
+			t.Errorf("detach of %v: flags = %v, want %v", path, flags, want)
+		}
+	}
+
+	containerMounts = dir + "/nosuch"
+	if detachCCMount("/mnt"); flags != 0 {
+		t.Errorf("detach with no list of the mounts: flags = %v, want 0", flags)
+	}
+}
+
+// The kernel drops a mount that is in use when the namespace goes away, and an
+// open file of it gives an error.
+func TestDestroyDetachesCCMountKernel(t *testing.T) {
+	testenv.RequirePrivileged(t)
+
+	ns := nsTNew(t, "mountkernelgone")
+	root, dir := t.TempDir(), t.TempDir()
+	cliTWrite(t, root, "f", "from the guest")
+	ccTVM(t, ns, 1, "vm", &ccTGuest{root: root})
+	t.Cleanup(func() { syscall.Unmount(dir, syscall.MNT_DETACH) })
+
+	if err := runCmd(t, ns, "cc mount vm "+dir)[0].Error; err == syscall.ENODEV.Error() {
+		t.Skip("the kernel has no 9p")
+	} else if err != "" {
+		t.Fatal(err)
+	}
+	f, err := os.Open(filepath.Join(dir, "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	polltest.Within(t, "the detach and the read of the open file end", func() {
+		ns.detachCCMounts()
+		if n, err := f.Read(make([]byte, 1)); err == nil {
+			t.Errorf("read of an open file after the detach = %d bytes, want an error", n)
+		}
+	})
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("mount point after the detach = %v, %v, want it empty", entries, err)
+	}
+}
+
 func TestCCMountErrors(t *testing.T) {
 	ns := nsTNew(t, "mounterr")
 	g := &ccTGuest{root: t.TempDir()}

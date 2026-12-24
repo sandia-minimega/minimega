@@ -470,6 +470,8 @@ clear cc mount [uuid or name or path].
 Without an argument, `clear cc mount` clears all mounts. This also occurs when
 you call `clear cc`. If an unmount fails, for example because the mount is in
 use, `clear cc mount` returns an error and keeps the mount in the list.
+`clear namespace <name>` removes all mounts of the namespace, also a mount that
+is in use.
 
 A VM can have only one mount. A second `cc mount` of the VM returns an error,
 also while the first one still runs. To mount the VM again, run `clear cc mount`

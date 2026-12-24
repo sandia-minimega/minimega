@@ -255,7 +255,7 @@ func (n *Namespace) Destroy() error {
 	}
 
 	// unmount
-	n.clearCCMount("")
+	n.detachCCMounts()
 
 	// Stop all captures: namespace captures first, with OpStop only
 	nsCaptureDestroy(n.Name)
@@ -1456,15 +1456,80 @@ func (ns *Namespace) unmountCC(uuid string, mnt ccMount) error {
 		}
 	}
 
-	// a VM that is not here was mounted from a remote host
-	if ns.VMs.FindVM(uuid) != nil {
-		if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
-			log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
-		}
-	}
-
+	ns.disconnectCC(uuid, mnt)
 	ns.delCCMount(uuid)
 	return nil
+}
+
+// disconnectCC ends the UFS session of mnt, the mount of the VM with the UUID.
+func (ns *Namespace) disconnectCC(uuid string, mnt ccMount) {
+	// a VM that is not here was mounted from a remote host
+	if ns.VMs.FindVM(uuid) == nil {
+		return
+	}
+
+	if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
+		log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
+	}
+}
+
+// detachCCMounts ends all mounts when the namespace goes away. It also removes a
+// mount that is in use, because nothing serves its files after that.
+func (ns *Namespace) detachCCMounts() {
+	for uuid, mnt := range ns.listCCMounts() {
+		if !ns.startCCUnmount(uuid, mnt) {
+			continue
+		}
+
+		// first, so that the unmount cannot wait for the guest
+		ns.disconnectCC(uuid, mnt)
+		if mnt.Path != "" {
+			detachCCMount(mnt.Path)
+		}
+
+		ns.delCCMount(uuid)
+		ns.endCCMount(uuid)
+	}
+}
+
+// detachCCMount removes the mount at path, also when it is in use.
+func detachCCMount(path string) {
+	flags := syscall.MNT_DETACH
+	if !ccMounted(path) {
+		// the path can lead to a different mount now, which must stay when it is in use
+		flags = 0
+	}
+	if err := unmount(path, flags); err != nil {
+		log.Error("unable to unmount %s: %v", path, err)
+	}
+}
+
+// ccMountEscape writes a path as the kernel does in the list of the mounts.
+var ccMountEscape = strings.NewReplacer(" ", `\040`, "\t", `\011`, "\n", `\012`, `\`, `\134`)
+
+// ccMounted reports if the kernel has a 9p mount at path.
+func ccMounted(path string) bool {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	// not of the full path, because a look at the mount can wait for the guest
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	path = ccMountEscape.Replace(filepath.Join(dir, filepath.Base(path)))
+
+	mounts, err := os.ReadFile(containerMounts)
+	if err != nil {
+		log.Errorln(err)
+		return false
+	}
+
+	return slices.ContainsFunc(strings.Split(string(mounts), "\n"), func(l string) bool {
+		f := strings.Fields(l)
+		return len(f) > 2 && f[1] == path && f[2] == "9p"
+	})
 }
 
 // GetNamespace returns the active namespace.
