@@ -14,11 +14,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// acceptRetryDelay is the pause after a failed accept on the command socket.
+var acceptRetryDelay = time.Second
 
 func commandSocketStart() {
 	l, err := net.Listen("unix", filepath.Join(*f_base, "minimega"))
@@ -36,7 +40,9 @@ func commandSocketAccept(l net.Listener) {
 		if errors.Is(err, net.ErrClosed) {
 			return
 		} else if err != nil {
+			// without free descriptors, Accept fails at once each time
 			log.Error("commandSocketStart: accept: %v", err)
+			time.Sleep(acceptRetryDelay)
 			continue
 		}
 		log.Debugln("client connected")
