@@ -155,35 +155,43 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 	port := m.Port
 	TID := m.TID
 
-	// attempt to connect to the host/port
-	var conn net.Conn
-	var err error
+	refuse := func(err error) {
+		log.Errorln(err)
+
+		resp := &tunnelMessage{
+			Type:  CLOSED,
+			TID:   TID,
+			Error: err.Error(),
+		}
+
+		if err := t.sendMessage(resp); err != nil {
+			log.Errorln(err)
+		}
+	}
 
 	if t.dialed && !t.reverseRequested(host, port) {
-		err = fmt.Errorf("no reverse tunnel to %v:%v", host, port)
-	} else if t.chans.has(TID) {
-		// chans.add stops the process when the TID is in use
-		err = fmt.Errorf("TID %v is in use", TID)
-	} else {
-		conn, err = netDial("tcp", fmt.Sprintf("%v:%v", host, port))
+		refuse(fmt.Errorf("no reverse tunnel to %v:%v", host, port))
+		return
 	}
-	if err == nil {
-		in := t.chans.add(TID)
-		go t.transfer(in, conn, TID)
+	if t.chans.has(TID) {
+		// chans.add stops the process when the TID is in use
+		refuse(fmt.Errorf("TID %v is in use", TID))
 		return
 	}
 
-	log.Errorln(err)
+	// attempt to connect to the host/port. This can take minutes, so mux goes
+	// on. in keeps the data that arrives before the connection.
+	in := t.chans.add(TID)
+	go func() {
+		conn, err := netDial("tcp", fmt.Sprintf("%v:%v", host, port))
+		if err != nil {
+			t.chans.remove(TID)
+			refuse(err)
+			return
+		}
 
-	resp := &tunnelMessage{
-		Type:  CLOSED,
-		TID:   TID,
-		Error: err.Error(),
-	}
-
-	if err := t.sendMessage(resp); err != nil {
-		log.Errorln(err)
-	}
+		t.transfer(in, conn, TID)
+	}()
 }
 
 // reverse tunnels are made by simply asking the remote end to invoke 'Forward'
