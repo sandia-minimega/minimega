@@ -60,6 +60,11 @@ configured. There are several APIs to configure new netflow captures:
 	capture netflow gzip [true,false]
 	capture netflow timeout [timeout]
 
+minimega receives the netflow records on a UDP port that is open on all
+addresses of the host. This is intended: an exporter on another host can send
+its records to this port too. The targets column of "ovs-vsctl list NetFlow"
+shows the port. Any host that can reach it can add records to the capture.
+
 A bridge capture (PCAP or netflow) fails if the bridge does not exist; it never
 creates one.
 

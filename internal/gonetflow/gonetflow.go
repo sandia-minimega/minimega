@@ -143,7 +143,9 @@ func (p Packet) GoString() string {
 	return ret
 }
 
-// NewNetflow returns a netflow object listening on port Netflow.Port
+// NewNetflow returns a netflow object listening on port Netflow.Port. It listens
+// on all addresses of the host. This is intended: an exporter on another host can
+// send its records to it.
 func NewNetflow() (*Netflow, int, error) {
 	log.Debugln("NewNetflow")
 	nf := &Netflow{

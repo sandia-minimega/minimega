@@ -452,6 +452,12 @@ the capture completes. Capturing traffic on a bridge (PCAP or netflow) is not
 advised -- it may contain traffic from other experiments. See `help capture`
 for more details.
 
+minimega opens the UDP port of a netflow capture on all addresses of its host.
+This is intended, so that an exporter on another host can send records to it.
+Any host that can reach the port can add records to the capture. If your network
+has hosts that you do not trust, use a firewall that lets only trusted hosts
+connect. The `targets` column of `ovs-vsctl list NetFlow` shows the port.
+
 VM and bridge captures accept options after the file name, such as
 `snaplen=128` or `filter="tcp port 80"`. These options apply to one capture
 only, so you do not have to change the namespace settings around a capture.
