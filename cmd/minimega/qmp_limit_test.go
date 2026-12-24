@@ -172,3 +172,25 @@ func TestHotplugWithNoAnswer(t *testing.T) {
 		})
 	}
 }
+
+// Bug: after a change with a late answer, vm cdrom eject refused the disc that QEMU had.
+func TestCdromWithNoAnswer(t *testing.T) {
+	ns := nsTNew(t, "cdrom")
+	handler, answer := qmpTHold(t, "blockdev-change-medium")
+	_, rec := nsTKVM(t, ns, 1, "vm0", VM_RUNNING, handler)
+	iso := filepath.Join(t.TempDir(), "iso")
+	if err := os.WriteFile(iso, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	qmpTLimits(t, 50*time.Millisecond)
+
+	if got := qmpTErr(t, ns, "vm cdrom change vm0 "+iso); got != "QEMU did not answer blockdev-change-medium within 50ms" {
+		t.Errorf("vm cdrom change: error %q", got)
+	}
+	answer()
+	qmp.ReplyLimit = time.Minute
+	polltest.Until(t, "vm cdrom eject to succeed", func() bool { return runCmd(t, ns, "vm cdrom eject vm0")[0].Error == "" })
+	if n := len(rec.executed("eject")); n != 1 {
+		t.Errorf("%v eject commands, want 1", n)
+	}
+}

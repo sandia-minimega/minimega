@@ -1479,7 +1479,8 @@ func (vm *KvmVM) ChangeCD(f string, force bool) error {
 	}
 
 	err := vm.q.BlockdevChange("ide0-cd0", f)
-	if err == nil {
+	// after a timeout QEMU can still insert the disc, so vm cdrom eject must work
+	if err == nil || errors.Is(err, qmp.ErrTimeout) {
 		vm.CdromPath = f
 	}
 
