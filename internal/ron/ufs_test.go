@@ -117,6 +117,42 @@ func TestDisconnectUFSNotRunning(t *testing.T) {
 	}
 }
 
+// Bug: after DisconnectUFS returned, the goroutine of the session could send
+// UFS_CLOSE, which ended the next session in the guest.
+func TestDisconnectUFSWaitsForSession(t *testing.T) {
+	s, c, msgs := ufsTestClient(t)
+	for range 100 {
+		for len(msgs) > 0 {
+			<-msgs // a full channel blocks the writes to the guest
+		}
+		port, err := s.ListenUFS("client")
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		polltest.Until(t, "the session has a connection", func() bool {
+			_, conn := ufsState(c)
+			return conn != nil
+		})
+		c.Lock()
+		done := c.ufsDone
+		c.Unlock()
+
+		peer.Close()
+		if err := s.DisconnectUFS("client"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("the goroutine of the session runs after DisconnectUFS")
+		}
+	}
+}
+
 // ufsTestClient returns a registered client whose messages arrive on the
 // returned channel.
 func ufsTestClient(t *testing.T) (*Server, *client, <-chan *Message) {

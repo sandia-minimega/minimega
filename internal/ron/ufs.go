@@ -49,7 +49,8 @@ func (s *Server) ListenUFS(uuid string) (int, error) {
 	default:
 	}
 	old, oldConn := c.ufsListener, c.ufsConn
-	c.ufsListener, c.ufsConn = l, nil
+	done := make(chan struct{})
+	c.ufsListener, c.ufsConn, c.ufsDone = l, nil, done
 	c.Unlock()
 
 	if old != nil {
@@ -62,6 +63,7 @@ func (s *Server) ListenUFS(uuid string) (int, error) {
 	addr := l.Addr().(*net.TCPAddr)
 
 	go func() {
+		defer close(done)
 		defer l.Close()
 		log.Info("waiting for connections to ufs on %v", addr)
 
@@ -149,8 +151,8 @@ func (s *Server) DisconnectUFS(uuid string) error {
 
 	// release the locks before I/O so ufsMessage never waits on a blocked send
 	c.Lock()
-	l, conn := c.ufsListener, c.ufsConn
-	c.ufsListener, c.ufsConn = nil, nil
+	l, conn, done := c.ufsListener, c.ufsConn, c.ufsDone
+	c.ufsListener, c.ufsConn, c.ufsDone = nil, nil, nil
 	c.Unlock()
 
 	if l == nil {
@@ -170,6 +172,12 @@ func (s *Server) DisconnectUFS(uuid string) error {
 
 	if conn != nil {
 		conn.Close()
+	}
+
+	// The goroutine of the session can still send UFS_CLOSE, which must not
+	// reach the guest after the UFS_OPEN of the next session.
+	if done != nil {
+		<-done
 	}
 
 	return nil

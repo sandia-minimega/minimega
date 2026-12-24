@@ -111,6 +111,7 @@ type client struct {
 
 	ufsListener net.Listener
 	ufsConn     net.Conn
+	ufsDone     chan struct{} // closed when the goroutine of ufsListener ends
 
 	// used to stop the server --> client heartbeat Goroutine, and to cancel
 	// a pipe write blocked in pipeHandler, when the client is dropped
