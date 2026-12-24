@@ -758,3 +758,43 @@ func TestRouterNoIPv4ID(t *testing.T) {
 		}
 	}
 }
+
+// Bug: the guest dropped a route with the next hop 0 and no name.
+func TestRouterRejectRoute(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	for _, args := range []string{
+		"route static 12.0.0.0/24 0",
+		"route static 13.0.0.0/24 0 out",
+		"route static 14.0.0.0/24 10.0.0.7",
+		"route static 2001:db8::/64 2001:db8:1::7",
+	} {
+		runCmdOK(t, ns, "router rtr "+args)
+	}
+	// a reject route for IPv6 breaks the config of the IPv4 bird in the guest
+	for _, args := range []string{"2001:db8:2::/64 0", "2001:db8:2::/64 0 out", "2001:db8:2::/64 null out"} {
+		if got, want := runCmdErr(t, ns, "router rtr route static "+args), "an IPv6 route needs a next hop: 2001:db8:2::/64"; got != want {
+			t.Errorf("route static %v: got %q, want %q", args, got, want)
+		}
+	}
+
+	var got []string
+	for _, l := range rtrTLines(t, ns.FindRouter(vm)) {
+		if strings.HasPrefix(l, "bird static ") {
+			got = append(got, l)
+		}
+	}
+	slices.Sort(got)
+	want := []string{
+		"bird static 12.0.0.0/24 null null",
+		"bird static 13.0.0.0/24 null out",
+		"bird static 14.0.0.0/24 10.0.0.7 null",
+		"bird static 2001:db8::/64 2001:db8:1::7 null",
+	}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Errorf("static routes (-want +got):\n%s", d)
+	}
+
+	if got := runCmdOK(t, ns, "router rtr")[0].Response; !strings.Contains(got, "\n12.0.0.0/24\t0\n") {
+		t.Errorf("the summary does not have the next hop 0:\n%s", got)
+	}
+}

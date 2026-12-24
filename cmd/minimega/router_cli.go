@@ -383,12 +383,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		if c.BoolArgs["static"] {
 			network := c.StringArgs["network"]
 			nh := c.StringArgs["next-hop"]
-			if c.StringArgs["staticroutename"] != "" {
-				rtr.RouteStaticAdd(network, nh, c.StringArgs["staticroutename"])
-			} else {
-				rtr.RouteStaticAdd(network, nh, "")
-			}
-			return nil
+			return rtr.RouteStaticAdd(network, nh, c.StringArgs["staticroutename"])
 		} else if c.BoolArgs["ospf"] {
 			area := c.StringArgs["area"]
 			if c.StringArgs["network"] != "" {

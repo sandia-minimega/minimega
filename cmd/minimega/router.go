@@ -425,6 +425,9 @@ func (r *Router) writeConfig(out io.Writer) error {
 	// bird
 	fmt.Fprintf(w, "bird flush\n")
 	for network, nh := range r.staticRoutes {
+		if nh == "0" {
+			nh = "null"
+		}
 		fmt.Fprintf(w, "bird static %v %v %v\n", network, nh, "null")
 	}
 	for name, network := range r.namedRoutes {
@@ -1092,7 +1095,12 @@ func (r *Router) RADDel(subnet string) error {
 
 // Adds a static routes for the router
 // These can be standard routes or named routes that can referenced by Bird
-func (r *Router) RouteStaticAdd(network, nh, name string) {
+func (r *Router) RouteStaticAdd(network, nh, name string) error {
+	// the guest puts a reject route only in the config of the IPv4 bird
+	if (nh == "0" || nh == "null") && strings.Contains(network, ":") {
+		return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
+	}
+
 	if name != "" {
 		if r.namedRoutes[name] == nil {
 			r.namedRoutes[name] = make(map[string]string)
@@ -1104,6 +1112,8 @@ func (r *Router) RouteStaticAdd(network, nh, name string) {
 	} else {
 		r.staticRoutes[network] = nh
 	}
+
+	return nil
 }
 
 // Removes static route(s) for the router
