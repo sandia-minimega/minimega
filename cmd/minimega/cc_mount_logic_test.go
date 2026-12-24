@@ -812,7 +812,8 @@ func TestClearCCErrorsForHead(t *testing.T) {
 	}
 }
 
-// After a clear, each host has the sessions of the mounts that stayed, and no others.
+// After a clear, each host has the sessions of the mounts that stayed or that
+// started again, and no others.
 func TestClearCCMountCommandsModel(t *testing.T) {
 	ns := nsTNew(t, "mountmodel")
 	ns.setHosts(map[string]bool{"h0": true, "h1": true})
@@ -825,7 +826,7 @@ func TestClearCCMountCommandsModel(t *testing.T) {
 	})
 
 	rapid.Check(t, func(t *rapid.T) {
-		ns.ccMounts = map[string]ccMount{}
+		ns.ccMounts, ns.ccStarts = map[string]ccMount{}, map[string]*ccStart{}
 		hosts := map[string]map[string]ccMount{"h0": {}, "h1": {}}
 		clear(busy)
 		ids := []string{"", "nosuch"}
@@ -842,6 +843,11 @@ func TestClearCCMountCommandsModel(t *testing.T) {
 
 		mounts := maps.Clone(ns.ccMounts)
 		ns.clearCCMount(id)
+		for _, uuid := range slices.Sorted(maps.Keys(mounts)) {
+			if _, ok := ns.ccMounts[uuid]; !ok && rapid.Bool().Draw(t, "again") {
+				ns.ccStarts[uuid] = &ccStart{ccMount: mounts[uuid]}
+			}
+		}
 		line := "clear cc mount"
 		if id != "" {
 			line += " " + id
@@ -860,7 +866,7 @@ func TestClearCCMountCommandsModel(t *testing.T) {
 			got = slices.AppendSeq(got, maps.Keys(records))
 		}
 		slices.Sort(got)
-		if want := slices.Sorted(maps.Keys(ns.ccMounts)); !slices.Equal(got, want) {
+		if want := slices.Sorted(maps.Keys(ns.listCCSessions(false))); !slices.Equal(got, want) {
 			t.Fatalf("sessions after %q = %v, want %v", line, got, want)
 		}
 	})
@@ -927,8 +933,22 @@ func TestCCMountOneAtATime(t *testing.T) {
 	g.waitUFS(t, ron.UFS_OPEN, ron.UFS_CLOSE)
 
 	// a clear that has an old copy of the list leaves a newer mount
-	if ns.startCCUnmount(vm.UUID, ccMount{Name: "vm", Path: dir}) {
-		t.Error("the clear of a mount that is gone started")
+	for name, end := range map[string]func(){
+		"clear cc mount":  func() { ns.clearCCMount("") },
+		"clear namespace": ns.detachCCMounts,
+	} {
+		ns.ccMounts = map[string]ccMount{"uuid-a": {Path: "/a"}, "uuid-b": {Path: "/b"}}
+		var unmounts []string
+		nsTUnmount(t, func(path string) error {
+			unmounts = append(unmounts, path)
+			// other commands end the other mount and make a new one
+			other := map[string]string{"/a": "uuid-b", "/b": "uuid-a"}[path]
+			ns.ccMounts[other] = ccMount{Path: "/new"}
+			return nil
+		})
+		if end(); len(unmounts) != 1 || len(ns.ccMounts) != 1 {
+			t.Errorf("%v unmounted %v and left %v, want one unmount and the new mount", name, unmounts, ns.ccMounts)
+		}
 	}
 }
 
@@ -985,6 +1005,7 @@ func TestClearCCMountEndsStart(t *testing.T) {
 		started <- struct{}{}
 		// as in the kernel, the wait for the guest ends with the connection
 		_, err := ccTDial9p(addr, port)
+		time.Sleep(10 * time.Millisecond) // the clear waits for a slow end too
 		return err
 	})
 	nsTUnmount(t, func(path string) error { t.Errorf("unmount of %v", path); return nil })
@@ -1002,11 +1023,16 @@ func TestClearCCMountEndsStart(t *testing.T) {
 
 		// after the clear, the next cc mount can start at once
 		runCmdOK(t, ns, cmd)
+		ns.ccMu.Lock()
+		if len(ns.ccBusy) != 0 || len(ns.ccStarts) != 0 {
+			t.Errorf("after %v: claims %v and %v, want none", cmd, ns.ccBusy, ns.ccStarts)
+		}
+		ns.ccMu.Unlock()
 		if got := cc2TEnd(t, res); got != errCCMountStopped.Error() {
 			t.Errorf("error of cc mount after %v = %q, want %q", cmd, got, errCCMountStopped)
 		}
-		if rows := ccTTable(t, ns, "cc mount"); rows != nil || len(ns.ccBusy) != 0 || len(ns.ccStarts) != 0 {
-			t.Errorf("after %v: mounts %v, claims %v and %v, want none", cmd, rows, ns.ccBusy, ns.ccStarts)
+		if rows := ccTTable(t, ns, "cc mount"); rows != nil {
+			t.Errorf("mounts after %v = %v, want none", cmd, rows)
 		}
 		modes = append(modes, ron.UFS_OPEN, ron.UFS_CLOSE)
 		g.waitUFS(t, modes...)
@@ -1042,8 +1068,8 @@ func TestClearCCMountEndsStartKernel(t *testing.T) {
 	}
 }
 
-// A clear can come at each step of "cc mount": before the mount system call, and
-// during one that then succeeds.
+// A clear can come at each step of "cc mount": before the mount system call,
+// during one that then succeeds, and after it.
 func TestClearCCMountDuringStart(t *testing.T) {
 	ns := nsTNew(t, "mountsteps")
 	ccTMounts(t, "/m")
@@ -1051,31 +1077,37 @@ func TestClearCCMountDuringStart(t *testing.T) {
 	t.Cleanup(func() { unmount = old })
 
 	for _, tc := range []struct {
-		name string
-		host string
-		late bool // the clear comes during the system call
-		want []string
+		name       string
+		host, path string
+		clear      string // the step that the clear comes in
+		claim      bool   // the clear ends the session too
+		err        error
+		want       []string
 	}{
-		{"before the mount", hostname, false, []string{"disconnect"}},
-		{"during the mount", hostname, true, []string{"mount", "disconnect", "detach"}},
-		{"before the remote mount", "b", false, []string{"disconnect"}},
-		{"during the remote mount", "b", true, []string{"mount", "disconnect", "detach"}},
+		{"before the mount", hostname, "/m", "start", false, errCCMountStopped, []string{"disconnect"}},
+		{"during the mount", hostname, "/m", "mount", true, errCCMountStopped, []string{"mount", "disconnect", "detach"}},
+		{"after the mount", hostname, "/m", "record", false, nil, []string{"mount"}},
+		{"before the remote mount", "b", "/m", "start", false, errCCMountStopped, []string{"disconnect"}},
+		{"during the remote mount", "b", "/m", "mount", false, errCCMountStopped, []string{"mount", "disconnect", "detach"}},
+		// for the host of the user, which does the mount
+		{"no path", hostname, "", "start", false, errCCMountStopped, []string{"disconnect"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			start, err := ns.startCCMount("uuid", ccMount{Name: "vm", Addr: tc.host, Path: "/m"})
+			start, err := ns.startCCMount("uuid", ccMount{Name: "vm", Addr: tc.host, Path: tc.path})
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			var got []string
-			clearStart := func() {
-				for uuid := range ns.markCCStarts("vm") {
-					ns.endCCMount(uuid)
+			var marked map[string]*ccStart
+			step := func(name string) {
+				if name == tc.clear {
+					marked = ns.markCCStarts("vm")
 				}
 			}
 			ccTMount(t, func(string, int, string) error {
 				got = append(got, "mount")
-				clearStart()
+				step("mount")
 				return nil
 			})
 			unmount = func(path string, flags int) error {
@@ -1086,19 +1118,27 @@ func TestClearCCMountDuringStart(t *testing.T) {
 				return nil
 			}
 
-			if !tc.late {
-				clearStart()
-			}
+			step("start")
 			err = ns.finishCCMount("uuid", start, "addr", 1, func() { got = append(got, "disconnect") })
-			if err != errCCMountStopped {
-				t.Errorf("error = %v, want %v", err, errCCMountStopped)
+			step("record")
+			if _, ok := ns.ccMounts["uuid"]; err != tc.err || ok != (tc.err == nil) {
+				t.Errorf("error = %v with a record %v, want %v", err, ok, tc.err)
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("steps = %v, want %v", got, tc.want)
 			}
+
+			// the next cc mount cannot start while the clear ends the session
 			ns.endCCStart("uuid", start)
-			if len(ns.ccMounts) != 0 || len(ns.ccBusy) != 0 || len(ns.ccStarts) != 0 {
-				t.Errorf("mounts %v, claims %v and %v, want none", ns.ccMounts, ns.ccBusy, ns.ccStarts)
+			if claim := ns.ccBusy["uuid"] > 0; claim != tc.claim {
+				t.Errorf("claim of the clear after the end of cc mount = %v, want %v", claim, tc.claim)
+			}
+			for uuid := range marked {
+				ns.endCCMount(uuid)
+			}
+			ns.delCCMount("uuid")
+			if len(ns.ccBusy) != 0 || len(ns.ccStarts) != 0 {
+				t.Errorf("claims %v and %v, want none", ns.ccBusy, ns.ccStarts)
 			}
 		})
 	}
