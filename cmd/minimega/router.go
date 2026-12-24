@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -830,6 +831,22 @@ func (r *Router) setRouterID() string {
 
 // Sets DHCP Range
 func (r *Router) DHCPAddRange(addr, low, high string) error {
+	// more dnsmasq fields can come before low and after high, with a comma
+	first := low[strings.LastIndex(low, ",")+1:]
+	last, _, _ := strings.Cut(high, ",")
+	l, err := netip.ParseAddr(first)
+	if err != nil || l.Zone() != "" {
+		return fmt.Errorf("invalid DHCP range: %v is not an address", first)
+	}
+	h, err := netip.ParseAddr(last)
+	if err == nil && h.Zone() == "" {
+		if l.Is4() != h.Is4() {
+			return fmt.Errorf("DHCP range %v to %v must be all IPv4 or all IPv6", low, high)
+		}
+	} else if !isDHCPRangeMode(last, l) {
+		return fmt.Errorf("invalid DHCP range: %v is not an address or a mode of dnsmasq", last)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.low = low
@@ -840,6 +857,10 @@ func (r *Router) DHCPAddRange(addr, low, high string) error {
 
 // Turns on DHCP Function to the router
 func (r *Router) DHCPAddRouter(addr, rtr string) error {
+	if !isIPv4List(rtr) {
+		return fmt.Errorf("invalid router address: %v: the DHCP option needs an IPv4 address", rtr)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.router = rtr
@@ -849,6 +870,10 @@ func (r *Router) DHCPAddRouter(addr, rtr string) error {
 
 // Adds DNS server information to the router for DHCP
 func (r *Router) DHCPAddDNS(addr, dns string) error {
+	if !isIPv4List(dns) {
+		return fmt.Errorf("invalid DNS server address: %v: the DHCP option needs an IPv4 address", dns)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.dns = dns
@@ -948,6 +973,37 @@ func isIPv4(s string) bool {
 	return err == nil && ip.Is4()
 }
 
+// dhcpRangeModes6 has the modes, the prefix length, and the lease time that
+// dnsmasq accepts after the first address of an IPv6 range.
+var dhcpRangeModes6 = regexp.MustCompile(`^(static|ra-only|ra-names|ra-stateless|ra-advrouter|slaac|off-link|deprecated|infinite|[0-9]+[smhdw]?)$`)
+
+// isDHCPRangeMode reports if s can follow the address first of a DHCP range in
+// place of the last address.
+func isDHCPRangeMode(s string, first netip.Addr) bool {
+	if first.Is4() {
+		return s == "static" || s == "proxy"
+	}
+	if strings.HasPrefix(s, "constructor:") {
+		// the prefix comes from the interface
+		return strings.HasPrefix(first.String(), "::")
+	}
+
+	return dhcpRangeModes6.MatchString(s)
+}
+
+// isIPv4List reports if dnsmasq accepts s as the addresses of a DHCPv4 option:
+// IPv4 addresses with a comma between them. It ignores a prefix length.
+func isIPv4List(s string) bool {
+	for _, v := range strings.Split(s, ",") {
+		ip, bits, _ := strings.Cut(v, "/")
+		if !isIPv4(ip) || strings.Trim(bits, "0123456789") != "" {
+			return false
+		}
+	}
+
+	return true
+}
+
 // mappedIPv4 reports if s writes the IPv4 address ip in IPv6 form, such as
 // ::ffff:10.0.0.1. dnsmasq does not accept this form for an IPv4 address.
 func mappedIPv4(s string, ip net.IP) bool {
@@ -1019,8 +1075,58 @@ func (r *Router) DNSDel(ip string) error {
 	return nil
 }
 
-func (r *Router) Upstream(ip string) {
-	r.upstream = ip
+// hostNameRegexp matches a string that has only the characters of a host name
+var hostNameRegexp = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// isServerName reports if s can be a host name. When s has only digits and dots,
+// it must be an IPv4 address in a form that dnsmasq resolves, such as 10.1.
+func isServerName(s string) bool {
+	if strings.Trim(s, "0123456789.") != "" {
+		return hostNameRegexp.MatchString(s)
+	}
+
+	parts := strings.Split(s, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	for i, p := range parts {
+		bits := 8
+		if i == len(parts)-1 {
+			bits = 8 * (4 - i) // the last part has all the bytes that are left
+		}
+		// a part that starts with 0 is octal
+		if _, err := strconv.ParseUint(p, 0, bits); err != nil {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Upstream sets the upstream DNS server: an IP address or a host name,
+// /domain/server for the names of a domain, or /domain/ for no server. dnsmasq
+// resolves a host name at its start, and refuses its whole config if that fails.
+func (r *Router) Upstream(server string) error {
+	addr := server
+	if strings.HasPrefix(server, "/") {
+		i := strings.LastIndex(server, "/")
+		if i == 0 {
+			// dnsmasq reads /x as the server x, not as a domain
+			return fmt.Errorf("invalid upstream server: %v", server)
+		}
+		addr = server[i+1:]
+	}
+
+	if addr != "" {
+		host, _, _ := strings.Cut(addr, "@") // the interface to use
+		if _, err := netip.ParseAddr(host); err != nil && !isServerName(host) {
+			return fmt.Errorf("invalid upstream server: %v", server)
+		}
+	}
+
+	r.upstream = server
+
+	return nil
 }
 
 func (r *Router) UpstreamDel() error {
@@ -1097,8 +1203,16 @@ func (r *Router) GatewayDel() error {
 	return nil
 }
 
-func (r *Router) RADAdd(subnet string) {
+func (r *Router) RADAdd(subnet string) error {
+	// more dnsmasq fields can follow a comma
+	addr, _, _ := strings.Cut(subnet, ",")
+	if net.ParseIP(addr) == nil || isIPv4(addr) {
+		return fmt.Errorf("invalid subnet: %v: router advertisements need an IPv6 subnet with no prefix length", subnet)
+	}
+
 	r.rad[subnet] = true
+
+	return nil
 }
 
 func (r *Router) RADDel(subnet string) error {

@@ -5,11 +5,13 @@
 package main
 
 import (
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -366,5 +368,101 @@ Log:
 	got := runCmdOK(t, ns, "router rtr")[0].Response
 	if d := cmp.Diff(paragraphs(want), paragraphs(got)); d != "" {
 		t.Errorf("summary (-want +got):\n%s", d)
+	}
+}
+
+// rtrTDnsmasqValues has values that go to the dnsmasq config of the guest. conf
+// is the line of the guest for the value. It is empty for the names and for each
+// server that is not an IP: dnsmasq would ask a DNS server about them, so the
+// result would depend on the network of the test. An empty want is no error.
+var rtrTDnsmasqValues = []struct{ args, conf, want string }{
+	{"ra 2001:db8::", "dhcp-range=2001:db8::,ra-names", ""},
+	{"ra 2001:db8::,slaac", "dhcp-range=2001:db8::,slaac,ra-names", ""},
+	{"ra 10.0.0.0", "dhcp-range=10.0.0.0,ra-names", "invalid subnet: 10.0.0.0: router advertisements need an IPv6 subnet with no prefix length"},
+	{"ra 2001:db8::%lo", "dhcp-range=2001:db8::%lo,ra-names", "invalid subnet: 2001:db8::%lo: router advertisements need an IPv6 subnet with no prefix length"},
+	{"ra 2001:db8::/64", "dhcp-range=2001:db8::/64,ra-names", "invalid subnet: 2001:db8::/64: router advertisements need an IPv6 subnet with no prefix length"},
+	{"dhcp 10.0.0.1 router 10.0.0.1,10.0.0.2/24", "dhcp-option=option:router,10.0.0.1,10.0.0.2/24", ""},
+	{"dhcp 10.0.0.1 router 10.0.0.1/x", "dhcp-option=option:router,10.0.0.1/x", "invalid router address: 10.0.0.1/x: the DHCP option needs an IPv4 address"},
+	{"dhcp 10.0.0.1 router 2001:db8::1", "dhcp-option=option:router,2001:db8::1", "invalid router address: 2001:db8::1: the DHCP option needs an IPv4 address"},
+	{"dhcp 10.0.0.1 router ::ffff:10.0.0.1", "dhcp-option=option:router,::ffff:10.0.0.1", "invalid router address: ::ffff:10.0.0.1: the DHCP option needs an IPv4 address"},
+	{"dhcp 10.0.0.1 dns 10.0.0.3,10.0.0.4", "dhcp-option=option:dns-server,10.0.0.3,10.0.0.4", ""},
+	{"dhcp 10.0.0.1 dns 10.0.0.3,2001:db8::1", "dhcp-option=option:dns-server,10.0.0.3,2001:db8::1", "invalid DNS server address: 10.0.0.3,2001:db8::1: the DHCP option needs an IPv4 address"},
+	{"dhcp 10.0.0.1 range 10.0.0.2 10.0.0.9,1h", "dhcp-range=10.0.0.2,10.0.0.9,1h", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.2 static", "dhcp-range=10.0.0.2,static", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.2 proxy", "dhcp-range=10.0.0.2,proxy", ""},
+	{"dhcp 10.0.0.1 range tag:red,10.0.0.2 10.0.0.9", "dhcp-range=set:10.0.0.1,tag:red,10.0.0.2,10.0.0.9", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.999 10.0.0.254", "dhcp-range=10.0.0.999,10.0.0.254", "invalid DHCP range: 10.0.0.999 is not an address"},
+	{"dhcp 10.0.0.1 range 10.0.0.2, 10.0.0.9", "dhcp-range=10.0.0.2,,10.0.0.9", "invalid DHCP range:  is not an address"},
+	{"dhcp 10.0.0.1 range 10.0.0.2 10.0.0.256,1h", "dhcp-range=10.0.0.2,10.0.0.256,1h", "invalid DHCP range: 10.0.0.256 is not an address or a mode of dnsmasq"},
+	{"dhcp 10.0.0.1 range 10.0.0.2 1h", "dhcp-range=10.0.0.2,1h", "invalid DHCP range: 1h is not an address or a mode of dnsmasq"},
+	{"dhcp 2001:db8::1 range fe80::2%lo fe80::9", "dhcp-range=fe80::2%lo,fe80::9", "invalid DHCP range: fe80::2%lo is not an address"},
+	{"dhcp 2001:db8::1 range fe80::2 fe80::9%lo", "dhcp-range=fe80::2,fe80::9%lo", "invalid DHCP range: fe80::9%lo is not an address or a mode of dnsmasq"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 slaac", "dhcp-range=2001:db8::2,slaac", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 64", "dhcp-range=2001:db8::2,64", ""},
+	{"dhcp 2001:db8::1 range ::2 constructor:lo", "dhcp-range=::2,constructor:lo", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 1h", "dhcp-range=2001:db8::2,1h", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 ra-stateless,64", "dhcp-range=2001:db8::2,ra-stateless,64", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 constructor:lo", "dhcp-range=2001:db8::2,constructor:lo", "invalid DHCP range: constructor:lo is not an address or a mode of dnsmasq"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 proxy", "dhcp-range=2001:db8::2,proxy", "invalid DHCP range: proxy is not an address or a mode of dnsmasq"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 10.0.0.999", "dhcp-range=2001:db8::2,10.0.0.999", "invalid DHCP range: 10.0.0.999 is not an address or a mode of dnsmasq"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 ,64", "dhcp-range=2001:db8::2,,64", "invalid DHCP range:  is not an address or a mode of dnsmasq"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 2001:db8::x", "dhcp-range=2001:db8::2,2001:db8::x", "invalid DHCP range: 2001:db8::x is not an address or a mode of dnsmasq"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 2001:db8::9", "dhcp-range=2001:db8::2,2001:db8::9", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.2 2001:db8::9,1h", "dhcp-range=10.0.0.2,2001:db8::9,1h", "DHCP range 10.0.0.2 to 2001:db8::9,1h must be all IPv4 or all IPv6"},
+	{"upstream 2001:db8::1", "server=2001:db8::1", ""},
+	{"upstream 8.8.8.8@lo", "server=8.8.8.8@lo", ""},
+	{"upstream /x.example/10.0.0.6", "server=/x.example/10.0.0.6", ""},
+	{"upstream /x.example/", "server=/x.example/", ""},
+	{"upstream 10.1", "server=10.1", ""},
+	{"upstream 10.16777215", "server=10.16777215", ""},
+	{"upstream foo", "", ""},
+	{"upstream NS_1.x-y.example@lo", "", ""},
+	{"upstream /x.example/foo", "", ""},
+	{"upstream 10.0.0.0/24", "", "invalid upstream server: 10.0.0.0/24"},
+	{"upstream 10.0.0.6:53", "", "invalid upstream server: 10.0.0.6:53"},
+	{"upstream /x.example/10.0.0.6:53", "", "invalid upstream server: /x.example/10.0.0.6:53"},
+	{"upstream /x.example/@lo", "", "invalid upstream server: /x.example/@lo"},
+	{"upstream 10.0.0.6,10.0.0.7", "", "invalid upstream server: 10.0.0.6,10.0.0.7"},
+	{"upstream @/", "", "invalid upstream server: @/"},
+	{"upstream 10.0.0.256", "", "invalid upstream server: 10.0.0.256"},
+	{"upstream 10.0.0.", "", "invalid upstream server: 10.0.0."},
+	{"upstream 10.0.0.1.2", "", "invalid upstream server: 10.0.0.1.2"},
+	{"upstream 08.0.0.1", "", "invalid upstream server: 08.0.0.1"},
+	{"upstream 10.16777216", "", "invalid upstream server: 10.16777216"},
+	{"upstream /x.example/10.0.0.256", "", "invalid upstream server: /x.example/10.0.0.256"},
+	{"upstream /x.example", "", "invalid upstream server: /x.example"},
+}
+
+// Bug: dnsmasq refused its whole config for a wrong value, such as an address of the
+// wrong family, so the router gave no DHCP and no DNS.
+func TestRouterDnsmasqValues(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	for _, tc := range rtrTDnsmasqValues {
+		runCmdOK(t, ns, "clear router")
+		if got := runCmd(t, ns, "router rtr "+tc.args)[0].Error; got != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.args, got, tc.want)
+		}
+		r := ns.FindRouter(vm)
+		if tc.want != "" && len(r.rad)+len(r.dhcp)+len(r.upstream) != 0 {
+			t.Errorf("%v: the refused command changed the router:\n%v", tc.args, r)
+		}
+		if tc.want == "" && strings.HasPrefix(tc.args, "upstream ") && !slices.Contains(rtrTLines(t, r), "dnsmasq "+tc.args) {
+			t.Errorf("%v: the config does not have the server:\n%v", tc.args, r)
+		}
+	}
+}
+
+// dnsmasq accepts the values that the router commands accept, and no others.
+func TestRouterDnsmasqValuesOnDnsmasq(t *testing.T) {
+	testenv.RequireCommands(t, "dnsmasq")
+
+	for _, tc := range rtrTDnsmasqValues {
+		if tc.conf == "" {
+			continue
+		}
+		file := cliTWrite(t, t.TempDir(), "test.conf", tc.conf+"\n")
+		if out, err := exec.Command("dnsmasq", "--test", "-C", file).CombinedOutput(); (err == nil) != (tc.want == "") {
+			t.Errorf("dnsmasq --test with %q: %v: %s", tc.conf, err, out)
+		}
 	}
 }

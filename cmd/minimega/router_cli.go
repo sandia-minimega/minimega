@@ -372,8 +372,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		return nil
 	} else if c.BoolArgs["upstream"] {
 		ip := c.StringArgs["ip"]
-		rtr.Upstream(ip)
-		return nil
+		return rtr.Upstream(ip)
 	} else if c.BoolArgs["dnsmasq"] {
 		return rtr.DnsmasqAdd(strings.Join(c.ListArgs["config"], " "))
 	} else if c.BoolArgs["gw"] {
@@ -381,8 +380,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		return nil
 	} else if c.BoolArgs["ra"] {
 		subnet := c.StringArgs["subnet"]
-		rtr.RADAdd(subnet)
-		return nil
+		return rtr.RADAdd(subnet)
 	} else if c.BoolArgs["route"] {
 		if c.BoolArgs["static"] {
 			network := c.StringArgs["network"]
