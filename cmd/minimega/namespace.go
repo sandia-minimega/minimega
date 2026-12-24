@@ -1429,34 +1429,37 @@ func (ns *Namespace) clearCCMount(s string) error {
 			continue
 		}
 
-		if mnt.Path != "" {
-			err := unmount(mnt.Path, 0)
-			if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOENT) {
-				log.Warn("%s is not mounted: %v", mnt.Path, err)
-			} else if err != nil {
-				err = fmt.Errorf("unable to unmount %s: %w", mnt.Path, err)
-				log.Errorln(err)
-				errs = append(errs, err)
-				continue
-			}
+		if err := ns.unmountCC(uuid, mnt); err != nil {
+			errs = append(errs, err)
 		}
-
-		vm := ns.VMs.FindVM(uuid)
-		if vm == nil {
-			// VM was mounted from remote host
-			delete(ns.ccMounts, uuid)
-			continue
-		}
-
-		// VM is running locally
-		if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
-			log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
-		}
-
-		delete(ns.ccMounts, uuid)
 	}
 
 	return errors.Join(errs...)
+}
+
+// unmountCC ends mnt, the mount of the VM with the UUID, and removes its record.
+// The record stays when the unmount fails.
+func (ns *Namespace) unmountCC(uuid string, mnt ccMount) error {
+	if mnt.Path != "" {
+		err := unmount(mnt.Path, 0)
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOENT) {
+			log.Warn("%s is not mounted: %v", mnt.Path, err)
+		} else if err != nil {
+			err = fmt.Errorf("unable to unmount %s: %w", mnt.Path, err)
+			log.Errorln(err)
+			return err
+		}
+	}
+
+	// a VM that is not here was mounted from a remote host
+	if ns.VMs.FindVM(uuid) != nil {
+		if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
+			log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
+		}
+	}
+
+	delete(ns.ccMounts, uuid)
+	return nil
 }
 
 // GetNamespace returns the active namespace.

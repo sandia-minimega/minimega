@@ -892,20 +892,14 @@ func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 			file = rel
 		}
 
-		_, err := iomHelper(file, c.Source)
-		if err != nil {
-			// There's no namespace directory created for the default namespace.
-			if ns.Name == DefaultNamespace {
-				return fmt.Errorf("unable to get file %s via the mesh: %w", original, err)
-			}
-
-			file = filepath.Join(ns.Name, file)
-
-			// Try again, but this time with the namespace directory prepended.
+		get := func(file string) error {
 			_, err := iomHelper(file, c.Source)
-			if err != nil {
-				return fmt.Errorf("unable to get file %s via the mesh: %w", original, err)
-			}
+			return err
+		}
+
+		file, err := fetchCCSendFile(ns.Name, file, get)
+		if err != nil {
+			return fmt.Errorf("unable to get file %s via the mesh: %w", original, err)
 		}
 
 		files[i] = file
@@ -918,6 +912,28 @@ func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 	resp.Data = ns.NewCommand(cmd)
 	return nil
+}
+
+// fetchCCSendFile uses get to fetch a file for "cc send". When that fails, it
+// tries the folder of the namespace. It returns the name that it fetched.
+func fetchCCSendFile(namespace, file string, get func(string) error) (string, error) {
+	err := get(file)
+	if err == nil {
+		return file, nil
+	}
+
+	// There's no namespace directory created for the default namespace.
+	if namespace == DefaultNamespace {
+		return "", err
+	}
+
+	// Try again, but this time with the namespace directory prepended.
+	file = filepath.Join(namespace, file)
+	if err := get(file); err != nil {
+		return "", err
+	}
+
+	return file, nil
 }
 
 // recv
@@ -1333,6 +1349,13 @@ func cliCCMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 // enough that the allocation cannot fail when host memory is fragmented.
 const ccMountMsize = 32768
 
+// The parts of "cc mount" that need a kernel or a peer are variables so that
+// tests can replace them.
+var (
+	ccMountSyscall = syscall.Mount
+	ccMountSend    = meshageSend
+)
+
 func ccMountOpts(port int) string {
 	return fmt.Sprintf("trans=tcp,port=%v,version=9p2000,msize=%v", port, ccMountMsize)
 }
@@ -1400,82 +1423,69 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 		return
 	}
 
-	if vm.GetHost() == hostname {
-		// VM is running locally
-		if mnt, ok := ns.ccMounts[vm.GetUUID()]; ok {
-			resp.Error = fmt.Sprintf("already connected to %v", mnt.Addr)
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		// Start UFS
-		port, err := ns.ccServer.ListenUFS(vm.GetUUID())
-		if err != nil {
-			resp.Error = err.Error()
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		log.Debug("ufs for %v started on %v", vm.GetUUID(), port)
-
-		mnt := ccMount{
-			Name: vm.GetName(),
-			Addr: fmt.Sprintf("%v:%v", vm.GetHost(), port),
-			Path: path,
-		}
-
-		if path == "" {
-			ns.ccMounts[vm.GetUUID()] = mnt
-
-			resp.Response = strconv.Itoa(port)
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		log.Info("mount for %v from :%v to %v", vm.GetUUID(), port, path)
-
-		// do the mount
-		opts := ccMountOpts(port)
-
-		if err := syscall.Mount("127.0.0.1", path, "9p", 0, opts); err != nil {
-			if err := ns.ccServer.DisconnectUFS(vm.GetUUID()); err != nil {
-				// zombie UFS
-				log.Error("unable to disconnect ufs for %v: %v", vm.GetUUID(), err)
-			}
-			resp.Error = err.Error()
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		ns.ccMounts[vm.GetUUID()] = mnt
-
-		respChan <- minicli.Responses{resp}
-		return
-	}
-
-	if mnt, ok := ns.ccMounts[vm.GetUUID()]; ok {
-		resp.Error = fmt.Sprintf("already connected to %v", mnt.Addr)
-
-		respChan <- minicli.Responses{resp}
-		return
-	}
-
-	// VM is running on a remote host
-	respChan2, err := meshageSend(ccMountCommand(ns, vm.GetUUID()), vm.GetHost())
-	if err != nil {
+	if err := mountCC(ns, vm, path, resp); err != nil {
 		resp.Error = err.Error()
+	}
 
-		respChan <- minicli.Responses{resp}
-		return
+	respChan <- minicli.Responses{resp}
+}
+
+// mountCC mounts the filesystem of vm at path. Without a path, it only starts
+// the UFS session and writes its port to resp.
+func mountCC(ns *Namespace, vm VM, path string, resp *minicli.Response) error {
+	uuid := vm.GetUUID()
+
+	if mnt, ok := ns.ccMounts[uuid]; ok {
+		return fmt.Errorf("already connected to %v", mnt.Addr)
+	}
+
+	if vm.GetHost() != hostname {
+		return mountRemoteCC(ns, vm, path)
+	}
+
+	// Start UFS
+	port, err := ns.ccServer.ListenUFS(uuid)
+	if err != nil {
+		return err
+	}
+
+	log.Debug("ufs for %v started on %v", uuid, port)
+
+	if path == "" {
+		resp.Response = strconv.Itoa(port)
+	} else {
+		log.Info("mount for %v from :%v to %v", uuid, port, path)
+
+		if err := ccMountSyscall("127.0.0.1", path, "9p", 0, ccMountOpts(port)); err != nil {
+			if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
+				// zombie UFS
+				log.Error("unable to disconnect ufs for %v: %v", uuid, err)
+			}
+			return err
+		}
+	}
+
+	ns.ccMounts[uuid] = ccMount{
+		Name: vm.GetName(),
+		Addr: fmt.Sprintf("%v:%v", vm.GetHost(), port),
+		Path: path,
+	}
+
+	return nil
+}
+
+// mountRemoteCC mounts the filesystem of vm, which runs on a different host.
+func mountRemoteCC(ns *Namespace, vm VM, path string) error {
+	uuid, host := vm.GetUUID(), vm.GetHost()
+
+	respChan, err := ccMountSend(ccMountCommand(ns, uuid), host)
+	if err != nil {
+		return err
 	}
 
 	var port int
 
-	for resps := range respChan2 {
+	for resps := range respChan {
 		for _, resp := range resps {
 			// error from previous response... there should only be one
 			if err != nil {
@@ -1491,38 +1501,32 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	if err != nil {
-		resp.Error = err.Error()
+		return err
 	} else if port == 0 {
-		resp.Error = "unable to find UFS port"
-	} else {
-		log.Info("remote mount for %v from %v:%v to %v", vm.GetUUID(), vm.GetHost(), port, path)
-
-		addr, err := net.ResolveIPAddr("ip", vm.GetHost())
-		if err != nil {
-			resp.Error = err.Error()
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		log.Info("resolved host %v to %v", vm.GetHost(), addr)
-
-		// do the (remote) mount
-		opts := ccMountOpts(port)
-
-		if err := syscall.Mount(addr.IP.String(), path, "9p", 0, opts); err != nil {
-			resp.Error = err.Error()
-		} else {
-			ns.ccMounts[vm.GetUUID()] = ccMount{
-				Name: vm.GetName(),
-				Addr: fmt.Sprintf("%v:%v", vm.GetHost(), port),
-				Path: path,
-			}
-		}
+		return errors.New("unable to find UFS port")
 	}
 
-	respChan <- minicli.Responses{resp}
-	return
+	log.Info("remote mount for %v from %v:%v to %v", uuid, host, port, path)
+
+	addr, err := net.ResolveIPAddr("ip", host)
+	if err != nil {
+		return err
+	}
+
+	log.Info("resolved host %v to %v", host, addr)
+
+	// do the (remote) mount
+	if err := ccMountSyscall(addr.IP.String(), path, "9p", 0, ccMountOpts(port)); err != nil {
+		return err
+	}
+
+	ns.ccMounts[uuid] = ccMount{
+		Name: vm.GetName(),
+		Addr: fmt.Sprintf("%v:%v", host, port),
+		Path: path,
+	}
+
+	return nil
 }
 
 // clearCCMountCommands creates the fan out of c after clearCCMount(id). mounts
