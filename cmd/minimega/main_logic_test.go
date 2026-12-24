@@ -7,11 +7,14 @@ package main
 import (
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // sysTShutdown gives the test a channel for one Shutdown.
@@ -40,4 +43,47 @@ func TestSignalAfterEarlyShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	polltest.Within(t, "the signal", func() { <-teardownSignals })
+}
+
+// Bug: teardown dropped the errors of dnsmasq and of the restore of KSM.
+func TestTeardownErrors(t *testing.T) {
+	nsTRegistry(t)
+	setCgroup(t, t.TempDir())
+	kvmTKSM(t)
+	logs := nsTLog(t, log.ERROR)
+
+	servers := dnsmasqServers
+	t.Cleanup(func() { dnsmasqServers = servers })
+	gone, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gone.Release(); err != nil {
+		t.Fatal(err)
+	}
+	dnsmasqServers = map[int]*dnsmasqServer{1: {proc: gone}}
+
+	if err := ksmEnable(); err != nil {
+		t.Fatal(err)
+	}
+	ksmPathRun = kvmTReadOnly
+
+	GetOrCreateNamespace("busy").scheduleStats = []*scheduleStat{{state: SchedulerRunning}}
+	if err := os.MkdirAll(filepath.Join(*f_base, "taps", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	teardown()
+	for _, want := range []string{
+		"unable to destroy all namespaces: namespace busy: scheduler still running for namespace",
+		"could not remove taps file: ",
+		"unable to kill all dnsmasq servers: os: process already released",
+		"unable to restore the ksm values: ",
+		"remove " + filepath.Join(*f_base, "minimega") + ": no such file or directory",
+		"remove " + filepath.Join(*f_base, "minimega.pid") + ": no such file or directory",
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log has no %q:\n%s", want, logs)
+		}
+	}
 }

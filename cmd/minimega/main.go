@@ -470,9 +470,15 @@ func teardown() {
 
 	// clean-up non-namespace things
 	dnsmasqLock.Lock()
-	dnsmasqKillAll()
+	if err := dnsmasqKillAll(); err != nil {
+		log.Error("unable to kill all dnsmasq servers: %v", err)
+	}
 	dnsmasqLock.Unlock()
-	ksmDisable()
+	if ksmEnabled {
+		if err := ksmDisable(); err != nil {
+			log.Error("unable to restore the ksm values: %v", err)
+		}
+	}
 	containerTeardown()
 
 	if err := bridgesDestroy(); err != nil {
