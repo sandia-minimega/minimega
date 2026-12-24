@@ -411,33 +411,41 @@ func (n *Node) handleSolicitation(d []byte) bool {
 	return true
 }
 
+// solicit broadcasts one connection solicitation.
+func (n *Node) solicit() error {
+	socket, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: n.broadcastIP, Port: n.port})
+	if err != nil {
+		return err
+	}
+	defer socket.Close()
+
+	_, err = fmt.Fprintf(socket, "meshage:%s:%s", n.namespace, n.name)
+	return err
+}
+
 // checkDegree broadcasts connection solicitations with exponential backoff until
 // the degree is met, then returns. checkDegree locks and will cause the caller to block
 // until the degree is met. It should only be run as a goroutine.
 func (n *Node) checkDegree() {
+	n.meetDegree(n.solicit)
+}
+
+// meetDegree is checkDegree with the function that broadcasts one solicitation.
+func (n *Node) meetDegree(solicit func() error) {
 	// check degree only if we're not already running
 	n.degreeLock.Lock()
 	defer n.degreeLock.Unlock()
 
 	var backoff uint = 1
+	var failed bool
 	for n.needsClients() {
 		log.Debugln("soliciting connections")
-		addr := net.UDPAddr{
-			IP:   n.broadcastIP,
-			Port: n.port,
+		err := solicit()
+		if err != nil && !failed {
+			// the network can come up later, so try again with no more errors
+			log.Error("checkDegree: %v, trying again until it works", err)
 		}
-		socket, err := net.DialUDP("udp4", nil, &addr)
-		if err != nil {
-			log.Error("checkDegree: %v", err)
-			break
-		}
-		message := fmt.Sprintf("meshage:%s:%s", n.namespace, n.name)
-		_, err = socket.Write([]byte(message))
-		socket.Close()
-		if err != nil {
-			log.Error("checkDegree: %v", err)
-			break
-		}
+		failed = err != nil
 		wait := n.intn(1 << backoff)
 		time.Sleep(time.Duration(wait) * time.Second)
 		if backoff < 7 { // maximum wait won't exceed 128 seconds

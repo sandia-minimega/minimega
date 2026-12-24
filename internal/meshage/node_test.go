@@ -6,6 +6,7 @@ package meshage
 
 import (
 	"encoding/gob"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
@@ -328,10 +329,59 @@ func TestDegreeSolicits(t *testing.T) {
 	}
 }
 
-func TestCheckDegreeGivesUpOnDialError(t *testing.T) {
-	n := testNode(t, "a")
-	n.broadcastIP = net.ParseIP("::1")
-	n.degree = 1
+// zeroSource is a random source that gives only 0. It counts its numbers.
+type zeroSource struct{ count int }
 
-	polltest.Within(t, "checkDegree to give up", n.checkDegree)
+func (s *zeroSource) Seed(int64) {}
+
+func (s *zeroSource) Int63() int64 {
+	s.count++
+	return 0
+}
+
+// Bug: a node that started before its network never solicited again.
+func TestCheckDegreeRetriesAfterError(t *testing.T) {
+	quiet(t)
+
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+
+	n := testNode(t, "retry")
+	n.port = udp.LocalAddr().(*net.UDPAddr).Port
+	n.degree = 1
+	// each wait has a random length, which is 0 here
+	waits := &zeroSource{}
+	n.rand = rand.New(waits)
+
+	calls := 0
+	polltest.Within(t, "the degree check to return", func() {
+		n.meetDegree(func() error {
+			n.broadcastIP = net.ParseIP("::1") // the dial fails
+			if calls++; calls == 3 {
+				n.broadcastIP = net.IPv4(127, 0, 0, 1)
+				n.SetDegree(0) // the loop ends after this solicitation
+			}
+			return n.solicit()
+		})
+	})
+	if calls != 3 || waits.count != calls {
+		t.Errorf("%d waits after %d solicitations, want 3 after 3", waits.count, calls)
+	}
+
+	udp.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1024)
+	read, _, err := udp.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("no solicitation after two errors: %v", err)
+	}
+	if got, want := string(buf[:read]), "meshage:test:retry"; got != want {
+		t.Errorf("solicitation = %q, want %q", got, want)
+	}
+	text := fmt.Sprintf("checkDegree: dial udp4 [::1]:%v:", n.port)
+	if got := strings.Count(strings.Join(testRing.Dump(), "\n"), text); got != 1 {
+		t.Errorf("the error is in the log %d times, want 1", got)
+	}
 }

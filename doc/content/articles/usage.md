@@ -1012,7 +1012,9 @@ above. When a node meets its degree requirements, it simply stops broadcasting
 solicitations. To reduce broadcast traffic, nodes uses an exponential backoff
 function to throttle the rate of solicitation broadcasts. When the number of
 connections to a given node decreases below the specified degree, the node will
-resume soliciting connections.
+resume soliciting connections. When a broadcast fails, for example because the
+network is not up yet, the node tries again with the same backoff, which has a
+maximum of about 2 minutes.
 
 Because nodes that are solicited will attempt to make connections regardless of
 how many connections they have, it is possible for nodes to have more
