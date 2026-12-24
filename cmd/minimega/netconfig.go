@@ -327,7 +327,8 @@ func (b BondConfig) String() string {
 
 	if !b.Fallback {
 		parts = append(parts, b.LACP, "no-lacp-fallback")
-	} else if b.LACP != defaultLACP {
+	} else if b.LACP != defaultLACP || len(b.Interfaces) == 1 {
+		// ParseBondConfig wants three fields, also for one interface
 		parts = append(parts, b.LACP)
 	}
 
@@ -501,14 +502,4 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 func isMAC(mac string) bool {
 	_, err := net.ParseMAC(mac)
 	return err == nil
-}
-
-func isAllocatedMAC(mac string) bool {
-	hw, err := net.ParseMAC(mac)
-	if err != nil {
-		return false
-	}
-
-	_, allocated := macs.ValidMACPrefixMap[[3]byte{hw[0], hw[1], hw[2]}]
-	return allocated
 }

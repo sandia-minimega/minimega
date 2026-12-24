@@ -6,6 +6,7 @@ package main
 
 type Counter struct {
 	vals chan int
+	skip chan int
 	done chan bool
 }
 
@@ -15,15 +16,19 @@ type Counter struct {
 func NewCounter() *Counter {
 	res := Counter{
 		vals: make(chan int),
+		skip: make(chan int),
 		done: make(chan bool),
 	}
 
 	go func() {
 		defer close(res.vals)
 
-		for i := 0; ; i++ {
+		for i := 0; ; {
 			select {
 			case res.vals <- i:
+				i++
+			case n := <-res.skip:
+				i = max(i, n)
 			case <-res.done:
 				return
 			}
@@ -37,6 +42,15 @@ func NewCounter() *Counter {
 // cause this to return the zero value.
 func (c *Counter) Next() int {
 	return <-c.vals
+}
+
+// SkipTo makes the next value at least n. It never moves the counter back.
+// Calling SkipTo after Stop does nothing.
+func (c *Counter) SkipTo(n int) {
+	select {
+	case c.skip <- n:
+	case <-c.done:
+	}
 }
 
 // Stop terminates a counter. Should only be called once otherwise it will

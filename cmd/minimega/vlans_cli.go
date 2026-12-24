@@ -239,8 +239,7 @@ func cliVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			return errors.New("expected integer VLAN")
 		}
 
-		vlans.Blacklist(vlan)
-		return nil
+		return vlans.Blacklist(vlan)
 	}
 
 	// Must want to display the blacklisted VLANs

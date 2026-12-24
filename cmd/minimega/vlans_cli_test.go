@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -56,6 +57,75 @@ func TestVLANsAddMeshageSourceDoesNotBroadcast(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(*f_base, "vlans")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The commands reject a VLAN that does not exist.
+func TestVLANsCLILimits(t *testing.T) {
+	ns := &Namespace{Name: "vlan-limits"}
+	setupClearVLANsBlacklist(t, ns)
+
+	tests := []struct {
+		cmd  string
+		want string
+	}{
+		{"vlans add foo 4096", "invalid VLAN (0 <= vlan < 4096)"},
+		{"vlans blacklist 4096", "invalid VLAN (0 <= vlan < 4096)"},
+		{"vlans range 200 4097", "invalid VLAN range (0 <= min, max <= 4096)"},
+	}
+
+	for _, tt := range tests {
+		if got := runCmdErr(t, ns, tt.cmd); got != tt.want {
+			t.Errorf("%q error = %q, want %q", tt.cmd, got, tt.want)
+		}
+	}
+
+	runCmdOK(t, ns, "vlans blacklist 4095")
+	runCmdOK(t, ns, "vlans range 200 4096")
+}
+
+func TestRecoverVLANs(t *testing.T) {
+	tests := []struct {
+		name    string
+		rows    string
+		want    map[string]int // by alias, 0 for an alias that is not recovered
+		wantErr string
+	}{
+		{
+			name: "VLANs that do not exist",
+			rows: "foo//a 101\nfoo//old 5000\nfoo//b 102\nfoo//neg -1\nbar//c 4095\n",
+			want: map[string]int{"foo//a": 101, "foo//old": 0, "foo//b": 102, "foo//neg": 0, "bar//c": 4095},
+		},
+		{
+			name:    "VLAN with two aliases",
+			rows:    "foo//a 101\nfoo//b 101\n",
+			want:    map[string]int{"foo//a": 101, "foo//b": 0},
+			wantErr: "unable to add VLAN alias foo//b (ID 101): vlan already in use",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupClearVLANsBlacklist(t)
+
+			if err := os.WriteFile(filepath.Join(*f_base, "vlans"), []byte("Alias VLAN\n"+tt.rows), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			got := ""
+			if err := recoverVLANs(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("recoverVLANs() error = %q, want %q", got, tt.wantErr)
+			}
+
+			for alias, want := range tt.want {
+				if got, _ := vlans.GetVLAN("", alias); got != want {
+					t.Errorf("VLAN of %v = %v, want %v", alias, got, want)
+				}
+			}
+		})
 	}
 }
 
@@ -409,20 +479,6 @@ func TestCollectPeerVMsMissingHost(t *testing.T) {
 	}
 }
 
-// pollUntil polls cond until it returns true or a timeout occurs. Returns the last
-// value of cond.
-func pollUntil(cond func() bool) bool {
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if cond() {
-			return true
-		}
-
-		time.Sleep(time.Millisecond)
-	}
-
-	return cond()
-}
-
 // activeVLANUses returns the number of commands that use VLANs.
 func activeVLANUses() int {
 	vlanUseLock.mu.Lock()
@@ -528,7 +584,7 @@ func TestClearVLANsBlacklistLaunch(t *testing.T) {
 		launched <- ns.Launch("", vlan100VMs("a"))
 	}()
 
-	pollUntil(func() bool { return launchingCount(ns) > 0 })
+	polltest.Until(t, "a VM to launch", func() bool { return launchingCount(ns) > 0 })
 
 	got := ns.vlanConfigUsers(100)
 	if strings.Join(got, ",") != "launching VMs in namespace test" {
@@ -571,7 +627,7 @@ func TestClearVLANsBlacklistSchedule(t *testing.T) {
 		<-scheduled
 	})
 
-	pollUntil(func() bool { return len(ns.queued()) == 0 })
+	polltest.Until(t, "an empty queue", func() bool { return len(ns.queued()) == 0 })
 
 	got := ns.vlanConfigUsers(100)
 	if strings.Join(got, ",") != "launching VMs in namespace test" {
@@ -608,7 +664,7 @@ func TestClearVLANsBlacklistScheduleFlush(t *testing.T) {
 	})
 	t.Cleanup(func() { finish() })
 
-	pollUntil(func() bool { return launchingCount(ns) > 0 })
+	polltest.Until(t, "a VM to launch", func() bool { return launchingCount(ns) > 0 })
 
 	if err := cliNamespaceFlush(ns, nil, &minicli.Response{}); err != nil {
 		t.Fatal(err)
@@ -664,7 +720,7 @@ func TestScheduleKeepsNewQueuedVMs(t *testing.T) {
 	})
 	t.Cleanup(func() { finish() })
 
-	pollUntil(func() bool { return launchingCount(ns) > 0 })
+	polltest.Until(t, "a VM to launch", func() bool { return launchingCount(ns) > 0 })
 
 	// Queue adds a batch in the same way
 	added := vlan100VMs("b")
@@ -716,7 +772,7 @@ func TestVMConfigCloneLooksUpVLANs(t *testing.T) {
 		cloned <- clone()
 	}()
 
-	pollUntil(func() bool {
+	polltest.Until(t, "the VM config memory of 4096", func() bool {
 		ns.configLock.Lock()
 		defer ns.configLock.Unlock()
 
@@ -739,7 +795,7 @@ func TestVMConfigCloneLooksUpVLANs(t *testing.T) {
 	}
 
 	// A clone that starts while the VLAN is held does not get the VLAN
-	release, err := vlans.HoldBlacklisted(100)
+	release, err := vlans.Default.HoldBlacklisted(100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,7 +829,7 @@ func TestClearVLANsBlacklistLaunchCopy(t *testing.T) {
 		queued <- cliVMLaunch(ns, minicli.MustCompile("vm launch kvm vm-a"), &minicli.Response{})
 	}()
 
-	pollUntil(func() bool { return launchingCount(ns) > 0 })
+	polltest.Until(t, "a VM to launch", func() bool { return launchingCount(ns) > 0 })
 
 	// Another command changes the VM configuration
 	ns.clearVMConfig(Wildcard)
@@ -987,7 +1043,7 @@ func TestClearVLANsBlacklistHold(t *testing.T) {
 
 	vlans.Blacklist(100)
 
-	release, err := vlans.HoldBlacklisted(100)
+	release, err := vlans.Default.HoldBlacklisted(100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1043,9 +1099,7 @@ func TestClearVLANsBlacklistWaitsForUse(t *testing.T) {
 		cleared <- cliClearVLANs(ns, clearVLANsBlacklistCommand(t, "100"), &minicli.Response{})
 	}()
 
-	if !pollUntil(func() bool { return holdObserved(ns, "100") }) {
-		t.Fatal("command did not hold the VLAN")
-	}
+	polltest.Until(t, "the command to hold the VLAN", func() bool { return holdObserved(ns, "100") })
 
 	select {
 	case err := <-cleared:
@@ -1091,9 +1145,7 @@ func TestClearVLANsBlacklistDoesNotBlockLookups(t *testing.T) {
 		cleared <- cliClearVLANs(ns, clearVLANsBlacklistCommand(t, "100"), &minicli.Response{})
 	}()
 
-	if !pollUntil(func() bool { return holdObserved(ns, "100") }) {
-		t.Fatal("command did not hold the VLAN")
-	}
+	polltest.Until(t, "the command to hold the VLAN", func() bool { return holdObserved(ns, "100") })
 
 	// Let the command start to wait
 	time.Sleep(50 * time.Millisecond)
@@ -1172,9 +1224,7 @@ func TestVLANUseUntilStored(t *testing.T) {
 				ran <- test.run(ns)
 			}()
 
-			if !pollUntil(func() bool { return activeVLANUses() > 0 }) {
-				t.Error("command does not use the VLAN before it stores it")
-			}
+			polltest.Until(t, "the command to use the VLAN", func() bool { return activeVLANUses() > 0 })
 
 			unlock()
 			<-ran

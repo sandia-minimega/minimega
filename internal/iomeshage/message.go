@@ -60,6 +60,7 @@ type Files struct {
 	msgMap    map[string][]*Message // tracks all the messages for a specific file
 	hashMap   map[string]string     // tracks all the hashes for a specific file
 	useTstamp map[string]bool       // tracks if the latest version of a specific file should be used
+	globs     []*Message            // the messages that list the files of a glob or a directory
 
 	msgs []*Message
 }
@@ -86,21 +87,21 @@ func (this *Files) messages() []*Message {
 	for _, v := range this.msgMap {
 		this.msgs = append(this.msgs, v...)
 	}
+	this.msgs = append(this.msgs, this.globs...)
 
 	return this.msgs
 }
 
 func (this *Files) add(message *Message) {
+	// use picks one file, so it must not see the list of a glob or a directory
+	if len(message.Glob) > 0 {
+		this.globs = append(this.globs, message)
+		return
+	}
+
 	msgs := this.msgMap[message.Filename]
 	msgs = append(msgs, message)
 	this.msgMap[message.Filename] = msgs
-
-	// Don't track hashes for glob file messages. The hashMap and useTstamp maps
-	// are only used in the `use` function below, which should not be called with
-	// glob paths.
-	if len(message.Glob) > 0 {
-		return
-	}
 
 	if hash, ok := this.hashMap[message.Filename]; ok {
 		if hash != message.Hash {

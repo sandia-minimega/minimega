@@ -5,9 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
-
-	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // fake dnsmasq: writes its pid to --pid-file and sleeps until SIGTERM.
@@ -16,13 +13,16 @@ for a in "$@"; do case "$a" in --pid-file=*) echo $$ > "${a#--pid-file=}";; esac
 exec sleep 60
 `
 
-func runDnsmasq(t *testing.T, cmd string) *minicli.Response {
+// dnsmasqRows returns the rows of the "dnsmasq" command.
+func dnsmasqRows(t *testing.T) [][]string {
 	t.Helper()
-	resp := &minicli.Response{}
-	if err := cliDnsmasq(nil, minicli.MustCompile(cmd), resp); err != nil {
-		t.Fatalf("%q: %v", cmd, err)
+
+	resps := runCmdOK(t, nil, "dnsmasq")
+	if len(resps) != 1 {
+		t.Fatalf("dnsmasq gave %d responses, want 1", len(resps))
 	}
-	return resp
+
+	return resps[0].Tabular
 }
 
 // "dnsmasq kill all" races with the waiter goroutines deleting from the map
@@ -39,31 +39,20 @@ func TestDnsmasqKillAllRace(t *testing.T) {
 	defer func() { *f_base = oldBase }()
 
 	for i := 0; i < 5; i++ {
-		runDnsmasq(t, fmt.Sprintf("dnsmasq start 10.0.0.%d 10.0.1.1 10.0.1.9", i+1))
+		runCmdOK(t, nil, fmt.Sprintf("dnsmasq start 10.0.0.%d 10.0.1.1 10.0.1.9", i+1))
 	}
 
 	// wait for the fake servers to write their pid files
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		ok := true
-		for _, row := range runDnsmasq(t, "dnsmasq").Tabular {
+	waitFor(t, "the fake servers to write their pid files", func() bool {
+		for _, row := range dnsmasqRows(t) {
 			if row[5] == "-1" {
-				ok = false
+				return false
 			}
 		}
-		if ok {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return true
+	})
 
-	runDnsmasq(t, "dnsmasq kill all")
+	runCmdOK(t, nil, "dnsmasq kill all")
 
-	for time.Now().Before(deadline.Add(5 * time.Second)) {
-		if len(runDnsmasq(t, "dnsmasq").Tabular) == 0 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("servers never exited")
+	waitFor(t, "the servers to exit", func() bool { return len(dnsmasqRows(t)) == 0 })
 }

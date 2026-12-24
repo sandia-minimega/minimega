@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -731,7 +732,7 @@ func TestCLIDiskSnapshotNoDstDoesNotLeak(t *testing.T) {
 	nfds := func() int {
 		ents, err := os.ReadDir("/proc/self/fd")
 		if err != nil {
-			t.Skip("needs /proc")
+			testenv.Skipf(t, "needs /proc: %v", err)
 		}
 		n := 0
 		for _, e := range ents {

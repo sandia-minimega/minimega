@@ -870,6 +870,7 @@ func newHeadCapture(ns string, hosts []string, o nsCaptureOptions, path, origina
 
 	hc.merger = nscapture.NewMerger(nscapture.MergerConfig{
 		Namespace: ns,
+		ID:        o.id,
 		Window:    o.window,
 		SnapLen:   o.snaplen,
 		MaxSize:   o.maxSize,

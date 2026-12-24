@@ -27,6 +27,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 type chunk struct {
@@ -340,14 +342,17 @@ func TestStreamBadFile(t *testing.T) {
 func waitGoroutines(t *testing.T, n int) {
 	t.Helper()
 
-	deadline := time.Now().Add(testTimeout)
-	for runtime.NumGoroutine() > n {
-		if time.Now().After(deadline) {
+	got := -1
+	defer func() {
+		if t.Failed() {
 			buf := make([]byte, 1<<16)
-			t.Fatalf("%d goroutines, want %d or fewer:\n%s", runtime.NumGoroutine(), n, buf[:runtime.Stack(buf, true)])
+			t.Logf("%d goroutines, want %d or fewer:\n%s", got, n, buf[:runtime.Stack(buf, true)])
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	}()
+	polltest.Until(t, fmt.Sprintf("%d goroutines or fewer", n), func() bool {
+		got = runtime.NumGoroutine()
+		return got <= n
+	})
 }
 
 // The handler stops, closes the file, and leaks no goroutine when the

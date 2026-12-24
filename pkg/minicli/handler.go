@@ -42,6 +42,11 @@ func (h *Handler) parsePatterns() error {
 			return err
 		}
 
+		// Compile and Suggest start over at a nested command, so they never end when it comes first
+		if len(items) > 0 && items[0].IsCommand() {
+			return fmt.Errorf("pattern starts with a nested command: `%s`", pattern)
+		}
+
 		h.PatternItems = append(h.PatternItems, items)
 	}
 
@@ -64,6 +69,13 @@ outer:
 			}
 
 			val := input.items[i].Value
+
+			// Compile matches no literal and no choice to an empty item, so only
+			// complete one that the user still types
+			typing := len(input.items) == i+1 && !strings.HasSuffix(input.Original, " ")
+			if val == "" && !typing && (item.IsLiteral() || item.IsChoice()) {
+				continue outer
+			}
 
 			// Test whether we should keep matching this pattern or not
 			switch {
@@ -88,8 +100,9 @@ outer:
 				// This is fun, need to recurse to complete the subcommand
 				log.Debug("recursing to find suggestions for %q", input.items[i:])
 				suggestions = append(suggestions, suggest(raw, &Input{
-					Original: input.Original,
-					items:    input.items[i:],
+					Original:  input.Original,
+					items:     input.items[i:],
+					suggested: input.suggested,
 				})...)
 			}
 
@@ -98,7 +111,7 @@ outer:
 			// by a space. If the input is not complete, and we are consuming
 			// the last input element, we should suggest for the current
 			// pattern item and not the next one.
-			if len(input.items) == i+1 && !strings.HasSuffix(input.Original, " ") {
+			if typing {
 				break
 			}
 		}
@@ -136,8 +149,9 @@ outer:
 		case commandItem, commandItem | optionalItem:
 			log.Debug("recursing to find suggestions for %q", input.items[i:])
 			suggestions = append(suggestions, suggest(raw, &Input{
-				Original: input.Original,
-				items:    input.items[i:],
+				Original:  input.Original,
+				items:     input.items[i:],
+				suggested: input.suggested,
 			})...)
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -778,11 +779,11 @@ type failWriteConn struct {
 	fail atomic.Bool
 }
 
-var errClientWrite = errors.New("client write failed")
+var errConnWrite = errors.New("write failed")
 
 func (c *failWriteConn) Write(b []byte) (int, error) {
 	if c.fail.Load() {
-		return 0, errClientWrite
+		return 0, errConnWrite
 	}
 	return c.Conn.Write(b)
 }
@@ -809,8 +810,136 @@ func TestProxyClientWriteError(t *testing.T) {
 	}
 	r.server.Close()
 
-	if err := r.wait(t); !errors.Is(err, errClientWrite) {
+	if err := r.wait(t); !errors.Is(err, errConnWrite) {
 		t.Fatalf("Proxy returned %v, want the client write error", err)
+	}
+}
+
+// Proxy names the part of the handshake in which a side closes. It closes the
+// other side, and it does not forward a part of a message. A close before the
+// first byte is in TestProxyClosedBeforeHandshake.
+func TestProxyHandshakeTruncated(t *testing.T) {
+	version := []step{serverStep(rfbVersion(8)...), clientStep(rfbVersion(8)...)}
+
+	cases := []struct {
+		name   string
+		steps  []step
+		server bool   // the server closes, not the client
+		part   []byte // start of the message that is cut
+		want   string
+	}{
+		{"server version", nil, true, []byte("RFB"), "server version"},
+		{"client version", version[:1], false, []byte("RFB"), "client version"},
+		{"security type", []step{version[0], clientStep(rfbVersion(3)...)}, true, []byte{0, 0}, "security type"},
+		{"security types count", version, true, nil, "security types"},
+		{"security types list", append(version[:2:2], serverStep(2)), true, []byte{securityNone}, "security types"},
+		{"security choice", handshake38()[:3], false, nil, "security choice"},
+		{"security result", handshake38()[:4], true, []byte{0, 0, 0}, "security result"},
+		{"client init", handshake38()[:5], false, nil, "client init"},
+	}
+
+	for _, c := range cases {
+		parts := [][]byte{c.part}
+		if c.part != nil && c.steps != nil {
+			parts = append(parts, nil)
+		}
+		for _, part := range parts {
+			t.Run(fmt.Sprintf("%v after %d bytes", c.name, len(part)), func(t *testing.T) {
+				r := startPipeProxy(t, ProxyOptions{Name: "vm-" + t.Name()})
+				r.run(t, c.steps...)
+
+				closer, other := r.client, r.server
+				if c.server {
+					closer, other = r.server, r.client
+				}
+
+				if len(part) > 0 {
+					if _, err := closer.Write(part); err != nil {
+						t.Fatal(err)
+					}
+				}
+				closer.Close()
+
+				err := r.wait(t)
+				if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.HasPrefix(err.Error(), c.want+":") {
+					t.Errorf("Proxy returned %v, want io.ErrUnexpectedEOF in %q", err, c.want)
+				}
+				if n, err := other.Read(make([]byte, 16)); n != 0 || err != io.EOF {
+					t.Errorf("the other side read %d bytes, %v; want io.EOF", n, err)
+				}
+			})
+		}
+	}
+}
+
+// After a failed write to the server, Proxy closes the client. It does not
+// give the message to OnMessage.
+func TestProxyWriteErrors(t *testing.T) {
+	key := encode(t, &KeyEvent{DownFlag: 1, Key: 'a'})
+
+	cases := []struct {
+		name  string
+		steps []step
+		in    []byte // client bytes whose forward fails
+		want  string
+	}{
+		{"key event", handshake38(), key, "client to server"},
+		{"unknown message", handshake38(), []byte{7}, "client to server"},
+		{"passthrough", append(handshake38(), clientStep(7)), []byte{0xaa}, "client to server"},
+		{"handshake", handshake38()[:1], rfbVersion(8), "client version"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client, shimClient := net.Pipe()
+			pipe, server := net.Pipe()
+			shimServer := &failWriteConn{Conn: pipe}
+			col := newCollector()
+			r := startProxyConns(t, col.options("vm-"+t.Name(), false), client, shimClient, shimServer, server)
+			r.run(t, c.steps...)
+
+			shimServer.fail.Store(true)
+			if _, err := r.client.Write(c.in); err != nil {
+				t.Fatal(err)
+			}
+
+			err := r.wait(t)
+			if !errors.Is(err, errConnWrite) || !strings.HasPrefix(err.Error(), c.want+":") {
+				t.Errorf("Proxy returned %v, want the write error in %q", err, c.want)
+			}
+			if n, err := r.client.Read(make([]byte, 16)); n != 0 || err != io.EOF {
+				t.Errorf("client read %d bytes, %v; want io.EOF", n, err)
+			}
+			if msgs := col.drain(); len(msgs) != 0 {
+				t.Errorf("OnMessage got %#v, want nothing", msgs)
+			}
+		})
+	}
+}
+
+// Proxy closes the other side when a side closes before the handshake.
+func TestProxyClosedBeforeHandshake(t *testing.T) {
+	for _, closed := range []string{"client", "server"} {
+		t.Run(closed, func(t *testing.T) {
+			client, shimClient := net.Pipe()
+			shimServer, server := net.Pipe()
+
+			other := server
+			if closed == "client" {
+				client.Close()
+			} else {
+				server.Close()
+				other = client
+			}
+
+			r := startProxyConns(t, ProxyOptions{Name: "vm-" + t.Name()}, client, shimClient, shimServer, server)
+			if err := r.wait(t); !errors.Is(err, io.ErrClosedPipe) || !strings.HasPrefix(err.Error(), closed+" deadline:") {
+				t.Errorf("Proxy returned %v, want io.ErrClosedPipe for the %v deadline", err, closed)
+			}
+			if n, err := other.Read(make([]byte, 16)); n != 0 || err != io.EOF {
+				t.Errorf("the other side read %d bytes, %v; want io.EOF", n, err)
+			}
+		})
 	}
 }
 
@@ -853,8 +982,9 @@ func (l *flakyListener) Close() error {
 
 func (l *flakyListener) Addr() net.Addr { return &net.TCPAddr{} }
 
-// Serve retries a failed Accept.
+// Serve retries a failed Accept, and doubles the delay after each failure.
 func TestServeRetriesAccept(t *testing.T) {
+	logs := captureLog(t)
 	l := &flakyListener{failures: 3, conns: make(chan net.Conn, 1), closed: make(chan struct{})}
 	a, b := net.Pipe()
 	defer a.Close()
@@ -875,6 +1005,11 @@ func TestServeRetriesAccept(t *testing.T) {
 		}
 	case <-time.After(testTimeout):
 		t.Fatal("Serve did not retry after a temporary Accept error")
+	}
+	for _, delay := range []string{"5ms", "10ms", "20ms"} {
+		if l := logs.lines("accept failed", "retrying in "+delay); len(l) != 1 {
+			t.Errorf("got %d retries after %v, want 1: %q", len(l), delay, logs.lines("accept failed"))
+		}
 	}
 
 	l.Close()

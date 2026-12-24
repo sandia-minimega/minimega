@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/vnc"
 )
 
@@ -136,15 +137,9 @@ func TestReadFBRecording(t *testing.T) {
 	}
 
 	// the recorder reads to EOF after the server closes, then ends the file
-	deadline := time.Now().Add(testTimeout)
-	for !gzipComplete(path) {
-		if time.Now().After(deadline) {
-			t.Fatal("timeout waiting for a complete fb file")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if err := rec.StopFB("vm"); err != nil {
-		t.Fatalf("StopFB: %v", err)
+	polltest.Until(t, "the end of the recording", func() bool { return len(rec.Info()) == 0 })
+	if !gzipComplete(path) {
+		t.Fatal("the fb file is not a complete gzip stream")
 	}
 
 	f, err := os.Open(path)
