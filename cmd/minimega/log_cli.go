@@ -178,24 +178,26 @@ func cliLogFile(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		return nil
 	}
 
-	// Enable logging to file if it's not already enabled
-	if logFile != nil {
-		if err := stopFileLogger(); err != nil {
-			return err
-		}
-	}
-
 	err := os.MkdirAll(filepath.Dir(c.StringArgs["file"]), 0755)
 	if err != nil {
 		return err
 	}
 
 	flags := os.O_WRONLY | os.O_APPEND | os.O_CREATE
-	logFile, err = os.OpenFile(c.StringArgs["file"], flags, 0660)
+	f, err := os.OpenFile(c.StringArgs["file"], flags, 0660)
 	if err != nil {
 		return err
 	}
 
+	// Enable logging to file if it's not already enabled
+	if logFile != nil {
+		if err := stopFileLogger(); err != nil {
+			f.Close()
+			return err
+		}
+	}
+
+	logFile = f
 	log.AddLogger("file", logFile, logLevel, false)
 	return nil
 }
