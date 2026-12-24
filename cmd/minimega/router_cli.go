@@ -259,10 +259,10 @@ func checkSingleLine(args map[string]string) error {
 func checkUnquoted(args map[string]string) error {
 	for k, v := range args {
 		switch {
+		case v == "" && k != "vm" && k != "value":
+			return fmt.Errorf("%v must not be empty", k)
 		case k == "vm" || k == "option" || k == "value":
 			// writeConfig quotes an OSPF option, and does not write the VM name
-		case v == "":
-			return fmt.Errorf("%v must not be empty", k)
 		case strings.Contains(v, `\`):
 			return fmt.Errorf("%v must not have a backslash: %q", k, v)
 		case quoteArg(v) != v:

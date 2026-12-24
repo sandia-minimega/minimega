@@ -189,6 +189,8 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr route ospf 0 3", "no such network index: 3"},
 		{"router rtr route ospf 1 -1 cost 10", "no such network index: -1"},
 		{"router rtr route ospf 0 x", "invalid network: x : " + notNumber},
+		// Bug: an empty option dropped its value and gave no error.
+		{`router rtr route ospf 0 1 "" x`, "option must not be empty"},
 		{"router rtr dhcp x netmask 255.0.0.0", "invalid listen address: x: netmask needs an IPv4 address"},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},
