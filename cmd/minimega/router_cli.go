@@ -264,6 +264,24 @@ func checkNoBackslash(args map[string]string) error {
 	return nil
 }
 
+// checkFwAddr returns an error for a firewall address with a port that is not a
+// number. side is "source" or "destination".
+func checkFwAddr(side, addr string) error {
+	fields := strings.Split(addr, ":")
+
+	switch len(fields) {
+	case 1: // no port
+		return nil
+	case 2:
+		if _, err := strconv.Atoi(fields[1]); err != nil {
+			return fmt.Errorf("validating fw %s port %s: %v", side, fields[1], err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("malformed fw %s %s", side, addr)
+	}
+}
+
 func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	ns.routersMu.Lock()
 	defer ns.routersMu.Unlock()
@@ -427,34 +445,12 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			}
 
 			if c.BoolArgs["accept"] || c.BoolArgs["drop"] || c.BoolArgs["reject"] {
-				var src, dst string
-
-				if src = c.StringArgs["src"]; src != "" {
-					fields := strings.Split(src, ":")
-
-					switch len(fields) {
-					case 1: // all good here
-					case 2:
-						if _, err := strconv.Atoi(fields[1]); err != nil {
-							return fmt.Errorf("validating fw source port %s: %v", fields[1], err)
-						}
-					default:
-						return fmt.Errorf("malformed fw source %s", src)
-					}
+				src, dst := c.StringArgs["src"], c.StringArgs["dst"]
+				if err := checkFwAddr("source", src); err != nil {
+					return err
 				}
-
-				if dst = c.StringArgs["dst"]; dst != "" {
-					fields := strings.Split(dst, ":")
-
-					switch len(fields) {
-					case 1: // all good here
-					case 2:
-						if _, err := strconv.Atoi(fields[1]); err != nil {
-							return fmt.Errorf("validating fw destination port %s: %v", fields[1], err)
-						}
-					default:
-						return fmt.Errorf("malformed fw destination %s", dst)
-					}
+				if err := checkFwAddr("destination", dst); err != nil {
+					return err
 				}
 
 				var (
@@ -505,36 +501,15 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			var (
 				in    = c.BoolArgs["in"]
 				proto = c.StringArgs["proto"]
-				src   string
-				dst   string
+				src   = c.StringArgs["src"]
+				dst   = c.StringArgs["dst"]
 			)
 
-			if src = c.StringArgs["src"]; src != "" {
-				fields := strings.Split(src, ":")
-
-				switch len(fields) {
-				case 1: // all good here
-				case 2:
-					if _, err = strconv.Atoi(fields[1]); err != nil {
-						return fmt.Errorf("validating fw source port %s: %v", fields[1], err)
-					}
-				default:
-					return fmt.Errorf("malformed fw source %s", src)
-				}
+			if err := checkFwAddr("source", src); err != nil {
+				return err
 			}
-
-			if dst = c.StringArgs["dst"]; dst != "" {
-				fields := strings.Split(dst, ":")
-
-				switch len(fields) {
-				case 1: // all good here
-				case 2:
-					if _, err = strconv.Atoi(fields[1]); err != nil {
-						return fmt.Errorf("validating fw destination port %s: %v", fields[1], err)
-					}
-				default:
-					return fmt.Errorf("malformed fw destination %s", dst)
-				}
+			if err := checkFwAddr("destination", dst); err != nil {
+				return err
 			}
 
 			var action string
