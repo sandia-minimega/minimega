@@ -1068,9 +1068,15 @@ func isIPv4(s string) bool {
 	return err == nil && ip.Is4()
 }
 
-// dhcpRangeModes6 has the modes, the prefix length, and the lease time that
-// dnsmasq accepts after the first address of an IPv6 range.
-var dhcpRangeModes6 = regexp.MustCompile(`^(static|ra-only|ra-names|ra-stateless|ra-advrouter|slaac|off-link|deprecated|infinite|[0-9]+[smhdw]?)$`)
+var (
+	// dhcpRangeModes6 has the modes that dnsmasq accepts after the first address of
+	// an IPv6 range.
+	dhcpRangeModes6 = regexp.MustCompile(`^(static|ra-only|ra-names|ra-stateless|ra-advrouter|slaac|off-link)$`)
+
+	// dhcpRangeLast6 has the prefix length and the lease time, which must come after
+	// the modes.
+	dhcpRangeLast6 = regexp.MustCompile(`^(deprecated|infinite|[0-9]+[smhdw]?)$`)
+)
 
 // isDHCPRangeMode reports if s can follow the address first of a DHCP range in
 // place of the last address.
@@ -1078,6 +1084,13 @@ func isDHCPRangeMode(s string, first netip.Addr) bool {
 	if first.Is4() {
 		return s == "static" || s == "proxy"
 	}
+
+	return isRAMode(s, first) || dhcpRangeLast6.MatchString(s)
+}
+
+// isRAMode reports if s can follow the address first of an IPv6 range and come
+// before other modes.
+func isRAMode(s string, first netip.Addr) bool {
 	if strings.HasPrefix(s, "constructor:") {
 		// the prefix comes from the interface
 		return strings.HasPrefix(first.String(), "::")
@@ -1300,9 +1313,23 @@ func (r *Router) GatewayDel() error {
 
 func (r *Router) RADAdd(subnet string) error {
 	// more dnsmasq fields can follow a comma
-	addr, _, _ := strings.Cut(subnet, ",")
-	if net.ParseIP(addr) == nil || isIPv4(addr) {
+	fields := strings.Split(subnet, ",")
+	first, err := netip.ParseAddr(fields[0])
+	if err != nil || first.Is4() || first.Zone() != "" {
 		return fmt.Errorf("invalid subnet: %v: router advertisements need an IPv6 subnet with no prefix length", subnet)
+	}
+
+	for i, f := range fields[1:] {
+		// a last address makes a DHCPv6 range
+		last, err := netip.ParseAddr(f)
+		if i == 0 && err == nil && netip.PrefixFrom(first, 64).Contains(last) {
+			continue
+		}
+
+		// the guest adds the mode ra-names at the end
+		if !isRAMode(f, first) {
+			return fmt.Errorf("invalid subnet: %v: %q is not a mode of dnsmasq for router advertisements", subnet, f)
+		}
 	}
 
 	r.rad[subnet] = true
