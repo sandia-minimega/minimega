@@ -677,3 +677,19 @@ func TestRouterNewInterface(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// Bug: the first commit after "clear router" left the old addresses in the guest.
+func TestRouterCommitAfterClear(t *testing.T) {
+	ns, _ := rtrTNamespace(t)
+	runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+	runCmdOK(t, ns, "router rtr commit")
+
+	runCmdOK(t, ns, "clear router")
+	runCmdOK(t, ns, "router rtr gw 10.0.0.254")
+	runCmdOK(t, ns, "router rtr commit")
+
+	got := readFile(t, filepath.Join(*f_iomBase, ns.Name, "minirouter-rtr"))
+	if !strings.Contains(got, "\nip flush\n") || strings.Contains(got, "\nip add ") {
+		t.Errorf("the commit does not only remove the addresses:\n%s", got)
+	}
+}

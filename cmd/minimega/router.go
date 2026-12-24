@@ -126,6 +126,7 @@ func NewRouter(i int) *Router {
 		IPs:          make([][]string, i),
 		Loopbacks:    make(map[int]string),
 		logLevel:     "error",
+		updateIPs:    true, // the guest can have addresses from before "clear router"
 		dhcp:         make(map[string]*dhcp),
 		dns:          make(map[string][]string),
 		rad:          make(map[string]bool),
