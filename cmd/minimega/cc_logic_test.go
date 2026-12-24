@@ -556,6 +556,27 @@ func TestCCFilterCommand(t *testing.T) {
 	}
 }
 
+// Bug: a filter with an IP that is not valid was accepted, and matched no client.
+func TestCCFilterInvalidIP(t *testing.T) {
+	ns := nsTNew(t, "ccfilterip")
+	for _, ip := range []string{"10.0.0.1", "10.0.0.0/8", "fd00::1", "fd00::/8", ""} {
+		runCmdOK(t, ns, "cc filter ip="+ip)
+		if got := ccTTable(t, ns, "cc filter")[0][4]; got != ip {
+			t.Errorf("IP of the filter = %q, want %q", got, ip)
+		}
+	}
+
+	runCmdOK(t, ns, "cc filter os=x")
+	for _, ip := range []string{"nonsense", "10.0.0", "10.0.0.0/33", "10.0.0.1/", "fe80::1%eth0", "[fd00::1]"} {
+		if got, want := runCmdErr(t, ns, "cc filter ip="+ip), "invalid IP or CIDR: `"+ip+"`"; got != want {
+			t.Errorf("cc filter ip=%v: error = %q, want %q", ip, got, want)
+		}
+		if got := ccTTable(t, ns, "cc filter")[0]; got[3] != "x" || got[4] != "" {
+			t.Errorf("filter after the error = %v, want the old one", got)
+		}
+	}
+}
+
 func TestCCProcessList(t *testing.T) {
 	ns := nsTNew(t, "ccproc")
 	g := &ccTGuest{}

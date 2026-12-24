@@ -820,6 +820,12 @@ func parseCCFilter(args []string) (*ron.Filter, error) {
 			filter.OS = parts[1]
 		case "ip":
 			filter.IP = parts[1]
+
+			// the two forms that ron compares with the IPs of a client
+			_, _, err := net.ParseCIDR(filter.IP)
+			if filter.IP != "" && err != nil && net.ParseIP(filter.IP) == nil {
+				return nil, fmt.Errorf("invalid IP or CIDR: `%v`", filter.IP)
+			}
 		case "mac":
 			filter.MAC = parts[1]
 		case "tag":
