@@ -8,18 +8,26 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // kbLines returns the lines of a kb file without their delays.
@@ -169,6 +177,20 @@ func TestRecorderStopCloseError(t *testing.T) {
 	if err := rec.StopKB("vm"); err == nil {
 		t.Error("second StopKB gave no error")
 	}
+
+	rec, _ = newTestKBRecorder(t, "vm")
+	rec.kb["vm"].file.Close()
+	if err := rec.StopVM("vm"); err == nil {
+		t.Error("StopVM with a closed file gave no error")
+	}
+
+	logs := captureLog(t)
+	rec, path := newTestKBRecorder(t, "vm")
+	rec.kb["vm"].file.Close()
+	rec.Clear()
+	if l := logs.lines("ERROR", "close "+path); len(l) != 1 {
+		t.Errorf("Clear with a closed file logged %d errors, want 1: %q", len(l), logs.lines("ERROR"))
+	}
 }
 
 // The recordings of a VM stop on kill and flush (StopVM), and a VM that
@@ -241,7 +263,7 @@ func TestRecorderClear(t *testing.T) {
 	if info := rec.Info(); len(info) != 0 {
 		t.Fatalf("recordings after Clear: %q", info)
 	}
-	waitUntil(t, "no open connection", func() bool { return f.active.Load() == 0 })
+	polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
 
 	for _, vm := range []string{"vm-1", "vm-2"} {
 		if got, want := kbLines(t, filepath.Join(dir, vm+".kb")), []string{"KeyEvent,true,a"}; !reflect.DeepEqual(got, want) {
@@ -415,7 +437,7 @@ func TestFBRecordStop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitUntil(t, "3 requests", func() bool {
+	polltest.Until(t, "3 requests", func() bool {
 		_, reqs := s.state()
 		return len(reqs) >= 3
 	})
@@ -431,4 +453,202 @@ func TestFBRecordStop(t *testing.T) {
 	if info := rec.Info(); len(info) != 0 {
 		t.Errorf("recordings after StopFB: %q", info)
 	}
+}
+
+// A Recorder held its lock while it dialed, so a slow dial stopped the VNC
+// clients of all VMs. A stop during the dial cancels the recording, and the
+// end of that dial does not change a recording that dials after the stop.
+func TestRecordSlowDial(t *testing.T) {
+	stops := map[string]func(rec *Recorder, kind string) error{
+		"StopVM": func(rec *Recorder, _ string) error { return rec.StopVM("vm-1") },
+		"Clear":  func(rec *Recorder, _ string) error { rec.Clear(); return nil },
+		"Stop": func(rec *Recorder, kind string) error {
+			if kind == "kb" {
+				return rec.StopKB("vm-1")
+			}
+			return rec.StopFB("vm-1")
+		},
+	}
+
+	for _, kind := range []string{"kb", "fb"} {
+		for name, stop := range stops {
+			t.Run(kind+" "+name, func(t *testing.T) {
+				f := &fakeRFB{width: 4, height: 4, pf: clientFormat}
+				addr, accepted, open := gatedRFB(t, f, 1)
+				path := filepath.Join(t.TempDir(), "recording")
+
+				rec, _ := newTestKBRecorder(t, "vm-2")
+				t.Cleanup(rec.Clear)
+				record := rec.RecordKB
+				if kind == "fb" {
+					record = rec.RecordFB
+				}
+
+				res := make(chan error, 1)
+				go func() { res <- record("vm-1", addr, path) }()
+				recv(t, accepted, "dial")
+
+				within(t, "Route", func() error { rec.Route("vm-2", &KeyEvent{DownFlag: 1, Key: 'a'}); return nil })
+				within(t, "Info", func() error { rec.Info(); return nil })
+				err := within(t, "second recording", func() error { return record("vm-1", addr, path) })
+				if err == nil || !strings.Contains(err.Error(), "already running") {
+					t.Errorf("second recording during the dial = %v, want an already running error", err)
+				}
+
+				if err := within(t, name, func() error { return stop(rec, kind) }); err != nil {
+					t.Errorf("%v during the dial: %v", name, err)
+				}
+
+				f2 := &fakeRFB{width: 4, height: 4, pf: clientFormat}
+				addr2, accepted2, open2 := gatedRFB(t, f2, 1)
+				path2 := filepath.Join(t.TempDir(), "recording2")
+				res2 := make(chan error, 1)
+				go func() { res2 <- record("vm-1", addr2, path2) }()
+				recv(t, accepted2, "dial after the stop")
+
+				open()
+
+				err = recv(t, res, "recording")
+				if err == nil || !strings.Contains(err.Error(), "stopped before it started") {
+					t.Errorf("recording stopped during the dial = %v, want a stopped before it started error", err)
+				}
+				if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("file of the stopped recording: %v, want no file", err)
+				}
+
+				err = within(t, "third recording", func() error { return record("vm-1", addr2, path2) })
+				if err == nil || !strings.Contains(err.Error(), "already running") {
+					t.Errorf("third recording during the second dial = %v, want an already running error", err)
+				}
+
+				open2()
+
+				if err := recv(t, res2, "recording after the stop"); err != nil {
+					t.Errorf("recording after the stop: %v", err)
+				}
+				if err := within(t, name, func() error { return stop(rec, kind) }); err != nil {
+					t.Errorf("%v of the recording after the stop: %v", name, err)
+				}
+				polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
+			})
+		}
+	}
+}
+
+// A recording that does not start leaves no connection and no entry, so a
+// good recording of the same VM starts after it.
+func TestRecordErrors(t *testing.T) {
+	for _, kind := range []string{"kb", "fb"} {
+		for _, tt := range []struct {
+			name, want string
+			fail       func(record func(id, rhost, filename string) error, stop func(string) error, addr, path string) error
+		}{
+			{"dial", "connection refused", func(record func(id, rhost, filename string) error, _ func(string) error, _, path string) error {
+				return record("vm", closedAddr(t), path)
+			}},
+			{"missing folder", "no such file", func(record func(id, rhost, filename string) error, _ func(string) error, addr, path string) error {
+				return record("vm", addr, filepath.Join(path, "missing"))
+			}},
+			{"no recording", kind + " recording vm not found", func(_ func(id, rhost, filename string) error, stop func(string) error, _, _ string) error {
+				return stop("vm")
+			}},
+		} {
+			t.Run(kind+" "+tt.name, func(t *testing.T) {
+				f := &fakeRFB{width: 4, height: 4, pf: clientFormat}
+				addr := f.listen(t)
+				path := filepath.Join(t.TempDir(), "recording")
+
+				rec := NewRecorder()
+				t.Cleanup(rec.Clear)
+				record, stop := rec.RecordKB, rec.StopKB
+				if kind == "fb" {
+					record, stop = rec.RecordFB, rec.StopFB
+				}
+
+				err := within(t, tt.name, func() error { return tt.fail(record, stop, addr, path) })
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("error = %v, want one with %q", err, tt.want)
+				}
+				if info := rec.Info(); len(info) != 0 {
+					t.Errorf("recordings = %q, want none", info)
+				}
+				polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
+
+				if err := record("vm", addr, path); err != nil {
+					t.Fatalf("good recording: %v", err)
+				}
+				conns := f.connCount()
+				if err := record("vm", addr, path); err == nil || !strings.Contains(err.Error(), "already running") {
+					t.Errorf("second recording = %v, want an already running error", err)
+				}
+				if n := f.connCount(); n != conns {
+					t.Error("the second recording made a connection")
+				}
+				if info := rec.Info(); len(info) != 1 || info[0][0] != "vm" || info[0][1] != "record "+kind || info[0][3] != path {
+					t.Errorf("recordings = %q, want the good recording", info)
+				}
+				if err := stop("vm"); err != nil {
+					t.Errorf("stop: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A playback of a kb recording sends the key and pointer events that the
+// client sent, with the 7 mask bits that a plain PointerEvent has.
+func TestRecordPlayRoundTrip(t *testing.T) {
+	names := slices.Sorted(maps.Keys(keysym))
+	key := rapid.OneOf(
+		rapid.Map(rapid.SampledFrom(names), func(s string) uint32 { return keysym[s] }),
+		rapid.Uint32Min(1),
+	)
+	down := func(v bool) uint8 {
+		if v {
+			return 1
+		}
+		return 0
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		rec, path := newTestKBRecorder(t, "vm")
+
+		var want []byte
+		for range rapid.IntRange(0, 30).Draw(rt, "messages") {
+			x, y := rapid.Uint16().Draw(rt, "x"), rapid.Uint16().Draw(rt, "y")
+
+			switch rapid.IntRange(0, 3).Draw(rt, "type") {
+			case 0:
+				m := &KeyEvent{DownFlag: rapid.Uint8().Draw(rt, "down"), Key: key.Draw(rt, "key")}
+				rec.Route("vm", m)
+				want = append(want, encode(t, &KeyEvent{DownFlag: down(m.DownFlag != 0), Key: m.Key})...)
+			case 1:
+				m := &QEMUExtendedKeyEvent{DownFlag: rapid.Uint16().Draw(rt, "down"), Keysym: key.Draw(rt, "key"), Keycode: 1}
+				rec.Route("vm", m)
+				want = append(want, encode(t, &KeyEvent{DownFlag: down(m.DownFlag != 0), Key: m.Keysym})...)
+			case 2:
+				m := &PointerEvent{ButtonMask: rapid.Uint8Max(0x7f).Draw(rt, "mask"), XPosition: x, YPosition: y}
+				rec.Route("vm", m)
+				want = append(want, encode(t, m)...)
+			case 3:
+				mask := rapid.Uint8Max(0x7f).Draw(rt, "mask")
+				rec.Route("vm", &ExtendedPointerEvent{ButtonMask: 0x80 | mask, XPosition: x, YPosition: y, HighButtons: rapid.Uint8().Draw(rt, "high")})
+				want = append(want, encode(t, &PointerEvent{ButtonMask: mask, XPosition: x, YPosition: y})...)
+			}
+		}
+		if err := rec.StopKB("vm"); err != nil {
+			rt.Fatal(err)
+		}
+
+		got, left, err := playKB(t, path)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			rt.Fatalf("server got % x, want % x", got, want)
+		}
+		if left != 0 {
+			rt.Fatalf("remaining at the end = %v, want 0", left)
+		}
+	})
 }

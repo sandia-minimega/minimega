@@ -10,7 +10,9 @@
 package vmconfig
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,12 +61,34 @@ outer:
 func ReadConfig(path string, constraints ...string) (c Config, err error) {
 	c.Path = path
 	c.Constraints = constraints
-	err = read(path, "", &c)
+	err = read(path, "", nil, &c)
 	return
 }
 
+// errReader reads from r and keeps the first error that is not io.EOF.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF && e.err == nil {
+		e.err = err
+	}
+
+	return n, err
+}
+
+// source is a config file and the folder that it is read from. Through a link, a
+// file can be in two folders and have different parents in each one.
+type source struct {
+	file, dir os.FileInfo
+}
+
 // reentrant read routine. Will be called recursively if a 'parents' key exists in the config file
-func read(path, prev string, c *Config) error {
+// chain has the files that are being read, from the head config to prev.
+func read(path, prev string, chain []source, c *Config) error {
 	f, err := os.Open(path)
 	if err != nil {
 		// file doesn't exist, let's try some path magic
@@ -85,8 +109,23 @@ func read(path, prev string, c *Config) error {
 	}
 	defer f.Close()
 
+	file, err := f.Stat()
+	dir, dirErr := os.Stat(filepath.Dir(path))
+	if err := errors.Join(err, dirErr); err != nil {
+		return err
+	}
+	for _, p := range chain {
+		if os.SameFile(p.file, file) && os.SameFile(p.dir, dir) {
+			return fmt.Errorf("config %v is its own parent", path)
+		}
+	}
+	chain = append(chain, source{file, dir})
+
+	// the scanner only prints a read error
+	r := &errReader{r: f}
+
 	var s scanner.Scanner
-	s.Init(f)
+	s.Init(r)
 	s.Filename = path
 	s.Mode ^= scanner.SkipComments // don't skip comments
 
@@ -135,7 +174,7 @@ func read(path, prev string, c *Config) error {
 		case "parents":
 			for _, i := range d {
 				log.Infoln("reading config:", i)
-				err = read(i, path, c)
+				err = read(i, path, chain, c)
 				c.Parents = append(c.Parents, i)
 				if err != nil {
 					return err
@@ -161,5 +200,5 @@ func read(path, prev string, c *Config) error {
 			return fmt.Errorf("invalid key %s", k)
 		}
 	}
-	return nil
+	return r.err
 }

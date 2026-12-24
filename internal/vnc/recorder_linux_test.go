@@ -8,18 +8,23 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"net"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
-// StopFB returns after the reader goroutine writes the end of the gzip stream
-// and closes the file. The file is a FIFO that the test fills, so the writes
-// of the reader wait until the test reads the FIFO.
-func TestFBRecordStopWaitsForReader(t *testing.T) {
-	_, addr := newFBServer(t, 0)
+// fullFIFO makes a FIFO that has no free space. It returns the path, a
+// descriptor that reads it, and the count of bytes in it.
+func fullFIFO(t *testing.T) (string, int, int) {
+	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "fb")
 	if err := unix.Mkfifo(path, 0o600); err != nil {
@@ -45,24 +50,17 @@ func TestFBRecordStopWaitsForReader(t *testing.T) {
 		}
 	}
 
-	rec := NewRecorder()
-	if err := rec.RecordFB("vm", addr, path); err != nil {
-		t.Fatal(err)
-	}
+	return path, fd, filled
+}
 
-	stopped := make(chan error, 1)
-	go func() { stopped <- rec.StopFB("vm") }()
+// drainFIFO reads the FIFO until stopped gives a value and the FIFO is
+// empty. It returns the bytes and the value.
+func drainFIFO(t *testing.T, fd int, stopped <-chan error) ([]byte, error) {
+	t.Helper()
 
 	var stopErr error
 	returned := false
-	select {
-	case stopErr = <-stopped:
-		returned = true
-		t.Error("StopFB returned before the reader closed the file")
-	case <-time.After(200 * time.Millisecond):
-	}
 
-	// read the FIFO until StopFB returns and the FIFO is empty
 	var out []byte
 	buf := make([]byte, 65536)
 	deadline := time.Now().Add(testTimeout)
@@ -78,7 +76,7 @@ func TestFBRecordStopWaitsForReader(t *testing.T) {
 		}
 
 		if returned {
-			break
+			return out, stopErr
 		}
 		select {
 		case stopErr = <-stopped:
@@ -86,12 +84,35 @@ func TestFBRecordStopWaitsForReader(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("timeout waiting for StopFB")
+			t.Fatal("timeout waiting for the stop")
 		}
 	}
+}
 
-	if stopErr != nil {
-		t.Errorf("StopFB: %v", stopErr)
+// StopFB returns after the reader goroutine writes the end of the gzip stream
+// and closes the file. The file is a FIFO that the test fills, so the writes
+// of the reader wait until the test reads the FIFO.
+func TestFBRecordStopWaitsForReader(t *testing.T) {
+	_, addr := newFBServer(t, 0)
+	path, fd, filled := fullFIFO(t)
+
+	rec := NewRecorder()
+	if err := rec.RecordFB("vm", addr, path); err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- rec.StopFB("vm") }()
+
+	select {
+	case err := <-stopped:
+		t.Fatalf("StopFB returned %v before the reader closed the file", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	out, err := drainFIFO(t, fd, stopped)
+	if err != nil {
+		t.Errorf("StopFB: %v", err)
 	}
 	if len(out) < filled {
 		t.Fatalf("read %d bytes from the FIFO, want more than the %d filled", len(out), filled)
@@ -103,5 +124,229 @@ func TestFBRecordStopWaitsForReader(t *testing.T) {
 	}
 	if _, err := io.ReadAll(zr); err != nil {
 		t.Errorf("read fb file to EOF: %v", err)
+	}
+}
+
+// fbStops has each call that stops the fb recording of vm.
+var fbStops = map[string]func(*Recorder) error{
+	"StopFB": func(rec *Recorder) error { return rec.StopFB("vm") },
+	"StopVM": func(rec *Recorder) error { return rec.StopVM("vm") },
+	"Clear":  func(rec *Recorder) error { rec.Clear(); return nil },
+}
+
+// A stop held the lock of the Recorder while the reader wrote its last bytes,
+// so a slow file stopped the VNC clients of all VMs.
+func TestFBRecordStopDoesNotBlockRoute(t *testing.T) {
+	for name, stop := range fbStops {
+		t.Run(name, func(t *testing.T) {
+			s, addr := newFBServer(t, 0)
+			path, fd, _ := fullFIFO(t)
+
+			rec, _ := newTestKBRecorder(t, "vm-2")
+			t.Cleanup(rec.Clear)
+			if err := rec.RecordFB("vm", addr, path); err != nil {
+				t.Fatal(err)
+			}
+
+			stopped := make(chan error, 1)
+			go func() { stopped <- stop(rec) }()
+			t.Cleanup(func() {
+				if _, err := drainFIFO(t, fd, stopped); err != nil {
+					t.Errorf("%v: %v", name, err)
+				}
+			})
+
+			// the stop closed the connection, and it waits for the reader
+			recv(t, s.ended, "server end")
+
+			within(t, "Route", func() error { rec.Route("vm-2", &KeyEvent{DownFlag: 1, Key: 'a'}); return nil })
+			if len(stopped) != 0 {
+				t.Errorf("%v returned before the reader closed the file", name)
+			}
+		})
+	}
+}
+
+// While a stop waits for the reader, no recording can truncate the file, and
+// another stop also waits, so that minimega does not exit before the file is
+// complete.
+func TestFBRecordStopKeepsFile(t *testing.T) {
+	for name, stop := range fbStops {
+		t.Run(name, func(t *testing.T) {
+			s, addr := newFBServer(t, 0)
+			s2, addr2 := newFBServer(t, 0)
+			path, fd, _ := fullFIFO(t)
+			path2 := filepath.Join(t.TempDir(), "fb2")
+			link := filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink(path, link); err != nil {
+				t.Fatal(err)
+			}
+
+			rec := NewRecorder()
+			t.Cleanup(rec.Clear)
+			if err := rec.RecordFB("vm", addr, path); err != nil {
+				t.Fatal(err)
+			}
+			rec.mu.RLock()
+			old := rec.fb["vm"]
+			rec.mu.RUnlock()
+
+			// only a recording that stops keeps its file
+			if err := rec.RecordKB("vm-3", addr2, path); err != nil {
+				t.Errorf("recording to the file of a recording that runs: %v", err)
+			} else if err := rec.StopKB("vm-3"); err != nil {
+				t.Error(err)
+			}
+
+			stopped := make(chan error, 1)
+			go func() { stopped <- stop(rec) }()
+			drain := sync.OnceFunc(func() {
+				if _, err := drainFIFO(t, fd, stopped); err != nil {
+					t.Errorf("%v: %v", name, err)
+				}
+			})
+			t.Cleanup(drain)
+
+			// the stop closed the connection, and it waits for the reader
+			recv(t, s.ended, "server end")
+
+			for _, tt := range []struct {
+				name, id, path, want string
+				record               func(id, rhost, filename string) error
+			}{
+				{"fb recording of the same VM", "vm", path, "already running", rec.RecordFB},
+				{"fb recording of another VM", "vm-2", path, "still writes to", rec.RecordFB},
+				{"kb recording of another VM", "vm-2", path, "still writes to", rec.RecordKB},
+				{"kb recording through a link", "vm-2", link, "still writes to", rec.RecordKB},
+			} {
+				err := within(t, tt.name, func() error { return tt.record(tt.id, addr2, tt.path) })
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("%v to the same file = %v, want an error with %q", tt.name, err, tt.want)
+				}
+			}
+			polltest.Until(t, "the refused recordings have no open connection", func() bool { return s2.active.Load() == 0 })
+
+			if err := within(t, "RecordFB", func() error { return rec.RecordFB("vm-2", addr2, path2) }); err != nil {
+				t.Errorf("recording to another file: %v", err)
+			}
+
+			returned := make(chan string, len(fbStops))
+			for name, stop := range fbStops {
+				go func() {
+					_ = stop(rec)
+					returned <- name
+				}()
+			}
+			select {
+			case second := <-returned:
+				t.Fatalf("a second stop with %v returned before the reader closed the file", second)
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			drain()
+			for range fbStops {
+				recv(t, returned, "second stop")
+			}
+
+			if info := rec.Info(); len(info) != 0 {
+				t.Errorf("recordings after the stops: %q", info)
+			}
+			if err := rec.RecordFB("vm", addr2, path2); err != nil {
+				t.Errorf("recording after the stops: %v", err)
+			}
+
+			// a stop that waited for the old recording can end after the new one starts
+			_ = rec.finishFB("vm", old)
+			if info := rec.Info(); len(info) != 1 {
+				t.Errorf("recordings after a late end of the old stop: %q, want the new one", info)
+			}
+		})
+	}
+}
+
+// A write error of a recording is reported: a stop returns the one of an fb
+// recording, and the log has the one of a kb recording.
+func TestRecordDiskFull(t *testing.T) {
+	// the frames are larger than the buffers of the gzip writer
+	noise := fbUpdate(imageRect(noiseImage(200, 200, 1)))
+	large := &fakeRFB{width: 200, height: 200, pf: clientFormat}
+	large.handle = func(c net.Conn, m ClientMessage) error {
+		if _, ok := m.(*FramebufferUpdateRequest); ok {
+			_, err := c.Write(noise)
+			return err
+		}
+		return nil
+	}
+
+	t.Run("fb large frames", func(t *testing.T) {
+		rec := NewRecorder()
+		t.Cleanup(rec.Clear)
+		if err := rec.RecordFB("vm", large.listen(t), "/dev/full"); err != nil {
+			t.Fatal(err)
+		}
+
+		rec.mu.RLock()
+		fb := rec.fb["vm"]
+		rec.mu.RUnlock()
+		recv(t, fb.readDone, "fb reader end")
+
+		checkDiskFull(t, rec, "StopFB")
+	})
+
+	t.Run("fb end of the stream", func(t *testing.T) {
+		for _, stop := range []string{"StopFB", "StopVM"} {
+			s, addr := newFBServer(t, 1)
+			rec := NewRecorder()
+			t.Cleanup(rec.Clear)
+			if err := rec.RecordFB("vm", addr, "/dev/full"); err != nil {
+				t.Fatal(err)
+			}
+			recv(t, s.ended, "server end")
+
+			checkDiskFull(t, rec, stop)
+		}
+	})
+
+	t.Run("Clear", func(t *testing.T) {
+		logs := captureLog(t)
+		_, addr := newFBServer(t, 0)
+		rec := NewRecorder()
+		if err := rec.RecordFB("vm", addr, "/dev/full"); err != nil {
+			t.Fatal(err)
+		}
+
+		within(t, "Clear", func() error { rec.Clear(); return nil })
+		if l := logs.lines("ERROR", "no space left"); len(l) != 1 {
+			t.Errorf("got %d error lines, want 1: %q", len(l), logs.lines("ERROR"))
+		}
+	})
+
+	t.Run("kb", func(t *testing.T) {
+		logs := captureLog(t)
+		f := &fakeRFB{width: 4, height: 4, pf: clientFormat}
+		rec := NewRecorder()
+		t.Cleanup(rec.Clear)
+		if err := rec.RecordKB("vm", f.listen(t), "/dev/full"); err != nil {
+			t.Fatal(err)
+		}
+
+		rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
+		if l := logs.lines("ERROR", "unable to write kb recording /dev/full", "no space left"); len(l) != 1 {
+			t.Errorf("got %d error lines, want 1: %q", len(l), logs.lines("ERROR"))
+		}
+	})
+}
+
+// checkDiskFull stops the fb recording of vm with the named call of fbStops,
+// and checks that the stop gives the write error and removes the recording.
+func checkDiskFull(t *testing.T, rec *Recorder, stop string) {
+	t.Helper()
+
+	err := within(t, stop, func() error { return fbStops[stop](rec) })
+	if err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Errorf("%v = %v, want a no space left error", stop, err)
+	}
+	if info := rec.Info(); len(info) != 0 {
+		t.Errorf("recordings after %v: %q", stop, info)
 	}
 }

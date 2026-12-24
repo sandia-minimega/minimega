@@ -22,6 +22,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/minitunnel"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -214,10 +215,11 @@ func TestCCClientsShowsCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(s.Destroy)
 	s.UseVMs = false
 
 	sock := filepath.Join(t.TempDir(), "cc")
-	if err := s.ListenUnix(sock); err != nil {
+	if err := s.ListenUnix(sock, ""); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.CloseUnix(sock) })
@@ -244,9 +246,7 @@ func TestCCClientsShowsCapabilities(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		for i := 0; i < 200 && !s.HasClient(cl.UUID); i++ {
-			time.Sleep(10 * time.Millisecond)
-		}
+		polltest.Until(t, "client "+cl.UUID+" to connect", func() bool { return s.HasClient(cl.UUID) })
 	}
 
 	connect(&ron.Client{UUID: "new", Hostname: "new", Capabilities: []string{ron.CapAutoUpdate, "other"}})
@@ -313,7 +313,7 @@ func TestCCRTunnelUsesNamespaceFilter(t *testing.T) {
 	})
 
 	path := filepath.Join(t.TempDir(), "cc")
-	if err := ccServer.ListenUnix(path); err != nil {
+	if err := ccServer.ListenUnix(path, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -449,7 +449,7 @@ func TestCCRTunnelList(t *testing.T) {
 	})
 
 	path := filepath.Join(t.TempDir(), "cc")
-	if err := ccServer.ListenUnix(path); err != nil {
+	if err := ccServer.ListenUnix(path, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -629,14 +629,7 @@ func freeTCPPort(t *testing.T) int {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-
-	deadline := time.Now().Add(10 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %v", what)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	polltest.UntilWithin(t, what, 10*time.Second, cond)
 }
 
 func TestMergeCCRTunnelResponses(t *testing.T) {

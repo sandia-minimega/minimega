@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
@@ -41,9 +42,17 @@ const (
 	MODE_RND
 )
 
+// queryTimeout is how long a query for the readers of a pipe waits for each
+// host. It is a variable only so that tests can shorten it.
+var queryTimeout = TIMEOUT
+
 // errPipeReplaced reports that a value was sent with a pipe that has since
 // been deleted, and possibly made again under the same name.
 var errPipeReplaced = errors.New("pipe was deleted or replaced")
+
+// errPipelineDeleted reports the delete of a pipeline that waits for a reader
+// of its FIFO.
+var errPipelineDeleted = errors.New("pipeline was deleted")
 
 const (
 	MESSAGE_FORWARD = iota
@@ -53,8 +62,16 @@ const (
 	MESSAGE_VIA_HOST
 )
 
+// mesh is what the plumber needs from a meshage node to talk to the plumbers
+// on the other hosts of a distributed environment.
+type mesh interface {
+	Name() string
+	Set(recipients []string, body interface{}) ([]string, error)
+	Broadcast(body interface{}) ([]string, error)
+}
+
 type Plumber struct {
-	node      *meshage.Node         // meshage node to use for distributed environments
+	node      mesh                  // meshage node to use for distributed environments
 	Messages  chan *meshage.Message // incoming messages from meshage
 	pipes     map[string]*Pipe
 	pipelines map[string]*pipeline
@@ -103,6 +120,11 @@ type pipeline struct {
 	production []string
 	done       chan bool
 	canceler   sync.Once
+
+	// deleted closes when the user deletes the pipeline. done also closes when
+	// a stage ends, and then the file terminal must still open and write.
+	deleted chan struct{}
+	deleter sync.Once
 
 	// wg tracks terminal I/O that must finish before the pipeline is removed
 	wg sync.WaitGroup
@@ -153,6 +175,15 @@ func (r *Reader) send(v string) {
 
 // New returns a new Plumber object over meshage node n
 func New(n *meshage.Node) *Plumber {
+	// a nil node must not become a mesh that is not nil
+	if n == nil {
+		return newPlumber(nil)
+	}
+
+	return newPlumber(n)
+}
+
+func newPlumber(n mesh) *Plumber {
 	p := &Plumber{
 		node:      n,
 		Messages:  make(chan *meshage.Message, 1024),
@@ -353,6 +384,8 @@ func (p *Plumber) Plumb(production ...string) error {
 			if i != len(production)-1 {
 				return fmt.Errorf("file terminal must be the final pipeline element: %v", element)
 			}
+		} else if len(fieldsQuoteEscape("\"", element)) == 0 {
+			return fmt.Errorf("invalid pipeline element: %q", element)
 		}
 	}
 
@@ -369,9 +402,12 @@ func (p *Plumber) Plumb(production ...string) error {
 		return fmt.Errorf("pipeline already exists: %v", production)
 	}
 
+	// done must exist before the pipeline can be found and deleted
 	p.pipelines[name] = &pipeline{
 		name:       name,
 		production: production,
+		done:       make(chan bool),
+		deleted:    make(chan struct{}),
 	}
 
 	go p.startPipeline(p.pipelines[name])
@@ -395,6 +431,11 @@ func (p *Plumber) Via(pipe string, command []string) {
 	defer pp.lock.Unlock()
 
 	pp.viaCommand = command
+
+	// a plumber without a mesh has no other hosts to tell
+	if p.node == nil {
+		return
+	}
 
 	m := &Message{
 		From:  p.node.Name(),
@@ -459,26 +500,17 @@ func (p *Plumber) PipelineDelete(production ...string) error {
 	if pp, ok := p.pipelines[name]; !ok {
 		return fmt.Errorf("no such pipeline: %v", production)
 	} else {
-		pp.cancel()
+		pp.delete()
 		return nil
 	}
 }
 
 func (p *Plumber) PipelineDeleteAll() error {
 	p.lock.Lock()
+	defer p.lock.Unlock()
 
-	var keys []string
-	for k, _ := range p.pipelines {
-		keys = append(keys, k)
-	}
-
-	p.lock.Unlock()
-
-	for _, k := range keys {
-		err := p.PipelineDelete(k)
-		if err != nil {
-			return err
-		}
+	for _, pl := range p.pipelines {
+		pl.delete()
 	}
 	return nil
 }
@@ -572,16 +604,13 @@ func (p *Plumber) deleteAfterWrites(pipe string, pp *Pipe) bool {
 
 func (p *Plumber) PipeDeleteAll() error {
 	p.lock.Lock()
+	defer p.lock.Unlock()
 
-	var keys []string
-	for k, _ := range p.pipes {
-		keys = append(keys, k)
-	}
+	for pipe, pp := range p.pipes {
+		pp.lock.Lock()
+		err := p.deletePipe(pipe, pp)
+		pp.lock.Unlock()
 
-	p.lock.Unlock()
-
-	for _, k := range keys {
-		err := p.PipeDelete(k)
 		if err != nil {
 			return err
 		}
@@ -915,7 +944,7 @@ func (p *Plumber) updateReaderCache(pipe string) error {
 				log.Debugln("got response: ", resp)
 			}
 			readers = append(readers, resp.Readers...)
-		case <-time.After(TIMEOUT):
+		case <-time.After(queryTimeout):
 			return fmt.Errorf("timeout")
 		}
 	}
@@ -965,8 +994,6 @@ func (p *Plumber) writeNoForward(pipe string, data map[int64]string) {
 
 // started in a goroutine, don't assume the lock is held
 func (p *Plumber) startPipeline(pl *pipeline) {
-	pl.done = make(chan bool)
-
 	var b <-chan string
 	for i, e := range pl.production {
 		log.Debug("starting pipeline production element: %v", e)
@@ -1114,6 +1141,10 @@ func (pl *pipeline) exec(production []string, in <-chan string, write bool) (<-c
 
 	// command is running
 
+	// reap the process when it exits. cmd.Wait would also close the pipes that
+	// the goroutines above still read.
+	go cmd.Process.Wait()
+
 	go func() {
 		<-pl.done
 		cmd.Process.Kill()
@@ -1167,14 +1198,24 @@ func (pl *pipeline) cancel() {
 	})
 }
 
+// delete cancels the pipeline and ends a file write that is in progress
+func (pl *pipeline) delete() {
+	pl.deleter.Do(func() {
+		close(pl.deleted)
+	})
+	pl.cancel()
+}
+
 // fileTerminal writes all incoming data to the file at path. If the file
 // exists it is appended to; otherwise it is created. The returned channel is
 // always nil because a file terminal consumes data and produces no output.
 func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 	log.Debug("fileTerminal: %v", path)
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
+	f, err := openTerminal(path, pl.deleted)
+	if errors.Is(err, errPipelineDeleted) {
+		return nil
+	} else if err != nil {
 		pl.cancel()
 		log.Errorln(err)
 		return nil
@@ -1186,13 +1227,28 @@ func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 		defer pl.cancel()
 		defer f.Close()
 
+		ended := make(chan struct{})
+		defer close(ended)
+		go func() {
+			select {
+			case <-pl.deleted:
+				// ends a write to a FIFO whose reader does not read. A
+				// regular file has no deadline and needs none.
+				f.SetWriteDeadline(time.Now())
+			case <-ended:
+			}
+		}()
+
 		for {
 			select {
 			case v, ok := <-in:
 				if !ok {
 					return
 				}
-				if _, err := f.WriteString(v); err != nil {
+				if _, err := f.WriteString(v); errors.Is(err, os.ErrDeadlineExceeded) {
+					log.Debug("dropping value for deleted pipeline %v", pl.name)
+					return
+				} else if err != nil {
 					log.Errorln(err)
 					return
 				}
@@ -1203,6 +1259,55 @@ func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
 	}()
 
 	return nil
+}
+
+// openTerminal opens the file of a file terminal
+func openTerminal(path string, deleted <-chan struct{}) (*os.File, error) {
+	if fi, err := os.Stat(path); err == nil && fi.Mode()&os.ModeNamedPipe != 0 {
+		return openFIFO(path, deleted)
+	}
+
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+}
+
+// openFIFO opens a FIFO for writing. The open of a FIFO blocks until the FIFO
+// has a reader, so openFIFO polls it, to return errPipelineDeleted when
+// deleted closes.
+func openFIFO(path string, deleted <-chan struct{}) (*os.File, error) {
+	for {
+		// no O_CREATE: a FIFO that goes away must not become a regular file
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			if err := checkFIFO(f, path); err != nil {
+				f.Close()
+				return nil, err
+			}
+			return f, nil
+		}
+		if !errors.Is(err, syscall.ENXIO) {
+			return nil, err
+		}
+
+		select {
+		case <-deleted:
+			return nil, errPipelineDeleted
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// checkFIFO returns an error if f, which was opened at path, is not a FIFO, or
+// is a FIFO that the host protects from this process.
+func checkFIFO(f *os.File, path string) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeNamedPipe == 0 {
+		return &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+	}
+
+	return checkProtectedFIFO(fi, path)
 }
 
 func (p *Pipe) Name() string {

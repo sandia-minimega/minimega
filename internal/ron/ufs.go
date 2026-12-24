@@ -40,8 +40,24 @@ func (s *Server) ListenUFS(uuid string) (int, error) {
 	}
 
 	c.Lock()
-	defer c.Unlock()
-	c.ufsListener = l
+	select {
+	case <-c.cancelHeartbeat:
+		// the client is dropped, so closePipes does not see l
+		c.Unlock()
+		l.Close()
+		return 0, fmt.Errorf("client disconnected: %v", uuid)
+	default:
+	}
+	old, oldConn := c.ufsListener, c.ufsConn
+	c.ufsListener, c.ufsConn = l, nil
+	c.Unlock()
+
+	if old != nil {
+		old.Close()
+	}
+	if oldConn != nil {
+		oldConn.Close()
+	}
 
 	addr := l.Addr().(*net.TCPAddr)
 

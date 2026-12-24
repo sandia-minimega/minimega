@@ -60,6 +60,15 @@ func (c *chans) remove(ID int) {
 	}
 }
 
+// has returns true if ID is registered.
+func (c *chans) has(ID int) bool {
+	c.Lock()
+	defer c.Unlock()
+
+	_, ok := c.chans[ID]
+	return ok
+}
+
 // send routes m to ID's channel, giving up if ID is removed while the
 // channel is full. Returns false if ID is not registered.
 func (c *chans) send(ID int, m *tunnelMessage) bool {
@@ -144,7 +153,17 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 	TID := m.TID
 
 	// attempt to connect to the host/port
-	conn, err := net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
+	var conn net.Conn
+	var err error
+
+	if t.dialed && !t.reverseRequested(host, port) {
+		err = fmt.Errorf("no reverse tunnel to %v:%v", host, port)
+	} else if t.chans.has(TID) {
+		// chans.add stops the process when the TID is in use
+		err = fmt.Errorf("TID %v is in use", TID)
+	} else {
+		conn, err = net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
+	}
 	if err == nil {
 		in := t.chans.add(TID)
 		go t.transfer(in, conn, TID)
@@ -171,7 +190,10 @@ func (t *Tunnel) handleReverse(m *tunnelMessage) {
 		TID:  m.TID,
 		Ack:  true,
 	}
-	if err := t.Forward(m.Source, m.Host, m.Port); err != nil {
+	if t.dialed {
+		// only the end that called Dial can ask for a reverse tunnel
+		resp.Error = "reverse tunnel request not allowed"
+	} else if err := t.Forward(m.Source, m.Host, m.Port); err != nil {
 		resp.Error = err.Error()
 	}
 

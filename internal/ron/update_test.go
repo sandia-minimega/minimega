@@ -8,12 +8,14 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -379,5 +381,50 @@ func TestGetClientsCopiesCapabilities(t *testing.T) {
 	got.Capabilities[0] = "changed"
 	if c.Capabilities[0] != CapAutoUpdate {
 		t.Fatal("GetClients did not copy the capabilities")
+	}
+}
+
+func TestIsUpdateFile(t *testing.T) {
+	for name, want := range map[string]bool{
+		"miniccc":                   true,
+		"miniccc.exe":               true,
+		"miniccc-linux-arm64":       true,
+		"miniccc-windows-amd64.exe": true,
+		"":                          false,
+		"miniccc-linux":             false,
+		"miniccc.sh":                false,
+		"xminiccc":                  false,
+		"miniccc-linux-../x":        false,
+		"dir/miniccc":               false,
+	} {
+		if got := IsUpdateFile(name); got != want {
+			t.Errorf("IsUpdateFile(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestUpdateFileErrors(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{path: dir, autoUpdate: true}
+
+	for path, want := range map[string]error{
+		filepath.Join(dir, "missing"): os.ErrNotExist,
+		dir:                           syscall.EISDIR,
+	} {
+		if sum, err := FileSHA256(path); !errors.Is(err, want) {
+			t.Errorf("FileSHA256(%v) = %q, %v; want %v", path, sum, err, want)
+		}
+		if sum, err := s.fileSHA256(path); !errors.Is(err, want) {
+			t.Errorf("fileSHA256(%v) = %q, %v; want %v", path, sum, err, want)
+		}
+	}
+
+	warnings := captureWarnings(t)
+	c := &Client{Hostname: "guest", OS: "../x", Arch: "amd64", Capabilities: []string{CapAutoUpdate}}
+	if got := s.updateFileFor(c); got != "" {
+		t.Errorf("updateFileFor = %q, want no update", got)
+	}
+	if w := warnings(); len(w) != 1 || !strings.Contains(w[0], "invalid client platform") {
+		t.Errorf("log = %q, want one line for the platform", w)
 	}
 }

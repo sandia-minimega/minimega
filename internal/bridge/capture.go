@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -78,17 +77,39 @@ func (b *Bridge) createCaptureTap(tap string, tags MirrorTags, mirror func(port 
 // removeCaptureTap removes a capture tap and its mirror after a failed start.
 // Assumes bridgeLock is held.
 func (b *Bridge) removeCaptureTap(tap string) {
-	if b.mirrors[tap] {
-		if err := b.destroyMirror(tap); err != nil {
-			log.Error("unable to remove mirror of %v: %v", tap, err)
-		}
-	}
+	b.dropMirror(tap)
 
 	if err := b.destroyTap(tap); err != nil {
 		log.Error("zombie tap -- %v %v", tap, err)
 	}
 
 	b.reapTaps()
+}
+
+// dropMirror removes the mirror of tap, if it has one. When Open vSwitch does
+// not remove it, reapTaps calls dropMirror again. Assumes bridgeLock is held.
+func (b *Bridge) dropMirror(tap string) error {
+	if b.mirrors[tap] {
+		err := b.destroyMirror(tap)
+		if err != nil && !strings.Contains(err.Error(), "no row") {
+			if !b.leftMirrors[tap] {
+				log.Error("unable to remove mirror of %v: %v", tap, err)
+			}
+			if b.leftMirrors == nil {
+				b.leftMirrors = map[string]bool{}
+			}
+			b.leftMirrors[tap] = true
+			return err
+		}
+
+		// the mirror row can be gone already
+		b.forgetEdgeMirror(tap)
+		delete(b.mirrors, tap)
+	}
+
+	delete(b.leftMirrors, tap)
+
+	return nil
 }
 
 // startCapture opens tap, creates the file and starts the engine. mirror is
@@ -158,11 +179,7 @@ func (b *Bridge) release(c *capture) {
 
 	c.released = true
 
-	if b.mirrors[c.tap] {
-		if err := b.destroyMirror(c.tap); err != nil {
-			log.Error("stop capture %v %v: %v", c.tap, c.id, err)
-		}
-	}
+	b.dropMirror(c.tap)
 
 	if _, ok := b.taps[c.tap]; ok {
 		if err := b.destroyTap(c.tap); err != nil {
@@ -227,7 +244,7 @@ func (b *Bridge) Capture(fname string, config ...CaptureConfig) (int, error) {
 	// the capture tap only receives frames
 	c.Direction = DirectionIn
 
-	tap := <-b.tapChan
+	tap := b.nextTapName()
 	tags := MirrorTags{Namespace: c.Namespace, Kind: MirrorKindBridge}
 	mirror := func(port []string) error {
 		if c.Ports == PortsEdge {
@@ -268,6 +285,10 @@ func (b *Bridge) CaptureTap(tap, fname string, config ...CaptureConfig) (int, er
 	return b.startCapture(tap, false, fname, c)
 }
 
+// ErrUnknownCapture is returned by StopCapture for an ID that is not in use,
+// also when the destroy of the bridge stopped the capture.
+var ErrUnknownCapture = errors.New("unknown capture ID")
+
 // StopCapture stops a capture and waits until its file is closed. It holds
 // bridgeLock only to find the capture and to release its mirror and tap.
 func (b *Bridge) StopCapture(id int) error {
@@ -276,7 +297,7 @@ func (b *Bridge) StopCapture(id int) error {
 	c, ok := b.captures[id]
 	if !ok {
 		bridgeLock.Unlock()
-		return fmt.Errorf("unknown capture ID: %v", id)
+		return fmt.Errorf("%w: %v", ErrUnknownCapture, id)
 	}
 
 	delete(b.captures, id)
@@ -291,7 +312,9 @@ func (b *Bridge) StopCapture(id int) error {
 	bridgeLock.Unlock()
 
 	log.Info("stopping capture: %v %v", c.tap, id)
+	before, _ := c.engine.status()
 	c.engine.Stop()
+	after, reason := c.engine.status()
 
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -304,6 +327,11 @@ func (b *Bridge) StopCapture(id int) error {
 	}
 
 	log.Info("stopped capture: %v %v", c.tap, id)
+
+	// CaptureInfo gave the error of a capture that failed before the stop
+	if before != CaptureFailed && after == CaptureFailed {
+		return fmt.Errorf("capture %v failed while it stopped: %v", id, reason)
+	}
 
 	return nil
 }
@@ -319,22 +347,6 @@ func (b *Bridge) CaptureInfo(id int) (CaptureInfo, bool) {
 	}
 
 	return c.info(), true
-}
-
-// CaptureInfos returns information about all the captures on the bridge,
-// sorted by ID.
-func (b *Bridge) CaptureInfos() []CaptureInfo {
-	bridgeLock.Lock()
-	defer bridgeLock.Unlock()
-
-	var res []CaptureInfo
-	for _, c := range b.captures {
-		res = append(res, c.info())
-	}
-
-	sort.Slice(res, func(i, j int) bool { return res[i].ID < res[j].ID })
-
-	return res
 }
 
 // failTapCaptures marks the captures that read tap as failed, because tap is
@@ -362,7 +374,7 @@ func (b *Bridge) StartEdgeStream(sel EdgeSelector, c CaptureConfig, w pcapfile.W
 	c.Direction = DirectionIn
 	c.Format = w.Format()
 
-	tap := <-b.tapChan
+	tap := b.nextTapName()
 	mirror := func(port []string) error {
 		return b.createEdgeMirror(tap, sel, tags, port)
 	}

@@ -354,6 +354,23 @@ func findColumn(headers []string, column string) (int, error) {
 	return 0, fmt.Errorf("no such column `%s`", column)
 }
 
+// findRespColumn is findColumn for the header of r. It returns an error if a
+// row of r is too short to have the column.
+func findRespColumn(r *Response, column string) (int, error) {
+	i, err := findColumn(r.Header, column)
+	if err != nil {
+		return 0, err
+	}
+
+	for j, row := range r.Tabular {
+		if i >= len(row) {
+			return 0, fmt.Errorf("tabular width mismatch, host: %s, row: %d", r.Host, j)
+		}
+	}
+
+	return i, nil
+}
+
 // filterResp filters Response r based on the filter f. Returns bool for
 // whether to keep the response or not or an error.
 func filterResp(f filter, r *Response) (bool, error) {
@@ -368,7 +385,7 @@ func filterResp(f filter, r *Response) (bool, error) {
 		return true, nil
 	}
 
-	columnI, err := findColumn(r.Header, f.Col)
+	columnI, err := findRespColumn(r, f.Col)
 	if err != nil {
 		return false, err
 	}
@@ -427,6 +444,9 @@ func cliColumns(c *Command, out chan<- Responses) {
 
 outer:
 	for resps := range ProcessCommand(c.Subcommand) {
+		// The reader can still hold the header of the last batch, so do not write to it
+		columns = append([]string(nil), columns...)
+
 		for _, r := range resps {
 			if r.Header == nil {
 				continue
@@ -439,7 +459,7 @@ outer:
 
 			tabular := make([][]string, len(r.Tabular))
 			for i, col := range columns {
-				foundJ, err := findColumn(r.Header, col)
+				foundJ, err := findRespColumn(r, col)
 
 				if err != nil {
 					resp := &Response{
@@ -473,7 +493,6 @@ func cliModeHelper(c *Command, out chan<- Responses, newMode int) {
 		}
 
 		flagsLock.Lock()
-		defer flagsLock.Unlock()
 
 		if c.BoolArgs["true"] {
 			defaultFlags.Mode = newMode
@@ -482,6 +501,7 @@ func cliModeHelper(c *Command, out chan<- Responses, newMode int) {
 		} else {
 			resp.Response = strconv.FormatBool(defaultFlags.Mode == newMode)
 		}
+		flagsLock.Unlock()
 
 		out <- Responses{resp}
 		return
@@ -513,7 +533,6 @@ func cliFlagHelper(c *Command, out chan<- Responses, get func(*Flags) *bool) {
 		}
 
 		flagsLock.Lock()
-		defer flagsLock.Unlock()
 
 		if c.BoolArgs["true"] || c.BoolArgs["false"] {
 			// Update the flag, can just get value for "true" since the default
@@ -522,6 +541,7 @@ func cliFlagHelper(c *Command, out chan<- Responses, get func(*Flags) *bool) {
 		} else {
 			resp.Response = strconv.FormatBool(*get(&defaultFlags))
 		}
+		flagsLock.Unlock()
 
 		out <- Responses{resp}
 		return
@@ -593,7 +613,6 @@ func cliWidth(c *Command, out chan<- Responses) {
 
 func cliAlias(c *Command, out chan<- Responses) {
 	aliasesLock.Lock()
-	defer aliasesLock.Unlock()
 
 	resp := &Response{Host: hostname}
 
@@ -611,6 +630,7 @@ func cliAlias(c *Command, out chan<- Responses) {
 	} else {
 		aliases[parts[0]] = parts[1]
 	}
+	aliasesLock.Unlock()
 
 	out <- Responses{resp}
 	return
@@ -618,10 +638,9 @@ func cliAlias(c *Command, out chan<- Responses) {
 
 func cliUnalias(c *Command, out chan<- Responses) {
 	aliasesLock.Lock()
-	defer aliasesLock.Unlock()
-
 	// don't care if doesn't exist
 	delete(aliases, c.StringArgs["alias"])
+	aliasesLock.Unlock()
 
 	resp := &Response{Host: hostname}
 

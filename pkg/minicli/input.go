@@ -33,6 +33,10 @@ type inputItems []inputItem
 type Input struct {
 	Original string
 	items    inputItems
+
+	// suggested holds the suggestions for each nested command by its number of
+	// items, so that Suggest looks at each part of the input once.
+	suggested map[int][]string
 }
 
 var escapedChars = map[string]string{
@@ -80,7 +84,7 @@ func lexInput(input string) (*Input, error) {
 		return nil, err
 	}
 
-	return &Input{Original: input, items: l.items}, nil
+	return &Input{Original: input, items: l.items, suggested: map[int][]string{}}, nil
 }
 
 func (l *inputLexer) Run() (err error) {

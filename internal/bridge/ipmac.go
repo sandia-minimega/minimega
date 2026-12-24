@@ -69,6 +69,10 @@ func (p *snoopParser) parse(data []byte) (string, net.IP) {
 				return p.eth.SrcMAC.String(), p.ip6.SrcIP
 			}
 		case layers.LayerTypeARP:
+			// the guest sets the length of the address
+			if len(p.arp.SourceProtAddress) != net.IPv4len {
+				return "", nil
+			}
 			return p.eth.SrcMAC.String(), net.IP(p.arp.SourceProtAddress)
 		}
 	}
@@ -114,8 +118,8 @@ func (b *Bridge) updateIP(mac string, ip net.IP) {
 			continue
 		}
 
-		if ip := ip.To4(); ip != nil {
-			tap.IP4 = ip.String()
+		if ip4 := ip.To4(); ip4 != nil {
+			tap.IP4 = ip4.String()
 		} else {
 			tap.IP6 = ip.String()
 		}

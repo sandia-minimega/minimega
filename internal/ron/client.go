@@ -303,9 +303,15 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 			p := plumber.NewReader(pipe)
 			c.pipeReaders[pipe] = p
 			go func() {
+				in := p.C
 				for {
 					select {
-					case v := <-p.C:
+					case v, ok := <-in:
+						if !ok {
+							// p.Done is closed too: wait for that case
+							in = nil
+							continue
+						}
 						c.sendMessage(&Message{
 							Type:     MESSAGE_PIPE,
 							Pipe:     m.Pipe, // use the non-namespace pipe name for downstream

@@ -1,14 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	"github.com/sandia-minimega/minimega/v2/internal/vnc"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 type stopTestCapture struct {
@@ -64,17 +71,74 @@ func noBridges(t *testing.T) {
 	old := lookupBridge
 	t.Cleanup(func() { lookupBridge = old })
 
-	lookupBridge = func(string) (*bridge.Bridge, bool) { return nil, false }
+	lookupBridge = func(string) (bridgeCaptures, bool) { return nil, false }
 }
 
-func newTestCaptures() *captures {
-	return &captures{m: map[int]capture{}, counter: NewCounter()}
+// destroyedBridge is a bridge whose destroy runs after CaptureInfo and before
+// StopCapture. err is the error of StopCapture.
+type destroyedBridge struct {
+	bridgeCaptures
+	err error
+}
+
+func (b destroyedBridge) CaptureInfo(int) (bridge.CaptureInfo, bool) {
+	return bridge.CaptureInfo{State: bridge.CaptureRunning}, true
+}
+
+func (b destroyedBridge) StopCapture(int) error { return b.err }
+
+// Bug: a stop returned "unknown capture ID" when a bridge destroy stopped the
+// capture at the same time.
+func TestCaptureStopWhileBridgeDestroyed(t *testing.T) {
+	old := lookupBridge
+	t.Cleanup(func() { lookupBridge = old })
+
+	full := errors.New("no space left on device")
+
+	for _, tt := range []struct {
+		name      string
+		err, want error
+	}{
+		{"destroyed", fmt.Errorf("%w: 0", bridge.ErrUnknownCapture), nil},
+		{"failed", full, full},
+	} {
+		lookupBridge = func(string) (bridgeCaptures, bool) { return destroyedBridge{err: tt.err}, true }
+
+		for name, stop := range map[string]func(c *captures) error{
+			"capture pcap delete 0": func(c *captures) error { return c.StopID(0) },
+			"clear capture":         (*captures).StopAll,
+		} {
+			t.Run(tt.name+", "+name, func(t *testing.T) {
+				c := newTestCaptures(t)
+				c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
+
+				if err := stop(c); !errors.Is(err, tt.want) {
+					t.Errorf("got error %v, want %v", err, tt.want)
+				}
+				if len(c.m) != 0 {
+					t.Errorf("captures left: %v", c.m)
+				}
+				if err := c.StopID(0); err == nil || err.Error() != "no capture with ID 0" {
+					t.Errorf("second StopID(0) = %v", err)
+				}
+			})
+		}
+	}
+}
+
+func newTestCaptures(t *testing.T) *captures {
+	t.Helper()
+
+	c := &captures{m: map[int]capture{}, counter: NewCounter()}
+	t.Cleanup(c.counter.Stop)
+
+	return c
 }
 
 func TestCaptureStopErrors(t *testing.T) {
 	noBridges(t)
 
-	c := newTestCaptures()
+	c := newTestCaptures(t)
 	c.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: captureTestVM("foo"), Interface: 0})
 	c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
 	c.addCapture(&netflowCapture{Bridge: "br", Path: "x"})
@@ -116,7 +180,7 @@ func TestCaptureStopErrors(t *testing.T) {
 func TestCaptureStopType(t *testing.T) {
 	noBridges(t)
 
-	c := newTestCaptures()
+	c := newTestCaptures(t)
 	c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
 	c.addCapture(&netflowCapture{Bridge: "br", Path: "x"})
 
@@ -132,7 +196,7 @@ func TestCaptureStopType(t *testing.T) {
 func TestCaptureRows(t *testing.T) {
 	noBridges(t)
 
-	c := newTestCaptures()
+	c := newTestCaptures(t)
 	for i := 0; i < 20; i++ {
 		c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br", Path: "/f"}})
 	}
@@ -322,5 +386,90 @@ func TestCaptureBridgeRefusesMissingBridge(t *testing.T) {
 	}
 	if _, ok := bridges.Lookup(name); ok {
 		t.Fatal("bridge was created")
+	}
+}
+
+// Destroy of a namespace dropped the error of a capture that it stopped.
+func TestNamespaceDestroyLogsCaptureError(t *testing.T) {
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	ring := log.NewRing(256)
+	log.AddLogRing(t.Name(), ring, log.ERROR)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	ccServer, err := ron.NewServer(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := &Namespace{
+		Name: "capture_error",
+		vmID: NewCounter(),
+		captures: captures{
+			m:       map[int]capture{0: stopTestCapture{err: errors.New("no space left"), stops: new(int)}},
+			counter: NewCounter(),
+		},
+		Recorder: vnc.NewRecorder(),
+		Player:   vnc.NewPlayer(t.TempDir()),
+		ccServer: ccServer,
+	}
+
+	if err := ns.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, "no space left") {
+		t.Errorf("errors in the log: %q, want the error of the capture", got)
+	}
+}
+
+// closeErrWriter is a pcapfile.Writer whose Close fails.
+type closeErrWriter struct {
+	pcapfile.Writer
+	err error
+}
+
+func (w closeErrWriter) Close() error { return w.err }
+
+// Stop hid the error of a capture whose file is not complete.
+func TestPcapCaptureStopReportsError(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl")
+
+	const name = "mmstop_br"
+	t.Cleanup(func() {
+		if _, ok := bridges.Lookup(name); !ok {
+			return
+		}
+		if err := bridges.DestroyBridge(name); err != nil {
+			t.Errorf("destroy %v: %v", name, err)
+		}
+	})
+
+	br, err := bridges.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tap, err := br.CreateHostTap("mmstop_tap0", 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	br.SetTapOwner(tap, "exp", "")
+
+	w, err := pcapfile.NewClassic(&bytes.Buffer{}, bridge.DefaultSnapLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := br.StartEdgeStream(bridge.EdgeSelector{Namespace: "exp"}, bridge.CaptureConfig{},
+		closeErrWriter{w, errors.New("no space left")}, bridge.MirrorTags{Namespace: "exp", Kind: bridge.MirrorKindNamespace})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := &pcapCapture{Bridge: name, ID: id}
+	if err := c.Stop(); err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Errorf("Stop() = %v, want the error of the close", err)
+	}
+	if err := c.Stop(); err != nil {
+		t.Errorf("Stop() of a capture that ended = %v, want nil", err)
 	}
 }

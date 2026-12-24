@@ -5,10 +5,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sandia-minimega/minimega/v2/internal/recovery"
@@ -191,6 +193,31 @@ func recover() error {
 	}
 
 	recoverMirrors()
+
+	if err := reserveVMIDs(); err != nil {
+		return fmt.Errorf("unable to reserve the IDs of previous vms: %w", err)
+	}
+
+	return nil
+}
+
+// reserveVMIDs moves the counter of VM IDs above the ID of each instance
+// folder in the base folder, so that a new VM does not take the ID or the
+// folder of a recovered or a skipped VM. A base folder that does not exist has
+// no IDs to reserve.
+func reserveVMIDs() error {
+	entries, err := os.ReadDir(*f_base)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		if id, err := strconv.Atoi(entry.Name()); err == nil && entry.IsDir() {
+			vmID.SkipTo(id + 1)
+		}
+	}
 
 	return nil
 }

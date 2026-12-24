@@ -384,7 +384,8 @@ func (s *Stream) Ack(c Control) {
 		return
 	}
 
-	if c.Seq > s.acked {
+	// an ack for a batch that was not sent is not valid
+	if c.Seq > s.acked && c.Seq <= s.sent {
 		s.acked = c.Seq
 		s.lastAck = now
 	}

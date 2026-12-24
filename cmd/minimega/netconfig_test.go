@@ -123,6 +123,11 @@ func TestParseBondConfig(t *testing.T) {
 		"0,1,2,balance-slb,passive",
 		"0,1,2,balance-slb,passive,foo-bond",
 		"0,1,2,3,balance-tcp,active,no-lacp-fallback,qinq,foo-bond",
+		// a bond that lost its other interfaces
+		"1,active-backup,active",
+		"1,active-backup,active,foo-bond",
+		"1,balance-slb,active,qinq",
+		"1,balance-slb,active,no-lacp-fallback",
 	}
 
 	for _, s := range examples {

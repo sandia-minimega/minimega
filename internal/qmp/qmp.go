@@ -87,6 +87,9 @@ func (q *Conn) connect(s string) error {
 }
 
 func success(v map[string]interface{}) bool {
+	if v == nil {
+		return false
+	}
 	for k, e := range v {
 		if k != "return" {
 			return false
@@ -162,7 +165,11 @@ func (q *Conn) Status() (map[string]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.(map[string]interface{}), nil
+	r, ok := status.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-status response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) Start() error {
@@ -392,7 +399,11 @@ func (q *Conn) QueryBlock() ([]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.([]interface{}), nil
+	r, ok := status.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-block response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
@@ -412,7 +423,11 @@ func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.([]interface{}), nil
+	r, ok := status.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-block-jobs response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) HumanMonitorCommand(command string) (string, error) {
@@ -434,7 +449,11 @@ func (q *Conn) HumanMonitorCommand(command string) (string, error) {
 	if response == nil {
 		return "", errors.New("received nil response")
 	}
-	return response.(string), nil
+	r, ok := response.(string)
+	if !ok {
+		return "", fmt.Errorf("invalid human-monitor-command response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) DriveAdd(id, file string) (string, error) {

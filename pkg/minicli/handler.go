@@ -42,6 +42,11 @@ func (h *Handler) parsePatterns() error {
 			return err
 		}
 
+		// Compile and Suggest start over at a nested command, so they never end when it comes first
+		if len(items) > 0 && items[0].IsCommand() {
+			return fmt.Errorf("pattern starts with a nested command: `%s`", pattern)
+		}
+
 		h.PatternItems = append(h.PatternItems, items)
 	}
 
@@ -88,8 +93,9 @@ outer:
 				// This is fun, need to recurse to complete the subcommand
 				log.Debug("recursing to find suggestions for %q", input.items[i:])
 				suggestions = append(suggestions, suggest(raw, &Input{
-					Original: input.Original,
-					items:    input.items[i:],
+					Original:  input.Original,
+					items:     input.items[i:],
+					suggested: input.suggested,
 				})...)
 			}
 
@@ -136,8 +142,9 @@ outer:
 		case commandItem, commandItem | optionalItem:
 			log.Debug("recursing to find suggestions for %q", input.items[i:])
 			suggestions = append(suggestions, suggest(raw, &Input{
-				Original: input.Original,
-				items:    input.items[i:],
+				Original:  input.Original,
+				items:     input.items[i:],
+				suggested: input.suggested,
 			})...)
 		}
 	}

@@ -7,6 +7,8 @@ package bridge
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,6 +62,10 @@ type Bridge struct {
 	// tapChan is a reference to the tapChan from the Bridges struct that
 	// this Bridge was created on.
 	tapChan chan string
+
+	// leftMirrors records the mirrors of ended captures and destroyed taps that
+	// Open vSwitch did not remove. reapTaps tries them again.
+	leftMirrors map[string]bool
 
 	// bondChan is a reference to the bondChan from the Bridges struct that
 	// this Bridge was created on.
@@ -189,9 +195,7 @@ func (b *Bridge) destroy() error {
 
 	// mirror rows stay in OVSDB on a pre-existing bridge unless we remove them
 	for m := range b.mirrors {
-		if err := b.destroyMirror(m); err != nil {
-			log.Info("could not destroy mirror: %v", err)
-		}
+		b.dropMirror(m)
 	}
 
 	// first get all of the taps off of this bridge and destroy them
@@ -243,6 +247,10 @@ func (b *Bridge) finishDestroy() error {
 
 	// don't destroy the bridge if it existed before we started
 	if b.preExist {
+		if len(b.leftMirrors) > 0 {
+			errs = append(errs, fmt.Errorf("unable to remove mirrors of %v", slices.Sorted(maps.Keys(b.leftMirrors))))
+		}
+
 		return errors.Join(errs...)
 	}
 
@@ -256,7 +264,10 @@ func (b *Bridge) finishDestroy() error {
 		// del-br removed every port and the netflow of the bridge
 		clear(b.trunks)
 		clear(b.tunnels)
-		b.nf = nil
+		if b.nf != nil {
+			b.nf.Stop()
+			b.nf = nil
+		}
 
 		for _, tap := range b.taps {
 			tap.portReaped = true
@@ -300,6 +311,10 @@ func (b *Bridge) ReapTaps() error {
 // until both its port and its device are removed.
 func (b *Bridge) reapTaps() error {
 	log.Debug("reaping taps on bridge: %v", b.Name)
+
+	for m := range b.leftMirrors {
+		b.dropMirror(m)
+	}
 
 	var ports, links []string
 
