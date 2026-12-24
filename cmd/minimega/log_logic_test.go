@@ -5,6 +5,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -53,6 +54,25 @@ func TestClearLogFilterWithMesh(t *testing.T) {
 	polltest.Until(t, "each line has its warning", func() bool { return logged(sysTNoDest) >= n })
 	if got := logged(sysTNoDest); got != n {
 		t.Errorf("%d warnings for %d lines", got, n)
+	}
+}
+
+// Bug: two nodes that log to each other sent each line back and forth forever.
+func TestMeshLogNotSentBack(t *testing.T) {
+	sysTLogs(t)
+	logged := cliTLog(t)
+
+	const line = "2026/12/23 10:00:00 INFO meshage.go:140: [node: %v] 2026/12/23 10:00:00 INFO a.go:1: x\n"
+	w := meshageLogWriter{dest: "gone"}
+	for range 50 {
+		fmt.Fprintf(w, line, "gone")
+		fmt.Fprint(w, "two fields\n")
+	}
+	fmt.Fprintf(w, line, "gone2")
+
+	polltest.Until(t, "the line of another node is sent", func() bool { return logged(sysTNoDest) >= 1 })
+	if got := logged(sysTNoDest); got != 1 {
+		t.Errorf("sent %d lines, want 1", got)
 	}
 }
 

@@ -53,9 +53,9 @@ func (this meshageLogWriter) log(l []byte) {
 		return
 	}
 
-	// This line would cause the next one forever: the warning below,
-	// after "clear log filter" removed its filter.
-	if strings.Contains(msg, meshageLogNoDest) {
+	// Each of these lines would cause the next one forever: a line that came
+	// from dest, and the warning below, after "clear log filter" removed its filter.
+	if strings.Contains(msg, "[node: "+this.dest+"] ") || strings.Contains(msg, meshageLogNoDest) {
 		return
 	}
 
