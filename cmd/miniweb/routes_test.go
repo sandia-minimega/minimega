@@ -5,11 +5,13 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -232,6 +234,28 @@ func TestRegisterRoutesNoRoot(t *testing.T) {
 
 	if err := registerRoutes(); !os.IsNotExist(err) {
 		t.Errorf("registerRoutes() = %v, want not exist", err)
+	}
+}
+
+// Bug: "namespace x" with only a comment after it selected x for all clients of
+// minimega.
+func TestCommandComment(t *testing.T) {
+	setFlag(t, f_console, "/bin/true")
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	f := fakeMinimega(t, vmTable)
+
+	for _, text := range []string{"", "  ", "# a", "  # a"} {
+		if w := do("POST", "/command?namespace=foo", fmt.Sprintf(`{"command":%q}`, text)); w.Code != http.StatusBadRequest {
+			t.Errorf("POST /command with %q = %v %q, want 400", text, w.Code, w.Body.String())
+		}
+		if w := do("POST", "/commands?namespace=foo", fmt.Sprintf(`[{"command":%q}, {"command":"a # b"}]`, text)); w.Code != http.StatusOK {
+			t.Errorf("POST /commands with %q = %v %q, want 200", text, w.Code, w.Body.String())
+		}
+		got := slices.DeleteFunc(f.take(), func(c string) bool { return !strings.Contains(c, `"foo"`) })
+		if diff := cmp.Diff([]string{`.record false namespace "foo" a # b`}, got); diff != "" {
+			t.Errorf("commands for %q (-want +got):\n%v", text, diff)
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -111,6 +112,13 @@ func requireNamespace(f http.HandlerFunc) http.HandlerFunc {
 
 		f(w, r)
 	}
+}
+
+// blank reports whether c has no command, or only a comment. After "namespace x",
+// such a text would select x for all clients of minimega.
+func (c *Command) blank() bool {
+	text := strings.TrimSpace(c.Command)
+	return text == "" || strings.HasPrefix(text, minicli.CommentLeader)
 }
 
 func (c *Command) String() string {

@@ -792,7 +792,7 @@ func commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cmd.Command == "" {
+	if cmd.blank() {
 		http.Error(w, "must specify command", http.StatusBadRequest)
 		return
 	}
@@ -964,7 +964,7 @@ func commandsHandler(w http.ResponseWriter, r *http.Request) {
 
 	resps := []minicli.Responses{}
 	for _, cmd := range cmds {
-		if cmd == nil || cmd.Command == "" {
+		if cmd == nil || cmd.blank() {
 			log.Info("must specify command")
 			continue
 		}
