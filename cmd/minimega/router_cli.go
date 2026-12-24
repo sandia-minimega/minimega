@@ -270,7 +270,7 @@ func checkUnquoted(args map[string]string) error {
 }
 
 // checkFwAddr returns an error for a firewall address with a port that is not a
-// number. side is "source" or "destination".
+// number from 0 to 65535. side is "source" or "destination".
 func checkFwAddr(side, addr string) error {
 	fields := strings.Split(addr, ":")
 
@@ -278,8 +278,12 @@ func checkFwAddr(side, addr string) error {
 	case 1: // no port
 		return nil
 	case 2:
-		if _, err := strconv.Atoi(fields[1]); err != nil {
+		port, err := strconv.Atoi(fields[1])
+		if err != nil {
 			return fmt.Errorf("validating fw %s port %s: %v", side, fields[1], err)
+		}
+		if port < 0 || port > 65535 {
+			return fmt.Errorf("validating fw %s port %s: must be from 0 to 65535", side, fields[1])
 		}
 		return nil
 	default:
