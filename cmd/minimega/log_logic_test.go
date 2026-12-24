@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -32,6 +33,27 @@ func sysTLogs(t *testing.T) *Namespace {
 	})
 
 	return ns
+}
+
+const sysTNoDest = "log destination node not found: gone"
+
+// Bug: after "clear log filter", each warning about a missing destination caused the next one.
+func TestClearLogFilterWithMesh(t *testing.T) {
+	ns := sysTLogs(t)
+	logged := cliTLog(t)
+	if err := setupMeshageLogging("gone"); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, ns, "clear log filter")
+
+	const n = 50
+	for i := range n {
+		log.Warn("line %d", i)
+	}
+	polltest.Until(t, "each line has its warning", func() bool { return logged(sysTNoDest) >= n })
+	if got := logged(sysTNoDest); got != n {
+		t.Errorf("%d warnings for %d lines", got, n)
+	}
 }
 
 func TestLogLevelCommand(t *testing.T) {
