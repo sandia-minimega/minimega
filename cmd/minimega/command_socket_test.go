@@ -2,10 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
 
@@ -17,13 +23,17 @@ func statusChanCount() int {
 
 func waitStatusChans(t *testing.T, want int) {
 	t.Helper()
-	for i := 0; i < 100; i++ {
-		if statusChanCount() == want {
-			return
+
+	got := -1
+	defer func() {
+		if t.Failed() {
+			t.Logf("status channels registered = %d, want %d", got, want)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("status channels registered = %d, want %d", statusChanCount(), want)
+	}()
+	polltest.Until(t, fmt.Sprintf("%d status channels", want), func() bool {
+		got = statusChanCount()
+		return got == want
+	})
 }
 
 // socketClient talks to commandSocketHandle over an in-memory connection.
@@ -93,5 +103,27 @@ func TestCommandSocketNoStaleStatus(t *testing.T) {
 	// the next command must be answered by its own response
 	if r := a.run(t, "echo hi"); r.Status || len(r.Resp) == 0 {
 		t.Fatalf("got stale status instead of response: %+v", r)
+	}
+}
+
+// A short form of "read" was in the history.
+func TestCommandSocketReadHistory(t *testing.T) {
+	cliTActive(t, cliTNamespace(t, "socket-history"))
+	file := cliTWrite(t, t.TempDir(), "x.mm", "echo from the file\n")
+
+	a := newSocketClient(t)
+	defer waitStatusChans(t, 0)
+	defer a.c.Close()
+
+	minicli.ClearHistory()
+	for _, cmd := range []string{"read " + file, "rea " + file, "echo last"} {
+		if r := a.run(t, cmd); len(r.Resp) != 1 || r.Resp[0].Error != "" {
+			t.Errorf("%q: responses = %+v, want one with no error", cmd, r.Resp)
+		}
+	}
+
+	fromFile := `namespace "socket-history" echo from the file`
+	if diff := cmp.Diff([]string{fromFile, fromFile, "echo last"}, strings.Split(minicli.History(), "\n")); diff != "" {
+		t.Errorf("history (-want +got):\n%s", diff)
 	}
 }

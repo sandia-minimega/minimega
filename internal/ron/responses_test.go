@@ -7,11 +7,17 @@ package ron
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func writeResponse(t *testing.T, s *Server, id int, uuid string, files map[string]string) {
@@ -104,6 +110,77 @@ func TestGetClientResponsesMissing(t *testing.T) {
 	id := 5
 	if _, err := s.GetClientResponses(&id); err == nil {
 		t.Fatal("expected error for missing id")
+	}
+
+	t.Run("response folder is a file", func(t *testing.T) {
+		s := &Server{path: t.TempDir()}
+		writeStaged(t, s.path, RESPONSE_PATH, "data")
+
+		for _, id := range []*int{nil, &id} {
+			if got, err := s.GetClientResponses(id); !errors.Is(err, syscall.ENOTDIR) {
+				t.Errorf("got %#v, %v; want %v", got, err, syscall.ENOTDIR)
+			}
+		}
+	})
+
+	t.Run("file between the client folders", func(t *testing.T) {
+		s := &Server{path: t.TempDir()}
+		writeResponse(t, s, 1, "client", map[string]string{"stdout": "out"})
+		writeStaged(t, filepath.Join(s.responsePath(nil), "1"), "a-file", "data")
+
+		got, err := s.GetClientResponses(nil)
+		if want := []ClientResponse{{ID: 1, UUID: "client", Stdout: "out"}}; err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, %v; want %#v", got, err, want)
+		}
+	})
+}
+
+// A response that the server cannot write gives one error, and the client did
+// respond, so the command is still counted.
+func TestWriteResponseErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// file and folder are paths below the files folder
+		file, folder string
+		wantLog      string
+	}{
+		"response folder is a file": {file: RESPONSE_PATH, wantLog: "could not record response 1 for client"},
+		"client folder is a file":   {file: RESPONSE_PATH + "/1/client", wantLog: "could not record response 1 for client"},
+		"exitcode is a folder":      {folder: RESPONSE_PATH + "/1/client/exitcode", wantLog: "could not record exit code 1 for client"},
+		"stdout is a folder":        {folder: RESPONSE_PATH + "/1/client/stdout", wantLog: "could not record stdout 1 for client"},
+		"stderr is a folder":        {folder: RESPONSE_PATH + "/1/client/stderr", wantLog: "could not record stderr 1 for client"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSessionServer(t)
+			s.commands[1] = &Command{ID: 1}
+			if tc.file != "" {
+				path := filepath.Join(s.path, tc.file)
+				writeStaged(t, filepath.Dir(path), filepath.Base(path), "data")
+			} else if err := os.MkdirAll(filepath.Join(s.path, tc.folder), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			warnings := captureWarnings(t)
+
+			s.queueResponse(&Client{UUID: "client", Responses: []*Response{
+				{ID: 1, Stdout: "out", Stderr: "err", RecordExitCode: true},
+			}})
+			polltest.Until(t, "the command is counted", func() bool {
+				return slices.Equal(s.GetCommand(1).CheckedIn, []string{"client"})
+			})
+
+			if w := warnings(); len(w) != 1 || !strings.Contains(w[0], tc.wantLog) {
+				t.Errorf("log = %q, want one line with %q", w, tc.wantLog)
+			}
+		})
+	}
+}
+
+func TestRecvFileWithoutResponseDir(t *testing.T) {
+	s := &Server{path: t.TempDir()}
+	writeStaged(t, s.path, RESPONSE_PATH, "data")
+
+	err := s.recvFile("client", &File{ID: 1, Name: "f", Data: []byte("x"), EOF: true}, map[string]string{})
+	if !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("recvFile error = %v, want %v", err, syscall.ENOTDIR)
 	}
 }
 

@@ -37,12 +37,6 @@ import (
 
 type errSlice []error
 
-// loggingMutex logs whenever it is locked or unlocked with the file and line
-// number of the caller. Can be swapped for sync.Mutex to track down deadlocks.
-type loggingMutex struct {
-	sync.Mutex // embed
-}
-
 // makeErrSlice turns a slice of errors into an errSlice which implements the
 // Error interface. This checks to make sure that there is at least one non-nil
 // error in the slice and returns nil otherwise.
@@ -75,22 +69,6 @@ func (errs errSlice) String() string {
 		}
 	}
 	return strings.Join(vals, "\n")
-}
-
-func (m *loggingMutex) Lock() {
-	_, file, line, _ := runtime.Caller(1)
-
-	log.Info("locking: %v:%v", file, line)
-	m.Mutex.Lock()
-	log.Info("locked: %v:%v", file, line)
-}
-
-func (m *loggingMutex) Unlock() {
-	_, file, line, _ := runtime.Caller(1)
-
-	log.Info("unlocking: %v:%v", file, line)
-	m.Mutex.Unlock()
-	log.Info("unlocked: %v:%v", file, line)
 }
 
 // unreachable returns an error when we reach a condition that should be
@@ -139,16 +117,6 @@ func randomMac() (string, error) {
 	return "", fmt.Errorf("no usable MAC generated in %v attempts", randomMACAttempts)
 }
 
-// Return true if any string in a string slice contains str
-func sliceContainsString(slice []string, str string) bool {
-	for _, s := range slice {
-		if strings.Contains(s, str) {
-			return true
-		}
-	}
-	return false
-}
-
 // Return a slice of strings, split on whitespace, not unlike strings.Fields(),
 // except that quoted fields are grouped.
 //
@@ -184,6 +152,35 @@ func fieldsQuoteEscape(c string, input string) []string {
 	}
 	log.Debug("generated: %#v", ret)
 	return ret
+}
+
+// splitArgs splits a line of arguments that quoteArg wrote. It takes the quotes
+// off an argument only when quoteArg writes them, because an older version wrote
+// arguments such as "a" and it's as they are.
+func splitArgs(line string) []string {
+	var res []string
+
+	for line = strings.TrimSpace(line); line != ""; line = strings.TrimSpace(line) {
+		n := strings.IndexFunc(line, unicode.IsSpace)
+		if n < 0 {
+			n = len(line)
+		}
+		arg := line[:n]
+
+		if line[0] == '"' {
+			q, _ := strconv.QuotedPrefix(line)
+			v, err := strconv.Unquote(q)
+			rest := line[len(q):]
+			if err == nil && quoteArg(v) != v && (rest == "" || strings.IndexFunc(rest, unicode.IsSpace) == 0) {
+				arg, n = v, len(q)
+			}
+		}
+
+		res = append(res, arg)
+		line = line[n:]
+	}
+
+	return res
 }
 
 func trimQuote(c string, input string) string {
@@ -276,11 +273,12 @@ func ppmToPng(src []byte, max int) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// hasCommand tests whether cmd or any of it's subcommand has the given prefix.
+// hasCommand tests whether the pattern of cmd or of any of its subcommands has
+// the given prefix. The typed text can be a short form, such as "rea f.mm".
 // This is used to ensure that certain commands don't get nested such as `read`
 // and `mesh send`.
 func hasCommand(cmd *minicli.Command, prefix string) bool {
-	return strings.HasPrefix(cmd.Original, prefix) ||
+	return strings.HasPrefix(cmd.Pattern(), prefix) ||
 		(cmd.Subcommand != nil && hasCommand(cmd.Subcommand, prefix))
 }
 
@@ -305,14 +303,52 @@ func hasWildcard(v map[string]bool) bool {
 	return v[Wildcard]
 }
 
-// mustWrite writes data to the provided file. If there is an error, calls
-// log.Fatal to kill minimega.
-func mustWrite(fpath, data string) {
+// saveFile writes data to the provided file. If there is an error, it logs the
+// error, and a file that exists stays as it was.
+func saveFile(fpath, data string) {
 	log.Debug("writing to %v", fpath)
 
-	if err := os.WriteFile(fpath, []byte(data), 0664); err != nil {
-		log.Fatal("write %v failed: %v", fpath, err)
+	if err := replaceFile(fpath, data); err != nil {
+		log.Error("write %v failed: %v", fpath, err)
 	}
+}
+
+// replaceFile writes data to a new file in the same folder and renames it to
+// fpath. The new file gets the mode of the old one.
+func replaceFile(fpath, data string) error {
+	// see wget for the reason to not use os.CreateTemp
+	tmp := filepath.Join(filepath.Dir(fpath), fmt.Sprintf(".%v-%x", filepath.Base(fpath), rand.Uint64()))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0664)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp) // no-op after a successful rename
+
+	if fi, err2 := os.Stat(fpath); err2 == nil {
+		err = f.Chmod(fi.Mode().Perm())
+	}
+	if err == nil {
+		_, err = f.WriteString(data)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+
+	return os.Rename(tmp, fpath)
+}
+
+// stateMu lets one write of the files vlans, taps, and bridges run at a time.
+// Take only the locks that the texts of these files need while you hold it.
+var stateMu sync.Mutex
+
+// writeState writes the text of info to the state file name in the base
+// directory. It calls info with stateMu held, so the last write has the newest
+// state.
+func writeState(name string, info func() string) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+
+	saveFile(filepath.Join(*f_base, name), info())
 }
 
 // marshal returns the JSON-marshaled version of `v`. If we are unable to
@@ -332,6 +368,10 @@ func marshal(v interface{}) string {
 }
 
 func checkPath(v string) string {
+	if v == "" {
+		return ""
+	}
+
 	// Ensure that relative paths are always relative to /files/
 	if !filepath.IsAbs(v) {
 		v = filepath.Join(*f_iomBase, v)
@@ -344,14 +384,23 @@ func checkPath(v string) string {
 	return v
 }
 
+// errEmptyVLAN is the error for an interface with no VLAN.
+var errEmptyVLAN = errors.New("VLAN must be non-empty string")
+
+// parseVLAN turns a string into a VLAN. Unlike lookupVLAN, it returns
+// vlans.ErrUnallocated for an alias that does not exist.
+func parseVLAN(namespace, alias string) (int, error) {
+	if alias == "" {
+		return 0, errEmptyVLAN
+	}
+
+	return vlans.ParseVLAN(namespace, alias)
+}
+
 // lookupVLAN uses the vlans and active namespace to turn a string into a VLAN.
 // If the VLAN didn't already exist, broadcasts the update to the cluster.
 func lookupVLAN(namespace, alias string) (int, error) {
-	if alias == "" {
-		return 0, errors.New("VLAN must be non-empty string")
-	}
-
-	vlan, err := vlans.ParseVLAN(namespace, alias)
+	vlan, err := parseVLAN(namespace, alias)
 	if err != vlans.ErrUnallocated {
 		// nil or other error
 		return vlan, err
@@ -364,7 +413,7 @@ func lookupVLAN(namespace, alias string) (int, error) {
 
 	if created {
 		// update file so that we have a copy of the vlans if minimega crashes
-		mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+		writeState("vlans", vlanInfo)
 
 		broadcastVLANAlias(namespace, alias, vlan)
 	}
@@ -375,7 +424,7 @@ func lookupVLAN(namespace, alias string) (int, error) {
 // broadcastVLANAlias sends an alias update to all mesh nodes. The source
 // marker prevents recipients from broadcasting the update again.
 func broadcastVLANAlias(namespace, alias string, vlan int) {
-	cmd := minicli.MustCompilef("namespace %v vlans add %q %v", namespace, alias, vlan)
+	cmd := minicli.MustCompilef("namespace %v vlans add %v %v", namespace, quoteArg(alias), vlan)
 	cmd.SetRecord(false)
 	cmd.SetSource(namespace)
 
@@ -401,9 +450,12 @@ func broadcastVLANAlias(namespace, alias string, vlan int) {
 func recoverVLANs() error {
 	f, err := os.Open(filepath.Join(*f_base, "vlans"))
 	if err == nil {
+		defer f.Close()
+
 		var (
 			scanner = bufio.NewScanner(f)
 			skip    = true
+			lost    []int // the VLANs of the skipped rows
 		)
 
 		for scanner.Scan() {
@@ -413,25 +465,26 @@ func recoverVLANs() error {
 				continue
 			}
 
-			fields := strings.Fields(scanner.Text())
+			if err := recoverVLAN(scanner.Text()); err != nil {
+				log.Error("skipping row %q of the vlans file: %v", scanner.Text(), err)
 
-			if len(fields) != 2 {
-				return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(fields))
-			}
-
-			alias := fields[0]
-			vlan, err := strconv.Atoi(fields[1])
-			if err != nil {
-				return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", fields[1], alias, err)
-			}
-
-			if err := vlans.AddAlias("", alias, vlan); err != nil {
-				return fmt.Errorf("unable to add VLAN alias %s (ID %d): %w", alias, vlan, err)
+				if f := strings.Fields(scanner.Text()); len(f) > 0 {
+					if vlan, err := strconv.Atoi(f[len(f)-1]); err == nil {
+						lost = append(lost, vlan)
+					}
+				}
 			}
 		}
 
 		if err := scanner.Err(); err != nil {
 			return fmt.Errorf("unable to process vlans file: %w", err)
+		}
+
+		// a VM can still use such a VLAN; a later row can have an alias for it
+		for _, vlan := range lost {
+			if _, err := vlans.GetAlias(vlan); err == vlans.ErrUnallocated && vlans.Blacklist(vlan) == nil {
+				log.Warn("blacklisting VLAN %v of a skipped row of the vlans file", vlan)
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("unable to open vlans file: %w", err)
@@ -440,9 +493,48 @@ func recoverVLANs() error {
 	return nil
 }
 
+// recoverVLAN adds the alias of one row of the vlans file.
+func recoverVLAN(row string) error {
+	// an alias can have spaces, so the ID is the text after the last one
+	row = strings.Trim(row, " \t")
+
+	i := strings.LastIndexAny(row, " \t")
+	if i < 0 {
+		return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(strings.Fields(row)))
+	}
+
+	alias, id := strings.TrimRight(row[:i], " \t"), row[i+1:]
+	if strings.HasPrefix(alias, `"`) {
+		// an older version wrote an alias as it is, and that starts with its namespace
+		if args := splitArgs(alias); len(args) == 1 {
+			alias = args[0]
+		}
+	}
+
+	vlan, err := strconv.Atoi(id)
+	if err != nil {
+		return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", id, alias, err)
+	}
+
+	if err := vlans.AddAlias("", alias, vlan); err != nil {
+		return fmt.Errorf("unable to add VLAN alias %s (ID %d): %w", alias, vlan, err)
+	}
+
+	return nil
+}
+
 // printVLAN uses the vlans and active namespace to print a vlan.
 func printVLAN(namespace string, vlan int) string {
 	return vlans.PrintVLAN(namespace, vlan)
+}
+
+// cellEscaper escapes the characters that tabwriter reads as the end of a cell
+// and that quoteArg keeps.
+var cellEscaper = strings.NewReplacer("\v", `\v`, "\f", `\f`)
+
+// quoteCell quotes an argument for a row of the vlans file. splitArgs reads it.
+func quoteCell(s string) string {
+	return cellEscaper.Replace(quoteArg(s))
 }
 
 // vlanInfo returns formatted information about all the vlans.
@@ -457,7 +549,7 @@ func vlanInfo() string {
 	w.Init(&o, 5, 0, 1, ' ', 0)
 	fmt.Fprintf(w, "Alias\tVLAN\n")
 	for _, i := range info {
-		fmt.Fprintf(w, "%v\t%v\n", i[0], i[1])
+		fmt.Fprintf(w, "%v\t%v\n", quoteCell(i[0]), i[1])
 	}
 
 	w.Flush()
@@ -551,11 +643,6 @@ func mesh(vals []string, pairwise bool) map[string][]string {
 	for i, v := range vals {
 		for j := uint(0); j < n; j++ {
 			i2 := (i + 1<<j) % len(vals)
-			// make sure we don't connect to self
-			if i == i2 {
-				i2 = (i2 + 1) % len(vals)
-			}
-
 			res[v] = append(res[v], vals[i2])
 		}
 	}

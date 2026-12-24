@@ -66,6 +66,10 @@ The command to create the mirror is then:
 minimega$ tap mirror mega_tap0 mega_tap2
 ```
 
+`vm net connect`, `vm net disconnect`, and `vm net bond` of the source or the
+destination interface delete the mirror. Create the mirror again after
+`vm net connect`. An interface in a bond cannot have a mirror.
+
 <a id="TOC_4."></a>
 
 ## Using the mirror

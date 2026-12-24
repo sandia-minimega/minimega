@@ -10,9 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +44,10 @@ type Router struct {
 	bgpRoutes    map[string]*bgp
 	routerID     string
 	fw           *fw
+
+	// ipsCommand is the ID of the cc command that applies the last commit, or
+	// 0 when that commit has no IPs
+	ipsCommand int
 }
 
 type ospf struct {
@@ -121,6 +129,7 @@ func NewRouter(i int) *Router {
 		IPs:          make([][]string, i),
 		Loopbacks:    make(map[int]string),
 		logLevel:     "error",
+		updateIPs:    true, // the guest can have addresses from before "clear router"
 		dhcp:         make(map[string]*dhcp),
 		dns:          make(map[string][]string),
 		rad:          make(map[string]bool),
@@ -144,11 +153,11 @@ func NewRouter(i int) *Router {
 func (ns *Namespace) FindOrCreateRouter(vm VM) *Router {
 	log.Debug("FindOrCreateRouter: %v", vm)
 
-	id := vm.GetID()
-	if r, ok := ns.routers[id]; ok {
+	if r := ns.FindRouter(vm); r != nil {
 		return r
 	}
 
+	id := vm.GetID()
 	r := NewRouter(len(vm.GetNetworks()))
 	r.vm = vm
 
@@ -159,10 +168,20 @@ func (ns *Namespace) FindOrCreateRouter(vm VM) *Router {
 	return r
 }
 
-// FindRouter returns an existing router if it exists, otherwise nil
+// FindRouter returns an existing router if it exists, otherwise nil. It adds an
+// empty entry for each interface that the VM got after the last router command.
 func (ns *Namespace) FindRouter(vm VM) *Router {
-	id := vm.GetID()
-	return ns.routers[id]
+	r := ns.routers[vm.GetID()]
+	if r == nil {
+		return nil
+	}
+
+	if n := len(vm.GetNetworks()) - len(r.IPs); n > 0 {
+		r.IPs = append(r.IPs, make([][]string, n)...)
+		r.fw.rules = append(r.fw.rules, make([][]*fwRule, n)...)
+	}
+
+	return r
 }
 
 // ToString for Router Object
@@ -268,7 +287,8 @@ func (r *Router) String() string {
 		sort.Strings(names)
 		for _, name := range names {
 			fmt.Fprintf(&o, "%v\n", name)
-			for network, nh := range r.namedRoutes[name] {
+			for _, network := range slices.Sorted(maps.Keys(r.namedRoutes[name])) {
+				nh := r.namedRoutes[name][network]
 				if nh != "" {
 					nh = "\t" + nh
 				}
@@ -318,7 +338,8 @@ func (r *Router) String() string {
 		if len(r.fw.chains) > 0 {
 			fmt.Fprintf(&o, "Firewall Chains:\n")
 
-			for name, chain := range r.fw.chains {
+			for _, name := range slices.Sorted(maps.Keys(r.fw.chains)) {
+				chain := r.fw.chains[name]
 				for _, rule := range chain.rules {
 					fmt.Fprintf(&o, "  %s\n", rule.ToString(name))
 				}
@@ -340,7 +361,10 @@ func (r *Router) String() string {
 }
 
 // Write config performs the write operation to the Router configfile
-func (r *Router) writeConfig(w io.Writer) error {
+func (r *Router) writeConfig(out io.Writer) error {
+	// w keeps the first write error for Flush
+	w := bufio.NewWriter(out)
+
 	// log level
 	fmt.Fprintf(w, "log level %v\n", r.logLevel)
 
@@ -405,6 +429,9 @@ func (r *Router) writeConfig(w io.Writer) error {
 	// bird
 	fmt.Fprintf(w, "bird flush\n")
 	for network, nh := range r.staticRoutes {
+		if nh == "0" {
+			nh = "null"
+		}
 		fmt.Fprintf(w, "bird static %v %v %v\n", network, nh, "null")
 	}
 	for name, network := range r.namedRoutes {
@@ -421,7 +448,7 @@ func (r *Router) writeConfig(w io.Writer) error {
 			fmt.Fprintf(w, "bird ospf %v %v\n", o.area, iface)
 			// set all the options
 			for k, v := range options {
-				fmt.Fprintf(w, "bird ospf %v %v %q %q\n", o.area, iface, k, v)
+				fmt.Fprintf(w, "bird ospf %v %v %v %v\n", o.area, iface, forceQuoteArg(k), forceQuoteArg(v))
 			}
 		}
 		for filter := range o.prefixes {
@@ -439,7 +466,10 @@ func (r *Router) writeConfig(w io.Writer) error {
 		}
 	}
 
-	fmt.Fprintf(w, "bird routerid %v\n", r.setRouterID())
+	// bird6 refuses the ID 0.0.0.0. With no ID, the guest uses its own.
+	if id := r.setRouterID(); id != "0.0.0.0" {
+		fmt.Fprintf(w, "bird routerid %v\n", id)
+	}
 	fmt.Fprintf(w, "bird commit\n")
 
 	// ***** firewall stuff ***** //
@@ -499,12 +529,75 @@ func (r *Router) writeConfig(w io.Writer) error {
 		}
 	}
 
+	return w.Flush()
+}
+
+// ipsPending reports if the last commit had IPs and nothing shows that the
+// guest ran it. The user can delete its commands, which have the prefix.
+func (r *Router) ipsPending(cc *ron.Server, prefix string) bool {
+	if r.ipsCommand == 0 {
+		return false
+	}
+
+	c := cc.GetCommand(r.ipsCommand)
+
+	return c == nil || c.Prefix != prefix || !slices.Contains(c.CheckedIn, r.vm.GetUUID())
+}
+
+// writeConfigFile writes the configuration to the file name. After an error, the
+// old file stays, because the commands of the last commit can still send it. The
+// name of the temporary file is always the same, so the caller must hold routersMu.
+func (r *Router) writeConfigFile(name string) (err error) {
+	tmp := filepath.Join(filepath.Dir(name), ".tmp-"+filepath.Base(name))
+
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+
+	if err := r.writeConfig(f); err != nil {
+		return err
+	}
+
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	return os.Rename(tmp, name)
+}
+
+// checkBGP returns an error for a BGP process with no local or no neighbor
+// address. BIRD refuses its whole config when a process has only one side.
+func (r *Router) checkBGP() error {
+	for _, name := range slices.Sorted(maps.Keys(r.bgpRoutes)) {
+		b := r.bgpRoutes[name]
+		if b.localIP == "" {
+			return fmt.Errorf("bgp process %v has no local address", name)
+		}
+		if b.neighborIP == "" {
+			return fmt.Errorf("bgp process %v has no neighbor address", name)
+		}
+	}
+
 	return nil
 }
 
 // Commit completes the changes to the Minirouter configuration file
 func (r *Router) Commit(ns *Namespace) error {
 	log.Debugln("Commit")
+
+	if err := r.checkBGP(); err != nil {
+		return err
+	}
 
 	filename := fmt.Sprintf("minirouter-%v", r.vm.GetName())
 
@@ -520,22 +613,18 @@ func (r *Router) Commit(ns *Namespace) error {
 		return err
 	}
 
-	f, err := os.Create(filepath.Join(path, filename))
-	if err != nil {
-		return err
+	prefix := fmt.Sprintf("minirouter-%v", r.vm.GetName())
+
+	// this commit replaces the last one, so it must have the IPs too
+	if r.ipsPending(ns.ccServer, prefix) {
+		r.updateIPs = true
 	}
 
-	defer f.Close()
-
-	if err := r.writeConfig(f); err != nil {
+	if err := r.writeConfigFile(filepath.Join(path, filename)); err != nil {
 		return err
 	}
-
-	f.Sync()
-	r.updateIPs = false // IPs are no longer stale
 
 	// remove any previous commands
-	prefix := fmt.Sprintf("minirouter-%v", r.vm.GetName())
 	if err := ns.ccServer.DeleteCommands(prefix); err != nil {
 		if !strings.HasPrefix(err.Error(), "no such prefix") {
 			return err
@@ -566,7 +655,13 @@ func (r *Router) Commit(ns *Namespace) error {
 		Prefix:  prefix,
 		Filter:  filter,
 	}
-	ns.ccServer.NewCommand(cmd)
+	id := ns.ccServer.NewCommand(cmd)
+
+	r.ipsCommand = 0
+	if r.updateIPs {
+		r.ipsCommand = id
+	}
+	r.updateIPs = false // IPs are no longer stale
 
 	return nil
 }
@@ -616,24 +711,19 @@ func (r *Router) InterfaceAdd(n int, i string, loopback bool) error {
 func (r *Router) InterfaceDel(n string, i string, lo bool) error {
 	log.Debug("RouterInterfaceDel: %v, %v", n, i)
 
-	var network int
-	var err error
-
 	if n == "" {
-		network = -1 // delete all interfaces on all networks
-	} else {
-		network, err = strconv.Atoi(n)
-		if err != nil {
-			return err
-		}
-	}
-
-	if network == -1 {
+		// delete all interfaces on all networks
 		r.IPs = make([][]string, len(r.IPs))
 		r.Loopbacks = make(map[int]string)
 		r.updateIPs = true
 		return nil
 	}
+
+	network, err := strconv.Atoi(n)
+	if err != nil {
+		return err
+	}
+
 	// check if request is to delete all loopbacks or just specific loopback
 	if lo {
 		if i == "all" {
@@ -641,12 +731,15 @@ func (r *Router) InterfaceDel(n string, i string, lo bool) error {
 			r.updateIPs = true
 			return nil
 		}
+		if ip, ok := r.Loopbacks[network]; !ok || ip != i {
+			return fmt.Errorf("no such network: %v", i)
+		}
 		delete(r.Loopbacks, network)
 		r.updateIPs = true
 		return nil
 	}
 
-	if network < -1 || network >= len(r.IPs) {
+	if network < 0 || network >= len(r.IPs) {
 		return fmt.Errorf("no such network index: %v", network)
 	}
 
@@ -740,6 +833,22 @@ func (r *Router) setRouterID() string {
 
 // Sets DHCP Range
 func (r *Router) DHCPAddRange(addr, low, high string) error {
+	// more dnsmasq fields can come before low and after high, with a comma
+	first := low[strings.LastIndex(low, ",")+1:]
+	last, _, _ := strings.Cut(high, ",")
+	l, err := netip.ParseAddr(first)
+	if err != nil || l.Zone() != "" {
+		return fmt.Errorf("invalid DHCP range: %v is not an address", first)
+	}
+	h, err := netip.ParseAddr(last)
+	if err == nil && h.Zone() == "" {
+		if l.Is4() != h.Is4() {
+			return fmt.Errorf("DHCP range %v to %v must be all IPv4 or all IPv6", low, high)
+		}
+	} else if !isDHCPRangeMode(last, l) {
+		return fmt.Errorf("invalid DHCP range: %v is not an address or a mode of dnsmasq", last)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.low = low
@@ -750,6 +859,10 @@ func (r *Router) DHCPAddRange(addr, low, high string) error {
 
 // Turns on DHCP Function to the router
 func (r *Router) DHCPAddRouter(addr, rtr string) error {
+	if !isIPv4List(rtr) {
+		return fmt.Errorf("invalid router address: %v: the DHCP option needs an IPv4 address", rtr)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.router = rtr
@@ -759,6 +872,10 @@ func (r *Router) DHCPAddRouter(addr, rtr string) error {
 
 // Adds DNS server information to the router for DHCP
 func (r *Router) DHCPAddDNS(addr, dns string) error {
+	if !isIPv4List(dns) {
+		return fmt.Errorf("invalid DNS server address: %v: the DHCP option needs an IPv4 address", dns)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.dns = dns
@@ -852,6 +969,43 @@ func (r *Router) DHCPAddStatic(addr, mac, ip string) error {
 	return nil
 }
 
+// isIPv4 reports if s is an IPv4 address in dotted form
+func isIPv4(s string) bool {
+	ip, err := netip.ParseAddr(s)
+	return err == nil && ip.Is4()
+}
+
+// dhcpRangeModes6 has the modes, the prefix length, and the lease time that
+// dnsmasq accepts after the first address of an IPv6 range.
+var dhcpRangeModes6 = regexp.MustCompile(`^(static|ra-only|ra-names|ra-stateless|ra-advrouter|slaac|off-link|deprecated|infinite|[0-9]+[smhdw]?)$`)
+
+// isDHCPRangeMode reports if s can follow the address first of a DHCP range in
+// place of the last address.
+func isDHCPRangeMode(s string, first netip.Addr) bool {
+	if first.Is4() {
+		return s == "static" || s == "proxy"
+	}
+	if strings.HasPrefix(s, "constructor:") {
+		// the prefix comes from the interface
+		return strings.HasPrefix(first.String(), "::")
+	}
+
+	return dhcpRangeModes6.MatchString(s)
+}
+
+// isIPv4List reports if dnsmasq accepts s as the addresses of a DHCPv4 option:
+// IPv4 addresses with a comma between them. It ignores a prefix length.
+func isIPv4List(s string) bool {
+	for _, v := range strings.Split(s, ",") {
+		ip, bits, _ := strings.Cut(v, "/")
+		if !isIPv4(ip) || strings.Trim(bits, "0123456789") != "" {
+			return false
+		}
+	}
+
+	return true
+}
+
 // mappedIPv4 reports if s writes the IPv4 address ip in IPv6 form, such as
 // ::ffff:10.0.0.1. dnsmasq does not accept this form for an IPv4 address.
 func mappedIPv4(s string, ip net.IP) bool {
@@ -923,8 +1077,58 @@ func (r *Router) DNSDel(ip string) error {
 	return nil
 }
 
-func (r *Router) Upstream(ip string) {
-	r.upstream = ip
+// hostNameRegexp matches a string that has only the characters of a host name
+var hostNameRegexp = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// isServerName reports if s can be a host name. When s has only digits and dots,
+// it must be an IPv4 address in a form that dnsmasq resolves, such as 10.1.
+func isServerName(s string) bool {
+	if strings.Trim(s, "0123456789.") != "" {
+		return hostNameRegexp.MatchString(s)
+	}
+
+	parts := strings.Split(s, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	for i, p := range parts {
+		bits := 8
+		if i == len(parts)-1 {
+			bits = 8 * (4 - i) // the last part has all the bytes that are left
+		}
+		// a part that starts with 0 is octal
+		if _, err := strconv.ParseUint(p, 0, bits); err != nil {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Upstream sets the upstream DNS server: an IP address or a host name,
+// /domain/server for the names of a domain, or /domain/ for no server. dnsmasq
+// resolves a host name at its start, and refuses its whole config if that fails.
+func (r *Router) Upstream(server string) error {
+	addr := server
+	if strings.HasPrefix(server, "/") {
+		i := strings.LastIndex(server, "/")
+		if i == 0 {
+			// dnsmasq reads /x as the server x, not as a domain
+			return fmt.Errorf("invalid upstream server: %v", server)
+		}
+		addr = server[i+1:]
+	}
+
+	if addr != "" {
+		host, _, _ := strings.Cut(addr, "@") // the interface to use
+		if _, err := netip.ParseAddr(host); err != nil && !isServerName(host) {
+			return fmt.Errorf("invalid upstream server: %v", server)
+		}
+	}
+
+	r.upstream = server
+
+	return nil
 }
 
 func (r *Router) UpstreamDel() error {
@@ -1001,8 +1205,16 @@ func (r *Router) GatewayDel() error {
 	return nil
 }
 
-func (r *Router) RADAdd(subnet string) {
+func (r *Router) RADAdd(subnet string) error {
+	// more dnsmasq fields can follow a comma
+	addr, _, _ := strings.Cut(subnet, ",")
+	if net.ParseIP(addr) == nil || isIPv4(addr) {
+		return fmt.Errorf("invalid subnet: %v: router advertisements need an IPv6 subnet with no prefix length", subnet)
+	}
+
 	r.rad[subnet] = true
+
+	return nil
 }
 
 func (r *Router) RADDel(subnet string) error {
@@ -1020,7 +1232,12 @@ func (r *Router) RADDel(subnet string) error {
 
 // Adds a static routes for the router
 // These can be standard routes or named routes that can referenced by Bird
-func (r *Router) RouteStaticAdd(network, nh, name string) {
+func (r *Router) RouteStaticAdd(network, nh, name string) error {
+	// the guest puts a reject route only in the config of the IPv4 bird
+	if (nh == "0" || nh == "null") && strings.Contains(network, ":") {
+		return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
+	}
+
 	if name != "" {
 		if r.namedRoutes[name] == nil {
 			r.namedRoutes[name] = make(map[string]string)
@@ -1032,6 +1249,8 @@ func (r *Router) RouteStaticAdd(network, nh, name string) {
 	} else {
 		r.staticRoutes[network] = nh
 	}
+
+	return nil
 }
 
 // Removes static route(s) for the router
@@ -1119,7 +1338,17 @@ func (o *ospf) String() string {
 }
 
 // Adds interface,network and/or filter information for OSPF
-func (r *Router) RouteOSPFAdd(area, iface, filter string) {
+func (r *Router) RouteOSPFAdd(area, iface, filter string) error {
+	if iface != "" && iface != "lo" {
+		n, err := strconv.Atoi(iface)
+		if err != nil {
+			return fmt.Errorf("invalid network: %v : %v", iface, err)
+		}
+		if n < 0 || n >= len(r.IPs) {
+			return fmt.Errorf("no such network index: %v", n)
+		}
+	}
+
 	o := r.ospfFindOrCreate(area)
 	if _, ok := o.interfaces[iface]; iface != "" && !ok {
 		o.interfaces[iface] = make(map[string]string)
@@ -1131,6 +1360,8 @@ func (r *Router) RouteOSPFAdd(area, iface, filter string) {
 			o.prefixes[filter] = true
 		}
 	}
+
+	return nil
 }
 
 func (r *Router) RouteOSPFOption(area, iface, option, value string) {

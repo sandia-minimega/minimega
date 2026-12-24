@@ -25,7 +25,9 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/nscapture"
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/gopacket/gopacket/pcapgo"
 )
@@ -66,6 +68,10 @@ func TestParseNSCaptureOptions(t *testing.T) {
 		{"maxsize=1T"},
 		{"colour=blue"},
 		{"vlans=0"},
+		{"novalue"},
+		{"=blue"},
+		{"snaplen=99", "snaplen=99"},
+		{"format=pcapng", "attribute=vm"},
 	} {
 		if _, err := parseNSCaptureOptions(ns, opts, false); err == nil {
 			t.Errorf("options %q did not fail", opts)
@@ -195,23 +201,6 @@ func TestPortTableVMIface(t *testing.T) {
 	}
 }
 
-func TestNSCapturePatterns(t *testing.T) {
-	for in, want := range map[string]string{
-		"capture pcap namespace":                     "",
-		"capture pcap namespace exp/files/a.pcap":    "exp/files/a.pcap",
-		"capture pcap delete namespace all":          "",
-		`capture pcap namespace a.pcap filter="tcp"`: "a.pcap",
-	} {
-		c, err := minicli.Compile(in)
-		if err != nil || c == nil {
-			t.Fatalf("Compile(%q): %v", in, err)
-		}
-		if c.StringArgs["filename"] != want {
-			t.Errorf("%q: filename %q", in, c.StringArgs["filename"])
-		}
-	}
-}
-
 // TestNSCaptureInProcess runs a capture with this node as head and member:
 // member streams send through the local sender, the head merges and stops.
 func TestNSCaptureInProcess(t *testing.T) {
@@ -270,13 +259,13 @@ func TestNSCaptureInProcess(t *testing.T) {
 		s.stream.Flush()
 	}
 
-	waitForCond(t, "packets", func() bool {
+	waitFor(t, "packets", func() bool {
 		hc.mu.Lock()
 		defer hc.mu.Unlock()
 		return hc.sum.Packets == 100
 	})
 
-	rows := nsCaptureStopHead(ns, "1", 10*time.Second)
+	rows, _ := nsCaptureStopHead(ns, "1", 10*time.Second)
 	if len(rows) != 3 || rows[0][3] != "stopped" || rows[0][5] != "100" {
 		t.Fatalf("final rows %q", rows)
 	}
@@ -293,6 +282,11 @@ func TestNSCaptureInProcess(t *testing.T) {
 	case <-m.done:
 	case <-time.After(5 * time.Second):
 		t.Error("member did not stop on OpStop")
+	}
+	for br, s := range m.streams {
+		if err := s.stream.Close(); err != nil {
+			t.Errorf("stream of %v after a normal stop: %v", br, err)
+		}
 	}
 
 	data, err := os.ReadFile(path)
@@ -328,17 +322,6 @@ func TestNSCaptureInProcess(t *testing.T) {
 	if len(nsHeads.list(ns)) != 0 {
 		t.Error("capture still listed after delete")
 	}
-}
-
-func waitForCond(t *testing.T, what string, fn func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
-		if fn() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %v", what)
 }
 
 // newTestHead starts a head capture of ns on hosts that answer nothing. Call
@@ -450,7 +433,7 @@ func TestNSCaptureStopHeadParallel(t *testing.T) {
 	}
 
 	start := time.Now()
-	rows := nsCaptureStopHead(ns, Wildcard, 300*time.Millisecond)
+	rows, _ := nsCaptureStopHead(ns, Wildcard, 300*time.Millisecond)
 	if d := time.Since(start); d > 600*time.Millisecond {
 		t.Errorf("stop of 3 captures took %v, want about 300ms", d)
 	}
@@ -551,6 +534,7 @@ func TestNSCaptureMemberFinalRetry(t *testing.T) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	stopTestMember(t, m)
 	m.requestStop("")
 
 	select {
@@ -559,7 +543,7 @@ func TestNSCaptureMemberFinalRetry(t *testing.T) {
 		t.Fatal("member did not stop")
 	}
 
-	waitForCond(t, "the final batch", func() bool {
+	waitFor(t, "the final batch", func() bool {
 		sender.mu.Lock()
 		defer sender.mu.Unlock()
 		return len(sender.bodies) > 0
@@ -784,7 +768,7 @@ func TestNSCaptureDelHosts(t *testing.T) {
 	}
 
 	del("ghost")
-	rows := nsCaptureStopHead(ns.Name, "1", 3*time.Second)
+	rows, _ := nsCaptureStopHead(ns.Name, "1", 3*time.Second)
 	if len(rows) == 0 || rows[0][3] != nscapture.StateStopped {
 		t.Errorf("final rows %q, want a stopped capture", rows)
 	}
@@ -829,6 +813,35 @@ func headBatch(hc *headCapture, gen, seq uint64, through time.Time, times ...tim
 	return b
 }
 
+// TestNSCaptureLogsID checks that the warning about malformed batches has the
+// id of the capture.
+func TestNSCaptureLogsID(t *testing.T) {
+	ring := log.NewRing(256)
+	log.AddLogRing(t.Name(), ring, log.WARN)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	setTestHostname()
+	ns := "nscapture-logs-id"
+	hc := newTestHead(t, ns, 4, []string{hostname})
+
+	now := time.Now()
+	b := headBatch(hc, 0, 1, now, now)
+	b.Data = b.Data[:20]
+	hc.inbox <- b
+	endTestHead(hc, hostname)
+	hc.signalStop()
+	select {
+	case <-hc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the capture did not stop")
+	}
+
+	want := "namespace capture 4 of " + ns + ": malformed or skipped batches of " + hostname + "/br_a: 1"
+	if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, want) {
+		t.Errorf("warnings in the log: %q, want %q", got, want)
+	}
+}
+
 // TestNSCaptureReAddHost checks that a host that ns del-hosts removed and ns
 // add-hosts added again gets a new member, whose batches go into the file,
 // while the late batches of the old member do not.
@@ -850,7 +863,7 @@ func TestNSCaptureReAddHost(t *testing.T) {
 
 	now := time.Now()
 	hc.inbox <- headBatch(hc, 0, 1, now, now.Add(-time.Second))
-	waitForCond(t, "the first record", packets(1))
+	waitFor(t, "the first record", packets(1))
 
 	nsCaptureDelHosts(ns, []string{hostname})
 	select {
@@ -859,7 +872,7 @@ func TestNSCaptureReAddHost(t *testing.T) {
 		t.Fatal("the old member did not stop")
 	}
 
-	waitForCond(t, "no streams of the removed host", func() bool {
+	waitFor(t, "no streams of the removed host", func() bool {
 		hc.mu.Lock()
 		defer hc.mu.Unlock()
 		return len(hc.streams) == 0 && hc.state == nscapture.StateRunning
@@ -889,7 +902,7 @@ func TestNSCaptureReAddHost(t *testing.T) {
 	hc.inbox <- headBatch(hc, 0, 2, now, now.Add(-time.Second))
 	hc.inbox <- &nscapture.Batch{Namespace: ns, Head: hostname, ID: hc.id, Token: hc.token, Host: hostname, Final: true}
 	hc.inbox <- headBatch(hc, 1, 1, now, now.Add(-time.Second))
-	waitForCond(t, "the record of the new member", packets(2))
+	waitFor(t, "the record of the new member", packets(2))
 
 	hc.mu.Lock()
 	var streams []string
@@ -901,7 +914,7 @@ func TestNSCaptureReAddHost(t *testing.T) {
 		t.Errorf("streams %q, want %q", streams, want)
 	}
 
-	rows := nsCaptureStopHead(ns, "1", 5*time.Second)
+	rows, _ := nsCaptureStopHead(ns, "1", 5*time.Second)
 	if len(rows) < 2 || rows[0][3] != nscapture.StateStopped || rows[0][5] != "2" || rows[1][3] != nscapture.StateStopped {
 		t.Errorf("final rows %q, want a stopped capture and stream with 2 packets", rows)
 	}
@@ -975,8 +988,22 @@ func TestNSCaptureMemberStopUnreachableHead(t *testing.T) {
 	old := nsCaptureSender
 	nsCaptureSender = sender
 	t.Cleanup(func() { nsCaptureSender = old })
+	var m *memberCapture
+	// let the retry loop of the final batch succeed, so that its goroutine ends
+	t.Cleanup(func() {
+		sender.mu.Lock()
+		sender.fails = 0
+		sender.mu.Unlock()
 
-	m := &memberCapture{
+		polltest.Until(t, "final batch sent", func() bool {
+			sender.mu.Lock()
+			defer sender.mu.Unlock()
+			return len(sender.bodies) > 0
+		})
+		m.wait()
+	})
+
+	m = &memberCapture{
 		key:     memberKey{ns: "nscapture-unreachable", head: "gone", id: 1, token: 5},
 		opts:    nsCaptureOptions{token: 5},
 		streams: map[string]*memberStream{},
@@ -1032,6 +1059,7 @@ func TestNSCaptureShutdownFailedStream(t *testing.T) {
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
 	}
+	stopTestMember(t, m)
 	m.requestStop("")
 	<-m.done
 
@@ -1139,7 +1167,7 @@ func TestNSCaptureStopKeepsTail(t *testing.T) {
 		}
 	}
 
-	rows := nsCaptureStopHead(hc.ns, "1", 10*time.Second)
+	rows, _ := nsCaptureStopHead(hc.ns, "1", 10*time.Second)
 	if len(rows) == 0 || rows[0][3] != nscapture.StateStopped || rows[0][5] != "100" {
 		t.Fatalf("final rows %q, want 100 packets", rows)
 	}

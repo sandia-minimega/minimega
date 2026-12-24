@@ -15,20 +15,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"github.com/vishvananda/netlink"
 )
 
-// requireNetAdmin skips the test unless it runs as root and can create a tap.
-func requireNetAdmin(tb testing.TB) {
+// requireNetAdmin skips the test unless MM_TEST_PRIVILEGED=1, and fails it
+// when a named command is missing or the test cannot create a tap.
+func requireNetAdmin(tb testing.TB, commands ...string) {
 	tb.Helper()
-
-	if os.Geteuid() != 0 {
-		tb.Skip("requires root with CAP_NET_ADMIN")
-	}
+	testenv.RequirePrivileged(tb, commands...)
 
 	const probe = "mmtprobe"
 	if err := addTuntap(probe); err != nil {
-		tb.Skipf("requires CAP_NET_ADMIN and /dev/net/tun: %v", err)
+		tb.Fatalf("requires CAP_NET_ADMIN and /dev/net/tun: %v", err)
 	}
 	if err := destroyTap(probe); err != nil {
 		tb.Fatalf("destroy probe tap: %v", err)
@@ -86,11 +86,8 @@ func ipDetails(t *testing.T, name string) string {
 }
 
 func TestCreateTapMatchesIproute(t *testing.T) {
-	requireNetAdmin(t)
-
-	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("requires the ip command")
-	}
+	// sysfs shows the links of the host namespace, so this test runs there.
+	requireNetAdmin(t, "ip")
 
 	const ours, theirs = "mmtparity0", "mmtparity1"
 	cleanupLinks(t, ours, theirs)
@@ -123,6 +120,7 @@ func TestCreateTapMatchesIproute(t *testing.T) {
 }
 
 func TestCreateTapPersistsAfterProcessExits(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	const name = "mmtpersist"
@@ -154,6 +152,7 @@ func TestHelperCreateTap(t *testing.T) {
 }
 
 func TestCreateUpDestroyTap(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	const name = "mmtlife"
@@ -179,18 +178,6 @@ func TestCreateUpDestroyTap(t *testing.T) {
 		t.Errorf("after upInterface: flags %v promisc %v, want up and promisc", attrs.Flags, attrs.Promisc)
 	}
 
-	if err := downInterface(name); err != nil {
-		t.Fatalf("downInterface: %v", err)
-	}
-
-	link, err = netlink.LinkByName(name)
-	if err != nil {
-		t.Fatalf("LinkByName: %v", err)
-	}
-	if link.Attrs().Flags&net.FlagUp != 0 {
-		t.Errorf("after downInterface: flags %v, want down", link.Attrs().Flags)
-	}
-
 	if err := destroyTap(name); err != nil {
 		t.Fatalf("destroyTap: %v", err)
 	}
@@ -204,6 +191,7 @@ func TestCreateUpDestroyTap(t *testing.T) {
 }
 
 func TestDestroyTapsGroup(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	ours := []string{"mmtgrp0", "mmtgrp1", "mmtgrp2"}
@@ -226,6 +214,8 @@ func TestDestroyTapsGroup(t *testing.T) {
 		t.Fatalf("LinkSetGroup(%v): %v", other, err)
 	}
 
+	lines := recordLog(t, log.WARN)
+
 	// a name that does not exist counts as destroyed
 	gone, err := destroyTaps(append(ours, "mmtmissing"))
 	if err != nil {
@@ -233,6 +223,9 @@ func TestDestroyTapsGroup(t *testing.T) {
 	}
 	if len(gone) != len(ours)+1 {
 		t.Errorf("destroyTaps gone: got %v, want %v and mmtmissing", gone, ours)
+	}
+	if got := lines("one at a time"); len(got) != 0 {
+		t.Errorf("destroyTaps did not delete the taps in one batch: %q", got)
 	}
 
 	for _, name := range ours {
@@ -251,6 +244,7 @@ func TestDestroyTapsGroup(t *testing.T) {
 }
 
 func TestDestroyTapsForeignLinkInGroup(t *testing.T) {
+	testenv.NetNS(t)
 	requireNetAdmin(t)
 
 	ours := []string{"mmtown0", "mmtown1"}
@@ -287,6 +281,24 @@ func TestDestroyTapsForeignLinkInGroup(t *testing.T) {
 	}
 	if !linkExists(t, foreign) {
 		t.Errorf("destroyTaps deleted %v, which it does not own", foreign)
+	}
+}
+
+func TestDestroyTapsRefused(t *testing.T) {
+	testenv.NetNS(t)
+
+	// the kernel does not delete the loopback link, alone or in a group
+	if gone, err := destroyTaps([]string{"lo"}); err == nil || len(gone) != 0 {
+		t.Errorf("destroyTaps(lo) = %v, %v, want an error", gone, err)
+	}
+	if !linkExists(t, "lo") {
+		t.Error("lo is gone")
+	}
+}
+
+func TestUpInterfaceMissing(t *testing.T) {
+	if err := upInterface("mmtmissing", true); !isNoDevice(err) {
+		t.Errorf("upInterface of a missing link = %v, want no such device", err)
 	}
 }
 

@@ -7,6 +7,8 @@ package iomeshage
 import (
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // In -headnode mode the head node's copy is used unless the local file has
@@ -82,5 +84,23 @@ func TestFilesUseNewest(t *testing.T) {
 
 	if _, ok := files.use("glob*", "", false); ok {
 		t.Error("a path nobody reported got a decision")
+	}
+}
+
+// Bug: use could return the list of a directory for a file of the same name on
+// another node.
+func TestFilesUseSkipsGlob(t *testing.T) {
+	glob := &Message{From: "b", Filename: "x", Glob: []string{"x/y"}}
+	file := &Message{From: "c", Filename: "x", Part: 1}
+
+	files := NewFiles("", false)
+	files.add(glob)
+	files.add(file)
+
+	if msg, ok := files.use("x", "", false); !ok || msg != file {
+		t.Errorf("got %v, %v, want the file", msg, ok)
+	}
+	if diff := cmp.Diff([]*Message{file, glob}, files.messages()); diff != "" {
+		t.Errorf("messages (-want +got):\n%v", diff)
 	}
 }

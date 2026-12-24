@@ -91,7 +91,8 @@ func (t Tap) BandwidthStats() (float64, float64) {
 
 	n := float64(len(t.stats) - 1)
 
-	// compute weighted moving average of history
+	// compute weighted moving average of history, the newest interval has the
+	// largest weight
 	for i := range t.stats {
 		if i+1 < len(t.stats) {
 			rx := float64(t.stats[i+1].RxBytes - t.stats[i].RxBytes)
@@ -99,8 +100,8 @@ func (t Tap) BandwidthStats() (float64, float64) {
 			d := float64(t.stats[i+1].t.Sub(t.stats[i].t).Seconds())
 
 			// convert raw byte count to MB/s
-			rxRate += (n - float64(i)) * (rx / float64(1<<20) / d)
-			txRate += (n - float64(i)) * (tx / float64(1<<20) / d)
+			rxRate += float64(i+1) * (rx / float64(1<<20) / d)
+			txRate += float64(i+1) * (tx / float64(1<<20) / d)
 		}
 	}
 

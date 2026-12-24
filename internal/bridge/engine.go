@@ -37,8 +37,10 @@ const (
 	captureBufferSize = 32 << 20
 	flushInterval     = 100 * time.Millisecond
 	statsInterval     = time.Second
-	drainLimit        = 2 * time.Second
 )
+
+// drainLimit is how long a stopped engine reads queued frames. Tests replace it.
+var drainLimit = 2 * time.Second
 
 // Capture directions for CaptureConfig.Direction.
 const (
@@ -463,6 +465,22 @@ func (e *engine) end(state CaptureState, err string) bool {
 	return true
 }
 
+// endFailed marks the engine failed with err, and reports whether it did. It
+// also replaces the state full, because the file is not complete.
+func (e *engine) endFailed(err error) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.state != CaptureRunning && e.state != CaptureFull {
+		return false
+	}
+
+	e.state = CaptureFailed
+	e.err = err.Error()
+
+	return true
+}
+
 // fail marks the engine failed with err and tells it to stop, without a wait.
 func (e *engine) fail(err string) {
 	e.end(CaptureFailed, err)
@@ -472,6 +490,10 @@ func (e *engine) fail(err string) {
 func (e *engine) signal() {
 	e.stopOnce.Do(func() {
 		e.stopAt = time.Now()
+		// a write to a FIFO that nobody reads has no end; a regular file has no deadline
+		if f, ok := e.sink.f.(*os.File); ok {
+			f.SetWriteDeadline(e.stopAt.Add(2 * drainLimit))
+		}
 		close(e.stop)
 	})
 }
@@ -508,7 +530,7 @@ func (e *engine) run() {
 	)
 
 	fail := func(err error) {
-		if e.end(CaptureFailed, err.Error()) {
+		if e.endFailed(err) {
 			selfEnded = true
 		}
 	}

@@ -6,13 +6,48 @@ package bridge
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // CreateTapName will return the next created tap name from the name channel
 func (b *Bridge) CreateTapName() string {
-	return <-b.tapChan
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	return b.nextTapName()
+}
+
+func (b *Bridge) nextTapName() string {
+	return nextTapName(b.tapChan, b.bridges)
+}
+
+// nextTapName returns the next name that no device and no tap record of the
+// bridges has. NewBridges checks a name when it makes it, and a device can take
+// the name after that. The record of a recovered tap can stay when its device
+// goes away. Assumes bridgeLock is held.
+func nextTapName(names chan string, bridges map[string]*Bridge) string {
+	for {
+		name := <-names
+
+		if _, err := os.Lstat(filepath.Join("/sys/class/net", name)); err != nil && !tapRecorded(bridges, name) {
+			return name
+		}
+	}
+}
+
+// tapRecorded returns true when one of the bridges has a record of the tap.
+// Assumes bridgeLock is held.
+func tapRecorded(bridges map[string]*Bridge, tap string) bool {
+	for _, br := range bridges {
+		if _, ok := br.taps[tap]; ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // CreateTap creates a new tap and adds it to the bridge. mac is the MAC
@@ -29,7 +64,7 @@ func (b *Bridge) CreateTap(tap, mac string, vlan int) (string, error) {
 	b.reapTaps()
 
 	if tap == "" {
-		tap = <-b.tapChan
+		tap = b.nextTapName()
 	}
 
 	var created bool
@@ -37,16 +72,44 @@ func (b *Bridge) CreateTap(tap, mac string, vlan int) (string, error) {
 	err := createTap(tap)
 	if err == nil {
 		created = true
+		delete(keptQos, tap)
 		err = upInterface(tap, false)
 	}
 	if err == nil {
 		err = b.addTap(tap, mac, vlan, false)
 	}
 
-	// clean up the tap we created
-	if err != nil && created {
+	if err != nil {
+		// clean up the tap we created
+		if created {
+			if err := destroyTap(tap); err != nil {
+				// Welp, we're boned
+				log.Error("zombie tap -- %v %v", tap, err)
+			}
+		}
+
+		return "", err
+	}
+
+	return tap, nil
+}
+
+// CreateTap creates a new tap that is on no bridge, for an interface that is
+// disconnected. `Bridge.AddTap` can put the tap on a bridge later.
+func (b Bridges) CreateTap() (string, error) {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	tap := nextTapName(b.tapChan, b.bridges)
+
+	log.Info("creating tap on no bridge: %v", tap)
+
+	if err := createTap(tap); err != nil {
+		return "", err
+	}
+
+	if err := upInterface(tap, false); err != nil {
 		if err := destroyTap(tap); err != nil {
-			// Welp, we're boned
 			log.Error("zombie tap -- %v %v", tap, err)
 		}
 
@@ -63,7 +126,7 @@ func (b *Bridge) CreateHostTap(tap string, lan int) (string, error) {
 	defer bridgeLock.Unlock()
 
 	if tap == "" {
-		tap = <-b.tapChan
+		tap = b.nextTapName()
 	}
 
 	if err := b.createHostTap(tap, lan); err != nil {
@@ -111,6 +174,8 @@ func (b *Bridge) RecoverTap(tap, mac string, lan int, host bool) error {
 		VLAN:   lan,
 		MAC:    mac,
 		Host:   host,
+
+		qosUnknown: true,
 	}
 
 	return nil
@@ -138,6 +203,24 @@ func (b *Bridge) addTap(tap, mac string, lan int, host bool) error {
 
 	err := ovsAddPort(b.Name, tap, lan, host)
 	if err == errAlreadyExists {
+		if _, bond := b.bonds[tap]; bond || b.trunks[tap] || b.tunnels[tap] {
+			return fmt.Errorf("%v is a trunk, tunnel, or bond port of bridge %v", tap, b.Name)
+		}
+
+		// an earlier minimega can have made this port: its host taps are internal,
+		// and a reboot leaves the ports of its VM taps with no device
+		if host {
+			typ, err := ovsInterfaceType(tap)
+			if err != nil {
+				return fmt.Errorf("port %v already exists: %w", tap, err)
+			}
+
+			_, err = os.Lstat(filepath.Join("/sys/class/net", tap))
+			if typ != "internal" && (typ != "" || err == nil) {
+				return fmt.Errorf("port %v already exists and is not a host tap", tap)
+			}
+		}
+
 		// Special case -- tap is already on bridge... try to remove it first
 		// and then add it again.
 		log.Info("tap %v is already on bridge, adding again", tap)
@@ -174,16 +257,14 @@ func (b *Bridge) SetTapQinQ(tap string, outer int) error {
 }
 
 // DestroyTap removes a tap from the bridge and marks it as defunct. See
-// `Bridge.ReapTaps` to clean up defunct taps. If the tap is a mirror, it
-// cleans up the mirror too.
+// `Bridge.ReapTaps` to clean up defunct taps. The tap mirrors from and to the
+// tap go away. An error of a mirror from the tap is only in the log.
 func (b *Bridge) DestroyTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	var mirrorErr error
-	if b.mirrors[tap] {
-		mirrorErr = b.destroyMirror(tap)
-	}
+	mirrorErr := b.dropMirror(tap)
+	b.dropTapMirrors(tap)
 
 	// always destroy the tap, even if removing the mirror failed
 	if err := b.destroyTap(tap); err != nil {
@@ -216,6 +297,13 @@ func (b *Bridge) destroyTap(t string) error {
 	if tap.Bond != "" {
 		bond, ok := b.bonds[tap.Bond]
 		if ok {
+			if len(bond) > 1 {
+				// the bond keeps its other taps
+				if err := ovsDelBondTap(tap.Bond, tap.Name); err != nil {
+					log.Error("failed to remove tap %v from bond %v on bridge %v: %v", tap.Name, tap.Bond, b.Name, err)
+				}
+			}
+
 			delete(bond, tap.Name)
 
 			if len(bond) == 0 {
@@ -232,7 +320,8 @@ func (b *Bridge) destroyTap(t string) error {
 }
 
 // RemoveTap removes a tap from the bridge but doesn't remove the underlying
-// device so that it may be added to another bridge. See `Bridge.AddTap`.
+// device so that it may be added to another bridge. See `Bridge.AddTap`. The
+// tap mirrors from and to the tap go away. See `Bridge.RestoreQos` for its QoS.
 func (b *Bridge) RemoveTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -244,6 +333,11 @@ func (b *Bridge) RemoveTap(tap string) error {
 		return fmt.Errorf("unknown tap: %v", tap)
 	}
 
+	if t.Defunct {
+		// keep the tap, so that reapTaps can remove what DestroyTap marked
+		return nil
+	}
+
 	if t.Bond == "" {
 		if err := ovsDelPort(b.Name, tap); err != nil {
 			return err
@@ -251,17 +345,32 @@ func (b *Bridge) RemoveTap(tap string) error {
 	} else {
 		bond, ok := b.bonds[t.Bond]
 		if ok {
+			if len(bond) > 1 {
+				// the bond keeps its other taps
+				if err := ovsDelBondTap(t.Bond, tap); err != nil {
+					return err
+				}
+			}
+
+			vlan := bond[t.Name]
 			delete(bond, t.Name)
 
 			if len(bond) == 0 {
 				if err := b.deleteBond(t.Bond); err != nil {
-					log.Error("failed to delete empty bond port %v on bridge %v: %v", t.Bond, b.Name, err)
+					bond[t.Name] = vlan
+					return err
 				}
 			}
 		}
 	}
 
 	delete(b.taps, tap)
+	b.dropTapMirrors(tap)
+
+	// a tap with no QoS keeps the entry of an earlier RemoveTap
+	if t.qos != nil {
+		keptQos[tap] = t.qos
+	}
 
 	return nil
 }

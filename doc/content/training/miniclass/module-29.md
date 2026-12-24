@@ -213,7 +213,7 @@ foo  | all  | 1       | 0       |     | the cow says foo
 
 In this example, we created a pipeline starting with a named pipe `foo`, then to an external process "sed -u s/foo/moo", and finally back to a named pipe `bar`. The plumber creates the pipeline, and starts any external processes. We can then write to the named pipe `foo` and see the result with the `pipe` API. In this example, all readers on `foo` would see the original message, and all readers on `bar` will see the message as modified by "sed".
 
-Also in this example, the pipeline stays running until one of the pipeline stages is closed. We can shutdown the entire pipeline using the minimega CLI either by clearing the plumber, or by simply closing the first pipe in the pipeline, `foo`:
+Also in this example, the pipeline stays running until its last stage ends. We can shutdown the entire pipeline using the minimega CLI by clearing the plumber. We can also simply close the first pipe in the pipeline, `foo`, and the pipeline ends when the later stages finish their work:
 
 ```
 minimega$ plumb foo "sed s/foo/moo/" bar

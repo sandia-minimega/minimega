@@ -31,7 +31,7 @@ type ProcStats struct {
 }
 
 type VMProcStats struct {
-	Name, Namespace string
+	Name string
 
 	// A and B are two snapshots of ProcStats
 	A, B map[int]*ProcStats

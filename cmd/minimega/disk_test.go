@@ -13,7 +13,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -84,58 +86,45 @@ func TestParseQemuImg(t *testing.T) {
 			}
 		})
 	}
+
+	// a value of the wrong type was a panic
+	for _, key := range []string{"filename", "format", "virtual-size", "actual-size", "backing-filename"} {
+		t.Run("null "+key, func(t *testing.T) {
+			j := qemuImgReply()
+			j[key] = nil
+
+			want := fmt.Sprintf("unexpected value for key '%s'", key)
+			if _, err := parseQemuImg(j); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want it to contain %q", err, want)
+			}
+		})
+	}
 }
 
 func TestParseInjectPairs(t *testing.T) {
 	cases := []struct {
-		name    string
-		in      []string
-		want    map[string]string
-		wantErr bool
+		name string
+		in   []string
 	}{
 		{
-			name: "single pair",
-			in:   []string{"src:dst"},
-			want: map[string]string{"dst": "src"},
+			name: "malformed - too many colons",
+			in:   []string{"src:dst:extra"},
 		},
 		{
-			name: "multiple pairs",
-			in:   []string{"src1:dst1", "src2:dst2"},
-			want: map[string]string{"dst1": "src1", "dst2": "src2"},
+			name: "duplicate destination",
+			in:   []string{"src1:dst", "src2:dst"},
 		},
 		{
-			name:    "malformed - no colon",
-			in:      []string{"srcdst"},
-			wantErr: true,
-		},
-		{
-			name:    "malformed - too many colons",
-			in:      []string{"src:dst:extra"},
-			wantErr: true,
-		},
-		{
-			name:    "duplicate destination",
-			in:      []string{"src1:dst", "src2:dst"},
-			wantErr: true,
+			// the pair with the empty source was dropped
+			name: "duplicate destination, empty first source",
+			in:   []string{":/d", "b:/d"},
 		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := parseInjectPairs(c.in)
-
-			if c.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got nil")
-				}
-				return
-			}
-
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if !reflect.DeepEqual(got, c.want) {
-				t.Errorf("pairs = %v, want %v", got, c.want)
+			if got, err := parseInjectPairs(c.in); err == nil {
+				t.Errorf("pairs = %v, want an error", got)
 			}
 		})
 	}
@@ -145,9 +134,7 @@ func TestParseFiles(t *testing.T) {
 	cases := []struct {
 		name      string
 		files     interface{}
-		delete    bool
 		wantPairs map[string]string
-		wantPaths []string
 		wantErr   bool
 	}{
 		{
@@ -159,30 +146,6 @@ func TestParseFiles(t *testing.T) {
 			name:      "inject string arg (options case)",
 			files:     "src:dst",
 			wantPairs: map[string]string{"dst": "src"},
-		},
-		{
-			name:      "delete single path from list arg",
-			delete:    true,
-			files:     []string{"foo.txt"},
-			wantPaths: []string{"foo.txt"},
-		},
-		{
-			name:      "delete comma-separated paths from list arg",
-			delete:    true,
-			files:     []string{"foo.txt,bar/baz.txt"},
-			wantPaths: []string{"foo.txt", "bar/baz.txt"},
-		},
-		{
-			name:      "delete single path from string arg",
-			delete:    true,
-			files:     "foo.txt",
-			wantPaths: []string{"foo.txt"},
-		},
-		{
-			name:      "delete comma-separated paths from string arg",
-			delete:    true,
-			files:     "foo.txt,bar/baz.txt",
-			wantPaths: []string{"foo.txt", "bar/baz.txt"},
 		},
 		{
 			name:    "malformed inject pair",
@@ -198,7 +161,7 @@ func TestParseFiles(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			pairs, paths, err := parseFiles(c.files, c.delete)
+			pairs, _, err := parseFiles(c.files, false)
 
 			if c.wantErr {
 				if err == nil {
@@ -210,11 +173,8 @@ func TestParseFiles(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if c.wantPairs != nil && !reflect.DeepEqual(pairs, c.wantPairs) {
+			if !reflect.DeepEqual(pairs, c.wantPairs) {
 				t.Errorf("pairs = %v, want %v", pairs, c.wantPairs)
-			}
-			if c.wantPaths != nil && !reflect.DeepEqual(paths, c.wantPaths) {
-				t.Errorf("paths = %v, want %v", paths, c.wantPaths)
 			}
 		})
 	}
@@ -420,6 +380,7 @@ func TestResolveInRoot(t *testing.T) {
 		{name: "dangling final symlink", path: "/var/dangling", want: "/var/dangling"},
 		{name: "trailing slash follows final symlink", path: "/var/run/", want: "/run"},
 		{name: "trailing slash on dir", path: "/etc/", want: "/etc"},
+		{name: "dot", path: "./etc/./passwd", want: "/etc/passwd"},
 		{name: "dot after file", path: "/etc/passwd/.", wantErr: true},
 		{name: "dot-dot after file", path: "/etc/passwd/..", wantErr: true},
 		{name: "trailing slash on dangling symlink", path: "/var/dangling/", wantErr: true},
@@ -445,36 +406,6 @@ func TestResolveInRoot(t *testing.T) {
 				t.Errorf("resolveInRoot(%q) = %q, want %q", c.path, got, want)
 			}
 		})
-	}
-}
-
-func TestCheckExtractable(t *testing.T) {
-	root := t.TempDir()
-
-	if err := os.MkdirAll(filepath.Join(root, "ok/sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "ok/sub/file"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("/dev/null", filepath.Join(root, "ok/link")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := checkExtractable(root, filepath.Join(root, "ok")); err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-
-	if err := os.MkdirAll(filepath.Join(root, "bad/sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(filepath.Join(root, "bad/sub/fifo"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	err := checkExtractable(root, filepath.Join(root, "bad"))
-	if err == nil || !strings.Contains(err.Error(), "'/bad/sub/fifo'") {
-		t.Errorf("expected special file error for /bad/sub/fifo, got %v", err)
 	}
 }
 
@@ -593,6 +524,13 @@ func TestExtractFilesErrors(t *testing.T) {
 	root := t.TempDir()
 	makeGuestTree(t, root)
 
+	if err := os.MkdirAll(filepath.Join(root, "deep/sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, "deep/sub/fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	cases := []struct {
 		name   string
 		source string
@@ -602,6 +540,7 @@ func TestExtractFilesErrors(t *testing.T) {
 		{name: "empty source", source: "", want: "empty source path"},
 		{name: "fifo", source: "/special/fifo", want: "'/special/fifo' is a special file"},
 		{name: "directory with fifo", source: "/special", want: "'/special/fifo' is a special file"},
+		{name: "fifo in a subfolder", source: "/deep", want: "'/deep/sub/fifo' is a special file"},
 	}
 
 	for _, c := range cases {
@@ -639,8 +578,9 @@ func TestMountedImageClose(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			oldUnmount, oldDisconnect := unmount, disconnectDevice
-			t.Cleanup(func() { unmount, disconnectDevice = oldUnmount, oldDisconnect })
+			oldUnmount, oldDisconnect, oldDelay := unmount, disconnectDevice, diskRetryDelay
+			t.Cleanup(func() { unmount, disconnectDevice, diskRetryDelay = oldUnmount, oldDisconnect, oldDelay })
+			diskRetryDelay = time.Millisecond
 
 			calls := 0
 			unmount = func(string, int) error {
@@ -731,7 +671,7 @@ func TestCLIDiskSnapshotNoDstDoesNotLeak(t *testing.T) {
 	nfds := func() int {
 		ents, err := os.ReadDir("/proc/self/fd")
 		if err != nil {
-			t.Skip("needs /proc")
+			testenv.Skipf(t, "needs /proc: %v", err)
 		}
 		n := 0
 		for _, e := range ents {

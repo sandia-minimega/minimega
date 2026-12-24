@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -95,9 +96,9 @@ type NetConfig struct {
 
 	RxRate, TxRate float64 // Most recent bandwidth measurements for Tap
 
-	// Raw string that we used when creating this network config will be
-	// reparsed if we ever clone the VM that has this config.
-	Raw string
+	// GeneratedMAC is true if minimega made the MAC. It is exported so that the
+	// VMs in mesh responses keep it.
+	GeneratedMAC bool `json:"-"`
 }
 
 type NetConfigs []NetConfig
@@ -184,7 +185,7 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 			return nil, errors.New("malformed netspec")
 		}
 	case 4:
-		if isQinQ(f[3]) && isMAC(f[1]) {
+		if isQinQ(f[3]) && isMAC(f[1]) && isDriver(f[2]) {
 			// vlan, mac, driver, qinq
 			v, m, d, q = f[0], f[1], f[2], true
 		} else if isQinQ(f[3]) && isMAC(f[2]) {
@@ -228,10 +229,30 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 	}, nil
 }
 
+// config returns the interface for a VM configuration, without what the launch of
+// the VM set, so that another VM can have the same interface.
+func (old NetConfig) config() NetConfig {
+	cfg := NetConfig{Alias: old.Alias, VLAN: old.VLAN, Bridge: old.Bridge, Driver: old.Driver, QinQ: old.QinQ}
+
+	if !old.GeneratedMAC {
+		cfg.MAC = old.MAC
+	}
+	if cfg.VLAN == DisconnectedVLAN {
+		cfg.Bridge, cfg.Alias = "", ""
+	}
+
+	return cfg
+}
+
 // String representation of NetConfig, should be able to parse back into a
 // NetConfig.
 func (c NetConfig) String() string {
 	parts := []string{}
+
+	if c.VLAN == DisconnectedVLAN {
+		// a container that does not run keeps the alias of its old VLAN
+		c.Bridge, c.Alias = "", ""
+	}
 
 	if c.Bridge != "" && c.Bridge != DefaultBridge {
 		parts = append(parts, c.Bridge)
@@ -258,7 +279,12 @@ func (c NetConfigs) String() string {
 	parts := []string{}
 
 	for _, n := range c {
-		parts = append(parts, n.String())
+		s := n.String()
+		if n.VLAN == DisconnectedVLAN {
+			// the text of a disconnected interface starts with an empty VLAN
+			s = "disconnected" + s
+		}
+		parts = append(parts, s)
 	}
 
 	return strings.Join(parts, " ")
@@ -266,11 +292,57 @@ func (c NetConfigs) String() string {
 
 func (c NetConfigs) WriteConfig(w io.Writer) error {
 	if len(c) > 0 {
-		_, err := fmt.Fprintf(w, "vm config networks %v\n", c)
+		_, err := fmt.Fprintf(w, "vm config networks %v\n", quoteArgs(c))
 		return err
 	}
 
 	return nil
+}
+
+// generatedMACs starts the line of a saved configuration that has the indexes of
+// the interfaces with a generated MAC. It is a comment for each other reader.
+const generatedMACs = "# generated MAC:"
+
+// writeGeneratedMACs writes the line, or nothing if the user gave each MAC.
+func (c NetConfigs) writeGeneratedMACs(w io.Writer) error {
+	line := generatedMACs
+	for i, n := range c {
+		if n.GeneratedMAC {
+			line += " " + strconv.Itoa(i)
+		}
+	}
+
+	if line == generatedMACs {
+		return nil
+	}
+
+	_, err := fmt.Fprintln(w, line)
+	return err
+}
+
+// readGeneratedMACs marks the interfaces that a line of writeGeneratedMACs
+// names. A file of an older version has no such line.
+func (c NetConfigs) readGeneratedMACs(r io.Reader) error {
+	scanner := newConfigScanner(r)
+
+	for scanner.Scan() {
+		indexes, ok := strings.CutPrefix(scanner.Text(), generatedMACs)
+		if !ok {
+			continue
+		}
+
+		for _, s := range strings.Fields(indexes) {
+			i, err := strconv.Atoi(s)
+			if err != nil || i < 0 || i >= len(c) {
+				log.Warn("no interface %v for a generated MAC -- skipping", s)
+				continue
+			}
+
+			c[i].GeneratedMAC = true
+		}
+	}
+
+	return scanner.Err()
 }
 
 // BondConfig contains all the bond-related configs for a bond.
@@ -289,6 +361,10 @@ type BondConfig struct {
 	// Created is true after the bond is added to its bridge. It is exported so
 	// that the VMs in mesh responses keep it.
 	Created bool `json:"-"`
+
+	// saved is the position in the saved configuration, which counts the bonds
+	// that the reader skipped. Only recovery uses it.
+	saved int
 }
 
 type BondConfigs []BondConfig
@@ -300,6 +376,29 @@ func (old BondConfig) Copy() BondConfig {
 	// deep copy slices
 	cfg.Interfaces = make([]int, len(old.Interfaces))
 	copy(cfg.Interfaces, old.Interfaces)
+
+	return cfg
+}
+
+// config returns the bond as it was configured, without what the launch of the
+// VM or "vm net bond" set, so that another VM can make the same bond.
+func (old BondConfig) config() BondConfig {
+	cfg := old.Copy()
+
+	// a generated name is mega_bond and a number
+	if n, ok := strings.CutPrefix(cfg.Name, "mega_bond"); ok {
+		if _, err := strconv.ParseUint(n, 10, 64); err == nil {
+			cfg.Name = ""
+		}
+	}
+
+	// QinQ can come from an interface, and only the original text shows it
+	if raw, err := ParseBondConfig(old.Raw); err == nil {
+		cfg.QinQ = raw.QinQ
+	}
+
+	cfg.Bridge, cfg.VLAN, cfg.Created, cfg.saved = "", 0, false, 0
+	cfg.Raw = cfg.String()
 
 	return cfg
 }
@@ -327,7 +426,8 @@ func (b BondConfig) String() string {
 
 	if !b.Fallback {
 		parts = append(parts, b.LACP, "no-lacp-fallback")
-	} else if b.LACP != defaultLACP {
+	} else if b.LACP != defaultLACP || len(b.Interfaces) == 1 {
+		// ParseBondConfig wants three fields, also for one interface
 		parts = append(parts, b.LACP)
 	}
 
@@ -354,7 +454,7 @@ func (b BondConfigs) String() string {
 
 func (b BondConfigs) WriteConfig(w io.Writer) error {
 	if len(b) > 0 {
-		_, err := fmt.Fprintf(w, "vm config bonds %v\n", b)
+		_, err := fmt.Fprintf(w, "vm config bonds %v\n", quoteArgs(b))
 		return err
 	}
 
@@ -444,7 +544,7 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 		}
 	}
 
-	if ifaces == nil {
+	if len(ifaces) == 0 {
 		return nil, errors.New("malformed bondspec")
 	}
 
@@ -462,6 +562,10 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	if len(rest) > 0 {
 		n, rest = rest[0], rest[1:]
+
+		if isNoFallback(n) {
+			return nil, errors.New("no-lacp-fallback must follow the LACP mode in bondspec")
+		}
 	}
 
 	if len(rest) > 0 {
@@ -477,8 +581,12 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	for i, iface := range ifaces {
 		idx, err := strconv.Atoi(iface)
-		if err != nil {
+		if err != nil || idx < 0 {
 			return nil, fmt.Errorf("invalid interface index %s provided in bondspec", iface)
+		}
+
+		if slices.Contains(indexes[:i], idx) {
+			return nil, fmt.Errorf("interface index %d appears twice in bondspec", idx)
 		}
 
 		indexes[i] = idx
@@ -486,6 +594,10 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	if l == "" {
 		l = defaultLACP
+	}
+
+	if b == "balance-tcp" && l == "off" {
+		return nil, errors.New("LACP mode must be set to active or passive for balance-tcp bond mode")
 	}
 
 	return &BondConfig{
@@ -501,14 +613,4 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 func isMAC(mac string) bool {
 	_, err := net.ParseMAC(mac)
 	return err == nil
-}
-
-func isAllocatedMAC(mac string) bool {
-	hw, err := net.ParseMAC(mac)
-	if err != nil {
-		return false
-	}
-
-	_, allocated := macs.ValidMACPrefixMap[[3]byte{hw[0], hw[1], hw[2]}]
-	return allocated
 }
