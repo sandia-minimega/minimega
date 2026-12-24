@@ -5,6 +5,7 @@
 package main
 
 import (
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -31,6 +32,35 @@ func sysTLogs(t *testing.T) *Namespace {
 	})
 
 	return ns
+}
+
+func TestLogLevelCommand(t *testing.T) {
+	ns := sysTLogs(t)
+	log.AddLogger("sys-test", io.Discard, log.FATAL, false)
+	t.Cleanup(func() { log.DelLogger("sys-test") })
+	if err := setupMeshageLogging("gone"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		cmd, level, mesh string
+	}{
+		{"log level error", "error", "error"},
+		{"log level debug", "debug", "info"},
+		{"log level warn", "warn", "warn"},
+		// Bug: with -level debug, "clear log level" gave the mesh logger its own debug logs.
+		{"clear log level", "debug", "info"},
+	} {
+		runCmdOK(t, ns, tc.cmd)
+		if got := runCmdOK(t, ns, "log level")[0].Response; got != tc.level {
+			t.Errorf("log level after %q = %q, want %q", tc.cmd, got, tc.level)
+		}
+		for name, want := range map[string]string{"sys-test": tc.level, "meshage": tc.mesh} {
+			if got, err := log.GetLevel(name); err != nil || got.String() != want {
+				t.Errorf("level of %v after %q = %v, %v, want %v", name, tc.cmd, got, err, want)
+			}
+		}
+	}
 }
 
 func TestLogCommands(t *testing.T) {

@@ -124,6 +124,25 @@ Resets state for logging. See "help log ..." for more information.`,
 	},
 }
 
+// setLogLevel sets the level of all loggers. The caller holds logStateLock.
+func setLogLevel(level log.Level) {
+	// Meshage events get included in debug logs... if we propagate those to the
+	// meshage logger we end up in a memory-consuming loop.
+	if level == log.DEBUG {
+		for _, logger := range log.Loggers() {
+			if logger == "meshage" {
+				log.SetLevel(logger, log.INFO)
+			} else {
+				log.SetLevel(logger, level)
+			}
+		}
+	} else {
+		log.SetLevelAll(level)
+	}
+
+	logLevel = level
+}
+
 func cliLogLevel(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	logStateLock.Lock()
 	defer logStateLock.Unlock()
@@ -138,21 +157,7 @@ func cliLogLevel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	for k := range c.BoolArgs {
 		level, _ := log.ParseLevel(k)
 
-		// Meshage events get included in debug logs... if we propagate those to the
-		// meshage logger we end up in a memory-consuming loop.
-		if level == log.DEBUG {
-			for _, logger := range log.Loggers() {
-				if logger == "meshage" {
-					log.SetLevel(logger, log.INFO)
-				} else {
-					log.SetLevel(logger, level)
-				}
-			}
-		} else {
-			log.SetLevelAll(level)
-		}
-
-		logLevel = level
+		setLogLevel(level)
 	}
 
 	return nil
@@ -382,9 +387,7 @@ func cliLogClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	// Reset level if explicitly cleared or we're clearing everything
 	if c.BoolArgs["level"] || len(c.BoolArgs) == 0 {
 		// Reset to level from command line flags
-		logLevel = log.LevelFlag
-
-		log.SetLevelAll(logLevel)
+		setLogLevel(log.LevelFlag)
 	}
 
 	// Reset stderr if explicitly cleared or we're clearing everything
