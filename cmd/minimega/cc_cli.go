@@ -881,12 +881,7 @@ func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 		// Strip base path from the file if it's present since the base path gets
 		// prepended to the relative path somewhere along the way.
-		if strings.HasPrefix(file, *f_iomBase) {
-			rel, err := filepath.Rel(*f_iomBase, file)
-			if err != nil {
-				return err
-			}
-
+		if rel, err := filepath.Rel(*f_iomBase, file); err == nil && filepath.IsLocal(rel) {
 			file = rel
 		}
 
@@ -1317,7 +1312,7 @@ func cliCCMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	// if local node is not in namespace, append local response too
-	if !ns.Hosts[hostname] {
+	if !ns.hostSet()[hostname] {
 		res = append(res, makeResponse())
 	}
 

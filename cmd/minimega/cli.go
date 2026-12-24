@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
@@ -387,7 +388,7 @@ func runCommands(cmd ...*minicli.Command) <-chan minicli.Responses {
 // source set to the namespace name, and be record false.
 func namespaceCommands(ns *Namespace, cmd *minicli.Command) []*minicli.Command {
 	var hosts []string
-	for host := range ns.Hosts {
+	for host := range ns.hostSet() {
 		hosts = append(hosts, host)
 	}
 
@@ -431,13 +432,26 @@ func namespaceHostCommands(ns *Namespace, hosts []string, cmd *minicli.Command) 
 	return cmds
 }
 
+// prompter is the part of liner.State that cliLocal uses.
+type prompter interface {
+	Prompt(string) (string, error)
+	AppendHistory(string)
+	SetCtrlCAborts(bool)
+	SetTabCompletionStyle(liner.TabStyle)
+	SetCompleter(liner.Completer)
+}
+
+// promptRetryDelay is the pause after a failed read of the command line.
+var promptRetryDelay = time.Second
+
 // local command line interface, wrapping readline
-func cliLocal(input *liner.State) {
+func cliLocal(input prompter) {
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
 	input.SetCompleter(cliCompleter)
 
 	tty := minipager.IsTerminal()
+	failed := false
 
 	for {
 		ns := GetNamespace()
@@ -449,6 +463,15 @@ func cliLocal(input *liner.State) {
 			continue
 		} else if err == io.EOF {
 			break
+		} else if err != nil {
+			// nohup gives a stdin that always fails, so log it one time
+			if !failed {
+				log.Error("unable to read the command line: %v", err)
+				failed = true
+			}
+
+			time.Sleep(promptRetryDelay)
+			continue
 		}
 
 		line = strings.TrimSpace(line)
@@ -506,13 +529,48 @@ func cliLocal(input *liner.State) {
 	}
 }
 
+// downloadPath picks the destination of the download of u once, the way
+// iomHelper maps a path under f_iomBase, so the cache lookup and the download
+// agree.
+func downloadPath(u *url.URL) string {
+	rel := filepath.Clean(u.Path)
+	if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
+		if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
+			rel = r
+		}
+	}
+
+	// rel is cleaned from a rooted path, so ".." cannot climb out of
+	// f_iomBase here.
+	return filepath.Join(*f_iomBase, rel)
+}
+
+// renameOrReuse renames src to dst. It keeps a dst that exists, because another
+// command or host can extract the same archive first.
+func renameOrReuse(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err != nil {
+		if _, err2 := os.Stat(dst); err2 == nil {
+			return nil
+		}
+	}
+
+	return err
+}
+
 // cliPreprocess performs expansion on a single string and returns the update
 // string or an error.
 func cliPreprocess(v string) (string, error) {
 	// expand any ${var} or $var env variables
 	v = os.ExpandEnv(v)
 
-	if u, err := url.Parse(v); err == nil {
+	u, err := url.Parse(v)
+	if n := len("tar:"); len(v) >= n && strings.EqualFold(v[:n], "tar:") {
+		// the name of an archive, such as /a/100%.tar, can be an invalid URL
+		u, err = &url.URL{Scheme: "tar"}, nil
+	}
+
+	if err == nil {
 		switch u.Scheme {
 		case "file":
 			// iomeshage files are opaque ("file:name"). Leave "file://path",
@@ -526,18 +584,7 @@ func cliPreprocess(v string) (string, error) {
 		case "http", "https":
 			log.Debug("http/s preprocessor")
 
-			// Pick the destination once, the way iomHelper maps a path under
-			// f_iomBase, so the cache lookup and the download agree.
-			rel := filepath.Clean(u.Path)
-			if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
-				if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
-					rel = r
-				}
-			}
-
-			// rel is cleaned from a rooted path, so ".." cannot climb out of
-			// f_iomBase here.
-			dst := filepath.Join(*f_iomBase, rel)
+			dst := downloadPath(u)
 
 			// Check if we've already downloaded the file. On a single node,
 			// iomHelper succeeds whether or not the file exists.
@@ -563,29 +610,36 @@ func cliPreprocess(v string) (string, error) {
 		case "tar":
 			log.Debug("tar preprocessor")
 
-			path := u.Opaque
+			// url.Parse has no opaque part for "tar:/abs/path"
+			path := v[len("tar:"):]
 
-			if !filepath.IsAbs(u.Path) {
+			if !filepath.IsAbs(path) {
 				// not absolute -- try to fetch via meshage
-				v2, err := iomHelper(u.Opaque, "")
+				v2, err := iomHelper(path, "")
 				if err != nil {
 					return v, err
 				}
 				path = v2
 			}
 
-			// check to see how many things are in the top-level directory
-			out, err := processWrapper("tar", "--exclude=*/*", "-tf", path)
+			// check to see how many things are in the top-level directory, with
+			// the names as they are on disk
+			out, err := processWrapper("tar", "--quoting-style=literal", "--exclude=*/*", "-tf", path)
 			if err != nil {
 				return v, err
 			}
 
-			if strings.Count(out, "\n") != 1 {
+			if strings.Count(out, "\n") != 1 || filepath.Clean(strings.TrimSpace(out)) == "." {
 				return v, errors.New("unable to handle tar without a single top-level directory")
 			}
 
 			// remove trailing "\n"
 			out = out[:len(out)-1]
+
+			// the line can be a warning of tar, which can have a path in it
+			if name := strings.TrimRight(out, "/"); name != filepath.Base(name) || name == ".." {
+				return v, errors.New("unable to handle tar without a single top-level directory")
+			}
 
 			// check to see if we already extracted this tar
 			dst := filepath.Join(filepath.Dir(path), out)
@@ -595,9 +649,20 @@ func cliPreprocess(v string) (string, error) {
 
 			log.Debug("untar to %v", dst)
 
-			// do the extraction
-			_, err = processWrapper("tar", "-C", filepath.Dir(path), "-xf", path)
+			// extract to a temporary directory so a failure never leaves a partial dst
+			tmp, err := os.MkdirTemp(filepath.Dir(path), ".untar_")
 			if err != nil {
+				return v, err
+			}
+			defer os.RemoveAll(tmp)
+
+			// do the extraction
+			_, err = processWrapper("tar", "-C", tmp, "-xf", path)
+			if err != nil {
+				return v, err
+			}
+
+			if err := renameOrReuse(filepath.Join(tmp, out), dst); err != nil {
 				return v, err
 			}
 

@@ -244,7 +244,7 @@ func cliDiskInject(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		return err
 	}
 
-	delete := strings.Contains(c.Original, " delete files ")
+	delete := c.BoolArgs["delete"]
 
 	options, files := diskFileArgs(c)
 

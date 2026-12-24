@@ -17,14 +17,15 @@ import (
 // BlacklistedVLAN is used to track manually reserved VLANs
 const BlacklistedVLAN = "BLACKLISTED"
 
-// DisconnectedVLAN always resolves to VLAN -1
-const DisconnectedVLAN = "DISCONNECTED"
-
 // VLANStart and VLANEnd are the default ranges for VLAN allocation
 const VLANStart, VLANEnd = 101, 4096
 
+// maxVLAN is the highest VLAN that exists
+const maxVLAN = 4095
+
 var ErrUnallocated = errors.New("unallocated")
 var ErrOutOfVLANs = errors.New("out of VLANs")
+var ErrInvalidVLAN = errors.New("invalid VLAN (0 <= vlan < 4096)")
 
 var Default = NewVLANs()
 
@@ -60,6 +61,11 @@ func NewVLANs() *VLANs {
 			},
 		},
 	}
+}
+
+// valid returns true if the VLAN exists.
+func valid(vlan int) bool {
+	return 0 <= vlan && vlan <= maxVLAN
 }
 
 // Allocate looks up the VLAN for the provided alias. If one has not already
@@ -137,8 +143,13 @@ outer:
 	return r.Next, nil
 }
 
-// AddAlias sets the VLAN for the provided alias.
+// AddAlias sets the VLAN for the provided alias. Returns ErrInvalidVLAN if the
+// VLAN does not exist.
 func (v *VLANs) AddAlias(namespace, alias string, vlan int) error {
+	if !valid(vlan) {
+		return ErrInvalidVLAN
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -217,6 +228,7 @@ func (v *VLANs) Delete(namespace, prefix string) {
 		if a.Namespace == namespace {
 			delete(v.byVLAN, vlan)
 			delete(v.byAlias, a)
+			v.rewind(vlan, vlan+1)
 		}
 	}
 
@@ -241,6 +253,10 @@ func (v *VLANs) Delete(namespace, prefix string) {
 // SetRange reserves a range of VLANs for a particular namespace. VLANs are
 // allocated in the range [min, max).
 func (v *VLANs) SetRange(namespace string, min, max int) error {
+	if min < 0 || max > maxVLAN+1 {
+		return fmt.Errorf("invalid VLAN range (0 <= min, max <= %v)", maxVLAN+1)
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -252,22 +268,28 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 			continue
 		}
 
-		if min < r.Max && r.Min <= max {
+		if min < r.Max && r.Min < max {
 			return fmt.Errorf("range overlaps with another namespace: %v", namespace2)
 		}
 	}
 
 	// Warn if we detect any holes in the range
-	for i := min; i < max; i++ {
-		if _, ok := v.byVLAN[i]; ok {
+	for i := range v.byVLAN {
+		if min <= i && i < max {
 			log.Warn("detected hole in VLAN range %v -> %v: %v", min, max, i)
 		}
 	}
 
+	old := v.ranges[namespace]
 	v.ranges[namespace] = &Range{
 		Min:  min,
 		Max:  max,
 		Next: min,
+	}
+
+	// the default range can use the VLANs of the old range again
+	if old != nil && namespace != "" {
+		v.rewind(old.Min, old.Max)
 	}
 
 	return nil
@@ -289,12 +311,19 @@ func (v *VLANs) GetRanges() map[string]Range {
 
 // Blacklist marks a VLAN as manually configured which removes it from the
 // allocation pool. For instance, if a user runs `vm config net 100`, VLAN 100
-// would be marked as blacklisted.
-func (v *VLANs) Blacklist(vlan int) {
+// would be marked as blacklisted. Returns ErrInvalidVLAN if the VLAN does not
+// exist.
+func (v *VLANs) Blacklist(vlan int) error {
+	if !valid(vlan) {
+		return ErrInvalidVLAN
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
 	v.blacklist(vlan)
+
+	return nil
 }
 
 // blacklist the VLAN. This should only be invoked if the caller has acquired
@@ -324,9 +353,6 @@ func (v *VLANs) HoldBlacklisted(vlan int) (release func(), err error) {
 		return nil, fmt.Errorf("VLAN %v is already being removed from the blacklist", vlan)
 	}
 
-	if v.held == nil {
-		v.held = make(map[int]uint64)
-	}
 	v.holdID++
 	id := v.holdID
 	v.held[vlan] = id
@@ -357,14 +383,20 @@ func (v *VLANs) Unblacklist(vlan int) error {
 	delete(v.byVLAN, vlan)
 	delete(v.held, vlan)
 
-	// Move next counters back so that we can find the freed VLAN
-	for _, r := range v.ranges {
-		if r.Min <= vlan && vlan < r.Next {
-			r.Next = vlan
-		}
-	}
+	v.rewind(vlan, vlan+1)
 
 	return nil
+}
+
+// rewind moves the next counters back so that we can find the freed VLANs in
+// [start, end). This should only be invoked if the caller has acquired the lock
+// for v.
+func (v *VLANs) rewind(start, end int) {
+	for _, r := range v.ranges {
+		if first := max(start, r.Min); first < end && first < r.Next {
+			r.Next = first
+		}
+	}
 }
 
 // blacklisted returns true if the VLAN is blacklisted. This should only be
@@ -409,8 +441,8 @@ func (v *VLANs) ParseVLAN(namespace, s string) (int, error) {
 	vlan, err := strconv.Atoi(a.Value)
 	if err == nil {
 		// Check to ensure that VLAN is sane
-		if vlan < 0 || vlan >= 4096 {
-			return 0, errors.New("invalid VLAN (0 <= vlan < 4096)")
+		if !valid(vlan) {
+			return 0, ErrInvalidVLAN
 		}
 
 		if _, ok := v.held[vlan]; ok {
@@ -511,14 +543,8 @@ func SetRange(prefix string, min, max int) error {
 func GetRanges() map[string]Range {
 	return Default.GetRanges()
 }
-func Blacklist(vlan int) {
-	Default.Blacklist(vlan)
-}
-func HoldBlacklisted(vlan int) (func(), error) {
-	return Default.HoldBlacklisted(vlan)
-}
-func Unblacklist(vlan int) error {
-	return Default.Unblacklist(vlan)
+func Blacklist(vlan int) error {
+	return Default.Blacklist(vlan)
 }
 func GetBlacklist() []int {
 	return Default.GetBlacklist()

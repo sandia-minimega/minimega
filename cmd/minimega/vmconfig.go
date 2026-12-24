@@ -313,7 +313,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
 				nic, err := ParseNetConfig(spec, nics)
@@ -408,7 +408,7 @@ func (ns *Namespace) validSchedule(vmConfig VMConfig, s string) error {
 	}
 
 	// check if s is in the namespace
-	if !ns.Hosts[s] {
+	if !ns.hostSet()[s] {
 		return fmt.Errorf("host is not in namespace: %v", s)
 	}
 

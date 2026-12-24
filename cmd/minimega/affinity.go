@@ -33,6 +33,22 @@ func (ns *Namespace) initAffinity() {
 	}
 }
 
+// affinityOn reports whether affinity is enabled.
+func (ns *Namespace) affinityOn() bool {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
+	return ns.affinityEnabled
+}
+
+// setAffinityFilter sets the CPUs that the next initAffinity uses.
+func (ns *Namespace) setAffinityFilter(cpus []string) {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
+	ns.affinityFilter = cpus
+}
+
 // enableAffinity applies affinity to all VMs in the namespace. If affinity was
 // already assigned to some VMs, they will be reassigned.
 func (ns *Namespace) enableAffinity() error {
@@ -44,7 +60,9 @@ func (ns *Namespace) enableAffinity() error {
 	})
 
 	if err == nil {
+		ns.affinityMu.Lock()
 		ns.affinityEnabled = true
+		ns.affinityMu.Unlock()
 	}
 
 	return err
@@ -80,12 +98,12 @@ func (ns *Namespace) addAffinity(vm VM) error {
 }
 
 func (ns *Namespace) disableAffinity() error {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
 	if !ns.affinityEnabled {
 		return errors.New("affinity is not enabled for this namespace")
 	}
-
-	ns.affinityMu.Lock()
-	defer ns.affinityMu.Unlock()
 
 	var errs []error
 

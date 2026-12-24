@@ -70,6 +70,10 @@ To stop recording, use the `stop` keyword:
 The `stop` command ends the recording at once. The file is then a complete
 gzip stream.
 
+If the VNC server of the VM closes the connection, the recording ends without
+a `stop` command. minimega closes the file, removes the recording from the
+`vnc` list, and logs the cause.
+
 <a id="TOC_2.2."></a>
 
 ### Keyboard/mouse
@@ -91,6 +95,9 @@ To stop recording:
 ```
 
 [Download this example](vnc/vnc4.mm){ download="vnc4.mm" }
+
+If minimega could not write a part of the recording, for example because the
+disk is full, the `stop` command returns the first write error.
 
 The recorded file format uses the following schema:
 

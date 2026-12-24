@@ -9,10 +9,17 @@ import (
 	"encoding/gob"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 )
 
 func FuzzHandshakePrefix(f *testing.F) {
@@ -169,7 +176,7 @@ func FuzzClientMatches(f *testing.F) {
 func TestClientMatchesAddresses(t *testing.T) {
 	c := &Client{
 		IPs:  []string{"10.0.0.5", "fd00::5"},
-		MACs: []string{"00:11:22:33:44:55", "00:11:22:33:44:66"},
+		MACs: []string{"00:11:22:33:44:55", "00:11:22:33:44:66", "AA:BB:CC:DD:EE:FF"},
 		Tags: map[string]string{"role": "web"},
 	}
 
@@ -187,6 +194,9 @@ func TestClientMatchesAddresses(t *testing.T) {
 		{Filter{IP: "fd01::/64"}, false},
 		{Filter{MAC: "00:11:22:33:44:66"}, true},
 		{Filter{MAC: "00:11:22:33:44:77"}, false},
+		{Filter{MAC: "aa:bb:cc:dd:ee:ff"}, true},
+		{Filter{MAC: "Aa:bB:cC:Dd:EE:ff"}, true},
+		{Filter{MAC: "AA:BB:CC:DD:EE:00"}, false},
 		{Filter{IP: "10.0.0.5", MAC: "00:11:22:33:44:55"}, true},
 		{Filter{IP: "10.0.0.5", MAC: "00:11:22:33:44:77"}, false},
 		{Filter{IP: "10.0.0.6", MAC: "00:11:22:33:44:55"}, false},
@@ -231,6 +241,142 @@ func FuzzUnmangleRoundTrip(f *testing.F) {
 		}
 		if again := unmangle(got); again != u {
 			t.Fatalf("unmangle(unmangle(%v)) = %q", u, again)
+		}
+	})
+}
+
+// FuzzGuestMessages sends one message with arbitrary fields from a guest that
+// connects with an arbitrary UUID. The guest must not stop the server, act for
+// the other VM, or write outside its own response folders.
+func FuzzGuestMessages(f *testing.F) {
+	const (
+		heartbeat = iota
+		tunnel
+		upload
+		request
+		pipe
+		ufs
+		unknown
+		kinds
+	)
+
+	// a kind plus kinds is the same message to a server with the other UseVMs
+	for kind := uint8(0); kind < 2*kinds; kind++ {
+		// a normal message of each type
+		f.Add(kind, sessionUUID, sessionUUID, "shared", []byte("data"), int64(0), uint32(0o644), 1, true)
+
+		for _, uuid := range []string{"x", "", "..", "../../../../escaped", otherUUID, unmangle(sessionUUID), unmangle(otherUUID)} {
+			f.Add(kind, uuid, uuid, uuid, []byte("data"), int64(0), uint32(0o644), 1, true)
+			f.Add(kind, sessionUUID, uuid, uuid, []byte("data"), int64(0), uint32(0o644), 1, true)
+		}
+	}
+	for _, kind := range []uint8{upload, upload + kinds} {
+		f.Add(kind, sessionUUID, "", "empty", []byte{}, int64(0), uint32(0o644), 1, true)
+		f.Add(kind, sessionUUID, "", "tool", []byte("x"), int64(0), uint32(0o755|os.ModeSetuid), 1, true)
+		f.Add(kind, sessionUUID, "", "hole", []byte("x"), int64(-1), uint32(0o644), 1, true)
+		f.Add(kind, sessionUUID, "", "unfinished", []byte("x"), int64(0), uint32(0o644), -1, false)
+		f.Add(kind, sessionUUID, "", "../x", []byte("x"), int64(0), uint32(0o644), 1, true)
+		f.Add(kind, sessionUUID, "", ".", []byte("x"), int64(0), uint32(0o644), 1, true)
+	}
+	for mode := range 6 {
+		f.Add(uint8(pipe), sessionUUID, "", "p", []byte("data"), int64(0), uint32(0), mode, false)
+	}
+	f.Add(uint8(tunnel), sessionUUID, "", "", []byte("\x03\x04\x00garbage"), int64(0), uint32(0), 0, false)
+
+	f.Fuzz(func(t *testing.T, kind uint8, hello, uuid, name string, data []byte, offset int64, mode uint32, id int, eof bool) {
+		tmp := t.TempDir()
+		vm, other := newSessionVM(sessionUUID), newSessionVM(otherUUID)
+		s := newCCTestServer(vm, other)
+		s.UseVMs = kind%2 == 0
+		s.path = filepath.Join(tmp, "a", "b", "files")
+		s.plumber = miniplumber.New(nil)
+		s.commands[1] = &Command{ID: 1}
+		writeStaged(t, s.path, "shared", "shared data")
+
+		s.handlerDone = make(chan struct{})
+		go s.responseHandler()
+
+		victim := newGuestClient(otherUUID, drainConn(t))
+		s.clients[otherUUID] = victim
+
+		c, p, err := handshakePipe(t, s, "", clientHello(hello), "")
+		if err != nil {
+			if c, p, err = handshakePipe(t, s, "", clientHello(sessionUUID), ""); err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+		}
+		done := startSession(t, s, c)
+
+		m := Message{UUID: uuid}
+		switch kind % kinds {
+		case heartbeat:
+			m.Type = MESSAGE_CLIENT
+			m.Client = &Client{
+				UUID:      uuid,
+				Hostname:  name,
+				Tags:      map[string]string{name: uuid},
+				Responses: []*Response{{ID: id, Stdout: string(data), Stderr: name, RecordExitCode: eof}},
+			}
+		case tunnel:
+			m.Type = MESSAGE_TUNNEL
+			m.Tunnel = data
+		case upload:
+			m.Type = MESSAGE_FILE
+			m.File = &File{ID: id, Name: name, Perm: os.FileMode(mode), Data: data, Offset: offset, EOF: eof}
+		case request:
+			m.Type = MESSAGE_FILE
+			m.File = &File{Name: name, Size: offset, Hash: uuid}
+		case pipe:
+			m.Type = MESSAGE_PIPE
+			m.Pipe, m.PipeMode, m.PipeData = name, id, string(data)
+		case ufs:
+			m.Type = MESSAGE_UFS
+			m.UfsMode, m.Tunnel = id, data
+		case unknown:
+			m.Type = Type(id)
+		}
+		if err := p.enc.Encode(&m); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		p.conn.Close()
+		waitHandler(t, done)
+		close(s.responses)
+		<-s.handlerDone
+
+		root := filepath.Join(s.path, RESPONSE_PATH)
+		err = filepath.WalkDir(tmp, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if path == root || strings.HasPrefix(root, path+string(filepath.Separator)) || path == filepath.Join(s.path, "shared") {
+				return nil
+			}
+
+			rel, err := filepath.Rel(root, path)
+			parts := strings.Split(rel, string(filepath.Separator))
+			if _, numErr := strconv.Atoi(parts[0]); err != nil || numErr != nil || (len(parts) > 1 && parts[1] != c.uuid) {
+				t.Errorf("client %q made %q", c.uuid, path)
+			}
+			if len(parts) <= 2 && !d.IsDir() {
+				t.Errorf("client %q made the file %q in place of a folder", c.uuid, path)
+			}
+			if fi, err := d.Info(); err != nil || fi.Mode()&^(os.ModeDir|os.ModePerm) != 0 {
+				t.Errorf("mode of %q = %v, %v", path, fi.Mode(), err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+
+		if tags := other.setTags(); len(tags) != 0 {
+			t.Errorf("client %q set the tags %v of the other VM", c.uuid, tags)
+		}
+		if s.clients[otherUUID] != victim || !victim.checkin.IsZero() {
+			t.Errorf("client %q checked in for the other VM", c.uuid)
+		}
+		if got := s.GetCommand(1).CheckedIn; slices.ContainsFunc(got, func(u string) bool { return u != c.uuid }) {
+			t.Errorf("client %q responded as %q", c.uuid, got)
 		}
 	})
 }

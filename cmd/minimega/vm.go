@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -326,7 +328,7 @@ func (vm *BaseVM) GetNetwork(i int) (NetConfig, error) {
 }
 
 func (vm *BaseVM) getNetwork(i int) (NetConfig, error) {
-	if len(vm.Networks) <= i {
+	if i < 0 || len(vm.Networks) <= i {
 		return NetConfig{}, fmt.Errorf("no such interface %v for %v", i, vm.Name)
 	}
 
@@ -641,19 +643,23 @@ func (vm *BaseVM) ClearAllQos() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	var errs []error
+
 	for _, nc := range vm.Networks {
 		b, err := getBridge(nc.Bridge)
 		if err != nil {
 			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		err = b.RemoveQos(nc.Tap)
 		if err != nil {
 			log.Error("failed to remove qos from vm %s", vm.GetName())
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+
+	return makeErrSlice(errs)
 }
 
 func (vm *BaseVM) ClearQos(tap uint) error {
@@ -720,7 +726,7 @@ func (vm *BaseVM) NetworkConnect(pos, vlan int, bridge string) error {
 
 // networkConnect assumes that the VM lock is held.
 func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, VM only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -745,6 +751,8 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 		return err
 	}
 
+	var bondErr error
+
 	// Disconnect from the old bridge, if we were connected
 	if nic.VLAN != DisconnectedVLAN {
 		src, err := getBridge(nic.Bridge)
@@ -755,6 +763,8 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 		if err := src.RemoveTap(nic.Tap); err != nil {
 			return err
 		}
+
+		bondErr = vm.leaveBonds(pos)
 	}
 
 	// Connect to the new bridge
@@ -778,6 +788,41 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 
 	// TODO: what to do with nic.Raw?
 
+	return bondErr
+}
+
+// leaveBonds takes the interface at pos out of the bonds of the VM, as
+// RemoveTap does on the bridge of a running VM. A bond with no interface left
+// goes away. It assumes that the VM lock is held.
+func (vm *BaseVM) leaveBonds(pos int) error {
+	var bonds BondConfigs
+	var changed bool
+
+	for _, bond := range vm.Bonds {
+		if bond.Contains(pos) {
+			changed = true
+
+			// the VMs of one vm net bond command share the slice
+			bond = bond.Copy()
+			bond.Interfaces = slices.DeleteFunc(bond.Interfaces, func(idx int) bool { return idx == pos })
+			if len(bond.Interfaces) == 0 {
+				continue
+			}
+		}
+
+		bonds = append(bonds, bond)
+	}
+
+	if !changed {
+		return nil
+	}
+
+	vm.Bonds = bonds
+
+	if err := vm.writeBonds(); err != nil {
+		return vm.setErrorf("unable to write bonds: %v", err)
+	}
+
 	return nil
 }
 
@@ -790,7 +835,7 @@ func (vm *BaseVM) NetworkDisconnect(pos int) error {
 
 // networkDisconnect assumes that the VM lock is held.
 func (vm *BaseVM) networkDisconnect(pos int) error {
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, VM only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -818,7 +863,7 @@ func (vm *BaseVM) networkDisconnect(pos int) error {
 
 	// TODO: what to do with nic.Raw?
 
-	return nil
+	return vm.leaveBonds(pos)
 }
 
 // info returns information about the VM for the provided field.
@@ -1042,7 +1087,13 @@ func writeVMConfig(vm VM) error {
 	}
 	defer f.Close()
 
-	return vm.WriteConfig(f)
+	// the buffer keeps the first write error, which WriteConfig ignores
+	w := bufio.NewWriter(f)
+	if err := vm.WriteConfig(w); err != nil {
+		return err
+	}
+
+	return w.Flush()
 }
 
 func vmNotFound(name string) error {

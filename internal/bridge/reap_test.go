@@ -111,6 +111,8 @@ func TestDestroyTapMarksDevice(t *testing.T) {
 }
 
 func TestReapTapsSplitsPortsAndDevices(t *testing.T) {
+	useFakeCommands(t)
+
 	r := &fakeReaper{}
 	b := newTestBridge(r)
 
@@ -265,29 +267,34 @@ func TestDestroyRemovesAllTaps(t *testing.T) {
 }
 
 func TestBridgesReapTapsReapsEveryBridge(t *testing.T) {
-	bad := &fakeReaper{portErr: errors.New("ovs down")}
+	// two bridges fail, so a return at the first error misses one of them in
+	// each map order
+	r0 := &fakeReaper{portErr: errors.New("ovs down")}
+	r1 := &fakeReaper{portErr: errors.New("ovs busy")}
 	good := &fakeReaper{}
 
-	b0 := newTestBridge(bad)
-	b0.Name = "b0"
-	b0.taps["t0"] = &Tap{Name: "t0"}
-	b0.destroyTap("t0")
-
-	b1 := newTestBridge(good)
-	b1.Name = "b1"
-	b1.taps["t1"] = &Tap{Name: "t1"}
-	b1.destroyTap("t1")
-
-	brs := Bridges{bridges: map[string]*Bridge{"b0": b0, "b1": b1}}
-
-	if err := brs.ReapTaps(); err == nil {
-		t.Fatal("ReapTaps: got nil error, want error")
+	var brs []*Bridge
+	for i, r := range []*fakeReaper{r0, r1, good} {
+		b := newTestBridge(r)
+		b.Name = fmt.Sprintf("b%d", i)
+		b.taps["t"] = &Tap{Name: "t"}
+		b.destroyTap("t")
+		brs = append(brs, b)
 	}
-	if len(b1.taps) != 0 {
-		t.Errorf("b1 taps: got %v, want none", tapNames(b1))
+
+	err := bridgesWith(brs...).ReapTaps()
+	if err == nil || !strings.Contains(err.Error(), "ovs down") || !strings.Contains(err.Error(), "ovs busy") {
+		t.Errorf("ReapTaps: %v, want the errors of both bridges", err)
 	}
-	if len(b0.taps) != 1 {
-		t.Errorf("b0 taps: got %v, want [t0]", tapNames(b0))
+	for i, r := range []*fakeReaper{r0, r1, good} {
+		if len(r.ports) != 1 {
+			t.Errorf("b%d: %d calls of delPorts, want 1", i, len(r.ports))
+		}
+	}
+	for i, want := range []int{1, 1, 0} {
+		if got := len(brs[i].taps); got != want {
+			t.Errorf("b%d: %d taps left, want %d", i, got, want)
+		}
 	}
 }
 
@@ -507,18 +514,28 @@ func failOVS(t *testing.T, fail *bool, out string) *fakeCommands {
 }
 
 func TestBridgesReapTapsRetriesTrunksAndTunnels(t *testing.T) {
-	fail := true
+	var fail bool
 	cmds := failOVS(t, &fail, "ovs down")
 
 	b0 := newTestBridge(&fakeReaper{})
 	b0.Name = "b0"
 	b0.trunks["eth1"] = true
 	b0.tunnels["gre0"] = true
+	if _, err := b0.NewNetflow(10); err != nil {
+		t.Fatal(err)
+	}
+	fail = true
 
 	brs := Bridges{bridges: map[string]*Bridge{"b0": b0}}
 
-	if err := brs.DestroyBridge("b0"); err == nil {
+	err := brs.DestroyBridge("b0")
+	if err == nil {
 		t.Fatal("DestroyBridge: got nil error, want error")
+	}
+	for _, want := range []string{"eth1", "gre0", "netflow"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("DestroyBridge: got %q, want the failure of %v in it", err, want)
+		}
 	}
 	if err := brs.ReapTaps(); err == nil {
 		t.Fatal("ReapTaps: got nil error while the trunk and tunnel remain")
@@ -535,13 +552,13 @@ func TestBridgesReapTapsRetriesTrunksAndTunnels(t *testing.T) {
 	if _, ok := brs.bridges["b0"]; ok {
 		t.Error("b0 is still in the bridges after its cleanup finished")
 	}
-	for _, want := range []string{"del-port b0 eth1", "del-port b0 gre0"} {
+	for _, want := range []string{"del-port b0 eth1", "del-port b0 gre0", "clear Bridge b0 netflow"} {
 		if !cmds.has(want) {
 			t.Errorf("missing command %q in %q", want, cmds.cmds)
 		}
 	}
-	if len(b0.trunks) != 0 || len(b0.tunnels) != 0 {
-		t.Errorf("trunks %v, tunnels %v left after cleanup", b0.trunks, b0.tunnels)
+	if len(b0.trunks) != 0 || len(b0.tunnels) != 0 || b0.nf != nil {
+		t.Errorf("trunks %v, tunnels %v, netflow %v left after cleanup", b0.trunks, b0.tunnels, b0.nf)
 	}
 }
 
@@ -596,5 +613,60 @@ func TestIsNoDevice(t *testing.T) {
 		if got := isNoDevice(c.err); got != c.want {
 			t.Errorf("isNoDevice(%v): got %v, want %v", c.err, got, c.want)
 		}
+	}
+}
+
+// Destroy forgot a bridge whose mirror was still in Open vSwitch.
+func TestDestroyGoesOnAfterMirrorFailure(t *testing.T) {
+	cmds := useFakeCommands(t)
+	broken := true
+	ovsExec = func(args []string) (string, error) {
+		cmds.add(strings.Join(args, " "))
+		switch cmd := strings.Join(args, " "); {
+		case broken && strings.Contains(cmd, "get mirror"):
+			return "ovs down", errors.New("exit status 1")
+		case strings.Contains(cmd, "gre0"):
+			return "ovs-vsctl: no port named gre0", errors.New("exit status 1")
+		}
+		return "", nil
+	}
+
+	r := &fakeReaper{}
+	b := newTestBridge(r)
+	b.mirrors["m"] = true
+	b.tunnels["gre0"] = true
+	b.taps["vm"] = &Tap{Name: "vm"}
+
+	bs := bridgesWith(b)
+	if err := bs.DestroyBridge(b.Name); err == nil || !strings.Contains(err.Error(), "[m]") {
+		t.Errorf("DestroyBridge = %v, want an error that names the mirror", err)
+	}
+	if !cmds.has("get mirror mirror-m") {
+		t.Errorf("no attempt to delete the mirror: %q", cmds.cmds)
+	}
+	if len(b.taps) != 0 || len(r.links) != 1 {
+		t.Errorf("taps %v, deleted devices %v", tapNames(b), r.links)
+	}
+	if len(b.tunnels) != 0 {
+		t.Errorf("tunnels after destroy: %v, want none because the port is gone", b.tunnels)
+	}
+
+	if err := bs.ReapTaps(); err == nil || len(bs.bridges) != 1 {
+		t.Errorf("ReapTaps = %v with %d bridges, want an error and the bridge", err, len(bs.bridges))
+	}
+	broken = false
+	if err := bs.ReapTaps(); err != nil {
+		t.Fatal(err)
+	}
+	if len(bs.bridges) != 0 || len(b.mirrors) != 0 {
+		t.Errorf("after the retry: %d bridges, mirrors %v, want none", len(bs.bridges), b.mirrors)
+	}
+}
+
+func TestSystemReaperMissingLinks(t *testing.T) {
+	names := []string{"mmtmissing0", "mmtmissing1"}
+
+	if gone, err := (systemReaper{}).delLinks(names); err != nil || !reflect.DeepEqual(gone, names) {
+		t.Errorf("delLinks = %v, %v, want %v", gone, err, names)
 	}
 }

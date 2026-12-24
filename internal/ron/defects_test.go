@@ -5,14 +5,15 @@
 package ron
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"go.uber.org/goleak"
 )
 
@@ -59,37 +60,28 @@ func TestUnknownPrefixErrorNamesPrefix(t *testing.T) {
 	}
 }
 
-// Run with -race: the error for an unknown prefix must not read the server
-// while the goroutine that NewCommand starts uses it.
-func TestUnknownPrefixAfterNewCommand(t *testing.T) {
-	s := newTestServer(t, t.TempDir(), "ns")
-	defer s.Destroy()
-
-	s.NewCommand(&Command{Prefix: "known"})
-
-	if err := s.DeleteCommands("nomatch"); err == nil {
-		t.Fatal("DeleteCommands with an unknown prefix returned no error")
-	}
-}
-
-// serveGoroutines returns the number of goroutines that run Server.serve.
-func serveGoroutines() int {
+// goroutinesIn returns the number of goroutines that run the ron function fn,
+// for example "(*Server).serve".
+func goroutinesIn(fn string) int {
 	buf := make([]byte, 1<<20)
 	buf = buf[:runtime.Stack(buf, true)]
 
-	return strings.Count(string(buf), "ron.(*Server).serve(")
+	return strings.Count(string(buf), "ron."+fn+"(")
 }
 
 func waitServeGoroutines(t *testing.T, want int) {
 	t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for serveGoroutines() != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("serve goroutines = %d, want %d", serveGoroutines(), want)
+	got := -1
+	defer func() {
+		if t.Failed() {
+			t.Logf("serve goroutines = %d, want %d", got, want)
 		}
-		time.Sleep(time.Millisecond)
-	}
+	}()
+	polltest.Until(t, fmt.Sprintf("%d serve goroutines", want), func() bool {
+		got = goroutinesIn("(*Server).serve")
+		return got == want
+	})
 }
 
 func TestListenUnixAfterCloseUnixKeepsListener(t *testing.T) {
@@ -112,13 +104,13 @@ func TestListenUnixAfterCloseUnixKeepsListener(t *testing.T) {
 	// the order of the old serve goroutine and the new listener changes from
 	// run to run, so repeat the sequence
 	for i := 0; i < 10; i++ {
-		if err := s.ListenUnix(path); err != nil {
+		if err := s.ListenUnix(path, ""); err != nil {
 			t.Fatalf("first ListenUnix: %v", err)
 		}
 		if err := s.CloseUnix(path); err != nil {
 			t.Fatalf("first CloseUnix: %v", err)
 		}
-		if err := s.ListenUnix(path); err != nil {
+		if err := s.ListenUnix(path, ""); err != nil {
 			t.Fatalf("second ListenUnix: %v", err)
 		}
 

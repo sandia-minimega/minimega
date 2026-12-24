@@ -34,16 +34,22 @@ const stringTemplate = `{
 	{{ if .Suggest }}
 	Suggest: {{ .Suggest }},
 	{{ end }}
-	Call: wrapSimpleCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+	Call: {{ if .ValidateUnlocked }}wrapSimpleCLI{{ else }}wrapVMConfigCLI{{ end }}(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 		if len(c.StringArgs) == 0 {
-			r.Response = ns.vmConfig.{{ .Field }}
+			r.Response = ns.{{ if .ValidateUnlocked }}activeVMConfig(){{ else }}vmConfig{{ end }}.{{ .Field }}
 			return nil
 		}
 
 		{{ if .Validate }}
-		if err := {{.Validate}}(ns.vmConfig, c.StringArgs["value"]); err != nil {
+		if err := {{.Validate}}(ns.{{ if .ValidateUnlocked }}activeVMConfig(){{ else }}vmConfig{{ end }}, c.StringArgs["value"]); err != nil {
 			return err
 		}
+		{{ end }}
+
+		{{ if .ValidateUnlocked }}
+		// the check above can run QEMU, so it does not hold the lock
+		ns.configLock.Lock()
+		defer ns.configLock.Unlock()
 		{{ end }}
 
 		{{ if .Path }}
@@ -71,7 +77,7 @@ const sliceTemplate = `{
 	{{ if .Suggest }}
 	Suggest: {{ .Suggest }},
 	{{ end }}
-	Call: wrapSimpleCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+	Call: wrapVMConfigCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 		if len(c.ListArgs) == 0 {
 			if len(ns.vmConfig.{{ .Field }}) == 0 {
 				return nil
@@ -119,7 +125,7 @@ const mapTemplate = `{
 	{{ if .Suggest }}
 	Suggest: {{ .Suggest }},
 	{{ end }}
-	Call: wrapSimpleCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+	Call: wrapVMConfigCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 		if c.StringArgs["key"] == "" {
 			var b bytes.Buffer
 
@@ -174,7 +180,7 @@ const numTemplate = `{
 	{{ if .Suggest }}
 	Suggest: {{ .Suggest }},
 	{{ end }}
-	Call: wrapSimpleCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+	Call: wrapVMConfigCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 		if len(c.StringArgs) == 0 {
 			{{- if .Signed }}
 			r.Response = strconv.FormatInt(ns.vmConfig.{{ .Field }}, 10)
@@ -215,7 +221,7 @@ const boolTemplate = `{
 		"vm config {{ . }} [true,false]",
 		{{- end }}
 	},
-	Call: wrapSimpleCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+	Call: wrapVMConfigCLI(func (ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 		if len(c.BoolArgs) == 0 {
 			r.Response = strconv.FormatBool(ns.vmConfig.{{ .Field }})
 			return nil
@@ -322,6 +328,12 @@ func (v *{{ $type }} ) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) er
 		}
 
 		config := strings.Fields(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // WriteConfig writes an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {

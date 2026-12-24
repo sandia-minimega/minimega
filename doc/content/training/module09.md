@@ -280,9 +280,9 @@ All readers on foo would see the original message, and all readers on bar will s
 
 ##
 
-Also in this example, the pipeline stays running until one of the pipeline stages is closed.
+Also in this example, the pipeline stays running until its last stage ends.
 
-We can shutdown the entire pipeline using the minimega CLI either by clearing the plumber, or by simply closing the first pipe in the pipeline, foo:
+We can shutdown the entire pipeline using the minimega CLI by clearing the plumber. We can also simply close the first pipe in the pipeline, foo, and the pipeline ends when the later stages finish their work:
 
 ```text
 minimega$ plumb foo "sed s/foo/moo/" bar
