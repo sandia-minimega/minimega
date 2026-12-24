@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -64,12 +65,12 @@ func meshTStart(t *testing.T) *meshtest.Net {
 
 	oldNode, oldIOM, oldPlumber, oldBase := meshageNode, iom, plumber, *f_iomBase
 	oldCommand, oldResponse := meshageCommandChan, meshageResponseChan
-	oldLaunch, oldVMResponse := meshageVMLaunchChan, meshageVMResponseChan
+	oldLaunch := meshageVMLaunchChan
 
 	meshageNode = node
 	*f_iomBase = filepath.Join(t.TempDir(), "files")
 	meshageCommandChan, meshageResponseChan = make(chan *meshage.Message, 1024), make(chan *meshage.Message, 1024)
-	meshageVMLaunchChan, meshageVMResponseChan = make(chan *meshage.Message, 1024), make(chan *meshage.Message, 1024)
+	meshageVMLaunchChan = make(chan *meshage.Message, 1024)
 	if err := iomeshageStart(node); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func meshTStart(t *testing.T) *meshtest.Net {
 
 		meshageNode, iom, plumber, *f_iomBase = oldNode, oldIOM, oldPlumber, oldBase
 		meshageCommandChan, meshageResponseChan = oldCommand, oldResponse
-		meshageVMLaunchChan, meshageVMResponseChan = oldLaunch, oldVMResponse
+		meshageVMLaunchChan = oldLaunch
 	})
 
 	return net
@@ -354,5 +355,81 @@ func TestMeshLaunchTimeout(t *testing.T) {
 	want := []string{hostname + "||timed out waiting for kn1 to launch VMs"}
 	if diff := cmp.Diff(want, meshTLaunch(t, "kn1", 1)); diff != "" {
 		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: a late response to an old launch went back into the channel again and
+// again, which used a full CPU core, and no later launch timed out.
+func TestMeshLaunchStaleResponse(t *testing.T) {
+	net := meshTStart(t)
+	logged := cliTLog(t)
+	meshTTimeout(t, 300*time.Millisecond)
+
+	kn1 := net.Join("kn1", nil)
+	if _, err := kn1.Set([]string{hostname}, meshageVMResponse{TID: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{hostname + "||timed out waiting for kn1 to launch VMs"}
+	if diff := cmp.Diff(want, meshTLaunch(t, "kn1", 1)); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+	polltest.Until(t, "the stale response is in the log", func() bool {
+		return logged("no launch waits for the response with TID 1") == 1
+	})
+}
+
+// TestMeshLaunchParallel checks that each of the launches that wait at the same
+// time gets its own response. The peer answers in the reverse order.
+func TestMeshLaunchParallel(t *testing.T) {
+	net := meshTStart(t)
+	kn1 := net.Join("kn1", nil)
+
+	const launches = 8
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+
+		var resps []meshageVMResponse
+		for range launches {
+			m := (<-kn1.Receive()).Body.(meshageVMLaunch)
+			resps = append(resps, meshageVMResponse{TID: m.TID, Errors: []string{fmt.Sprint("for ", len(m.Names))}})
+		}
+		for _, resp := range slices.Backward(resps) {
+			kn1.Set([]string{hostname}, resp)
+		}
+	}()
+
+	cliTParallel(launches, func(i int) {
+		n := i + 1
+		if diff := cmp.Diff([]string{fmt.Sprintf("kn1|%d|for %d", n, n)}, meshTLaunch(t, "kn1", n)); diff != "" {
+			t.Errorf("responses to the launch of %d VMs (-want +got):\n%s", n, diff)
+		}
+	})
+	<-answered
+
+	meshageVMWaitersLock.Lock()
+	defer meshageVMWaitersLock.Unlock()
+	if n := len(meshageVMWaiters); n != 0 {
+		t.Errorf("%d launches wait after the last response, want 0", n)
+	}
+}
+
+// TestMeshLaunchSecondResponse checks that a second response for a launch does
+// not block and does not replace the first one.
+func TestMeshLaunchSecondResponse(t *testing.T) {
+	tid, answer := meshageVMWait()
+	defer meshageVMForget(tid)
+
+	polltest.Within(t, "the delivery of two responses", func() {
+		for _, e := range []string{"first", "second"} {
+			meshageVMDeliver(meshageVMResponse{TID: tid, Errors: []string{e}})
+		}
+	})
+	if diff := cmp.Diff([]string{"first"}, (<-answer).Errors); diff != "" {
+		t.Errorf("errors of the response (-want +got):\n%s", diff)
+	}
+	if n := len(answer); n != 0 {
+		t.Errorf("%d more responses, want 0", n)
 	}
 }

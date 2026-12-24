@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -71,12 +72,15 @@ type meshNode interface {
 var (
 	meshageNode meshNode
 
-	meshageCommandChan    = make(chan *meshage.Message, 1024)
-	meshageResponseChan   = make(chan *meshage.Message, 1024)
-	meshageVMLaunchChan   = make(chan *meshage.Message, 1024)
-	meshageVMResponseChan = make(chan *meshage.Message, 1024)
+	meshageCommandChan  = make(chan *meshage.Message, 1024)
+	meshageResponseChan = make(chan *meshage.Message, 1024)
+	meshageVMLaunchChan = make(chan *meshage.Message, 1024)
 
 	meshageTimeout atomic.Int64 // a time.Duration, 0 is no timeout
+
+	// meshageVMWaiters has the channel of each launch that waits, by TID
+	meshageVMWaiters     = map[int32]chan meshageVMResponse{}
+	meshageVMWaitersLock sync.Mutex
 )
 
 func init() {
@@ -152,7 +156,7 @@ func meshageMux(messages <-chan *meshage.Message) {
 		case meshageVMLaunch:
 			meshageVMLaunchChan <- m
 		case meshageVMResponse:
-			meshageVMResponseChan <- m
+			meshageVMDeliver(m.Body.(meshageVMResponse))
 		case iomeshage.Message:
 			iom.Messages <- m
 		case miniplumber.Message:
@@ -309,15 +313,17 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 	out := make(chan minicli.Responses)
 
 	to := []string{host}
+	tid, answer := meshageVMWait()
 	msg := meshageVMLaunch{
 		QueuedVMs: queued,
 		Namespace: namespace,
-		TID:       rand.Int31(),
+		TID:       tid,
 		From:      hostname,
 	}
 
 	go func() {
 		defer close(out)
+		defer meshageVMForget(tid)
 
 		sent, err := meshageNode.Set(to, msg)
 		if err == nil && len(sent) == 0 {
@@ -331,29 +337,58 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 
 		log.Info("VM schedule sent to %v, waiting on response", host)
 
-		for {
-			// wait on a response from the client
-			select {
-			case resp := <-meshageVMResponseChan:
-				body := resp.Body.(meshageVMResponse)
-				if body.TID != msg.TID {
-					// put it back for another goroutine to pick up...
-					meshageVMResponseChan <- resp
-				} else {
-					resp := meshageLaunchResponse(host, queued, body)
-
-					out <- minicli.Responses{resp}
-					return
-				}
-			case <-meshageExpired():
-				// Didn't hear back from the node within the timeout
-				out <- errResp(fmt.Errorf("timed out waiting for %v to launch VMs", host))
-				return
-			}
+		// wait on a response from the client
+		select {
+		case body := <-answer:
+			out <- minicli.Responses{meshageLaunchResponse(host, queued, body)}
+		case <-meshageExpired():
+			// Didn't hear back from the node within the timeout
+			out <- errResp(fmt.Errorf("timed out waiting for %v to launch VMs", host))
 		}
 	}()
 
 	return out
+}
+
+// meshageVMWait returns a new TID and the channel that gets its response, until
+// meshageVMForget.
+func meshageVMWait() (int32, <-chan meshageVMResponse) {
+	meshageVMWaitersLock.Lock()
+	defer meshageVMWaitersLock.Unlock()
+
+	for {
+		tid := rand.Int31()
+		if _, ok := meshageVMWaiters[tid]; !ok {
+			c := make(chan meshageVMResponse, 1)
+			meshageVMWaiters[tid] = c
+			return tid, c
+		}
+	}
+}
+
+func meshageVMForget(tid int32) {
+	meshageVMWaitersLock.Lock()
+	defer meshageVMWaitersLock.Unlock()
+
+	delete(meshageVMWaiters, tid)
+}
+
+// meshageVMDeliver gives resp to the launch that waits for it. It does not block.
+func meshageVMDeliver(resp meshageVMResponse) {
+	meshageVMWaitersLock.Lock()
+	c, ok := meshageVMWaiters[resp.TID]
+	meshageVMWaitersLock.Unlock()
+
+	if !ok {
+		log.Warn("no launch waits for the response with TID %d", resp.TID)
+		return
+	}
+
+	// the channel has room for one response
+	select {
+	case c <- resp:
+	default:
+	}
 }
 
 // meshageExpired returns a channel that gets a value after the mesh timeout.

@@ -206,6 +206,13 @@ you hold it, take only the lock of the bridges or the lock of the VLANs, which
 the texts need. You can hold `namespaceLock` or `VM.lock` when you call
 `writeState`. Do not hold `tapMu`.
 
+<a id="TOC_1.2.12."></a>
+
+#### `meshageVMWaitersLock`
+
+`meshageVMWaitersLock` protects the list of the launches that wait for a peer.
+Do not acquire another lock, and do not send a message, while you hold it.
+
 <a id="TOC_1.3."></a>
 
 ### Hierarchy of locks
