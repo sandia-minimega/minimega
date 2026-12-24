@@ -161,8 +161,8 @@ func TestDial(t *testing.T) {
 			cfg:  fakeConfig{capsReply: "null"},
 			check: func(t *testing.T, _ *fake, err error) {
 				t.Helper()
-				if got := errText(err); got != "failed success" {
-					t.Errorf("Dial() = %q, want %q", got, "failed success")
+				if !errors.Is(err, io.EOF) {
+					t.Errorf("Dial() = %v, want %v", err, io.EOF)
 				}
 			},
 		},
@@ -172,8 +172,10 @@ func TestDial(t *testing.T) {
 		f := newFake(t, fakeConfig{})
 		f.dial(t)
 
+		got := f.commands()
+		delete(got[0], "id") // TestDialOldReply covers the id
 		want := []map[string]interface{}{{"execute": "qmp_capabilities"}}
-		if diff := cmp.Diff(want, f.commands()); diff != "" {
+		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("commands (-want +got):\n%s", diff)
 		}
 	})
@@ -210,6 +212,7 @@ func TestDialDeadline(t *testing.T) {
 	}{
 		{"no greeting", ""},
 		{"no capabilities reply", defaultGreeting + "\n"},
+		{"only an old reply", defaultGreeting + "\n" + okReply + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, err := net.Listen("unix", filepath.Join(t.TempDir(), "qmp"))

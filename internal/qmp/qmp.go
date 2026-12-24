@@ -97,8 +97,11 @@ func (q *Conn) connect(s string, deadline time.Time) error {
 		return err
 	}
 
+	// unique, so that the answer to an earlier handshake does not have it
+	id := fmt.Sprintf("minimega-%d", time.Now().UnixNano())
 	v = map[string]interface{}{
 		"execute": "qmp_capabilities",
+		"id":      id,
 	}
 	err = q.enc.Encode(&v)
 	if err != nil {
@@ -106,11 +109,12 @@ func (q *Conn) connect(s string, deadline time.Time) error {
 		return err
 	}
 
-	v, err = q.read()
+	v, err = q.handshakeReply(id)
 	if err != nil {
 		conn.Close()
 		return err
 	}
+	delete(v, "id")
 	if !success(v) {
 		conn.Close()
 		return errors.New("failed success")
@@ -125,6 +129,31 @@ func (q *Conn) connect(s string, deadline time.Time) error {
 	q.ready = true
 
 	return nil
+}
+
+// handshakeReply reads until the answer with the id comes. QEMU can first send
+// events, and the answer to a command of an earlier connection, which is skipped.
+func (q *Conn) handshakeReply(id string) (map[string]interface{}, error) {
+	for {
+		v, err := q.read()
+		if err != nil {
+			return nil, err
+		}
+
+		switch {
+		case v["event"] != nil:
+			// nothing reads the events yet, so do not wait for space
+			select {
+			case q.messageAsync <- v:
+			default:
+				log.Warn("qmp dropped the event %v of the handshake", v["event"])
+			}
+		case v["id"] == id:
+			return v, nil
+		default:
+			log.Info("qmp skipped the answer to an earlier command")
+		}
+	}
 }
 
 func success(v map[string]interface{}) bool {

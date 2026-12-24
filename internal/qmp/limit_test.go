@@ -5,10 +5,15 @@
 package qmp
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -149,8 +154,60 @@ func TestReplyPeerCloses(t *testing.T) {
 	})
 }
 
-// A QEMU that does not run for a time answers later, and the next command gets its own answer.
-func TestQEMULateReply(t *testing.T) {
+// Bug: QEMU can answer a command of the last connection on the new one. The handshake
+// took that answer as its own, so each command got the answer to the command before it.
+func TestDialOldReply(t *testing.T) {
+	const event = `{"event":"STOP"}`
+
+	earlier := newFake(t, fakeConfig{})
+	earlier.dial(t)
+	id := fmt.Sprint(earlier.commands()[0]["id"])
+
+	for _, tc := range []struct{ name, old string }{
+		{"success", okReply},
+		{"error", errorReply},
+		{"of an earlier handshake", fmt.Sprintf(`{"return":{},"id":%q}`, id)},
+		{"null", "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := replyWith(`{"return":{"status":"running"}}`)
+			cfg.greeting = strings.Join([]string{defaultGreeting, tc.old, event}, "\n")
+			q := newFake(t, cfg).dial(t)
+
+			got, err := q.Status()
+			if diff := cmp.Diff(map[string]interface{}{"status": "running"}, got); err != nil || diff != "" {
+				t.Errorf("Status(): error %v (-want +got):\n%s", err, diff)
+			}
+			polltest.Within(t, "the event", func() { got = q.Message() })
+			if diff := cmp.Diff(decode(t, event), got); diff != "" {
+				t.Errorf("Message() (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// nothing reads the events before the end of the handshake
+	t.Run("many events", func(t *testing.T) {
+		f := newFake(t, fakeConfig{greeting: defaultGreeting + strings.Repeat("\n"+event, 1025)})
+
+		var q Conn
+		var err error
+		polltest.Within(t, "the handshake", func() { q, err = Dial(f.path) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(q.messageAsync)
+		f.hangup()
+		drain(&q)
+		if n != 1024 {
+			t.Errorf("%v events, want 1024", n)
+		}
+	})
+}
+
+// qmpTQEMU starts a QEMU that ends with the test. It returns the process and the
+// path of the QMP socket.
+func qmpTQEMU(t *testing.T) (*exec.Cmd, string) {
+	t.Helper()
 	testenv.RequireCommands(t, "qemu-system-x86_64")
 
 	path := filepath.Join(t.TempDir(), "qmp")
@@ -167,6 +224,13 @@ func TestQEMULateReply(t *testing.T) {
 		_, err := os.Stat(path)
 		return err == nil
 	})
+
+	return cmd, path
+}
+
+// A QEMU that does not run for a time answers later, and the next command gets its own answer.
+func TestQEMULateReply(t *testing.T) {
+	cmd, path := qmpTQEMU(t)
 	q, err := Dial(path)
 	if err != nil {
 		t.Fatal(err)
@@ -194,4 +258,76 @@ func TestQEMULateReply(t *testing.T) {
 		s, err := q.Status()
 		return err == nil && s["running"] == true
 	})
+}
+
+// QEMU answers a command of the last connection after the greeting of the new one.
+func TestQEMUOldReply(t *testing.T) {
+	cmd, path := qmpTQEMU(t)
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+
+	// the memory does not fit in the FIFO, so the command runs until the test reads it all
+	last, err := Dial(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		last.conn.Close()
+		drain(&last)
+	})
+	qmpTLimits(t, time.Minute, 100*time.Millisecond)
+	if err := last.Pmemsave(fifo, 4<<20); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("Pmemsave() to a FIFO = %v, want %v", err, ErrTimeout)
+	}
+	polltest.UntilWithin(t, "QEMU runs the command", 30*time.Second, func() bool {
+		n, _ := r.Read(make([]byte, 1))
+		return n == 1
+	})
+	last.conn.Close()
+
+	// this proxy lets the command end when QEMU has sent the greeting
+	l, err := net.Listen("unix", filepath.Join(t.TempDir(), "proxy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		client, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		server, err := net.Dial("unix", path)
+		if err != nil {
+			return
+		}
+		defer server.Close()
+
+		answers := bufio.NewReader(server)
+		greeting, _ := answers.ReadString('\n')
+		io.Copy(io.Discard, r)
+		io.WriteString(client, greeting)
+		go io.Copy(server, client)
+		io.Copy(client, answers)
+	}()
+
+	q, err := DialDeadline(l.Addr().String(), time.Now().Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		drain(&q)
+	})
+	if s, err := q.Status(); err != nil || s["status"] != "prelaunch" {
+		t.Errorf("Status() = %v, %v; want the status prelaunch", s, err)
+	}
 }

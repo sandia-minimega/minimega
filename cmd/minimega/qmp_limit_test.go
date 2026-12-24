@@ -28,6 +28,12 @@ func qmpTLimits(t *testing.T, limit time.Duration) {
 	t.Cleanup(func() { qmp.ReplyLimit, qmp.LongReplyLimit = short, long })
 }
 
+// qmpTCaps gives the answer of QEMU to cmd, the capabilities command of a
+// handshake. It has the id of the command.
+func qmpTCaps(cmd map[string]interface{}) interface{} {
+	return map[string]interface{}{"return": map[string]interface{}{}, "id": cmd["id"]}
+}
+
 // qmpTHold gives a QMP handler that holds its answer to the first command whose
 // QMP name or HMP line starts with name, until answer is called or the test ends.
 func qmpTHold(t *testing.T, name string) (handler func(map[string]interface{}) interface{}, answer func()) {
