@@ -23,6 +23,7 @@ import (
 	"github.com/Harvey-OS/ninep/protocol"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
+	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/minitunnel"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -243,6 +244,20 @@ func ccTVM(t *testing.T, ns *Namespace, id int, name string, g *ccTGuest) *Conta
 	return vm
 }
 
+// ccTIOM gives iom the files folder of the test and a mesh with one node.
+func ccTIOM(t *testing.T) {
+	t.Helper()
+
+	i, err := iomeshage.New(*f_iomBase, &meshage.Node{}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	old := iom
+	iom = i
+	t.Cleanup(func() { iom = old })
+}
+
 // ccTTable returns the rows that cmd gives.
 func ccTTable(t *testing.T, ns *Namespace, cmd string) [][]string {
 	t.Helper()
@@ -253,6 +268,76 @@ func ccTTable(t *testing.T, ns *Namespace, cmd string) [][]string {
 	}
 
 	return rows
+}
+
+func TestCCCommandErrors(t *testing.T) {
+	ns := nsTNew(t, "ccerr")
+	vm := ccTVM(t, ns, 1, "vm", nil)
+
+	for cmd, want := range map[string]string{
+		"cc exec stdout=x":                "missing command",
+		"cc exec-once stdout=x":           "missing command",
+		"cc background stdout=x":          "missing command",
+		"cc background-once stdout=x":     "missing command",
+		"cc process kill x":               "invalid PID: `x`",
+		"cc process list nosuch":          "vm not found: nosuch",
+		"cc process list vm":              "no client with uuid: " + vm.UUID,
+		"cc test-conn tcp h x wait 5s":    `invalid port x: strconv.Atoi: parsing "x": invalid syntax`,
+		"cc test-conn tcp h 80 wait x":    `invalid wait duration x: time: invalid duration "x"`,
+		"cc test-conn udp h 80 wait 5s !": "unable to decode base64 packet string: illegal base64 data at input byte 0",
+		"cc responses nosuch":             "no such prefix: `nosuch`",
+		"cc responses 9":                  "no responses for 9",
+		"cc exitcode x vm":                "invalid command ID provided",
+		"cc exitcode 1 vm":                "unable to get exit code: no client " + vm.UUID,
+		"cc exitcode 1 nosuch":            "unable to get exit code: no client nosuch",
+		"cc delete command 9":             "command 9 not found",
+		"cc delete command nosuch":        "no such prefix: `nosuch`",
+		"cc delete response nosuch":       "no such prefix: `nosuch`",
+		"cc filter name":                  "malformed id=value pair: name",
+		"cc listen x":                     `strconv.Atoi: parsing "x": invalid syntax`,
+		"cc tunnel nosuch 1 h 2":          "vm not found: nosuch",
+		"cc tunnel vm x h 2":              `non-integer src: x : strconv.Atoi: parsing "x": invalid syntax`,
+		"cc tunnel vm 1 h x":              `non-integer dst: x : strconv.Atoi: parsing "x": invalid syntax`,
+		"cc tunnel vm 1 h 2":              "no such client: " + vm.UUID,
+		"cc tunnel close nosuch 1":        "vm not found: nosuch",
+		"cc tunnel close vm x":            "invalid format for tunnel ID",
+		"cc tunnel close vm 1":            "no such client: " + vm.UUID,
+		"cc tunnel list nosuch":           "vm not found: nosuch",
+		"cc tunnel list vm":               "no such client: " + vm.UUID,
+		"cc rtunnel x h 2":                `non-integer src: x : strconv.Atoi: parsing "x": invalid syntax`,
+		"cc rtunnel 1 h x":                `non-integer dst: x : strconv.Atoi: parsing "x": invalid syntax`,
+		"cc rtunnel 1 h 2":                "no clients connected",
+	} {
+		if got := runCmdErr(t, ns, cmd); got != want {
+			t.Errorf("%v: error = %q, want %q", cmd, got, want)
+		}
+	}
+	if n := len(ns.ccServer.GetCommands()); n != 0 {
+		t.Errorf("%d commands after the errors, want 0", n)
+	}
+}
+
+func TestCCAutoUpdateCommand(t *testing.T) {
+	for _, tc := range []struct{ ns, file string }{{"ccupdate", "ccupdate/miniccc"}, {DefaultNamespace, "miniccc.exe"}} {
+		t.Run(tc.ns, func(t *testing.T) {
+			ns := nsTNew(t, tc.ns)
+			ccTIOM(t)
+			if got, want := runCmdErr(t, ns, "cc auto-update true"), "no miniccc binaries found on the mesh"; got != want {
+				t.Errorf("error = %q, want %q", got, want)
+			}
+			path := filepath.Join(*f_iomBase, tc.file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cliTWrite(t, filepath.Dir(path), filepath.Base(path), "x")
+			for _, set := range []string{"true", "false"} {
+				runCmdOK(t, ns, "cc auto-update "+set)
+				if got := runCmdOK(t, ns, "cc auto-update")[0].Response; got != set {
+					t.Errorf("cc auto-update = %q, want %v", got, set)
+				}
+			}
+		})
+	}
 }
 
 // Bug: "clear cc responses", "clear cc", and "cc delete response all" reported
