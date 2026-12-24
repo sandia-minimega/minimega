@@ -811,3 +811,36 @@ func TestOVSContainerTap(t *testing.T) {
 		t.Errorf("%v exists after the reap", tap)
 	}
 }
+
+func TestOVSPortVLANs(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl", "ovs-ofctl")
+
+	_, br := newOVSBridge(t, "mmtpv")
+
+	want := map[string]int{}
+	var taps []string
+	for _, vlan := range []int{101, 0, 202, 303, 303} {
+		tap, err := br.CreateTap("", "", vlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanupLinks(t, tap)
+		taps, want[tap] = append(taps, tap), vlan
+	}
+	if err := br.SetTapQinQ(taps[2], 202); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := br.AddBond("mmtpvb", "active-backup", "off", false, map[string]int{taps[3]: 303, taps[4]: 303}, 303); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := PortVLANs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for tap, vlan := range want {
+		if v, ok := got[tap]; !ok || v != vlan {
+			t.Errorf("VLAN of tap %v = %v, %v, want %v", tap, v, ok, vlan)
+		}
+	}
+}

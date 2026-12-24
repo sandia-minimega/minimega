@@ -15,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/internal/recovery"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -209,6 +211,13 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		log.Warn("unable to save the bonds of vm %s: %v", vm.VMID, err)
 	}
 
+	// a new alias can get the name of an alias that is gone
+	if kvm.updateVLANAliases() {
+		if err := writeVMConfig(kvm); err != nil {
+			log.Warn("unable to save the VLANs of vm %s: %v", vm.VMID, err)
+		}
+	}
+
 	kvm.State = state
 
 	// a VM that QEMU runs is BUILDING until its first start
@@ -395,7 +404,15 @@ func readSavedConfig(ns *Namespace, id string) (VMConfig, error) {
 	}
 	defer f.Close()
 
-	if err := cfg.ReadConfig(f, ns.Name); err != nil {
+	err = cfg.ReadConfig(f, ns.Name)
+	if errors.Is(err, vlans.ErrUnallocated) {
+		if perr := usePortVLANs(&cfg, id); perr != nil {
+			err = fmt.Errorf("%w: %w", err, perr)
+		} else {
+			err = nil
+		}
+	}
+	if err != nil {
 		return cfg, fmt.Errorf("unable to read config: %w", err)
 	}
 
@@ -407,6 +424,64 @@ func readSavedConfig(ns *Namespace, id string) (VMConfig, error) {
 	}
 
 	return cfg, nil
+}
+
+// usePortVLANs gives each interface of cfg with UnknownVLAN the VLAN of its port
+// in Open vSwitch. An older minimega left the alias in the configuration after
+// "clear vlans". id is the ID of the VM. On an error, the interfaces with no port
+// keep UnknownVLAN.
+func usePortVLANs(cfg *VMConfig, id string) error {
+	body, err := os.ReadFile(filepath.Join(*f_base, id, "taps"))
+	if err != nil {
+		return fmt.Errorf("unable to read taps file: %w", err)
+	}
+	taps := strings.Split(string(body), "\n")
+
+	ports, err := bridge.PortVLANs()
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+	for i := range cfg.Networks {
+		nic := &cfg.Networks[i]
+		if nic.VLAN != UnknownVLAN {
+			continue
+		}
+
+		if i >= len(taps) {
+			errs = append(errs, errors.New("mismatch between tap and interface count"))
+			break
+		}
+
+		vlan, ok := ports[taps[i]]
+		if !ok {
+			errs = append(errs, fmt.Errorf("no port %q in Open vSwitch", taps[i]))
+			continue
+		}
+
+		// this blacklists a VLAN with no alias, so that no new alias gets it
+		if _, err := vlans.ParseVLAN("", strconv.Itoa(vlan)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		log.Warn("alias %q of vm %v has no VLAN, using VLAN %v of the port %v", nic.Alias, id, vlan, taps[i])
+		nic.VLAN = vlan
+	}
+
+	// as in ReadFieldConfig, a bond has the VLAN of its first connected interface
+	for i := range cfg.Bonds {
+		bond := &cfg.Bonds[i]
+		for _, idx := range bond.Interfaces {
+			if idx < len(cfg.Networks) && cfg.Networks[idx].VLAN >= 0 {
+				bond.VLAN = cfg.Networks[idx].VLAN
+				break
+			}
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // recoverQMP connects vm to its QEMU. A launch has no time limit, because QEMU
