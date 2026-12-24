@@ -108,6 +108,63 @@ func TestRecoverTapsRows(t *testing.T) {
 	}
 }
 
+// Bug: -recover skipped a host tap whose alias went away under an older minimega,
+// which did not change the taps file. The tap got no owner.
+func TestRecoverTapPortVLAN(t *testing.T) {
+	const header = "Bridge Tap VLAN Namespace\n"
+
+	for _, tc := range []struct {
+		name, rows string
+		want       map[string]int
+		black      []int
+		file       string // empty: no change
+	}{
+		{"VLAN with no alias", "lo nett0 ns//gone ns\n", map[string]int{"lo nett0": 150}, []int{150}, "lo nett0 150 ns\n"},
+		{"VLAN with a new alias", "lo nett1 ns//gone ns\n", map[string]int{"lo nett1": 102}, []int{}, "lo nett1 other//lan ns\n"},
+		{"no tag", "lo nett2 ns//gone ns\n", map[string]int{"lo nett2": 0}, []int{0}, "lo nett2 0 ns\n"},
+		{"alias that exists", "lo nett0 other//lan ns\n", map[string]int{"lo nett0": 102}, []int{}, ""},
+		{"port is gone", "lo nett0 ns//gone ns\nlo nett3 ns//gone ns\n", map[string]int{"lo nett0": 150}, []int{150}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nsTRegistry(t)
+			o := vmTNewOVS(t)
+			netTPorts(t, o, map[string]string{"nett0": "150", "nett1": "102", "nett2": `["set",[]]`})
+			logged := cliTLog(t)
+			if err := vlans.AddAlias("other", "lan", 102); err != nil {
+				t.Fatal(err)
+			}
+			cliTWrite(t, *f_base, "taps", header+tc.rows)
+			if err := recoverHostTaps(); err != nil {
+				t.Fatal(err)
+			}
+
+			if diff := cmp.Diff(tc.want, netTHostTaps()); diff != "" {
+				t.Errorf("host taps (-want +got):\n%s", diff)
+			}
+			var names []string
+			for tap := range tc.want {
+				names = append(names, strings.TrimPrefix(tap, "lo "))
+			}
+			if ns := GetOrCreateNamespace("ns"); !slices.Equal(ns.listNames(ns.Taps), names) {
+				t.Errorf("taps of the namespace %v, want %v", ns.listNames(ns.Taps), names)
+			}
+			if got := vlans.GetBlacklist(); !slices.Equal(got, tc.black) {
+				t.Errorf("blacklist %v, want %v", got, tc.black)
+			}
+			want := header + tc.rows
+			if tc.file != "" {
+				want = header + tc.file
+			}
+			if got := netTFile(t, "taps"); got != want {
+				t.Errorf("taps file %q, want %q", got, want)
+			}
+			if n := logged(`unable to get VLAN ID for alias ns//gone on host tap nett3: unallocated: no port "nett3" in Open vSwitch`); (n == 1) != (tc.name == "port is gone") {
+				t.Errorf("%d messages about a port that is gone", n)
+			}
+		})
+	}
+}
+
 // Bug: a row of the taps file made a namespace with a name that no command accepts.
 func TestRecoverTapsBadNamespace(t *testing.T) {
 	nsTRegistry(t)

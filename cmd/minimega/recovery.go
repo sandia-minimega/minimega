@@ -454,14 +454,8 @@ func usePortVLANs(cfg *VMConfig, id string) error {
 			break
 		}
 
-		vlan, ok := ports[taps[i]]
-		if !ok {
-			errs = append(errs, fmt.Errorf("no port %q in Open vSwitch", taps[i]))
-			continue
-		}
-
-		// this blacklists a VLAN with no alias, so that no new alias gets it
-		if _, err := vlans.ParseVLAN("", strconv.Itoa(vlan)); err != nil {
+		vlan, err := portVLAN(ports, taps[i])
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -482,6 +476,17 @@ func usePortVLANs(cfg *VMConfig, id string) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// portVLAN returns the VLAN of tap in ports, the result of bridge.PortVLANs. It
+// blacklists a VLAN with no alias, so that no new alias gets it.
+func portVLAN(ports map[string]int, tap string) (int, error) {
+	vlan, ok := ports[tap]
+	if !ok {
+		return 0, fmt.Errorf("no port %q in Open vSwitch", tap)
+	}
+
+	return vlans.ParseVLAN("", strconv.Itoa(vlan))
 }
 
 // recoverQMP connects vm to its QEMU. A launch has no time limit, because QEMU

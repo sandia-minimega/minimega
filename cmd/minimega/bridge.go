@@ -332,6 +332,8 @@ func recoverHostTaps() error {
 		var (
 			scanner = bufio.NewScanner(f)
 			skip    = true
+
+			fromPort, bad bool
 		)
 
 		for scanner.Scan() {
@@ -341,13 +343,22 @@ func recoverHostTaps() error {
 				continue
 			}
 
-			if err := recoverHostTap(scanner.Text()); err != nil {
+			port, err := recoverHostTap(scanner.Text())
+			if err != nil {
 				log.Error("skipping row %q of the taps file: %v", scanner.Text(), err)
+				bad = true
 			}
+			fromPort = fromPort || port
 		}
 
 		if err := scanner.Err(); err != nil {
 			return fmt.Errorf("unable to process taps file: %w", err)
+		}
+
+		// a new alias can get the name of an alias that is gone. The write would lose
+		// a bad row, which a later recovery can still read.
+		if fromPort && !bad {
+			writeState("taps", hostTapInfo)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("unable to open taps file: %w", err)
@@ -356,11 +367,13 @@ func recoverHostTaps() error {
 	return nil
 }
 
-// recoverHostTap adds the host tap of one row of the taps file to its bridge.
-func recoverHostTap(line string) error {
+// recoverHostTap adds the host tap of one row of the taps file to its bridge. It
+// returns true when the row has an alias that is gone, and the VLAN is from the port
+// of the tap: an older minimega left the alias in the file after "clear vlans".
+func recoverHostTap(line string) (bool, error) {
 	r, err := parseHostTap(line)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// find the VLAN first, so that a bad row makes no bridge
@@ -369,18 +382,33 @@ func recoverHostTap(line string) error {
 		// the number of a VLAN with no alias; an alias can look like a number
 		vlan, err = vlans.ParseVLAN("", r.alias)
 	}
+	fromPort := errors.Is(err, vlans.ErrUnallocated)
+	if fromPort {
+		ports, perr := bridge.PortVLANs()
+		if perr == nil {
+			vlan, perr = portVLAN(ports, r.tap)
+		}
+		if perr != nil {
+			err = fmt.Errorf("%w: %w", err, perr)
+		} else {
+			err = nil
+		}
+	}
 	if err != nil {
-		return fmt.Errorf("unable to get VLAN ID for alias %s on host tap %s: %w", r.alias, r.tap, err)
+		return false, fmt.Errorf("unable to get VLAN ID for alias %s on host tap %s: %w", r.alias, r.tap, err)
 	}
 
 	br, err := bridges.Get(r.bridge)
 	if err != nil {
-		return fmt.Errorf("unable to get bridge %s for host tap %s: %w", r.bridge, r.tap, err)
+		return false, fmt.Errorf("unable to get bridge %s for host tap %s: %w", r.bridge, r.tap, err)
 	}
 
+	if fromPort {
+		log.Warn("alias %q of host tap %v has no VLAN, using VLAN %v of its port", r.alias, r.tap, vlan)
+	}
 	br.RecoverTap(r.tap, "", vlan, true)
 	if r.namespace == "" {
-		return nil
+		return fromPort, nil
 	}
 
 	br.SetTapOwner(r.tap, r.namespace, "")
@@ -388,13 +416,13 @@ func recoverHostTap(line string) error {
 	// no command accepts such a name, so make no namespace for it
 	if !validName.MatchString(r.namespace) {
 		log.Error("no namespace has host tap %v: bad namespace name %q", r.tap, r.namespace)
-		return nil
+		return fromPort, nil
 	}
 
 	ns := GetOrCreateNamespace(r.namespace)
 	ns.addName(ns.Taps, r.tap)
 
-	return nil
+	return fromPort, nil
 }
 
 // cleanKeep returns the mirror kinds that the clean-up at start keeps. With
