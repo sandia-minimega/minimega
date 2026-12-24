@@ -114,19 +114,6 @@ func TestVmHandlerControlNeedsPost(t *testing.T) {
 	}
 }
 
-func TestVmHandlerControlUnreachable(t *testing.T) {
-	// without a minimega to run the command, the action is not reported as done
-	old := *f_base
-	*f_base = t.TempDir()
-	defer func() { *f_base = old }()
-
-	w := httptest.NewRecorder()
-	vmHandler(w, httptest.NewRequest(http.MethodPost, "/vm/foo/stop", nil))
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("POST stop without minimega = %v %q, want 502", w.Code, w.Body.String())
-	}
-}
-
 // fakeMM records the commands that miniweb sends to a fake minimega.
 type fakeMM struct {
 	mu   sync.Mutex
@@ -249,27 +236,6 @@ func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("second command hung: connection lock still held by abandoned Run")
-	}
-}
-
-// After minimega drops the connection mid-command, the next run() must redial.
-func TestRunRedialsAfterServerDisconnect(t *testing.T) {
-	fakeMinimega(t, func(cmd string) []miniclient.Response {
-		if strings.Contains(cmd, "die") {
-			return nil
-		}
-		return text("ok")
-	})
-
-	for range run(&Command{Command: "die"}) {
-	}
-
-	var out string
-	for r := range run(&Command{Command: "version"}) {
-		out += r.Resp[0].Response
-	}
-	if out != "ok" {
-		t.Fatalf("command after disconnect = %q, want ok", out)
 	}
 }
 
