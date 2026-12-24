@@ -349,6 +349,8 @@ func main() {
 
 	commandSocketStart()
 
+	done := make(chan struct{})
+
 	if !*f_nostdin {
 		// start status handler
 		go func() {
@@ -358,7 +360,7 @@ func main() {
 
 			for {
 				select {
-				case <-shutdown:
+				case <-done:
 					delStatusMessageChannel("localcli")
 					return
 				case s := <-status:
@@ -377,7 +379,9 @@ func main() {
 		}()
 	}
 
+	// only main receives from shutdown: a signal is sent one time
 	sig := <-shutdown
+	close(done)
 	if sig != nil {
 		log.Warn("caught Ctrl-C, shutting down")
 
