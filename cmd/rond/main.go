@@ -160,6 +160,9 @@ func commandSocket() {
 	commandSocketAccept(l)
 }
 
+// acceptRetryDelay is the pause after a failed accept.
+var acceptRetryDelay = time.Second
+
 // commandSocketAccept handles each client of l until l closes.
 func commandSocketAccept(l net.Listener) {
 	for {
@@ -167,7 +170,10 @@ func commandSocketAccept(l net.Listener) {
 		if errors.Is(err, net.ErrClosed) {
 			return
 		} else if err != nil {
+			// without free descriptors, Accept fails at once each time
 			log.Error("commandSocket: accept: %v", err)
+			time.Sleep(acceptRetryDelay)
+			continue
 		}
 		log.Infoln("client connected")
 

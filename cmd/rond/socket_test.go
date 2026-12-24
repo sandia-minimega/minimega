@@ -1,0 +1,102 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package main
+
+import (
+	"errors"
+	"net"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+)
+
+// flakyListener fails the first accept.
+type flakyListener struct {
+	net.Listener
+	failed bool
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if !l.failed {
+		l.failed = true
+		return nil, errors.New("too many open files")
+	}
+	return l.Listener.Accept()
+}
+
+// serveSocket serves the command socket until the test ends, and returns a
+// client.
+func serveSocket(t *testing.T) *Conn {
+	t.Helper()
+	newRond(t)
+
+	old := acceptRetryDelay
+	acceptRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { acceptRetryDelay = old })
+
+	path := filepath.Join(t.TempDir(), "rond")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// an error of accept ended rond with a panic
+		commandSocketAccept(&flakyListener{Listener: l})
+	}()
+	t.Cleanup(func() {
+		l.Close()
+		<-done
+	})
+
+	c, err := Dial(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.conn.Close() })
+
+	return c
+}
+
+// run returns the text and the errors of the responses to a command.
+func run(t *testing.T, c *Conn, cmd string) (texts, errs []string) {
+	t.Helper()
+
+	polltest.Within(t, cmd, func() {
+		for resp := range c.Run(cmd) {
+			texts = append(texts, resp.Rendered)
+			errs = append(errs, resp.Resp.Error())
+		}
+	})
+	return texts, errs
+}
+
+func TestCommandSocket(t *testing.T) {
+	c := serveSocket(t)
+
+	for _, tc := range []struct{ cmd, text, err string }{
+		{"filter", "h: (*ron.Filter)(nil)", ""},
+		{"clear filter", "", ""},
+		{"filter x", "", "Error (h): malformed id=value pair: x"},
+		{"# comment", "", ""},
+		{"filter", "h: (*ron.Filter)(nil)", ""},
+	} {
+		texts, errs := run(t, c, tc.cmd)
+		if !slices.Equal(texts, []string{tc.text}) || !slices.Equal(errs, []string{tc.err}) {
+			t.Errorf("%v = %q, errors %q, want %q, %q", tc.cmd, texts, errs, tc.text, tc.err)
+		}
+	}
+
+	if texts, _ := run(t, c, "test-two"); !slices.Equal(texts, []string{"h: one", "h: two"}) {
+		t.Errorf("test-two = %q, want one and two", texts)
+	}
+	if texts, _ := run(t, c, ""); texts != nil {
+		t.Errorf("an empty command has the responses %q", texts)
+	}
+}
