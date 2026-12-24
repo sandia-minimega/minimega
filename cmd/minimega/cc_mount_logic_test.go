@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -39,6 +40,24 @@ func ccTMount(t *testing.T, mount func(addr string, port int, path string) error
 	t.Cleanup(func() { ccMountSyscall = old })
 }
 
+// ccTPeer answers the "cc mount" commands to other hosts until the test ends.
+func ccTPeer(t *testing.T, answer func(c *minicli.Command, host string) (minicli.Responses, error)) {
+	t.Helper()
+
+	old := ccMountSend
+	ccMountSend = func(c *minicli.Command, hosts string) (<-chan minicli.Responses, error) {
+		resps, err := answer(c, hosts)
+		if err != nil {
+			return nil, err
+		}
+		out := make(chan minicli.Responses, 1)
+		out <- resps
+		close(out)
+		return out, nil
+	}
+	t.Cleanup(func() { ccMountSend = old })
+}
+
 // ccTSent returns a function that returns the "mesh send" commands since its
 // last call, sorted. They are not in the history.
 func ccTSent(t *testing.T) func() []string {
@@ -64,6 +83,76 @@ func ccTSent(t *testing.T) func() []string {
 		sent = nil
 		slices.Sort(s)
 		return s
+	}
+}
+
+// Bug: after a failed mount of a VM on another host, that host kept the session,
+// so each later "cc mount" of the VM failed.
+func TestCCMountRemote(t *testing.T) {
+	ns := nsTNew(t, "mounthost")
+	vm := ccTVM(t, ns, 1, "vm", nil)
+	sent := ccTSent(t)
+	dir := t.TempDir()
+
+	reply := func(resps ...*minicli.Response) (minicli.Responses, error) { return resps, nil }
+	for _, tc := range []struct {
+		name, host string
+		reply      func() (minicli.Responses, error)
+		mountErr   error
+		want       string
+		clear      bool
+	}{
+		{"mounted", "127.0.0.1", func() (minicli.Responses, error) { return reply(&minicli.Response{Response: "7"}) }, nil, "", false},
+		{"mount fails", "127.0.0.1", func() (minicli.Responses, error) { return reply(&minicli.Response{Response: "7"}) }, syscall.ENOTDIR, "not a directory", true},
+		{"unknown address", "h[", func() (minicli.Responses, error) { return reply(&minicli.Response{Response: "7"}) }, nil, "lookup h[: no such host", true},
+		{"refused", "127.0.0.1", func() (minicli.Responses, error) {
+			return reply(&minicli.Response{Error: "already connected to b:9"}, &minicli.Response{Response: "7"})
+		}, nil, "already connected to b:9", false},
+		{"no port", "127.0.0.1", func() (minicli.Responses, error) { return reply() }, nil, "unable to find UFS port", false},
+		{"not a port", "127.0.0.1", func() (minicli.Responses, error) { return reply(&minicli.Response{Response: "x"}) }, nil, `strconv.Atoi: parsing "x": invalid syntax`, false},
+		{"send fails", "127.0.0.1", func() (minicli.Responses, error) { return nil, errors.New("no route") }, nil, "no route", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm.Host = tc.host
+			var asked []string
+			ccTPeer(t, func(c *minicli.Command, host string) (minicli.Responses, error) {
+				asked = append(asked, host+" "+c.Original+" "+c.Source)
+				return tc.reply()
+			})
+			var mounted []string
+			ccTMount(t, func(addr string, port int, path string) error {
+				mounted = append(mounted, fmt.Sprint(addr, port, path))
+				return tc.mountErr
+			})
+			nsTUnmount(t, func(string) error { return nil })
+
+			if got := runCmd(t, ns, "cc mount vm "+dir)[0].Error; got != tc.want {
+				t.Errorf("error = %q, want %q", got, tc.want)
+			}
+			if want := []string{tc.host + " namespace mounthost cc mount " + vm.UUID + " mounthost"}; !slices.Equal(asked, want) {
+				t.Errorf("sent %q, want %q", asked, want)
+			}
+			var want []string
+			if tc.clear {
+				want = []string{fmt.Sprintf(`mesh send %q namespace "mounthost" clear cc mount %v`, tc.host, vm.UUID)}
+			}
+			if diff := cmp.Diff(want, sent()); diff != "" {
+				t.Errorf("commands after the mount (-want +got):\n%s", diff)
+			}
+			var rows [][]string
+			if tc.want == "" {
+				rows = [][]string{{"vm", vm.UUID, tc.host + ":7", dir}}
+				if want := []string{fmt.Sprint("127.0.0.1", 7, dir)}; !slices.Equal(mounted, want) {
+					t.Errorf("mounted %q, want %q", mounted, want)
+				}
+			}
+			if diff := cmp.Diff(rows, ccTTable(t, ns, "cc mount")); diff != "" {
+				t.Errorf("cc mount (-want +got):\n%s", diff)
+			}
+			if err := ns.clearCCMount(""); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 

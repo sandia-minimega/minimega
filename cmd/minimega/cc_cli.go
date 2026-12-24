@@ -1493,7 +1493,10 @@ func mountRemoteCC(ns *Namespace, vm VM, path string) error {
 				continue
 			}
 
-			if resp.Error != "" {
+			if resp.Error == "timed out" {
+				// from meshageSend, which does not stop the command on the host
+				err = fmt.Errorf("timed out: %v can still start the session, run `clear cc mount %v` to end it", host, quoteArg(vm.GetName()))
+			} else if resp.Error != "" {
 				err = errors.New(resp.Error)
 			} else {
 				port, err = strconv.Atoi(resp.Response)
@@ -1510,14 +1513,19 @@ func mountRemoteCC(ns *Namespace, vm VM, path string) error {
 	log.Info("remote mount for %v from %v:%v to %v", uuid, host, port, path)
 
 	addr, err := net.ResolveIPAddr("ip", host)
-	if err != nil {
-		return err
+	if err == nil {
+		log.Info("resolved host %v to %v", host, addr)
+
+		// do the (remote) mount
+		err = ccMountSyscall(addr.IP.String(), path, "9p", 0, ccMountOpts(port))
 	}
+	if err != nil {
+		// the host of the VM still has the session, and refuses the next mount
+		cmds := namespaceHostCommands(ns, []string{host}, minicli.MustCompile("clear cc mount "+quoteArg(uuid)))
+		if err := consume(runCommands(cmds...)); err != nil {
+			log.Error("unable to disconnect ufs for %v on %v: %v", uuid, host, err)
+		}
 
-	log.Info("resolved host %v to %v", host, addr)
-
-	// do the (remote) mount
-	if err := ccMountSyscall(addr.IP.String(), path, "9p", 0, ccMountOpts(port)); err != nil {
 		return err
 	}
 
