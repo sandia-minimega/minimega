@@ -153,6 +153,127 @@ func TestDeployLaunchErrors(t *testing.T) {
 	})
 }
 
+// Bug: the default flags had no quotes for the shell, so a value with a space or
+// a quote dropped the later flags, or minimega did not start.
+func TestDeployLaunchQuotes(t *testing.T) {
+	base := *f_iomBase
+	t.Cleanup(func() { *f_iomBase = base })
+
+	for _, value := range []string{"/x y", "it's", "$HOME;z"} {
+		for _, cmd := range []string{"deploy launch h1", "deploy launch h1 u sudo"} {
+			t.Run(strings.ReplaceAll(value+" "+cmd, "/", ":"), func(t *testing.T) {
+				dir := meshTDeploy(t)
+				ns := cliTNamespace(t, "deploy-quotes")
+				runCmdOK(t, ns, "clear deploy flags")
+				*f_iomBase = value
+
+				runCmdOK(t, ns, cmd)
+				var got []string
+				for _, arg := range meshTArgs(t, dir) {
+					if !strings.HasPrefix(arg, "-") {
+						break // minimega reads no flag after this
+					}
+					if strings.HasPrefix(arg, "-filepath=") || strings.HasPrefix(arg, "-nostdin=") {
+						got = append(got, arg)
+					}
+				}
+				if diff := cmp.Diff([]string{"-filepath=" + value, "-nostdin=true"}, got); diff != "" {
+					t.Errorf("arguments of minimega (-want +got):\n%s", diff)
+				}
+
+				if got := runCmdOK(t, ns, "deploy flags")[0].Response; !strings.Contains(got, " -filepath="+value+" ") {
+					t.Errorf("deploy flags = %q, want the value %q with no quotes", got, value)
+				}
+			})
+		}
+	}
+}
+
+// Bug: a path with a space for the output of minimega had no quotes, so the
+// shell wrote to another file.
+func TestDeployLaunchOutput(t *testing.T) {
+	dir := meshTDeploy(t)
+	t.Setenv("HOME", dir)
+	ns := cliTNamespace(t, "deploy-output")
+	runCmdOK(t, ns, "deploy flags -level=debug")
+
+	for _, tc := range []struct {
+		stdout, stderr string
+		want           map[string][]string
+	}{
+		{`"` + dir + `/my out"`, `"` + dir + `/my err"`,
+			map[string][]string{"my out": {"to stdout"}, "my err": {"to stderr"}}},
+		// the shell of the remote host reads these
+		{"~/tilde", `'"` + dir + `/quoted err"'`,
+			map[string][]string{"tilde": {"to stdout"}, "quoted err": {"to stderr"}}},
+		// Bug: a space after "2>" made this a syntax error
+		{"~/both", "&1", map[string][]string{"both": {"to stdout", "to stderr"}}},
+	} {
+		runCmdOK(t, ns, "deploy stdout "+tc.stdout)
+		runCmdOK(t, ns, "deploy stderr "+tc.stderr)
+
+		for _, cmd := range []string{"deploy launch h1", "deploy launch h1 u sudo"} {
+			runCmdOK(t, ns, cmd)
+			meshTArgs(t, dir)
+
+			for name, want := range tc.want {
+				if diff := cmp.Diff(want, meshTLines(dir, name)); diff != "" {
+					t.Errorf("%s: file %q (-want +got):\n%s", cmd, name, diff)
+				}
+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+}
+
+// TestDeployOutput checks which paths get quotes for the shell of the remote
+// host.
+func TestDeployOutput(t *testing.T) {
+	for path, want := range map[string]string{
+		"/tmp/my\tlog": "'/tmp/my\tlog'",
+		`/tmp/my\ log`: `/tmp/my\ log`,
+	} {
+		if got := deployOutput(path); got != want {
+			t.Errorf("deployOutput(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+// Bug: a check with "sudo minimega" refused a user whose sudo rule allows only
+// nohup, although the launch uses only that.
+func TestDeployLaunchSudoNohup(t *testing.T) {
+	dir := meshTDeploy(t)
+	nsTTool(t, "sudo", `[ "$1" = -b ] && shift
+[ "$1" = nohup ] || { echo "sudo: a password is required" >&2; exit 1; }
+exec "$@"`)
+	ns := cliTNamespace(t, "deploy-nohup")
+	runCmdOK(t, ns, "deploy flags -level=debug")
+
+	runCmdOK(t, ns, "deploy launch h1 u sudo")
+	if diff := cmp.Diff([]string{"-level=debug", "-nostdin=true"}, meshTArgs(t, dir)); diff != "" {
+		t.Errorf("arguments of minimega (-want +got):\n%s", diff)
+	}
+}
+
+// TestDeployLaunchUserFlags checks that the shell of the remote host reads the
+// text of "deploy flags" as the user gave it.
+func TestDeployLaunchUserFlags(t *testing.T) {
+	dir := meshTDeploy(t)
+	ns := cliTNamespace(t, "deploy-user-flags")
+	runCmdOK(t, ns, `deploy flags -base=/q "-level=debug -x"`)
+
+	if got, want := runCmdOK(t, ns, "deploy flags")[0].Response, "-base=/q -level=debug -x -nostdin=true"; got != want {
+		t.Errorf("deploy flags = %q, want %q", got, want)
+	}
+
+	runCmdOK(t, ns, "deploy launch h1")
+	if diff := cmp.Diff([]string{"-base=/q", "-level=debug", "-x", "-nostdin=true"}, meshTArgs(t, dir)); diff != "" {
+		t.Errorf("arguments of minimega (-want +got):\n%s", diff)
+	}
+}
+
 // Bug: commands run in parallel, and the settings of deploy were a data race.
 func TestDeploySettingsParallel(t *testing.T) {
 	ns := cliTNamespace(t, "deploy-parallel")

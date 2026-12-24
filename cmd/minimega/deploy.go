@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -101,7 +102,7 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 
 	if c.BoolArgs["flags"] {
 		if flagsList == nil {
-			resp.Response = deployGetFlags()
+			resp.Response = deployGetFlags(false)
 			return nil
 		}
 
@@ -201,19 +202,12 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 // status of a command in the background is lost, so the script first runs
 // "minimega -version" and opens the output files in the foreground.
 func deployCommand(remotePath string, sudo bool) string {
-	flags := deployGetFlags()
+	flags := deployGetFlags(true)
 	log.Debug("minimega flags: %v", flags)
 
 	deployLock.Lock()
 	stdout, stderr := deployStdout, deployStderr
 	deployLock.Unlock()
-
-	if stdout == "" {
-		stdout = "/dev/null"
-	}
-	if stderr == "" {
-		stderr = "/dev/null"
-	}
 
 	minimega := qmp.ShellQuote(remotePath)
 	check, start := minimega, "nohup "+minimega
@@ -224,18 +218,34 @@ func deployCommand(remotePath string, sudo bool) string {
 
 	// no space after "2>", so that stderr can be "&1"
 	script := fmt.Sprintf("%v -version > /dev/null && exec > %v 2>%v && { %v %v & }",
-		check, stdout, stderr, start, flags)
+		check, deployOutput(stdout), deployOutput(stderr), start, flags)
 
 	// the login shell can have another syntax
 	return "sh -c " + qmp.ShellQuote(script)
 }
 
-func deployGetFlags() string {
+// deployOutput returns the text for a redirect to path, which the user gave as
+// the shell reads it. A space with no quote ends the path, so quote that one.
+func deployOutput(path string) string {
+	if path == "" {
+		return "/dev/null"
+	}
+	if strings.ContainsFunc(path, unicode.IsSpace) && !strings.ContainsAny(path, `\"'`) {
+		return qmp.ShellQuote(path)
+	}
+
+	return path
+}
+
+// deployGetFlags returns the flags of the remote minimega as text. If quote is
+// true, it quotes the default flags for a shell.
+func deployGetFlags(quote bool) string {
 	deployLock.Lock()
 	flags := deployFlags
 	deployLock.Unlock()
 
 	if flags != nil {
+		// the user gives text for a shell, so quote does not change it
 		f := strings.Join(flags, " ")
 
 		if !strings.Contains(f, "nostdin") {
@@ -247,7 +257,14 @@ func deployGetFlags() string {
 
 	// Default to having all mesh nodes using this node as the head node for
 	// logging and file transfer purposes.
-	return strings.Join(deployFlagArgs(flag.CommandLine, hostname), " ")
+	args := deployFlagArgs(flag.CommandLine, hostname)
+	if quote {
+		for i, arg := range args {
+			args[i] = qmp.ShellQuote(arg)
+		}
+	}
+
+	return strings.Join(args, " ")
 }
 
 // deployFlagArgs returns the flags of fs as arguments for a remote minimega,
