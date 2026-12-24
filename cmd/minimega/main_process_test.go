@@ -516,3 +516,27 @@ func TestMainLostConnection(t *testing.T) {
 		})
 	}
 }
+
+// The client of "quit" gets its answer, and it ends after the teardown.
+func TestMainQuit(t *testing.T) {
+	for cmd, want := range map[string]string{"quit": "", "quit 0": ": quitting after 0 seconds\n"} {
+		t.Run(cmd, func(t *testing.T) {
+			base := sysTBase(t)
+			d := sysTProcess(t, sysTDaemon(t, base, "-nostdin")...)
+			d.start(t, d.cmd.Start).up(t, base)
+
+			p := sysTRun(t, "", "-base", base, "-e", cmd)
+			if got := p.stdout.String(); p.wait(t) != 0 || !strings.HasSuffix(got, want) || want == "" && got != "" {
+				t.Errorf("exit status %d, stdout %q, want 0 and %q; stderr %q", p.wait(t), got, want, p.stderr.String())
+			}
+			if cmd == "quit" {
+				if _, err := os.Stat(filepath.Join(base, "minimega.pid")); !os.IsNotExist(err) {
+					t.Errorf("pid file after the end of the client: %v", err)
+				}
+			}
+			if got := d.wait(t); got != 0 {
+				t.Errorf("exit status %d of the daemon, want 0", got)
+			}
+		})
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -27,6 +28,15 @@ var acceptRetryDelay = time.Second
 // commandSocketListen makes the command socket.
 var commandSocketListen = net.Listen
 
+// commandSocket is the listener of the command socket.
+var commandSocket net.Listener
+
+// commandSocketClosed refuses the new commands of the clients that are connected,
+// and the next line of each script that runs.
+var commandSocketClosed atomic.Bool
+
+var errShuttingDown = errors.New("minimega is shutting down")
+
 // socketQueueLimit is the size in bytes of the responses that can wait for a client
 // of the command socket. Above it, the command waits for the client.
 var socketQueueLimit = 64 << 20
@@ -37,7 +47,20 @@ func commandSocketStart() {
 		log.Fatal("commandSocketStart: %v", err)
 	}
 
+	commandSocket = l
 	go commandSocketAccept(l)
+}
+
+// commandSocketClose refuses new clients and new commands. The clients that are
+// connected see the end of minimega by the end of their connection, so it stays open.
+func commandSocketClose() {
+	commandSocketClosed.Store(true)
+
+	if l, ok := commandSocket.(*net.UnixListener); ok {
+		// the file keeps a second minimega from starting until commandSocketRemove
+		l.SetUnlinkOnClose(false)
+		l.Close()
+	}
 }
 
 // commandSocketAccept handles each client of l until l closes.
@@ -166,6 +189,11 @@ func commandSocketHandle(c net.Conn) {
 		// client wants a suggestion
 		if r.Suggest != "" {
 			err = sendLocalSuggest(enc, cliCompleter(r.Suggest))
+			continue
+		}
+
+		if commandSocketClosed.Load() {
+			err = sendLocalResp(enc, errResp(errShuttingDown), r.TTY)
 			continue
 		}
 

@@ -330,6 +330,11 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 			continue
 		}
 
+		if commandSocketClosed.Load() {
+			err = errShuttingDown
+			break
+		}
+
 		// HAX: check to see if the command that we're about to run changes the
 		// namespace. If it does, we need to adjust the namespace that we
 		// prepend to all commands.

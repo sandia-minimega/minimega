@@ -471,6 +471,9 @@ func Shutdown(format string, args ...interface{}) {
 }
 
 func teardown() {
+	// a command that launches a VM after this point would leave it behind
+	commandSocketClose()
+
 	// destroy all namespaces
 	if err := DestroyNamespace(Wildcard); err != nil {
 		log.Error("unable to destroy all namespaces: %v", err)
