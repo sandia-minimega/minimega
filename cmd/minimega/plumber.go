@@ -127,8 +127,15 @@ func plumberStart(node meshNode) {
 }
 
 func cliPlumbLocal(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	args := append([]string{c.StringArgs["src"]}, c.ListArgs["dst"]...)
+	args := fqnsPipeline(ns, append([]string{c.StringArgs["src"]}, c.ListArgs["dst"]...))
 
+	log.Debug("got plumber production: %v", args)
+
+	return plumber.Plumb(args...)
+}
+
+// fqnsPipeline adds the namespace to each pipe of a pipeline, in place.
+func fqnsPipeline(ns *Namespace, args []string) []string {
 	for i, e := range args {
 		// file:// terminals are passed through as-is
 		if strings.HasPrefix(e, "file://") {
@@ -150,9 +157,7 @@ func cliPlumbLocal(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		}
 	}
 
-	log.Debug("got plumber production: %v", args)
-
-	return plumber.Plumb(args...)
+	return args
 }
 
 func cliPlumbBroadcast(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -172,7 +177,12 @@ func cliPlumbBroadcast(ns *Namespace, c *minicli.Command, resp *minicli.Response
 // TODO: only clear pipelines in this namespace
 func cliPlumbClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if pipeline, ok := c.ListArgs["pipeline"]; ok {
-		return plumber.PipelineDelete(pipeline...)
+		// first try the text that plumb lists, which has no quotes
+		err := plumber.PipelineDelete(pipeline...)
+		if err != nil && plumber.PipelineDelete(fqnsPipeline(ns, pipeline)...) == nil {
+			return nil
+		}
+		return err
 	} else {
 		return plumber.PipelineDeleteAll()
 	}
