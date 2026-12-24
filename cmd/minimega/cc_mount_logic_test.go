@@ -631,6 +631,7 @@ func TestCCMountRemote(t *testing.T) {
 		}, nil, "already connected to b:9", false},
 		// the host can still start the session after the timeout
 		{"timed out", "127.0.0.1", func() (minicli.Responses, error) { return reply(&minicli.Response{Error: "timed out"}) }, nil, "timed out: 127.0.0.1 can still start the session, run `clear cc mount vm` to end it", false},
+		{"left the mesh", "127.0.0.1", func() (minicli.Responses, error) { return reply(&minicli.Response{Error: meshageLeft}) }, nil, "left the mesh before it answered: 127.0.0.1 can still start the session, run `clear cc mount vm` to end it", false},
 		{"no port", "127.0.0.1", func() (minicli.Responses, error) { return reply() }, nil, "unable to find UFS port", false},
 		{"not a port", "127.0.0.1", func() (minicli.Responses, error) { return reply(&minicli.Response{Response: "x"}) }, nil, `strconv.Atoi: parsing "x": invalid syntax`, false},
 		{"send fails", "127.0.0.1", func() (minicli.Responses, error) { return nil, errors.New("no route") }, nil, "no route", false},

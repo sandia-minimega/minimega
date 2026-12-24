@@ -304,7 +304,7 @@ func meshageSendWithin(c *minicli.Command, hosts string, limit time.Duration) (<
 					if resps[host] == nil && away.left(host, mesh) {
 						resps[host] = &minicli.Response{
 							Host:  host,
-							Error: "left the mesh before it answered",
+							Error: meshageLeft,
 						}
 					}
 				}
@@ -322,7 +322,7 @@ func meshageSendWithin(c *minicli.Command, hosts string, limit time.Duration) (<
 			} else if host != hostname {
 				resp = append(resp, &minicli.Response{
 					Host:  host,
-					Error: "timed out",
+					Error: meshageTimedOut,
 				})
 			}
 		}
@@ -331,6 +331,19 @@ func meshageSendWithin(c *minicli.Command, hosts string, limit time.Duration) (<
 	}()
 
 	return out, nil
+}
+
+// The errors of meshageSend for a host that did not answer. The host can still run
+// the command.
+const (
+	meshageTimedOut = "timed out"
+	meshageLeft     = "left the mesh before it answered"
+)
+
+// meshageNoAnswer returns true for an error of meshageSend for a host that did not
+// answer.
+func meshageNoAnswer(err string) bool {
+	return err == meshageTimedOut || err == meshageLeft
 }
 
 // A command looks at the mesh every meshageAwayPoll. It waits for a host that is
@@ -427,7 +440,7 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 				return
 			case <-poll.C:
 				if away.left(host, meshageNode.Mesh()) {
-					out <- errResp(fmt.Errorf("%v left the mesh before it answered", host))
+					out <- errResp(fmt.Errorf("%v %v", host, meshageLeft))
 					return
 				}
 			case <-expired:

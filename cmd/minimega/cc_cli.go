@@ -1596,9 +1596,9 @@ func mountRemoteCC(ns *Namespace, uuid string, start *ccStart) error {
 				continue
 			}
 
-			if resp.Error == "timed out" {
-				// from meshageSend, which does not stop the command on the host
-				err = fmt.Errorf("timed out: %v can still start the session, run `clear cc mount %v` to end it", host, quoteArg(start.Name))
+			if meshageNoAnswer(resp.Error) {
+				// this does not stop the command on the host
+				err = fmt.Errorf("%v: %v can still start the session, run `clear cc mount %v` to end it", resp.Error, host, quoteArg(start.Name))
 			} else if resp.Error != "" {
 				err = errors.New(resp.Error)
 			} else {
@@ -1940,7 +1940,7 @@ func (ns *Namespace) endRemoteCCMounts() {
 		}
 		if err != nil {
 			log.Error("unable to end the cc mount of %v on %v: %v", mnt.Name, host, err)
-			silent[host] = err.Error() == "timed out"
+			silent[host] = meshageNoAnswer(err.Error())
 		}
 		if errors.Is(err, errMeshageBusy) {
 			return
