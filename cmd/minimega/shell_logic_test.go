@@ -114,8 +114,8 @@ func TestBackgroundCommands(t *testing.T) {
 		{`background-error ""`, "", "ID is a required field"},
 		{"background sys-nosuch", "", `exec: "sys-nosuch": executable file not found in $PATH`},
 	} {
-		if r := runCmd(t, ns, tc.cmd)[0]; r.Response != tc.want || r.Error != tc.err {
-			t.Errorf("%s: response %q, error %q; want %q, %q", tc.cmd, r.Response, r.Error, tc.want, tc.err)
+		if r := runCmd(t, ns, tc.cmd)[0]; r.Response != tc.want || r.Error != tc.err || r.Host != hostname {
+			t.Errorf("%s: response %q, error %q, host %q; want %q, %q", tc.cmd, r.Response, r.Error, r.Host, tc.want, tc.err)
 		}
 	}
 	if row := status("1"); row[0] != "1" || row[3] != "exit status 3" || !strings.HasSuffix(row[6], `sh -c echo out; echo problem >&2; exit 3`) {

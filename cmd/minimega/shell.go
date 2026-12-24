@@ -185,7 +185,7 @@ func cliBackground(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	p, err := exec.LookPath(c.ListArgs["command"][0])
 	if err != nil {
-		respChan <- minicli.Responses{&minicli.Response{Error: fmt.Sprintf("%v", err)}}
+		respChan <- errResp(err)
 		return
 	}
 
