@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -173,6 +174,55 @@ func TestLogFileCloseError(t *testing.T) {
 			}
 			runCmdOK(t, ns, cmd)
 		})
+	}
+}
+
+// Bug: "clear log syslog" and a second "log syslog" left the connection open.
+func TestLogSyslogClosesConnection(t *testing.T) {
+	ns := sysTLogs(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	open := func() net.Conn {
+		t.Helper()
+
+		runCmdOK(t, ns, "log syslog remote tcp "+l.Addr().String())
+		c, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	// ended returns what the server read until the client closed
+	ended := func(c net.Conn) string {
+		t.Helper()
+
+		b, err := io.ReadAll(c)
+		if err != nil {
+			t.Errorf("read to the end of the connection: %v", err)
+		}
+		return string(b)
+	}
+
+	first := open()
+	log.Warn("sys one")
+	second := open()
+	log.Warn("sys two")
+	runCmdOK(t, ns, "clear log syslog")
+	log.Warn("sys three")
+
+	if got := ended(first); !strings.Contains(got, "sys one") || strings.Contains(got, "sys two") {
+		t.Errorf("first server got %q", got)
+	}
+	if got := ended(second); !strings.Contains(got, "sys two") || strings.Contains(got, "sys three") {
+		t.Errorf("second server got %q", got)
 	}
 }
 

@@ -7,8 +7,7 @@
 package minilog
 
 import (
-	golog "log"
-	"log/syslog"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -102,16 +101,75 @@ func TestAddSyslog(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Cleanup(func() {
-				if l, ok := loggers["syslog"]; ok {
-					if err := l.logger.(*golog.Logger).Writer().(*syslog.Writer).Close(); err != nil {
-						t.Error(err)
-					}
-				}
-
-				DelLogger("syslog")
+				DelSyslog()
 			})
 
 			tt.run(t)
 		})
+	}
+}
+
+// closeFunc is an io.Closer that calls itself.
+type closeFunc func()
+
+func (f closeFunc) Close() error {
+	f()
+
+	return nil
+}
+
+// DelSyslog removes the logger before it closes the connection: a write in
+// between would open the connection again.
+func TestDelSyslogOrder(t *testing.T) {
+	t.Cleanup(DelSyslog)
+
+	var got []bool
+	AddLogger("syslog", io.Discard, WARN, false)
+	syslogConn = closeFunc(func() { got = append(got, slices.Contains(Loggers(), "syslog")) })
+	DelSyslog()
+
+	if !slices.Equal(got, []bool{false}) {
+		t.Errorf("logger syslog is registered at each close = %v, want [false]", got)
+	}
+}
+
+// Bug: a second AddSyslog and the removal of the logger left the connection open.
+func TestSyslogClosesConnection(t *testing.T) {
+	t.Cleanup(DelSyslog)
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	var conns []net.Conn
+	for range 2 {
+		if err := AddSyslog("tcp", l.Addr().String(), "mltest", WARN); err != nil {
+			t.Fatal(err)
+		}
+		c, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		conns = append(conns, c)
+	}
+	Warn("shown")
+	DelSyslog()
+	DelSyslog()
+	Warn("hidden")
+
+	for i, want := range []string{"", "shown"} {
+		if err := conns[i].SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(conns[i])
+		if err != nil {
+			t.Errorf("connection %d is still open: %v", i, err)
+		}
+		if got := string(b); !strings.Contains(got, want) || strings.Contains(got, "hidden") || want == "" && got != "" {
+			t.Errorf("connection %d got %q, want %q", i, got, want)
+		}
 	}
 }

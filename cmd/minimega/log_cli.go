@@ -381,7 +381,7 @@ func cliLogClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	// Reset syslog if explicitly cleared or we're clearing everything
 	if c.BoolArgs["syslog"] || len(c.BoolArgs) == 0 {
-		log.DelLogger("syslog")
+		log.DelSyslog()
 	}
 
 	// Reset level if explicitly cleared or we're clearing everything
