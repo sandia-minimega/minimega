@@ -632,7 +632,7 @@ func ccTunnelVMs(ns *Namespace, v string) ([]string, map[string]string, error) {
 			return nil, nil, vmNotFound(v)
 		}
 
-		vms[v] = vm.GetUUID()
+		vms[vm.GetName()] = vm.GetUUID()
 	}
 
 	var names []string

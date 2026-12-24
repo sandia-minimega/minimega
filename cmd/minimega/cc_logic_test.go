@@ -704,7 +704,7 @@ func TestCCProcessList(t *testing.T) {
 
 func TestCCTunnelCommands(t *testing.T) {
 	ns := nsTNew(t, "cctunnel")
-	ccTVM(t, ns, 1, "vm", &ccTGuest{tunnel: true})
+	vm := ccTVM(t, ns, 1, "vm", &ccTGuest{tunnel: true})
 
 	dest, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -726,7 +726,8 @@ func TestCCTunnelCommands(t *testing.T) {
 	runCmdOK(t, ns, "cc tunnel vm "+first+" 127.0.0.1 "+port)
 	runCmdOK(t, ns, "cc tunnel vm "+second+" localhost 81")
 	want := [][]string{{"vm", "1", first, "127.0.0.1", port}, {"vm", "2", second, "localhost", "81"}}
-	for _, cmd := range []string{"cc tunnel list vm", "cc tunnel list all"} {
+	// Bug: with a UUID, the column vm had the UUID and not the name
+	for _, cmd := range []string{"cc tunnel list vm", "cc tunnel list " + vm.UUID, "cc tunnel list all"} {
 		polltest.Until(t, cmd+" shows the tunnels", func() bool { return cmp.Equal(want, ccTTable(t, ns, cmd)) })
 	}
 
