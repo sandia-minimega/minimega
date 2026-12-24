@@ -23,7 +23,9 @@ func tabularToMap(resp *minicli.Response, row []string) map[string]string {
 	}
 
 	for i, header := range resp.Header {
-		res[header] = row[i]
+		if i < len(row) {
+			res[header] = row[i]
+		}
 	}
 
 	return res
@@ -43,7 +45,7 @@ func tabularToMapCols(columns []string) tabularToMapper {
 			}
 
 			for i, header := range resp.Header {
-				if strings.Contains(column, header) {
+				if i < len(row) && strings.Contains(column, header) {
 					res[header] = row[i]
 				}
 			}
