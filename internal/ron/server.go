@@ -34,6 +34,14 @@ var errClientTooOld = fmt.Errorf("miniccc client too old -- please update")
 
 var errSerialReplaced = errors.New("replaced by a newer serial connection")
 
+// ErrNoResponses is the error that GetResponse and GetClientResponses wrap for a
+// command that no client responded to.
+var ErrNoResponses = errors.New("no responses")
+
+// ErrUnknownClient is the error that GetExitCode wraps for a client that is not
+// connected.
+var ErrUnknownClient = errors.New("no client")
+
 type Server struct {
 	// UseVMs controls whether ron uses VM callbacks or not (see ron.VM)
 	UseVMs bool
@@ -87,6 +95,10 @@ type Server struct {
 	// again. Zero means CLIENT_RECONNECT_RATE seconds.
 	redialDelay time.Duration
 
+	// heartbeatRate is how often the server sends a heartbeat to a client. Zero
+	// means HEARTBEAT_RATE seconds.
+	heartbeatRate time.Duration
+
 	// hashes caches the SHA-256 hashes of staged update binaries
 	hashes   map[string]stagedHash
 	hashLock sync.Mutex
@@ -101,6 +113,11 @@ type Server struct {
 	lastBroadcast time.Time // watchdog time of last command list broadcast
 
 	responses chan *Client // queue of incoming responses, consumed by the response processor
+	// responsesClosed is true after Destroy closed responses. responsesLock is
+	// held for reading during a send, so that Destroy does not close responses
+	// at that time.
+	responsesClosed bool
+	responsesLock   sync.RWMutex
 
 	handlerDone chan struct{} // closed when responseHandler returns
 
@@ -212,13 +229,15 @@ func (s *Server) Destroy() {
 	}
 
 	// close channel for responses, killing responseHandler. Have to wait until
-	// all the clients disconnect, otherwise we could try to send on a closed
-	// channel.
+	// all the clients disconnect, otherwise we could lose their last responses.
 	for v := s.Clients(); v > 0; v = s.Clients() {
 		log.Info("waiting on %v clients to disconnect", v)
 		time.Sleep(5 * time.Second)
 	}
+	s.responsesLock.Lock()
+	s.responsesClosed = true
 	close(s.responses)
+	s.responsesLock.Unlock()
 
 	// wait for queued responses to be written before removing empty folders
 	if s.handlerDone != nil {
@@ -296,16 +315,17 @@ func (s *Server) Listen(port int) error {
 	}
 
 	s.listeners[addr] = ln
-	go s.serve(addr, ln)
+	go s.serve(addr, "", ln)
 
 	return nil
 }
 
 // ListenUnix creates a unix domain socket at the given path and listens for
 // incoming connections. ListenUnix returns on the successful creation of the
-// socket, and accepts connections in a goroutine. Returns an error if the
+// socket, and accepts connections in a goroutine. If uuid is not empty, each
+// client on the socket belongs to the VM with that UUID. Returns an error if the
 // server is already listening on that path or if there was another error.
-func (s *Server) ListenUnix(path string) error {
+func (s *Server) ListenUnix(path, uuid string) error {
 	log.Info("listening on `%v`", path)
 
 	s.listenersLock.Lock()
@@ -326,7 +346,7 @@ func (s *Server) ListenUnix(path string) error {
 	}
 
 	s.listeners[path] = ln
-	go s.serve(path, ln)
+	go s.serve(path, uuid, ln)
 
 	return nil
 }
@@ -336,6 +356,13 @@ func (s *Server) redialInterval() time.Duration {
 		return s.redialDelay
 	}
 	return CLIENT_RECONNECT_RATE * time.Second
+}
+
+func (s *Server) heartbeatInterval() time.Duration {
+	if s.heartbeatRate > 0 {
+		return s.heartbeatRate
+	}
+	return HEARTBEAT_RATE * time.Second
 }
 
 // handshakeReadLimit is how long a new connection has to send its part of the
@@ -502,10 +529,21 @@ func (s *Server) CloseUnix(path string) error {
 	return nil
 }
 
+// removeAll is a variable so that tests can replace it.
+var removeAll = os.RemoveAll
+
 // NewCommand posts a new command to the active command list. The command ID is
-// returned.
+// returned. It deletes the responses to an older command with the same ID, such
+// as one from before ClearCommands.
 func (s *Server) NewCommand(c *Command) int {
 	log.Debug("NewCommand: %v", c)
+
+	// A guest can leave many files for the next ID. Delete them with no lock
+	// first, so that the other commands and the clients do not wait.
+	s.commandLock.Lock()
+	next := s.commandCounter + 1
+	s.commandLock.Unlock()
+	removeAll(s.responsePath(&next))
 
 	s.commandLock.Lock()
 	defer s.commandLock.Unlock()
@@ -514,6 +552,11 @@ func (s *Server) NewCommand(c *Command) int {
 	c.ID = s.commandCounter
 	s.commandSerial++
 	c.Serial = s.commandSerial
+
+	// before a client gets the command, so that no new response is deleted
+	if err := removeAll(s.responsePath(&c.ID)); err != nil {
+		log.Error("unable to delete the old responses to command %v: %v", c.ID, err)
+	}
 
 	s.commands[c.ID] = c
 
@@ -588,7 +631,7 @@ func (s *Server) GetExitCode(id int, client string) (int, error) {
 	s.clientLock.Unlock()
 
 	if cid == "" {
-		return 0, fmt.Errorf("no client %s", client)
+		return 0, fmt.Errorf("%w %s", ErrUnknownClient, client)
 	}
 
 	path := filepath.Join(s.responsePath(&id), cid, "exitcode")
@@ -615,7 +658,7 @@ func (s *Server) GetResponse(id int, raw bool) (string, error) {
 	res, err := s.getResponses(base, raw)
 
 	if os.IsNotExist(err) {
-		return res, fmt.Errorf("no responses for %v", id)
+		return res, fmt.Errorf("%w for %v", ErrNoResponses, id)
 	}
 
 	return res, err
@@ -662,7 +705,7 @@ func (s *Server) GetClientResponses(id *int) ([]ClientResponse, error) {
 
 		entries, err := os.ReadDir(base)
 		if os.IsNotExist(err) && id != nil {
-			return nil, fmt.Errorf("no responses for %v", v)
+			return nil, fmt.Errorf("%w for %v", ErrNoResponses, v)
 		} else if err != nil {
 			return nil, err
 		}
@@ -949,11 +992,12 @@ func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	}
 
 	// the name and uuid come from the guest, keep them inside the response dir
-	if !filepath.IsLocal(f.Name) || !filepath.IsLocal(uuid) {
+	if !filepath.IsLocal(f.Name) || !filepath.IsLocal(uuid) || filepath.Clean(f.Name) == "." {
 		return fmt.Errorf("invalid file name from client %q: %q", uuid, f.Name)
 	}
 
 	fpath := filepath.Join(s.responsePath(&f.ID), uuid, f.Name)
+	f.Perm &= os.ModePerm // the guest sets the mode, do not let it make a setuid file
 	tmp := tmps[fpath]
 	err := f.Recv(fpath, &tmp)
 	if tmp == "" {
@@ -965,8 +1009,15 @@ func (s *Server) recvFile(uuid string, f *File, tmps map[string]string) error {
 	return err
 }
 
-// serve
-func (s *Server) serve(addr string, ln net.Listener) {
+// nextAcceptDelay returns the wait after one more failed Accept: 5 ms at first,
+// and then two times the last wait, up to 1 s.
+func nextAcceptDelay(delay time.Duration) time.Duration {
+	return min(max(2*delay, 5*time.Millisecond), time.Second)
+}
+
+// serve accepts connections on ln until ln is closed. It retries a failed Accept
+// with backoff. uuid is the UUID of the VM that owns ln, or "" for any VM.
+func (s *Server) serve(addr, uuid string, ln net.Listener) {
 	defer func() {
 		s.listenersLock.Lock()
 		defer s.listenersLock.Unlock()
@@ -977,18 +1028,23 @@ func (s *Server) serve(addr string, ln net.Listener) {
 		log.Info("closed listener: %v", addr)
 	}()
 
+	var delay time.Duration
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			// filter out errors caused by closed network connection --
-			// probably means the server is being destroyed or CloseUnix
-			// was called.
-			if !strings.Contains(err.Error(), "use of closed network connection") {
-				log.Error("serving %v: %v", addr, err)
+			// the server is being destroyed or CloseUnix was called
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
 
-			return
+			// the error can be temporary, for example too many open files
+			delay = nextAcceptDelay(delay)
+			log.Error("serving %v: %v", addr, err)
+			time.Sleep(delay)
+			continue
 		}
+		delay = 0
 
 		remote := conn.RemoteAddr()
 
@@ -998,7 +1054,7 @@ func (s *Server) serve(addr string, ln net.Listener) {
 		// loop and do not let a silent client hold it for ever.
 		go func() {
 			conn.SetReadDeadline(time.Now().Add(s.handshakeReadLimit()))
-			c, err := s.handshake(conn, "")
+			c, err := s.handshake(conn, uuid)
 			if err != nil {
 				if err != io.EOF {
 					// suppress these, VM was probably never started
@@ -1051,12 +1107,17 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, err
 	}
 
-	// A serial connection is created for one specific VM, so its expected UUID
-	// is host-controlled. Guests without DMI can leave their UUID empty and
-	// adopt this trusted identity from the handshake response. Unbound clients
-	// must provide an identity of their own.
+	// A serial port or the cc socket of a container belongs to one specific VM,
+	// so its expected UUID is host-controlled. Guests without DMI can leave
+	// their UUID empty and adopt this trusted identity from the handshake
+	// response. Unbound clients must provide an identity of their own.
 	if err := bindClientUUID(&m, expectedUUID); err != nil {
 		return nil, err
+	}
+
+	// the UUID is the name of the folder for the responses of the client
+	if u := m.Client.UUID; u == "." || u == ".." || strings.ContainsRune(u, filepath.Separator) {
+		return nil, fmt.Errorf("invalid client UUID %q", u)
 	}
 
 	update := s.updateFileFor(m.Client)
@@ -1070,35 +1131,36 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		return nil, errors.New("server is destroyed")
 	}
 
-	if _, ok := s.clients[m.Client.UUID]; ok {
-		return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
+	// a bound connection keeps the UUID of its VM, also when the mangled
+	// UUID that the guest reports is the UUID of another VM
+	uuid := m.Client.UUID
+	if expectedUUID != "" {
+		uuid = expectedUUID
 	}
 
 	var namespace string
 
 	if s.UseVMs {
-		vm, ok := s.vms[m.Client.UUID]
-		if !ok {
+		vm, ok := s.vms[uuid]
+		if !ok && expectedUUID == "" {
 			// try again after unmangling the uuid, which qemu does in certain
 			// versions
-			vm, ok = s.vms[unmangle(m.Client.UUID)]
-			c.mangled = true
+			uuid = unmangle(uuid)
+			vm, ok = s.vms[uuid]
 		}
 		if !ok {
 			return nil, fmt.Errorf("unregistered client %v", m.Client.UUID)
 		}
 
-		// the client registers under the unmangled UUID, so check that one
-		if c.mangled {
-			if _, ok := s.clients[unmangle(m.Client.UUID)]; ok {
-				return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
-			}
-		}
-
 		namespace = vm.GetNamespace()
 	}
 
+	if _, ok := s.clients[uuid]; ok {
+		return nil, fmt.Errorf("client %v already exists!", uuid)
+	}
+
 	c.Namespace = namespace
+	c.mangled = uuid != m.Client.UUID
 
 	if m.Client.Version != version.Revision {
 		log.Warn("mismatched miniccc version on %v: %v", m.Client.Hostname, m.Client.Version)
@@ -1111,17 +1173,19 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 		// older clients from failing against this version of the server (sending a
 		// message to a client that doesn't recognize the message type will cause
 		// the client to fail).
+		// copy the UUID: the handshake unmangles m.Client.UUID after this
+		hbUUID := m.Client.UUID
 		go func() {
-			t := time.NewTicker(HEARTBEAT_RATE * time.Second)
+			t := time.NewTicker(s.heartbeatInterval())
 
 			for {
 				select {
 				case <-c.cancelHeartbeat:
-					log.Debug("stopping heartbeats to client %s", m.Client.UUID)
+					log.Debug("stopping heartbeats to client %s", hbUUID)
 					t.Stop()
 					return
 				case <-t.C:
-					log.Debug("sending HEARTBEAT to client %s", m.Client.UUID)
+					log.Debug("sending HEARTBEAT to client %s", hbUUID)
 					m := Message{Type: MESSAGE_HEARTBEAT, Version: "v1"}
 					c.sendMessage(&m) // a loss of connection is detected elsewhere.
 				}
@@ -1142,10 +1206,8 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (*client, error) 
 	}
 
 	c.Client = m.Client
-	if c.mangled {
-		c.UUID = unmangle(m.Client.UUID)
-	}
-	c.uuid = c.UUID
+	c.UUID = uuid
+	c.uuid = uuid
 	log.Debug("new client: %v", m.Client)
 
 	c.checkin = time.Now()
@@ -1165,15 +1227,20 @@ func bindClientUUID(m *Message, expectedUUID string) error {
 		return fmt.Errorf("client handshake missing client metadata")
 	}
 	if m.Client.UUID != "" {
+		// qemu can mangle the UUID that the guest reports
+		if expectedUUID != "" && m.Client.UUID != expectedUUID && unmangle(m.Client.UUID) != expectedUUID {
+			return fmt.Errorf("client UUID %v does not match VM %v", m.Client.UUID, expectedUUID)
+		}
+
 		return nil
 	}
 	if expectedUUID == "" {
-		return fmt.Errorf("client handshake missing UUID without serial binding")
+		return fmt.Errorf("client handshake missing UUID without VM binding")
 	}
 
 	m.Client.UUID = expectedUUID
 	m.UUID = expectedUUID
-	log.Info("bound serial client to VM UUID %s", expectedUUID)
+	log.Info("bound client to VM UUID %s", expectedUUID)
 	return nil
 }
 
@@ -1188,12 +1255,18 @@ func (s *Server) clientHandler(c *client) {
 	defer local.Close()
 	defer remote.Close()
 
-	go Trunk(remote, c.uuid, c.sendMessage)
+	go func() {
+		Trunk(remote, c.uuid, c.sendMessage)
+		// nobody reads remote now, so end the writes to both ends
+		remote.Close()
+	}()
 
 	go func() {
 		tunnel, err := minitunnel.Dial(local)
 		if err != nil {
 			log.Error("dial: %v", err)
+			// nobody reads local now, so end a write to remote
+			local.Close()
 			return
 		}
 
@@ -1214,6 +1287,9 @@ func (s *Server) clientHandler(c *client) {
 			os.Remove(tmp)
 		}
 	}()
+
+	// warn once for each connection: the guest sets how often this occurs
+	var warnedNoPlumber bool
 
 	var err error
 
@@ -1243,7 +1319,7 @@ func (s *Server) clientHandler(c *client) {
 					err = fmt.Errorf("file message from %v without a file", c.uuid)
 					break
 				}
-				if m.File.Data == nil && m.File.Offset == 0 {
+				if m.File.Data == nil && m.File.Offset == 0 && !m.File.EOF {
 					// client requested file
 					err = s.sendFile(c, m.File)
 				} else {
@@ -1255,13 +1331,22 @@ func (s *Server) clientHandler(c *client) {
 					err = fmt.Errorf("client message from %v without a client", c.uuid)
 					break
 				}
-				if c.mangled {
-					m.Client.UUID = unmangle(m.Client.UUID)
-				}
-				s.responses <- m.Client
+				// the handshake set the UUID of this connection, so do not
+				// let the client report for another UUID
+				m.Client.UUID = c.uuid
+				s.queueResponse(m.Client)
 			case MESSAGE_COMMAND:
 				// this shouldn't be sent via the client...
 			case MESSAGE_PIPE:
+				if s.plumber == nil {
+					if !warnedNoPlumber {
+						warnedNoPlumber = true
+						log.Warn("dropping pipe messages from %v: this server has no plumber, so pipes do not work (for example with rond)", c.uuid)
+					} else {
+						log.Debug("dropping pipe message for %v: no plumber", c.uuid)
+					}
+					continue
+				}
 				c.pipeHandler(s.plumber, &m)
 			case MESSAGE_UFS:
 				c.ufsMessage(&m)
@@ -1289,22 +1374,6 @@ func (s *Server) clientHandler(c *client) {
 	}
 
 	log.Errorln(err)
-}
-
-// addClient adds a client to the list of active clients
-func (s *Server) addClient(c *client) error {
-	log.Debug("addClient: %v", c.UUID)
-
-	s.clientLock.Lock()
-	defer s.clientLock.Unlock()
-
-	if _, ok := s.clients[c.UUID]; ok {
-		return fmt.Errorf("client %v already exists!", c.UUID)
-	}
-	s.clients[c.UUID] = c
-	s.setCCActive(c.UUID, true)
-
-	return nil
 }
 
 // removeClient removes c from the client list, if it is still the registered
@@ -1375,7 +1444,7 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 	for _, f := range files {
 		f = filepath.Clean(f)
 
-		if filepath.IsAbs(f) && !strings.HasPrefix(f, s.path) {
+		if filepath.IsAbs(f) && !isSubdir(s.path, f) {
 			return nil, fmt.Errorf("can only send files from %v", s.path)
 		}
 
@@ -1398,6 +1467,10 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 
 			// make all files relative, won't do anything if there was an error
 			for i, v := range send {
+				if rel, err := filepath.Rel(s.path, v); err != nil || !filepath.IsLocal(rel) {
+					return nil, fmt.Errorf("can only send files from %v", s.path)
+				}
+
 				v2, err := filepath.Rel(dir, v)
 				if err != nil {
 					return nil, err
@@ -1556,17 +1629,10 @@ func (s *Server) route(m *Message) func() {
 		}
 
 		if m.Type == MESSAGE_COMMAND {
-			if s.UseVMs {
-				filters := make([]*Filter, 0, len(m.Commands))
-				for _, cmd := range m.Commands {
-					filters = append(filters, cmd.Filter)
-				}
-
-				if !s.loadVMTags(uuid, c, filters) {
-					// odd, someone must have unregistered the client...
-					log.Error("unregistered client %v", uuid)
-					return nil
-				}
+			if _, ok := s.vms[uuid]; s.UseVMs && !ok {
+				// odd, someone must have unregistered the client...
+				log.Error("unregistered client %v", uuid)
+				return nil
 			}
 
 			// create a copy of the Message
@@ -1575,7 +1641,13 @@ func (s *Server) route(m *Message) func() {
 
 			// filter the commands to relevant ones
 			for i, cmd := range m.Commands {
-				if c.Matches(cmd.Filter) && i > c.maxCommandID && !(cmd.Once && s.commands[i].sentTo[uuid]) {
+				if i <= c.maxCommandID {
+					continue
+				}
+				if s.UseVMs {
+					s.loadVMTags(uuid, c, cmd.Filter)
+				}
+				if c.Matches(cmd.Filter) && !(cmd.Once && s.commands[i].sentTo[uuid]) {
 					m2.Commands[i] = cmd
 				}
 			}
@@ -1660,10 +1732,12 @@ func (s *Server) route(m *Message) func() {
 }
 
 // loadVMTags sets c.Tags from the tags of the VM registered for uuid, then
-// overrides each key in the Tags of filters with the non-empty VM info field of
-// the same name, so that c.Matches can match on them. It returns false when no
-// VM is registered for uuid. The caller must hold clientLock.
-func (s *Server) loadVMTags(uuid string, c *client, filters []*Filter) bool {
+// overrides each key in the Tags of f with the non-empty VM info field of the
+// same name, so that c.Matches can match f. It keeps the tag for a key in the
+// HasTags of f. The result is only for f: another filter can need the info field
+// of that key. It returns false when no VM is registered for uuid. The caller
+// must hold clientLock.
+func (s *Server) loadVMTags(uuid string, c *client, f *Filter) bool {
 	vm, ok := s.vms[uuid]
 	if !ok {
 		return false
@@ -1671,19 +1745,35 @@ func (s *Server) loadVMTags(uuid string, c *client, filters []*Filter) bool {
 
 	c.Tags = vm.GetTags()
 
-	for _, f := range filters {
-		if f == nil || f.Tags == nil {
+	if f == nil {
+		return true
+	}
+
+	for k := range f.Tags {
+		if f.HasTags[k] {
 			continue
 		}
 
-		for k := range f.Tags {
-			if v, _ := vm.Info(k); v != "" {
-				c.Tags[k] = v
-			}
+		if v, _ := vm.Info(k); v != "" {
+			c.Tags[k] = v
 		}
 	}
 
 	return true
+}
+
+// queueResponse queues c for responseHandler. It drops c after Destroy closed
+// the queue.
+func (s *Server) queueResponse(c *Client) {
+	s.responsesLock.RLock()
+	defer s.responsesLock.RUnlock()
+
+	if s.responsesClosed {
+		log.Debug("dropping response of %v: server is destroyed", c.UUID)
+		return
+	}
+
+	s.responses <- c
 }
 
 // process responses, writing files when necessary
@@ -1846,7 +1936,14 @@ func (s *Server) getResponses(base string, raw bool) (string, error) {
 		}
 
 		if !info.IsDir() {
-			if strings.HasSuffix(path, "exitcode") {
+			relPath, err := filepath.Rel(s.responsePath(nil), path)
+			if err != nil {
+				return err
+			}
+
+			// Hide the file of writeResponse, and not a received file. A received
+			// /exitcode has the same path, so it stays hidden.
+			if ok, _ := filepath.Match("*/*/exitcode", relPath); ok {
 				return nil
 			}
 
@@ -1858,10 +1955,6 @@ func (s *Server) getResponses(base string, raw bool) (string, error) {
 			}
 
 			if !raw {
-				relPath, err := filepath.Rel(s.responsePath(nil), path)
-				if err != nil {
-					return err
-				}
 				res += fmt.Sprintf("%v:\n", relPath)
 			}
 

@@ -185,6 +185,9 @@ $
 Using `e` will connect to the local minimega instance's command port in the
 base directory, issue the command, and print any results/errors. This is
 especially useful for pipelining minimega commands with other unix utilities.
+If minimega ends before it answers, `e` prints an error and ends with exit
+status 1. After `quit`, `nuke`, or a command that returns an error, the exit
+status is 0.
 
 <a id="TOC_2.3."></a>
 
@@ -1012,7 +1015,9 @@ above. When a node meets its degree requirements, it simply stops broadcasting
 solicitations. To reduce broadcast traffic, nodes uses an exponential backoff
 function to throttle the rate of solicitation broadcasts. When the number of
 connections to a given node decreases below the specified degree, the node will
-resume soliciting connections.
+resume soliciting connections. When a broadcast fails, for example because the
+network is not up yet, the node tries again with the same backoff, which has a
+maximum of about 2 minutes.
 
 Because nodes that are solicited will attempt to make connections regardless of
 how many connections they have, it is possible for nodes to have more
@@ -1031,5 +1036,11 @@ as SSH tunnels.
 
 Messages can be sent to all nodes as a broadcast message using `mesh send all`,
 or to a subset of nodes using `mesh send <nodes>`. Messages are always sent
-along the shortest route. Messages timeout after 10 seconds by default. The
-user can adjust this timeout using the `mesh timeout` parameter.
+along the shortest route. Each node waits up to 10 seconds for the next node to
+confirm a message. The `mesh timeout` command sets how long a command waits for
+the next response from a node. By default, there is no limit. But when a node
+leaves the mesh for one minute before it responds, the command stops waiting for
+that node, and its response is the error `left the mesh before it answered`. If
+the `-msa` flag is above 12 seconds, the limit is five times its value. If
+minimega restarts on a node and joins the mesh again within that time, only a
+mesh timeout ends the wait.

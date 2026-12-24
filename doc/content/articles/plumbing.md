@@ -207,10 +207,10 @@ can then write to the named pipe `foo` and see the result with the `pipe` API.
 In this example, all readers on `foo` would see the original message, and all
 readers on `bar` will see the message as modified by "sed".
 
-Also in this example, the pipeline stays running until one of the pipeline
-stages is closed. We can shutdown the entire pipeline using the minimega CLI
-either by clearing the plumber, or by simply closing the first pipe in the
-pipeline, `foo`:
+Also in this example, the pipeline stays running until its last stage ends. We
+can shutdown the entire pipeline using the minimega CLI by clearing the plumber.
+We can also simply close the first pipe in the pipeline, `foo`, and the pipeline
+ends when the later stages finish their work:
 
 ```text
 minimega$ plumb foo "sed s/foo/moo/" bar
@@ -223,6 +223,14 @@ minimega$ clear pipe foo
 minimega$ plumb
 minimega$
 ```
+
+When a stage ends, the stages before it are stopped, and the stages after it
+receive an EOF and finish their work. The pipeline is listed until its last
+stage ends. Clearing the plumber instead ends every stage at once.
+
+There is one exception: a named pipe in the middle of a pipeline can have a via
+that runs on another node. When the stage before that pipe ends, the values that
+the via has not returned yet are lost to the later stages.
 
 Named pipes in pipelines are distributed as usual, but external programs are
 invoked on the machine where the command is issued. This means that if you

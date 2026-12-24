@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sandia-minimega/minimega/v2/internal/nbd"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -65,7 +67,7 @@ func diskChainInfo(image string) ([]DiskInfo, error) {
 	if err != nil {
 		// qemu-img returns nothing if it has an error reading a backing image.
 		// Instead log error and get details for just this image
-		if strings.Contains(out, "Could not open") && !strings.Contains(out, image) {
+		if strings.Contains(out, "Could not open") && !strings.Contains(out, "'"+image+"'") {
 			log.Warn("%s", fmt.Sprintf("[image %s] returning just image details. Error getting backing image details: %v",
 				image, out))
 			single, err2 := diskInfo(image)
@@ -81,8 +83,11 @@ func diskChainInfo(image string) ([]DiskInfo, error) {
 	jsonOut := []map[string]interface{}{}
 	err = json.Unmarshal([]byte(out), &jsonOut)
 
-	if err != nil || len(jsonOut) == 0 {
+	if err != nil {
 		return infos, fmt.Errorf("[image %s] %v", image, err)
+	}
+	if len(jsonOut) == 0 {
+		return infos, fmt.Errorf("[image %s] no image in the output of qemu-img", image)
 	}
 
 	for _, d := range jsonOut {
@@ -103,37 +108,50 @@ func diskChainInfo(image string) ([]DiskInfo, error) {
 
 func parseQemuImg(j map[string]interface{}) (DiskInfo, error) {
 	info := DiskInfo{}
+	var err error
 
-	val, ok := j["filename"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'filename'")
+	if info.Name, err = qemuImgValue[string](j, "filename"); err != nil {
+		return info, err
 	}
-	info.Name = val.(string)
+	if info.Format, err = qemuImgValue[string](j, "format"); err != nil {
+		return info, err
+	}
 
-	val, ok = j["format"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'format'")
+	size, err := qemuImgValue[float64](j, "virtual-size")
+	if err != nil {
+		return info, err
 	}
-	info.Format = val.(string)
+	info.VirtualSize = int64(size)
 
-	val, ok = j["virtual-size"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'virtual-size'")
+	if size, err = qemuImgValue[float64](j, "actual-size"); err != nil {
+		return info, err
 	}
-	info.VirtualSize = int64(val.(float64))
-
-	val, ok = j["actual-size"]
-	if !ok {
-		return info, fmt.Errorf("missing key 'actual-size'")
-	}
-	info.DiskSize = int64(val.(float64))
+	info.DiskSize = int64(size)
 
 	// may be absolute or relative depending on creation. Want which it is to be shown to user
-	if backing, ok := j["backing-filename"]; ok {
-		info.BackingFile = backing.(string)
+	if _, ok := j["backing-filename"]; ok {
+		if info.BackingFile, err = qemuImgValue[string](j, "backing-filename"); err != nil {
+			return info, err
+		}
 	}
 
 	return info, nil
+}
+
+// qemuImgValue returns the value of key in the output of qemu-img info.
+func qemuImgValue[T any](j map[string]interface{}, key string) (T, error) {
+	var res T
+
+	val, ok := j[key]
+	if !ok {
+		return res, fmt.Errorf("missing key '%s'", key)
+	}
+
+	if res, ok = val.(T); !ok {
+		return res, fmt.Errorf("unexpected value for key '%s': %v", key, val)
+	}
+
+	return res, nil
 }
 
 func checkDiskInUse(path string) (bool, error) {
@@ -147,15 +165,37 @@ func checkDiskInUse(path string) (bool, error) {
 		return false, fmt.Errorf("error reading /proc/locks: %w", err)
 	}
 
-	return strings.Contains(string(locks), strconv.FormatUint(stat.Ino, 10)), nil
+	return lockedInode(string(locks), stat.Dev, stat.Ino), nil
+}
+
+// lockedInode reports whether locks, the text of /proc/locks, has a lock on the
+// file with the inode ino on the device dev.
+func lockedInode(locks string, dev, ino uint64) bool {
+	major := unix.Major(dev)
+	want := fmt.Sprintf("%02x:%02x", major, unix.Minor(dev))
+
+	for _, field := range strings.Fields(locks) {
+		// only the file has two colons: major:minor:inode, the device in hex
+		id := strings.Split(field, ":")
+		if len(id) != 3 || id[2] != strconv.FormatUint(ino, 10) {
+			continue
+		}
+
+		// btrfs and overlayfs have major 0, and stat can give another device
+		// than the lock, so there the inode decides
+		if id[0] == "00" || major == 0 || id[0]+":"+id[1] == want {
+			return true
+		}
+	}
+
+	return false
 }
 
 // diskCreate creates a new disk image, dst, of given size/format.
 func diskCreate(format, dst, size string) error {
-	out, err := processWrapper("qemu-img", "create", "-f", format, dst, size)
+	out, err := processWrapper("qemu-img", "create", "-f", format, "--", dst, size)
 	if err != nil {
-		log.Error("diskCreate: %v", out)
-		return err
+		return fmt.Errorf("[image %s] %v: %v", dst, out, err)
 	}
 	return nil
 }
@@ -263,7 +303,7 @@ type mountedImage struct {
 // directory, trying each candidate set of mount options. Callers must Close it.
 func mountImage(image, partition string, readOnly bool, options []string) (_ *mountedImage, err error) {
 	// Load nbd
-	if err := nbd.Modprobe(); err != nil {
+	if err := modprobe(); err != nil {
 		return nil, err
 	}
 
@@ -284,9 +324,9 @@ func mountImage(image, partition string, readOnly bool, options []string) (_ *mo
 		}
 	}()
 
-	connect, candidates := nbd.ConnectImage, writableMountOptions(options)
+	connect, candidates := connectDevice, writableMountOptions(options)
 	if readOnly {
-		connect, candidates = nbd.ConnectImageReadOnly, readOnlyMountOptions(options)
+		connect, candidates = connectDeviceReadOnly, readOnlyMountOptions(options)
 	}
 
 	mi.nbdPath, err = connect(image)
@@ -353,7 +393,7 @@ func selectPartition(nbdPath, partition string) (string, error) {
 			return path, nil
 		}
 
-		time.Sleep(time.Duration(i*100) * time.Millisecond)
+		time.Sleep(time.Duration(i) * diskRetryDelay)
 	}
 
 	return "", fmt.Errorf("desired partition %s not found", partition)
@@ -369,7 +409,7 @@ func waitForPartitions(nbdPath string) ([]string, error) {
 	}
 	defer f.Close()
 
-	timeoutTime := time.Now().Add(10 * time.Second)
+	timeoutTime := time.Now().Add(partitionTimeout)
 	for i := 1; ; i++ {
 		if time.Now().After(timeoutTime) {
 			return nil, errors.New("no partitions found on image")
@@ -387,7 +427,7 @@ func waitForPartitions(nbdPath string) ([]string, error) {
 			return found, nil
 		}
 
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(diskRetryDelay)
 	}
 }
 
@@ -430,16 +470,23 @@ func mountDevice(device, mntDir string, options []string) error {
 		}
 
 		log.Debug("mount attempt %d failed: %v", i, err)
-		time.Sleep(time.Duration(i*100) * time.Millisecond)
+		time.Sleep(time.Duration(i) * diskRetryDelay)
 	}
 
 	return fmt.Errorf("%v: %v: %w", args, strings.TrimSpace(out), err)
 }
 
-// unmount and disconnectDevice are variables so that tests can replace them.
+// The nbd and mount functions and the delays are variables so that tests can
+// replace them.
 var (
-	unmount          = syscall.Unmount
-	disconnectDevice = nbd.DisconnectDevice
+	modprobe              = nbd.Modprobe
+	connectDevice         = nbd.ConnectImage
+	connectDeviceReadOnly = nbd.ConnectImageReadOnly
+	disconnectDevice      = nbd.DisconnectDevice
+	unmount               = syscall.Unmount
+
+	diskRetryDelay   = 100 * time.Millisecond
+	partitionTimeout = 10 * time.Second
 )
 
 // Close unmounts, disconnects nbd, and removes the mount point. If the unmount
@@ -477,7 +524,7 @@ func unmountBusy(dir string) error {
 		}
 
 		log.Debug("unmount attempt %d failed: %v", i, err)
-		time.Sleep(time.Duration(i*100) * time.Millisecond)
+		time.Sleep(time.Duration(i) * diskRetryDelay)
 	}
 
 	return err
@@ -574,6 +621,111 @@ func removeInMount(mntDir, path string) error {
 	return os.RemoveAll(filepath.Join(parent, filepath.Base(full)))
 }
 
+// checkInject returns an error if a copy of source to target in the mounted
+// image at mntDir would write outside mntDir: through a "..", or through a
+// symlink in the image (etc -> /etc) to a host path. An absolute symlink that
+// is correct in the guest counts as an escape too, as in removeInMount. So does
+// a dangling symlink, because the copy can create the folder that it needs. A
+// path through a place where the copy puts a symlink is an error too.
+func checkInject(mntDir, source, target string) error {
+	mntDir, err := filepath.Abs(mntDir)
+	if err != nil {
+		return err
+	}
+	root, err := filepath.EvalSymlinks(mntDir)
+	if err != nil {
+		return err
+	}
+
+	// cp copies into a target that is a directory
+	dst := filepath.Join(mntDir, target)
+	if info, err := os.Stat(dst); err == nil && info.IsDir() && filepath.Base(source) != ".." {
+		dst = filepath.Join(dst, filepath.Base(source))
+	}
+
+	// WalkDir cleans the paths below its root, so link/.. needs its real path
+	walkRoot := source
+	if info, err := os.Lstat(source); err == nil && info.IsDir() {
+		if walkRoot, err = filepath.EvalSymlinks(source); err != nil {
+			return err
+		}
+	}
+
+	links := map[string]bool{} // the places where the copy puts a link
+	var dsts []string          // the part of each destination that exists
+
+	// cp reports a source that it cannot read, so ignore the error here. The
+	// check of target still runs, because diskInject makes its parent.
+	err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, _ error) error {
+		rel, err := filepath.Rel(walkRoot, path)
+		if err != nil {
+			return err
+		}
+
+		p := filepath.Join(dst, rel)
+		if d != nil && !d.IsDir() && !d.Type().IsRegular() {
+			if d.Type() == fs.ModeSymlink {
+				// a link in a new folder is on no path of the image, and a link
+				// that the image has already changes no path
+				if place, err := resolveInRoot("/", p); err == nil && !sameLink(path, place) {
+					links[place] = true
+				}
+			}
+
+			// cp replaces a link at p and does not follow it
+			p = filepath.Dir(p)
+		}
+
+		// the deepest part of the path that exists shows where cp writes
+		for ; ; p = filepath.Dir(p) {
+			resolved, err := filepath.EvalSymlinks(p)
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				if info, err := os.Lstat(p); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+					return fmt.Errorf("path escapes the image: %q", target)
+				}
+				continue
+			} else if err != nil {
+				return err
+			}
+
+			if in, err := filepath.Rel(root, resolved); err != nil || !filepath.IsLocal(in) {
+				return fmt.Errorf("path escapes the image: %q", target)
+			}
+
+			dsts = append(dsts, p)
+			return nil
+		}
+	})
+	if err != nil || len(links) == 0 {
+		return err
+	}
+
+	for _, p := range dsts {
+		// the host follows an absolute link from its own root
+		_, err := walkInRoot("/", p, func(place string) error {
+			if links[place] {
+				return fmt.Errorf("a link of the source can redirect %q: the copy puts a link at %q", target, strings.TrimPrefix(place, root))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// sameLink returns true if a and b are symlinks with the same text.
+func sameLink(a, b string) bool {
+	x, err := os.Readlink(a)
+	if err != nil {
+		return false
+	}
+	y, err := os.Readlink(b)
+	return err == nil && x == y
+}
+
 // diskInject injects files into or deletes files from a disk image.
 // dst/partition specify the image and the partition number. for injecting
 // files, pairs is the dst/src filepaths. for deleting files, paths is the
@@ -600,10 +752,14 @@ func diskInject(dst, partition string, pairs map[string]string, options []string
 	} else {
 		// copy files/folders into mntDir
 		for target, source := range pairs {
+			if err := checkInject(mi.mntDir, source, target); err != nil {
+				return fmt.Errorf("[image %s] error injecting '%s': %v", dst, target, err)
+			}
+
 			dir := filepath.Dir(filepath.Join(mi.mntDir, target))
 			os.MkdirAll(dir, 0o775)
 
-			out, err := processWrapper("cp", "-fr", source, filepath.Join(mi.mntDir, target))
+			out, err := processWrapper("cp", "-fr", "--", source, filepath.Join(mi.mntDir, target))
 			if err != nil {
 				return fmt.Errorf("[image %s] %v: %v", dst, out, err)
 			}
@@ -705,13 +861,20 @@ func extractSource(root, source string) (string, error) {
 	return mntPath, nil
 }
 
-// maxSymlinks limits the symbolic links that resolveInRoot follows, so that a
+// maxSymlinks limits the symbolic links that walkInRoot follows, so that a
 // link loop fails.
 const maxSymlinks = 255
 
 // resolveInRoot resolves path with root as "/", so it cannot escape root.
 // The final component is followed only if path ends with a slash.
 func resolveInRoot(root, path string) (string, error) {
+	return walkInRoot(root, path, nil)
+}
+
+// walkInRoot is resolveInRoot with an optional visit function. With visit, it
+// also follows a final link, and it calls visit with each file, folder, and
+// link on the way. An error of visit ends the walk.
+func walkInRoot(root, path string, visit func(place string) error) (string, error) {
 	resolved := "/"
 	remaining := path
 	links := 0
@@ -734,7 +897,11 @@ func resolveInRoot(root, path string) (string, error) {
 
 		next := filepath.Join(resolved, comp)
 
-		if !more {
+		if visit != nil {
+			if err := visit(filepath.Join(root, next)); err != nil {
+				return "", err
+			}
+		} else if !more {
 			return filepath.Join(root, next), nil
 		}
 
@@ -744,6 +911,10 @@ func resolveInRoot(root, path string) (string, error) {
 		}
 
 		if info.Mode()&fs.ModeSymlink == 0 {
+			if !more {
+				return filepath.Join(root, next), nil
+			}
+
 			if !info.IsDir() {
 				return "", fmt.Errorf("'%s' is not a directory", next)
 			}
@@ -767,7 +938,10 @@ func resolveInRoot(root, path string) (string, error) {
 		if filepath.IsAbs(target) {
 			resolved = "/"
 		}
-		remaining = target + "/" + remaining
+		if more {
+			target += "/" + remaining
+		}
+		remaining = target
 	}
 }
 
@@ -809,7 +983,7 @@ func parseInjectPairs(files []string) (map[string]string, error) {
 			return nil, errors.New("malformed command; expected src:dst pairs")
 		}
 
-		if pairs[parts[1]] != "" {
+		if _, ok := pairs[parts[1]]; ok {
 			return nil, fmt.Errorf("destination appears twice: `%v`", parts[1])
 		}
 
@@ -818,6 +992,22 @@ func parseInjectPairs(files []string) (map[string]string, error) {
 	}
 
 	return pairs, nil
+}
+
+// checkInjectPairs returns an error if two destinations of an inject are one
+// path in the image, such as /a and /./a.
+func checkInjectPairs(pairs map[string]string) error {
+	seen := map[string]string{}
+
+	for _, dst := range slices.Sorted(maps.Keys(pairs)) {
+		path := filepath.Join("/", dst)
+		if first, ok := seen[path]; ok {
+			return fmt.Errorf("destination appears twice: `%v` and `%v`", first, dst)
+		}
+		seen[path] = dst
+	}
+
+	return nil
 }
 
 // parseFiles parses the files argument passed into the 'disk inject ...'

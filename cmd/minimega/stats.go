@@ -11,12 +11,12 @@ import (
 	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
-	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 type HostStats struct {
@@ -161,8 +161,11 @@ func cliHost(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	return nil
 }
 
+// hostProc is the folder of the host statistics. Tests replace it.
+var hostProc = "/proc"
+
 func hostLoad() (string, error) {
-	load, err := ioutil.ReadFile("/proc/loadavg")
+	load, err := ioutil.ReadFile(filepath.Join(hostProc, "loadavg"))
 	if err != nil {
 		return "", err
 	}
@@ -178,7 +181,7 @@ func hostLoad() (string, error) {
 }
 
 func hostStatsMemory() (int, int, error) {
-	memory, err := os.Open("/proc/meminfo")
+	memory, err := os.Open(filepath.Join(hostProc, "meminfo"))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -193,6 +196,10 @@ func hostStatsMemory() (int, int, error) {
 
 	for scanner.Scan() {
 		d := strings.Fields(scanner.Text())
+		if len(d) < 2 {
+			continue
+		}
+
 		switch d[0] {
 		case "MemTotal:":
 			m, err := strconv.Atoi(d[1])
@@ -222,7 +229,7 @@ func hostStatsMemory() (int, int, error) {
 	}
 
 	if err := scanner.Err(); err != nil {
-		log.Error("reading meminfo: %v", err)
+		return 0, 0, fmt.Errorf("reading meminfo: %w", err)
 	}
 
 	outputMemUsed := (memTotal - (memFree + memBuffers + memCached)) / 1024
@@ -232,7 +239,7 @@ func hostStatsMemory() (int, int, error) {
 }
 
 func hostUptime() (time.Duration, error) {
-	data, err := ioutil.ReadFile("/proc/uptime")
+	data, err := ioutil.ReadFile(filepath.Join(hostProc, "uptime"))
 	if err != nil {
 		return 0, err
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -184,6 +185,72 @@ func TestGetResponseFormat(t *testing.T) {
 	}
 }
 
+// Bug: after "clear cc commands", the new command 1 had the responses and the
+// exit code of the old one.
+func TestNewCommandDeletesOldResponses(t *testing.T) {
+	s := newCCTestServer()
+	s.path = t.TempDir()
+	one, two := s.NewCommand(&Command{}), s.NewCommand(&Command{})
+	for _, id := range []int{one, two} {
+		writeResponse(t, s, id, "guest", map[string]string{"stdout": "old", "exitcode": "3"})
+	}
+	s.ClearCommands()
+	mustExist(t, s.responsePath(&one))
+
+	if id := s.NewCommand(&Command{}); id != one {
+		t.Fatalf("first ID after the clear = %d, want %d", id, one)
+	}
+	mustNotExist(t, s.responsePath(&one))
+	mustExist(t, s.responsePath(&two))
+
+	// a guest can leave many files, so the first delete holds no lock
+	var free []bool
+	removeAll = func(path string) error {
+		ok := s.commandLock.TryLock()
+		if ok {
+			s.commandLock.Unlock()
+		}
+		free = append(free, ok)
+		return os.RemoveAll(path)
+	}
+	t.Cleanup(func() { removeAll = os.RemoveAll })
+	s.NewCommand(&Command{})
+	mustNotExist(t, s.responsePath(&two))
+	if want := []bool{true, false}; !slices.Equal(free, want) {
+		t.Errorf("no lock during the deletes = %v, want %v", free, want)
+	}
+
+	// the command is posted also when the delete fails
+	s.path = t.TempDir()
+	writeStaged(t, s.path, RESPONSE_PATH, "a file")
+	warnings := captureWarnings(t)
+	if id := s.NewCommand(&Command{}); s.GetCommand(id) == nil {
+		t.Errorf("command %d is not posted", id)
+	}
+	if w := warnings(); len(w) != 1 || !strings.Contains(w[0], "unable to delete the old responses to command 3") {
+		t.Errorf("log = %q, want one line about the old responses", w)
+	}
+}
+
+// Bug: the responses did not show a received file whose name ends in exitcode.
+func TestGetResponseShowsReceivedFiles(t *testing.T) {
+	s := &Server{path: t.TempDir(), subpath: "ns"}
+	writeResponse(t, s, 1, "guest", map[string]string{"exitcode": "7", "a/exitcode": "a", "my-exitcode": "b", "stdout": "c"})
+
+	want := "1/guest/a/exitcode:\na\n1/guest/my-exitcode:\nb\n1/guest/stdout:\nc\n"
+	for name, get := range map[string]func(raw bool) (string, error){
+		"GetResponse":  func(raw bool) (string, error) { return s.GetResponse(1, raw) },
+		"GetResponses": s.GetResponses,
+	} {
+		if got, err := get(false); err != nil || got != want {
+			t.Errorf("%v(false) = %q, %v; want %q", name, got, err, want)
+		}
+		if got, err := get(true); err != nil || got != "a\nb\nc\n" {
+			t.Errorf("%v(true) = %q, %v; want %q", name, got, err, "a\nb\nc\n")
+		}
+	}
+}
+
 func TestDeleteResponse(t *testing.T) {
 	s := &Server{path: t.TempDir()}
 	writeResponse(t, s, 1, sessionUUID, map[string]string{"stdout": "one"})
@@ -247,6 +314,7 @@ func TestGetExitCode(t *testing.T) {
 	writeResponse(t, s, 1, sessionUUID, map[string]string{"exitcode": "7\n"})
 	writeResponse(t, s, 2, sessionUUID, map[string]string{"stdout": "no exit code"})
 	writeResponse(t, s, 3, sessionUUID, map[string]string{"exitcode": "not a number"})
+	writeResponse(t, s, 4, sessionUUID, map[string]string{"exitcode/x": "7"})
 
 	for _, name := range []string{sessionUUID, "guest"} {
 		if got, err := s.GetExitCode(1, name); err != nil || got != 7 {
@@ -261,6 +329,7 @@ func TestGetExitCode(t *testing.T) {
 		{1, "unknown"},
 		{2, sessionUUID},
 		{3, sessionUUID},
+		{4, sessionUUID},
 	} {
 		if got, err := s.GetExitCode(tc.id, tc.name); err == nil {
 			t.Errorf("GetExitCode(%d, %v) = %d, nil; want an error", tc.id, tc.name, got)
@@ -359,6 +428,8 @@ func TestNewFilesSendCommand(t *testing.T) {
 		{"base.txt", []string{"base.txt"}},
 		{"*.cfg", []string{"a.cfg"}},
 		{"*.log", []string{"g1.log", "g2.log"}},
+		{"../b.cfg", []string{"../b.cfg"}},
+		{"..", []string{".."}},
 		{filepath.Join(s.path, "ns", "sub.txt"), []string{filepath.Join(s.path, "ns", "sub.txt")}},
 	} {
 		cmd, err := s.NewFilesSendCommand([]string{tc.file})
@@ -379,11 +450,19 @@ func TestNewFilesSendCommandErrors(t *testing.T) {
 	if err := os.WriteFile(outside, []byte("data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// the name of this folder starts with the name of the files folder
+	writeStaged(t, s.path+"2", "sibling.txt", "data")
 
+	sibling := filepath.Base(s.path) + "2/sibling.txt"
+	onlyFrom := "can only send files from " + s.path
 	for file, want := range map[string]string{
-		outside:       "can only send files from",
-		"missing.txt": "no such file",
-		"*.missing":   "no such file",
+		outside:                  onlyFrom,
+		s.path + "2/sibling.txt": onlyFrom,
+		s.path + "*/sibling.txt": onlyFrom,
+		"../" + sibling:          onlyFrom, // from the files folder
+		"../../" + sibling:       onlyFrom, // from the subpath
+		"missing.txt":            "no such file",
+		"*.missing":              "no such file",
 	} {
 		if _, err := s.NewFilesSendCommand([]string{file}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("NewFilesSendCommand(%v) error = %v, want %q", file, err, want)

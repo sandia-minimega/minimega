@@ -430,12 +430,7 @@ func (q *QueuedVMs) Less(q2 *QueuedVMs) bool {
 
 	// VMs with specified hosts should be less than those that are unspecified.
 	if host != host2 {
-		// check if only one specified
-		if host != "" || host2 != "" {
-			return host != ""
-		}
-
-		return host < host2
+		return host != ""
 	}
 
 	// VMs with specified peers should be less than those that are unspecified.

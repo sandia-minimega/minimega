@@ -18,6 +18,7 @@ import (
 	"runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/version"
@@ -29,12 +30,75 @@ import (
 // by `debug cpu start ...` and closed by `debug cpu stop` and teardown.
 var cpuProfileOut io.WriteCloser
 
+// cpuProfileLock guards cpuProfileOut.
+var cpuProfileLock sync.Mutex
+
+// profileFile keeps the first write error for Close, because runtime/pprof
+// drops the write errors of the heap and CPU profiles.
+type profileFile struct {
+	*os.File
+	err error
+}
+
+func (p *profileFile) Write(b []byte) (int, error) {
+	n, err := p.File.Write(b)
+	if p.err == nil {
+		p.err = err
+	}
+
+	return n, err
+}
+
+func (p *profileFile) Close() error {
+	err := p.File.Close()
+	if p.err != nil {
+		return p.err
+	}
+
+	return err
+}
+
+// cpuProfileExitWait is how long stopCPUProfileAtExit waits for the lock.
+var cpuProfileExitWait = 2 * time.Second
+
+// stopCPUProfileAtExit ends the CPU profile that runs. It waits for a stop that
+// is in progress, but not without a limit: a blocked debug command must not
+// stop the teardown.
+func stopCPUProfileAtExit() {
+	for deadline := time.Now().Add(cpuProfileExitWait); !cpuProfileLock.TryLock(); {
+		if time.Now().After(deadline) {
+			log.Warn("a debug command is blocked, the CPU profile can be incomplete")
+			return
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer cpuProfileLock.Unlock()
+
+	if cpuProfileOut != nil {
+		pprof.StopCPUProfile()
+		cpuProfileOut.Close()
+		cpuProfileOut = nil
+	}
+}
+
+// writeProfile writes the named profile to f and closes f.
+func writeProfile(f *profileFile, name string, debug int) error {
+	err := pprof.Lookup(name).WriteTo(f, debug)
+	if err2 := f.Close(); err == nil {
+		err = err2
+	}
+
+	return err
+}
+
 var miscCLIHandlers = []minicli.Handler{
 	{ // quit
 		HelpShort: "quit minimega",
 		HelpLong: `
 Quit minimega. An optional integer argument X allows deferring the quit call
-for X seconds. This is useful for telling a mesh of minimega nodes to quit.
+for X seconds. This is useful for telling a mesh of minimega nodes to quit. X
+must be from 0 to 9223372036.
 
 quit will not return a response to the cli, control socket, or meshage, it will
 simply exit. meshage connected nodes catch this and will remove the quit node
@@ -67,7 +131,11 @@ run in a different namespace than originally intended, read records the active
 namespace when it starts and prepends that namespace to all commands that it
 reads from the file. If it reads a command that would change the active
 namespace, read updates its state so that the new namespace is prepended
-instead.
+instead. "clear namespace" without a name changes it to minimega. "clear
+namespace <name>" and "clear all" do not change it, but "clear all" changes the
+active namespace to minimega. After "ns run clear namespace", read
+keeps its namespace, but the active namespace of each host in the namespace
+changes to minimega.
 
 If the optional argument check is specified then read doesn't execute any of
 the commands in the file. Instead, it checks that all the commands are
@@ -91,7 +159,7 @@ caller to show progress.
 
 By default, the status update frequency is 3s. Status updates can be disabled by
 setting this value to 0. Otherwise, when setting update frequency, valid Go time
-units must be used ("5s", "1m", etc.).`,
+units must be used ("5s", "1m", etc.). The frequency cannot be negative.`,
 		Patterns: []string{
 			"status updates [frequency]",
 		},
@@ -135,7 +203,12 @@ With arguments, debug writes files that can be read using "go tool pprof":
 		HelpShort: "reset all resettable ",
 		HelpLong: `
 Runs all the "clear ..." handlers on the local instance -- as close to nuke as
-you can get without restarting minimega. Restarting minimega is preferable.`,
+you can get without restarting minimega. Restarting minimega is preferable.
+
+"clear all" includes "clear namespace all", which also runs on each other node
+in the mesh. So it kills the VMs and deletes the namespaces of all users of the
+mesh. The other handlers run only on the local instance. To run them on the
+other nodes too, use "mesh send all clear all".`,
 		Patterns: []string{
 			"clear all",
 		},
@@ -153,9 +226,26 @@ If an argument was not set by CLI, the default value is displayed.`,
 	},
 }
 
+// maxQuitDelay is the longest delay of quit in seconds that a Duration can hold.
+const maxQuitDelay = int64(math.MaxInt64 / time.Second)
+
+// parseQuitDelay returns the delay of quit in seconds.
+func parseQuitDelay(v string) (int, error) {
+	delay, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, err
+	}
+
+	if delay < 0 || int64(delay) > maxQuitDelay {
+		return 0, fmt.Errorf("delay must be from 0 to %v seconds", maxQuitDelay)
+	}
+
+	return delay, nil
+}
+
 func cliQuit(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if v, ok := c.StringArgs["delay"]; ok {
-		delay, err := strconv.Atoi(v)
+		delay, err := parseQuitDelay(v)
 		if err != nil {
 			return err
 		}
@@ -191,7 +281,7 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 		return
 	}
 
-	ns := resolveNamespace(c)
+	name := resolveNamespace(c).Name
 
 	resp := &minicli.Response{Host: hostname}
 
@@ -240,23 +330,26 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 			continue
 		}
 
+		if commandSocketClosed.Load() {
+			err = errShuttingDown
+			break
+		}
+
 		// HAX: check to see if the command that we're about to run changes the
 		// namespace. If it does, we need to adjust the namespace that we
 		// prepend to all commands.
 		var namespace string
 
 		if !cmd.Nop {
-			for cmd := cmd; cmd != nil; cmd = cmd.Subcommand {
-				// found command to change namespace
-				if strings.HasPrefix(cmd.Original, "namespace") && cmd.Subcommand == nil {
-					namespace = cmd.StringArgs["name"]
-				}
-			}
+			namespace = scriptNamespace(cmd)
 
 			if namespace == "" {
 				// no change in namespace so recompile the command to execute in
 				// the original namespace
-				cmd = minicli.MustCompilef("namespace %q %v", ns.Name, command)
+				cmd, err = minicli.Compilef("namespace %q %v", name, command)
+				if err != nil {
+					break
+				}
 			}
 		}
 
@@ -267,7 +360,10 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 			// update the namespace that we prepend to match the newly
 			// activated namespace
-			ns = GetOrCreateNamespace(namespace)
+			name = namespace
+			if checkNamespaceName(name) == nil {
+				GetOrCreateNamespace(name)
+			}
 		}
 	}
 
@@ -282,12 +378,39 @@ func cliRead(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 }
 
+// scriptNamespace returns the namespace that cmd changes a script to, or "" if
+// cmd does not change it.
+func scriptNamespace(cmd *minicli.Command) string {
+	last := cmd
+	for last.Subcommand != nil {
+		last = last.Subcommand
+	}
+
+	name := last.StringArgs["name"]
+
+	if hasCommand(last, "namespace") {
+		return name
+	}
+
+	// "mesh send" clears the active namespace of other hosts. "ns run" can also
+	// clear it on this node, but the script keeps its namespace.
+	if hasCommand(last, "clear namespace") && name == "" && !hasCommand(cmd, "mesh send") && !hasCommand(cmd, "ns run") {
+		return DefaultNamespace
+	}
+
+	return ""
+}
+
 func cliStatusUpdates(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.StringArgs) == 0 {
-		if meshageStatusPeriod == math.MaxInt64 {
+		meshageStatusLock.RLock()
+		period := meshageStatusPeriod
+		meshageStatusLock.RUnlock()
+
+		if period == math.MaxInt64 {
 			resp.Response = "status updates disabled"
 		} else {
-			resp.Response = fmt.Sprintf("status update frequency: %v", meshageStatusPeriod)
+			resp.Response = fmt.Sprintf("status update frequency: %v", period)
 		}
 
 		return nil
@@ -296,7 +419,7 @@ func cliStatusUpdates(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 	freq := c.StringArgs["frequency"]
 
 	duration, err := time.ParseDuration(freq)
-	if err != nil {
+	if err != nil || duration < 0 {
 		return fmt.Errorf("invalid frequency duration provided")
 	}
 
@@ -317,11 +440,16 @@ func cliStatusUpdates(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 func cliDebug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	dst := c.StringArgs["file"]
 
+	if c.BoolArgs["cpu"] {
+		cpuProfileLock.Lock()
+		defer cpuProfileLock.Unlock()
+	}
+
 	if c.BoolArgs["cpu"] && c.BoolArgs["start"] && cpuProfileOut != nil {
 		return errors.New("CPU profile still running")
 	}
 
-	var f *os.File
+	f := &profileFile{}
 	if dst != "" {
 		// make sure path is relative to files if not absolute
 		if !filepath.IsAbs(dst) {
@@ -331,20 +459,20 @@ func cliDebug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		log.Info("writing debug info to %v", dst)
 
 		var err error
-		if f, err = os.Create(dst); err != nil {
+		if f.File, err = os.Create(dst); err != nil {
 			return err
 		}
 	}
 
 	if c.BoolArgs["memory"] {
-		defer f.Close()
-
-		return pprof.Lookup("heap").WriteTo(f, 0)
+		return writeProfile(f, "heap", 0)
 	} else if c.BoolArgs["goroutine"] {
-		defer f.Close()
-
-		return pprof.Lookup("goroutine").WriteTo(f, 2)
+		return writeProfile(f, "goroutine", 2)
 	} else if c.BoolArgs["cpu"] && c.BoolArgs["start"] {
+		if f.File == nil {
+			return os.ErrInvalid
+		}
+
 		if err := pprof.StartCPUProfile(f); err != nil {
 			f.Close()
 			return err
@@ -358,12 +486,10 @@ func cliDebug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		}
 
 		pprof.StopCPUProfile()
-		if err := cpuProfileOut.Close(); err != nil {
-			return err
-		}
-
+		err := cpuProfileOut.Close()
 		cpuProfileOut = nil
-		return nil
+
+		return err
 	}
 
 	// Otherwise, return information about the runtime environment
@@ -409,7 +535,8 @@ func cliClearAll(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	for _, v := range all {
 		cmd := minicli.MustCompile(v)
-		// keep the original source
+		// With no source, "clear namespace all" also goes to the mesh. The help
+		// describes this, and the VLANs that this node frees depend on it.
 		cmd.SetSource(c.Source)
 		cmds = append(cmds, cmd)
 	}

@@ -11,10 +11,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// logStateLock guards logLevel, logFile, logRing, and logMeshNode, and their
+// loggers in minilog. Do not hold it during a dial or an open.
+var logStateLock sync.Mutex
 
 var (
 	// current log level
@@ -104,7 +109,8 @@ over UDP to a syslog server foo on port 514:
 	{ // clear log
 		HelpShort: "reset state for logging",
 		HelpLong: `
-Resets state for logging. See "help log ..." for more information.`,
+Resets state for logging. The level and the logging to stderr go back to the
+values of the -level and -v flags. See "help log ..." for more information.`,
 		Patterns: []string{
 			"clear log",
 			"clear log <file,>",
@@ -119,7 +125,29 @@ Resets state for logging. See "help log ..." for more information.`,
 	},
 }
 
+// setLogLevel sets the level of all loggers. The caller holds logStateLock.
+func setLogLevel(level log.Level) {
+	// Meshage events get included in debug logs... if we propagate those to the
+	// meshage logger we end up in a memory-consuming loop.
+	if level == log.DEBUG {
+		for _, logger := range log.Loggers() {
+			if logger == "meshage" {
+				log.SetLevel(logger, log.INFO)
+			} else {
+				log.SetLevel(logger, level)
+			}
+		}
+	} else {
+		log.SetLevelAll(level)
+	}
+
+	logLevel = level
+}
+
 func cliLogLevel(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
 	if len(c.BoolArgs) == 0 {
 		// Print the level
 		resp.Response = logLevel.String()
@@ -130,27 +158,16 @@ func cliLogLevel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	for k := range c.BoolArgs {
 		level, _ := log.ParseLevel(k)
 
-		// Meshage events get included in debug logs... if we propagate those to the
-		// meshage logger we end up in a memory-consuming loop.
-		if level == log.DEBUG {
-			for _, logger := range log.Loggers() {
-				if logger == "meshage" {
-					log.SetLevel(logger, log.INFO)
-				} else {
-					log.SetLevel(logger, level)
-				}
-			}
-		} else {
-			log.SetLevelAll(level)
-		}
-
-		logLevel = level
+		setLogLevel(level)
 	}
 
 	return nil
 }
 
 func cliLogStderr(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
 	if c.BoolArgs["false"] {
 		// Turn off logging to stderr
 		log.DelLogger("stderr")
@@ -159,17 +176,25 @@ func cliLogStderr(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		_, err := log.GetLevel("stderr")
 		resp.Response = strconv.FormatBool(err == nil)
 	} else if c.BoolArgs["true"] {
-		// Enable stderr logging if not already enabled
-		if _, err := log.GetLevel("stderr"); err != nil {
-			log.AddLogger("stderr", os.Stderr, logLevel, true)
-		}
+		startStderrLogger()
 	}
 
 	return nil
 }
 
+// startStderrLogger enables logging to stderr if it is not already enabled. The
+// caller holds logStateLock.
+func startStderrLogger() {
+	if _, err := log.GetLevel("stderr"); err != nil {
+		log.AddLogger("stderr", os.Stderr, logLevel, true)
+	}
+}
+
 func cliLogFile(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.StringArgs) == 0 {
+		logStateLock.Lock()
+		defer logStateLock.Unlock()
+
 		// Print true or false depending on whether file is enabled
 		if logFile != nil {
 			resp.Response = logFile.Name()
@@ -178,29 +203,37 @@ func cliLogFile(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		return nil
 	}
 
-	// Enable logging to file if it's not already enabled
-	if logFile != nil {
-		if err := stopFileLogger(); err != nil {
-			return err
-		}
-	}
-
 	err := os.MkdirAll(filepath.Dir(c.StringArgs["file"]), 0755)
 	if err != nil {
 		return err
 	}
 
 	flags := os.O_WRONLY | os.O_APPEND | os.O_CREATE
-	logFile, err = os.OpenFile(c.StringArgs["file"], flags, 0660)
+	f, err := os.OpenFile(c.StringArgs["file"], flags, 0660)
 	if err != nil {
 		return err
 	}
 
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
+	// Enable logging to file if it's not already enabled
+	if logFile != nil {
+		if err := stopFileLogger(); err != nil {
+			f.Close()
+			return err
+		}
+	}
+
+	logFile = f
 	log.AddLogger("file", logFile, logLevel, false)
 	return nil
 }
 
 func cliLogMesh(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
 	if len(c.StringArgs) == 0 {
 		if logMeshNode == "" {
 			resp.Response = "mesh logging disabled"
@@ -229,6 +262,9 @@ func cliLogMesh(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 }
 
 func cliLogRing(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
 	if c.StringArgs["size"] == "" {
 		// must want a log dump
 		if logRing == nil {
@@ -274,10 +310,26 @@ func cliLogSyslog(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		}
 	}
 
-	return log.AddSyslog(network, address, "minimega", logLevel)
+	logStateLock.Lock()
+	level := logLevel
+	logStateLock.Unlock()
+
+	if err := log.AddSyslog(network, address, "minimega", level); err != nil {
+		return err
+	}
+
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
+	// "log level" can run during the dial
+	log.SetLevel("syslog", logLevel)
+	return nil
 }
 
 func cliLogFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
 	if len(c.StringArgs) == 0 {
 		var filters []string
 		loggers := log.Loggers()
@@ -317,6 +369,9 @@ func cliLogFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 }
 
 func cliLogClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
 	// Reset file if explicitly cleared or we're clearing everything
 	if c.BoolArgs["file"] || len(c.BoolArgs) == 0 {
 		if err := stopFileLogger(); err != nil {
@@ -332,21 +387,23 @@ func cliLogClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	// Reset syslog if explicitly cleared or we're clearing everything
 	if c.BoolArgs["syslog"] || len(c.BoolArgs) == 0 {
-		log.DelLogger("syslog")
+		log.DelSyslog()
 	}
 
 	// Reset level if explicitly cleared or we're clearing everything
 	if c.BoolArgs["level"] || len(c.BoolArgs) == 0 {
 		// Reset to level from command line flags
-		logLevel = log.LevelFlag
-
-		log.SetLevelAll(logLevel)
+		setLogLevel(log.LevelFlag)
 	}
 
 	// Reset stderr if explicitly cleared or we're clearing everything
 	if c.BoolArgs["stderr"] || len(c.BoolArgs) == 0 {
-		// Delete logger to stdout
-		log.DelLogger("stderr")
+		// Reset to the command line flag -v
+		if log.VerboseFlag {
+			startStderrLogger()
+		} else {
+			log.DelLogger("stderr")
+		}
 	}
 
 	// Reset log ring if explicitly cleared or we're clearing everything
@@ -369,7 +426,8 @@ func cliLogClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	return nil
 }
 
-// stopFileLogger gets rid of the previous file logger
+// stopFileLogger gets rid of the previous file logger. The caller holds
+// logStateLock.
 func stopFileLogger() error {
 	log.DelLogger("file")
 
@@ -378,11 +436,11 @@ func stopFileLogger() error {
 		return nil
 	}
 
+	// the file is gone also after an error, and a second close always fails
 	err := logFile.Close()
+	logFile = nil
 	if err != nil {
 		log.Error("error closing log file: %v", err)
-	} else {
-		logFile = nil
 	}
 
 	return err

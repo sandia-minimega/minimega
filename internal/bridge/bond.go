@@ -10,9 +10,24 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// CreateBondName will return the next created tap name from the name channel
-func (b *Bridge) CreateBondName() string {
-	return <-b.bondChan
+// nextBondName returns the next name that no bridge uses for a bond, a tap, or a
+// trunk, such as a bond that RecoverBond added. It assumes that bridgeLock is
+// held.
+func (b *Bridge) nextBondName() string {
+	for {
+		name := <-b.bondChan
+
+		var used bool
+		for _, br := range b.bridges {
+			_, bond := br.bonds[name]
+			_, tap := br.taps[name]
+			used = used || bond || tap || br.trunks[name]
+		}
+
+		if !used {
+			return name
+		}
+	}
 }
 
 func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[string]int, vlan int) (string, error) {
@@ -20,7 +35,7 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 	defer bridgeLock.Unlock()
 
 	if name == "" {
-		name = b.CreateBondName()
+		name = b.nextBondName()
 	}
 
 	log.Info("adding bond %v on bridge %v", name, b.Name)
@@ -50,37 +65,49 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 		return name, fmt.Errorf("unsupported bond mode provided: %s", mode)
 	}
 
-	// ovs-vsctl add-bond <bridge name> <bond name> <list of interfaces>
-	args := []string{"add-bond", b.Name, name}
+	// Remove the taps and add the bond in one transaction, so that a failure
+	// leaves the taps on the bridge.
+	var args []string
+	bond := []string{"--", "add-bond", b.Name, name}
 
 	for iface := range interfaces {
-		args = append(args, iface)
+		args = append(args, "--", "del-port", b.Name, iface)
+		bond = append(bond, iface)
+	}
 
-		// need to remove the taps from ovs first before we can bond
-		if err := ovsDelPort(b.Name, iface); err != nil {
-			return name, fmt.Errorf("failed to delete tap %v from ovs with error: %v", iface, err)
+	if len(interfaces) == 1 {
+		// add-bond wants two interfaces or more, and a bond can lose all but one.
+		// ovs-vsctl refuses a name such as a:b with no quotes.
+		iface := bond[len(bond)-1]
+		bond = []string{
+			"--", "--id=@i", "create", "interface", fmt.Sprintf("name=%q", iface),
+			"--", "--id=@p", "create", "port", fmt.Sprintf("name=%q", name), "interfaces=@i",
+			"--", "add", "bridge", b.Name, "ports", "@p",
 		}
 	}
 
+	args = append(args, bond...)
 	args = append(args, "--", "set", "port", name, fmt.Sprintf("tag=%v", vlan))
 	args = append(args, opts...)
 
 	if _, err := ovsCmdWrapper(args); err != nil {
-		// add taps back to ovs since bond wasn't created
-		for iface, vid := range interfaces {
-			ovsAddPort(b.Name, iface, vid, false)
-			b.forgetEdgePort(iface)
-		}
-
 		return name, fmt.Errorf("add bond failed: %v", err)
 	}
 
 	// can't avoid looping over interfaces twice...
 	// at least it won't ever be a big slice
 	for iface := range interfaces {
+		// a mirror does not follow its tap into the bond
+		b.dropTapMirrors(iface)
+
 		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = name
 			b.taps[iface] = tap
+
+			// the bond exists now, so an error of tc is only in the log
+			if err := tap.applyQos(); err != nil {
+				log.Error("%v", err)
+			}
 		} else {
 			// not really ever expected to happen...
 			log.Error("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)
@@ -95,13 +122,17 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 }
 
 func (b *Bridge) RecoverBond(name string, interfaces map[string]int) error {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
 	for iface := range interfaces {
-		if tap, ok := b.taps[iface]; ok {
-			tap.Bond = name
-			b.taps[iface] = tap
-		} else {
+		if _, ok := b.taps[iface]; !ok {
 			return fmt.Errorf("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)
 		}
+	}
+
+	for iface := range interfaces {
+		b.taps[iface].Bond = name
 	}
 
 	b.bonds[name] = interfaces
@@ -122,20 +153,29 @@ func (b *Bridge) deleteBond(name string) error {
 		return fmt.Errorf("bond %v does not exist on bridge %v", name, b.Name)
 	}
 
-	if err := ovsDelPort(b.Name, name); err != nil {
-		return fmt.Errorf("failed to delete bond %v from ovs with error: %v", name, err)
+	// Remove the bond and add its taps in one transaction, so that a failure
+	// leaves the bond as it is.
+	args := []string{"del-port", b.Name, name}
+	for iface, vlan := range b.bonds[name] {
+		args = append(args, "--", "add-port", b.Name, iface)
+		if vlan != 0 {
+			args = append(args, fmt.Sprintf("tag=%v", vlan))
+		}
 	}
 
-	for iface, vlan := range b.bonds[name] {
-		if err := ovsAddPort(b.Name, iface, vlan, false); err != nil {
-			return fmt.Errorf("failed to recreate tap %v on bridge %v: %v", iface, b.Name, err)
-		}
+	if _, err := ovsCmdWrapper(args); err != nil {
+		return fmt.Errorf("failed to delete bond %v on bridge %v: %w", name, b.Name, err)
+	}
+
+	for iface := range b.bonds[name] {
 		b.forgetEdgePort(iface)
 
-		tap, ok := b.taps[iface]
-		if ok {
+		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = ""
-			b.taps[iface] = tap
+
+			if err := tap.applyQos(); err != nil {
+				log.Error("%v", err)
+			}
 		} else {
 			// not really ever expected to happen...
 			log.Error("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)

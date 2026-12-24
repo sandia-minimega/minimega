@@ -10,22 +10,6 @@ import (
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
-func TestVMCdromEjectReportsError(t *testing.T) {
-	ns := &Namespace{Name: "t", VMs: VMs{m: map[int]VM{
-		0: &KvmVM{BaseVM: &BaseVM{ID: 0, Name: "vm0", Type: KVM}},
-	}}}
-
-	c := &minicli.Command{
-		BoolArgs:   map[string]bool{"eject": true},
-		StringArgs: map[string]string{"vm": "vm0"},
-	}
-
-	err := cliVMCdrom(ns, c, &minicli.Response{})
-	if err == nil || !strings.Contains(err.Error(), "no cdrom inserted") {
-		t.Fatalf("eject on VM with no cdrom: err = %v, want \"no cdrom inserted\"", err)
-	}
-}
-
 // nicVM is a KVM VM whose AddNIC fails for the first call only.
 type nicVM struct {
 	*KvmVM

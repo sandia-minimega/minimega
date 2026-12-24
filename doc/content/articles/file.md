@@ -52,7 +52,8 @@ files transferred to other nodes in the mesh. However, having a file requested
 using `file get` not present on the head node will still lead to undefined
 behavior if there are multiple versions of the file, so any new or updated files
 should always be added to the defined head node when using the `-headnode`
-setting.
+setting. The head node is only used to select files when `-hashfiles` is also
+enabled. Without `-hashfiles`, a node keeps its own copy of a file.
 
 Combining these two options is highly recommended. With `-headnode` set and
 `-hashfiles` enabled, nodes on the mesh will automatically be able to detect
@@ -122,8 +123,9 @@ vm config disk file:foo.qcow2
 ```
 
 This will transfer the file `foo.qcow2` to the local node, and block until the
-file transfer is complete. Once complete, the path will be replaced with local
-reference to the file:
+file transfer is complete. Put quotes around a name that contains a `#`, such as
+`"file:disk#1.qcow2"`, because `#` starts a comment. Once complete, the path
+will be replaced with local reference to the file:
 
 ```text
 minimega$ vm config disk file:foo.qcow2
@@ -163,6 +165,7 @@ Similar to the `file:` prefix, an HTTP(s) URL can be supplied anywhere minimega
 expects a file on disk. minimega will block while it downloads the file to the
 iomeshage directory. If the file already exists in iomeshage (on any node), the
 iomeshage version will be fetched instead of requesting the file from the URL.
+A URL without a file name, such as `http://example.com/`, returns an error.
 For example, to create a VM based on an Ubuntu cloud image:
 
 ```text

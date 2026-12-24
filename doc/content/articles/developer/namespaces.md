@@ -59,7 +59,8 @@ the active namespace and 2) perform whatever local behavior the command
 dictates. The fan out behavior is handled automatically by `wrapBroadcastCLI`
 and `wrapVMTargetCLI`. `wrapVMTargetCLI` behaves the same as `wrapBroadcastCLI`
 but includes an additional step to filter `vm not found` errors from the nodes
-that aren't running the target VM.
+that aren't running the target VM. It returns an error if the namespace has no
+hosts.
 
 The fan out behavior simply calls `mesh send` with the original command
 embedded in a `namespace <namespace> (command)` command and the hosts in the

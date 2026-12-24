@@ -6,7 +6,6 @@ package vnc
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -14,6 +13,10 @@ import (
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// maxUpdatePixels is the most pixels that the Raw rectangles of one update
+// can have. It allows an 8K screen. Tests change it.
+var maxUpdatePixels = 8192 * 8192
 
 // ReadMessage reads the next server-to-client message
 func (c *Conn) ReadMessage() (any, error) {
@@ -39,10 +42,14 @@ func (c *Conn) ReadMessage() (any, error) {
 		log.Debugln("number of rectangles:", msg.NumRectangles)
 
 		// Read all the rectangles
+		left := maxUpdatePixels
 		for len(msg.Rectangles) < int(msg.NumRectangles) {
-			rect, err := c.readRectangle()
+			rect, err := c.readRectangle(left)
 			if err != nil {
 				return nil, err
+			}
+			if rect.RGBA != nil {
+				left -= int(rect.Width) * int(rect.Height)
 			}
 
 			msg.Rectangles = append(msg.Rectangles, rect)
@@ -106,7 +113,9 @@ func (c *Conn) ReadMessage() (any, error) {
 	return nil, fmt.Errorf("unhandled message type: %v", msgType)
 }
 
-func (c *Conn) readRectangle() (*Rectangle, error) {
+// readRectangle reads one rectangle. A Raw rectangle can have at most limit
+// pixels.
+func (c *Conn) readRectangle(limit int) (*Rectangle, error) {
 	r := &Rectangle{}
 
 	if err := binary.Read(c, binary.BigEndian, &r.X); err != nil {
@@ -131,12 +140,12 @@ func (c *Conn) readRectangle() (*Rectangle, error) {
 		if w, h := c.size(); int(r.X)+int(r.Width) > int(w) || int(r.Y)+int(r.Height) > int(h) {
 			return nil, fmt.Errorf("raw rectangle %d x %d at (%d, %d) is outside the %d x %d desktop", r.Width, r.Height, r.X, r.Y, w, h)
 		}
+		if int(r.Width)*int(r.Height) > limit {
+			return nil, fmt.Errorf("raw rectangle %d x %d is above the limit of %d pixels for one update", r.Width, r.Height, maxUpdatePixels)
+		}
 
 		r.RGBA = image.NewRGBA(image.Rect(int(r.X), int(r.Y), int(r.X)+int(r.Width), int(r.Y)+int(r.Height)))
 		err = c.decodeRawEncoding(r)
-	case TightEncoding:
-		// TODO
-		//err = c.decodeTightEncoding(reader, r)
 	case DesktopSizePseudoEncoding:
 		err = c.decodeDesktopSizeEncoding(r)
 	default:
@@ -150,29 +159,17 @@ func (c *Conn) readRectangle() (*Rectangle, error) {
 	return r, nil
 }
 
-// decodeRawEncoding reads the pixels of r one row at a time.
+// decodeRawEncoding reads the pixels of r one row at a time. The pixels are in
+// clientFormat: 4 bytes in the order blue, green, red, and unused.
 func (c *Conn) decodeRawEncoding(r *Rectangle) error {
-	pf := c.pf
-	if pf.TrueColorFlag == 0 {
-		// TODO
-		return errors.New("unable to decode untrue colors")
-	}
-
-	size := int(pf.BitsPerPixel / 8)
-	switch size {
-	case 1, 2, 4:
-	default:
-		return fmt.Errorf("unable to decode %d bits per pixel", pf.BitsPerPixel)
-	}
-
-	row := make([]byte, r.Rect.Dx()*size)
+	row := make([]byte, 4*r.Rect.Dx())
 	for y := r.Rect.Min.Y; y < r.Rect.Max.Y; y++ {
 		if _, err := io.ReadFull(c, row); err != nil {
 			return fmt.Errorf("error reading pixel row %v: %w", y, err)
 		}
 
-		for i, x := 0, r.Rect.Min.X; x < r.Rect.Max.X; i, x = i+size, x+1 {
-			r.RGBA.SetRGBA(x, y, decodePixel(pf, row[i:i+size]))
+		for i, x := 0, r.Rect.Min.X; x < r.Rect.Max.X; i, x = i+4, x+1 {
+			r.RGBA.SetRGBA(x, y, color.RGBA{R: row[i+2], G: row[i+1], B: row[i], A: 255})
 		}
 	}
 
@@ -185,34 +182,4 @@ func (c *Conn) decodeDesktopSizeEncoding(r *Rectangle) error {
 	c.setSize(r.Width, r.Height)
 
 	return nil
-}
-
-// decodePixel decodes one true color pixel of 1, 2, or 4 bytes.
-func decodePixel(pf PixelFormat, buf []byte) color.RGBA {
-	var rgb color.RGBA
-
-	var raw uint32
-	switch len(buf) {
-	case 1:
-		raw = uint32(buf[0])
-	case 2:
-		if pf.BigEndianFlag != 0 {
-			raw = uint32(binary.BigEndian.Uint16(buf))
-		} else {
-			raw = uint32(binary.LittleEndian.Uint16(buf))
-		}
-	case 4:
-		if pf.BigEndianFlag != 0 {
-			raw = binary.BigEndian.Uint32(buf)
-		} else {
-			raw = binary.LittleEndian.Uint32(buf)
-		}
-	}
-
-	rgb.R = uint8((raw >> uint32(pf.RedShift)) & uint32(pf.RedMax))
-	rgb.G = uint8((raw >> uint32(pf.GreenShift)) & uint32(pf.GreenMax))
-	rgb.B = uint8((raw >> uint32(pf.BlueShift)) & uint32(pf.BlueMax))
-	rgb.A = 255
-
-	return rgb
 }

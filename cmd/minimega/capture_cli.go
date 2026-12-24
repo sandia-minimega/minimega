@@ -5,8 +5,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -57,6 +59,11 @@ configured. There are several APIs to configure new netflow captures:
 	capture netflow mode [raw,ascii]
 	capture netflow gzip [true,false]
 	capture netflow timeout [timeout]
+
+minimega receives the netflow records on a UDP port that is open on all
+addresses of the host. This is intended: an exporter on another host can send
+its records to this port too. The targets column of "ovs-vsctl list NetFlow"
+shows the port. Any host that can reach it can add records to the capture.
 
 A bridge capture (PCAP or netflow) fails if the bridge does not exist; it never
 creates one.
@@ -129,15 +136,19 @@ its error, for example when its VM is flushed. A capture of a container that
 is killed fails, because minimega removes the taps of the container. A capture
 of another VM that is killed stays running, with no new packets, until the VM
 starts again or you flush it. minimega closes the file of a failed or full
-capture, and keeps the capture in the list until you delete it.
+capture, and keeps the capture in the list until you delete it. A netflow
+capture fails when its bridge is destroyed or when a write fails. A failed write
+does not close a netflow file, which stays in use until you delete the capture.
+minimega keeps trying to write, but a gzip file or a TCP connection gets no
+later records.
 The list also shows the format, snaplen, filter, packets, bytes, kernel drops
 (kdrops), file size and start time of each PCAP capture. The path is always
 the last column. To stop a capture, use the delete commands:
 
 	capture netflow delete bridge <bridge>
 	capture pcap delete bridge <bridge>
-	capture pcap delete vm <name>
-	capture pcap delete vm <name> <interface index>
+	capture pcap delete vm <name or ID>
+	capture pcap delete vm <name or ID> <interface index>
 	capture pcap delete id <id>
 
 To stop all captures of a particular kind, replace <bridge> or <vm> with "all".
@@ -243,14 +254,27 @@ final rows:
 	capture pcap delete namespace 3
 	capture pcap delete namespace all
 
+If a capture fails while it stops, or does not stop in time, the delete returns
+an error and the capture stays in the list. After the capture ends, delete it
+again to remove it.
+
+If a host of the namespace gives no response to the start, the capture starts
+on the other hosts. The list then has a row for that host, with the state
+failed and the error "no response". The capture does not start on the host
+later. When the host responds again, run "ns add-hosts" with its name.
+Without a "mesh timeout" (the default), a host that stays in the mesh but does
+not answer blocks the start. With one, the start can wait longer than that time.
+
 When "ns del-hosts" removes a host, the capture stops on that host, and the
 list does not show its rows. The file keeps the frames that arrived from it.
-When "ns add-hosts" adds the host again, the capture starts on it again.
+When "ns add-hosts" adds the host again, the capture starts on it again. If
+"ns add-hosts" reports that a capture did not start on a host, run it again.
 
 Frames from hardware behind trunks are not captured. Every mesh node, relays
 included, must run a minimega that supports namespace captures: minimega
-refuses the start otherwise. Each capture uses one Open vSwitch mirror on
-each host and bridge. A bridge has at most 32 mirrors. See "bridge mirrors".`,
+refuses the start otherwise, but it does not check a node that gives no
+response. Each capture uses one Open vSwitch mirror on each host and bridge. A
+bridge has at most 32 mirrors. See "bridge mirrors".`,
 		Patterns: []string{
 			"capture <pcap,> namespace",
 			"capture <pcap,> namespace <filename> [option]...",
@@ -261,8 +285,9 @@ each host and bridge. A bridge has at most 32 mirrors. See "bridge mirrors".`,
 	{ // clear capture
 		HelpShort: "reset capture state",
 		HelpLong: `
-Resets state for captures across the namespace. With netflow or pcap, stops
-only the captures of that type. See "help capture" for more information.`,
+Resets state for captures across the namespace. This also stops the namespace
+captures that this node or a host of the namespace started. With netflow or
+pcap, stops only the captures of that type. See "help capture" for more information.`,
 		Patterns: []string{
 			"clear capture [netflow,pcap]",
 		},
@@ -283,6 +308,9 @@ func cliCapture(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 }
 
 func cliCaptureConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.captures.mu.Lock()
+	defer ns.captures.mu.Unlock()
+
 	if c.BoolArgs["snaplen"] {
 		if v, ok := c.StringArgs["size"]; ok {
 			i, err := strconv.ParseUint(v, 10, 32)
@@ -400,7 +428,7 @@ func cliCaptureVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	config, err := parseCaptureOptions(captureKindVM, ns.Name, ns.captures.CaptureConfig, c.ListArgs["option"])
+	config, err := parseCaptureOptions(captureKindVM, ns.Name, ns.captures.newPcapConfig(), c.ListArgs["option"])
 	if err != nil {
 		return err
 	}
@@ -410,30 +438,45 @@ func cliCaptureVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 }
 
 // wrapClearCapture stops the namespace captures that this node is the head
-// of before clear capture fans out. The head is often not a namespace host.
+// of before clear capture fans out. The head is often not a namespace host. A
+// second response has the error of a capture that failed while it stopped.
 func wrapClearCapture(fn minicli.CLIFunc) minicli.CLIFunc {
 	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+		var err error
 		if c.Source == "" && !c.BoolArgs["netflow"] {
-			nsCaptureStopHead(resolveNamespace(c).Name, Wildcard, nsCaptureStopWait)
+			_, err = nsCaptureStopHead(resolveNamespace(c).Name, Wildcard, nsCaptureStopWait+nsCaptureStopGrace)
 		}
 
 		fn(c, respChan)
+
+		if err != nil {
+			respChan <- errResp(err)
+		}
 	}
 }
 
 func cliCaptureClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	var err error
 	if !c.BoolArgs["netflow"] {
+		// the mesh returns only one response, so do not leave this to wrapClearCapture
+		list := nsHeads.list(ns.Name)
+		if c.Source != SourceMeshage {
+			// a second stop would remove the captures that failed in wrapClearCapture
+			list = slices.DeleteFunc(list, (*headCapture).stopAsked)
+		}
+		_, err = nsCaptureStopList(list, nsCaptureStopWait+nsCaptureStopGrace)
+
 		nsCaptureStopMembers(ns.Name)
 	}
 
 	switch {
 	case c.BoolArgs["pcap"]:
-		return ns.captures.StopType("pcap")
+		return errors.Join(err, ns.captures.StopType("pcap"))
 	case c.BoolArgs["netflow"]:
 		return ns.captures.StopType("netflow")
 	}
 
-	return ns.captures.StopAll()
+	return errors.Join(err, ns.captures.StopAll())
 }
 
 // cliCapturePcap manages the CLI for starting and stopping captures to pcap.
@@ -458,7 +501,7 @@ func cliCapturePcap(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return err
 	}
 
-	config, err := parseCaptureOptions(captureKindBridge, ns.Name, ns.captures.CaptureConfig, c.ListArgs["option"])
+	config, err := parseCaptureOptions(captureKindBridge, ns.Name, ns.captures.newPcapConfig(), c.ListArgs["option"])
 	if err != nil {
 		return err
 	}
@@ -502,14 +545,10 @@ func cliCaptureNetflow(ns *Namespace, c *minicli.Command, resp *minicli.Response
 				return err
 			}
 
-			captureNFTimeout = int(i)
-
-			updateNetflowTimeouts()
-
-			return nil
+			return setNetflowTimeout(int(i))
 		}
 
-		resp.Response = strconv.Itoa(captureNFTimeout)
+		resp.Response = strconv.Itoa(netflowTimeout())
 		return nil
 	default:
 		return unreachable()

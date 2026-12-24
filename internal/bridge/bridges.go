@@ -17,6 +17,9 @@ import (
 	"github.com/gopacket/gopacket/pcap"
 )
 
+// ErrNotExist is the error of GetExisting for a bridge that does not exist.
+var ErrNotExist = errors.New("does not exist")
+
 // Bridges manages a collection of `Bridge` structs.
 type Bridges struct {
 	Default string // Default bridge name when one isn't specified
@@ -105,6 +108,7 @@ func (b Bridges) newBridge(name string) error {
 
 	br := &Bridge{
 		Name:         name,
+		bridges:      b.bridges,
 		reaper:       systemReaper{},
 		taps:         make(map[string]*Tap),
 		trunks:       make(map[string]bool),
@@ -242,14 +246,19 @@ func (b Bridges) GetExisting(name string) (*Bridge, error) {
 	}
 
 	// a bridge that a failed destroy left is not managed any more
-	if br, ok := b.Lookup(name); (!ok || br.destroyed()) && !ovsBridgeExists(name) {
-		return nil, fmt.Errorf("bridge %q does not exist", name)
+	if br, ok := b.Lookup(name); !ok || br.destroyed() {
+		if exists, err := ovsBridgeExists(name); err != nil {
+			return nil, err
+		} else if !exists {
+			return nil, fmt.Errorf("bridge %q %w", name, ErrNotExist)
+		}
 	}
 
 	return b.Get(name)
 }
 
-// HostTaps returns a list of taps that are marked as host taps.
+// HostTaps returns a list of taps that are marked as host taps, without the
+// taps that captures made.
 func (b Bridges) HostTaps() []Tap {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -258,7 +267,7 @@ func (b Bridges) HostTaps() []Tap {
 
 	for _, br := range b.bridges {
 		for _, tap := range br.taps {
-			if tap.Host && !tap.Defunct {
+			if tap.Host && !tap.capture && !tap.Defunct {
 				res = append(res, *tap)
 			}
 		}
@@ -300,10 +309,10 @@ func (b Bridges) Info() []BridgeInfo {
 		}
 		sort.Strings(info.Mirrors)
 
-		// Populate VLANs
+		// Populate VLANs. A recovered tap with an unknown VLAN has a negative one.
 		vlans := map[int]bool{}
 		for _, tap := range br.taps {
-			if !tap.Defunct {
+			if !tap.capture && !tap.Defunct && tap.VLAN >= 0 {
 				vlans[tap.VLAN] = true
 			}
 		}
@@ -320,6 +329,7 @@ func (b Bridges) Info() []BridgeInfo {
 			for i := range v {
 				ifaces = append(ifaces, i)
 			}
+			sort.Strings(ifaces)
 
 			info.Bonds[k] = ifaces
 		}
@@ -352,7 +362,7 @@ func (b Bridges) Destroy() error {
 }
 
 // DestroyBridge destroys a bridge by name, removing all of the taps, etc.
-// associated with it.
+// associated with it. An error of a netflow file does not keep the bridge.
 func (b Bridges) DestroyBridge(name string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -362,12 +372,12 @@ func (b Bridges) DestroyBridge(name string) error {
 		return fmt.Errorf("bridge not found: %v", name)
 	}
 
-	if err := br.destroy(); err != nil {
-		return err
+	err := br.destroy()
+	if err == nil {
+		delete(b.bridges, name)
 	}
 
-	delete(b.bridges, name)
-	return nil
+	return errors.Join(err, br.netflowErr)
 }
 
 // ReapTaps calls `Bridge.ReapTaps` on each bridge, returning the joined errors.
@@ -396,6 +406,25 @@ func (b Bridges) ReapTaps() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// NamespaceTaps returns the names of the taps that the namespace owns, without
+// the defunct taps.
+func (b Bridges) NamespaceTaps(namespace string) []string {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	var res []string
+
+	for _, br := range b.bridges {
+		for _, tap := range br.taps {
+			if tap.Namespace == namespace && !tap.Defunct {
+				res = append(res, tap.Name)
+			}
+		}
+	}
+
+	return res
 }
 
 // FindTap finds a non-defunct Tap with the specified name. This is

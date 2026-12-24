@@ -340,7 +340,7 @@ qos constraints include:
 
 ```text
 loss : packets will be randomly dropped with a specified probability
-delay : delay packets for specified unit of time (ms, ns, etc)
+delay : delay packets for specified unit of time (ns, us, ms, or s)
 rate : impose a maximum bandwidth on an interface in kbit, mbit, or gbit
 ```
 

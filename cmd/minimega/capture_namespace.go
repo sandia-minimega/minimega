@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
@@ -27,14 +30,31 @@ import (
 )
 
 const (
-	nsCaptureStopWait    = 15 * time.Second
-	nsCaptureDestroyWait = 5 * time.Second
-	nsCaptureTick        = 50 * time.Millisecond
-	nsCaptureAckPeriod   = 100 * time.Millisecond
+	nsCaptureTick       = 50 * time.Millisecond
+	nsCaptureAckPeriod  = 100 * time.Millisecond
+	nsCaptureStatsCheck = 10 * time.Second
+	nsCaptureMaxSnapLen = 65535 // a member batch keeps room for one record of this size
+	nsCaptureInboxSize  = 1024
+)
+
+// Tests make these shorter.
+var (
+	nsCaptureStopWait    = 15 * time.Second // the head waits this long for the final batches
+	nsCaptureStopGrace   = 5 * time.Second  // after that, for the end of the file
+	nsCaptureDestroyWait = 5 * time.Second  // the wait for the member captures of a namespace
 	nsCaptureReconcile   = 2 * time.Second
-	nsCaptureStatsCheck  = 10 * time.Second
-	nsCaptureMaxSnapLen  = 65535 // a member batch keeps room for one record of this size
-	nsCaptureInboxSize   = 1024
+)
+
+// nsRunCommands runs the mesh commands of a start. nsPeers returns the other
+// nodes of the mesh. Tests replace them.
+var (
+	nsRunCommands = runCommands
+	nsPeers       = func() []string {
+		if meshageNode == nil {
+			return nil
+		}
+		return meshageNode.BroadcastRecipients()
+	}
 )
 
 // nsCaptureHeader is the header of the capture pcap namespace listing.
@@ -167,10 +187,11 @@ func nsFilterOK(f string) bool {
 }
 
 func parseNSCaptureOptions(ns *Namespace, opts []string, internal bool) (nsCaptureOptions, error) {
+	base := ns.captures.newPcapConfig()
 	o := nsCaptureOptions{
-		filter:    ns.captures.Filter,
-		snaplen:   ns.captures.SnapLen,
-		format:    ns.captures.Format,
+		filter:    base.Filter,
+		snaplen:   base.SnapLen,
+		format:    base.Format,
 		attribute: nscapture.AttributePort,
 		names:     true,
 		window:    nscapture.DefaultWindow,
@@ -323,13 +344,33 @@ func (o nsCaptureOptions) memberArgs() []string {
 	return args
 }
 
+// argEscaper writes only the escapes that minicli reads. strconv.Quote also
+// writes escapes such as \u00a0, which do not compile.
+var argEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", `\r`, "\n", `\n`, "\t", `\t`)
+
+// forceQuoteArg quotes an argument for a command string.
+func forceQuoteArg(s string) string {
+	return `"` + argEscaper.Replace(s) + `"`
+}
+
 // quoteArg quotes an argument for a command string when it needs quotes.
 func quoteArg(s string) string {
-	if s == "" || strings.ContainsAny(s, " \t\"'\\#") {
-		return strconv.Quote(s)
+	if s == "" || strings.ContainsAny(s, "\"'\\#") || strings.ContainsFunc(s, unicode.IsSpace) {
+		return forceQuoteArg(s)
 	}
 
 	return s
+}
+
+// quoteArgs returns the arguments with a space between them, each quoted when it
+// needs quotes.
+func quoteArgs[T fmt.Stringer](args []T) string {
+	res := make([]string, len(args))
+	for i, a := range args {
+		res[i] = quoteArg(a.String())
+	}
+
+	return strings.Join(res, " ")
 }
 
 // ---------------------------------------------------------------- head
@@ -356,12 +397,15 @@ type headCapture struct {
 	hostOps chan hostOp
 	stop    chan struct{}
 	done    chan struct{}
+	late    chan struct{} // closed when the capture did not stop in time
 
 	stopOnce sync.Once
+	lateOnce sync.Once
 	sends    sync.WaitGroup // the goroutines of spawn
 
 	mu      sync.Mutex
 	hosts   []string
+	silent  []string          // sorted hosts that gave no response to their last start
 	gens    map[string]uint64 // start of the member of each host
 	lastGen uint64
 	state   string
@@ -380,11 +424,13 @@ type hostOp struct {
 	gen  uint64
 }
 
-// hostOp gives op to the merger and waits until the merger has it.
+// hostOp gives op to the merger and waits until the merger has it. It does not
+// wait for a capture that did not stop in time: its file can block the merger.
 func (c *headCapture) hostOp(op hostOp) {
 	select {
 	case c.hostOps <- op:
 	case <-c.done:
+	case <-c.late:
 	}
 }
 
@@ -435,11 +481,12 @@ func (r *headRegistry) list(ns string) []*headCapture {
 }
 
 // nsCaptureDispatcher gives each batch to its capture, or answers that the
-// head does not know the capture.
+// head does not know the capture. A capture that ended is not known, also when it
+// is still in nsHeads: the stop to its member can be lost.
 func nsCaptureDispatcher() {
 	for b := range nsCaptureInbox {
 		c := nsHeads.get(b.Namespace, b.ID)
-		if c == nil || b.Head != hostname || b.Token != c.token {
+		if c == nil || c.ended() || b.Head != hostname || b.Token != c.token {
 			host, ctrl := b.Host, nscapture.Control{
 				Op: nscapture.OpAck, Namespace: b.Namespace, Head: b.Head, ID: b.ID, Token: b.Token, Gen: b.Gen,
 				Bridge: b.Bridge, Unknown: true,
@@ -471,10 +518,39 @@ func (c *headCapture) setState(state, err string) {
 		return
 	}
 
+	// a delete can stop a capture that still starts
+	if state == nscapture.StateRunning && c.state == nscapture.StateStopping {
+		return
+	}
+
 	c.state = state
 	if err != "" && c.err == "" {
 		c.err = err
 	}
+}
+
+// failFile marks the capture failed with an error of the file. It also
+// replaces the state full, because the file is not complete.
+func (c *headCapture) failFile(err error) {
+	log.Error("namespace capture %v of %v: %v", c.id, c.ns, err)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.state != nscapture.StateFailed {
+		c.state, c.err = nscapture.StateFailed, err.Error()
+	}
+}
+
+// failure returns the error of a failed capture, or nil.
+func (c *headCapture) failure() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.state != nscapture.StateFailed {
+		return nil
+	}
+	return errors.New(c.err)
 }
 
 func (c *headCapture) getHosts() []string {
@@ -572,7 +648,8 @@ func (c *headCapture) run() {
 	}
 
 	err := c.merger.Finish(c.getHosts())
-	if err2 := c.file.Sync(); err == nil {
+	// a file that is not a regular file, such as /dev/null, has no sync
+	if err2 := c.file.Sync(); err == nil && !errors.Is(err2, syscall.EINVAL) {
 		err = err2
 	}
 	if err2 := c.file.Close(); err == nil {
@@ -581,7 +658,7 @@ func (c *headCapture) run() {
 	c.release()
 
 	if err != nil {
-		c.setState(nscapture.StateFailed, err.Error())
+		c.failFile(err)
 	}
 	c.setState(nscapture.StateStopped, "")
 	c.snapshot()
@@ -633,11 +710,12 @@ func (c *headCapture) sendAcks() {
 	})
 }
 
-// sendStop sends OpStop to every host that accepted the start.
+// sendStop sends OpStop to every host that accepted the start, and to the silent
+// hosts, whose member can start late.
 func (c *headCapture) sendStop() {
 	c.mu.Lock()
 	gens := map[string]uint64{}
-	for _, host := range c.hosts {
+	for _, host := range slices.Concat(c.hosts, c.silent) {
 		gens[host] = c.gens[host]
 	}
 	c.mu.Unlock()
@@ -709,16 +787,51 @@ func (c *headCapture) requestStop(wait time.Duration) {
 // signalStop tells the capture to stop. It does not wait.
 func (c *headCapture) signalStop() {
 	c.setState(nscapture.StateStopping, "")
-	c.stopOnce.Do(func() { close(c.stop) })
+	c.stopOnce.Do(func() {
+		// a write to a FIFO that nobody reads has no end; a regular file has no deadline.
+		// The write ends before a delete stops waiting, so the delete has its error.
+		c.file.SetWriteDeadline(time.Now().Add(nsCaptureStopWait + nsCaptureStopGrace/2))
+		close(c.stop)
+	})
 }
 
-// waitStop waits until the capture stops, at most until deadline.
-func (c *headCapture) waitStop(deadline time.Time) {
+// stopAsked reports whether signalStop was called.
+func (c *headCapture) stopAsked() bool {
+	select {
+	case <-c.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// ended reports whether the capture ended.
+func (c *headCapture) ended() bool {
 	select {
 	case <-c.done:
-	case <-time.After(time.Until(deadline)):
-		log.Warn("namespace capture %v of %v did not stop in time", c.id, c.ns)
+		return true
+	default:
+		return false
 	}
+}
+
+// waitStop waits until the capture stops, at most until deadline. It reports
+// whether the capture stopped.
+func (c *headCapture) waitStop(deadline time.Time) bool {
+	select {
+	case <-c.done:
+		return true
+	case <-time.After(time.Until(deadline)):
+	}
+
+	// when both were ready, select took one of them at random
+	if c.ended() {
+		return true
+	}
+
+	c.lateOnce.Do(func() { close(c.late) })
+	log.Warn("namespace capture %v of %v did not stop in time", c.id, c.ns)
+	return false
 }
 
 func durString(d time.Duration, round time.Duration) string {
@@ -740,7 +853,13 @@ func (c *headCapture) rows() [][]string {
 		c.start.UTC().Format(time.RFC3339), c.err,
 	}}
 
-	for _, s := range c.streams {
+	streams := slices.Clone(c.streams)
+	for _, host := range c.silent {
+		streams = append(streams, nscapture.StreamStatus{Host: host, State: nscapture.StateFailed, Error: "no response"})
+	}
+	slices.SortStableFunc(streams, func(a, b nscapture.StreamStatus) int { return strings.Compare(a.Host, b.Host) })
+
+	for _, s := range streams {
 		res = append(res, []string{
 			id, s.Host, s.Bridge, s.State, strconv.Itoa(s.Ports), u(s.Packets), u(s.Bytes), u(s.KDrops),
 			u(s.PDrops), u(s.QDrops), u(s.Lost), u(s.Late), durString(s.Lag, time.Millisecond),
@@ -751,23 +870,63 @@ func (c *headCapture) rows() [][]string {
 	return res
 }
 
+// nsCaptureAsk runs command(to), a mesh send to peers. to has all the peers, in the
+// form of mesh send. It returns the error of each peer that answered, which is empty
+// for a success. The log has the reason for each other peer that has a route.
+func nsCaptureAsk(to string, peers []string, command func(to string) *minicli.Command) map[string]string {
+	answers := map[string]string{}
+
+	ask := func(to string) bool {
+		ok := true
+		for resps := range nsRunCommands(command(to)) {
+			for _, resp := range resps {
+				if resp.Host == hostname {
+					log.Warn("namespace capture: mesh send to %v: %v", to, strings.TrimSpace(resp.Error))
+					ok = false
+				} else if meshageNoAnswer(resp.Error) {
+					log.Warn("namespace capture: no response from %v: %v", resp.Host, resp.Error)
+				} else {
+					answers[resp.Host] = resp.Error
+				}
+			}
+		}
+		return ok
+	}
+
+	if ask(to) || len(peers) < 2 {
+		return answers
+	}
+
+	// one host that cannot be reached hides the answers of all, so ask each host alone
+	for _, p := range peers {
+		ask(strconv.Quote(p))
+		if strings.Contains(answers[p], nsAlreadyRuns) {
+			answers[p] = "" // the first mesh send started its member
+		}
+	}
+
+	return answers
+}
+
 // nsCaptureVersionGate refuses a start when a mesh node does not know the
 // namespace capture: an old node closes its mesh connection on the new
-// message types.
+// message types. It ignores a node that does not answer.
 func nsCaptureVersionGate() error {
-	if meshageNode == nil || len(meshageNode.BroadcastRecipients()) == 0 {
+	peers := nsPeers()
+	if len(peers) == 0 {
 		return nil
 	}
 
-	cmd := minicli.MustCompile("mesh send all capture pcap namespace")
-	cmd.SetRecord(false)
+	answers := nsCaptureAsk(Wildcard, peers, func(to string) *minicli.Command {
+		cmd := minicli.MustCompilef("mesh send %v capture pcap namespace", to)
+		cmd.SetRecord(false)
+		return cmd
+	})
 
 	var bad []string
-	for resps := range runCommands(cmd) {
-		for _, resp := range resps {
-			if resp.Error != "" {
-				bad = append(bad, resp.Host)
-			}
+	for host, err := range answers {
+		if err != "" {
+			bad = append(bad, host)
 		}
 	}
 
@@ -804,10 +963,18 @@ func cliNSCaptureStart(ns *Namespace, c *minicli.Command, resp *minicli.Response
 		return err
 	}
 
-	if err := nsCaptureFanOut(ns, hc, hc.hosts, 0); err != nil {
+	_, silent, errs := nsCaptureFanOut(ns, hc, hc.getHosts(), 0)
+	// the capture goes on without the silent hosts, and its stop does not wait for them
+	hc.removeHosts(silent, true)
+	if len(errs) > 0 {
+		err := nsCaptureStartError(errs, silent)
 		hc.setState(nscapture.StateFailed, err.Error())
-		hc.requestStop(nsCaptureStopWait)
+		hc.requestStop(nsCaptureStopWait + nsCaptureStopGrace)
 		return err
+	}
+
+	if len(silent) > 0 {
+		log.Warn("namespace capture %v of %v does not run on these hosts, which gave no response: %v", hc.id, ns.Name, strings.Join(silent, ", "))
 	}
 
 	hc.setState(nscapture.StateRunning, "")
@@ -861,6 +1028,7 @@ func newHeadCapture(ns string, hosts []string, o nsCaptureOptions, path, origina
 		hostOps: make(chan hostOp),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
+		late:    make(chan struct{}),
 		hosts:   append([]string(nil), hosts...),
 		gens:    map[string]uint64{},
 		state:   nscapture.StateStarting,
@@ -870,6 +1038,7 @@ func newHeadCapture(ns string, hosts []string, o nsCaptureOptions, path, origina
 
 	hc.merger = nscapture.NewMerger(nscapture.MergerConfig{
 		Namespace: ns,
+		ID:        o.id,
 		Window:    o.window,
 		SnapLen:   o.snaplen,
 		MaxSize:   o.maxSize,
@@ -885,13 +1054,10 @@ func newHeadCapture(ns string, hosts []string, o nsCaptureOptions, path, origina
 	return hc, nil
 }
 
-// nsCaptureFanOut starts the members of hc on hosts, with the start gen. When
-// a host fails, it returns the errors; the caller rolls back with OpStop.
-func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64) error {
-	if len(hosts) == 0 {
-		return nil
-	}
-
+// nsCaptureFanOut starts the members of hc on hosts, with the start gen. It
+// returns the hosts that did not start: failed gave an error, and silent gave no
+// response. errs has the errors of failed. The caller rolls back with OpStop.
+func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64) (failed, silent, errs []string) {
 	o := hc.opts
 	o.gen = gen
 
@@ -901,56 +1067,83 @@ func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64)
 	}
 	original := strings.Join(args, " ")
 
-	var cmds []*minicli.Command
-	var peers []string
-
-	for _, host := range hosts {
-		if host == hostname {
-			cmds = append(cmds, minicli.MustCompile(original))
-		} else {
-			peers = append(peers, strconv.Quote(host))
-		}
-	}
-	if len(peers) > 0 {
-		cmds = append(cmds, minicli.MustCompilef("mesh send %v namespace %q %v", strings.Join(peers, ","), ns.Name, original))
-	}
-
-	for _, cmd := range cmds {
+	command := func(text string) *minicli.Command {
+		cmd := minicli.MustCompile(text)
 		cmd.SetSource(ns.Name)
 		cmd.SetNamespace(ns.Name)
 		cmd.SetRecord(false)
+		return cmd
 	}
 
-	var errs []string
-	for resps := range runCommands(cmds...) {
-		for _, resp := range resps {
-			if resp.Error != "" {
-				errs = append(errs, fmt.Sprintf("%v: %v", resp.Host, resp.Error))
+	answers := map[string]string{} // the error of each host that gave a response
+	var peers, quoted []string
+
+	for _, host := range hosts {
+		if host != hostname {
+			peers = append(peers, host)
+			quoted = append(quoted, strconv.Quote(host))
+			continue
+		}
+		for resps := range nsRunCommands(command(original)) {
+			for _, resp := range resps {
+				answers[host] = resp.Error
 			}
 		}
 	}
-
-	if len(errs) > 0 {
-		sort.Strings(errs)
-		return errors.New(strings.Join(errs, "; "))
+	if len(peers) > 0 {
+		maps.Copy(answers, nsCaptureAsk(strings.Join(quoted, ","), peers, func(to string) *minicli.Command {
+			return command(fmt.Sprintf("mesh send %v namespace %q %v", to, ns.Name, original))
+		}))
 	}
 
-	return nil
+	for _, host := range hosts {
+		if err, ok := answers[host]; !ok {
+			silent = append(silent, host)
+		} else if err != "" {
+			failed = append(failed, host)
+			errs = append(errs, fmt.Sprintf("%v: %v", host, err))
+		}
+	}
+
+	return failed, silent, errs
+}
+
+// nsCaptureStartError joins the errors of a fan-out and of the hosts that gave no
+// response. It returns nil when there are none.
+func nsCaptureStartError(errs, silent []string) error {
+	for _, host := range silent {
+		errs = append(errs, fmt.Sprintf("%v: no response", host))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+
+	sort.Strings(errs)
+	return errors.New(strings.Join(errs, "; "))
 }
 
 // nsCaptureAddHosts starts the running captures of ns on hosts that ns
-// add-hosts added.
-func nsCaptureAddHosts(ns *Namespace, hosts []string) {
+// add-hosts added. The error has each capture that did not start on them.
+func nsCaptureAddHosts(ns *Namespace, hosts []string) error {
+	var errs []error
+
 	for _, hc := range nsHeads.list(ns.Name) {
 		add, gen := hc.addHosts(hosts)
 		if len(add) == 0 {
 			continue
 		}
 
-		if err := nsCaptureFanOut(ns, hc, add, gen); err != nil {
+		failed, silent, hostErrs := nsCaptureFanOut(ns, hc, add, gen)
+		if err := nsCaptureStartError(hostErrs, silent); err != nil {
+			// a later add-hosts tries them again
+			hc.delHosts(failed)
+			hc.removeHosts(silent, true)
 			log.Error("namespace capture %v: start on new hosts: %v", hc.id, err)
+			errs = append(errs, fmt.Errorf("namespace capture %v: start on new hosts: %w", hc.id, err))
 		}
 	}
+
+	return errors.Join(errs...)
 }
 
 // addHosts adds the hosts that a running capture does not have, with a new
@@ -977,6 +1170,7 @@ func (c *headCapture) addHosts(hosts []string) ([]string, uint64) {
 	c.lastGen++
 	gen := c.lastGen
 	c.hosts = append(c.hosts, add...)
+	c.silent = slices.DeleteFunc(c.silent, func(h string) bool { return slices.Contains(add, h) })
 	for _, h := range add {
 		c.gens[h] = gen
 	}
@@ -994,24 +1188,40 @@ func (c *headCapture) addHosts(hosts []string) ([]string, uint64) {
 // or show their streams.
 func nsCaptureDelHosts(ns string, hosts []string) {
 	for _, hc := range nsHeads.list(ns) {
-		hc.mu.Lock()
-		var keep, del []string
-		gens := map[string]uint64{}
-		for _, h := range hc.hosts {
-			if slices.Contains(hosts, h) {
-				del = append(del, h)
-				gens[h] = hc.gens[h]
-			} else {
-				keep = append(keep, h)
-			}
-		}
-		hc.hosts = keep
-		hc.mu.Unlock()
+		hc.delHosts(hosts)
+	}
+}
 
-		for _, h := range del {
-			hc.hostOp(hostOp{host: h})
-			hc.sendStopTo(h, gens[h])
+// delHosts removes hosts from the capture and stops their members.
+func (c *headCapture) delHosts(hosts []string) {
+	c.removeHosts(hosts, false)
+}
+
+// removeHosts is delHosts. When the hosts are silent, the list shows them as
+// failed until a later start on them or ns del-hosts.
+func (c *headCapture) removeHosts(hosts []string, silent bool) {
+	c.mu.Lock()
+	var del []string
+	gens := map[string]uint64{}
+	remove := func(h string) bool {
+		if !slices.Contains(hosts, h) {
+			return false
 		}
+		del = append(del, h)
+		gens[h] = c.gens[h]
+		return true
+	}
+	c.hosts = slices.DeleteFunc(c.hosts, remove)
+	c.silent = slices.DeleteFunc(c.silent, remove)
+	if silent {
+		c.silent = append(c.silent, del...)
+		slices.Sort(c.silent)
+	}
+	c.mu.Unlock()
+
+	for _, h := range del {
+		c.hostOp(hostOp{host: h})
+		c.sendStopTo(h, gens[h])
 	}
 }
 
@@ -1033,38 +1243,51 @@ func nsCaptureMatch(ns, target string) []*headCapture {
 	return res
 }
 
-// nsCaptureStopHead stops the captures of ns that target selects and returns
-// their final rows. It stops all the captures, then waits at most wait.
-func nsCaptureStopHead(ns, target string, wait time.Duration) [][]string {
-	var rows [][]string
+// nsCaptureStopHead stops the captures of ns that target selects. See
+// nsCaptureStopList.
+func nsCaptureStopHead(ns, target string, wait time.Duration) ([][]string, error) {
+	return nsCaptureStopList(nsCaptureMatch(ns, target), wait)
+}
 
-	list := nsCaptureMatch(ns, target)
-	for _, hc := range list {
+// nsCaptureStopList stops the captures of list and returns their final rows. It
+// stops all the captures, then waits at most wait. The error has each capture that
+// failed while it stopped or did not stop in time. These captures stay in nsHeads,
+// so that a list shows them, and the next stop after their end removes them. Only
+// the rows have the error of a capture that failed before.
+func nsCaptureStopList(list []*headCapture, wait time.Duration) ([][]string, error) {
+	var rows [][]string
+	var errs []error
+
+	before := make([]error, len(list))
+	for i, hc := range list {
+		before[i] = hc.failure()
 		hc.signalStop()
 	}
 
 	deadline := time.Now().Add(wait)
-	for _, hc := range list {
-		hc.waitStop(deadline)
+	for i, hc := range list {
+		if !hc.waitStop(deadline) {
+			errs = append(errs, fmt.Errorf("namespace capture %v did not stop in time", hc.id))
+		} else if err := hc.failure(); err != nil && before[i] == nil {
+			errs = append(errs, fmt.Errorf("namespace capture %v failed while it stopped: %w", hc.id, err))
+		} else {
+			nsHeads.remove(hc.ns, hc.id)
+		}
 		rows = append(rows, hc.rows()...)
-		nsHeads.remove(ns, hc.id)
 	}
 
-	return rows
+	return rows, errors.Join(errs...)
 }
 
 // nsCaptureDestroy stops the head and member captures of a namespace that is
-// destroyed. It sends only OpStop and waits at most 5 s.
+// destroyed. It sends only OpStop. It waits for the head captures as long as a
+// delete does, and at most 5 s for the member captures. The captures log their
+// errors.
 func nsCaptureDestroy(ns string) {
-	for _, hc := range nsHeads.list(ns) {
-		hc.setState(nscapture.StateStopping, "")
-		hc.stopOnce.Do(func() { close(hc.stop) })
-	}
-	for _, hc := range nsHeads.list(ns) {
-		select {
-		case <-hc.done:
-		case <-time.After(nsCaptureDestroyWait):
-		}
+	list := nsHeads.list(ns)
+	nsCaptureStopHead(ns, Wildcard, nsCaptureStopWait+nsCaptureStopGrace)
+	// no later delete can remove the captures that nsCaptureStopHead keeps
+	for _, hc := range list {
 		nsHeads.remove(ns, hc.id)
 	}
 
@@ -1074,12 +1297,13 @@ func nsCaptureDestroy(ns string) {
 func cliNSCapture(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	switch {
 	case c.BoolArgs["delete"]:
+		var err error
 		resp.Header = nsCaptureHeader
-		resp.Tabular = nsCaptureStopHead(ns.Name, c.StringArgs["id"], nsCaptureStopWait)
+		resp.Tabular, err = nsCaptureStopHead(ns.Name, c.StringArgs["id"], nsCaptureStopWait+nsCaptureStopGrace)
 		if len(resp.Tabular) == 0 && c.StringArgs["id"] != Wildcard {
 			return fmt.Errorf("no namespace capture %v", c.StringArgs["id"])
 		}
-		return nil
+		return err
 	case c.StringArgs["filename"] != "":
 		if c.Source != "" {
 			return cliNSCaptureMember(ns, c, resp)
@@ -1158,7 +1382,7 @@ type memberCapture struct {
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
-	running  sync.WaitGroup // loop and shutdown
+	running  sync.WaitGroup // loop, shutdown, and the stops of failed mirrors
 }
 
 func (r *memberRegistry) get(k memberKey) *memberCapture {
@@ -1181,13 +1405,20 @@ func (r *memberRegistry) stopNamespace(ns string) {
 	for _, m := range list {
 		m.requestStop("")
 	}
+	timeout := time.After(nsCaptureDestroyWait)
 	for _, m := range list {
 		select {
 		case <-m.done:
-		case <-time.After(nsCaptureDestroyWait):
+		case <-timeout:
+			log.Warn("a member of a namespace capture of %v did not stop in time", ns)
+			return
 		}
 	}
 }
+
+// nsAlreadyRuns is the part of the error of a second start of a member. The head
+// looks for it.
+const nsAlreadyRuns = "already runs on"
 
 // cliNSCaptureMember starts the member part of a namespace capture.
 func cliNSCaptureMember(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -1211,7 +1442,7 @@ func cliNSCaptureMember(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 	nsMembers.mu.Lock()
 	if _, ok := nsMembers.m[k]; ok {
 		nsMembers.mu.Unlock()
-		return fmt.Errorf("capture %v of %v already runs on %v", o.id, o.head, hostname)
+		return fmt.Errorf("capture %v of %v %v %v", o.id, o.head, nsAlreadyRuns, hostname)
 	}
 
 	m := &memberCapture{
@@ -1391,7 +1622,11 @@ func (m *memberCapture) reconcile() error {
 				s.checked = true
 				if applied, err := br.MirrorApplied(s.capID); err == nil && !applied {
 					s.stream.Fail("Open vSwitch did not apply the mirror")
-					go br.StopCapture(s.capID)
+					m.running.Add(1)
+					go func() {
+						defer m.running.Done()
+						m.stopStreamCapture(br, s)
+					}()
 				}
 			}
 			continue
@@ -1524,10 +1759,12 @@ func (m *memberCapture) shutdown(reason string) {
 			defer wg.Done()
 
 			if br, ok := nsLookupBridge(s.bridge); ok && !s.failed {
-				br.StopCapture(s.capID)
+				m.stopStreamCapture(br, s)
 			}
 			// the engine closes the stream; close it here when the engine ended
-			s.stream.Close()
+			if err := s.stream.Close(); err != nil {
+				log.Warn("namespace capture %v of %v: %v", m.key.id, m.key.ns, err)
+			}
 
 			finalsLock.Lock()
 			finals[s.bridge] = s.stream.FinalSeq()
@@ -1553,6 +1790,14 @@ func (m *memberCapture) shutdown(reason string) {
 
 	if err := nsSendRetry(sender, m.key.head, final, nsCaptureStopWait); err != nil {
 		log.Warn("namespace capture %v: final batch to %v: %v", m.key.id, m.key.head, err)
+	}
+}
+
+// stopStreamCapture stops the capture of s on br and logs its error. A capture
+// that is not known already ended: at an earlier stop, or with its bridge.
+func (m *memberCapture) stopStreamCapture(br edgeBridge, s *memberStream) {
+	if err := br.StopCapture(s.capID); err != nil && !errors.Is(err, bridge.ErrUnknownCapture) {
+		log.Warn("namespace capture %v of %v: bridge %v: %v", m.key.id, m.key.ns, s.bridge, err)
 	}
 }
 
