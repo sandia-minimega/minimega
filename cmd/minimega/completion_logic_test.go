@@ -232,6 +232,35 @@ func TestSuggestHosts(t *testing.T) {
 	}
 }
 
+// Bug: the suggestions for "namespace x vm kill" were the VMs of the active namespace.
+func TestSuggestNamespace(t *testing.T) {
+	nsTRegistry(t)
+	for i, name := range []string{"red", "blue"} {
+		GetOrCreateNamespace(name).VMs.m[i] = nsTVM(i, name, "vm-"+name)
+	}
+	if err := SetNamespace("red"); err != nil {
+		t.Fatal(err)
+	}
+
+	for line, want := range map[string]string{
+		"vm kill vm-":                    "vm kill vm-red ",
+		"namespace blue vm kill vm-":     "namespace blue vm kill vm-blue ",
+		`namespace "blue" vm kill vm-`:   `namespace "blue" vm kill vm-blue `,
+		`namespace "nosuch" vm kill vm-`: `namespace "nosuch" vm kill vm-red `,
+		"namespace blu":                  "namespace blue ",
+		// the prompt of "-attach -namespace red" adds the first one
+		`namespace "red" namespace blue vm kill vm-`:    `namespace "red" namespace blue vm kill vm-blue `,
+		`namespace "blue" namespace nosuch vm kill vm-`: `namespace "blue" namespace nosuch vm kill vm-red `,
+	} {
+		if diff := cmp.Diff([]string{want}, cliCompleter(line)); diff != "" {
+			t.Errorf("%q: suggestions (-want +got):\n%s", line, diff)
+		}
+	}
+	if diff := cmp.Diff([]string{"blue", "minimega", "red"}, ListNamespaces()); diff != "" {
+		t.Errorf("namespaces (-want +got):\n%s", diff)
+	}
+}
+
 func TestSuggestWrappers(t *testing.T) {
 	cliTMesh(t)
 	cliTActive(t, cliTNamespace(t, "suggest-wrappers"))

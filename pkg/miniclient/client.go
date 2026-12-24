@@ -358,13 +358,23 @@ func (mm *Conn) Attach(namespace string) {
 
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
-	input.SetCompleter(mm.Suggest)
 
 	prompt := fmt.Sprintf("minimega:%v$ ", mm.url)
 
+	var prefix string // of each line for minimega
 	if namespace != "" {
 		prompt = fmt.Sprintf("minimega:%v[%v]$ ", mm.url, namespace)
+		prefix = fmt.Sprintf("namespace %q ", namespace)
 	}
+
+	input.SetCompleter(func(line string) []string {
+		res := mm.Suggest(prefix + line)
+		for i := range res {
+			res[i] = strings.TrimPrefix(res[i], prefix)
+		}
+
+		return res
+	})
 
 	var quit bool
 	for {
@@ -402,11 +412,7 @@ func (mm *Conn) Attach(namespace string) {
 
 		quit = false
 
-		if namespace != "" {
-			line = fmt.Sprintf("namespace %q %v", namespace, line)
-		}
-
-		mm.RunAndPrint(line, true)
+		mm.RunAndPrint(prefix+line, true)
 
 		if err := mm.Error(); err != nil {
 			log.Errorln(err)
