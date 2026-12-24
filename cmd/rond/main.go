@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -90,6 +91,15 @@ func main() {
 	}
 }
 
+// prompter is the part of liner.State that repl uses.
+type prompter interface {
+	Prompt(string) (string, error)
+	AppendHistory(string)
+}
+
+// promptRetryDelay is the pause after a failed read of the command line.
+var promptRetryDelay = time.Second
+
 func localREPL() {
 	input := liner.NewLiner()
 	defer input.Close()
@@ -97,12 +107,28 @@ func localREPL() {
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
 
+	repl(input)
+}
+
+// repl runs the commands from input until it ends.
+func repl(input prompter) {
+	failed := false
+
 	for {
 		line, err := input.Prompt("rond$ ")
 		if err == liner.ErrPromptAborted {
 			continue
 		} else if err == io.EOF {
 			break
+		} else if err != nil {
+			// nohup gives a stdin that always fails, so log it one time
+			if !failed {
+				log.Error("unable to read the command line: %v", err)
+				failed = true
+			}
+
+			time.Sleep(promptRetryDelay)
+			continue
 		}
 
 		log.Debug("got line from stdin: `%s`", line)
