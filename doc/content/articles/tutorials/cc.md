@@ -574,7 +574,8 @@ and port reachable from the minimega host, can be created by using
 `cc rtunnel`. Reverse tunnels do not require a UUID to be specified, and
 instead use the current client filter to restrict which clients create the
 tunnel. That means you can tunnel a port for every client to a resource outside
-of the experiment.
+of the experiment. A client can have at most 512 connections through its reverse
+tunnels at the same time.
 
 For example, to tunnel local port 4444 on each client to a web server reachable
 from the minimega host:

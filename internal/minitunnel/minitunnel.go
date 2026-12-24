@@ -37,6 +37,7 @@ type Tunnel struct {
 	quit  chan bool // tell the message pump to quit
 	chans chans
 
+	remotes  atomic.Int64 // connections that the peer asked for
 	lastFID  atomic.Int64 // last forward ID, IDs start at 1
 	forwards map[int]*forward
 
@@ -182,7 +183,7 @@ func (t *Tunnel) Reverse(source int, host string, dest int) (err error) {
 	// create a temporary TID registration in order to get an ACK back
 	TID := rand.Int()
 	in := t.chans.add(TID)
-	defer t.chans.remove(TID)
+	defer t.chans.remove(TID, in)
 
 	// send a message to invoke Forward() on the remote side
 	m := &tunnelMessage{
@@ -265,7 +266,16 @@ func (t *Tunnel) createTunnel(conn net.Conn, host string, dest int) {
 }
 
 func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
-	defer t.chans.remove(TID)
+	reg := t.chans.attach(TID, in, conn)
+	if reg == nil {
+		conn.Close()
+		return
+	}
+	defer t.chans.remove(TID, in)
+
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		tcp.SetWriteBuffer(writeBuffer)
+	}
 
 	// stops the writer when we return, remove() does not close in
 	done := make(chan struct{})
@@ -301,6 +311,7 @@ func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
 				break
 			}
 
+			reg.took(m)
 			if _, err := conn.Write(m.Data); err != nil {
 				log.Errorln(err)
 				conn.Close()
