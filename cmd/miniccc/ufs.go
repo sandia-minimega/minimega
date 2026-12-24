@@ -25,6 +25,8 @@ var rootFS struct {
 
 	// active connection, set when running
 	remote, local net.Conn
+	// sent is closed when the server read the data so far, or nil
+	sent chan struct{}
 }
 
 // ufsRoot returns the folder that the server shares. It is a variable so that
@@ -67,6 +69,7 @@ func ufsMessage(m *ron.Message) {
 		rootFS.running = true
 
 		rootFS.remote, rootFS.local = net.Pipe()
+		rootFS.sent = nil
 
 		go ron.Trunk(rootFS.remote, client.UUID, ufsSendMessage)
 
@@ -90,8 +93,17 @@ func ufsMessage(m *ron.Message) {
 			return
 		}
 
-		// relay the Tunnel data from ron
-		rootFS.remote.Write(m.Tunnel)
+		// Relay the data in order, but do not make mux wait: the server handles
+		// one request at a time, and some never end, such as the open of a FIFO.
+		remote, prev, sent := rootFS.remote, rootFS.sent, make(chan struct{})
+		rootFS.sent = sent
+		go func() {
+			defer close(sent)
+			if prev != nil {
+				<-prev
+			}
+			remote.Write(m.Tunnel)
+		}()
 	}
 }
 
