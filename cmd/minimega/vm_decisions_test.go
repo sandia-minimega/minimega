@@ -14,12 +14,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -119,6 +122,241 @@ func TestSaveDisks(t *testing.T) {
 			}
 			if saved := len(rec.executed("migrate")) == 1; saved != (tc.err == "") {
 				t.Errorf("saved the state: %v, want %v", saved, tc.err == "")
+			}
+		})
+	}
+}
+
+// net2TCopy adds the VM vm1 to a new namespace. Its QEMU copies a disk until end is
+// called, says that each migration is complete, and answers a screendump only after
+// the test. save starts "vm save vm1", which sends its error to the channel.
+func net2TCopy(t *testing.T) (ns *Namespace, vm *KvmVM, rec *qmpRecorder, save func() <-chan string, end func()) {
+	t.Helper()
+	return net2TCopyBusy(t, nil)
+}
+
+// net2TCopyBusy is net2TCopy with a QEMU that answers a screendump when answer closes.
+func net2TCopyBusy(t *testing.T, answer <-chan struct{}) (ns *Namespace, vm *KvmVM, rec *qmpRecorder, save func() <-chan string, end func()) {
+	t.Helper()
+
+	old := saveJobPoll
+	t.Cleanup(func() { saveJobPoll = old })
+	saveJobPoll = 10 * time.Millisecond
+
+	ns = nsTNew(t, "disks")
+	var done atomic.Bool
+	end = func() { done.Store(true) }
+	block := nsTBlockHandler(1)
+	vm, rec = nsTKVM(t, ns, 1, "vm1", VM_RUNNING, func(cmd map[string]interface{}) interface{} {
+		switch name := cmd["execute"]; {
+		case name == "query-block-jobs" && !done.Load():
+			return ret([]interface{}{map[string]interface{}{"device": "drive0"}})
+		case name == "query-migrate":
+			return ret(map[string]interface{}{"status": "completed"})
+		case name == "human-monitor-command":
+			return ret("")
+		case name == "screendump":
+			select {
+			case <-answer:
+			case <-t.Context().Done():
+			}
+		}
+		return block(cmd)
+	})
+	cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2"})
+
+	var saves sync.WaitGroup
+	t.Cleanup(func() {
+		end()
+		saves.Wait()
+	})
+	save = func() <-chan string {
+		res := make(chan string, 1)
+		saves.Add(1)
+		go func() {
+			defer saves.Done()
+			res <- runCmd(t, ns, "vm save vm1")[0].Error
+		}()
+		return res
+	}
+
+	return ns, vm, rec, save, end
+}
+
+// net2TStatus checks the rows of "vm save" and "ns save" with no arguments.
+func net2TStatus(t *testing.T, ns *Namespace, vmRow, nsRow []string) {
+	t.Helper()
+
+	for cmd, want := range map[string][]string{"vm save": vmRow, "ns save": nsRow} {
+		polltest.Within(t, cmd, func() {
+			if diff := cmp.Diff([][]string{want}, runCmd(t, ns, cmd)[0].Tabular); diff != "" {
+				t.Errorf("%v (-want +got):\n%s", cmd, diff)
+			}
+		})
+	}
+}
+
+// Bug: "vm save" held the lock of the VM for the whole copy of the disk, so each
+// "vm info" of the namespace waited for it. Two saves of one VM still do not mix.
+func TestSaveFreesVM(t *testing.T) {
+	ns, _, rec, save, end := net2TCopy(t)
+	looks := func() int { return len(rec.executed("query-block-jobs")) }
+
+	first := save()
+	polltest.Until(t, "the copy runs", func() bool { return looks() > 0 })
+	second := save()
+
+	polltest.Within(t, "vm info during the copy", func() {
+		if got := runCmdOK(t, ns, "vm info")[0].Tabular; len(got) != 1 {
+			t.Errorf("vm info: %v, want one row", got)
+		}
+	})
+	// Bug: QEMU still had the status of the save before it
+	net2TStatus(t, ns, []string{"1", "vm1", "copying disk", "0.00"}, []string{"0", "1"})
+	if n := len(rec.executed("query-migrate")); n != 0 {
+		t.Errorf("%d queries of the migration during the copy, want none", n)
+	}
+	n := looks()
+	polltest.Until(t, "more looks at the copy", func() bool { return looks() > n+5 })
+	if n := len(rec.executed("drive-backup")); n != 1 {
+		t.Errorf("%d copies at the same time, want 1", n)
+	}
+
+	end()
+	polltest.Within(t, "the end of both saves", func() {
+		for _, res := range []<-chan string{first, second} {
+			if got := <-res; got != "" {
+				t.Errorf("vm save: %v", got)
+			}
+		}
+	})
+	var got []string
+	rec.mu.Lock()
+	for _, cmd := range rec.cmds {
+		if name := cmd["execute"].(string); name == "drive-backup" || name == "migrate" {
+			got = append(got, name)
+		}
+	}
+	rec.mu.Unlock()
+	if diff := cmp.Diff([]string{"drive-backup", "migrate", "drive-backup", "migrate"}, got); diff != "" {
+		t.Errorf("order of the commands (-want +got):\n%s", diff)
+	}
+	net2TStatus(t, ns, []string{"1", "vm1", "completed", "100.00"}, []string{"1", "1"})
+}
+
+// Bug: a change of the VM during the copy of its disk succeeded, and the saved disk
+// and the saved state then did not fit together.
+func TestSaveRefusesChanges(t *testing.T) {
+	ns, vm, rec, save, end := net2TCopy(t)
+	nsTTool(t, "kvm", `echo 'name "e1000", bus PCI'`)
+	disk := cliTWrite(t, t.TempDir(), "disk", "")
+	vm.hotplug[0] = vmHotplug{disk, "1.1"}
+
+	res := save()
+	polltest.Until(t, "the copy runs", func() bool { return len(rec.executed("query-block-jobs")) > 0 })
+
+	const saving = "VM vm1 is being saved, try again after the save ends"
+	for _, tc := range []struct{ cmd, want string }{
+		{"vm stop vm1", ""},
+		{"vm start vm1", saving},
+		{"vm start all", saving},
+		{"vm net add vm1 100", saving},
+		{"vm hotplug add vm1 " + disk, saving},
+		{"vm hotplug remove vm1 0", saving},
+		{"vm hotplug remove vm1 all", saving},
+		{"vm hotplug remove vm1 7", "no such hotplug device"},
+		{"vm hotplug remove all 7", ""},
+	} {
+		if got := qmpTErr(t, ns, tc.cmd); got != tc.want {
+			t.Errorf("%v during the copy: error %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+	if n := len(rec.executed("cont")) + len(rec.executed("human-monitor-command")); n != 0 {
+		t.Errorf("QEMU got %d changes during the copy, want none", n)
+	}
+
+	end()
+	polltest.Within(t, "the end of the save", func() {
+		if got := <-res; got != "" {
+			t.Errorf("vm save: %v", got)
+		}
+	})
+	for _, cmd := range []string{"vm hotplug remove vm1 0", "vm hotplug add vm1 " + disk, "vm start vm1"} {
+		if got := qmpTErr(t, ns, cmd); got != "" {
+			t.Errorf("%v after the save: %v", cmd, got)
+		}
+	}
+}
+
+// Bug: "vm save" failed when a command that came during the copy got no answer in time.
+func TestSaveWhenBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit time.Duration
+		then  func(vm *KvmVM, answer, end func())
+		want  string
+	}{
+		{"answer", time.Minute, func(_ *KvmVM, answer, end func()) { end(); answer() }, ""},
+		{"no answer", 500 * time.Millisecond, nil, "QEMU is busy: it still has to answer screendump"},
+		{"end", time.Minute, func(vm *KvmVM, _, _ func()) {
+			vm.lock.Lock()
+			defer vm.lock.Unlock()
+			vm.State = VM_QUIT
+		}, "vm vm1 ended before the copy of its disk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := make(chan struct{})
+			ns, vm, rec, save, end := net2TCopyBusy(t, answer)
+			qmpTLimits(t, 50*time.Millisecond)
+			qmp.LongReplyLimit = tc.limit
+
+			res := save()
+			polltest.Until(t, "the copy runs", func() bool { return len(rec.executed("query-block-jobs")) > 0 })
+			if got, want := qmpTErr(t, ns, "vm screenshot vm1"), "QEMU did not answer screendump within 50ms"; got != want {
+				t.Fatalf("vm screenshot: error %q, want %q", got, want)
+			}
+
+			if tc.then != nil {
+				select {
+				case got := <-res:
+					t.Fatalf("vm save ended while QEMU was busy: %q", got)
+				case <-time.After(10 * saveJobPoll):
+				}
+				tc.then(vm, func() { close(answer) }, end)
+			}
+			polltest.Within(t, "the end of the save", func() {
+				if got := <-res; got != tc.want {
+					t.Errorf("vm save: error %q, want %q", got, tc.want)
+				}
+			})
+		})
+	}
+}
+
+// A copy ends with its QEMU, also when a new QEMU of the VM has no copy.
+func TestSaveQEMUEnds(t *testing.T) {
+	for name, change := range map[string]func(vm *KvmVM){
+		"end":      func(vm *KvmVM) { vm.State = VM_QUIT },
+		"relaunch": func(vm *KvmVM) { vm.kill = make(chan bool) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, vm, rec, save, end := net2TCopy(t)
+			res := save()
+			polltest.Until(t, "the copy runs", func() bool { return len(rec.executed("query-block-jobs")) > 0 })
+			polltest.Within(t, "the change of the VM during the copy", func() {
+				vm.lock.Lock()
+				defer vm.lock.Unlock()
+				change(vm)
+				end()
+			})
+
+			polltest.Within(t, "the end of the save", func() {
+				if got, want := <-res, "vm vm1 ended before the copy of its disk"; got != want {
+					t.Errorf("error %q, want %q", got, want)
+				}
+			})
+			if n := len(rec.executed("migrate")); n != 0 {
+				t.Errorf("%d migrations, want none", n)
 			}
 		})
 	}

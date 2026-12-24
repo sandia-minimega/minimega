@@ -459,6 +459,9 @@ filename provided. If no filename is provided, the state and disk image will be 
 On success, a call to 'vm save' a VM will return immediately. You can check the
 status of in-flight saves by invoking 'vm save' with no arguments.
 
+While QEMU copies the disk, the status is "copying disk". Until the copy ends, 'vm start',
+'vm net add', 'vm hotplug add', and 'vm hotplug remove' of that VM return an error.
+
 Note: This will overwrite any prior saved files.
 
 Note: vm save copies only disk snapshots, so 'vm save' and 'ns save' return an error for a VM
@@ -1038,6 +1041,12 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	} else if err != nil {
 		return err
 	}
+
+	// QEMU cannot copy a disk two times at once, or migrate during a copy
+	vm.saveLock.Lock()
+	defer vm.saveLock.Unlock()
+
+	defer vm.setSaving(false)
 
 	// Saving disk
 	disk_name := fmt.Sprintf("%s.hdd", fname)

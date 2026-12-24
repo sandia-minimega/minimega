@@ -89,6 +89,15 @@ it only through `request` or `Raw` of the `qmp` package, which limit the wait
 for the answer. The write of the command and the connection of a launch have no
 limit.
 
+`vm save` frees `VM.lock` while QEMU copies a disk, and it holds `saveLock` of the
+VM, so that only one `vm save` of a VM runs at a time. Acquire `saveLock` before
+`VM.lock`. When code frees `VM.lock` and takes it again, the VM can have a new QEMU:
+compare `vm.kill` with its earlier value before you use `vm.q`.
+
+During the save, `VM.saving` is set. It needs `VM.lock`. A method that starts the
+guest or changes its devices calls `checkSaving` after it takes `VM.lock`, and
+returns the error at once. It must not wait for `saveLock`.
+
 <a id="TOC_1.2.4."></a>
 
 #### `meshageCommandLock`

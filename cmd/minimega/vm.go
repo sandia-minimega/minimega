@@ -135,6 +135,10 @@ type BaseVM struct {
 	// client lock, so the write must not wait for a VM operation.
 	ccLock sync.Mutex
 
+	// saveLock lets one "vm save" of this VM run at a time. Acquire it before lock.
+	saveLock sync.Mutex
+	saving   bool // "vm save" copies the disks, see KvmVM.checkSaving
+
 	lock sync.Mutex // synchronizes changes to this VM
 	cond *sync.Cond
 

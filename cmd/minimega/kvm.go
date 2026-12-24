@@ -502,6 +502,7 @@ func (vm *KvmVM) Start() (err error) {
 		// Create a new channel since we closed the other one to indicate that
 		// the VM should quit.
 		vm.kill = make(chan bool)
+		vm.saving = false // a save of the old QEMU ends with an error
 
 		// Launch handles setting the VM to error state
 		if err := vm.launch(); err != nil {
@@ -510,6 +511,10 @@ func (vm *KvmVM) Start() (err error) {
 
 		// the process runs now, so vm kill must work when the start below fails
 		vm.setState(VM_PAUSED)
+	}
+
+	if err := vm.checkSaving(); err != nil {
+		return err
 	}
 
 	log.Info("starting VM: %v", vm.ID)
@@ -659,6 +664,49 @@ func (vm *KvmVM) QMPRaw(input string) (string, error) {
 // saveJobPoll is the time between two looks at the copy of a disk.
 var saveJobPoll = time.Second
 
+// savePause frees the lock of the VM, which the caller holds, for saveJobPoll. It
+// returns an error when the QEMU with the kill channel kill ended, because vm.q can
+// then have a new QEMU, which knows nothing about the copy.
+func (vm *KvmVM) savePause(kill chan bool) error {
+	vm.lock.Unlock()
+	time.Sleep(saveJobPoll)
+	vm.lock.Lock()
+
+	if vm.kill != kill || vm.State&(VM_QUIT|VM_ERROR) != 0 {
+		return fmt.Errorf("vm %v ended before the copy of its disk", vm.Name)
+	}
+
+	return nil
+}
+
+// setSaving records if "vm save" copies the disks of the VM. The caller holds
+// saveLock.
+func (vm *KvmVM) setSaving(saving bool) {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	vm.saving = saving
+}
+
+// isSaving reports if "vm save" copies the disks of the VM now. The caller holds the
+// lock.
+func (vm *KvmVM) isSaving() bool {
+	return vm.saving && vm.State&(VM_QUIT|VM_ERROR) == 0
+}
+
+// checkSaving returns an error while "vm save" copies the disks of the VM. A guest that
+// runs, or a new device, would make a state that does not fit the copy. The caller
+// holds the lock.
+func (vm *KvmVM) checkSaving() error {
+	if vm.isSaving() {
+		return fmt.Errorf("VM %v is being saved, try again after the save ends", vm.Name)
+	}
+
+	return nil
+}
+
+// Save copies the disks of the VM. It frees the lock of the VM while QEMU copies, so
+// the caller holds saveLock.
 func (vm *KvmVM) Save(filename string) error {
 	// skip save if using kernel/initrd or cdrom as boot device
 	if len(vm.KVMConfig.Disks) == 0 {
@@ -672,6 +720,9 @@ func (vm *KvmVM) Save(filename string) error {
 
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
+
+	kill := vm.kill
+	vm.saving = true // until setSaving(false) of the caller
 
 	// before the first copy, so that a refused save copies nothing
 	for _, disk := range vm.Disks {
@@ -721,15 +772,24 @@ func (vm *KvmVM) Save(filename string) error {
 		}
 
 		// wait for drive-backup to finish
+		var busy time.Time // the first look that QEMU was too busy for
 		for {
 			r, err := vm.q.QueryBlockJobs()
-			if err != nil {
+			if err == nil {
+				if len(r) == 0 {
+					break
+				}
+				busy = time.Time{}
+			} else if !errors.Is(err, qmp.ErrBusy) {
+				return err
+			} else if busy.IsZero() {
+				busy = time.Now()
+			} else if time.Since(busy) > qmp.LongReplyLimit {
 				return err
 			}
-			if len(r) == 0 {
-				break
+			if err := vm.savePause(kill); err != nil {
+				return err
 			}
-			time.Sleep(saveJobPoll)
 		}
 	}
 
@@ -758,8 +818,14 @@ func (vm *KvmVM) Migrate(filename string) error {
 	return err
 }
 
+// QueryMigrate returns the status and the percentage of the save of the VM.
 func (vm *KvmVM) QueryMigrate() (string, float64, error) {
 	vm.lock.Lock()
+	if vm.isSaving() {
+		// QEMU has only the status of an earlier save
+		vm.lock.Unlock()
+		return "copying disk", 0, nil
+	}
 	r, err := vm.q.QueryMigrate()
 	vm.lock.Unlock()
 	if err != nil {
@@ -1258,6 +1324,10 @@ func (vm *KvmVM) AddNIC(nic NetConfig) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	if err := vm.checkSaving(); err != nil {
+		return err
+	}
+
 	if nic.MAC == "" {
 		mac, err := randomMac()
 		if err != nil {
@@ -1371,6 +1441,10 @@ func (vm *KvmVM) Hotplug(f, version, serial string) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	if err := vm.checkSaving(); err != nil {
+		return err
+	}
+
 	// generate an id by adding 1 to the highest in the list for the
 	// hotplug devices, 0 if it's empty
 	id := 0
@@ -1419,6 +1493,9 @@ func (vm *KvmVM) HotplugRemoveAll() error {
 	if len(vm.hotplug) == 0 {
 		return errors.New("no hotplug devices to remove")
 	}
+	if err := vm.checkSaving(); err != nil {
+		return err
+	}
 
 	var errs []error
 	for _, k := range slices.Sorted(maps.Keys(vm.hotplug)) {
@@ -1442,6 +1519,9 @@ func (vm *KvmVM) hotplugRemove(id int) error {
 	log.Debugln("hotplug id:", hid)
 	if _, ok := vm.hotplug[id]; !ok {
 		return errors.New("no such hotplug device")
+	}
+	if err := vm.checkSaving(); err != nil {
+		return err
 	}
 
 	// QEMU can already have deleted the device or the drive, for example after
