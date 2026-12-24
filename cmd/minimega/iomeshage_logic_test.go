@@ -299,6 +299,44 @@ func TestIOMHelperBackingImage(t *testing.T) {
 	}
 }
 
+// Bug: on a mesh, minimega looked for an absolute backing image outside of the
+// files folder below the files folder, and the launch failed.
+func TestIOMHelperOutsideBackingImage(t *testing.T) {
+	net := meshTStart(t)
+	remote := meshTFilePeer(t, net, "kn1")
+	dir := t.TempDir()
+	outside, missing := cliTWrite(t, dir, "b.img", "outside"), filepath.Join(dir, "none.img")
+	meshTQemuImg(t, map[string]string{"a.img": outside, "bad.img": missing})
+	for _, name := range []string{"a.img", "bad.img"} {
+		cliTWrite(t, remote, name, "data")
+	}
+
+	want := filepath.Join(*f_iomBase, "a.img")
+	if got, err := iomHelper("a.img", ""); err != nil || got != want {
+		t.Errorf("iomHelper = %q, %v; want %q", got, err, want)
+	}
+
+	// a backing image that this node does not have is still an error
+	const wantErr = "failed to fetch backing image "
+	if got, err := iomHelper("bad.img", ""); err == nil || !strings.HasPrefix(err.Error(), wantErr) {
+		t.Errorf("iomHelper = %q, %v; want the error %q", got, err, wantErr)
+	}
+}
+
+// TestOutsideFiles checks which backing images the mesh does not serve.
+func TestOutsideFiles(t *testing.T) {
+	for path, want := range map[string]bool{
+		"d/b.img":                false,
+		*f_iomBase + "/d/b.img":  false,
+		*f_iomBase + "2/d/b.img": true, // it starts with the text of the files folder
+		filepath.Dir(*f_iomBase): true,
+	} {
+		if got := outsideFiles(path); got != want {
+			t.Errorf("outsideFiles(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
 // TestIOMHelperTransfers checks that iomHelper waits for a transfer that runs
 // already, and that it returns the error of a transfer that fails.
 func TestIOMHelperTransfers(t *testing.T) {

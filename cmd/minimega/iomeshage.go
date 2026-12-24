@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -229,6 +230,14 @@ func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 		// try to fetch backing image too
 		file := filepath.Clean(info.BackingFile)
 
+		if outsideFiles(file) {
+			if _, err := os.Stat(file); err == nil {
+				// QEMU opens this path, and the mesh serves only the files folder
+				log.Info("not fetching backing image %v, it is outside of %v", file, *f_iomBase)
+				return dst, nil
+			}
+		}
+
 		if !strings.HasPrefix(file, *f_iomBase) {
 			file = filepath.Join(filepath.Dir(dst), file)
 		}
@@ -246,6 +255,16 @@ func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 	}
 
 	return dst, nil
+}
+
+// outsideFiles returns true for an absolute path that is not below f_iomBase.
+func outsideFiles(path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+
+	rel, err := filepath.Rel(*f_iomBase, path)
+	return err != nil || !filepath.IsLocal(rel)
 }
 
 // iomWait polls until the file transfer is completed, optionally periodically
