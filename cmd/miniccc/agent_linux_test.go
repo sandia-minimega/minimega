@@ -5,9 +5,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/gob"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"sync/atomic"
 	"syscall"
@@ -131,8 +134,9 @@ func (a *agent) dialed(t *testing.T) *agentConn {
 	}
 }
 
-// accept waits for the next connection and does the handshake as the server.
-func (a *agent) accept(t *testing.T) *host {
+// accept waits for the next connection and does the handshake as the server. It
+// calls each function of during while the agent sends its handshake.
+func (a *agent) accept(t *testing.T, during ...func()) *host {
 	t.Helper()
 
 	c := a.dialed(t)
@@ -149,8 +153,15 @@ func (a *agent) accept(t *testing.T) *host {
 	if _, err := io.WriteString(c.host, "RON"); err != nil {
 		t.Fatal(err)
 	}
+	var first [1]byte
+	if _, err := io.ReadFull(c.host, first[:]); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range during {
+		f()
+	}
 
-	dec := gob.NewDecoder(c.host)
+	dec := gob.NewDecoder(io.MultiReader(bytes.NewReader(first[:]), c.host))
 	m := new(ron.Message)
 	if err := dec.Decode(m); err != nil || m.Type != ron.MESSAGE_CLIENT || m.Client == nil {
 		t.Fatalf("handshake = %+v, %v", m, err)
@@ -194,6 +205,134 @@ func (h *host) next(t *testing.T, typ ron.Type) *ron.Message {
 			t.Fatalf("the agent sent no %v message", typ)
 		}
 	}
+}
+
+// tunnel sends messages through the cc connection as the minitunnel of the
+// server.
+type tunnel struct {
+	h   *host
+	buf bytes.Buffer
+	enc *gob.Encoder
+}
+
+// tunnelMsg has the fields of a minitunnel message.
+type tunnelMsg struct {
+	Type   int
+	TID    int
+	Source int
+	Host   string
+	Port   int
+	Data   []byte
+}
+
+// types of a tunnelMsg
+const (
+	tunnelConnect = 1
+	tunnelData    = 3
+	tunnelForward = 4
+)
+
+// tunnel starts the tunnel of the connection.
+func (h *host) tunnel(t *testing.T) *tunnel {
+	t.Helper()
+
+	tun := &tunnel{h: h}
+	tun.enc = gob.NewEncoder(&tun.buf)
+	if err := tun.send(tunnelMsg{}); err != nil {
+		t.Fatal(err)
+	}
+	h.next(t, ron.MESSAGE_TUNNEL)
+	return tun
+}
+
+func (tun *tunnel) send(m tunnelMsg) error {
+	tun.buf.Reset()
+	tun.enc.Encode(m)
+	return tun.h.enc.Encode(&ron.Message{Type: ron.MESSAGE_TUNNEL, Tunnel: bytes.Clone(tun.buf.Bytes())})
+}
+
+// connect makes the agent connect to a new server, and returns the end of the
+// server.
+func (tun *tunnel) connect(t *testing.T) net.Conn {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	tun.send(tunnelMsg{Type: tunnelConnect, TID: 1, Host: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port})
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// A tunnel ends with its cc connection. Its data must not go to the next one,
+// where the server does not know it.
+func TestTunnelEndsWithConnection(t *testing.T) {
+	a := startAgent(t, agentUUID, nil)
+	h := a.accept(t)
+	conn := h.tunnel(t).connect(t)
+	defer conn.Close()
+
+	h.host.Close()
+	next := a.accept(t, func() {
+		if _, err := conn.Write([]byte("late")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond) // a wrong send waits for the handshake
+	})
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("read of the tunnel after the lost connection: %v, want its end", err)
+	}
+	for range 3 { // the handshake, the late data, and a heartbeat
+		if m := <-next.msgs; m.Type == ron.MESSAGE_TUNNEL {
+			t.Error("the next connection got data of the tunnel")
+		}
+	}
+}
+
+// Bug: mux waited for good for a tunnel that did not read, and the agent did
+// not see the lost connection.
+func TestMuxReconnectsWhenTunnelDoesNotRead(t *testing.T) {
+	t.Run("no tunnel handshake", func(t *testing.T) {
+		a := startAgent(t, agentUUID, nil)
+		h := a.accept(t)
+		for range 3 {
+			h.enc.Encode(&ron.Message{Type: ron.MESSAGE_TUNNEL, Tunnel: []byte("\x07garbage")})
+		}
+		a.accept(t)
+	})
+
+	t.Run("no answers", func(t *testing.T) {
+		a := startAgent(t, agentUUID, nil)
+		h := a.accept(t)
+		tun := h.tunnel(t)
+
+		// the tunnel answers each request, because it cannot listen on the port
+		h.failWrites.Store(true)
+		for tun.send(tunnelMsg{Type: tunnelForward, TID: 1, Source: -1}) == nil {
+		}
+		a.accept(t)
+	})
+
+	t.Run("destination does not read", func(t *testing.T) {
+		shortWriteTimeout(t, 500*time.Millisecond)
+		a := startAgent(t, agentUUID, nil)
+		h := a.accept(t)
+		tun := h.tunnel(t)
+
+		conn := tun.connect(t)
+		defer conn.Close()
+
+		data := make([]byte, 16<<10)
+		for tun.send(tunnelMsg{Type: tunnelData, TID: 1, Data: data}) == nil {
+		}
+		a.accept(t)
+	})
 }
 
 // Bug: file chunks that no command waits for filled the queue, and mux waited

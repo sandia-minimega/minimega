@@ -29,6 +29,8 @@ func mux(s *session) {
 	go func() {
 		if err := minitunnel.ListenAndServe(local); err != nil {
 			log.Error("ListenAndServe: %v", err)
+			// nobody reads local now, so end a write to remote
+			local.Close()
 		}
 	}()
 
@@ -68,7 +70,11 @@ func mux(s *session) {
 				log.Debug("adopted serial-bound UUID: %v", client.UUID)
 			}
 			if !tunnelStarted {
-				go ron.Trunk(remote, client.UUID, sendMessage)
+				go func(uuid string) {
+					ron.Trunk(remote, uuid, s.send)
+					// nobody reads remote now, so end the writes to both ends
+					remote.Close()
+				}(client.UUID)
 				tunnelStarted = true
 			}
 			log.Debug("handshake complete")
@@ -86,6 +92,8 @@ func mux(s *session) {
 		case ron.MESSAGE_FILE:
 			err = fileMessage(s, &m)
 		case ron.MESSAGE_TUNNEL:
+			// the tunnel waits for a connection that does not read
+			remote.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_, err = remote.Write(m.Tunnel)
 		case ron.MESSAGE_PIPE:
 			pipeMessage(&m)
