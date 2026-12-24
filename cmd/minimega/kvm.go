@@ -804,7 +804,8 @@ func (vm *KvmVM) Screenshot(size int) ([]byte, error) {
 	}
 
 	suffix := rand.New(rand.NewSource(time.Now().UnixNano())).Int31()
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("minimega_screenshot_%v", suffix))
+	// QEMU can write the file after a timeout. The flush of the VM then removes it.
+	tmp := vm.path(fmt.Sprintf("screenshot_%v", suffix))
 
 	// We have to write this out to a file, because QMP
 	vm.lock.Lock()

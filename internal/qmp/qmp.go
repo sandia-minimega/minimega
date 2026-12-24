@@ -17,7 +17,28 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var ERR_READY = errors.New("qmp is not ready")
+var (
+	ERR_READY = errors.New("qmp is not ready")
+
+	// ErrTimeout is the error of a command that QEMU did not answer in time. QEMU
+	// can still run the command later.
+	ErrTimeout = errors.New("QEMU did not answer")
+
+	// ErrBusy is the error of a command that was not sent, because QEMU still has
+	// to answer the command before it.
+	ErrBusy = errors.New("QEMU is busy")
+)
+
+// The time limits for the answer to a command. They are variables so that tests
+// can shorten them.
+var (
+	// ReplyLimit is for a command that QEMU answers at once.
+	ReplyLimit = time.Minute
+
+	// LongReplyLimit is for a command that can wait for a disk, and for a command
+	// whose error is expensive on a slow host, such as the start of a VM.
+	LongReplyLimit = 10 * time.Minute
+)
 
 type Conn struct {
 	socket       string // path to unix domain socket to connect to
@@ -27,6 +48,10 @@ type Conn struct {
 	messageSync  chan map[string]interface{}
 	messageAsync chan map[string]interface{}
 	ready        bool
+
+	// late is the command whose answer did not come in time. The caller lets only
+	// one command run at a time, so the next answer is for this command.
+	late string
 }
 
 // return an asynchronous message, blocking until one shows up
@@ -141,16 +166,84 @@ func (q *Conn) write(v map[string]interface{}) error {
 	return err
 }
 
+// request sends the command v and returns its answer. The answer is nil when the
+// connection ends.
+func (q *Conn) request(v map[string]interface{}, limit time.Duration) (map[string]interface{}, error) {
+	if err := q.dropLate(); err != nil {
+		return nil, err
+	}
+	if err := q.write(v); err != nil {
+		return nil, err
+	}
+
+	name, _ := v["execute"].(string)
+	return q.reply(name, limit)
+}
+
+// dropLate removes the answer to a command that reached its limit. It returns an
+// error when that answer is not there yet.
+func (q *Conn) dropLate() error {
+	if q.late == "" {
+		return nil
+	}
+
+	select {
+	case <-q.messageSync:
+		q.late = ""
+		return nil
+	default:
+		return fmt.Errorf("%w: it still has to answer %v", ErrBusy, q.late)
+	}
+}
+
+// reply waits for the answer to the command name.
+func (q *Conn) reply(name string, limit time.Duration) (map[string]interface{}, error) {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+
+	select {
+	case v := <-q.messageSync:
+		return v, nil
+	case <-timer.C:
+		q.late = name
+		return nil, fmt.Errorf("%w %v within %v", ErrTimeout, name, limit)
+	}
+}
+
+// rawCommand returns the name and the time limit of a command of the user. A
+// command that is not a query can run for as long as its work takes.
+func rawCommand(input string) (string, time.Duration) {
+	var v struct {
+		Execute string `json:"execute"`
+	}
+	if err := json.Unmarshal([]byte(input), &v); err != nil || v.Execute == "" {
+		return "the command", LongReplyLimit
+	}
+
+	switch {
+	case strings.HasPrefix(v.Execute, "query-"), v.Execute == "system_powerdown", v.Execute == "system_reset":
+		return v.Execute, ReplyLimit
+	}
+
+	return v.Execute, LongReplyLimit
+}
+
 func (q *Conn) Raw(input string) (string, error) {
 	log.Debug("qmp write: %v", input)
 	if !q.ready {
 		return "", ERR_READY
 	}
+	if err := q.dropLate(); err != nil {
+		return "", err
+	}
 	_, err := q.conn.Write([]byte(input))
 	if err != nil {
 		return "", err
 	}
-	v := <-q.messageSync
+	v, err := q.reply(rawCommand(input))
+	if err != nil {
+		return "", err
+	}
 	status := v["return"]
 	if status == nil {
 		return "", errors.New("received nil status")
@@ -172,11 +265,10 @@ func (q *Conn) Status() (map[string]interface{}, error) {
 	s := map[string]interface{}{
 		"execute": "query-status",
 	}
-	err := q.write(s)
+	v, err := q.request(s, ReplyLimit)
 	if err != nil {
 		return nil, err
 	}
-	v := <-q.messageSync
 	status := v["return"]
 	if status == nil {
 		return nil, errors.New("received nil status")
@@ -205,11 +297,10 @@ func (q *Conn) Start() error {
 	s := map[string]interface{}{
 		"execute": "cont",
 	}
-	err := q.write(s)
+	v, err := q.request(s, LongReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return refused("could not start VM", v)
 	}
@@ -223,11 +314,10 @@ func (q *Conn) Stop() error {
 	s := map[string]interface{}{
 		"execute": "stop",
 	}
-	err := q.write(s)
+	v, err := q.request(s, LongReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return refused("could not stop VM", v)
 	}
@@ -245,11 +335,10 @@ func (q *Conn) BlockdevEject(device string, force bool) error {
 			"force":  force,
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, ReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return fmt.Errorf("eject failed: %v", v)
 	}
@@ -267,11 +356,10 @@ func (q *Conn) BlockdevChange(device, path string) error {
 			"filename": path,
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, ReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return fmt.Errorf("change failed: %v", v)
 	}
@@ -290,11 +378,10 @@ func (q *Conn) Pmemsave(path string, size uint64) error {
 			"filename": path,
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, LongReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return errors.New("pmemsave")
 	}
@@ -313,11 +400,10 @@ func (q *Conn) BlockdevSnapshot(path, device string) error {
 			"format":        "raw",
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, LongReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return errors.New("blockdev_snapshot")
 	}
@@ -334,11 +420,10 @@ func (q *Conn) Screendump(path string) error {
 			"filename": fmt.Sprintf("%v", path),
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, ReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return errors.New("screendump")
 	}
@@ -357,11 +442,10 @@ func (q *Conn) SaveDisk(path, device string) error {
 			"target": path,
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, LongReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return errors.New("error in qmp SaveDisk")
 	}
@@ -388,11 +472,10 @@ func (q *Conn) MigrateDisk(path string) error {
 			"uri": fmt.Sprintf("exec:cat > %v", ShellQuote(path)),
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, LongReplyLimit)
 	if err != nil {
 		return err
 	}
-	v := <-q.messageSync
 	if !success(v) {
 		return errors.New("migrate")
 	}
@@ -406,11 +489,10 @@ func (q *Conn) QueryMigrate() (map[string]interface{}, error) {
 	s := map[string]interface{}{
 		"execute": "query-migrate",
 	}
-	err := q.write(s)
+	v, err := q.request(s, ReplyLimit)
 	if err != nil {
 		return nil, err
 	}
-	v := <-q.messageSync
 
 	status, ok := v["return"].(map[string]interface{})
 	if !ok {
@@ -426,11 +508,10 @@ func (q *Conn) QueryBlock() ([]interface{}, error) {
 	s := map[string]interface{}{
 		"execute": "query-block",
 	}
-	err := q.write(s)
+	v, err := q.request(s, ReplyLimit)
 	if err != nil {
 		return nil, err
 	}
-	v := <-q.messageSync
 	status := v["return"]
 	if status == nil {
 		return nil, errors.New("received nil status")
@@ -449,11 +530,10 @@ func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
 	s := map[string]interface{}{
 		"execute": "query-block-jobs",
 	}
-	err := q.write(s)
+	v, err := q.request(s, LongReplyLimit)
 	if err != nil {
 		return nil, err
 	}
-	v := <-q.messageSync
 
 	status := v["return"]
 	if status == nil {
@@ -476,11 +556,10 @@ func (q *Conn) HumanMonitorCommand(command string) (string, error) {
 			"command-line": command,
 		},
 	}
-	err := q.write(s)
+	v, err := q.request(s, ReplyLimit)
 	if err != nil {
 		return "", err
 	}
-	v := <-q.messageSync
 	response := v["return"]
 	if response == nil {
 		return "", errors.New("received nil response")

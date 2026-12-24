@@ -512,9 +512,11 @@ func TestKVMScreenshotErrors(t *testing.T) {
 		{"bad file", ok, "P6 x", "could not read image width"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			var dir string
 			vm, _ := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
+				name := cmd["arguments"].(map[string]interface{})["filename"].(string)
+				dir = filepath.Dir(name)
 				if tt.file != "" {
-					name := cmd["arguments"].(map[string]interface{})["filename"].(string)
 					if err := os.WriteFile(name, []byte(tt.file), 0o600); err != nil {
 						t.Error(err)
 					}
@@ -535,7 +537,11 @@ func TestKVMScreenshotErrors(t *testing.T) {
 					t.Errorf("image %v, error %v, want a size of 2x1", p, err)
 				}
 			}
-			if files, _ := filepath.Glob(os.TempDir() + "/minimega_screenshot_*"); len(files) != 0 {
+			// after a timeout, QEMU writes the file late, and the flush of the VM removes it
+			if dir != vm.instancePath {
+				t.Errorf("folder of the file = %q, want %q", dir, vm.instancePath)
+			}
+			if files, _ := filepath.Glob(vm.path("screenshot_*")); len(files) != 0 {
 				t.Errorf("files left: %v", files)
 			}
 		})

@@ -71,6 +71,16 @@ minimega manages running `kvm` type VMs, including providing an interface to
 the VM's QMP socket. When a VM quits or crashes, minimega will reflect this in
 the `state` column of `vm info`.
 
+minimega waits at most 1 minute for the answer of QEMU to most commands. It
+waits at most 10 minutes for a start, a stop, a save, and most `vm qmp`
+commands. After that, the command gives the error `QEMU did not answer`. A
+start or a stop with this error does not change the state of the VM. QEMU can
+still run the command later. Until it answers, new commands that need QEMU give
+the error `QEMU is busy`. When QEMU answers again, run a start or a stop again to
+correct the state. `vm kill` ends a VM that does not answer. A launch, also in a
+`vm start` of a VM in `QUIT` or `ERROR`, has no limit, and `vm kill` waits for
+it.
+
 <a id="TOC_4.1.1."></a>
 
 #### KVM-specific configuration parameters

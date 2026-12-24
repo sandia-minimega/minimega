@@ -383,7 +383,11 @@ the QMP socket of a VM via minimega. vm qmp takes two arguments, a VM name,
 and a JSON string, and returns the JSON encoded response. For example:
 
 	vm qmp 0 '{ "execute": "query-status" }'
-	{"return":{"running":false,"singlestep":false,"status":"prelaunch"}}`,
+	{"return":{"running":false,"singlestep":false,"status":"prelaunch"}}
+
+The command gives an error when QEMU does not answer within 1 minute for a
+query, system_powerdown, or system_reset, or within 10 minutes for other
+commands. QEMU can still run the command after that.`,
 		Patterns: []string{
 			"vm qmp <vm name> <qmp command>",
 		},
