@@ -14,7 +14,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-const (
+var (
 	BIRD_CONFIG  = "/etc/bird.conf"
 	BIRD6_CONFIG = "/etc/bird6.conf"
 )

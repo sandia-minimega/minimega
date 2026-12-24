@@ -9,9 +9,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-const (
-	DNSMASQ_CONFIG = "/etc/dnsmasq.conf"
-)
+var DNSMASQ_CONFIG = "/etc/dnsmasq.conf"
 
 type Dnsmasq struct {
 	DHCP     map[string]*Dhcp

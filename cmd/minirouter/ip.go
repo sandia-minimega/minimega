@@ -37,40 +37,49 @@ func interfaceStats() {
 		return
 	}
 	for {
-		dirs, err := ioutil.ReadDir("/sys/class/net")
-		if err != nil {
+		if err := tagInterfaceStats(); err != nil {
 			log.Errorln(err)
 			return
 		}
-
-		for _, n := range dirs {
-			f := n.Name()
-			if f == "lo" {
-				continue
-			}
-			rx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/rx_bytes"))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-			tx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/tx_bytes"))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-			err = tag("minirouter_"+f+"_rx_bytes", string(rx))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-			err = tag("minirouter_"+f+"_tx_bytes", string(tx))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-		}
 		time.Sleep(INTERFACE_STATS_PERIOD)
 	}
+}
+
+// tagInterfaceStats sends the byte counters of each interface to minimega.
+func tagInterfaceStats() error {
+	dirs, err := ioutil.ReadDir("/sys/class/net")
+	if err != nil {
+		return err
+	}
+
+	for _, n := range dirs {
+		f := n.Name()
+		if f == "lo" {
+			continue
+		}
+		rx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/rx_bytes"))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+		tx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/tx_bytes"))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+		err = tag("minirouter_"+f+"_rx_bytes", string(rx))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+		err = tag("minirouter_"+f+"_tx_bytes", string(tx))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+	}
+
+	return nil
 }
 
 func handleIP(c *minicli.Command, r chan<- minicli.Responses) {
