@@ -6,6 +6,7 @@ import (
 	"io/ioutil"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -143,7 +144,7 @@ func ipDel(idx int, ip string) error {
 		return fmt.Errorf("%v: %v", err, string(out))
 	}
 
-	IPs[idx] = IPs[idx][:len(IPs[idx])-1]
+	IPs[idx] = slices.DeleteFunc(IPs[idx], func(v string) bool { return v == ip })
 	if len(IPs[idx]) == 0 {
 		delete(IPs, idx)
 	}
