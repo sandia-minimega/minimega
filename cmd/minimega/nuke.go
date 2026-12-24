@@ -29,7 +29,11 @@ var nukeCLIHandlers = []minicli.Handler{
 		HelpLong: `
 After a crash, the VM state on the machine can be difficult to recover from.
 nuke attempts to kill all instances of QEMU, remove all taps and bridges, and
-removes the temporary minimega state on the harddisk.
+deletes the base directory (the -base flag) with all of its contents. The
+default files directory (the -filepath flag) is in the base directory, so nuke
+also deletes disk images and other files in it. If the base directory is a
+symbolic link, nuke deletes the link and the PID files of the QEMU and dnsmasq
+processes that ended. It leaves the other files in the directory.
 
 Should be run with caution.`,
 		Patterns: []string{
