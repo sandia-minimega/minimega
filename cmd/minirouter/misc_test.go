@@ -12,11 +12,17 @@ import (
 )
 
 // fakeSysClassNet builds a /sys/class/net with one directory per interface,
-// writing its type file unless the type is "".
+// writing its type file unless the type is "". The type "file" gives a file.
 func fakeSysClassNet(t testing.TB, ifaces map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for name, typ := range ifaces {
+		if typ == "file" {
+			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -81,6 +87,14 @@ func TestListEths(t *testing.T) {
 				"eth0": "", "eth1": "1",
 			},
 			want: []string{"eth0", "eth1"},
+		},
+		{
+			// Bug: this file, which the bonding module adds, was an interface
+			name: "file of the bonding module",
+			ifaces: map[string]string{
+				"eth0": "1", "bonding_masters": "file",
+			},
+			want: []string{"eth0"},
 		},
 		{
 			name:   "only loopback",

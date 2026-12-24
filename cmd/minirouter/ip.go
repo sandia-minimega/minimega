@@ -53,7 +53,8 @@ func tagInterfaceStats() error {
 
 	for _, n := range dirs {
 		f := n.Name()
-		if f == "lo" {
+		// the bonding module adds a file, bonding_masters
+		if f == "lo" || n.Mode().IsRegular() {
 			continue
 		}
 		rx, err := ioutil.ReadFile(filepath.Join(sysClassNet, f, "statistics/rx_bytes"))
