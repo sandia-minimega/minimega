@@ -94,7 +94,7 @@ func TestRouteCommands(t *testing.T) {
 		return vmTable(cmd)
 	})
 
-	const lookup = ".record false namespace"
+	const lookup = ".record false .preprocess false namespace"
 	info := `.columns "type" .filter name="vm1" vm info`
 
 	for _, tc := range []struct {
@@ -103,31 +103,36 @@ func TestRouteCommands(t *testing.T) {
 		status               int
 		cmds                 []string
 	}{
-		{"GET", "/vms/info.json", "", nil, 200, []string{".record false .filter state!=error .filter state!=quit vm info"}},
-		{"GET", "/vms/top.json", "", nil, 200, []string{".record false vm top"}},
-		{"GET", "/hosts.json", "", nil, 200, []string{".record false host"}},
-		{"GET", "/vlans.json", "", nil, 200, []string{".record false vlans"}},
-		{"GET", "/namespaces.json", "", nil, 200, []string{".record false namespace"}},
-		{"GET", "/files.json?path=a%22b", "", nil, 200, []string{`.record false ns run file list "a\"b"`}},
-		{"GET", "/files/a%20b/", "", nil, 200, []string{`.record false ns run file list "a b/"`}},
-		{"GET", "/foo/vlans.json", "", nil, 200, []string{lookup, `.record false namespace "foo" vlans`}},
-		{"GET", "/vms/new", "", nil, 200, []string{".record false vm config restore"}},
-		{"POST", "/vms/new", "name=a+b&kind=kvm&config=c", form, 302, []string{`.record false vm launch "kvm" "a b" "c"`}},
-		{"POST", "/foo/vms/new", "name=a&kind=kvm&config=c", form, 302, []string{lookup, `.record false namespace "foo" vm launch "kvm" "a" "c"`}},
-		{"POST", "/vm/vm1/start", "", nil, 200, []string{`.record false vm start "vm1"`}},
-		{"POST", "/foo/vm/vm1/kill", "", nil, 200, []string{lookup, `.record false namespace "foo" vm kill "vm1"`}},
-		{"GET", "/vm/vm1/screenshot.png?size=20", "", nil, 404, []string{".record false " + info, `.record false vm screenshot "vm1" file /dev/null 20`}},
+		{"GET", "/vms/info.json", "", nil, 200, []string{".record false .preprocess false .filter state!=error .filter state!=quit vm info"}},
+		{"GET", "/vms/top.json", "", nil, 200, []string{".record false .preprocess false vm top"}},
+		{"GET", "/hosts.json", "", nil, 200, []string{".record false .preprocess false host"}},
+		{"GET", "/vlans.json", "", nil, 200, []string{".record false .preprocess false vlans"}},
+		{"GET", "/namespaces.json", "", nil, 200, []string{".record false .preprocess false namespace"}},
+		{"GET", "/files.json?path=a%22b", "", nil, 200, []string{`.record false .preprocess false ns run file list "a\"b"`}},
+		{"GET", "/files/a%20b/", "", nil, 200, []string{`.record false .preprocess false ns run file list "a b/"`}},
+		{"GET", "/foo/vlans.json", "", nil, 200, []string{lookup, `.record false .preprocess false namespace "foo" vlans`}},
+		{"GET", "/vms/new", "", nil, 200, []string{".record false .preprocess false vm config restore"}},
+		{"POST", "/vms/new", "name=a+b&kind=kvm&config=c", form, 302, []string{`.record false .preprocess false vm launch "kvm" "a b" "c"`}},
+		{"POST", "/foo/vms/new", "name=a&kind=kvm&config=c", form, 302, []string{lookup, `.record false .preprocess false namespace "foo" vm launch "kvm" "a" "c"`}},
+		{"POST", "/vm/vm1/start", "", nil, 200, []string{`.record false .preprocess false vm start "vm1"`}},
+		{"POST", "/foo/vm/vm1/kill", "", nil, 200, []string{lookup, `.record false .preprocess false namespace "foo" vm kill "vm1"`}},
+		{"GET", "/vm/vm1/screenshot.png?size=20", "", nil, 404, []string{".record false .preprocess false " + info, `.record false .preprocess false vm screenshot "vm1" file /dev/null 20`}},
+		// minimega must not replace the parts of a request: al${X}l was the VM "all", and
+		// it stored the file behind a URL
+		{"POST", "/vm/al%24%7BX%7Dl/kill", "", nil, 200, []string{`.record false .preprocess false vm kill "al${X}l"`}},
+		{"GET", "/files.json?path=http://h/a", "", nil, 200, []string{`.record false .preprocess false ns run file list "http://h/a"`}},
+		{"GET", "/vm/vm1/screenshot.png?size=http://h/a", "", nil, 404, []string{".record false .preprocess false " + info, `.record false .preprocess false vm screenshot "vm1" file /dev/null`}},
 		{"POST", "/command", `{"command":"vm info","columns":["name"],"filters":["state=building"]}`, nil, 200, []string{`.record false .columns "name" .filter state=building vm info`}},
 		{"POST", "/commands?namespace=foo", `[{"command":"a"},{},{"command":"b"}]`, nil, 200, []string{lookup, `.record false namespace "foo" a`, `.record false namespace "foo" b`}},
 
 		// %q writes \u00a0 for this space, which minicli does not read
-		{"GET", "/files.json?path=a%C2%A0b", "", nil, 200, []string{".record false ns run file list \"a\u00a0b\""}},
-		{"GET", "/files/a%C2%A0f", "", nil, 500, []string{".record false ns run file list \"a\u00a0f\"", ".record false file stream \"a\u00a0f\""}},
-		{"POST", "/vms/new", "name=a%C2%A0b&kind=k%C2%A0&config=c%C2%A0", form, 302, []string{".record false vm launch \"k\u00a0\" \"a\u00a0b\" \"c\u00a0\""}},
-		{"POST", "/vm/a%C2%A0b/kill", "", nil, 200, []string{".record false vm kill \"a\u00a0b\""}},
-		{"GET", "/vm/a%C2%A0b/connect/", "", nil, 404, []string{`.record false .columns "host","type","vnc_port","console_port" ` + ".filter name=\"a\u00a0b\" vm info"}},
-		{"GET", "/vm/a%C2%A0b/screenshot.png?size=20", "", nil, 404, []string{".record false .columns \"type\" .filter name=\"a\u00a0b\" vm info", ".record false vm screenshot \"a\u00a0b\" file /dev/null 20"}},
-		{"GET", "/vm/a%C2%A0d/android/api/v1/emulator/status", "", nil, 502, []string{".record false .columns \"type\" .filter name=\"a\u00a0d\" vm info", ".record false .columns \"host\",\"type\",\"android_grpc_port\" .filter name=\"a\u00a0d\" vm info"}},
+		{"GET", "/files.json?path=a%C2%A0b", "", nil, 200, []string{".record false .preprocess false ns run file list \"a\u00a0b\""}},
+		{"GET", "/files/a%C2%A0f", "", nil, 500, []string{".record false .preprocess false ns run file list \"a\u00a0f\"", ".record false .preprocess false file stream \"a\u00a0f\""}},
+		{"POST", "/vms/new", "name=a%C2%A0b&kind=k%C2%A0&config=c%C2%A0", form, 302, []string{".record false .preprocess false vm launch \"k\u00a0\" \"a\u00a0b\" \"c\u00a0\""}},
+		{"POST", "/vm/a%C2%A0b/kill", "", nil, 200, []string{".record false .preprocess false vm kill \"a\u00a0b\""}},
+		{"GET", "/vm/a%C2%A0b/connect/", "", nil, 404, []string{`.record false .preprocess false .columns "host","type","vnc_port","console_port" ` + ".filter name=\"a\u00a0b\" vm info"}},
+		{"GET", "/vm/a%C2%A0b/screenshot.png?size=20", "", nil, 404, []string{".record false .preprocess false .columns \"type\" .filter name=\"a\u00a0b\" vm info", ".record false .preprocess false vm screenshot \"a\u00a0b\" file /dev/null 20"}},
+		{"GET", "/vm/a%C2%A0d/android/api/v1/emulator/status", "", nil, 502, []string{".record false .preprocess false .columns \"type\" .filter name=\"a\u00a0d\" vm info", ".record false .preprocess false .columns \"host\",\"type\",\"android_grpc_port\" .filter name=\"a\u00a0d\" vm info"}},
 
 		// refused, with no command
 		{"PUT", "/vms/new", "", nil, 405, nil},
@@ -224,7 +229,7 @@ func TestRoutesDisabled(t *testing.T) {
 	}
 
 	do("GET", "/vlans.json?namespace=bar", "")
-	if diff := cmp.Diff([]string{`.record false namespace "foo" vlans`}, f.take()); diff != "" {
+	if diff := cmp.Diff([]string{`.record false .preprocess false namespace "foo" vlans`}, f.take()); diff != "" {
 		t.Errorf("commands with -namespace (-want +got):\n%v", diff)
 	}
 }
@@ -419,7 +424,7 @@ func fileMinimega(t *testing.T, parts ...miniclient.Response) {
 		if strings.Contains(cmd, "file list") {
 			return table([]string{"dir", "name", "size"}, []string{"", "d/a b.txt", "6"})
 		}
-		if cmd != `.record false file stream "d/a b.txt"` {
+		if cmd != `.record false .preprocess false file stream "d/a b.txt"` {
 			t.Errorf("command = %v", cmd)
 		}
 		return parts

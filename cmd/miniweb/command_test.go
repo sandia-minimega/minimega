@@ -50,8 +50,8 @@ func FuzzCommand(f *testing.F) {
 			t.Fatalf("minicli refuses %q: %v", c, err)
 		}
 
-		// .record, namespace, .columns, .filter, test
-		ns := cmd.Subcommand
+		// .record, .preprocess, namespace, .columns, .filter, test
+		ns := cmd.Subcommand.Subcommand
 		filter := ns.Subcommand.Subcommand
 		got := []string{ns.StringArgs["name"], filter.StringArgs["filter"], filter.Subcommand.StringArgs["arg"]}
 		if diff := cmp.Diff([]string{s, "name=" + s, s}, got); diff != "" {

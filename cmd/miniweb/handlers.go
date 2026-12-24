@@ -322,7 +322,10 @@ func screenshotHandler(w http.ResponseWriter, r *http.Request, name string) {
 
 	default:
 		cmd := NewCommand(r)
-		cmd.Command = fmt.Sprintf("vm screenshot %v file /dev/null %s", quote(name), size)
+		cmd.Command = fmt.Sprintf("vm screenshot %v file /dev/null", quote(name))
+		if sizeInt > 0 {
+			cmd.Command += fmt.Sprintf(" %d", sizeInt)
+		}
 
 		ch := run(cmd)
 		defer drain(ch)
@@ -796,6 +799,7 @@ func commandHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "must specify command", http.StatusBadRequest)
 		return
 	}
+	cmd.UserText = true
 
 	all, err := runAll(cmd)
 	if err != nil {
@@ -970,6 +974,7 @@ func commandsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		cmd.Namespace = ns
+		cmd.UserText = true
 
 		all, err := runAll(cmd)
 		if err != nil {

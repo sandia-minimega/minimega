@@ -20,6 +20,10 @@ type Command struct {
 	Columns   []string `json:"columns"`
 	Filters   []string `json:"filters"`
 	Namespace string   `json:"-"`
+
+	// UserText is true for a command that the user wrote. Only for this one,
+	// minimega replaces variables, and URLs with the file behind them.
+	UserText bool `json:"-"`
 }
 
 // argEscaper writes only the escapes that minicli reads. %q also writes escapes
@@ -144,6 +148,10 @@ func (c *Command) String() string {
 	// if there's a namespace, use it
 	if c.Namespace != "" {
 		cmd = fmt.Sprintf("namespace %v %v", quote(c.Namespace), cmd)
+	}
+
+	if !c.UserText {
+		cmd = ".preprocess false " + cmd
 	}
 
 	// don't record command in history
