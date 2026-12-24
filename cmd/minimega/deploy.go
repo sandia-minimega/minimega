@@ -54,7 +54,10 @@ To customize stdout and stderr, use 'deploy stdout' and 'deploy stderr':
 	deploy stdout /var/log/minimega.out
 	deploy stderr /var/log/minimega.err
 
-By default, stdout and stderr are written to /dev/null.
+By default, stdout and stderr are written to /dev/null. With sudo, root opens
+the two files. If you set one of them, the sudo rule must allow "nohup sh". Use
+a folder that only root can write to. In another folder, a user can make root
+overwrite a file with a symbolic link.
 	`,
 		Patterns: []string{
 			"deploy <launch,> <hosts>",
@@ -234,18 +237,49 @@ func deployCommand(remotePath string, sudo bool) string {
 	deployLock.Unlock()
 
 	minimega := qmp.ShellQuote(remotePath)
+	if sudo && (stdout != "" || stderr != "") {
+		return "sh -c " + qmp.ShellQuote(deploySudoScript(minimega, stdout, stderr, flags))
+	}
+
 	check, start := minimega, "nohup "+minimega
 	if sudo {
 		// the sudo rule of a user can allow only nohup
 		check, start = "sudo "+start, "sudo -b "+start
 	}
 
-	// no space after "2>", so that stderr can be "&1"
-	script := fmt.Sprintf("%v -version > /dev/null && exec > %v 2>%v && { %v %v & }",
+	// no space after ">", so that stdout can be ">file", and stderr "&1"
+	script := fmt.Sprintf("%v -version > /dev/null && exec >%v 2>%v && { %v %v & }",
 		check, deployOutput(stdout), deployOutput(stderr), start, flags)
 
 	// the login shell can have another syntax
 	return "sh -c " + qmp.ShellQuote(script)
+}
+
+// deploySudoScript returns the script of deployCommand that opens the output
+// files as root. The shell of the login user reads the text of the settings, so
+// that "~" is the home folder of that user.
+func deploySudoScript(minimega, stdout, stderr, flags string) string {
+	outFile, outTo := deployRootOutput(stdout, `"$o"`)
+	errFile, errTo := deployRootOutput(stderr, `"$e"`)
+	if strings.HasPrefix(errFile, "&") {
+		// "&1" is not a path
+		errFile, errTo = "", errFile
+	}
+
+	root := `m=$1 o=$2 e=$3; shift 3; "$m" -version > /dev/null && exec >` + outTo + ` 2>` + errTo + ` && { "$m" "$@" & }`
+
+	return fmt.Sprintf(`o=%v e=%v; sudo nohup sh -c %v sh %v "$o" "$e" %v`,
+		outFile, errFile, qmp.ShellQuote(root), minimega, flags)
+}
+
+// deployRootOutput returns the text of the path that the login user reads, and
+// the end of the redirect of root to name. The setting ">file" is to append.
+func deployRootOutput(setting, name string) (path, redirect string) {
+	if strings.HasPrefix(setting, ">") {
+		return deployOutput(strings.TrimLeft(setting, "> \t")), ">" + name
+	}
+
+	return deployOutput(setting), name
 }
 
 // deployOutput returns the text for a redirect to path, which the user gave as

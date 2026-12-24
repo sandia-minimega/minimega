@@ -237,6 +237,12 @@ On each node, `sh` reads the text of `deploy flags`, `deploy stdout`, and
 `deploy stderr`. A variable that only `bash` sets, such as `$HOSTNAME`, can be
 empty there.
 
+With `sudo`, root opens the output files, so a new file belongs to root. On many
+systems, root cannot open a file in `/tmp` that belongs to another user. If you
+set `deploy stdout` or `deploy stderr`, the sudo rule on each node must allow
+`nohup sh`. Use a folder that only root can write to. In another folder, a user
+can make root overwrite a file with a symbolic link.
+
 After a minute or so, the other instances of minimega should have located
 each other and created a communications mesh. You can check the status
 like this:
