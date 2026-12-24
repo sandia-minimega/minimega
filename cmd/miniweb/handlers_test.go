@@ -127,10 +127,29 @@ func TestVmHandlerControlUnreachable(t *testing.T) {
 	}
 }
 
-// fakeMinimega serves the miniclient protocol on <dir>/minimega. Commands
-// containing "screenshot" get an error response with More=true followed by a
-// final response; everything else gets one final response.
-func fakeMinimega(t *testing.T) {
+// fakeMM records the commands that miniweb sends to a fake minimega.
+type fakeMM struct {
+	mu   sync.Mutex
+	cmds []string
+}
+
+// take returns the commands since the last call.
+func (f *fakeMM) take() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	cmds := f.cmds
+	f.cmds = nil
+	return cmds
+}
+
+// fakeMinimega points miniweb at a fake minimega, which answers each command with
+// the responses of answer. After a response with More set, the next one follows.
+// With no last response, minimega closes the connection.
+func fakeMinimega(t testing.TB, answer func(cmd string) []miniclient.Response) *fakeMM {
+	t.Helper()
+
+	f := &fakeMM{}
 	dir := t.TempDir()
 	l, err := net.Listen("unix", filepath.Join(dir, "minimega"))
 	if err != nil {
@@ -152,33 +171,56 @@ func fakeMinimega(t *testing.T) {
 					if dec.Decode(&req) != nil {
 						return
 					}
-					if strings.Contains(req.Command, "die") {
+					f.mu.Lock()
+					f.cmds = append(f.cmds, req.Command)
+					f.mu.Unlock()
+
+					done := false
+					for _, resp := range answer(req.Command) {
+						if enc.Encode(resp) != nil {
+							return
+						}
+						done = !resp.Status && !resp.More
+					}
+					if !done {
 						return
 					}
-					if strings.Contains(req.Command, "screenshot") {
-						enc.Encode(miniclient.Response{Resp: minicli.Responses{{Error: "boom"}}, More: true})
-					}
-					enc.Encode(miniclient.Response{Resp: minicli.Responses{{Response: "ok"}}})
 				}
 			}()
 		}
 	}()
 
-	old, oldmm := *f_base, mm
-	*f_base, mm = dir, nil
-	t.Cleanup(func() {
-		// an open client keeps its server goroutine in Decode
-		if mm != nil {
-			mm.Close()
-		}
-		*f_base, mm = old, oldmm
-	})
+	old := *f_base
+	*f_base = dir
+	t.Cleanup(func() { *f_base = old })
+
+	return f
 }
 
-// An error response with More=true makes screenshotHandler return early; the
-// shared connection must remain usable afterwards.
+// text returns the only response of a command, with the given text.
+func text(s string) []miniclient.Response {
+	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Response: s}}, Rendered: s}}
+}
+
+// failure returns the only response of a command, with the given error.
+func failure(s string) []miniclient.Response {
+	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Error: s}}}}
+}
+
+// table returns the only response of a command, with the given rows.
+func table(header []string, rows ...[]string) []miniclient.Response {
+	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Header: header, Tabular: rows}}}}
+}
+
+// An error response with More=true makes screenshotHandler return early. Without
+// drain, the goroutine of run does not end, and goleak finds it.
 func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
-	fakeMinimega(t)
+	fakeMinimega(t, func(cmd string) []miniclient.Response {
+		if strings.Contains(cmd, "screenshot") {
+			return append([]miniclient.Response{{Resp: minicli.Responses{{Error: "boom"}}, More: true}}, text("ok")...)
+		}
+		return text("ok")
+	})
 
 	oldRunTabular := runTabularFunc
 	t.Cleanup(func() { runTabularFunc = oldRunTabular })
@@ -196,7 +238,7 @@ func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
 	go func() {
 		var out string
 		for r := range run(&Command{Command: "version"}) {
-			out += r.Rendered + r.Resp[0].Response
+			out += r.Resp[0].Response
 		}
 		done <- out
 	}()
@@ -212,7 +254,12 @@ func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
 
 // After minimega drops the connection mid-command, the next run() must redial.
 func TestRunRedialsAfterServerDisconnect(t *testing.T) {
-	fakeMinimega(t)
+	fakeMinimega(t, func(cmd string) []miniclient.Response {
+		if strings.Contains(cmd, "die") {
+			return nil
+		}
+		return text("ok")
+	})
 
 	for range run(&Command{Command: "die"}) {
 	}
