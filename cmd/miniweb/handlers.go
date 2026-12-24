@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -161,10 +162,15 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, t string, d interfac
 		return
 	}
 
-	if err := tmpl.ExecuteTemplate(w, "layout", d); err != nil {
+	// a template can fail after part of its output
+	var page bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&page, "layout", d); err != nil {
 		log.Error("%v", err.Error())
 		http.Error(w, http.StatusText(500), 500)
+		return
 	}
+
+	page.WriteTo(w)
 }
 
 // Templated HTML responses

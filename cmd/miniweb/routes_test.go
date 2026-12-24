@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -128,6 +130,42 @@ func TestRoutesNoMinimega(t *testing.T) {
 		})
 		check(t)
 	})
+}
+
+// A template error after a part of the page gave 200 with that part.
+func TestTemplateError(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "templates", "dir.tmpl"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"_layout.tmpl": `{{define "layout"}}start {{template "content" .}} end{{end}}`,
+		"vms.tmpl":     `{{define "content"}}{{index . 5}}{{end}}`,
+		"hosts.tmpl":   `{{define "content"}}{{`,
+	} {
+		if err := os.WriteFile(filepath.Join(root, "templates", name), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setFlag(t, f_root, root)
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+
+	for _, page := range []string{"/vms", "/hosts"} {
+		w := do("GET", page, "")
+		if got := w.Body.String(); w.Code != http.StatusInternalServerError || got != "Internal Server Error\n" {
+			t.Errorf("GET %v = %v %q, want 500", page, w.Code, got)
+		}
+	}
+	if w := do("GET", "/vlans", ""); w.Code != http.StatusNotFound {
+		t.Errorf("GET a page with no template = %v, want 404", w.Code)
+	}
+
+	w := httptest.NewRecorder()
+	renderTemplate(w, httptest.NewRequest("GET", "/dir", nil), "dir.tmpl", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("a directory as a template = %v, want 404", w.Code)
+	}
 }
 
 func TestMinibuilderSave(t *testing.T) {
