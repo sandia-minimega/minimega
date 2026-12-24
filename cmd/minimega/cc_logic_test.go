@@ -297,6 +297,24 @@ func TestCCClearResponsesDuringWrite(t *testing.T) {
 	<-done
 }
 
+// Bug: these commands reported success, and the client did nothing.
+func TestCCProcessKillInvalid(t *testing.T) {
+	ns := nsTNew(t, "cckill")
+	for cmd, want := range map[string]string{
+		"cc process kill 0":     "invalid PID: `0`",
+		"cc process kill -5":    "invalid PID: `-5`",
+		`cc process killall ""`: "empty process name",
+	} {
+		if got := runCmdErr(t, ns, cmd); got != want {
+			t.Errorf("%v: error = %q, want %q", cmd, got, want)
+		}
+	}
+	runCmdOK(t, ns, "cc process kill -1")
+	if got := ns.ccServer.GetCommands(); len(got) != 1 || got[1].PID != -1 {
+		t.Errorf("commands = %v, want only the kill of all processes", got)
+	}
+}
+
 // Bug: a cc command read the filter and the prefix without a lock.
 func TestCCFilterAndPrefixRace(t *testing.T) {
 	ns := nsTNew(t, "ccrace")

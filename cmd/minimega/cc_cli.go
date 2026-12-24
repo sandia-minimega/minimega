@@ -987,7 +987,7 @@ func cliCCProcessKill(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 
 	// kill single process
 	pid, err := strconv.Atoi(c.StringArgs["pid"])
-	if err != nil {
+	if err != nil || pid == 0 || pid < -1 {
 		return fmt.Errorf("invalid PID: `%v`", c.StringArgs["pid"])
 	}
 
@@ -998,6 +998,10 @@ func cliCCProcessKill(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 }
 
 func cliCCProcessKillAll(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	if c.StringArgs["name"] == "" {
+		return errors.New("empty process name")
+	}
+
 	cmd := &ron.Command{
 		KillAll: c.StringArgs["name"],
 	}
