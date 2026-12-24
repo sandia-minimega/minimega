@@ -5,7 +5,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -543,6 +546,13 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 
 	vmName := c.StringArgs["vm"]
 
+	// the code below reads an empty value as a value that is not there, and clears more
+	for _, k := range slices.Sorted(maps.Keys(c.StringArgs)) {
+		if c.StringArgs[k] == "" {
+			return fmt.Errorf("%v must not be empty", k)
+		}
+	}
+
 	// clear all routers
 	if vmName == "" {
 		ns.routers = make(map[int]*Router)
@@ -610,7 +620,11 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 	} else if c.BoolArgs["upstream"] {
 		return rtr.UpstreamDel()
 	} else if c.BoolArgs["dnsmasq"] {
-		return rtr.DnsmasqDel(strings.Join(c.ListArgs["config"], " "))
+		line := strings.Join(c.ListArgs["config"], " ")
+		if len(c.ListArgs["config"]) > 0 && strings.TrimSpace(line) == "" {
+			return errors.New("empty dnsmasq config line")
+		}
+		return rtr.DnsmasqDel(line)
 	} else if c.BoolArgs["gw"] {
 		return rtr.GatewayDel()
 	} else if c.BoolArgs["ra"] {

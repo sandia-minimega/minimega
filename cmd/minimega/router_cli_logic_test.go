@@ -232,6 +232,23 @@ func TestRouterErrors(t *testing.T) {
 		{"clear router rtr route ospf 0 export x", "no such filter: x"},
 		{"clear router rtr route bgp none", "no such bgp process: none"},
 		{"clear router rtr route bgp none rrclient", "no such bgp process: none"},
+		// Bug: an empty value cleared all entries.
+		{`clear router ""`, "vm must not be empty"},
+		{`clear router rtr interface ""`, "network must not be empty"},
+		{`clear router rtr interface 0 ""`, "IPv4/MASK must not be empty"},
+		{`clear router rtr dhcp ""`, "listen must not be empty"},
+		{`clear router rtr dhcp 10.0.0.1 static ""`, "mac must not be empty"},
+		{`clear router rtr dhcp 10.0.0.1 relay ""`, "server must not be empty"},
+		{`clear router rtr dns ""`, "ip must not be empty"},
+		{`clear router rtr dnsmasq ""`, "empty dnsmasq config line"},
+		{`clear router rtr dnsmasq "" " "`, "empty dnsmasq config line"},
+		{`clear router rtr ra ""`, "subnet must not be empty"},
+		{`clear router rtr route static ""`, "network must not be empty"},
+		{`clear router rtr route static 12.0.0.0/24 ""`, "staticroutename must not be empty"},
+		{`clear router rtr route ospf ""`, "area must not be empty"},
+		{`clear router rtr route ospf 0 ""`, "network must not be empty"},
+		{`clear router rtr route ospf 0 export ""`, "Ipv4/Mask must not be empty"},
+		{`clear router rtr route bgp ""`, "processname must not be empty"},
 	} {
 		if got := runCmdErr(t, ns, tc.cmd); got != tc.want {
 			t.Errorf("%v: got %q, want %q", tc.cmd, got, tc.want)
