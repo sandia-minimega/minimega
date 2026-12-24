@@ -379,11 +379,11 @@ func TestOVSBridgeAdopt(t *testing.T) {
 	if err := first.Destroy(); err != nil {
 		t.Fatal(err)
 	}
-	if ovsBridgeExists(name) {
-		t.Error("the bridge exists after Destroy by the process that made it")
+	if exists, err := ovsBridgeExists(name); exists || err != nil {
+		t.Errorf("the bridge exists after Destroy by the process that made it: %v, %v", exists, err)
 	}
-	if _, err := first.GetExisting(name); err == nil {
-		t.Error("GetExisting made a new bridge")
+	if _, err := first.GetExisting(name); !errors.Is(err, ErrNotExist) {
+		t.Errorf("GetExisting = %v, want the error %q", err, ErrNotExist)
 	}
 }
 

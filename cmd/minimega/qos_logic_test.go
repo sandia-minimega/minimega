@@ -98,6 +98,26 @@ func TestClearQosDisconnected(t *testing.T) {
 	}
 }
 
+// Bug: the QoS commands made a destroyed bridge again.
+func TestQosDestroyedBridge(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, _ := vmTOnBridge(t, o, 1)
+	runCmdOK(t, ns, "bridge destroy lo")
+	// vmTNewOVS destroys the bridge at the end
+	defer bridges.Get("lo")
+	o.fail(t, "br-exists")
+	o.calls(t)
+
+	for _, cmd := range []string{"qos add vm0 0 loss 5", "clear qos vm0 0", "clear qos vm0"} {
+		if got, want := runCmdErr(t, ns, cmd), `bridge "lo" does not exist`; got != want {
+			t.Errorf("%v: got %q, want %q", cmd, got, want)
+		}
+	}
+	if got := o.calls(t); strings.Contains(got, "add-br") {
+		t.Errorf("Open vSwitch commands %q, want no add-br", got)
+	}
+}
+
 func TestParseQos(t *testing.T) {
 	for args, want := range map[string]bridge.QosOption{
 		"rate 1 kbit":  {Type: bridge.Rate, Value: "1kbit"},

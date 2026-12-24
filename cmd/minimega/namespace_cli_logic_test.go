@@ -635,3 +635,28 @@ func TestNamespaceSuggest(t *testing.T) {
 		}
 	}
 }
+
+// A host of the namespace can have no such bridge, for example after "ns add-hosts".
+func TestNamespaceDelBridgeGone(t *testing.T) {
+	ns := nsTNew(t, "delbridge")
+	ns.setHosts(map[string]bool{hostname: true})
+	cmds := []string{"ns del-bridge br", "clear namespace delbridge"}
+
+	// Bug: with Open vSwitch down, the namespace forgot a bridge that exists
+	nsTTool(t, "ovs-vsctl", "echo no database >&2; exit 1")
+	for _, cmd := range cmds {
+		ns.Bridges["br"] = 1
+		if got := runCmdErr(t, ns, cmd); !strings.Contains(got, "no database") || len(ns.Bridges) != 1 {
+			t.Errorf("%q with no database: error %q and bridges %v, want the error of ovs-vsctl and br", cmd, got, ns.Bridges)
+		}
+	}
+
+	nsTTool(t, "ovs-vsctl", "exit 2")
+	for _, cmd := range cmds {
+		ns.Bridges["br"] = 1
+		runCmdOK(t, ns, cmd)
+		if len(ns.Bridges) != 0 {
+			t.Errorf("bridges after %q = %v, want none", cmd, ns.Bridges)
+		}
+	}
+}

@@ -17,6 +17,9 @@ import (
 	"github.com/gopacket/gopacket/pcap"
 )
 
+// ErrNotExist is the error of GetExisting for a bridge that does not exist.
+var ErrNotExist = errors.New("does not exist")
+
 // Bridges manages a collection of `Bridge` structs.
 type Bridges struct {
 	Default string // Default bridge name when one isn't specified
@@ -243,8 +246,12 @@ func (b Bridges) GetExisting(name string) (*Bridge, error) {
 	}
 
 	// a bridge that a failed destroy left is not managed any more
-	if br, ok := b.Lookup(name); (!ok || br.destroyed()) && !ovsBridgeExists(name) {
-		return nil, fmt.Errorf("bridge %q does not exist", name)
+	if br, ok := b.Lookup(name); !ok || br.destroyed() {
+		if exists, err := ovsBridgeExists(name); err != nil {
+			return nil, err
+		} else if !exists {
+			return nil, fmt.Errorf("bridge %q %w", name, ErrNotExist)
+		}
 	}
 
 	return b.Get(name)

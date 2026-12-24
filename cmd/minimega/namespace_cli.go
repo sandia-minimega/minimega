@@ -580,7 +580,16 @@ func cliNamespaceDelBridge(ns *Namespace, c *minicli.Command, resp *minicli.Resp
 		cmds = append(cmds, cmd)
 	}
 
-	if err := consume(runCommands(cmds...)); err != nil {
+	// a host that has no such bridge has nothing to destroy
+	var err error
+	for resps := range runCommands(cmds...) {
+		for _, resp := range resps {
+			if err == nil && resp.Error != "" && !strings.HasPrefix(resp.Error, "bridge not found: ") {
+				err = errors.New(resp.Error)
+			}
+		}
+	}
+	if err != nil {
 		return err
 	}
 

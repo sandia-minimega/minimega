@@ -726,7 +726,7 @@ func (vm *BaseVM) UpdateQos(tap uint, op bridge.QosOption) error {
 		return fmt.Errorf("tap %s not found", nc.Tap)
 	}
 
-	br, err := getBridge(nc.Bridge)
+	br, err := getExistingBridge(nc.Bridge)
 	if err != nil {
 		return err
 	}
@@ -746,7 +746,7 @@ func (vm *BaseVM) ClearAllQos() error {
 			continue
 		}
 
-		b, err := getBridge(nc.Bridge)
+		b, err := getExistingBridge(nc.Bridge)
 		if err != nil {
 			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
 			errs = append(errs, err)
@@ -779,7 +779,7 @@ func (vm *BaseVM) ClearQos(tap uint) error {
 		return fmt.Errorf("tap %s not found", nc.Tap)
 	}
 
-	b, err := getBridge(nc.Bridge)
+	b, err := getExistingBridge(nc.Bridge)
 	if err != nil {
 		return err
 	}

@@ -192,6 +192,20 @@ func getExistingBridge(b string) (*bridge.Bridge, error) {
 	return br, nil
 }
 
+// findBridge is getExistingBridge with the error of "bridge destroy" for a bridge
+// that does not exist. phenix reads this error.
+func findBridge(b string) (*bridge.Bridge, error) {
+	br, err := getExistingBridge(b)
+	if errors.Is(err, bridge.ErrNotExist) {
+		if b == "" {
+			b = DefaultBridge
+		}
+		return nil, fmt.Errorf("bridge not found: %v", b)
+	}
+
+	return br, err
+}
+
 // bridgeInfo returns formatted information about all the bridges.
 func bridgeInfo() string {
 	info := bridges.Info()

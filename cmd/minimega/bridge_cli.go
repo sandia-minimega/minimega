@@ -148,6 +148,10 @@ example, to create a vxlan tunnel to another bridge with IP 10.0.0.1:
 
 	bridge tunnel vxlan mega_bridge 10.0.0.1
 
+'bridge trunk', 'bridge tunnel', and 'bridge config' create a bridge that does
+not exist. 'bridge notrunk', 'bridge notunnel', and 'bridge destroy' return an
+error.
+
 To list the Open vSwitch mirrors on the bridges of this host, use 'bridge
 mirrors'. The list includes mirrors that minimega did not make, with the kind
 external. Open vSwitch applies at most 32 mirrors on a bridge. Tap mirrors and
@@ -286,7 +290,7 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 }
 
 func cliTapMirror(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	br, err := getBridge(c.StringArgs["bridge"])
+	br, err := findBridge(c.StringArgs["bridge"])
 	if err != nil {
 		return err
 	}
@@ -340,7 +344,7 @@ func cliTapMirrorVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return fmt.Errorf("interfaces on different bridges: %v and %v", n1.Bridge, n2.Bridge)
 	}
 
-	br, err := getBridge(n1.Bridge)
+	br, err := findBridge(n1.Bridge)
 	if err != nil {
 		return err
 	}
@@ -406,9 +410,17 @@ func cliBridge(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 
 	// Get the specified bridge. If we're listing the bridges, we'll get the
 	// default bridge which should be fine.
-	br, err := getBridge(c.StringArgs["bridge"])
+	get := getBridge
+	if c.BoolArgs["destroy"] || c.BoolArgs["notrunk"] || c.BoolArgs["notunnel"] {
+		get = findBridge
+	}
+
+	br, err := get(c.StringArgs["bridge"])
 	if err != nil {
-		return err
+		// DestroyBridge also finishes an earlier destroy that failed
+		if _, ok := bridges.Lookup(c.StringArgs["bridge"]); !ok || !c.BoolArgs["destroy"] {
+			return err
+		}
 	}
 
 	if c.BoolArgs["trunk"] {

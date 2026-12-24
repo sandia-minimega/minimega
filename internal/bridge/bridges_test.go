@@ -211,7 +211,13 @@ func TestGetExisting(t *testing.T) {
 			t.Errorf("Get(%q) = %p, %v, want %p", name, got, err, b)
 		}
 	}
-	if got, err := bs.GetExisting("other"); err == nil {
-		t.Errorf("GetExisting(other) = %v, want an error", got)
+	if got, err := bs.GetExisting("other"); !errors.Is(err, ErrNotExist) {
+		t.Errorf("GetExisting(other) = %v, %v, want the error %q", got, err, ErrNotExist)
+	}
+
+	// Bug: with Open vSwitch down, each bridge did not exist
+	scriptOVS(t, "echo no database >&2; exit 1")
+	if got, err := bs.GetExisting("other"); err == nil || errors.Is(err, ErrNotExist) || !strings.Contains(err.Error(), "no database") {
+		t.Errorf("GetExisting(other) with no database = %v, %v, want the error of ovs-vsctl", got, err)
 	}
 }

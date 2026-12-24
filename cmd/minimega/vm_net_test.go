@@ -32,8 +32,9 @@ func vmTNewOVS(t *testing.T) *vmTOVS {
 	o := &vmTOVS{log: filepath.Join(dir, "log"), bad: filepath.Join(dir, "bad")}
 	nsTTool(t, "ovs-ofctl", "exit 0")
 	nsTTool(t, "tc", "exit 0")
+	// br-exists exits with 2 for a bridge that does not exist
 	nsTTool(t, "ovs-vsctl", `echo "$*" >> `+o.log+`
-if [ -s `+o.bad+` ] && echo "$*" | grep -qf `+o.bad+`; then echo refused; exit 1; fi`)
+if [ -s `+o.bad+` ] && echo "$*" | grep -qf `+o.bad+`; then echo refused; [ "$1" = br-exists ] && exit 2; exit 1; fi`)
 
 	br, err := bridges.Get("lo")
 	if err != nil {

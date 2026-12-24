@@ -54,8 +54,18 @@ func ovsAddBridge(name string) (bool, error) {
 }
 
 // ovsBridgeExists reports whether an openvswitch bridge with this name exists.
-func ovsBridgeExists(name string) bool {
-	return exec.Command("ovs-vsctl", "br-exists", name).Run() == nil
+func ovsBridgeExists(name string) (bool, error) {
+	out, err := exec.Command("ovs-vsctl", "br-exists", name).CombinedOutput()
+
+	// the exit code is 2 for no such bridge, and 1 for each other error
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("find bridge %v failed: %w: %s", name, err, bytes.TrimSpace(out))
+	}
+
+	return true, nil
 }
 
 // ovsDelBridge deletes a openvswitch bridge. --if-exists lets a retry succeed
