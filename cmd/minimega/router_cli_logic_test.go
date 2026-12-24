@@ -205,6 +205,11 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr fw accept in 0 10.0.0.1:-1 10.0.0.2 tcp", "validating fw source port -1: must be from 0 to 65535"},
 		{"router rtr fw chain web action accept 10.0.0.1:-1 tcp", "validating fw destination port -1: must be from 0 to 65535"},
 		{"router rtr fw chain web action accept 10.0.0.1:65536 10.0.0.2 tcp", "validating fw source port 65536: must be from 0 to 65535"},
+		// Bug: a port with no address succeeded, and the guest dropped the rule.
+		{"router rtr fw accept in 0 :80 tcp", "fw destination :80 has no address: use 0.0.0.0/0:80 for each address"},
+		{"router rtr fw accept in 0 :80 10.0.0.2 tcp", "fw source :80 has no address: use 0.0.0.0/0:80 for each address"},
+		{"router rtr fw chain web action drop :80 tcp", "fw destination :80 has no address: use 0.0.0.0/0:80 for each address"},
+		{"router rtr fw chain web action drop :80 10.0.0.2 tcp", "fw source :80 has no address: use 0.0.0.0/0:80 for each address"},
 		{"router rtr fw chain web apply in x", "converting fw chain interface index: " + notNumber},
 		{"router rtr fw chain web apply in 3", "no such network index: 3"},
 		{"router rtr fw chain none apply in 0", "unknown chain none"},
@@ -279,6 +284,7 @@ func TestRouterChoices(t *testing.T) {
 		{"fw default drop", "fw default drop"},
 		{"fw default accept", "fw default accept"},
 		{"fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp", "fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp"},
+		{"fw drop out 1 0.0.0.0/0:80 tcp", "fw drop out 1 0.0.0.0/0:80 tcp"},
 		{"route ospf 0 lo", "bird ospf 0 lo"},
 	} {
 		runCmdOK(t, ns, "router rtr "+tc.args)

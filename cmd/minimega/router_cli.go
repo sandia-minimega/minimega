@@ -148,7 +148,8 @@ router takes a number of subcommands:
 
   Note that we use 'out' here since we're applying the rule to the interface
   that's on the same network as the destination. The source and destination does
-  not have to include a port.
+  not have to include a port. For each address, use 0.0.0.0/0, for example
+  0.0.0.0/0:80.
 
   New iptables chains can also be created, providing a method for grouping rules
   together instead of adding rules at the global level. Chains are then applied
@@ -272,8 +273,9 @@ func checkUnquoted(args map[string]string) error {
 	return nil
 }
 
-// checkFwAddr returns an error for a firewall address with a port that is not a
-// number from 0 to 65535. side is "source" or "destination".
+// checkFwAddr returns an error for a firewall address with no address before the
+// port, or with a port that is not a number from 0 to 65535. side is "source" or
+// "destination".
 func checkFwAddr(side, addr string) error {
 	fields := strings.Split(addr, ":")
 
@@ -281,6 +283,9 @@ func checkFwAddr(side, addr string) error {
 	case 1: // no port
 		return nil
 	case 2:
+		if fields[0] == "" {
+			return fmt.Errorf("fw %s %s has no address: use 0.0.0.0/0%s for each address", side, addr, addr)
+		}
 		port, err := strconv.Atoi(fields[1])
 		if err != nil {
 			return fmt.Errorf("validating fw %s port %s: %v", side, fields[1], err)
