@@ -13,8 +13,11 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
+	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -203,4 +206,68 @@ func TestMeshTimeoutParallel(t *testing.T) {
 			}
 		},
 	)
+}
+
+// Bug: the loops for the messages ran before iom and plumber existed, so a
+// message that came early ended the daemon.
+func TestMeshageServeEarlyMessages(t *testing.T) {
+	setTestHostname()
+
+	oldNode, oldIOM, oldPlumber, oldBase := meshageNode, iom, plumber, *f_iomBase
+	oldCommand, oldLaunch := meshageCommandChan, meshageVMLaunchChan
+	messages := make(chan *meshage.Message, 1024)
+	t.Cleanup(func() {
+		close(messages)
+		close(meshageCommandChan)
+		close(meshageVMLaunchChan)
+		close(plumber.Messages)
+
+		meshageNode, iom, plumber, *f_iomBase = oldNode, oldIOM, oldPlumber, oldBase
+		meshageCommandChan, meshageVMLaunchChan = oldCommand, oldLaunch
+	})
+
+	iom, plumber = nil, nil
+	*f_iomBase = filepath.Join(t.TempDir(), "files")
+	meshageCommandChan, meshageVMLaunchChan = make(chan *meshage.Message, 8), make(chan *meshage.Message, 8)
+
+	net := meshtest.New()
+	node, kn1 := &meshTNode{Node: net.Join(hostname, messages)}, net.Join("kn1", nil)
+	for _, body := range []interface{}{
+		miniplumber.Message{TID: 1, From: "kn1", Type: miniplumber.MESSAGE_QUERY, Pipe: "p"},
+		iomeshage.Message{TID: 2, From: "kn1", Type: iomeshage.TYPE_INFO, Filename: "f"},
+		meshageCommand{TID: 3, Command: minicli.Command{Original: "version", Source: SourceMeshage}},
+		meshageVMLaunch{TID: 4, From: "kn1", QueuedVMs: &QueuedVMs{}, Namespace: "bad name!"},
+	} {
+		if _, err := kn1.Set([]string{hostname}, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var snoop func(*meshage.Message)
+	if err := meshageServe(node, &snoop, messages); err != nil {
+		t.Fatal(err)
+	}
+	if snoop == nil {
+		t.Error("the node has no function that snoops")
+	}
+
+	// the four answers also order the reads of the globals before their restore
+	got := map[string]int64{}
+	for range 4 {
+		polltest.Within(t, "an answer to an early message", func() {
+			switch m := (<-kn1.Receive()).Body.(type) {
+			case miniplumber.Message:
+				got["pipe"] = m.TID
+			case iomeshage.Message:
+				got["file"] = m.TID
+			case meshageResponse:
+				got["command"] = int64(m.TID)
+			case meshageVMResponse:
+				got["launch"] = int64(m.TID)
+			}
+		})
+	}
+	if diff := cmp.Diff(map[string]int64{"pipe": 1, "file": 2, "command": 3, "launch": 4}, got); diff != "" {
+		t.Errorf("TIDs of the answers (-want +got):\n%s", diff)
+	}
 }

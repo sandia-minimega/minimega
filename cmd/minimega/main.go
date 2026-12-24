@@ -313,8 +313,8 @@ func main() {
 	}
 
 	// start services
-	// NOTE: the plumber needs a reference to the meshage node, and cc
-	// needs a reference to the plumber, so the order here counts
+	// NOTE: cc needs a reference to the plumber, which meshageStart makes, so
+	// the order here counts
 	tapReaperStart()
 
 	if err := meshageStart(hostname, *f_context, *f_degree, *f_msaTimeout, *f_broadcastIP, *f_port); err != nil {
@@ -324,8 +324,6 @@ func main() {
 
 	// wait a bit to let mesh settle
 	time.Sleep(500 * time.Millisecond)
-
-	plumberStart(meshageNode)
 
 	if err := setupMeshageLogging(*f_headnode); err != nil {
 		log.Fatal("unable to setup mesh logging: %v", err)

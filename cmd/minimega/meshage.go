@@ -117,22 +117,28 @@ func meshageStart(host, namespace string, degree, msaTimeout uint, broadcastIP s
 
 	node, messages := meshage.NewNode(host, namespace, degree, bip, port, version.Revision)
 
-	node.Snoop = meshageSnooper
-
 	node.SetMSATimeout(msaTimeout)
 
-	return meshageServe(node, messages)
+	return meshageServe(node, &node.Snoop, messages)
 }
 
-// meshageServe starts what handles the messages of node.
-func meshageServe(node meshNode, messages <-chan *meshage.Message) error {
+// meshageServe starts what handles the messages of node, and sets snoop, the
+// Snoop field of node. A peer can send a message at once, so the loops start
+// last.
+func meshageServe(node meshNode, snoop *func(*meshage.Message), messages <-chan *meshage.Message) error {
 	meshageNode = node
+
+	if err := iomeshageStart(node); err != nil {
+		return err
+	}
+	*snoop = meshageSnooper // it needs iom
+	plumberStart(node)
 
 	go meshageMux(messages)
 	go meshageHandler()
 	go meshageVMLauncher()
 
-	return iomeshageStart(node)
+	return nil
 }
 
 func meshageMux(messages <-chan *meshage.Message) {
