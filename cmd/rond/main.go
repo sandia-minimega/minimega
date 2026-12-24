@@ -71,7 +71,7 @@ func main() {
 	var err error
 	hostname, err = getHostname()
 	if err != nil {
-		log.Fatal("unable to get hostname: %v", hostname)
+		log.Fatal("unable to get hostname: %v", err)
 	}
 
 	rond, err = ron.NewServer(*f_path, "", nil)

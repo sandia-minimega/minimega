@@ -118,6 +118,29 @@ func (p *process) wait(t *testing.T) int {
 	return p.cmd.ProcessState.ExitCode()
 }
 
+func TestMainErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	for _, tc := range []struct {
+		name, mode string
+		args       []string
+		want       string
+	}{
+		// the text had the empty name and not the error
+		{"host name", "nohost", []string{"-path", dir}, "unable to get hostname: no host name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startRond(t, tc.mode, "", tc.args...)
+			if got := p.wait(t); got != 1 {
+				t.Errorf("exit status %v, want 1", got)
+			}
+			if got := p.stderr.String(); !strings.Contains(got, tc.want) {
+				t.Errorf("stderr = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestMainDaemon runs the server and its clients.
 func TestMainDaemon(t *testing.T) {
 	host, err := os.Hostname()
