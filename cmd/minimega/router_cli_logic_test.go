@@ -296,6 +296,7 @@ func TestRouterChoices(t *testing.T) {
 		{"fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp", "fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp"},
 		{"fw drop out 1 0.0.0.0/0:80 tcp", "fw drop out 1 0.0.0.0/0:80 tcp"},
 		{"route ospf 0 lo", "bird ospf 0 lo"},
+		{`route ospf 0 lo stub ""`, `bird ospf 0 lo "stub" ""`},
 	} {
 		runCmdOK(t, ns, "router rtr "+tc.args)
 		if got := rtrTLines(t, ns.FindRouter(vm)); !slices.Contains(got, tc.want) {
@@ -454,6 +455,7 @@ var rtrTDnsmasqValues = []struct{ args, conf, want string }{
 	{"dhcp 10.0.0.1 static 06-00:11:22:*:*:* 10.0.0.5,web,1h", "dhcp-host=set:10.0.0.1,06-00:11:22:*:*:*,10.0.0.5,web,1h", ""},
 	{"dhcp 10.0.0.1 static id:01:02,tag:red 10.0.0.5/24", "dhcp-host=set:10.0.0.1,id:01:02,tag:red,10.0.0.5/24", ""},
 	{"dhcp 10.0.0.1 static id:web ignore", "dhcp-host=set:10.0.0.1,id:web,ignore", ""},
+	{"dhcp 10.0.0.1 static .web 10.0.0.5,", "dhcp-host=set:10.0.0.1,.web,10.0.0.5,", ""},
 	{"dhcp 2001:db8::1 static web [2001:db8::5]", "dhcp-host=set:2001:db8::1,web,[2001:db8::5]", ""},
 	{"dhcp 10.0.0.1 static x:y 10.0.0.5", "dhcp-host=set:10.0.0.1,x:y,10.0.0.5", "invalid MAC address: x:y"},
 	{"dhcp 10.0.0.1 static 00:11:22:33:44:5g 10.0.0.5", "dhcp-host=set:10.0.0.1,00:11:22:33:44:5g,10.0.0.5", "invalid MAC address: 00:11:22:33:44:5g"},
@@ -472,6 +474,7 @@ var rtrTDnsmasqValues = []struct{ args, conf, want string }{
 	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 10/8", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,10/8", "invalid static DHCP address: 10/8"},
 	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::/129]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::/129]", "invalid static DHCP address: [2001:db8::/129]"},
 	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::/99999999999]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::/99999999999]", "invalid static DHCP address: [2001:db8::/99999999999]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/+64]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/+64]", "invalid static DHCP address: [2001:db8::5/+64]"},
 	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/127]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/127]", "invalid static DHCP address: [2001:db8::5/127]"},
 	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/63]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/63]", "invalid static DHCP address: [2001:db8::5/63]"},
 	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/32]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/32]", "invalid static DHCP address: [2001:db8::5/32]"},

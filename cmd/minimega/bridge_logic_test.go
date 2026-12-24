@@ -119,9 +119,10 @@ func TestRecoverTapPortVLAN(t *testing.T) {
 		black      []int
 		file       string // empty: no change
 	}{
-		{"VLAN with no alias", "lo nett0 ns//gone ns\n", map[string]int{"lo nett0": 150}, []int{150}, "lo nett0 150 ns\n"},
-		{"VLAN with a new alias", "lo nett1 ns//gone ns\n", map[string]int{"lo nett1": 102}, []int{}, "lo nett1 other//lan ns\n"},
-		{"no tag", "lo nett2 ns//gone ns\n", map[string]int{"lo nett2": 0}, []int{0}, "lo nett2 0 ns\n"},
+		{"VLAN with no alias, no namespace", "lo nett0 gone\n", map[string]int{"lo nett0": 150}, []int{150}, "lo nett0 150 \n"},
+		{"VLAN with a new alias, bad namespace", "lo nett1 ns//gone a\x01b\n", map[string]int{"lo nett1": 102}, []int{}, "lo nett1 other//lan a\x01b\n"},
+		{"no tag, then an alias that exists", "lo nett2 ns//gone ns\nlo nett1 other//lan ns\n", map[string]int{"lo nett1": 102, "lo nett2": 0}, []int{0},
+			"lo nett2 0 ns\nlo nett1 other//lan ns\n"},
 		{"alias that exists", "lo nett0 other//lan ns\n", map[string]int{"lo nett0": 102}, []int{}, ""},
 		{"port is gone", "lo nett0 ns//gone ns\nlo nett3 ns//gone ns\n", map[string]int{"lo nett0": 150}, []int{150}, ""},
 	} {
@@ -143,8 +144,11 @@ func TestRecoverTapPortVLAN(t *testing.T) {
 			}
 			var names []string
 			for tap := range tc.want {
-				names = append(names, strings.TrimPrefix(tap, "lo "))
+				if strings.HasSuffix(tc.rows, " ns\n") {
+					names = append(names, strings.TrimPrefix(tap, "lo "))
+				}
 			}
+			slices.Sort(names)
 			if ns := GetOrCreateNamespace("ns"); !slices.Equal(ns.listNames(ns.Taps), names) {
 				t.Errorf("taps of the namespace %v, want %v", ns.listNames(ns.Taps), names)
 			}
@@ -155,11 +159,15 @@ func TestRecoverTapPortVLAN(t *testing.T) {
 			if tc.file != "" {
 				want = header + tc.file
 			}
-			if got := netTFile(t, "taps"); got != want {
-				t.Errorf("taps file %q, want %q", got, want)
+			if diff := cmp.Diff(netTLines(want), netTLines(netTFile(t, "taps"))); diff != "" {
+				t.Errorf("taps file (-want +got):\n%s", diff)
 			}
-			if n := logged(`unable to get VLAN ID for alias ns//gone on host tap nett3: unallocated: no port "nett3" in Open vSwitch`); (n == 1) != (tc.name == "port is gone") {
-				t.Errorf("%d messages about a port that is gone", n)
+			noPort := logged(`unable to get VLAN ID for alias ns//gone on host tap nett3: unallocated: no port "nett3" in Open vSwitch`)
+			if (noPort == 1) != (tc.name == "port is gone") {
+				t.Errorf("%d messages about a port that is gone", noPort)
+			}
+			if n, want := logged("has no VLAN, using VLAN "), strings.Count(tc.rows, "gone")-noPort; n != want {
+				t.Errorf("%d warnings about the VLAN of a port, want %d", n, want)
 			}
 		})
 	}

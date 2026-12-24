@@ -153,6 +153,12 @@ func net2TCopyBusy(t *testing.T, answer <-chan struct{}) (ns *Namespace, vm *Kvm
 			return ret([]interface{}{map[string]interface{}{"device": "drive0"}})
 		case name == "query-migrate":
 			return ret(map[string]interface{}{"status": "completed"})
+		case name == "migrate":
+			// a second save must not start its copy before the migration
+			if vm.saveLock.TryLock() {
+				vm.saveLock.Unlock()
+				t.Error("the migration starts, but no save has the lock")
+			}
 		case name == "human-monitor-command":
 			return ret("")
 		case name == "screendump":
@@ -337,6 +343,7 @@ func TestSaveWhenBusy(t *testing.T) {
 func TestSaveQEMUEnds(t *testing.T) {
 	for name, change := range map[string]func(vm *KvmVM){
 		"end":      func(vm *KvmVM) { vm.State = VM_QUIT },
+		"error":    func(vm *KvmVM) { vm.State = VM_ERROR },
 		"relaunch": func(vm *KvmVM) { vm.kill = make(chan bool) },
 	} {
 		t.Run(name, func(t *testing.T) {

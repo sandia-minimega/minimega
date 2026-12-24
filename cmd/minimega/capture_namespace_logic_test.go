@@ -616,27 +616,32 @@ func TestNSCaptureStartSilentHost(t *testing.T) {
 	check("after a late batch", []string{"h1"}, "h2|failed|no response", "h3|failed|no response", "h4|failed|no response")
 
 	nsCaptureDelHosts(ns.Name, []string{"h4"})
-	resps = minicli.Responses{{Host: "h2"}}
-	want := "namespace capture 1: start on new hosts: h3: no response"
+	resps = minicli.Responses{{Host: "h3"}}
+	want := "namespace capture 1: start on new hosts: h2: no response"
 	if err := nsCaptureAddHosts(ns, []string{"h1", "h2", "h3"}); err == nil || err.Error() != want {
 		t.Errorf("add: %v, want %v", err, want)
 	}
-	check("after ns del-hosts and ns add-hosts", []string{"h1", "h2"}, "h3|failed|no response")
+	check("after ns del-hosts and ns add-hosts", []string{"h1", "h3"}, "h2|failed|no response")
 	if got := cmds(); len(got) != 2 || !strings.Contains(got[1], `mesh send "h2","h3" `) || !strings.HasSuffix(got[1], " gen=1") {
 		t.Errorf("commands %q, want a second start on h2 and h3 only", got)
 	}
+	live := headBatch(hc, 1, 1, time.Now(), time.Now())
+	live.Host = "h3"
+	hc.inbox <- live
+	polltest.Until(t, "the stream of h3", func() bool { return len(net2TRows(t, ns)) == 3 })
+	check("after a batch of h3", []string{"h1", "h3"}, "h2|failed|no response", "h3|running|")
 
 	hc.waitSends()
 	stops()
 	endTestHead(hc, "h1")
-	hc.inbox <- &nscapture.Batch{Namespace: hc.ns, Head: hostname, ID: hc.id, Token: hc.token, Gen: 1, Host: "h2", Final: true}
+	hc.inbox <- &nscapture.Batch{Namespace: hc.ns, Head: hostname, ID: hc.id, Token: hc.token, Gen: 1, Host: "h3", Final: true}
 	start := time.Now()
 	rows := capTDeleteAll(t, ns)
 	if d := time.Since(start); d > nsCaptureStopWait/2 {
 		t.Errorf("the delete took %v, want no wait for the silent host", d)
 	}
-	if len(rows) != 2 || rows[0][3] != nscapture.StateStopped || rows[1][1] != "h3" || rows[1][19] != "no response" {
-		t.Errorf("final rows %q, want a stopped capture and the silent host", rows)
+	if len(rows) != 3 || rows[0][3] != nscapture.StateStopped || rows[1][1] != "h2" || rows[1][19] != "no response" || rows[2][3] != nscapture.StateStopped {
+		t.Errorf("final rows %q, want a stopped capture, the silent host, and a stopped stream", rows)
 	}
 	if diff := cmp.Diff(map[string]uint64{"h1": 0, "h2": 1, "h3": 1}, stops()); diff != "" {
 		t.Errorf("stops of the delete (-want +got):\n%v", diff)
