@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -53,12 +54,17 @@ func sendFiles(ID int, files []string, s *session) error {
 func sendFile(ID int, filename string, s *session) error {
 	log.Debug("sendFile: %v for command %v", filename, ID)
 
+	// before the open, which can already start an action of a device
+	if fi, err := os.Stat(filename); err == nil && isEndless(fi) {
+		return fmt.Errorf("file %v: %w", filename, errEndless)
+	}
+
 	// SendFile reports a file that it cannot read to the server and then
 	// returns nil. Keep that error for the response of the command.
 	var failed error
 
 	// TODO: Change PART_SIZE based on memory size?
-	err := ron.SendFile("/", filename, ID, ron.PART_SIZE, func(m *ron.Message) error {
+	err := ron.SendFileFrom(openFile, "/", filename, ID, ron.PART_SIZE, func(m *ron.Message) error {
 		if m.Error != "" {
 			failed = fmt.Errorf("file %v: %v", filename, m.Error)
 		}
@@ -66,6 +72,43 @@ func sendFile(ID int, filename string, s *session) error {
 	})
 
 	return errors.Join(err, failed)
+}
+
+var errEndless = errors.New("cannot send a named pipe or a character device")
+
+// isEndless reports whether nothing can stop a read of the file. A named pipe
+// waits for a writer, and a device such as /dev/zero has no end.
+func isEndless(fi os.FileInfo) bool {
+	return fi.Mode()&(os.ModeNamedPipe|os.ModeCharDevice) != 0
+}
+
+// leaseLimit is how long openFile waits for a program that has a lease on the file.
+// By default, Linux ends the lease after 45 s.
+const leaseLimit = time.Minute
+
+// openFile opens a file to send. It looks at the open file, because a user of the
+// guest can replace the file after the first look. With O_NONBLOCK, the open of a
+// named pipe does not wait for a writer.
+func openFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	for start := time.Now(); errors.Is(err, syscall.EAGAIN) && time.Since(start) < leaseLimit; {
+		time.Sleep(100 * time.Millisecond)
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	fi, err := f.Stat()
+	if err == nil && isEndless(fi) {
+		err = errEndless
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+
+	return f, nil
 }
 
 // How long to wait for the next chunk of a file before we give up.
