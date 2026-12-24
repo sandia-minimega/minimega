@@ -237,19 +237,10 @@ func cliPipeClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 	pipe = fqnsPipe(ns, pipe)
 
 	if c.BoolArgs["mode"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Mode(pipe, miniplumber.MODE_ALL)
 	} else if c.BoolArgs["log"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Log(pipe, false)
 	} else if c.BoolArgs["via"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Via(pipe, []string{})
 	} else {
 		if ok {
