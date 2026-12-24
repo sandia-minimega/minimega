@@ -221,7 +221,7 @@ func TestMainCLI(t *testing.T) {
 // One daemon with the clients that connect to it, and its end by a signal.
 func TestMainDaemon(t *testing.T) {
 	base := sysTBase(t)
-	d := sysTProcess(t, sysTDaemon(t, base, "-nostdin", "-headnode", "gone")...)
+	d := sysTProcess(t, sysTDaemon(t, base, "-nostdin", "-headnode", "gone", "-level", "info")...)
 	d.start(t, d.cmd.Start).up(t, base)
 
 	host, err := os.Hostname()
@@ -269,16 +269,17 @@ func TestMainDaemon(t *testing.T) {
 		t.Errorf("second daemon: exit status %d, stderr %q, want 1 and %q", p.wait(t), p.stderr.String(), want)
 	}
 
+	polltest.Until(t, "the warning about the log node", func() bool {
+		return strings.Contains(d.stderr.String(), "log destination node not found: gone")
+	})
 	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	if got := d.wait(t); got != 0 {
 		t.Errorf("exit status %d after SIGTERM, want 0", got)
 	}
-	for _, want := range []string{"log destination node not found: gone", "caught Ctrl-C, shutting down"} {
-		if !strings.Contains(d.stderr.String(), want) {
-			t.Errorf("stderr has no %q:\n%s", want, d.stderr.String())
-		}
+	if want := "caught Ctrl-C, shutting down"; !strings.Contains(d.stderr.String(), want) {
+		t.Errorf("stderr has no %q:\n%s", want, d.stderr.String())
 	}
 	for _, name := range []string{"minimega", "minimega.pid", "taps", "bridges"} {
 		if _, err := os.Stat(filepath.Join(base, name)); !os.IsNotExist(err) {
