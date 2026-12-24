@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -146,13 +148,17 @@ func (bp BackgroundProcess) ToTabular() []string {
 	if bp.Error != nil {
 		errorsString = bp.Error.Error()
 	}
+	end := ""
+	if !bp.Running {
+		end = bp.TimeEnd.Format("Jan 02 15:04:05 MST")
+	}
 	return []string{
 		strconv.FormatInt(int64(bp.ID), 10),
 		strconv.FormatInt(int64(bp.Command.Process.Pid), 10),
 		strconv.FormatBool(bp.Running),
 		errorsString,
 		bp.TimeStart.Format("Jan 02 15:04:05 MST"),
-		bp.TimeEnd.Format("Jan 02 15:04:05 MST"),
+		end,
 		bp.Command.String(),
 	}
 }
@@ -290,8 +296,8 @@ func cliBackgroundStatusAll(respChan chan<- minicli.Responses) {
 	defer backgroundProcessesRWLock.RUnlock()
 
 	var table [][]string
-	for _, entry := range backgroundProcesses {
-		table = append(table, entry.ToTabular())
+	for _, id := range slices.Sorted(maps.Keys(backgroundProcesses)) {
+		table = append(table, backgroundProcesses[id].ToTabular())
 	}
 
 	resp := &minicli.Response{

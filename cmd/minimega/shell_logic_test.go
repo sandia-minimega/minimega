@@ -7,7 +7,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -118,10 +120,11 @@ func TestBackgroundCommands(t *testing.T) {
 			t.Errorf("%s: response %q, error %q, host %q; want %q, %q", tc.cmd, r.Response, r.Error, r.Host, tc.want, tc.err)
 		}
 	}
-	if row := status("1"); row[0] != "1" || row[3] != "exit status 3" || !strings.HasSuffix(row[6], `sh -c echo out; echo problem >&2; exit 3`) {
+	if row := status("1"); row[0] != "1" || row[5] == "" || row[3] != "exit status 3" || !strings.HasSuffix(row[6], `sh -c echo out; echo problem >&2; exit 3`) {
 		t.Errorf("status 1 = %q", row)
 	}
-	if row := status("2"); row[0] != "2" || row[2] != "true" || row[3] != "" {
+	// Bug: a process that runs had an end time of the year 1.
+	if row := status("2"); row[0] != "2" || row[2] != "true" || row[3] != "" || row[5] != "" {
 		t.Errorf("status 2 = %q", row)
 	}
 
@@ -157,6 +160,30 @@ func TestBackgroundCommands(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log has no %q", want)
 		}
+	}
+}
+
+// Bug: the rows of "background-status" had a random order.
+func TestBackgroundStatusOrder(t *testing.T) {
+	ns := sysTBackground(t)
+
+	const n = 12
+	var want []string
+	backgroundProcessesRWLock.Lock()
+	for id := range n {
+		cmd := exec.Command("true")
+		cmd.Process = &os.Process{Pid: 1}
+		backgroundProcesses[id] = &BackgroundProcess{ID: id, Command: cmd}
+		want = append(want, strconv.Itoa(id))
+	}
+	backgroundProcessesRWLock.Unlock()
+
+	var got []string
+	for _, row := range runCmdOK(t, ns, "background-status")[0].Tabular {
+		got = append(got, row[0])
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("IDs (-want +got):\n%s", diff)
 	}
 }
 
