@@ -25,7 +25,9 @@ var dotCLIHandlers = []minicli.Handler{
 	{ // viz
 		HelpShort: "visualize the current experiment as a graph",
 		HelpLong: `
-Output the current experiment topology as a graphviz readable 'dot' file.`,
+Output the current experiment topology as a graphviz readable 'dot' file. A
+disconnected interface has no edge. If a host does not give its VMs, viz writes
+the VMs of the other hosts and returns an error.`,
 		Patterns: []string{
 			"viz <filename>",
 		},
@@ -51,7 +53,8 @@ func cliDot(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 
 	vlans := make(map[int]bool)
 
-	for _, vm := range globalVMs(ns) {
+	vms, errs := globalVMsErrs(ns)
+	for _, vm := range vms {
 		ip, err := vm.Info("ip")
 		ip6, err2 := vm.Info("ip6")
 		if err != nil || err2 != nil {
@@ -66,6 +69,10 @@ func cliDot(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		fmt.Fprintf(writer, "%v [style=filled, color=%v];\n", text, color)
 
 		for _, net := range vm.GetNetworks() {
+			if net.VLAN == DisconnectedVLAN {
+				continue
+			}
+
 			fmt.Fprintf(writer, "%v -- %v\n", text, net.VLAN)
 			vlans[net.VLAN] = true
 		}
@@ -76,5 +83,5 @@ func cliDot(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	}
 
 	fmt.Fprint(writer, "}")
-	return writer.Flush()
+	return makeErrSlice(append(errs, writer.Flush()))
 }

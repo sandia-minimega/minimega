@@ -729,16 +729,40 @@ func meshageVMReply(m *meshage.Message) meshageVMResponse {
 // namespace, if applicable. The keys of the returned map do not match the VM's
 // ID.
 func globalVMs(ns *Namespace) []VM {
+	vms, errs := globalVMsErrs(ns)
+	for _, err := range errs {
+		log.Errorln(err)
+	}
+
+	return vms
+}
+
+// globalVMsErrs is globalVMs, and it also returns an error for each host that
+// did not give its VMs.
+func globalVMsErrs(ns *Namespace) ([]VM, []error) {
+	hosts := ns.hostSlice()
+
 	// run `vm info` across the namespace
-	cmds := namespaceCommands(ns, minicli.MustCompile("vm info"))
+	cmds := namespaceHostCommands(ns, hosts, minicli.MustCompile("vm info"))
 
 	// Collected VMs
 	vms := []VM{}
+	var errs []error
+
+	responded := map[string]bool{}
 
 	for resps := range runCommands(cmds...) {
 		for _, resp := range resps {
+			// a failed mesh send has this node as host
+			if resp.Error != "" && resp.Host == hostname {
+				errs = append(errs, errors.New(strings.TrimSpace(resp.Error)))
+				continue
+			}
+
+			responded[resp.Host] = true
+
 			if resp.Error != "" {
-				log.Errorln(resp.Error)
+				errs = append(errs, fmt.Errorf("no VMs from %v: %v", resp.Host, resp.Error))
 				continue
 			}
 
@@ -747,12 +771,20 @@ func globalVMs(ns *Namespace) []VM {
 					vms = append(vms, vm)
 				}
 			} else {
-				log.Error("unknown data field in `vm info` from %v", resp.Host)
+				errs = append(errs, fmt.Errorf("unknown data field in `vm info` from %v", resp.Host))
 			}
 		}
 	}
 
-	return vms
+	// the mesh skips a host that has no route
+	slices.Sort(hosts)
+	for _, host := range hosts {
+		if !responded[host] {
+			errs = append(errs, fmt.Errorf("no VMs from %v", host))
+		}
+	}
+
+	return vms, errs
 }
 
 // maxLaunchVMs is the largest count of one launch. A list of names has the same
