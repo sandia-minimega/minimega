@@ -1357,7 +1357,7 @@ func checkNextHop(network, nh string) error {
 	v6 := strings.Contains(network, ":")
 
 	if nh == "0" || nh == "null" {
-		// the guest puts a reject route only in the config of the IPv4 bird
+		// an older minirouter puts a reject route only in the config of the IPv4 bird
 		if v6 {
 			return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
 		}

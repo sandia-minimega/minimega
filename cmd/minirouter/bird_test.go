@@ -5,15 +5,149 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
+
+// configLines returns the lines of a config with no indent, no blank lines,
+// and no comments.
+func configLines(t testing.TB, name string) []string {
+	t.Helper()
+
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var res []string
+	for _, l := range strings.Split(string(b), "\n") {
+		l, _, _ = strings.Cut(l, "#")
+		if l = strings.Join(strings.Fields(l), " "); l != "" {
+			res = append(res, l)
+		}
+	}
+
+	return res
+}
+
+// birdHead is the start of each BIRD config.
+const birdHead = `router id %v;
+protocol kernel {
+scan time 60;
+import none;
+export all;
+}
+protocol device {
+scan time 60;
+}`
+
+// Both configs of a router that has each kind of route.
+func TestBirdConfig(t *testing.T) {
+	logs := newGuest(t)
+	commands(t, `bird static 12.0.0.0/24 10.0.0.7 null
+bird static fd00:12::/64 fd00::7 null
+bird static 13.0.0.0/24 null null
+bird static 14.0.0.0/24 10.0.0.8 out
+bird static fd00:14::/64 fd00::8 out
+bird ospf 0 1 "cost" "10"
+bird ospf 0 lo
+bird ospf 0 filter 10.0.0.0/24
+bird ospf 0 filter fd00:10::/64
+bird ospf 0 filter out
+bird bgp b local 10.0.0.1 100
+bird bgp b neighbor 20.0.0.1 100
+bird bgp b rrclient
+bird bgp b filter all
+bird bgp b filter out
+bird bgp c local 10.0.0.1 100
+bird bgp c neighbor 30.0.0.1 300
+bird routerid 1.1.1.1`)
+	birdConfig()
+	wantLog(t, logs, "")
+
+	const ospf = `protocol ospf {
+import all;
+export filter {
+if proto = "static_out" then
+accept;
+};
+area 0 {
+networks {
+%v;
+};
+interface "eth1" {
+cost 10;
+};
+interface "lo" {
+};
+};
+}`
+	for name, want := range map[string]string{
+		BIRD_CONFIG: birdHead + `
+protocol static {
+check link;
+route 12.0.0.0/24 via 10.0.0.7;
+}
+protocol static 'static_null'{
+import all;
+route 13.0.0.0/24 reject;
+}
+protocol static 'static_out'{
+import all;
+route 14.0.0.0/24 via 10.0.0.8;
+}
+` + fmt.Sprintf(ospf, "10.0.0.0/24") + `
+protocol bgp 'b' {
+import all;
+local 10.0.0.1 as 100;
+neighbor 20.0.0.1 as 100;
+rr client;
+export filter {
+if source = RTS_BGP || proto = "static_out" then
+accept;
+else reject;
+};
+}
+protocol bgp 'c' {
+import all;
+local 10.0.0.1 as 100;
+neighbor 30.0.0.1 as 300;
+}`,
+		BIRD6_CONFIG: birdHead + `
+protocol static {
+check link;
+route fd00:12::/64 via fd00::7;
+}
+protocol static 'static_out'{
+import all;
+route fd00:14::/64 via fd00::8;
+}
+` + fmt.Sprintf(ospf, "fd00:10::/64"),
+	} {
+		want = strings.Replace(want, "%v", "1.1.1.1", 1)
+		if d := cmp.Diff(strings.Split(want, "\n"), configLines(t, name)); d != "" {
+			t.Errorf("%v (-want +got):\n%s", filepath.Base(name), d)
+		}
+	}
+
+	// a flush removes all, and the router has its own ID again
+	command(t, "bird flush")
+	birdConfig()
+	for _, name := range []string{BIRD_CONFIG, BIRD6_CONFIG} {
+		if d := cmp.Diff(strings.Split(fmt.Sprintf(birdHead, "9.9.9.9"), "\n"), configLines(t, name)); d != "" {
+			t.Errorf("%v after the flush (-want +got):\n%s", filepath.Base(name), d)
+		}
+	}
+}
 
 // checkBird fails when BIRD refuses a config of the router.
 func checkBird(t rapid.TB) {
@@ -36,6 +170,7 @@ func TestBirdAccepts(t *testing.T) {
 		{"route name with a dash", "bird static 14.0.0.0/24 10.0.0.8 a-b\nbird static fd00:14::/64 fd00::8 a-b"},
 		{"route name that is a number", "bird static 14.0.0.0/24 10.0.0.8 100"},
 		{"longest route name", "bird static 14.0.0.0/24 10.0.0.8 " + strings.Repeat("x", 57)},
+		{"IPv6 reject route", "bird static fd00:14::/64 null out\nbird static fd00:15::/64 null null"},
 		{"BGP process with a dash", "bird bgp a-b local 10.0.0.1 100\nbird bgp a-b neighbor 20.0.0.1 200"},
 		// Bug: bird6 refused its config when an OSPF area had an IPv4 prefix
 		{"IPv4 prefix", "bird ospf 0 0\nbird ospf 0 filter 10.0.0.0/24"},
@@ -80,7 +215,7 @@ func TestBirdCommandErrors(t *testing.T) {
 		command(t, tc.line)
 		wantLog(t, logs, tc.log)
 	}
-	if len(birdData.Static)+len(birdData.NamedStatic)+len(birdData.Static6)+len(birdData.OSPF) != 0 {
+	if len(birdData.Static)+len(birdData.NamedStatic)+len(birdData.Static6)+len(birdData.NamedStatic6)+len(birdData.OSPF) != 0 {
 		t.Errorf("a command that failed changed the routes: %+v", birdData)
 	}
 

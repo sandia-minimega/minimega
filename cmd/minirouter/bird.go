@@ -26,14 +26,15 @@ var (
 var birdName = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,57}$`)
 
 type Bird struct {
-	Static      map[string]string
-	NamedStatic map[string]map[string]string
-	Static6     map[string]string
-	OSPF        map[string]*OSPF
-	BGP         map[string]*BGP
-	RouterID    string
-	ExportOSPF  bool
-	IPv6        bool // the config is for bird6
+	Static       map[string]string
+	NamedStatic  map[string]map[string]string
+	Static6      map[string]string
+	NamedStatic6 map[string]map[string]string
+	OSPF         map[string]*OSPF
+	BGP          map[string]*BGP
+	RouterID     string
+	ExportOSPF   bool
+	IPv6         bool // the config is for bird6
 }
 
 var (
@@ -79,13 +80,14 @@ func init() {
 	})
 	birdID = getRouterID()
 	birdData = &Bird{
-		Static:      make(map[string]string),
-		NamedStatic: make(map[string]map[string]string),
-		Static6:     make(map[string]string),
-		OSPF:        make(map[string]*OSPF),
-		BGP:         make(map[string]*BGP),
-		RouterID:    birdID,
-		ExportOSPF:  false,
+		Static:       make(map[string]string),
+		NamedStatic:  make(map[string]map[string]string),
+		Static6:      make(map[string]string),
+		NamedStatic6: make(map[string]map[string]string),
+		OSPF:         make(map[string]*OSPF),
+		BGP:          make(map[string]*BGP),
+		RouterID:     birdID,
+		ExportOSPF:   false,
 	}
 
 }
@@ -96,12 +98,13 @@ func handleBird(c *minicli.Command, r chan<- minicli.Responses) {
 	log.Debugln("bird: Parsing command")
 	if c.BoolArgs["flush"] {
 		birdData = &Bird{
-			Static:      make(map[string]string),
-			NamedStatic: make(map[string]map[string]string),
-			Static6:     make(map[string]string),
-			OSPF:        make(map[string]*OSPF),
-			BGP:         make(map[string]*BGP),
-			RouterID:    birdID,
+			Static:       make(map[string]string),
+			NamedStatic:  make(map[string]map[string]string),
+			Static6:      make(map[string]string),
+			NamedStatic6: make(map[string]map[string]string),
+			OSPF:         make(map[string]*OSPF),
+			BGP:          make(map[string]*BGP),
+			RouterID:     birdID,
 		}
 	} else if c.BoolArgs["commit"] {
 		birdConfig()
@@ -128,19 +131,17 @@ func handleBird(c *minicli.Command, r chan<- minicli.Responses) {
 			return
 		}
 
-		if isIPv4(nh) || nh == "" {
-			if name == "null" && nh != "" {
-				birdData.Static[network] = nh
-			} else {
-				if birdData.NamedStatic[name] == nil {
-					birdData.NamedStatic[name] = make(map[string]string)
-				}
-				birdData.NamedStatic[name][network] = nh
+		static, named := birdData.Static, birdData.NamedStatic
+		if ipv6 {
+			static, named = birdData.Static6, birdData.NamedStatic6
+		}
+		if name == "null" && nh != "" {
+			static[network] = nh
+		} else {
+			if named[name] == nil {
+				named[name] = make(map[string]string)
 			}
-		} else if isIPv6(nh) {
-			if name == "null" {
-				birdData.Static6[network] = nh
-			}
+			named[name][network] = nh
 		}
 	} else if c.BoolArgs["ospf"] {
 		area := c.StringArgs["area"]
@@ -252,7 +253,14 @@ func birdConfig() {
 
 	// Weird hack: copy birdData and move Static6
 	// into Static so we can use the same template
-	bd2 := &Bird{Static: birdData.Static6, OSPF: birdData.OSPF, RouterID: birdData.RouterID, IPv6: true}
+	bd2 := &Bird{
+		Static:      birdData.Static6,
+		NamedStatic: birdData.NamedStatic6,
+		OSPF:        birdData.OSPF,
+		RouterID:    birdData.RouterID,
+		ExportOSPF:  birdData.ExportOSPF,
+		IPv6:        true,
+	}
 	err = t.Execute(f, bd2)
 	if err != nil {
 		log.Errorln(err)
