@@ -72,9 +72,10 @@ Example:
 		HelpShort: "clear qos constraints on an interface",
 		HelpLong: `
 Remove QoS constraints from a VM's interface. To clear QoS from all interfaces
-for a VM, use the wildcard:
+for a VM, use the wildcard or give no index:
 
 	clear qos foo all
+	clear qos foo
 
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
@@ -88,6 +89,9 @@ See "vm start" for a full description of allowable targets.`,
 func cliClearQos(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	target := c.StringArgs["vm"]
 	index := c.StringArgs["tap"]
+	if index == "" {
+		index = Wildcard
+	}
 
 	tap, err := strconv.ParseUint(index, 10, 32)
 	if err != nil && index != Wildcard {

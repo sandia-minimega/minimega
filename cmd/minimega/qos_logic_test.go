@@ -143,13 +143,18 @@ func TestParseQos(t *testing.T) {
 }
 
 func TestClearAllQos(t *testing.T) {
-	o := vmTNewOVS(t)
-	ns, vm := vmTOnBridge(t, o, 2)
-	runCmdOK(t, ns, "qos add vm0 0 loss 5")
-	runCmdOK(t, ns, "qos add vm0 1 rate 1 mbit")
+	// Bug: with no index, the command failed with "invalid tap index "
+	for _, cmd := range []string{"clear qos vm0 all", "clear qos vm0"} {
+		t.Run(cmd, func(t *testing.T) {
+			o := vmTNewOVS(t)
+			ns, vm := vmTOnBridge(t, o, 2)
+			runCmdOK(t, ns, "qos add vm0 0 loss 5")
+			runCmdOK(t, ns, "qos add vm0 1 rate 1 mbit")
 
-	runCmdOK(t, ns, "clear qos vm0 all")
-	if got, err := vm.Info("qos"); got != "[]" || err != nil {
-		t.Errorf("qos column %q, error %v, want none", got, err)
+			runCmdOK(t, ns, cmd)
+			if got, err := vm.Info("qos"); got != "[]" || err != nil {
+				t.Errorf("qos column %q, error %v, want none", got, err)
+			}
+		})
 	}
 }
