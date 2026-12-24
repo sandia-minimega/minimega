@@ -208,13 +208,6 @@ func TestFBRecordStopKeepsFile(t *testing.T) {
 			old := rec.fb["vm"]
 			rec.mu.RUnlock()
 
-			// only a recording that stops keeps its file
-			if err := rec.RecordKB("vm-3", addr2, path); err != nil {
-				t.Errorf("recording to the file of a recording that runs: %v", err)
-			} else if err := rec.StopKB("vm-3"); err != nil {
-				t.Error(err)
-			}
-
 			stopped := make(chan error, 1)
 			go func() { stopped <- stop(rec) }()
 			drain := sync.OnceFunc(func() {

@@ -74,16 +74,18 @@ func NewRecorder() *Recorder {
 	}
 }
 
-// newRecorder creates filename for a recording of c. It closes c if that
-// fails, or if a recording that stops still writes to filename. LOCK: Assumes
-// r.mu is held.
-func (r *Recorder) newRecorder(c *Conn, filename string) (*recorder, error) {
-	if id, ok := r.stoppingFile(filename); ok {
-		c.Close()
-		return nil, fmt.Errorf("the fb recording of %v still writes to %v", id, filename)
-	}
+// recordingFiles has the file of each recording, with the kind and the id of the
+// recording. Each namespace has a Recorder, and they share it.
+var (
+	recordingFilesLock sync.Mutex
+	recordingFiles     = map[*os.File]string{}
+)
 
-	f, err := os.Create(filename)
+// newRecorder creates filename for a recording of c with the name "<kind>
+// recording of <id>". It closes c if that fails, or if a recording still writes
+// to filename.
+func newRecorder(c *Conn, name, filename string) (*recorder, error) {
+	f, err := createFile(name, filename)
 	if err != nil {
 		c.Close()
 		return nil, err
@@ -96,25 +98,30 @@ func (r *Recorder) newRecorder(c *Conn, filename string) (*recorder, error) {
 	}, nil
 }
 
-// stoppingFile returns the id of the fb recording that stops and still has
-// filename open. LOCK: Assumes r.mu is held.
-func (r *Recorder) stoppingFile(filename string) (string, bool) {
-	info, err := os.Stat(filename)
+// createFile creates filename for the recording name. Only a device, such as
+// /dev/null, can have more than one recording.
+func createFile(name, filename string) (*os.File, error) {
+	recordingFilesLock.Lock()
+	defer recordingFilesLock.Unlock()
+
+	info, statErr := os.Stat(filename)
+	for f, other := range recordingFiles {
+		open, err := f.Stat()
+		if err != nil {
+			// the recording ended, and closed the file
+			delete(recordingFiles, f)
+		} else if statErr == nil && info.Mode()&os.ModeDevice == 0 && os.SameFile(info, open) {
+			return nil, fmt.Errorf("the %v still writes to %v", other, filename)
+		}
+	}
+
+	f, err := os.Create(filename)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
+	recordingFiles[f] = name
 
-	for id, fb := range r.fb {
-		if !fb.stopping {
-			continue
-		}
-		// Stat fails after the reader closes the file
-		if open, err := fb.file.Stat(); err == nil && os.SameFile(info, open) {
-			return id, true
-		}
-	}
-
-	return "", false
+	return f, nil
 }
 
 // close closes the connection and then the file. It closes both, even if
@@ -141,7 +148,7 @@ func (r *Recorder) RecordKB(id, rhost, filename string) error {
 	running := func() bool { return r.kb[id] != nil }
 
 	return r.record("kb", id, rhost, r.kbStarting, running, func(c *Conn) error {
-		rc, err := r.newRecorder(c, filename)
+		rc, err := newRecorder(c, "kb recording of "+id, filename)
 		if err != nil {
 			return err
 		}
@@ -159,7 +166,7 @@ func (r *Recorder) RecordFB(id, rhost, filename string) error {
 	running := func() bool { return r.fb[id] != nil }
 
 	return r.record("fb", id, rhost, r.fbStarting, running, func(c *Conn) error {
-		rc, err := r.newRecorder(c, filename)
+		rc, err := newRecorder(c, "fb recording of "+id, filename)
 		if err != nil {
 			return err
 		}

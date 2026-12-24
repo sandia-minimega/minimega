@@ -33,7 +33,8 @@ minimega supports recording framebuffer and keyboard/mouse data with the
 [`vnc` API](../reference/minimega.md). All recording files are stored
 on the host where the virtual machine is currently running. There are a few
 caveats to recording data using minimega, depending on on what data you are
-recording, described below.
+recording, described below. Each recording needs a file of its own: minimega
+refuses a second recording to the same file.
 
 To view current recordings of any kind, simply issue the `vnc` command with no
 arguments.

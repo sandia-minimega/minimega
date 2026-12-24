@@ -75,6 +75,9 @@ func TestVNCRecordCommands(t *testing.T) {
 	fails("vnc record kb a b.kb", "kb recording for a already running")
 	fails("vnc record fb a b.fb", "fb recording for a already running")
 	fails("vnc record kb zz a.kb", "vm not found: zz")
+	runCmdOK(t, ns, "vnc stop fb a")
+	fails("vnc record fb a a.kb", "the kb recording of a still writes to "+kbRow[2])
+	runCmdOK(t, ns, "vnc record fb a "+fb)
 
 	runCmdOK(t, ns, "vnc stop kb a")
 	check("after the stop of kb", fbRow)

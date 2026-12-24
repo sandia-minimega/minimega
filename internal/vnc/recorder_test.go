@@ -618,6 +618,73 @@ func TestRecordErrors(t *testing.T) {
 	}
 }
 
+// Bug: two recordings could write one file, also from two namespaces, and each
+// one has a Recorder.
+func TestRecordOneFile(t *testing.T) {
+	f := &fakeRFB{width: 4, height: 4, pf: clientFormat}
+	addr := f.listen(t)
+	dir := t.TempDir()
+	path, link := filepath.Join(dir, "recording"), filepath.Join(dir, "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, other := NewRecorder(), NewRecorder()
+	t.Cleanup(rec.Clear)
+	t.Cleanup(other.Clear)
+
+	for _, tt := range []struct {
+		kind   string
+		record func(id, rhost, filename string) error
+		stop   func(id string) error
+	}{
+		{"kb", rec.RecordKB, rec.StopKB},
+		{"fb", rec.RecordFB, rec.StopFB},
+	} {
+		polltest.Until(t, "the server has no connection", func() bool { return f.active.Load() == 0 })
+		if err := tt.record("vm", addr, path); err != nil {
+			t.Fatal(err)
+		}
+
+		want := "the " + tt.kind + " recording of vm still writes to "
+		for name, second := range map[string]func() error{
+			"kb of another VM":        func() error { return rec.RecordKB("vm-2", addr, path) },
+			"fb through a link":       func() error { return rec.RecordFB("vm-2", addr, link) },
+			"kb in another namespace": func() error { return other.RecordKB("vm", addr, path) },
+			"fb in another namespace": func() error { return other.RecordFB("vm", addr, path) },
+		} {
+			if err := second(); err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("%v while a %v recording runs: %v, want the error %q", name, tt.kind, err, want)
+			}
+		}
+		polltest.Until(t, "the refused recordings have no connection", func() bool { return f.active.Load() == 1 })
+
+		if err := tt.stop("vm"); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.RecordKB("vm", addr, path); err != nil {
+			t.Errorf("a recording after the stop: %v", err)
+		} else if err := other.StopKB("vm"); err != nil {
+			t.Error(err)
+		}
+	}
+
+	// a device is not one file
+	for _, id := range []string{"vm", "vm-2"} {
+		if err := rec.RecordFB(id, addr, os.DevNull); err != nil {
+			t.Errorf("recording of %v to %v: %v", id, os.DevNull, err)
+		}
+	}
+
+	recordingFilesLock.Lock()
+	defer recordingFilesLock.Unlock()
+	for file, name := range recordingFiles {
+		if file.Name() == path {
+			t.Errorf("the list still has the file of the %v, which ended", name)
+		}
+	}
+}
+
 // A playback of a kb recording sends the key and pointer events that the
 // client sent, with the 7 mask bits that a plain PointerEvent has.
 func TestRecordPlayRoundTrip(t *testing.T) {
