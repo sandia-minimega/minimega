@@ -258,6 +258,13 @@ If a capture fails while it stops, or does not stop in time, the delete returns
 an error and the capture stays in the list. After the capture ends, delete it
 again to remove it.
 
+If a host of the namespace gives no response to the start, the capture starts
+on the other hosts. The list then has a row for that host, with the state
+failed and the error "no response". The capture does not start on the host
+later. When the host responds again, run "ns add-hosts" with its name.
+Without a "mesh timeout" (the default), a host that stays in the mesh but does
+not answer blocks the start. With one, the start can wait longer than that time.
+
 When "ns del-hosts" removes a host, the capture stops on that host, and the
 list does not show its rows. The file keeps the frames that arrived from it.
 When "ns add-hosts" adds the host again, the capture starts on it again. If
@@ -265,8 +272,9 @@ When "ns add-hosts" adds the host again, the capture starts on it again. If
 
 Frames from hardware behind trunks are not captured. Every mesh node, relays
 included, must run a minimega that supports namespace captures: minimega
-refuses the start otherwise. Each capture uses one Open vSwitch mirror on
-each host and bridge. A bridge has at most 32 mirrors. See "bridge mirrors".`,
+refuses the start otherwise, but it does not check a node that gives no
+response. Each capture uses one Open vSwitch mirror on each host and bridge. A
+bridge has at most 32 mirrors. See "bridge mirrors".`,
 		Patterns: []string{
 			"capture <pcap,> namespace",
 			"capture <pcap,> namespace <filename> [option]...",

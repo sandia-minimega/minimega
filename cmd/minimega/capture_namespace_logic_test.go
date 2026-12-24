@@ -521,7 +521,8 @@ func TestNSCaptureAddHostsPart(t *testing.T) {
 	}
 }
 
-// An error of mesh send has the name of this host, whose member did start.
+// An error of mesh send has the name of this host, whose member did start. The log
+// has the error.
 func TestNSCaptureAddHostsMeshError(t *testing.T) {
 	capTRun(t, func(cmd string) minicli.Responses {
 		if strings.HasPrefix(cmd, "mesh send") {
@@ -529,37 +530,156 @@ func TestNSCaptureAddHostsMeshError(t *testing.T) {
 		}
 		return minicli.Responses{{Host: hostname}}
 	})
+	logged := cliTLog(t)
 	ns := capTNamespace(t, "nscapture-addhosts-mesh-error")
 	hc := newTestHead(t, ns.Name, 1, nil)
 	t.Cleanup(func() { hc.delHosts([]string{hostname}) })
 
-	hostErrs := []string{"h1: no response", hostname + ": mesh failed"}
-	slices.Sort(hostErrs)
-	want := "namespace capture 1: start on new hosts: " + strings.Join(hostErrs, "; ")
+	const want = "namespace capture 1: start on new hosts: h1: no response"
 	if err := nsCaptureAddHosts(ns, []string{hostname, "h1"}); err == nil || err.Error() != want {
 		t.Errorf("add: %v, want %v", err, want)
 	}
 	if got := hc.getHosts(); !slices.Equal(got, []string{hostname}) {
 		t.Errorf("hosts after the add: %v, want this host", got)
 	}
+	if n := logged(`mesh send to "h1": mesh failed`); n != 1 {
+		t.Errorf("%d log lines with the error of mesh send, want 1", n)
+	}
 }
 
-// A start does not report a host that gives no response, and keeps it in the capture.
+// net2TRows returns the member, state, and error of each row of the captures of ns.
+func net2TRows(t *testing.T, ns *Namespace) []string {
+	t.Helper()
+
+	var res []string
+	for _, row := range runCmdOK(t, ns, "capture pcap namespace")[0].Tabular {
+		res = append(res, row[1]+"|"+row[3]+"|"+row[19])
+	}
+	return res
+}
+
+// Bug: a start did not show a host that gives no response, and a time limit of
+// the mesh made the start fail. The stop waited for the final batch of the host.
 func TestNSCaptureStartSilentHost(t *testing.T) {
-	capTRun(t, func(string) minicli.Responses { return minicli.Responses{{Host: "h1"}} })
+	sender := &flakySender{}
+	old := nsHeadSender
+	nsHeadSender = sender
+	t.Cleanup(func() { nsHeadSender = old })
+	stops := func() map[string]uint64 {
+		sender.mu.Lock()
+		defer sender.mu.Unlock()
+		res := map[string]uint64{}
+		for i, body := range sender.bodies {
+			if c := body.(nscapture.Control); c.Op == nscapture.OpStop {
+				res[sender.hosts[i]] = c.Gen
+			}
+		}
+		sender.bodies, sender.hosts = nil, nil
+		return res
+	}
+
+	resps := minicli.Responses{{Host: "h1"}, {Host: "h3", Error: "timed out"}, {Host: "h4", Error: "left the mesh before it answered"}}
+	cmds := capTRun(t, func(string) minicli.Responses { return resps })
+	logged := cliTLog(t)
 	ns := capTNamespace(t, "nscapture-start-silent")
-	ns.setHosts(map[string]bool{"h1": true, "h2": true})
+	ns.setHosts(map[string]bool{"h1": true, "h2": true, "h3": true, "h4": true})
 
 	runCmdOK(t, ns, "capture pcap namespace "+filepath.Join(t.TempDir(), "f"))
 	hc := nsHeads.list(ns.Name)[0]
-	if state, err := capTState(t, hc.rows()); state != nscapture.StateRunning || err != "" {
-		t.Errorf("state %v with error %q after the start, want running", state, err)
+	check := func(when string, hosts []string, want ...string) {
+		t.Helper()
+		if diff := cmp.Diff(append([]string{"|running|"}, want...), net2TRows(t, ns)); diff != "" {
+			t.Errorf("rows %v (-want +got):\n%v", when, diff)
+		}
+		if got := hc.getHosts(); !slices.Equal(got, hosts) {
+			t.Errorf("hosts %v: %v, want %v", when, got, hosts)
+		}
 	}
-	if got := hc.getHosts(); !slices.Equal(got, []string{"h1", "h2"}) {
-		t.Errorf("hosts after the start: %v, want h1 and h2", got)
+	check("after the start", []string{"h1"}, "h2|failed|no response", "h3|failed|no response", "h4|failed|no response")
+	if n := logged("does not run on these hosts, which gave no response: h2, h3, h4"); n != 1 {
+		t.Errorf("%d warnings about the silent hosts, want 1", n)
 	}
 
-	endTestHead(hc, "h1", "h2")
+	// the member of a silent host that starts late stops
+	hc.waitSends()
+	if diff := cmp.Diff(map[string]uint64{"h2": 0, "h3": 0, "h4": 0}, stops()); diff != "" {
+		t.Errorf("stops after the start (-want +got):\n%v", diff)
+	}
+	late := headBatch(hc, 0, 1, time.Now(), time.Now())
+	late.Host = "h2"
+	hc.inbox <- late
+	polltest.Until(t, "the head stops the late member", func() bool {
+		sender.mu.Lock()
+		defer sender.mu.Unlock()
+		return slices.ContainsFunc(sender.bodies, func(b any) bool { return b.(nscapture.Control).Unknown })
+	})
+	check("after a late batch", []string{"h1"}, "h2|failed|no response", "h3|failed|no response", "h4|failed|no response")
+
+	nsCaptureDelHosts(ns.Name, []string{"h4"})
+	resps = minicli.Responses{{Host: "h2"}}
+	want := "namespace capture 1: start on new hosts: h3: no response"
+	if err := nsCaptureAddHosts(ns, []string{"h1", "h2", "h3"}); err == nil || err.Error() != want {
+		t.Errorf("add: %v, want %v", err, want)
+	}
+	check("after ns del-hosts and ns add-hosts", []string{"h1", "h2"}, "h3|failed|no response")
+	if got := cmds(); len(got) != 2 || !strings.Contains(got[1], `mesh send "h2","h3" `) || !strings.HasSuffix(got[1], " gen=1") {
+		t.Errorf("commands %q, want a second start on h2 and h3 only", got)
+	}
+
+	hc.waitSends()
+	stops()
+	endTestHead(hc, "h1")
+	hc.inbox <- &nscapture.Batch{Namespace: hc.ns, Head: hostname, ID: hc.id, Token: hc.token, Gen: 1, Host: "h2", Final: true}
+	start := time.Now()
+	rows := capTDeleteAll(t, ns)
+	if d := time.Since(start); d > nsCaptureStopWait/2 {
+		t.Errorf("the delete took %v, want no wait for the silent host", d)
+	}
+	if len(rows) != 2 || rows[0][3] != nscapture.StateStopped || rows[1][1] != "h3" || rows[1][19] != "no response" {
+		t.Errorf("final rows %q, want a stopped capture and the silent host", rows)
+	}
+	if diff := cmp.Diff(map[string]uint64{"h1": 0, "h2": 1, "h3": 1}, stops()); diff != "" {
+		t.Errorf("stops of the delete (-want +got):\n%v", diff)
+	}
+}
+
+// Bug: when mesh send could not reach one host, the start failed on all hosts, and
+// the version check named this host. A host with no route or no answer is silent.
+func TestNSCaptureStartMesh(t *testing.T) {
+	nsTRegistry(t) // the version check of kn1 makes the active namespace
+	useFakeEdgeBridges(t, nil)
+	net := meshTStart(t)
+	meshTPeer(t, net, "kn1", meshTRemote("kn1"))
+	net.Join("dead", nil)
+	net.Join("hung", nil)
+	net.SetHook(func(_, to string, _ interface{}) (bool, error) {
+		if to == "dead" {
+			return false, errors.New("no ACK from dead")
+		}
+		return true, nil
+	})
+	meshTTimeout(t, 500*time.Millisecond)
+	ns := capTNamespace(t, "nscapture-start-mesh")
+	ns.setHosts(map[string]bool{"kn1": true, "dead": true, "hung": true, "gone": true})
+
+	runCmdOK(t, ns, "capture pcap namespace "+filepath.Join(t.TempDir(), "f"))
+	want := []string{"|running|", "dead|failed|no response", "gone|failed|no response", "hung|failed|no response"}
+	if diff := cmp.Diff(want, net2TRows(t, ns)); diff != "" {
+		t.Errorf("rows (-want +got):\n%v", diff)
+	}
+	hc := nsHeads.list(ns.Name)[0]
+	if got := hc.getHosts(); !slices.Equal(got, []string{"kn1"}) {
+		t.Errorf("hosts %v, want kn1", got)
+	}
+
+	// the member of kn1 runs in this process
+	if m := nsMembers.get(memberKey{ns: ns.Name, head: hostname, id: hc.id, token: hc.token}); m == nil {
+		t.Error("kn1 has no member")
+	} else {
+		m.requestStop("")
+		polltest.Within(t, "the end of the member", m.wait)
+	}
+	endTestHead(hc, "kn1")
 	capTDeleteAll(t, ns)
 }
 
@@ -934,7 +1054,8 @@ func TestNSCaptureSendNoRoute(t *testing.T) {
 	}
 }
 
-// A start needs an answer to "capture pcap namespace" from each mesh node.
+// An error of a mesh node for "capture pcap namespace" refuses the start. A node
+// with no answer does not.
 func TestNSCaptureVersionGate(t *testing.T) {
 	old := nsPeers
 	t.Cleanup(func() { nsPeers = old })
@@ -953,12 +1074,22 @@ func TestNSCaptureVersionGate(t *testing.T) {
 		t.Errorf("the refused start made its file: %v", err)
 	}
 
-	resps = minicli.Responses{{Host: "h1"}, {Host: "h2"}, {Host: "h3"}}
+	resps = minicli.Responses{{Host: "h1"}, {Host: "h2", Error: "timed out"}}
 	if err := nsCaptureVersionGate(); err != nil {
-		t.Errorf("with a good answer from each node: %v", err)
+		t.Errorf("with one good answer: %v", err)
 	}
-	gate := "||mesh send all capture pcap namespace"
-	if diff := cmp.Diff([]string{gate, gate}, cmds()); diff != "" {
+
+	// mesh send gives only its own error, so ask each node
+	resps = minicli.Responses{{Host: hostname, Error: "no ACK from h1"}}
+	if err := nsCaptureVersionGate(); err != nil {
+		t.Errorf("with an error of mesh send: %v", err)
+	}
+	want = "||mesh send %v capture pcap namespace"
+	var cmdsWant []string
+	for _, to := range []string{"all", "all", "all", `"h1"`, `"h2"`, `"h3"`} {
+		cmdsWant = append(cmdsWant, fmt.Sprintf(want, to))
+	}
+	if diff := cmp.Diff(cmdsWant, cmds()); diff != "" {
 		t.Errorf("commands (-want +got):\n%v", diff)
 	}
 }
@@ -1026,7 +1157,7 @@ func TestNSCaptureStartErrors(t *testing.T) {
 	}
 
 	path := filepath.Join(dir, "f")
-	if got, want := runCmd(t, ns, "capture pcap namespace "+path)[0].Error, "h1: mirror limit; h2: timed out"; got != want {
+	if got, want := runCmd(t, ns, "capture pcap namespace "+path)[0].Error, "h1: mirror limit; h2: no response"; got != want {
 		t.Errorf("start on hosts that fail: %q, want %q", got, want)
 	}
 	args := fmt.Sprintf(`capture pcap namespace %v snaplen=1600 head=%v id=N token=N format=pcap filter=`, path, hostname)
