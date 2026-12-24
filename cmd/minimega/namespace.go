@@ -247,13 +247,11 @@ func (n *Namespace) String() string {
 func (n *Namespace) Destroy() error {
 	log.Info("destroying namespace: %v", n.Name)
 
-	for _, stats := range n.scheduleStatus() {
-		// TODO: We could kill the scheduler -- that wouldn't be too hard to do
-		// (add a kill channel and close it here). Easier to make the user
-		// wait, for now.
-		if stats.state != SchedulerCompleted {
-			return errors.New("scheduler still running for namespace")
-		}
+	// TODO: We could kill the scheduler -- that wouldn't be too hard to do
+	// (add a kill channel and close it here). Easier to make the user
+	// wait, for now.
+	if n.schedulerRuns() {
+		return errors.New("scheduler still running for namespace")
 	}
 
 	// unmount
@@ -792,6 +790,11 @@ func (n *Namespace) scheduleStatus() []scheduleStat {
 	}
 
 	return res
+}
+
+// schedulerRuns returns true while a schedule has not completed.
+func (n *Namespace) schedulerRuns() bool {
+	return slices.ContainsFunc(n.scheduleStatus(), func(s scheduleStat) bool { return s.state != SchedulerCompleted })
 }
 
 // Reschedule
@@ -1497,7 +1500,8 @@ func (ns *Namespace) detachCCMounts() {
 			continue
 		}
 
-		// first, so that the unmount cannot wait for the guest
+		// First, so that the unmount cannot wait for the guest. For a VM on another
+		// host, only cliClearNamespace does this, with endRemoteCCMounts.
 		ns.disconnectCC(uuid, mnt)
 		if mnt.Path != "" {
 			detachCCMount(mnt.Path)

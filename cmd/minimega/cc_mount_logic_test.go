@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
@@ -282,6 +283,164 @@ func TestDestroyDetachesCCMounts(t *testing.T) {
 	}
 	if len(ns.ccMounts) != 0 || len(ns.ccBusy) != 0 {
 		t.Errorf("mounts after the clear = %v, claims = %v, want none", ns.ccMounts, ns.ccBusy)
+	}
+}
+
+// Bug: "clear namespace" ended no session on the host of the VM before the
+// unmount, which then waited for a guest that does not answer.
+func TestClearNamespaceEndsRemoteCCMounts(t *testing.T) {
+	ns := nsTNew(t, "mountaway")
+	onB := GetOrCreateNamespace("onb")
+	mesh := meshTStart(t)
+	ns.ccMounts["uuid-b"] = ccMount{Name: "b", Addr: "b:1", Path: "/b"}
+	ns.ccMounts["uuid-l"] = ccMount{Name: "l", Addr: hostname + ":1", Path: "/l"}
+	onB.ccMounts["uuid-b"] = ccMount{Name: "b", Addr: "b:1"}
+	start, err := ns.startCCMount("uuid-s", ccMount{Name: "s", Addr: "b", Path: "/s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// b runs the commands in a namespace of its own, and needs namespaceLock for it
+	var got []string
+	remote := meshTRemote("b")
+	meshTPeer(t, mesh, "b", func(m *meshage.Message) interface{} {
+		c := m.Body.(meshageCommand)
+		got = append(got, c.Original)
+		if strings.HasSuffix(c.Original, "uuid-s") {
+			time.AfterFunc(50*time.Millisecond, func() { ns.endCCStart("uuid-s", start) })
+		} else if strings.HasPrefix(c.Original, "clear namespace") {
+			select {
+			case <-start.done:
+			default:
+				t.Error("b cleared the namespace before the end of the cc mount")
+			}
+		}
+		c.Original = strings.Replace(c.Original, ns.Name, onB.Name, 1)
+		m.Body = c
+		return remote(m)
+	})
+	var unmounts []string
+	nsTUnmount(t, func(path string) error {
+		if left := onB.listCCMounts(); path == "/b" && len(left) != 0 {
+			t.Errorf("unmount of %v before the end of its session on b", path)
+		}
+		unmounts = append(unmounts, path)
+		return nil
+	})
+
+	// a clear that is refused keeps the mounts
+	ns.scheduleStats = []*scheduleStat{{state: SchedulerRunning}}
+	if got, want := runCmdErr(t, nil, "clear namespace mountaway"), "scheduler still running for namespace"; got != want {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if got != nil || start.stopped || len(ns.ccMounts) != 2 || len(onB.ccMounts) != 1 {
+		t.Errorf("after the error: b got %q, start stopped %v, mounts %v and %v, want no change", got, start.stopped, ns.ccMounts, onB.ccMounts)
+	}
+	ns.scheduleStats = nil
+
+	runCmdOK(t, nil, "clear namespace mountaway")
+	want := []string{
+		"clear namespace mountaway",
+		`namespace "mountaway" clear cc mount uuid-b`,
+		`namespace "mountaway" clear cc mount uuid-s`,
+	}
+	slices.Sort(got)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("commands to b (-want +got):\n%s", diff)
+	}
+	slices.Sort(unmounts)
+	if want := []string{"/b", "/l"}; !slices.Equal(unmounts, want) || !start.stopped {
+		t.Errorf("unmounted %v, start stopped %v, want %v and true", unmounts, start.stopped, want)
+	}
+}
+
+// A host that does not answer does not stop "clear namespace", also with no mesh
+// timeout. The same is true when another command waits for that host.
+func TestClearNamespaceSilentMountHost(t *testing.T) {
+	limit := ccMountEndLimit
+	ccMountEndLimit = 200 * time.Millisecond
+	t.Cleanup(func() { ccMountEndLimit = limit })
+
+	for _, tc := range []struct {
+		name string
+		busy bool // another command waits for the host
+	}{
+		{"mountsilent", false},
+		{Wildcard, false},
+		{"mountsilent", true},
+	} {
+		t.Run(fmt.Sprint(tc.name, tc.busy), func(t *testing.T) {
+			ns := nsTNew(t, "mountsilent")
+			mesh := meshTStart(t)
+			var got []string
+			remote := meshTRemote("silent")
+			meshTPeer(t, mesh, "silent", func(m *meshage.Message) interface{} {
+				c := m.Body.(meshageCommand).Original
+				got = append(got, c)
+				if strings.Contains(c, "clear cc mount") {
+					return nil
+				}
+				return remote(m)
+			})
+			ns.ccMounts = map[string]ccMount{
+				"uuid-a": {Name: "a", Addr: "silent:1", Path: "/a"},
+				"uuid-b": {Name: "b", Addr: "silent:2", Path: "/b"},
+				"uuid-c": {Name: "c", Addr: "gone:1", Path: "/c"}, // not in the mesh
+			}
+			var unmounts []string
+			release := func() {}
+			if tc.busy {
+				meshageCommandLock.Lock()
+				release = sync.OnceFunc(meshageCommandLock.Unlock)
+				t.Cleanup(release)
+			}
+			nsTUnmount(t, func(path string) error {
+				release() // the clear namespace for the other hosts needs the mesh
+				unmounts = append(unmounts, path)
+				return nil
+			})
+
+			polltest.Within(t, "clear namespace", func() {
+				for _, r := range runCmd(t, nil, "clear namespace "+tc.name) {
+					if r.Error != "" {
+						t.Errorf("error of %v: %v", r.Host, r.Error)
+					}
+				}
+			})
+			// the second mount does not wait for the host again
+			clears := 1
+			if tc.busy {
+				clears = 0
+			}
+			if len(got) != clears+1 || got[clears] != "clear namespace "+tc.name {
+				t.Errorf("commands to the host = %q, want %d clear cc mount and the clear namespace", got, clears)
+			}
+			slices.Sort(unmounts)
+			if want := []string{"/a", "/b", "/c"}; !slices.Equal(unmounts, want) {
+				t.Errorf("unmounted %v, want %v", unmounts, want)
+			}
+		})
+	}
+}
+
+func TestMeshageExpiredWithin(t *testing.T) {
+	for _, tc := range []struct {
+		timeout, limit time.Duration
+		ends           bool
+	}{
+		{0, 0, false},
+		{0, time.Millisecond, true},
+		{time.Hour, time.Millisecond, true},
+		{time.Millisecond, time.Hour, true},
+		{time.Millisecond, 0, true},
+	} {
+		meshTTimeout(t, tc.timeout)
+		c := meshageExpiredWithin(tc.limit)
+		if (c != nil) != tc.ends {
+			t.Errorf("mesh timeout %v, limit %v: ends = %v, want %v", tc.timeout, tc.limit, c != nil, tc.ends)
+		} else if c != nil {
+			polltest.Within(t, fmt.Sprintf("the wait with mesh timeout %v and limit %v", tc.timeout, tc.limit), func() { <-c })
+		}
 	}
 }
 

@@ -703,6 +703,13 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 			respChan <- errResp(err)
 			return
 		}
+
+		for _, ns := range nss {
+			// Destroy refuses this namespace, so its mounts stay
+			if !ns.schedulerRuns() {
+				ns.endRemoteCCMounts()
+			}
+		}
 	}
 
 	// destroy the namespace locally first

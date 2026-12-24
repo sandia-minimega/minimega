@@ -213,6 +213,17 @@ func meshageSnooper(m *meshage.Message) {
 // responses will be sent to. This is non-blocking -- the channel is created
 // and then returned after a couple of sanity checks.
 func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, error) {
+	return meshageSendWithin(c, hosts, 0)
+}
+
+// errMeshageBusy is the error of meshageSendWithin when another command waits for
+// its responses for longer than the limit.
+var errMeshageBusy = errors.New("another command waits for the mesh")
+
+// meshageSendWithin is meshageSend with a limit for the wait for other commands,
+// and for the wait for the next response, also when there is no mesh timeout. A
+// limit of 0 is no limit.
+func meshageSendWithin(c *minicli.Command, hosts string, limit time.Duration) (<-chan minicli.Responses, error) {
 	recipients, err := ranges.SplitList(hosts)
 	if err != nil {
 		return nil, err
@@ -237,7 +248,15 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 		return twice
 	})
 
-	meshageCommandLock.Lock()
+	if limit == 0 {
+		meshageCommandLock.Lock()
+	} else {
+		for end := time.Now().Add(limit); !meshageCommandLock.TryLock(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				return nil, errMeshageBusy
+			}
+		}
+	}
 	out := make(chan minicli.Responses)
 
 	// Build a mesh command from the command, assigning a random ID
@@ -264,14 +283,14 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 		defer poll.Stop()
 
 		// only a response starts the timeout again, not a look at the mesh
-		expired := meshageExpired()
+		expired := meshageExpiredWithin(limit)
 
 		// wait on a response from each recipient
 	recvLoop:
 		for len(resps) < len(recipients) {
 			select {
 			case resp := <-meshageResponseChan:
-				expired = meshageExpired()
+				expired = meshageExpiredWithin(limit)
 
 				body := resp.Body.(meshageResponse)
 				if body.TID != meshageID {
@@ -470,4 +489,14 @@ func meshageExpired() <-chan time.Time {
 	}
 
 	return nil
+}
+
+// meshageExpiredWithin is meshageExpired with a limit, which has an effect when it
+// is shorter than the mesh timeout. A limit of 0 is no limit.
+func meshageExpiredWithin(limit time.Duration) <-chan time.Time {
+	if d := time.Duration(meshageTimeout.Load()); limit != 0 && (d == 0 || limit < d) {
+		return time.After(limit)
+	}
+
+	return meshageExpired()
 }

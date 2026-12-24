@@ -1472,6 +1472,11 @@ func ccMountOpts(port int) string {
 	return fmt.Sprintf("trans=tcp,port=%v,version=9p2000,msize=%v", port, ccMountMsize)
 }
 
+// ccMountEndLimit is how long "clear namespace" waits for the mesh, and for a host
+// to end a UFS session. The host can need 30 s for a guest that does not read.
+// Tests make it shorter.
+var ccMountEndLimit = time.Minute
+
 // ccMountCommand returns the command that makes the host of the VM with the UUID
 // serve the files of the VM.
 func ccMountCommand(ns *Namespace, uuid string) *minicli.Command {
@@ -1904,6 +1909,54 @@ func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts m
 	}
 
 	return append(namespaceHostCommands(ns, hosts, c), cmds...)
+}
+
+// endRemoteCCMounts ends the UFS session of each mount of a VM on another host,
+// so that the unmount in Destroy cannot wait for the guest. A host that does not
+// answer is not an error, because the mount goes away with the namespace.
+//
+// LOCK: The caller must not hold namespaceLock, because this waits for the hosts.
+func (ns *Namespace) endRemoteCCMounts() {
+	ns.ccMu.Lock()
+	starts := slices.Collect(maps.Values(ns.ccStarts))
+	ns.ccMu.Unlock()
+	mounts := ns.listCCSessions(true)
+	ns.stopCCStarts("")
+
+	silent := map[string]bool{}
+	for uuid, mnt := range mounts {
+		host, _, _ := strings.Cut(mnt.Addr, ":")
+		if host == hostname || silent[host] {
+			continue
+		}
+
+		cmd := minicli.MustCompilef("namespace %q clear cc mount %v", ns.Name, quoteArg(uuid))
+		cmd.SetSource(ns.Name)
+		cmd.SetRecord(false)
+
+		respChan, err := meshageSendWithin(cmd, host, ccMountEndLimit)
+		if err == nil {
+			err = consume(respChan)
+		}
+		if err != nil {
+			log.Error("unable to end the cc mount of %v on %v: %v", mnt.Name, host, err)
+			silent[host] = err.Error() == "timed out"
+		}
+		if errors.Is(err, errMeshageBusy) {
+			return
+		}
+	}
+
+	// The end of a start clears its session again. After the host cleared the
+	// namespace, that would make the namespace there again.
+	limit := time.After(ccMountEndLimit)
+	for _, start := range starts {
+		select {
+		case <-start.done:
+		case <-limit:
+			return
+		}
+	}
 }
 
 func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
