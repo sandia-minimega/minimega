@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,10 @@ var (
 	BIRD_CONFIG  = "/etc/bird.conf"
 	BIRD6_CONFIG = "/etc/bird6.conf"
 )
+
+// birdName matches the names of a static route that BIRD accepts. The name of
+// its protocol has the prefix "static_", and at most 64 characters.
+var birdName = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,57}$`)
 
 type Bird struct {
 	Static      map[string]string
@@ -107,6 +112,20 @@ func handleBird(c *minicli.Command, r chan<- minicli.Responses) {
 		nh := c.StringArgs["nh"]
 		if nh == "null" {
 			nh = ""
+		}
+
+		// BIRD refuses its whole config for one wrong route
+		ipv6 := strings.Contains(network, ":")
+		switch {
+		case !birdName.MatchString(name):
+			log.Error("static route %v: BIRD does not accept the name %v", network, name)
+			return
+		case nh != "" && !isIPv4(nh) && !isIPv6(nh):
+			log.Error("static route %v: the next hop %v is not an IP address", network, nh)
+			return
+		case nh != "" && strings.Contains(nh, ":") != ipv6:
+			log.Error("static route %v: the next hop %v has the other IP version", network, nh)
+			return
 		}
 
 		if isIPv4(nh) || nh == "" {
