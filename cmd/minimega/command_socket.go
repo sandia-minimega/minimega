@@ -24,6 +24,10 @@ import (
 // acceptRetryDelay is the pause after a failed accept on the command socket.
 var acceptRetryDelay = time.Second
 
+// socketQueueLimit is the size in bytes of the responses that can wait for a client
+// of the command socket. Above it, the command waits for the client.
+var socketQueueLimit = 64 << 20
+
 func commandSocketStart() {
 	l, err := net.Listen("unix", filepath.Join(*f_base, "minimega"))
 	if err != nil {
@@ -152,7 +156,7 @@ func commandSocketHandle(c net.Conn) {
 				Host:  hostname,
 				Error: "must specify either command or suggest",
 			}
-			err = sendLocalResp(enc, minicli.Responses{resp}, false, r.TTY)
+			err = sendLocalResp(enc, minicli.Responses{resp}, r.TTY)
 			continue
 		}
 
@@ -171,14 +175,14 @@ func commandSocketHandle(c net.Conn) {
 				Host:  hostname,
 				Error: err.Error(),
 			}
-			err = sendLocalResp(enc, minicli.Responses{resp}, false, r.TTY)
+			err = sendLocalResp(enc, minicli.Responses{resp}, r.TTY)
 			continue
 		}
 
 		// No command was returned, must have been a blank line or a comment
 		// line. Either way, don't try to run a nil command.
 		if cmd == nil {
-			err = sendLocalResp(enc, nil, false, r.TTY)
+			err = sendLocalResp(enc, nil, r.TTY)
 			continue
 		}
 
@@ -192,17 +196,18 @@ func commandSocketHandle(c net.Conn) {
 		mu.Unlock()
 
 		// HAX: Work around so that we can add the more boolean.
-		var prev minicli.Responses
+		var prev miniclient.Response
 
 		// Keep sending until we hit the first error, then just consume the
 		// channel to ensure that we release any locks acquired by cmd.
-		for resp := range runCommands(cmd) {
-			if prev != nil && err == nil {
+		for resp := range queueResponses(runCommands(cmd), r.TTY) {
+			if prev.Resp != nil && err == nil {
+				prev.More = true
 				mu.Lock()
-				err = sendLocalResp(enc, prev, true, r.TTY)
+				err = enc.Encode(&prev)
 				mu.Unlock()
-			} else if err != nil && len(resp) > 0 {
-				log.Info("dropping resp from %v", resp[0].Host)
+			} else if err != nil && len(resp.Resp) > 0 {
+				log.Info("dropping resp from %v", resp.Resp[0].Host)
 			}
 
 			prev = resp
@@ -211,7 +216,7 @@ func commandSocketHandle(c net.Conn) {
 		mu.Lock()
 		inflight = false
 		if err == nil {
-			err = sendLocalResp(enc, prev, false, r.TTY)
+			err = enc.Encode(&prev)
 		}
 		mu.Unlock()
 	}
@@ -228,6 +233,61 @@ func commandSocketHandle(c net.Conn) {
 	}
 }
 
+// queueResponses returns the responses of in, in order. Up to socketQueueLimit, it
+// does not wait for the reader of the result: a client that stops reading must not
+// block a command, which can hold locks. It makes the text of a response before the
+// response waits, because a later command can change the output format.
+func queueResponses(in <-chan minicli.Responses, tty bool) <-chan miniclient.Response {
+	out := make(chan miniclient.Response)
+
+	go func() {
+		defer close(out)
+
+		var queue []miniclient.Response
+		var size int // of queue, in bytes
+		for in != nil || len(queue) > 0 {
+			recv := in
+			if size > socketQueueLimit {
+				recv = nil // blocks
+			}
+
+			var first miniclient.Response
+			var send chan<- miniclient.Response // nil, which blocks, for an empty queue
+			if len(queue) > 0 {
+				first, send = queue[0], out
+			}
+
+			select {
+			case resp, ok := <-recv:
+				if ok {
+					r := localResp(resp, tty)
+					queue = append(queue, r)
+					size += responseSize(r)
+				} else {
+					in = nil
+				}
+			case send <- first:
+				queue = queue[1:]
+				size -= responseSize(first)
+			}
+		}
+	}()
+
+	return out
+}
+
+// responseSize returns the size in bytes of the text and the file data of r.
+func responseSize(r miniclient.Response) int {
+	n := len(r.Rendered)
+	for _, v := range r.Resp {
+		if b, ok := v.Data.([]byte); ok {
+			n += len(b)
+		}
+	}
+
+	return n
+}
+
 func readLocalRequest(dec *json.Decoder) (*miniclient.Request, error) {
 	var r miniclient.Request
 
@@ -240,12 +300,10 @@ func readLocalRequest(dec *json.Decoder) (*miniclient.Request, error) {
 	return &r, nil
 }
 
-// sendLocalResp sends resp to the client. Column width limits only apply when
-// the client prints to a terminal.
-func sendLocalResp(enc *json.Encoder, resp minicli.Responses, more, tty bool) error {
-	r := miniclient.Response{
-		More: more,
-	}
+// localResp returns resp and its text for the client. Column width limits only
+// apply when the client prints to a terminal.
+func localResp(resp minicli.Responses, tty bool) miniclient.Response {
+	var r miniclient.Response
 	if resp != nil {
 		r.Resp = resp
 		if tty {
@@ -254,6 +312,13 @@ func sendLocalResp(enc *json.Encoder, resp minicli.Responses, more, tty bool) er
 			r.Rendered = resp.FullString()
 		}
 	}
+
+	return r
+}
+
+// sendLocalResp sends resp to the client as the only response to its request.
+func sendLocalResp(enc *json.Encoder, resp minicli.Responses, tty bool) error {
+	r := localResp(resp, tty)
 
 	return enc.Encode(&r)
 }
