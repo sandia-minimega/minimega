@@ -476,6 +476,51 @@ func TestReaderSkipsBadPackets(t *testing.T) {
 	}
 }
 
+// WriterError gives the first error while the writer still runs.
+func TestWriterError(t *testing.T) {
+	nf := newTestNetflow(t)
+	path := filepath.Join(t.TempDir(), "f")
+	for _, p := range []string{path, "/dev/full"} {
+		if err := nf.NewFileWriter(p, RAW, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := nf.WriterError(p); err != nil {
+			t.Errorf("error of the new writer to %v: %v", p, err)
+		}
+	}
+
+	sendPackets(t, nf, testPacket(1))
+	polltest.Until(t, "the write to /dev/full fails", func() bool { return errors.Is(nf.WriterError("/dev/full"), syscall.ENOSPC) })
+	if err := nf.WriterError(path); err != nil {
+		t.Errorf("error of the good writer: %v", err)
+	}
+
+	nf.Stop()
+	for _, p := range []string{path, "/dev/full"} {
+		if err := nf.WriterError(p); !errors.Is(err, ErrNoWriter) {
+			t.Errorf("error of the writer to %v after Stop: %v, want %v", p, err, ErrNoWriter)
+		}
+	}
+}
+
+// A later error of the output does not replace the first one.
+func TestWriterFirstError(t *testing.T) {
+	nf := newTestNetflow(t)
+	if err := nf.NewFileWriter("/dev/full", RAW, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	sendPackets(t, nf, testPacket(1))
+	polltest.Until(t, "the write to /dev/full fails", func() bool { return nf.WriterError("/dev/full") != nil })
+
+	// the writer closes its file a second time, which gives os.ErrClosed
+	if err := nf.writers["/dev/full"].out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := nf.RemoveWriter("/dev/full"); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("RemoveWriter = %v, want the error of the write", err)
+	}
+}
+
 // The release of a file runs one time, after its close and before the removal
 // returns. It does not run for a writer that did not start.
 func TestFileWriterRelease(t *testing.T) {

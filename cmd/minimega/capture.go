@@ -86,6 +86,9 @@ type netflowCapture struct {
 
 	// Path where netflow is being written (may be host:port)
 	Path string
+
+	// nf is the netflow object of the writer to Path
+	nf *gonetflow.Netflow
 }
 
 type captures struct {
@@ -211,6 +214,16 @@ func (c *netflowCapture) Type() string {
 	return "netflow"
 }
 
+// failure returns the first error of the writer, or nil. A capture with no writer
+// ended with its bridge.
+func (c *netflowCapture) failure() error {
+	err := c.nf.WriterError(c.Path)
+	if errors.Is(err, gonetflow.ErrNoWriter) {
+		return fmt.Errorf("bridge %v is gone", c.Bridge)
+	}
+	return err
+}
+
 func (c *netflowCapture) Row(id int) []string {
 	row := make([]string, len(captureHeader))
 
@@ -220,6 +233,10 @@ func (c *netflowCapture) Row(id int) []string {
 	row[4] = strconv.FormatBool(c.Compress)
 	row[5] = strconv.Itoa(id)
 	row[6] = string(bridge.CaptureRunning)
+	if err := c.failure(); err != nil {
+		row[6] = string(bridge.CaptureFailed)
+		row[15] = err.Error()
+	}
 	row[len(row)-1] = c.Path
 
 	return row
@@ -388,6 +405,8 @@ func (c *captures) CaptureNetflowFile(b, fname string) error {
 	nc := &netflowCapture{netflowConfig: c.newNetflowConfig(), Bridge: b, Path: fname}
 
 	err := startNetflow(b, func(nf *gonetflow.Netflow) error {
+		nc.nf = nf
+
 		release, err := bridge.ClaimCapturePath(fname)
 		if err != nil {
 			return err
@@ -419,6 +438,7 @@ func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
 	nc.Compress = false // only a file is compressed
 
 	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
+		nc.nf = nf
 		return nf.NewSocketWriter(transport, host, nc.Mode)
 	})
 	if err != nil {

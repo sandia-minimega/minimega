@@ -129,7 +129,11 @@ its error, for example when its VM is flushed. A capture of a container that
 is killed fails, because minimega removes the taps of the container. A capture
 of another VM that is killed stays running, with no new packets, until the VM
 starts again or you flush it. minimega closes the file of a failed or full
-capture, and keeps the capture in the list until you delete it.
+capture, and keeps the capture in the list until you delete it. A netflow
+capture fails when its bridge is destroyed or when a write fails. A failed write
+does not close a netflow file, which stays in use until you delete the capture.
+minimega keeps trying to write, but a gzip file or a TCP connection gets no
+later records.
 The list also shows the format, snaplen, filter, packets, bytes, kernel drops
 (kdrops), file size and start time of each PCAP capture. The path is always
 the last column. To stop a capture, use the delete commands:

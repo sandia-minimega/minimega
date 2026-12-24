@@ -72,7 +72,17 @@ type writer struct {
 	out     output
 	release func()        // runs after out is closed, can be nil
 	done    chan struct{} // closed when out is closed
-	err     error         // the first error of out; read it after done is closed
+
+	mu  sync.Mutex // guards err
+	err error      // the first error of out
+}
+
+// failure returns the first error of the output of w, or nil.
+func (w *writer) failure() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.err
 }
 
 type Packet struct {
@@ -267,6 +277,9 @@ func (w *writer) run(name string, mode Mode, compress bool) {
 	defer close(w.done)
 
 	keep := func(err error) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+
 		if w.err == nil {
 			w.err = err
 		}
@@ -297,8 +310,8 @@ func (w *writer) run(name string, mode Mode, compress bool) {
 		w.release()
 	}
 
-	if w.err != nil {
-		log.Error("netflow writer %v: %v", name, w.err)
+	if err := w.failure(); err != nil {
+		log.Error("netflow writer %v: %v", name, err)
 	}
 }
 
@@ -310,7 +323,7 @@ func (w *writer) wait() error {
 	}
 
 	<-w.done
-	return w.err
+	return w.failure()
 }
 
 // RemoveWriter stops the writer of path. For a file, it waits until the file
@@ -329,6 +342,20 @@ func (nf *Netflow) RemoveWriter(path string) error {
 	}
 
 	return w.wait()
+}
+
+// WriterError returns the first error of the writer of path, or nil. It returns
+// ErrNoWriter when path has no writer, for example after Stop.
+func (nf *Netflow) WriterError(path string) error {
+	nf.mu.Lock()
+	w, ok := nf.writers[path]
+	nf.mu.Unlock()
+
+	if !ok {
+		return fmt.Errorf("netflow writer %v %w", path, ErrNoWriter)
+	}
+
+	return w.failure()
 }
 
 // HasWriter returns true if we have any writers

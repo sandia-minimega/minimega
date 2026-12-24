@@ -482,7 +482,7 @@ func TestClearCapture(t *testing.T) {
 		ns := capTNamespace(t, "clear-capture")
 		ns.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
 		ns.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: captureTestVM("vm0")})
-		ns.addCapture(&netflowCapture{Bridge: "br", Path: "f"})
+		ns.addCapture(&netflowCapture{Bridge: "br", Path: "f", nf: &gonetflow.Netflow{}})
 
 		runCmdOK(t, ns, cmd)
 		var got []string
@@ -503,11 +503,19 @@ func TestCaptureRowsRunning(t *testing.T) {
 	}})
 	ns := capTNamespace(t, "capture-rows")
 	ns.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: captureTestVM("vm0"), Interface: 2})
-	ns.addCapture(&netflowCapture{Bridge: "br", Path: "f.nf", netflowConfig: netflowConfig{Mode: gonetflow.ASCII, Compress: true}})
+	nf, _, err := gonetflow.NewNetflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nf.Stop()
+	if err := nf.NewFileWriter(os.DevNull, gonetflow.ASCII, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	ns.addCapture(&netflowCapture{Bridge: "br", Path: os.DevNull, netflowConfig: netflowConfig{Mode: gonetflow.ASCII, Compress: true}, nf: nf})
 
 	want := [][]string{
 		{"br", "pcap", "vm0:2", "", "", "0", "running", "pcapng", "99", "tcp", "1", "2", "3", "4", "1970-01-01T00:00:01Z", "", "/f.pcapng"},
-		{"br", "netflow", "", "ascii", "true", "1", "running", "", "", "", "", "", "", "", "", "", "f.nf"},
+		{"br", "netflow", "", "ascii", "true", "1", "running", "", "", "", "", "", "", "", "", "", os.DevNull},
 	}
 	r := runCmdOK(t, ns, "capture")[0]
 	if diff := cmp.Diff(want, r.Tabular); diff != "" {
@@ -523,7 +531,7 @@ func TestCaptureCommandErrors(t *testing.T) {
 	capTBase(t)
 	ns := capTNamespace(t, "capture-errors")
 	ns.VMs.m = map[int]VM{0: captureTestVM("vm0")}
-	ns.addCapture(&netflowCapture{Bridge: "br", Path: "f"})
+	ns.addCapture(&netflowCapture{Bridge: "br", Path: "f", nf: &gonetflow.Netflow{}})
 
 	for _, tc := range []struct{ cmd, err string }{
 		{"capture pcap delete id x", "invalid capture ID: `x`"},
@@ -762,6 +770,73 @@ func TestParseCaptureVLANs(t *testing.T) {
 			t.Errorf("%q: %v, %v, want %v, %q", in, ids, err, want.ids, want.err)
 		}
 	}
+}
+
+// capTFlow sends one flow to the netflow object nf.
+func capTFlow(t *testing.T, nf *gonetflow.Netflow) {
+	t.Helper()
+
+	c, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", nf.GetPort()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	flow := make([]byte, gonetflow.NETFLOW_HEADER_LEN+gonetflow.NETFLOW_RECORD_LEN)
+	flow[1], flow[3] = 5, 1
+	if _, err := c.Write(flow); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Bug: a netflow row was "running" after a write error and after the destroy of
+// its bridge.
+func TestNetflowRowFailed(t *testing.T) {
+	o := capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-row-failed")
+	path := filepath.Join(t.TempDir(), "f")
+	rows := func() (res []string) {
+		for _, row := range runCmdOK(t, ns, "capture")[0].Tabular {
+			res = append(res, strings.Join([]string{row[16], row[6], row[15]}, "|"))
+		}
+		return res
+	}
+
+	runCmdOK(t, ns, "capture netflow bridge lo "+path)
+	runCmdOK(t, ns, "capture netflow bridge lo /dev/full")
+	if diff := cmp.Diff([]string{path + "|running|", "/dev/full|running|"}, rows()); diff != "" {
+		t.Errorf("captures after the start (-want +got):\n%v", diff)
+	}
+
+	nf, err := o.br.GetNetflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	capTFlow(t, nf)
+	polltest.Until(t, "the write to /dev/full fails", func() bool { return nf.WriterError("/dev/full") != nil })
+	want := []string{path + "|running|", "/dev/full|failed|write /dev/full: no space left on device"}
+	if diff := cmp.Diff(want, rows()); diff != "" {
+		t.Errorf("captures after the write error (-want +got):\n%v", diff)
+	}
+
+	// the destroy gives the error of /dev/full
+	if got := runCmd(t, ns, "bridge destroy lo")[0].Error; got != "write /dev/full: no space left on device" {
+		t.Errorf("bridge destroy: %q", got)
+	}
+	gone := []string{path + "|failed|bridge lo is gone", "/dev/full|failed|bridge lo is gone"}
+	if diff := cmp.Diff(gone, rows()); diff != "" {
+		t.Errorf("captures after the destroy (-want +got):\n%v", diff)
+	}
+
+	// the file is free, and a new capture does not change the old rows
+	if o.br, err = bridges.Get("lo"); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, ns, "capture netflow bridge lo "+path)
+	if diff := cmp.Diff(append(gone, path+"|running|"), rows()); diff != "" {
+		t.Errorf("captures after a new start (-want +got):\n%v", diff)
+	}
+	runCmdOK(t, ns, "capture netflow delete bridge lo")
 }
 
 // Bug: the row of a netflow socket said that the output is compressed.

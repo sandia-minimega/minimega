@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
+	"github.com/sandia-minimega/minimega/v2/internal/gonetflow"
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
@@ -187,7 +188,7 @@ func TestCaptureRows(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br", Path: "/f"}})
 	}
-	c.addCapture(&netflowCapture{Bridge: "br", Path: "tcp:host:1"})
+	c.addCapture(&netflowCapture{Bridge: "br", Path: "tcp:host:1", nf: &gonetflow.Netflow{}})
 
 	rows := c.Rows()
 	if len(rows) != 21 {
@@ -211,8 +212,8 @@ func TestCaptureRows(t *testing.T) {
 		t.Errorf("capture without bridge: %v", rows[0])
 	}
 
-	if rows[20][6] != "running" || rows[20][1] != "netflow" {
-		t.Errorf("netflow row: %v", rows[20])
+	if rows[20][1] != "netflow" || rows[20][6] != "failed" || rows[20][15] != "bridge br is gone" {
+		t.Errorf("netflow row without bridge: %v", rows[20])
 	}
 }
 
