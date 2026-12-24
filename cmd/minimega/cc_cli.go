@@ -802,6 +802,12 @@ func cliCCPrefix(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 // give.
 func parseCCFilter(args []string) (*ron.Filter, error) {
 	filter := &ron.Filter{}
+	setTag := func(key, val string) {
+		if filter.Tags == nil {
+			filter.Tags = make(map[string]string)
+		}
+		filter.Tags[key] = val
+	}
 
 	for _, v := range args {
 		parts := strings.SplitN(v, "=", 2)
@@ -829,28 +835,16 @@ func parseCCFilter(args []string) (*ron.Filter, error) {
 		case "mac":
 			filter.MAC = parts[1]
 		case "tag":
-			// Explicit filter on tag
-			parts = parts[1:]
-			fallthrough
+			// Explicit filter on a tag: `tag=foo=bar`, `tag=foo:bar`, or
+			// `tag=foo`. `=` takes precedence.
+			key, val, ok := strings.Cut(parts[1], "=")
+			if !ok {
+				key, val, _ = strings.Cut(parts[1], ":")
+			}
+			setTag(key, val)
 		default:
 			// Implicit filter on a tag or `vm info` field
-			if filter.Tags == nil {
-				filter.Tags = make(map[string]string)
-			}
-
-			// Split on `=` or `:` -- who cares if they did `tag=foo=bar`,
-			// `tag=foo:bar` or `foo=bar`. `=` takes precedence.
-			if strings.Contains(parts[0], "=") {
-				parts = strings.SplitN(parts[0], "=", 2)
-			} else if strings.Contains(parts[0], ":") {
-				parts = strings.SplitN(parts[0], ":", 2)
-			}
-
-			if len(parts) == 1 {
-				filter.Tags[parts[0]] = ""
-			} else if len(parts) == 2 {
-				filter.Tags[parts[0]] = parts[1]
-			}
+			setTag(parts[0], parts[1])
 		}
 	}
 

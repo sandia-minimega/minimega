@@ -542,6 +542,9 @@ func TestCCFilterCommand(t *testing.T) {
 		{"UUID=x OS=y", []string{"x", "", "", "y", "", "", "{}"}},
 		{"tag=k:v name=vm a=b=c", []string{"", "", "", "", "", "", `{"a":"b=c","k":"v","name":"vm"}`}},
 		{"tag=k=v:w", []string{"", "", "", "", "", "", `{"k":"v:w"}`}},
+		// Bug: the key a:b became a, with the value b
+		{"a:b=c tag=d:e=f", []string{"", "", "", "", "", "", `{"a:b":"c","d:e":"f"}`}},
+		{"tag=k tag=l= tag=m: n=", []string{"", "", "", "", "", "", `{"k":"","l":"","m":"","n":""}`}},
 	} {
 		runCmdOK(t, ns, "cc filter "+tc.args)
 		if diff := cmp.Diff([][]string{tc.want}, ccTTable(t, ns, "cc filter")); diff != "" {
