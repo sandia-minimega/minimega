@@ -464,7 +464,7 @@ func TestNSCaptureAddHostsError(t *testing.T) {
 	ns.setHosts(map[string]bool{})
 	ns.ccServer = &ron.Server{}
 	ns.ccAutoUpdate.Store(ccAutoUpdateTrue)
-	newTestHead(t, ns.Name, 1, nil)
+	hc := newTestHead(t, ns.Name, 1, nil)
 
 	want := fmt.Sprintf("namespace capture 1: start on new hosts: %v: bridge br: mirror limit", hostname)
 	if got := runCmd(t, ns, "ns add-hosts localhost")[0].Error; got != want {
@@ -473,6 +473,92 @@ func TestNSCaptureAddHostsError(t *testing.T) {
 	if !ns.hostSet()[hostname] || !ns.ccServer.AutoUpdate() {
 		t.Errorf("hosts %v with auto-update %v, want this host and its setting", ns.hostSet(), ns.ccServer.AutoUpdate())
 	}
+
+	// Bug: a second add-hosts did not start the capture on the host
+	runCmdOK(t, ns, "ns add-hosts localhost")
+	m := nsMembers.get(memberKey{ns: ns.Name, head: hostname, id: hc.id, token: hc.token})
+	if m == nil || !slices.Equal(hc.getHosts(), []string{hostname}) {
+		t.Fatalf("after a second add-hosts, the capture has the hosts %v and the member %v, want this host", hc.getHosts(), m)
+	}
+	stopTestMember(t, m)
+}
+
+// A host whose member started stays in the capture when another host fails.
+func TestNSCaptureAddHostsPart(t *testing.T) {
+	fail := true
+	cmds := capTRun(t, func(string) minicli.Responses {
+		if fail {
+			return minicli.Responses{{Host: "h1"}, {Host: "h2", Error: "mirror limit"}}
+		}
+		return minicli.Responses{{Host: "h2"}, {Host: "h3"}}
+	})
+	ns := capTNamespace(t, "nscapture-addhosts-part")
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "f"), nil, "h1", "h2", "h3")
+	hosts := []string{"h1", "h2", "h3"}
+	hc.delHosts(hosts)
+	t.Cleanup(func() { hc.delHosts(hosts) }) // the end of the capture does not wait for them
+
+	want := "namespace capture 1: start on new hosts: h2: mirror limit; h3: no response"
+	if err := nsCaptureAddHosts(ns, hosts); err == nil || err.Error() != want {
+		t.Errorf("first add: %v, want %v", err, want)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, []string{"h1"}) {
+		t.Errorf("hosts after the first add: %v, want h1", got)
+	}
+
+	fail = false
+	if err := nsCaptureAddHosts(ns, hosts); err != nil {
+		t.Errorf("second add: %v", err)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, hosts) {
+		t.Errorf("hosts after the second add: %v, want %v", got, hosts)
+	}
+	got := cmds()
+	if len(got) != 2 || !strings.Contains(got[1], `mesh send "h2","h3" `) || !strings.HasSuffix(got[1], " gen=2") {
+		t.Errorf("commands %q, want a second start on h2 and h3 only", got)
+	}
+}
+
+// An error of mesh send has the name of this host, whose member did start.
+func TestNSCaptureAddHostsMeshError(t *testing.T) {
+	capTRun(t, func(cmd string) minicli.Responses {
+		if strings.HasPrefix(cmd, "mesh send") {
+			return minicli.Responses{{Host: hostname, Error: "mesh failed"}}
+		}
+		return minicli.Responses{{Host: hostname}}
+	})
+	ns := capTNamespace(t, "nscapture-addhosts-mesh-error")
+	hc := newTestHead(t, ns.Name, 1, nil)
+	t.Cleanup(func() { hc.delHosts([]string{hostname}) })
+
+	hostErrs := []string{"h1: no response", hostname + ": mesh failed"}
+	slices.Sort(hostErrs)
+	want := "namespace capture 1: start on new hosts: " + strings.Join(hostErrs, "; ")
+	if err := nsCaptureAddHosts(ns, []string{hostname, "h1"}); err == nil || err.Error() != want {
+		t.Errorf("add: %v, want %v", err, want)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, []string{hostname}) {
+		t.Errorf("hosts after the add: %v, want this host", got)
+	}
+}
+
+// A start does not report a host that gives no response, and keeps it in the capture.
+func TestNSCaptureStartSilentHost(t *testing.T) {
+	capTRun(t, func(string) minicli.Responses { return minicli.Responses{{Host: "h1"}} })
+	ns := capTNamespace(t, "nscapture-start-silent")
+	ns.setHosts(map[string]bool{"h1": true, "h2": true})
+
+	runCmdOK(t, ns, "capture pcap namespace "+filepath.Join(t.TempDir(), "f"))
+	hc := nsHeads.list(ns.Name)[0]
+	if state, err := capTState(t, hc.rows()); state != nscapture.StateRunning || err != "" {
+		t.Errorf("state %v with error %q after the start, want running", state, err)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, []string{"h1", "h2"}) {
+		t.Errorf("hosts after the start: %v, want h1 and h2", got)
+	}
+
+	endTestHead(hc, "h1", "h2")
+	capTDeleteAll(t, ns)
 }
 
 // Bug: a member dropped the errors of the capture and the stream that it stopped.

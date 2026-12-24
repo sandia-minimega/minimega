@@ -249,7 +249,8 @@ final rows:
 
 When "ns del-hosts" removes a host, the capture stops on that host, and the
 list does not show its rows. The file keeps the frames that arrived from it.
-When "ns add-hosts" adds the host again, the capture starts on it again.
+When "ns add-hosts" adds the host again, the capture starts on it again. If
+"ns add-hosts" reports that a capture did not start on a host, run it again.
 
 Frames from hardware behind trunks are not captured. Every mesh node, relays
 included, must run a minimega that supports namespace captures: minimega

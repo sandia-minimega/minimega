@@ -889,7 +889,9 @@ func cliNSCaptureStart(ns *Namespace, c *minicli.Command, resp *minicli.Response
 		return err
 	}
 
-	if err := nsCaptureFanOut(ns, hc, hc.getHosts(), 0); err != nil {
+	// the start does not report a silent host, which stays in the capture
+	_, _, errs := nsCaptureFanOut(ns, hc, hc.getHosts(), 0)
+	if err := nsCaptureStartError(errs, nil); err != nil {
 		hc.setState(nscapture.StateFailed, err.Error())
 		hc.requestStop(nsCaptureStopWait + nsCaptureStopGrace)
 		return err
@@ -971,11 +973,13 @@ func newHeadCapture(ns string, hosts []string, o nsCaptureOptions, path, origina
 	return hc, nil
 }
 
-// nsCaptureFanOut starts the members of hc on hosts, with the start gen. When
-// a host fails, it returns the errors; the caller rolls back with OpStop.
-func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64) error {
+// nsCaptureFanOut starts the members of hc on hosts, with the start gen. It
+// returns the hosts that did not start: failed gave an error, and silent gave no
+// response, because mesh send skips a host that has no route. errs has the errors
+// of the responses. The caller rolls back with OpStop.
+func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64) (failed, silent, errs []string) {
 	if len(hosts) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 
 	o := hc.opts
@@ -1007,21 +1011,40 @@ func nsCaptureFanOut(ns *Namespace, hc *headCapture, hosts []string, gen uint64)
 		cmd.SetRecord(false)
 	}
 
-	var errs []string
+	started := map[string]bool{} // each host that gave a response, false for an error
 	for resps := range nsRunCommands(cmds...) {
 		for _, resp := range resps {
+			// an error of mesh send itself has the name of this host
+			started[resp.Host] = started[resp.Host] || resp.Error == ""
 			if resp.Error != "" {
 				errs = append(errs, fmt.Sprintf("%v: %v", resp.Host, resp.Error))
 			}
 		}
 	}
 
-	if len(errs) > 0 {
-		sort.Strings(errs)
-		return errors.New(strings.Join(errs, "; "))
+	for _, host := range hosts {
+		if ok, answered := started[host]; !answered {
+			silent = append(silent, host)
+		} else if !ok {
+			failed = append(failed, host)
+		}
 	}
 
-	return nil
+	return failed, silent, errs
+}
+
+// nsCaptureStartError joins the errors of a fan-out and of the hosts that gave no
+// response. It returns nil when there are none.
+func nsCaptureStartError(errs, silent []string) error {
+	for _, host := range silent {
+		errs = append(errs, fmt.Sprintf("%v: no response", host))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+
+	sort.Strings(errs)
+	return errors.New(strings.Join(errs, "; "))
 }
 
 // nsCaptureAddHosts starts the running captures of ns on hosts that ns
@@ -1035,7 +1058,10 @@ func nsCaptureAddHosts(ns *Namespace, hosts []string) error {
 			continue
 		}
 
-		if err := nsCaptureFanOut(ns, hc, add, gen); err != nil {
+		failed, silent, hostErrs := nsCaptureFanOut(ns, hc, add, gen)
+		if err := nsCaptureStartError(hostErrs, silent); err != nil {
+			// a later add-hosts tries them again
+			hc.delHosts(slices.Concat(failed, silent))
 			log.Error("namespace capture %v: start on new hosts: %v", hc.id, err)
 			errs = append(errs, fmt.Errorf("namespace capture %v: start on new hosts: %w", hc.id, err))
 		}
