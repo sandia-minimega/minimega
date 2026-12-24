@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -591,10 +592,39 @@ func (r *Router) checkBGP() error {
 	return nil
 }
 
+// dhcpListenTags matches a listen address with only tags after it.
+var dhcpListenTags = regexp.MustCompile(`^[^,]*(,tag:[^,]*)*$`)
+
+// checkDHCP refuses some DHCP settings of more than one command that make dnsmasq
+// refuse its whole config.
+func (r *Router) checkDHCP() error {
+	for _, addr := range slices.Sorted(maps.Keys(r.dhcp)) {
+		d := r.dhcp[addr]
+
+		// the guest gets no line, or writes only the relay lines
+		if len(d.relay) > 0 || d.low+d.netmask+d.router+d.dns == "" && len(d.static) == 0 {
+			continue
+		}
+
+		// for the guest, the listen address is a tag, and also the range when there is none
+		if ip, err := netip.ParseAddr(addr); (err != nil || ip.Zone() != "") && (d.low == "" || !dhcpListenTags.MatchString(addr)) {
+			return fmt.Errorf("invalid DHCP listen address: %v: dnsmasq needs an IP address", addr)
+		}
+		if ip, err := netip.ParseAddr(dhcpRangeStart(d.low)); d.netmask != "" && err == nil && ip.Is6() {
+			return fmt.Errorf("DHCP on %v has an IPv4 netmask and the IPv6 range %v to %v", addr, d.low, d.high)
+		}
+	}
+
+	return nil
+}
+
 // Commit completes the changes to the Minirouter configuration file
 func (r *Router) Commit(ns *Namespace) error {
 	log.Debugln("Commit")
 
+	if err := r.checkDHCP(); err != nil {
+		return err
+	}
 	if err := r.checkBGP(); err != nil {
 		return err
 	}
@@ -831,10 +861,16 @@ func (r *Router) setRouterID() string {
 	return id
 }
 
+// dhcpRangeStart returns the address of low. More dnsmasq fields can come before it,
+// with a comma.
+func dhcpRangeStart(low string) string {
+	return low[strings.LastIndex(low, ",")+1:]
+}
+
 // Sets DHCP Range
 func (r *Router) DHCPAddRange(addr, low, high string) error {
-	// more dnsmasq fields can come before low and after high, with a comma
-	first := low[strings.LastIndex(low, ",")+1:]
+	first := dhcpRangeStart(low)
+	// more fields can also follow high
 	last, _, _ := strings.Cut(high, ",")
 	l, err := netip.ParseAddr(first)
 	if err != nil || l.Zone() != "" {
@@ -960,8 +996,65 @@ func (r *Router) DHCPDelRelay(addr, server string) error {
 	return fmt.Errorf("no such relay server: %v", server)
 }
 
+var (
+	// dhcpHostField matches a field that dnsmasq accepts in a dhcp-host line: a MAC
+	// address or a client ID in hexadecimal form, another client ID, a tag, or a word
+	// such as an IPv4 address or a host name.
+	dhcpHostField = regexp.MustCompile(`^(([Ii][Dd]:)?([0-9A-Fa-f]*-)?(\*|[0-9A-Fa-f]*)(:(\*|[0-9A-Fa-f]*))+` +
+		`|[Ii][Dd]:[^:]*|(set|net|tag):.*|[0-9]*\.[0-9.]*/[0-9]+|\.*[0-9A-Za-z][0-9A-Za-z._-]*|)$`)
+
+	// dhcpLongLabel matches a word with a label that is too long for a host name.
+	dhcpLongLabel = regexp.MustCompile(`^[^:]*[^:.]{64}[^:]*$`)
+)
+
+// isDHCPHost6 reports if dnsmasq accepts s in the brackets of a dhcp-host line: an
+// IPv6 address, and optionally a prefix length.
+func isDHCPHost6(s string) bool {
+	addr, bits, _ := strings.Cut(s, "/")
+	ip := net.ParseIP(addr)
+	if ip == nil || isIPv4(addr) || strings.Trim(bits, "0123456789") != "" {
+		return false
+	}
+	if bits == "" {
+		return true
+	}
+
+	n, err := strconv.Atoi(bits)
+	if err != nil || n > 128 {
+		return false
+	}
+
+	// dnsmasq looks only at the last 64 bits of the address: for a prefix length of 32,
+	// it wants the last 32 bits to be 0, and for 0, 64, and 128 it accepts each address
+	past := uint64(1)<<((128-n)%64) - 1
+	return binary.BigEndian.Uint64(ip[8:])&past == 0
+}
+
+// isDHCPHost reports if dnsmasq accepts s in a dhcp-host line. s can have more
+// fields, with a comma between them.
+func isDHCPHost(s string) bool {
+	for _, f := range strings.Split(s, ",") {
+		if strings.HasPrefix(f, "[") && strings.HasSuffix(f, "]") {
+			if !isDHCPHost6(f[1 : len(f)-1]) {
+				return false
+			}
+		} else if !dhcpHostField.MatchString(f) || dhcpLongLabel.MatchString(f) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // Creates a static IP reseravtion for DHCP
 func (r *Router) DHCPAddStatic(addr, mac, ip string) error {
+	if !isDHCPHost(mac) {
+		return fmt.Errorf("invalid MAC address: %v", mac)
+	}
+	if !isDHCPHost(ip) {
+		return fmt.Errorf("invalid static DHCP address: %v", ip)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.static[mac] = ip
