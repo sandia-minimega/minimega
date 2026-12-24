@@ -123,6 +123,7 @@ func nukeBridgeNames(preExist bool) []string {
 		log.Errorln(err)
 		return nil
 	}
+	defer b.Close()
 
 	scanner := bufio.NewScanner(b)
 	// skip the first line
@@ -136,6 +137,9 @@ func nukeBridgeNames(preExist bool) []string {
 		if (f[1] == "true" && preExist) || f[1] == "false" {
 			ret = append(ret, f[0])
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.Error("unable to read all of the bridges file: %v", err)
 	}
 	log.Debug("nukeBridgeNames got: %v", ret)
 	return ret
