@@ -5,8 +5,14 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // meshTDeploySettings restores the settings of deploy when the test ends.
@@ -15,6 +21,136 @@ func meshTDeploySettings(t *testing.T) {
 
 	flags, stdout, stderr := deployFlags, deployStdout, deployStderr
 	t.Cleanup(func() { deployFlags, deployStdout, deployStderr = flags, stdout, stderr })
+}
+
+// meshTDeploy puts a fake scp, ssh, and sudo first on PATH. It returns the folder
+// that is the remote host, which has a space in its name:
+//   - log has a line for each call of the three tools
+//   - args has the arguments of the minimega that started, one on each line
+//   - starts has a line for each minimega that started
+//   - with a file broken, minimega cannot run, and with a file nosudo, sudo
+//     needs a password
+//
+// scp fails for the host bad.
+func meshTDeploy(t *testing.T) string {
+	t.Helper()
+	meshTDeploySettings(t)
+
+	dir := filepath.Join(t.TempDir(), "a b")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("MESHT", dir)
+
+	cliTWrite(t, dir, "minimega", `#!/bin/sh
+[ -e "$MESHT/broken" ] && { echo "minimega: no libpcap" >&2; exit 127; }
+[ "$1" = -version ] && { echo minimega; exit 0; }
+echo x >> "$MESHT/starts"
+echo to stdout
+echo to stderr >&2
+printf '%s\n' "$@" > "$MESHT/args.tmp" && mv "$MESHT/args.tmp" "$MESHT/args"
+`)
+	nsTTool(t, "scp", `for last; do :; done
+echo "scp ${last%%:*}" >> "$MESHT/log"
+case $last in bad:*) echo "no route to bad"; exit 1 ;; esac
+cp "$MESHT/minimega" "${last#*:}" && chmod +x "${last#*:}"`)
+	nsTTool(t, "ssh", `echo "ssh $3" >> "$MESHT/log"
+for last; do :; done
+case $last in "sh -c "*) ;; *) echo "the login shell is not sh" >&2; exit 1 ;; esac
+exec sh -c "$last"`)
+	nsTTool(t, "sudo", `echo sudo >> "$MESHT/log"
+[ -e "$MESHT/nosudo" ] && { echo "sudo: a password is required" >&2; exit 1; }
+[ "$1" = -b ] && shift
+exec "$@"`)
+
+	return dir
+}
+
+// meshTLines returns the lines of a file of the remote host, and nil when there
+// is no file.
+func meshTLines(dir, name string) []string {
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+// meshTArgs waits for the start of minimega on the remote host, and returns its
+// arguments.
+func meshTArgs(t *testing.T, dir string) []string {
+	t.Helper()
+
+	var args []string
+	polltest.Until(t, "minimega starts on the remote host", func() bool {
+		args = meshTLines(dir, "args")
+		return args != nil
+	})
+	if err := os.Remove(filepath.Join(dir, "args")); err != nil {
+		t.Fatal(err)
+	}
+
+	return args
+}
+
+// Bug: ssh gave no error when minimega did not start on the remote host, because
+// the remote command ended in "&".
+func TestDeployLaunchErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, setup, cmd, want string
+		log                    []string
+	}{
+		{"stdout in a folder that does not exist", "deploy stdout /nonexistent/x", "deploy launch h1",
+			"cannot create /nonexistent/x", []string{"scp h1", "ssh h1"}},
+		{"stderr with sudo", "deploy stderr /nonexistent/x", "deploy launch h1 u sudo",
+			"cannot create /nonexistent/x", []string{"scp u@h1", "ssh u@h1", "sudo"}},
+		{"sudo needs a password", "nosudo", "deploy launch h1 u sudo",
+			"a password is required", []string{"scp u@h1", "ssh u@h1", "sudo"}},
+		{"minimega cannot run", "broken", "deploy launch h1",
+			"no libpcap", []string{"scp h1", "ssh h1"}},
+		{"bad range", "", "deploy launch h[", "unterminated '['", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := meshTDeploy(t)
+			ns := cliTNamespace(t, "deploy-errors")
+			runCmdOK(t, ns, "deploy flags -level=debug")
+			if strings.HasPrefix(tc.setup, "deploy") {
+				runCmdOK(t, ns, tc.setup)
+			} else if tc.setup != "" {
+				cliTWrite(t, dir, tc.setup, "")
+			}
+
+			got := runCmd(t, ns, tc.cmd)[0].Error
+			if !strings.Contains(got, tc.want) || strings.Count(got, "exit status") > 1 {
+				t.Errorf("error = %q, want one error with %q", got, tc.want)
+			}
+			if diff := cmp.Diff(tc.log, meshTLines(dir, "log")); diff != "" {
+				t.Errorf("calls (-want +got):\n%s", diff)
+			}
+			if n := len(meshTLines(dir, "starts")); n != 0 {
+				t.Errorf("minimega started %d times, want 0", n)
+			}
+		})
+	}
+
+	t.Run("one copy fails", func(t *testing.T) {
+		dir := meshTDeploy(t)
+		ns := cliTNamespace(t, "deploy-errors")
+		runCmdOK(t, ns, "deploy flags -level=debug")
+
+		got := runCmd(t, ns, "deploy launch bad,h1")[0].Error
+		if want := "exit status 1: no route to bad\n"; got != want {
+			t.Errorf("error = %q, want %q", got, want)
+		}
+		if diff := cmp.Diff([]string{"scp bad", "scp h1", "ssh h1"}, meshTLines(dir, "log")); diff != "" {
+			t.Errorf("calls (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"-level=debug", "-nostdin=true"}, meshTArgs(t, dir)); diff != "" {
+			t.Errorf("arguments of minimega (-want +got):\n%s", diff)
+		}
+	})
 }
 
 // Bug: commands run in parallel, and the settings of deploy were a data race.

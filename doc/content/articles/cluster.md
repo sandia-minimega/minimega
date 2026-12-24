@@ -227,6 +227,14 @@ The `deploy` command copies the current minimega binary to the nodes
 you specify using `scp`, then launches them with `ssh` using the same
 set of command line flags as the minimega instance that ran `deploy`.
 
+`deploy launch` gives an error when the binary cannot run on a node, when
+`sudo` needs a password, or when an output file cannot be opened. It does not
+see a minimega that ends later.
+
+On each node, `sh` reads the text of `deploy flags`, `deploy stdout`, and
+`deploy stderr`. A variable that only `bash` sets, such as `$HOSTNAME`, can be
+empty there.
+
 After a minute or so, the other instances of minimega should have located
 each other and created a communications mesh. You can check the status
 like this:

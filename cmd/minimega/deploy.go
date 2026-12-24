@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"github.com/sandia-minimega/minimega/v2/pkg/ranges"
@@ -131,17 +132,20 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	log.Debug("remotePath: %v", remotePath)
 
 	// copy minimega
-	errs := deployCopy(hostsExpanded, user, remotePath)
+	copied, errs := deployCopy(hostsExpanded, user, remotePath)
 
-	// launch minimega on each remote node
-	errs2 := deployRun(hostsExpanded, user, remotePath, sudo)
+	// launch minimega on each remote node that has the copy
+	errs2 := deployRun(copied, user, remotePath, sudo)
 
 	return makeErrSlice(append(errs, errs2...))
 }
 
-func deployCopy(hosts []string, user, remotePath string) []error {
+// deployCopy copies minimega to each host. It returns the hosts that have the
+// copy, and the errors of the others.
+func deployCopy(hosts []string, user, remotePath string) ([]string, []error) {
 	log.Debug("deployCopy: %v, %v", hosts, user)
 
+	var copied []string
 	var errs []error
 
 	minimegaBinary := fmt.Sprintf("/proc/%v/exe", os.Getpid())
@@ -159,10 +163,12 @@ func deployCopy(hosts []string, user, remotePath string) []error {
 		out, err := processWrapper(command...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			continue
 		}
+		copied = append(copied, host)
 	}
 
-	return errs
+	return copied, errs
 }
 
 func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
@@ -170,27 +176,7 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 
 	var errs []error
 
-	// minimega command
-	flags := deployGetFlags()
-	log.Debug("minimega flags: %v", flags)
-
-	deployLock.Lock()
-	stdout, stderr := deployStdout, deployStderr
-	deployLock.Unlock()
-
-	if stdout == "" {
-		stdout = "/dev/null"
-	}
-	if stderr == "" {
-		stderr = "/dev/null"
-	}
-
-	var minimegaCommand string
-	if sudo {
-		minimegaCommand = fmt.Sprintf("sudo -b nohup %v %v > %v 2> %v &", remotePath, flags, stdout, stderr)
-	} else {
-		minimegaCommand = fmt.Sprintf("nohup %v %v > %v 2>%v &", remotePath, flags, stdout, stderr)
-	}
+	minimegaCommand := deployCommand(remotePath, sudo)
 
 	for _, host := range hosts {
 		command := []string{"ssh", "-o", "StrictHostKeyChecking=no"}
@@ -209,6 +195,39 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 	}
 
 	return errs
+}
+
+// deployCommand returns the command that starts minimega on a remote host. The
+// status of a command in the background is lost, so the script first runs
+// "minimega -version" and opens the output files in the foreground.
+func deployCommand(remotePath string, sudo bool) string {
+	flags := deployGetFlags()
+	log.Debug("minimega flags: %v", flags)
+
+	deployLock.Lock()
+	stdout, stderr := deployStdout, deployStderr
+	deployLock.Unlock()
+
+	if stdout == "" {
+		stdout = "/dev/null"
+	}
+	if stderr == "" {
+		stderr = "/dev/null"
+	}
+
+	minimega := qmp.ShellQuote(remotePath)
+	check, start := minimega, "nohup "+minimega
+	if sudo {
+		// the sudo rule of a user can allow only nohup
+		check, start = "sudo "+start, "sudo -b "+start
+	}
+
+	// no space after "2>", so that stderr can be "&1"
+	script := fmt.Sprintf("%v -version > /dev/null && exec > %v 2>%v && { %v %v & }",
+		check, stdout, stderr, start, flags)
+
+	// the login shell can have another syntax
+	return "sh -c " + qmp.ShellQuote(script)
 }
 
 func deployGetFlags() string {
