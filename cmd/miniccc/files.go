@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,6 +53,9 @@ func sendFiles(ID int, files []string, s *session) error {
 	return errors.Join(errs...)
 }
 
+// volumeName is a variable, because it finds a volume only on Windows.
+var volumeName = filepath.VolumeName
+
 func sendFile(ID int, filename string, s *session) error {
 	log.Debug("sendFile: %v for command %v", filename, ID)
 
@@ -63,10 +68,21 @@ func sendFile(ID int, filename string, s *session) error {
 	// returns nil. Keep that error for the response of the command.
 	var failed error
 
+	path, err := absPath(filename)
+	if err != nil {
+		return err
+	}
+	// on Windows, a path with a drive is not below "/"
+	root := volumeName(path) + string(filepath.Separator)
+
 	// TODO: Change PART_SIZE based on memory size?
-	err := ron.SendFileFrom(openFile, "/", filename, ID, ron.PART_SIZE, func(m *ron.Message) error {
+	err = ron.SendFileFrom(openFile, root, path, ID, ron.PART_SIZE, func(m *ron.Message) error {
 		if m.Error != "" {
 			failed = fmt.Errorf("file %v: %v", filename, m.Error)
+		}
+		if drive := volumeName(filename); drive != "" {
+			// C:\f and D:\f are different files
+			m.File.Name = strings.TrimSuffix(drive, ":") + "/" + filepath.ToSlash(m.File.Name)
 		}
 		return s.send(m)
 	})
@@ -109,6 +125,20 @@ func openFile(path string) (*os.File, error) {
 	}
 
 	return f, nil
+}
+
+// absPath is filepath.Abs, but it does not clean the path: after a link, ".." is
+// the parent of its target.
+func absPath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Abs(path) // knows the forms \dir and C:file
+	}
+
+	dir, err := os.Getwd()
+	return dir + "/" + path, err
 }
 
 // How long to wait for the next chunk of a file before we give up.

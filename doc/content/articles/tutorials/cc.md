@@ -409,7 +409,8 @@ After the client responds to the `cc exec` command, we can check the output.
 ### Receiving Files
 
 Receiving files is just like sending files, except that you can specify any
-path on the client to receive files from. Globs (wildcards) work with receiving
+path on the client to receive files from. A relative path starts at the
+directory that miniccc runs in. Globs (wildcards) work with receiving
 files too, so you can receive entire directories of files. miniccc refuses a
 named pipe and a character device, such as `/dev/zero`, because the read may
 never end.

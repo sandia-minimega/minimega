@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 )
 
@@ -506,6 +508,63 @@ func TestRecvFilesFailedTransferKeepsExistingFile(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(dir, "a"))
 	if string(got) != "old" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// Bug: "cc recv" of a relative path always failed.
+func TestSendFilesRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("f.txt", []byte("data"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf))
+	t.Cleanup(func() { setEncoder(nil) })
+
+	if err := sendFiles(1, []string{"*.txt"}, newSession(nil)); err != nil {
+		t.Fatal(err)
+	}
+	m := lastSent(t, &buf)
+	want := &ron.File{ID: 1, Name: strings.TrimPrefix(dir, "/") + "/f.txt", Perm: 0640, Data: []byte("data")}
+	if diff := cmp.Diff(want, m.File); diff != "" {
+		t.Errorf("first chunk (-want +got):\n%s", diff)
+	}
+
+	// link/.. is the parent of the target
+	target := t.TempDir()
+	if err := errors.Join(os.Mkdir(target+"/sub", 0755), os.WriteFile(target+"/f.txt", []byte("target"), 0640), os.Symlink(target+"/sub", "link")); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	setEncoder(gob.NewEncoder(&buf))
+	if err := sendFiles(1, []string{"link/../f.txt"}, newSession(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(lastSent(t, &buf).File.Data); got != "target" {
+		t.Errorf("data of link/../f.txt = %q, want %q", got, "target")
+	}
+}
+
+// Bug: on Windows, a path with a drive always failed.
+func TestSendFilesDrive(t *testing.T) {
+	drive := filepath.Join(t.TempDir(), "C:")
+	if err := errors.Join(os.Mkdir(drive, 0755), os.WriteFile(drive+"/f.txt", []byte("data"), 0640)); err != nil {
+		t.Fatal(err)
+	}
+	setVar(t, &volumeName, func(path string) string {
+		dir, _, _ := strings.Cut(path, ":")
+		return dir + ":"
+	})
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf))
+	t.Cleanup(func() { setEncoder(nil) })
+
+	if err := sendFiles(1, []string{drive + "/f.txt"}, newSession(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := lastSent(t, &buf).File.Name, strings.TrimSuffix(drive, ":")+"/f.txt"; got != want {
+		t.Errorf("name of the file = %q, want %q", got, want)
 	}
 }
 
