@@ -5,8 +5,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -270,8 +272,9 @@ each host and bridge. A bridge has at most 32 mirrors. See "bridge mirrors".`,
 	{ // clear capture
 		HelpShort: "reset capture state",
 		HelpLong: `
-Resets state for captures across the namespace. With netflow or pcap, stops
-only the captures of that type. See "help capture" for more information.`,
+Resets state for captures across the namespace. This also stops the namespace
+captures that this node or a host of the namespace started. With netflow or
+pcap, stops only the captures of that type. See "help capture" for more information.`,
 		Patterns: []string{
 			"clear capture [netflow,pcap]",
 		},
@@ -440,18 +443,27 @@ func wrapClearCapture(fn minicli.CLIFunc) minicli.CLIFunc {
 }
 
 func cliCaptureClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	var err error
 	if !c.BoolArgs["netflow"] {
+		// the mesh returns only one response, so do not leave this to wrapClearCapture
+		list := nsHeads.list(ns.Name)
+		if c.Source != SourceMeshage {
+			// a second stop would remove the captures that failed in wrapClearCapture
+			list = slices.DeleteFunc(list, (*headCapture).stopAsked)
+		}
+		_, err = nsCaptureStopList(list, nsCaptureStopWait+nsCaptureStopGrace)
+
 		nsCaptureStopMembers(ns.Name)
 	}
 
 	switch {
 	case c.BoolArgs["pcap"]:
-		return ns.captures.StopType("pcap")
+		return errors.Join(err, ns.captures.StopType("pcap"))
 	case c.BoolArgs["netflow"]:
 		return ns.captures.StopType("netflow")
 	}
 
-	return ns.captures.StopAll()
+	return errors.Join(err, ns.captures.StopAll())
 }
 
 // cliCapturePcap manages the CLI for starting and stopping captures to pcap.
