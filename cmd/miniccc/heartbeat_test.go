@@ -214,10 +214,6 @@ func TestPeriodicReadsLastHeartbeatUnderLock(t *testing.T) {
 	queueState(t)
 	setEncoder(gob.NewEncoder(io.Discard))
 
-	old := HeartbeatRate
-	HeartbeatRate = time.Millisecond
-	t.Cleanup(func() { HeartbeatRate = old })
-
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {

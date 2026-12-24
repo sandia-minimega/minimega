@@ -6,11 +6,15 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 )
 
 func TestMain(m *testing.M) {
+	// Set here and not in a test: a heartbeat goroutine can read it until it ends.
+	HeartbeatRate = 20 * time.Millisecond
+
 	goleak.VerifyTestMain(m)
 }
 

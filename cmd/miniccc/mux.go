@@ -84,7 +84,7 @@ func mux(s *session) {
 		case ron.MESSAGE_COMMAND:
 			dispatchCommands(s, m.Commands)
 		case ron.MESSAGE_FILE:
-			fileMessage(s, &m)
+			err = fileMessage(s, &m)
 		case ron.MESSAGE_TUNNEL:
 			_, err = remote.Write(m.Tunnel)
 		case ron.MESSAGE_PIPE:
@@ -114,8 +114,9 @@ func mux(s *session) {
 }
 
 // fileMessage gives a chunk of a file to the update or to the command handler
-// of s.
-func fileMessage(s *session, m *ron.Message) {
+// of s. It fails when no command takes the chunks, because mux must not wait for
+// good.
+func fileMessage(s *session, m *ron.Message) error {
 	if m.File != nil && m.File.Update {
 		if m.Error != "" {
 			abortUpdate()
@@ -123,15 +124,20 @@ func fileMessage(s *session, m *ron.Message) {
 		} else if err := handleUpdateFile(m.File); err != nil {
 			log.Error("miniccc auto-update: %v", err)
 		}
-		return
+		return nil
 	}
 
 	if m.File == nil {
 		log.Error("file message without a file: %v", m.Error)
-		return
+		return nil
 	}
 
-	s.files <- m
+	select {
+	case s.files <- m:
+		return nil
+	case <-time.After(fileIdleTimeout):
+		return fmt.Errorf("no command takes the chunks of file %v", m.File.Name)
+	}
 }
 
 // waitToRedial ends s, then waits before the agent dials again. acked is true
