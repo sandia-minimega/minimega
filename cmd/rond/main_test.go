@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -18,19 +19,22 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	for i := range cliHandlers {
-		minicli.MustRegister(&cliHandlers[i])
-	}
-	hostname = "h"
+	// main registers the handlers itself
+	if os.Getenv(mainEnv) == "" {
+		for i := range cliHandlers {
+			minicli.MustRegister(&cliHandlers[i])
+		}
+		hostname = "h"
 
-	// no command of rond has two responses
-	minicli.MustRegister(&minicli.Handler{
-		Patterns: []string{"test-two"},
-		Call: func(_ *minicli.Command, out chan<- minicli.Responses) {
-			out <- minicli.Responses{{Host: hostname, Response: "one"}}
-			out <- minicli.Responses{{Host: hostname, Response: "two"}}
-		},
-	})
+		// no command of rond has two responses
+		minicli.MustRegister(&minicli.Handler{
+			Patterns: []string{"test-two"},
+			Call: func(_ *minicli.Command, out chan<- minicli.Responses) {
+				out <- minicli.Responses{{Host: hostname, Response: "one"}}
+				out <- minicli.Responses{{Host: hostname, Response: "two"}}
+			},
+		})
+	}
 
 	goleak.VerifyTestMain(m)
 }

@@ -194,16 +194,16 @@ func commandSocketHandle(c net.Conn) {
 		var r Request
 
 		if err = dec.Decode(&r); err != nil {
-			log.Errorln(err)
-			return
+			break
 		}
 
 		log.Debug("got commands from socket: `%v`", r.Command)
 
-		resps, err := minicli.ProcessString(r.Command, false)
-		if err != nil {
-			log.Errorln(err)
-			return
+		resps, cmdErr := minicli.ProcessString(r.Command, false)
+		if cmdErr != nil {
+			resp := &minicli.Response{Host: hostname, Error: cmdErr.Error()}
+			err = sendLocalResp(enc, minicli.Responses{resp}, false)
+			continue
 		}
 
 		// HAX: Work around so that we can add the more boolean.
@@ -225,6 +225,8 @@ func commandSocketHandle(c net.Conn) {
 			err = sendLocalResp(enc, prev, false)
 		}
 	}
+
+	log.Errorln(err)
 }
 
 func sendLocalResp(enc *json.Encoder, resp minicli.Responses, more bool) error {

@@ -84,6 +84,8 @@ func TestCommandSocket(t *testing.T) {
 		{"filter", "h: (*ron.Filter)(nil)", ""},
 		{"clear filter", "", ""},
 		{"filter x", "", "Error (h): malformed id=value pair: x"},
+		// a command that does not parse ended the connection with no error
+		{"nosuch", "", "Error (h): invalid command: `nosuch`"},
 		{"# comment", "", ""},
 		{"filter", "h: (*ron.Filter)(nil)", ""},
 	} {
