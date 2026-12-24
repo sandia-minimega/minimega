@@ -1222,7 +1222,17 @@ func (o *ospf) String() string {
 }
 
 // Adds interface,network and/or filter information for OSPF
-func (r *Router) RouteOSPFAdd(area, iface, filter string) {
+func (r *Router) RouteOSPFAdd(area, iface, filter string) error {
+	if iface != "" && iface != "lo" {
+		n, err := strconv.Atoi(iface)
+		if err != nil {
+			return fmt.Errorf("invalid network: %v : %v", iface, err)
+		}
+		if n < 0 || n >= len(r.IPs) {
+			return fmt.Errorf("no such network index: %v", n)
+		}
+	}
+
 	o := r.ospfFindOrCreate(area)
 	if _, ok := o.interfaces[iface]; iface != "" && !ok {
 		o.interfaces[iface] = make(map[string]string)
@@ -1234,6 +1244,8 @@ func (r *Router) RouteOSPFAdd(area, iface, filter string) {
 			o.prefixes[filter] = true
 		}
 	}
+
+	return nil
 }
 
 func (r *Router) RouteOSPFOption(area, iface, option, value string) {

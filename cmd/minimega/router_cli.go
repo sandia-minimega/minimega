@@ -392,14 +392,16 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			area := c.StringArgs["area"]
 			if c.StringArgs["network"] != "" {
 				iface := c.StringArgs["network"]
-				rtr.RouteOSPFAdd(area, iface, "")
+				if err := rtr.RouteOSPFAdd(area, iface, ""); err != nil {
+					return err
+				}
 
 				if opt := c.StringArgs["option"]; opt != "" {
 					rtr.RouteOSPFOption(area, iface, opt, c.StringArgs["value"])
 				}
 			} else if c.BoolArgs["export"] {
 				filter := c.StringArgs["Ipv4/Mask"]
-				rtr.RouteOSPFAdd(area, "", filter)
+				return rtr.RouteOSPFAdd(area, "", filter)
 			}
 		} else if c.BoolArgs["bgp"] {
 			var ip string

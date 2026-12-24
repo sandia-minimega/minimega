@@ -182,6 +182,10 @@ func TestRouterErrors(t *testing.T) {
 		// Bug: BIRD refused its whole config for an ID that is not IPv4.
 		{"router rtr rid 2001:db8::1", "invalid routerid: 2001:db8::1"},
 		{"router rtr rid ::ffff:1.1.1.1", "invalid routerid: ::ffff:1.1.1.1"},
+		// Bug: an OSPF interface that the VM does not have gave no error.
+		{"router rtr route ospf 0 3", "no such network index: 3"},
+		{"router rtr route ospf 1 -1 cost 10", "no such network index: -1"},
+		{"router rtr route ospf 0 x", "invalid network: x : " + notNumber},
 		{"router rtr dhcp x netmask 255.0.0.0", "invalid listen address: x: netmask needs an IPv4 address"},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},
@@ -251,6 +255,7 @@ func TestRouterChoices(t *testing.T) {
 		{"fw default drop", "fw default drop"},
 		{"fw default accept", "fw default accept"},
 		{"fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp", "fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp"},
+		{"route ospf 0 lo", "bird ospf 0 lo"},
 	} {
 		runCmdOK(t, ns, "router rtr "+tc.args)
 		if got := rtrTLines(t, ns.FindRouter(vm)); !slices.Contains(got, tc.want) {
