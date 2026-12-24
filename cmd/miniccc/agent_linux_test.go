@@ -381,3 +381,16 @@ func TestMuxReconnects(t *testing.T) {
 		t.Error("the agent dialed again after an unknown message")
 	}
 }
+
+// A client on a serial port with no UUID takes the one that the server sends.
+func TestMuxAdoptsUUID(t *testing.T) {
+	a := startAgent(t, "", nil)
+	h := a.accept(t)
+
+	if m := h.next(t, ron.MESSAGE_CLIENT); m.UUID != "" {
+		t.Errorf("handshake with the UUID %q, want none", m.UUID)
+	}
+	if m := h.next(t, ron.MESSAGE_CLIENT); m.UUID != agentUUID {
+		t.Errorf("heartbeat with the UUID %q, want %q", m.UUID, agentUUID)
+	}
+}

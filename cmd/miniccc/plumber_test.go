@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/gob"
+	"io"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // A new server connection knows no pipes. The agent must announce the pipes it
@@ -258,4 +261,57 @@ func TestPipeMessageDuringSlowSend(t *testing.T) {
 	polltest.Within(t, "the message of the server", func() {
 		pipeMessage(&ron.Message{Pipe: "slow", PipeMode: ron.PIPE_DATA, PipeData: "x\n"})
 	})
+}
+
+// The server closes the readers of a pipe, and the client tells the server that
+// it has no more.
+func TestPipeMessageClosesReader(t *testing.T) {
+	msgs := fakeServer(t)
+
+	r, err := NewPlumberReader("closing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeMessage(&ron.Message{Pipe: "closing", PipeMode: ron.PIPE_DATA, PipeData: "last\n"})
+	pipeMessage(&ron.Message{Pipe: "closing", PipeMode: ron.PIPE_CLOSE_READER})
+	pipeMessage(&ron.Message{Pipe: "nosuch", PipeMode: ron.PIPE_CLOSE_READER}) // only logs
+
+	polltest.Within(t, "the end of the reader", func() {
+		if got := <-r.C; got != "last\n" {
+			t.Errorf("reader got %q, want the value before the close", got)
+		}
+		<-r.Done
+	})
+	for _, want := range []int{ron.PIPE_NEW_READER, ron.PIPE_CLOSE_READER} {
+		select {
+		case m := <-msgs:
+			if m.Pipe != "closing" || m.PipeMode != want {
+				t.Errorf("message = %+v, want mode %v", m, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no message with the mode %v", want)
+		}
+	}
+}
+
+// A writer goes on while the client is not connected. Its lines are lost, and
+// each loss is in the log.
+func TestPlumberWriterWhileDisconnected(t *testing.T) {
+	var logs safeBuffer
+	log.AddLogger("test-writer", &logs, log.ERROR, false)
+	defer log.DelLogger("test-writer")
+
+	setEncoder(gob.NewEncoder(io.Discard))
+	w, err := NewPlumberWriter("lost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setEncoder(nil)
+	polltest.Within(t, "the writes", func() {
+		w <- "one\n"
+		w <- "two\n"
+		close(w)
+	})
+	// two lines and the close of the writer
+	polltest.Until(t, "the log has three errors", func() bool { return strings.Count(logs.String(), errNotConnected.Error()) == 3 })
 }

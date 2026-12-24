@@ -558,6 +558,15 @@ func TestSendFilesFailsWhenConnectionLost(t *testing.T) {
 	}
 }
 
+// A file that cannot be read has no hash, so the server sends it.
+func TestHashFileUnreadable(t *testing.T) {
+	for _, name := range []string{t.TempDir(), "/nosuch"} {
+		if n, sum := hashFile(name); n != 0 || sum != "" {
+			t.Errorf("hashFile(%v) = %v, %q, want no hash", name, n, sum)
+		}
+	}
+}
+
 // Chunks of one file in any order, with any content: the file arrives only if
 // each chunk continues the chunks before it, and nothing else stays.
 func FuzzRecvFileChunks(f *testing.F) {

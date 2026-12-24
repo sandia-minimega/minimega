@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -156,6 +157,23 @@ func TestUfsSplitRequest(t *testing.T) {
 			t.Fatalf("cut at %d: answer %v, want Rversion", i, protocol.RPCNames[typ])
 		}
 	}
+}
+
+// "cc mount" shares the whole file system of the guest. A second open does not
+// disturb the session, and messages with no session do nothing.
+func TestUfsServesGuest(t *testing.T) {
+	ufsMessage(&ron.Message{UfsMode: ron.UFS_DATA, Tunnel: []byte("x")})
+	ufsMessage(&ron.Message{UfsMode: ron.UFS_CLOSE})
+
+	name := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(name, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	u := openUFS(t, "")
+	u.walk(strings.Split(name[1:], "/")...)
+	ufsMessage(&ron.Message{UfsMode: ron.UFS_OPEN})
+	u.do(protocol.Ropen, openRequest)
+	u.read("data")
 }
 
 // Bug: after a lost connection, the agent refused the files of the next mount

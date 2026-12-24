@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -179,4 +180,67 @@ func TestExchangeMagicErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "reading magic bytes") {
 		t.Fatalf("server closed after the magic bytes: %v", err)
 	}
+}
+
+// dial tries again after an error, and closes the connection of a server that
+// does not answer the magic bytes.
+func TestDialTCPRetries(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	served := make(chan error, 1)
+	go func() {
+		first, err := l.Accept()
+		if err != nil {
+			served <- err
+			return
+		}
+		io.WriteString(first, "no")
+		first.(*net.TCPConn).CloseWrite()
+		_, err = io.Copy(io.Discard, first) // until the client closes it
+		first.Close()
+		second, err2 := l.Accept()
+		if err := errors.Join(err, err2); err != nil {
+			served <- err
+			return
+		}
+		io.CopyN(second, second, 3)
+		served <- second.Close()
+	}()
+
+	setVar(t, f_family, "tcp")
+	setVar(t, f_parent, "127.0.0.1")
+	setVar(t, f_port, l.Addr().(*net.TCPAddr).Port)
+	setVar(t, &RetryInterval, time.Millisecond)
+	setVar(t, &Retries, 2)
+	t.Cleanup(func() {
+		setEncoder(nil)
+		client.conn, client.dec = nil, nil
+	})
+	if err := dial(); err != nil {
+		t.Fatal(err)
+	}
+	client.conn.Close()
+	if err := <-served; err != nil {
+		t.Error(err)
+	}
+}
+
+func FuzzExchangeMagic(f *testing.F) {
+	for _, s := range []string{"RON", "xRORON", "RO", ""} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		err := exchangeMagic(readWriter{bytes.NewReader(data), io.Discard}, 5*time.Second)
+		if ok := bytes.Contains(data, []byte("RON")); (err == nil) != ok {
+			t.Errorf("exchangeMagic(%q) = %v", data, err)
+		}
+	})
+}
+
+type readWriter struct {
+	io.Reader
+	io.Writer
 }

@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -128,6 +129,26 @@ func TestProbeReportsHashAndCapability(t *testing.T) {
 	}
 }
 
+// A client that cannot replace its binary reports no capability.
+func TestProbeWithoutUpdate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path string
+		err  error
+		hash bool
+	}{
+		"no folder that root can write to": {path: "/proc/self/exe", hash: true},
+		"no binary":                        {path: "/nosuch"},
+		"no path":                          {err: errors.New("no path")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := &updater{executable: func() (string, error) { return tc.path, tc.err }}
+			if sum, caps := u.probe(); (sum != "") != tc.hash || len(caps) != 0 {
+				t.Errorf("probe = %q, %v, want a hash %v and no capability", sum, caps, tc.hash)
+			}
+		})
+	}
+}
+
 func TestHeartbeatReportsUpdateInfo(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
@@ -178,26 +199,6 @@ func TestExitForRestartExitsWithError(t *testing.T) {
 	}
 }
 
-// A client that cannot replace its binary reports no capability.
-func TestProbeWithoutUpdate(t *testing.T) {
-	for name, tc := range map[string]struct {
-		path string
-		err  error
-		hash bool
-	}{
-		"no folder that root can write to": {path: "/proc/self/exe", hash: true},
-		"no binary":                        {path: "/nosuch"},
-		"no path":                          {err: errors.New("no path")},
-	} {
-		t.Run(name, func(t *testing.T) {
-			u := &updater{executable: func() (string, error) { return tc.path, tc.err }}
-			if sum, caps := u.probe(); (sum != "") != tc.hash || len(caps) != 0 {
-				t.Errorf("probe = %q, %v, want a hash %v and no capability", sum, caps, tc.hash)
-			}
-		})
-	}
-}
-
 // Bug: an update with a missing chunk was installed with a hole.
 func TestUpdateMissingChunk(t *testing.T) {
 	u, path, calls := newTestUpdater(t, 0755)
@@ -234,5 +235,87 @@ func TestUpdateServerErrorMessage(t *testing.T) {
 	}
 	if _, err := os.Stat(updateTempPath(path)); !os.IsNotExist(err) || len(*calls) != 0 {
 		t.Errorf("staged file: %v, restarts: %v, want none", err, *calls)
+	}
+}
+
+// An update that fails leaves the client as it was, and the next one works.
+func TestUpdateErrors(t *testing.T) {
+	binary := &ron.File{Data: []byte("new"), EOF: true}
+	for name, tc := range map[string]struct {
+		file *ron.File
+		set  func(t *testing.T, u *updater, path string)
+		want string
+	}{
+		"no file": {nil, nil, "missing update file"},
+		"no path": {binary, func(_ *testing.T, u *updater, _ string) {
+			u.executable = func() (string, error) { return "", errors.New("no path") }
+		}, "no path"},
+		"no binary": {binary, func(_ *testing.T, u *updater, _ string) {
+			u.executable = func() (string, error) { return "/nosuch", nil }
+		}, "stat /nosuch"},
+		"no staging": {binary, func(t *testing.T, _ *updater, path string) { fullFolder(t, updateTempPath(path)) }, "directory not empty"},
+		"no restart": {binary, func(_ *testing.T, u *updater, _ string) {
+			u.restart = func(string, string) error { return errors.New("no restart") }
+		}, "no restart"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u, path, calls := newTestUpdater(t, 0755)
+			working := *u
+			if tc.set != nil {
+				tc.set(t, u, path)
+			}
+			if err := u.handle(tc.file); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if fi, err := os.Stat(updateTempPath(path)); err == nil && !fi.IsDir() {
+				t.Error("the staged file stays")
+			}
+
+			os.RemoveAll(updateTempPath(path))
+			u.executable, u.restart = working.executable, working.restart
+			if err := u.handle(binary); err != nil || len(*calls) != 1 {
+				t.Errorf("next update: %v, %d restarts", err, len(*calls))
+			}
+		})
+	}
+}
+
+// fullFolder makes a folder that os.Remove cannot remove.
+func fullFolder(t *testing.T, path string) {
+	t.Helper()
+
+	if err := os.MkdirAll(filepath.Join(path, "x"), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// If the new binary cannot be installed, the old one stays and the client does
+// not exit.
+func TestInstallUpdateErrors(t *testing.T) {
+	for name, set := range map[string]func(t *testing.T, path, update string){
+		"backup in use": func(t *testing.T, path, _ string) { fullFolder(t, updateBackupPath(path)) },
+		"no update":     func(_ *testing.T, _, update string) { os.Remove(update) },
+		"no binary":     func(_ *testing.T, path, _ string) { os.Remove(path) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "miniccc")
+			update := updateTempPath(path)
+			for f, data := range map[string]string{path: "old", update: "new"} {
+				if err := os.WriteFile(f, []byte(data), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set(t, path, update)
+
+			if err := exitForRestart(path, update, func(int) { t.Error("the client exits") }); err == nil {
+				t.Error("exitForRestart succeeded")
+			}
+			if err := restartUpdated(path, update); err == nil {
+				t.Error("restartUpdated succeeded")
+			}
+			if got, _ := os.ReadFile(path); string(got) != "old" && name != "no binary" {
+				t.Errorf("binary = %q, want the old one", got)
+			}
+		})
 	}
 }

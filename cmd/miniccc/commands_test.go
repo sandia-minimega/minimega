@@ -20,6 +20,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -1606,6 +1607,92 @@ func TestRunCommandReportsPipeError(t *testing.T) {
 			t.Errorf("%v: the command ran without its pipe", name)
 		}
 	}
+}
+
+// The session option does nothing on Linux, but an unknown one is an error.
+func TestRunCommandSession(t *testing.T) {
+	newProcessTable(t)
+
+	for session, want := range map[ron.Session][]any{
+		ron.SessionUser: {"hi\n", "", 0},
+		"x":             {"", "unknown session: x", -1},
+	} {
+		stdout, stderr, code := runCommand(&ron.Command{Command: []string{"echo", "hi"}, Session: session})
+		if got := []any{stdout, stderr, code}; !reflect.DeepEqual(got, want) {
+			t.Errorf("session %v: got %q, want %q", session, got, want)
+		}
+	}
+}
+
+func TestRunCommandNotFound(t *testing.T) {
+	setVar(t, f_path, "/nosuch")
+
+	for name, want := range map[string]string{
+		"nosuch-prog": `exec: "/nosuch/files/nosuch-prog": stat /nosuch/files/nosuch-prog: no such file or directory`,
+		"./nosuch":    `exec: "./nosuch": executable file not found in $PATH`,
+	} {
+		if _, stderr, code := runCommand(&ron.Command{Command: []string{name}}); stderr != want || code != -1 {
+			t.Errorf("%v: stderr %q, exit code %v, want %q and -1", name, stderr, code, want)
+		}
+	}
+}
+
+func TestKillUnknownPID(t *testing.T) {
+	newProcessTable(t)
+	var logs safeBuffer
+	log.AddLogger("test-kill-pid", &logs, log.ERROR, false)
+	defer log.DelLogger("test-kill-pid")
+
+	kill(4194305) // more than the largest PID of Linux
+	if got := logs.String(); !strings.Contains(got, "no such process: 4194305") {
+		t.Errorf("log = %q, want the error", got)
+	}
+}
+
+// A UDP test passes only when the endpoint answers the packet.
+func TestTestConnectUDP(t *testing.T) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	go func() {
+		buf := make([]byte, 16)
+		for {
+			n, addr, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if string(buf[:n]) == "ping" {
+				conn.WriteTo([]byte("pong"), addr)
+			}
+		}
+	}()
+
+	host := conn.LocalAddr().String()
+	for packet, want := range map[string]string{"ping": " | pass", "other": " | fail", "": " | fail"} {
+		if got, stderr := testConnect(&ron.ConnTest{Endpoint: "udp://" + host, Packet: []byte(packet), Wait: 5 * time.Second}); got != host+want || stderr != "" {
+			t.Errorf("packet %q: got %q %q, want %q", packet, got, stderr, host+want)
+		}
+	}
+
+	const bad = "tcp://h:port"
+	if got, stderr := testConnect(&ron.ConnTest{Endpoint: bad}); got != "" || !strings.HasPrefix(stderr, "unable to parse test URI "+bad) {
+		t.Errorf("bad endpoint: got %q %q, want an error", got, stderr)
+	}
+}
+
+func TestBothDone(t *testing.T) {
+	a, b := make(chan struct{}), make(chan struct{})
+	both := bothDone(a, b)
+	close(b)
+	select {
+	case <-both:
+		t.Fatal("done before the first channel")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(a)
+	polltest.Within(t, "both channels", func() { <-both })
 }
 
 // Each command runs in the order of the IDs, also when the connection is lost

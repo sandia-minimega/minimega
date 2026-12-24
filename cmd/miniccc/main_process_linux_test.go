@@ -6,14 +6,19 @@ package main
 
 import (
 	"flag"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
@@ -139,5 +144,175 @@ func TestMainOneShot(t *testing.T) {
 				t.Errorf("stderr = %.300q, want %q", got, tc.stderr)
 			}
 		})
+	}
+}
+
+// One agent with the programs that connect to it, and its end by a signal.
+func TestMainAgent(t *testing.T) {
+	s := newCCServer(t)
+	dir := filepath.Dir(s.sock)
+	uuid := filepath.Join(dir, "uuid")
+	if err := os.WriteFile(uuid, []byte(strings.ToUpper(agentUUID)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// a socket that an agent left behind
+	if err := os.WriteFile(filepath.Join(dir, "miniccc"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	agent := newProc(t, "-family", "unix", "-parent", s.sock, "-path", dir)
+	agent.Env = append(agent.Env, mainUUIDEnv+"="+uuid)
+	agent.start(t)
+	s.connected(t)
+	pidFile := filepath.Join(dir, "miniccc.pid")
+	if got, err := os.ReadFile(pidFile); err != nil || string(got) != strconv.Itoa(agent.Process.Pid) {
+		t.Errorf("pid file = %q, %v, want %v", got, err, agent.Process.Pid)
+	}
+	polltest.Until(t, "the command socket exists", func() bool {
+		fi, err := os.Stat(filepath.Join(dir, "miniccc"))
+		return err == nil && fi.Mode()&os.ModeSocket != 0
+	})
+
+	if tag := newProc(t, "-path", dir, "-tag", "k", "v").start(t); tag.status(t) != 0 {
+		t.Errorf("-tag: %v, %v", tag.ProcessState, tag.stderr.String())
+	}
+	polltest.Until(t, "the server has the tag", func() bool { return s.vm.tag("k") == "v" })
+
+	// -pipe writes its input to the pipe, and the lines of the pipe to stdout
+	lines := s.plumber.NewReader("p")
+	defer lines.Close()
+	pipe := newProc(t, "-path", dir, "-pipe", "p")
+	in, err := pipe.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe.start(t)
+	io.WriteString(in, "from the guest\n")
+	select {
+	case got := <-lines.C:
+		if got != "from the guest\n" {
+			t.Errorf("line = %q", got)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("no line from -pipe")
+	}
+	lines.Close()
+	s.plumber.Write("p", "from the host\n")
+	polltest.Until(t, "-pipe prints the line", func() bool { return strings.HasSuffix(pipe.stdout.String(), "from the host\n") })
+	in.Close()
+	if pipe.status(t) != 0 {
+		t.Errorf("-pipe: %v, %v", pipe.ProcessState, pipe.stderr.String())
+	}
+
+	// the agent ends the pipes that are still open
+	open := newProc(t, "-path", dir, "-pipe", "p2")
+	if _, err := open.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	open.start(t)
+	polltest.UntilWithin(t, "the second pipe is open", 30*time.Second, func() bool {
+		return slices.ContainsFunc(s.plumber.Pipes(), func(p *miniplumber.Pipe) bool { return p.Name() == "p2" && p.NumReaders() == 1 })
+	})
+	agent.Process.Signal(syscall.SIGTERM)
+	if agent.status(t) != 0 || open.status(t) != 0 {
+		t.Errorf("after SIGTERM: agent %v, -pipe %v %v", agent.ProcessState, open.ProcessState, open.stderr.String())
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Errorf("pid file after the end: %v", err)
+	}
+	if got := agent.stderr.String(); got != "" {
+		t.Errorf("stderr of the agent: %v", got)
+	}
+}
+
+// The agent replaces its binary and runs the new one with the same arguments
+// and the same PID.
+func TestMainUpdate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "miniccc")
+	for name, data := range map[string]string{path: "old", updateTempPath(path): "#!/bin/sh\necho new $$ \"$@\"\n"} {
+		if err := os.WriteFile(name, []byte(data), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := newProc(t, "-uuid", "a")
+	p.Env = append(p.Env, mainUpdateEnv+"="+path)
+	p.start(t)
+	if got, want := p.status(t), 0; got != want {
+		t.Errorf("exit status %v, want %v: %v", got, want, p.stderr.String())
+	}
+	if got, want := p.stdout.String(), "new "+strconv.Itoa(p.Process.Pid)+" -uuid a\n"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got, err := os.ReadFile(updateBackupPath(path)); err != nil || string(got) != "old" {
+		t.Errorf("backup = %q, %v, want the old binary", got, err)
+	}
+}
+
+// -pipe has the exit status 1 when its input or output fails.
+func TestMainPipeErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer []byte // of the agent
+		stdin  io.Reader
+		stdout string
+		stderr string
+	}{
+		"bad answer":  {answer: []byte("\x07garbage"), stderr: "local command gob decode: "},
+		"long line":   {stdin: strings.NewReader(strings.Repeat("a", TOKEN_MAX+1)), stderr: "read: bufio.Scanner: token too long"},
+		"full output": {answer: gobs("line\n"), stdout: "/dev/full", stderr: "write: write /dev/stdout: no space left on device"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, err := os.MkdirTemp("", "ccc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			l, err := net.Listen("unix", filepath.Join(dir, "miniccc"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				conn.Write(tc.answer)
+				io.Copy(io.Discard, conn)
+				conn.Close()
+			}()
+
+			p := newProc(t, "-path", dir, "-pipe", "p")
+			if p.Stdin = tc.stdin; tc.stdin == nil {
+				in, err := p.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer in.Close()
+			}
+			if tc.stdout != "" {
+				out, err := os.OpenFile(tc.stdout, os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer out.Close()
+				p.Stdout = out
+			}
+			p.start(t)
+			if got := p.status(t); got != 1 || !strings.Contains(p.stderr.String(), tc.stderr) {
+				t.Errorf("exit status %d, stderr %.300q, want 1 and %q", got, p.stderr.String(), tc.stderr)
+			}
+		})
+	}
+}
+
+// An agent that cannot listen for -tag and -pipe ends.
+func TestMainSocketError(t *testing.T) {
+	s := newCCServer(t)
+	dir := filepath.Join(t.TempDir(), strings.Repeat("a", 108))
+	p := newProc(t, "-uuid", agentUUID, "-family", "unix", "-parent", s.sock, "-path", dir).start(t)
+	if got, want := p.status(t), dir+"/miniccc: bind: invalid argument"; got != 1 || !strings.Contains(p.stderr.String(), want) {
+		t.Errorf("exit status %d, stderr %.300q, want 1 and %q", got, p.stderr.String(), want)
 	}
 }

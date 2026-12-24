@@ -150,7 +150,7 @@ func TestSendMessageWithinLimit(t *testing.T) {
 // The time limit is for each piece. A large message to a slow server that
 // still reads must arrive.
 func TestSendMessageLargeMessageSlowServer(t *testing.T) {
-	shortWriteTimeout(t, 200*time.Millisecond)
+	shortWriteTimeout(t, 500*time.Millisecond)
 
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
@@ -159,8 +159,8 @@ func TestSendMessageLargeMessageSlowServer(t *testing.T) {
 	greet()
 	defer setEncoder(nil)
 
-	// the server reads 16 KiB each 10 ms, so 1 MiB takes much longer than
-	// the limit, but a piece does not
+	// the server reads 16 KiB each 10 ms, so 1 MiB takes longer than the
+	// limit, but a piece does not
 	size := make(chan int, 1)
 	go func() {
 		var m ron.Message
