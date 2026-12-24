@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +182,53 @@ func TestGetResponseFormat(t *testing.T) {
 
 	if _, err := s.GetResponse(3, false); err == nil || err.Error() != "no responses for 3" {
 		t.Errorf("GetResponse(3) error = %v, want no responses for 3", err)
+	}
+}
+
+// Bug: after "clear cc commands", the new command 1 had the responses and the
+// exit code of the old one.
+func TestNewCommandDeletesOldResponses(t *testing.T) {
+	s := newCCTestServer()
+	s.path = t.TempDir()
+	one, two := s.NewCommand(&Command{}), s.NewCommand(&Command{})
+	for _, id := range []int{one, two} {
+		writeResponse(t, s, id, "guest", map[string]string{"stdout": "old", "exitcode": "3"})
+	}
+	s.ClearCommands()
+	mustExist(t, s.responsePath(&one))
+
+	if id := s.NewCommand(&Command{}); id != one {
+		t.Fatalf("first ID after the clear = %d, want %d", id, one)
+	}
+	mustNotExist(t, s.responsePath(&one))
+	mustExist(t, s.responsePath(&two))
+
+	// a guest can leave many files, so the first delete holds no lock
+	var free []bool
+	removeAll = func(path string) error {
+		ok := s.commandLock.TryLock()
+		if ok {
+			s.commandLock.Unlock()
+		}
+		free = append(free, ok)
+		return os.RemoveAll(path)
+	}
+	t.Cleanup(func() { removeAll = os.RemoveAll })
+	s.NewCommand(&Command{})
+	mustNotExist(t, s.responsePath(&two))
+	if want := []bool{true, false}; !slices.Equal(free, want) {
+		t.Errorf("no lock during the deletes = %v, want %v", free, want)
+	}
+
+	// the command is posted also when the delete fails
+	s.path = t.TempDir()
+	writeStaged(t, s.path, RESPONSE_PATH, "a file")
+	warnings := captureWarnings(t)
+	if id := s.NewCommand(&Command{}); s.GetCommand(id) == nil {
+		t.Errorf("command %d is not posted", id)
+	}
+	if w := warnings(); len(w) != 1 || !strings.Contains(w[0], "unable to delete the old responses to command 3") {
+		t.Errorf("log = %q, want one line about the old responses", w)
 	}
 }
 

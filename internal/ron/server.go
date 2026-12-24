@@ -521,10 +521,21 @@ func (s *Server) CloseUnix(path string) error {
 	return nil
 }
 
+// removeAll is a variable so that tests can replace it.
+var removeAll = os.RemoveAll
+
 // NewCommand posts a new command to the active command list. The command ID is
-// returned.
+// returned. It deletes the responses to an older command with the same ID, such
+// as one from before ClearCommands.
 func (s *Server) NewCommand(c *Command) int {
 	log.Debug("NewCommand: %v", c)
+
+	// A guest can leave many files for the next ID. Delete them with no lock
+	// first, so that the other commands and the clients do not wait.
+	s.commandLock.Lock()
+	next := s.commandCounter + 1
+	s.commandLock.Unlock()
+	removeAll(s.responsePath(&next))
 
 	s.commandLock.Lock()
 	defer s.commandLock.Unlock()
@@ -533,6 +544,11 @@ func (s *Server) NewCommand(c *Command) int {
 	c.ID = s.commandCounter
 	s.commandSerial++
 	c.Serial = s.commandSerial
+
+	// before a client gets the command, so that no new response is deleted
+	if err := removeAll(s.responsePath(&c.ID)); err != nil {
+		log.Error("unable to delete the old responses to command %v: %v", c.ID, err)
+	}
 
 	s.commands[c.ID] = c
 

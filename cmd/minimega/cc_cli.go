@@ -112,7 +112,8 @@ stderr. A background command that the limit stops returns no note. For example:
 Responses are organized in a structure within <filepath>/miniccc_responses, and
 include subdirectories for each client response named by the client's UUID.
 Responses can also be displayed on the command line with the 'responses'
-command.
+command. A new command deletes the old responses with its ID, such as those from
+before "clear cc commands".
 
 Responses to executed commands (not backgrounded) will include the command's
 exit code, which can be displayed with the 'exitcode' command. An updated
