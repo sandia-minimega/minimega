@@ -114,7 +114,7 @@ func (s *Server) Reverse(filter *Filter, source int, host string, dest int) erro
 
 	s.clientLock.Lock()
 	for uuid, c := range s.clients {
-		if s.UseVMs && !s.loadVMTags(uuid, c, []*Filter{filter}) {
+		if s.UseVMs && !s.loadVMTags(uuid, c, filter) {
 			continue
 		}
 

@@ -62,6 +62,8 @@ func TestFilterString(t *testing.T) {
 			&Filter{UUID: "a", Hostname: "b", Arch: "c", OS: "d", IP: "e", MAC: "f", Tags: map[string]string{"k": "v"}},
 			"uuid=a && hostname=b && arch=c && os=d && ip=e && mac=f && k=v",
 		},
+		{&Filter{Tags: map[string]string{"k": ""}}, "k="},
+		{&Filter{Tags: map[string]string{"k": ""}, HasTags: map[string]bool{"k": true}}, "tag=k"},
 	} {
 		if got := tc.filter.String(); got != tc.want {
 			t.Errorf("String of %#v = %q, want %q", tc.filter, got, tc.want)
@@ -70,7 +72,10 @@ func TestFilterString(t *testing.T) {
 }
 
 func TestClientMatches(t *testing.T) {
-	c := &Client{UUID: "A", Hostname: "b", Arch: "amd64", OS: "linux"}
+	c := &Client{UUID: "A", Hostname: "b", Arch: "amd64", OS: "linux", Tags: map[string]string{"k": "v", "empty": ""}}
+	has := func(k string) Filter {
+		return Filter{Tags: map[string]string{k: ""}, HasTags: map[string]bool{k: true}}
+	}
 
 	for _, tc := range []struct {
 		filter Filter
@@ -86,6 +91,13 @@ func TestClientMatches(t *testing.T) {
 		{Filter{OS: "linux"}, true},
 		{Filter{OS: "windows"}, false},
 		{Filter{Arch: "amd64", OS: "windows"}, false},
+		{Filter{Tags: map[string]string{"k": "v"}}, true},
+		{Filter{Tags: map[string]string{"k": ""}}, false},
+		{Filter{Tags: map[string]string{"none": ""}}, true},
+		// Bug: a filter on a key matched the clients that do not have the tag
+		{has("k"), true},
+		{has("empty"), true},
+		{has("none"), false},
 	} {
 		if got := c.Matches(&tc.filter); got != tc.want {
 			t.Errorf("Matches(%v) = %v, want %v", &tc.filter, got, tc.want)

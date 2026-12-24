@@ -1605,17 +1605,10 @@ func (s *Server) route(m *Message) func() {
 		}
 
 		if m.Type == MESSAGE_COMMAND {
-			if s.UseVMs {
-				filters := make([]*Filter, 0, len(m.Commands))
-				for _, cmd := range m.Commands {
-					filters = append(filters, cmd.Filter)
-				}
-
-				if !s.loadVMTags(uuid, c, filters) {
-					// odd, someone must have unregistered the client...
-					log.Error("unregistered client %v", uuid)
-					return nil
-				}
+			if _, ok := s.vms[uuid]; s.UseVMs && !ok {
+				// odd, someone must have unregistered the client...
+				log.Error("unregistered client %v", uuid)
+				return nil
 			}
 
 			// create a copy of the Message
@@ -1624,7 +1617,13 @@ func (s *Server) route(m *Message) func() {
 
 			// filter the commands to relevant ones
 			for i, cmd := range m.Commands {
-				if c.Matches(cmd.Filter) && i > c.maxCommandID && !(cmd.Once && s.commands[i].sentTo[uuid]) {
+				if i <= c.maxCommandID {
+					continue
+				}
+				if s.UseVMs {
+					s.loadVMTags(uuid, c, cmd.Filter)
+				}
+				if c.Matches(cmd.Filter) && !(cmd.Once && s.commands[i].sentTo[uuid]) {
 					m2.Commands[i] = cmd
 				}
 			}
@@ -1709,10 +1708,12 @@ func (s *Server) route(m *Message) func() {
 }
 
 // loadVMTags sets c.Tags from the tags of the VM registered for uuid, then
-// overrides each key in the Tags of filters with the non-empty VM info field of
-// the same name, so that c.Matches can match on them. It returns false when no
-// VM is registered for uuid. The caller must hold clientLock.
-func (s *Server) loadVMTags(uuid string, c *client, filters []*Filter) bool {
+// overrides each key in the Tags of f with the non-empty VM info field of the
+// same name, so that c.Matches can match f. It keeps the tag for a key in the
+// HasTags of f. The result is only for f: another filter can need the info field
+// of that key. It returns false when no VM is registered for uuid. The caller
+// must hold clientLock.
+func (s *Server) loadVMTags(uuid string, c *client, f *Filter) bool {
 	vm, ok := s.vms[uuid]
 	if !ok {
 		return false
@@ -1720,15 +1721,17 @@ func (s *Server) loadVMTags(uuid string, c *client, filters []*Filter) bool {
 
 	c.Tags = vm.GetTags()
 
-	for _, f := range filters {
-		if f == nil || f.Tags == nil {
+	if f == nil {
+		return true
+	}
+
+	for k := range f.Tags {
+		if f.HasTags[k] {
 			continue
 		}
 
-		for k := range f.Tags {
-			if v, _ := vm.Info(k); v != "" {
-				c.Tags[k] = v
-			}
+		if v, _ := vm.Info(k); v != "" {
+			c.Tags[k] = v
 		}
 	}
 

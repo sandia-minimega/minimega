@@ -185,8 +185,9 @@ func (c *Client) Matches(f *Filter) bool {
 	}
 
 	for k, v := range f.Tags {
-		if c.Tags[k] != v {
-			log.Debug("failed match on tag %v, %v != %v", k, v, c.Tags[k])
+		got, ok := c.Tags[k]
+		if f.HasTags[k] && !ok || !f.HasTags[k] && got != v {
+			log.Debug("failed match on tag %v, %v != %v", k, v, got)
 			return false
 		}
 	}

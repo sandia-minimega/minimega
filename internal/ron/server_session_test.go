@@ -1125,6 +1125,46 @@ func TestRouteMatchesVMTagsAndInfo(t *testing.T) {
 	}
 }
 
+// Bug: a filter on the key of a tag matched each VM when "vm info" has a field
+// with that name, also when only the filter of another command used the field.
+func TestRouteTagKeyIsNotInfoField(t *testing.T) {
+	tagKey := &Filter{Tags: map[string]string{"type": ""}, HasTags: map[string]bool{"type": true}}
+	field := &Filter{Tags: map[string]string{"type": "kvm"}}
+
+	for _, tc := range []struct {
+		name    string
+		tags    map[string]string
+		filters []*Filter
+		want    []int
+	}{
+		{"no tag, key first", nil, []*Filter{tagKey, field}, []int{2}},
+		{"no tag, key last", nil, []*Filter{field, tagKey}, []int{1}},
+		{"tag, key first", map[string]string{"type": "router"}, []*Filter{tagKey, field}, []int{1, 2}},
+		{"tag, key last", map[string]string{"type": "router"}, []*Filter{field, tagKey}, []int{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newSessionVM(sessionUUID)
+			vm.tags = tc.tags
+			vm.info["type"] = "kvm"
+			s := newSessionServer(t, vm)
+			for i, f := range tc.filters {
+				s.commands[i+1] = &Command{ID: i + 1, Command: []string{"hostname"}, Filter: f}
+			}
+			s.commandCounter = len(tc.filters)
+
+			c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			startSession(t, s, c)
+
+			if got := commandIDs(p.nextOf(t, MESSAGE_COMMAND).Commands); !slices.Equal(got, tc.want) {
+				t.Errorf("got commands %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRouteSendsOnlyNewCommands(t *testing.T) {
 	vm := newSessionVM(sessionUUID)
 	s := newSessionServer(t, vm)

@@ -20,6 +20,10 @@ type Filter struct {
 	MAC      string
 	IP       string
 	Tags     map[string]string
+
+	// HasTags is true for each key of Tags that matches a client with the tag,
+	// whatever its value is.
+	HasTags map[string]bool
 }
 
 // Session values that run a command in a logged-in user's session.
@@ -162,7 +166,11 @@ func (f *Filter) String() string {
 		res = append(res, "mac="+f.MAC)
 	}
 	for k, v := range f.Tags {
-		res = append(res, fmt.Sprintf("%v=%v", k, v))
+		if f.HasTags[k] {
+			res = append(res, "tag="+k)
+		} else {
+			res = append(res, fmt.Sprintf("%v=%v", k, v))
+		}
 	}
 
 	return strings.Join(res, " && ")

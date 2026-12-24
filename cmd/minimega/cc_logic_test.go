@@ -360,6 +360,8 @@ func TestCCCommandErrors(t *testing.T) {
 		"cc delete command nosuch":        "no such prefix: `nosuch`",
 		"cc delete response nosuch":       "no such prefix: `nosuch`",
 		"cc filter name":                  "malformed id=value pair: name",
+		"cc filter vlan=DMZ tag=vlan":     "filter has tag=vlan and also a value for vlan",
+		"cc filter tag=vlan vlan=DMZ":     "filter has tag=vlan and also a value for vlan",
 		"cc listen x":                     `strconv.Atoi: parsing "x": invalid syntax`,
 		"cc tunnel nosuch 1 h 2":          "vm not found: nosuch",
 		"cc tunnel vm x h 2":              `non-integer src: x : strconv.Atoi: parsing "x": invalid syntax`,
@@ -556,6 +558,66 @@ func TestCCFilterCommand(t *testing.T) {
 	runCmdErr(t, ns, "cc filter os=x bad")
 	if got := ccTTable(t, ns, "cc filter"); got == nil || got[0][3] != "" {
 		t.Errorf("filter after a bad pair = %v, want the old one", got)
+	}
+}
+
+// Bug: "cc filter tag=<key>" matched the clients that do not have the tag.
+func TestCCFilterTagKey(t *testing.T) {
+	ns := nsTNew(t, "ccfiltertag")
+	guests := map[string]*ccTGuest{"a": {}, "b": {}, "none": {}}
+	for i, name := range slices.Sorted(maps.Keys(guests)) {
+		ccTVM(t, ns, i+1, name, guests[name])
+	}
+	runCmdOK(t, ns, "vm tag a k v")
+	runCmdOK(t, ns, "vm tag b k w")
+	runCmdOK(t, ns, "vm tag b state x")
+
+	reached := func(id int) (got []string) {
+		for _, name := range slices.Sorted(maps.Keys(guests)) {
+			if slices.ContainsFunc(guests[name].got(), func(c *ron.Command) bool { return c.ID == id }) {
+				got = append(got, name)
+			}
+		}
+		return got
+	}
+	tests := []struct {
+		args, filter string // filter is the column of cc commands
+		want         []string
+	}{
+		{"tag=k", "tag=k", []string{"a", "b"}},
+		{"tag=k name=b", "", []string{"b"}},
+		// a field of vm info is not a tag
+		{"tag=name", "tag=name", nil},
+		{"tag=state", "tag=state", []string{"b"}},
+		{"state=PAUSED", "state=PAUSED", []string{"a", "b", "none"}},
+		{"tag=k=v", "k=v", []string{"a"}},
+		{"tag=k=v tag=k:w", "k=w", []string{"b"}},
+		{"tag=k tag=k", "tag=k", []string{"a", "b"}},
+		// an empty value is not a key with no value
+		{"tag=k=", "k=", []string{"none"}},
+		{"k=", "k=", []string{"none"}},
+	}
+	for i, tc := range tests {
+		runCmdOK(t, ns, "cc filter "+tc.args)
+		runCmdOK(t, ns, "cc exec true")
+		row := ccTTable(t, ns, "cc commands")[i]
+		if got := row[len(row)-1]; tc.filter != "" && got != tc.filter {
+			t.Errorf("cc filter %v: filter of the command = %q, want %q", tc.args, got, tc.filter)
+		}
+		polltest.Until(t, fmt.Sprintf("cc filter %v reaches only %v", tc.args, tc.want), func() bool {
+			issued := ccTTable(t, ns, "cc commands")[i][4]
+			return slices.Equal(reached(i+1), tc.want) && issued == strconv.Itoa(len(tc.want))
+		})
+	}
+
+	// each guest has a later command now, so no command can come late
+	runCmdOK(t, ns, "clear cc filter")
+	runCmdOK(t, ns, "cc exec true")
+	polltest.Until(t, "each guest has the last command", func() bool { return len(reached(len(tests)+1)) == len(guests) })
+	for i, tc := range tests {
+		if got := reached(i + 1); !slices.Equal(got, tc.want) {
+			t.Errorf("cc filter %v reached %v, want %v", tc.args, got, tc.want)
+		}
 	}
 }
 

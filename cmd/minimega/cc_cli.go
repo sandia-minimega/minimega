@@ -139,6 +139,11 @@ tag with key foo and value bar set:
 
 	cc filter tag=foo:bar
 
+Without a value, the filter matches the VMs that have the tag, whatever its
+value is:
+
+	cc filter tag=foo
+
 If users wish, they may drop the tag= prefix and key=value pairs will be
 treated as tags:
 
@@ -149,7 +154,8 @@ Users can also filter by any column in "vm info" using a similar syntax:
 	cc filter name=server
 	cc filter vlan=DMZ
 
-"vm info" columns take precedence over tags when both define the same key.
+"vm info" columns take precedence over tags when both define the same key. This
+does not apply to "tag=<key>" without a value, which looks only at the tags.
 
 "cc mount" allows direct access to a guest's filesystem over the command and
 control connection. When given a VM uuid or name and a path, the VM's
@@ -802,11 +808,23 @@ func cliCCPrefix(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 // give.
 func parseCCFilter(args []string) (*ron.Filter, error) {
 	filter := &ron.Filter{}
-	setTag := func(key, val string) {
+	// anyVal is true for a filter that has no value for the key
+	setTag := func(key, val string, anyVal bool) error {
+		if _, ok := filter.Tags[key]; ok && filter.HasTags[key] != anyVal {
+			// a guest can set the tag, so it must not replace the value
+			return fmt.Errorf("filter has tag=%v and also a value for %v", key, key)
+		}
 		if filter.Tags == nil {
 			filter.Tags = make(map[string]string)
 		}
 		filter.Tags[key] = val
+		if anyVal {
+			if filter.HasTags == nil {
+				filter.HasTags = make(map[string]bool)
+			}
+			filter.HasTags[key] = true
+		}
+		return nil
 	}
 
 	for _, v := range args {
@@ -836,15 +854,19 @@ func parseCCFilter(args []string) (*ron.Filter, error) {
 			filter.MAC = parts[1]
 		case "tag":
 			// Explicit filter on a tag: `tag=foo=bar`, `tag=foo:bar`, or
-			// `tag=foo`. `=` takes precedence.
+			// `tag=foo` for each value. `=` takes precedence.
 			key, val, ok := strings.Cut(parts[1], "=")
 			if !ok {
-				key, val, _ = strings.Cut(parts[1], ":")
+				key, val, ok = strings.Cut(parts[1], ":")
 			}
-			setTag(key, val)
+			if err := setTag(key, val, !ok); err != nil {
+				return nil, err
+			}
 		default:
 			// Implicit filter on a tag or `vm info` field
-			setTag(parts[0], parts[1])
+			if err := setTag(parts[0], parts[1], false); err != nil {
+				return nil, err
+			}
 		}
 	}
 
