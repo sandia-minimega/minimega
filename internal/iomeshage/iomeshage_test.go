@@ -313,10 +313,12 @@ func TestWaiterLocalFile(t *testing.T) {
 		{"file of the head node", "head", "images/vm[1].qcow2", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			iom, err := New(t.TempDir(), &meshage.Node{}, tt.head, tt.head != "")
+			iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
+			// New starts a hasher for a head node, which outlives the test
+			iom.head, iom.hash = tt.head, tt.head != ""
 			for _, dir := range []string{"images", "image[s]"} {
 				if err := os.Mkdir(filepath.Join(iom.base, dir), 0o755); err != nil {
 					t.Fatal(err)
