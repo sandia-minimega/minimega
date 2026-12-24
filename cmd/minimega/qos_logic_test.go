@@ -158,3 +158,30 @@ func TestClearAllQos(t *testing.T) {
 		})
 	}
 }
+
+// Bug: a disconnected interface made "clear qos <vm> all" fail, and the QoS
+// commands then made the default bridge.
+func TestQosDisconnectedInterface(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+	for _, i := range []string{"0", "1"} {
+		runCmdOK(t, ns, "qos add vm0 "+i+" loss 5")
+	}
+	runCmdOK(t, ns, "vm net disconnect vm0 0")
+	o.calls(t)
+
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"clear qos vm0 all", ""},
+		{"clear qos vm0 all", ""},
+		{"clear qos vm0 0", "tap vmt0 not found"},
+		{"qos add vm0 0 loss 5", "tap vmt0 not found"},
+	})
+	if got := o.calls(t); got != "" {
+		t.Errorf("Open vSwitch commands %q, want none", got)
+	}
+
+	runCmdOK(t, ns, "vm net connect vm0 0 lan1 lo")
+	if got, err := vm.Info("qos"); got != "[]" || err != nil {
+		t.Errorf("qos column after the connect %q, error %v, want none", got, err)
+	}
+}

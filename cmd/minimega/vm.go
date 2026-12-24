@@ -719,14 +719,18 @@ func (vm *BaseVM) UpdateQos(tap uint, op bridge.QosOption) error {
 		return fmt.Errorf("invalid tap index specified: %d", tap)
 	}
 
-	bName := vm.Networks[tap].Bridge
-	tapName := vm.Networks[tap].Tap
+	nc := vm.Networks[tap]
 
-	br, err := getBridge(bName)
+	// a disconnected interface has no bridge
+	if nc.VLAN == DisconnectedVLAN {
+		return fmt.Errorf("tap %s not found", nc.Tap)
+	}
+
+	br, err := getBridge(nc.Bridge)
 	if err != nil {
 		return err
 	}
-	return br.UpdateQos(tapName, op)
+	return br.UpdateQos(nc.Tap, op)
 }
 
 func (vm *BaseVM) ClearAllQos() error {
@@ -736,6 +740,12 @@ func (vm *BaseVM) ClearAllQos() error {
 	var errs []error
 
 	for _, nc := range vm.Networks {
+		if nc.VLAN == DisconnectedVLAN {
+			// the next connect would restore the QoS
+			bridges.RemoveKeptQos(nc.Tap)
+			continue
+		}
+
 		b, err := getBridge(nc.Bridge)
 		if err != nil {
 			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
@@ -761,9 +771,12 @@ func (vm *BaseVM) ClearQos(tap uint) error {
 	}
 	nc := vm.Networks[tap]
 
-	// the next connect restores the QoS of a disconnected interface
-	if nc.VLAN == DisconnectedVLAN && bridges.RemoveKeptQos(nc.Tap) {
-		return nil
+	if nc.VLAN == DisconnectedVLAN {
+		// the next connect would restore the QoS
+		if bridges.RemoveKeptQos(nc.Tap) {
+			return nil
+		}
+		return fmt.Errorf("tap %s not found", nc.Tap)
 	}
 
 	b, err := getBridge(nc.Bridge)
