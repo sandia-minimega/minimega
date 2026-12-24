@@ -21,6 +21,15 @@ type Command struct {
 	Namespace string   `json:"-"`
 }
 
+// argEscaper writes only the escapes that minicli reads. %q also writes escapes
+// such as \u00a0, which do not compile.
+var argEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", `\r`, "\n", `\n`, "\t", `\t`)
+
+// quote quotes an argument for a minimega command.
+func quote(s string) string {
+	return `"` + argEscaper.Replace(s) + `"`
+}
+
 // NewCommand creates a command with the correct namespace.
 func NewCommand(r *http.Request) *Command {
 	namespace := *f_namespace
@@ -118,7 +127,7 @@ func (c *Command) String() string {
 
 		// quote all the columns in case there are spaces
 		for i := range c.Columns {
-			columns[i] = fmt.Sprintf("%q", c.Columns[i])
+			columns[i] = quote(c.Columns[i])
 		}
 
 		cmd = fmt.Sprintf(".columns %v %v", strings.Join(columns, ","), cmd)
@@ -126,7 +135,7 @@ func (c *Command) String() string {
 
 	// if there's a namespace, use it
 	if c.Namespace != "" {
-		cmd = fmt.Sprintf("namespace %q %v", c.Namespace, cmd)
+		cmd = fmt.Sprintf("namespace %v %v", quote(c.Namespace), cmd)
 	}
 
 	// don't record command in history

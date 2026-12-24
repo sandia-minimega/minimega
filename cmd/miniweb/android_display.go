@@ -28,7 +28,7 @@ func resolveAndroidGRPCDefault(r *http.Request, name string) (host string, port 
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
 	cmd.Columns = []string{"host", "type", "android_grpc_port"}
-	cmd.Filters = []string{fmt.Sprintf("name=%q", name)}
+	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
 		if vm["type"] != "android" {

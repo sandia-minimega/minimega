@@ -7,12 +7,57 @@ package main
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
+
+// registerPatterns adds the patterns that the tests of quoted commands use.
+var registerPatterns = sync.OnceFunc(func() {
+	for _, pattern := range []string{"namespace <name> (command)", "ns <run,> (command)", "file <list,> <path>", "file <stream,> <path>", "test <arg>"} {
+		minicli.MustRegister(&minicli.Handler{
+			Patterns: []string{pattern},
+			Call:     func(*minicli.Command, chan<- minicli.Responses) {},
+		})
+	}
+})
+
+// FuzzCommand checks that minimega reads the namespace, a filter, and an argument
+// as miniweb got them. An escape that minicli does not read, such as \u00a0, made
+// each command for that name fail.
+func FuzzCommand(f *testing.F) {
+	for _, s := range []string{"a", "a b", `a"b\c`, "a\u00a0b", "\x07", "tab\tnew\nline\r", "#a", "'", "\u200b", "[1-3],all"} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, s string) {
+		if !utf8.ValidString(s) || s == "" {
+			t.Skip("minicli reads only valid text")
+		}
+		registerPatterns()
+
+		c := &Command{Command: "test " + quote(s), Filters: []string{"name=" + quote(s)}, Columns: []string{s}, Namespace: s}
+		cmd, err := minicli.Compile(c.String())
+		if err != nil {
+			t.Fatalf("minicli refuses %q: %v", c, err)
+		}
+
+		// .record, namespace, .columns, .filter, test
+		ns := cmd.Subcommand
+		filter := ns.Subcommand.Subcommand
+		got := []string{ns.StringArgs["name"], filter.StringArgs["filter"], filter.Subcommand.StringArgs["arg"]}
+		if diff := cmp.Diff([]string{s, "name=" + s, s}, got); diff != "" {
+			t.Errorf("command %q (-want +got):\n%v", c, diff)
+		}
+	})
+}
 
 // One slow command blocked each other request.
 func TestRunDuringSlowCommand(t *testing.T) {

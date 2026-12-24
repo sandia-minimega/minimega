@@ -183,7 +183,7 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 	subdir := r.URL.Path[i+len(base):]
 
 	cmd := NewCommand(r)
-	cmd.Command = fmt.Sprintf("ns run file list %q", subdir)
+	cmd.Command = "ns run file list " + quote(subdir)
 	data, err := tabular(cmd)
 	if err != nil {
 		log.Error("list %v: %v", subdir, err)
@@ -206,7 +206,7 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 
 		if f["name"] == subdir && f["dir"] == "" {
 			cmd := NewCommand(r)
-			cmd.Command = fmt.Sprintf("file stream %q", subdir)
+			cmd.Command = "file stream " + quote(subdir)
 
 			w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(subdir))
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -293,7 +293,7 @@ func screenshotHandler(w http.ResponseWriter, r *http.Request, name string) {
 
 	default:
 		cmd := NewCommand(r)
-		cmd.Command = fmt.Sprintf("vm screenshot %s file /dev/null %s", name, size)
+		cmd.Command = fmt.Sprintf("vm screenshot %v file /dev/null %s", quote(name), size)
 
 		ch := run(cmd)
 		defer drain(ch)
@@ -352,7 +352,7 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
 	cmd.Columns = []string{"host", "type", "vnc_port", "console_port"}
-	cmd.Filters = []string{fmt.Sprintf("name=%q", name)}
+	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
 		host = vm["host"]
@@ -447,7 +447,7 @@ func vmHandler(w http.ResponseWriter, r *http.Request) {
 	case "start", "stop", "kill":
 		if r.Method == http.MethodPost && len(fields) == 3 {
 			cmd := NewCommand(r)
-			cmd.Command = fmt.Sprintf("vm %v %q", fields[2], name)
+			cmd.Command = fmt.Sprintf("vm %v %v", fields[2], quote(name))
 
 			var res string
 			var errs []string
@@ -534,7 +534,7 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 			kind := r.PostFormValue("kind")
 			config := r.PostFormValue("config")
 
-			cmd.Command = fmt.Sprintf("vm launch %q %q %q", kind, name, config)
+			cmd.Command = fmt.Sprintf("vm launch %v %v %v", quote(kind), quote(name), quote(config))
 
 			// check for error
 			all, err := runAll(cmd)
@@ -589,7 +589,7 @@ func tabularHandler(w http.ResponseWriter, r *http.Request) {
 		cmd.Command = "namespace"
 	case "files.json":
 		path := r.URL.Query().Get("path")
-		cmd.Command = fmt.Sprintf("ns run file list %q", path)
+		cmd.Command = "ns run file list " + quote(path)
 	default:
 		http.NotFound(w, r)
 		return
@@ -838,7 +838,7 @@ func vmTypeForName(r *http.Request, name string) (string, bool) {
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
 	cmd.Columns = []string{"type"}
-	cmd.Filters = []string{fmt.Sprintf("name=%q", name)}
+	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
 		return vm["type"], true
