@@ -446,6 +446,7 @@ func TestCCResponseFlow(t *testing.T) {
 	}{
 		{"cc responses 1", text(1, "a"), data(1, "a")},
 		{"cc responses 1 raw", "err\nout a\n", data(1, "a")},
+		{"cc responses a", text(1, "a") + "\n" + text(2, "a") + "\n", slices.Concat(data(1, "a"), data(2, "a"))},
 		{"cc responses b", text(3, "b") + "\n", data(3, "b")},
 		{"cc responses all", text(1, "a") + text(2, "a") + text(3, "b"), slices.Concat(data(1, "a"), data(2, "a"), data(3, "b"))},
 	} {
@@ -456,10 +457,6 @@ func TestCCResponseFlow(t *testing.T) {
 		if diff := cmp.Diff(tc.data, r.Data); diff != "" {
 			t.Errorf("Data of %v (-want +got):\n%s", tc.cmd, diff)
 		}
-	}
-	// the text of a prefix with two commands has no fixed order
-	if diff := cmp.Diff(slices.Concat(data(1, "a"), data(2, "a")), runCmdOK(t, ns, "cc responses a")[0].Data); diff != "" {
-		t.Errorf("Data of cc responses a (-want +got):\n%s", diff)
 	}
 
 	for _, vm := range []string{"vm1", vm1.UUID} {
@@ -496,6 +493,43 @@ func TestCCResponseFlow(t *testing.T) {
 		if got := folders(); !slices.Equal(got, tc.folders) {
 			t.Errorf("responses after %v = %v, want %v", tc.cmd, got, tc.folders)
 		}
+	}
+}
+
+// Bug: "cc responses <prefix>" failed when one command had no response yet, and
+// the responses had no fixed order.
+func TestCCResponsesPrefix(t *testing.T) {
+	ns := nsTNew(t, "ccprefix")
+	runCmdOK(t, ns, "cc prefix none")
+	runCmdOK(t, ns, "cc exec true")
+	runCmdOK(t, ns, "cc exec true")
+	runCmdOK(t, ns, "cc prefix p")
+	for range 10 {
+		runCmdOK(t, ns, "cc exec true")
+	}
+
+	var text string
+	var data []ron.ClientResponse
+	for _, id := range []int{3, 5, 10, 11} {
+		dir := filepath.Join(*f_iomBase, ns.Name, ron.RESPONSE_PATH, strconv.Itoa(id), "u")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cliTWrite(t, dir, "stdout", "x")
+		text += fmt.Sprintf("%d/u/stdout:\nx\n\n", id)
+		data = append(data, ron.ClientResponse{ID: id, UUID: "u", Stdout: "x"})
+	}
+
+	r := runCmdOK(t, ns, "cc responses p")[0]
+	if diff := cmp.Diff(text, r.Response); diff != "" {
+		t.Errorf("cc responses p (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(data, r.Data); diff != "" {
+		t.Errorf("Data of cc responses p (-want +got):\n%s", diff)
+	}
+
+	if got, want := runCmdErr(t, ns, "cc responses none"), "no responses for 1"; got != want {
+		t.Errorf("prefix with no response: error = %q, want %q", got, want)
 	}
 }
 

@@ -736,38 +736,44 @@ func cliCCResponses(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 	}
 
 	// must be searching for a prefix
-	var match bool
 	data := []ron.ClientResponse{}
+	var match bool
+	var noResponses error // of the first command, when no command has a response
 
-	for _, c := range ns.ccServer.GetCommands() {
-		if c.Prefix == s {
-			s, err := ns.ccServer.GetResponse(c.ID, raw)
-			if err != nil {
-				return err
-			}
-
-			d, err := ns.ccServer.GetClientResponses(&c.ID)
-			if err != nil {
-				return err
-			}
-
-			resp.Response += s + "\n"
-			data = append(data, d...)
-
-			match = true
+	commands := ns.ccServer.GetCommands()
+	for _, id := range slices.Sorted(maps.Keys(commands)) {
+		if commands[id].Prefix != s {
+			continue
 		}
+
+		r, err := ns.ccServer.GetResponse(id, raw)
+		if errors.Is(err, ron.ErrNoResponses) {
+			if noResponses == nil {
+				noResponses = err
+			}
+			continue
+		} else if err != nil {
+			return err
+		}
+
+		d, err := ns.ccServer.GetClientResponses(&id)
+		if err != nil {
+			return err
+		}
+
+		resp.Response += r + "\n"
+		data = append(data, d...)
+
+		match = true
 	}
 
 	if !match {
+		if noResponses != nil {
+			return noResponses
+		}
 		return fmt.Errorf("no such prefix: `%v`", s)
 	}
 
-	sort.Slice(data, func(i, j int) bool {
-		if data[i].ID != data[j].ID {
-			return data[i].ID < data[j].ID
-		}
-		return data[i].UUID < data[j].UUID
-	})
 	resp.Data = data
 
 	return nil

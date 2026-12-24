@@ -34,6 +34,10 @@ var errClientTooOld = fmt.Errorf("miniccc client too old -- please update")
 
 var errSerialReplaced = errors.New("replaced by a newer serial connection")
 
+// ErrNoResponses is the error that GetResponse and GetClientResponses wrap for a
+// command that no client responded to.
+var ErrNoResponses = errors.New("no responses")
+
 type Server struct {
 	// UseVMs controls whether ron uses VM callbacks or not (see ron.VM)
 	UseVMs bool
@@ -650,7 +654,7 @@ func (s *Server) GetResponse(id int, raw bool) (string, error) {
 	res, err := s.getResponses(base, raw)
 
 	if os.IsNotExist(err) {
-		return res, fmt.Errorf("no responses for %v", id)
+		return res, fmt.Errorf("%w for %v", ErrNoResponses, id)
 	}
 
 	return res, err
@@ -697,7 +701,7 @@ func (s *Server) GetClientResponses(id *int) ([]ClientResponse, error) {
 
 		entries, err := os.ReadDir(base)
 		if os.IsNotExist(err) && id != nil {
-			return nil, fmt.Errorf("no responses for %v", v)
+			return nil, fmt.Errorf("%w for %v", ErrNoResponses, v)
 		} else if err != nil {
 			return nil, err
 		}
