@@ -6,10 +6,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +26,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // meshTNode is a node of a mesh in this process. It records the calls of the
@@ -162,6 +167,17 @@ func meshTTimeout(t *testing.T, d time.Duration) {
 
 	old := meshageTimeout.Swap(int64(d))
 	t.Cleanup(func() { meshageTimeout.Store(old) })
+}
+
+// meshTLog returns the messages at level and above since the call.
+func meshTLog(t *testing.T, level log.Level) func() string {
+	t.Helper()
+
+	ring := log.NewRing(4096)
+	log.AddLogRing("mesh:"+t.Name(), ring, level)
+	t.Cleanup(func() { log.DelLogger("mesh:" + t.Name()) })
+
+	return func() string { return strings.Join(ring.Dump(), "\n") }
 }
 
 // meshTRows returns the responses as "host|response|error", in the order of the
@@ -455,5 +471,321 @@ func TestMeshageExecBeforeNamespace(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{DefaultNamespace}, names); diff != "" {
 		t.Errorf("namespaces (-want +got):\n%s", diff)
+	}
+}
+
+// meshTHostname sets the name of this node until the test ends. Call it before
+// meshTStart.
+func meshTHostname(t *testing.T, name string) {
+	t.Helper()
+
+	old := hostname
+	hostname = name
+	t.Cleanup(func() { hostname = old })
+}
+
+func TestMeshCommands(t *testing.T) {
+	meshTHostname(t, "me")
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-commands")
+	for _, name := range []string{"kn2", "kn1"} {
+		net.Join(name, nil)
+	}
+	node := meshageNode.(*meshTNode)
+	dot := filepath.Join(t.TempDir(), "mesh.dot")
+
+	for _, tc := range []struct{ cmd, want string }{
+		{"mesh degree 3", "|"},
+		{"mesh degree", "3|"},
+		{"mesh degree x", `|strconv.ParseUint: parsing "x": invalid syntax`},
+		{"mesh dial h1", "|"},
+		{"mesh hangup h2", "|"},
+		{"mesh dot " + dot, "|"},
+		{"mesh dot /nonexistent/x", "|open /nonexistent/x: no such file or directory"},
+		{"mesh list", "kn1\n |--kn2\n |--me\nkn2\n |--kn1\n |--me\nme\n |--kn1\n |--kn2\n|"},
+		{"mesh list all", "kn[1-2],me|"},
+		{"mesh list peers", "kn[1-2]|"},
+	} {
+		if diff := cmp.Diff([]string{tc.want}, cliTFlat(runCmd(t, ns, tc.cmd))); diff != "" {
+			t.Errorf("%q: responses (-want +got):\n%s", tc.cmd, diff)
+		}
+	}
+
+	if node.degree != 3 {
+		t.Errorf("degree of the node = %d, want 3", node.degree)
+	}
+	if diff := cmp.Diff([][]string{{"h1"}, {"h2"}}, [][]string{node.dialed, node.hungup}); diff != "" {
+		t.Errorf("hosts that the node dialed and hung up (-want +got):\n%s", diff)
+	}
+	if b, err := os.ReadFile(dot); err != nil || string(b) != node.Dot() {
+		t.Errorf("dot file = %q, %v; want %q", b, err, node.Dot())
+	}
+
+	node.err = errors.New("refused")
+	for _, cmd := range []string{"mesh dial h1", "mesh hangup h2"} {
+		if got := runCmdErr(t, ns, cmd); got != "refused" {
+			t.Errorf("%q: error %q, want the error of the node", cmd, got)
+		}
+	}
+
+	for cmd, want := range map[string][]string{
+		"mesh list all":   {"kn1", "kn2", "me"},
+		"mesh list peers": {"kn1", "kn2"},
+	} {
+		if diff := cmp.Diff(want, runCmdOK(t, ns, cmd)[0].Data); diff != "" {
+			t.Errorf("%q: data (-want +got):\n%s", cmd, diff)
+		}
+	}
+
+	r := runCmdOK(t, ns, "mesh status")[0]
+	want := [][]string{{"size", "degree", "peers", "context", "port"}, {"3", "3", "2", *f_context, strconv.Itoa(*f_port)}}
+	if diff := cmp.Diff(want, append([][]string{r.Header}, r.Tabular...)); diff != "" {
+		t.Errorf("mesh status (-want +got):\n%s", diff)
+	}
+}
+
+func TestMeshSend(t *testing.T) {
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-send")
+	logged := cliTLog(t)
+	for _, name := range []string{"kn1", "kn2"} {
+		meshTPeer(t, net, name, meshTRemote(name))
+	}
+	silent := net.Join("silent", nil)
+	send := func(cmd string) []string {
+		var res []string
+		for _, r := range runCmd(t, ns, cmd) {
+			res = append(res, r.Host+"|"+r.Response+"|"+r.Error)
+		}
+		return res
+	}
+
+	// a response to a command of the past
+	if _, err := silent.Set([]string{hostname}, meshageResponse{TID: 1, Response: minicli.Response{Host: "kn1", Response: "old"}}); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"kn2|hi|", "kn1|hi|"}, send("mesh send kn2,kn1 echo hi")); diff != "" {
+		t.Errorf("responses of two peers (-want +got):\n%s", diff)
+	}
+	if n := logged("invalid TID from response channel: 1"); n != 1 {
+		t.Errorf("the old response was logged %d times, want 1", n)
+	}
+
+	// kn1 answers while the wait for the silent peer goes on
+	meshTTimeout(t, 900*time.Millisecond)
+	if diff := cmp.Diff([]string{"silent||timed out", "kn1|hi|"}, send("mesh send silent,kn1 echo hi")); diff != "" {
+		t.Errorf("responses with a silent peer (-want +got):\n%s", diff)
+	}
+	net.Leave("silent")
+	got := send("mesh send all echo hi")
+	slices.Sort(got)
+	if diff := cmp.Diff([]string{"kn1|hi|", "kn2|hi|"}, got); diff != "" {
+		t.Errorf("responses to all (-want +got):\n%s", diff)
+	}
+
+	net.SetHook(func(_, to string, _ interface{}) (bool, error) { return false, errors.New("no ACK from " + to) })
+	for cmd, want := range map[string]string{
+		"mesh send all,kn1 echo hi": "wildcard included amongst list of recipients",
+		"mesh send kn[ echo hi":     "unterminated '['",
+		"mesh send kn1 echo hi":     "no ACK from kn1\n",
+	} {
+		if diff := cmp.Diff([]string{hostname + "||" + want}, send(cmd)); diff != "" {
+			t.Errorf("%q: responses (-want +got):\n%s", cmd, diff)
+		}
+	}
+}
+
+func TestMeshNamespaceFanOut(t *testing.T) {
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-fan-out")
+	ns.setHosts(map[string]bool{hostname: true, "kn1": true})
+	ns.VMs = VMs{m: map[int]VM{1: nsTVM(1, ns.Name, "a")}}
+
+	var got []string
+	remote := meshTRemote("kn1")
+	meshTPeer(t, net, "kn1", func(m *meshage.Message) interface{} {
+		c := m.Body.(meshageCommand)
+		got = append(got, c.Original+"|"+c.Source)
+		return remote(m)
+	})
+
+	minicli.ClearHistory()
+	rows := map[string]int{}
+	for _, r := range runCmdOK(t, ns, "vm info") {
+		rows[r.Host] += len(r.Tabular)
+	}
+	if diff := cmp.Diff(map[string]int{hostname: 1, "kn1": 1}, rows); diff != "" {
+		t.Errorf("rows of each host (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"namespace mesh-fan-out vm info|" + SourceMeshage}, got); diff != "" {
+		t.Errorf("commands of the peer (-want +got):\n%s", diff)
+	}
+	if got := minicli.History(); got != "vm info" {
+		t.Errorf("history = %q, want only vm info", got)
+	}
+}
+
+func TestMeshLaunch(t *testing.T) {
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-launch")
+
+	var errs []string
+	meshTPeer(t, net, "kn1", func(m *meshage.Message) interface{} {
+		l := m.Body.(meshageVMLaunch)
+		if diff := cmp.Diff([]string{"a", "b"}, l.Names); diff != "" || l.Namespace != ns.Name || l.From != hostname {
+			t.Errorf("launch in %q from %q, names (-want +got):\n%s", l.Namespace, l.From, diff)
+		}
+		return meshageVMResponse{TID: l.TID, Errors: errs}
+	})
+	launch := func(host string) []string {
+		out := make(chan minicli.Responses, 2)
+		ns.hostLaunch(host, &QueuedVMs{Names: []string{"a", "b"}}, out)
+		close(out)
+
+		var resps minicli.Responses
+		for r := range out {
+			resps = append(resps, r...)
+		}
+		return meshTRows(resps)
+	}
+	check := func(when, host, want string) {
+		t.Helper()
+
+		if diff := cmp.Diff([]string{want}, launch(host)); diff != "" {
+			t.Errorf("%s: responses (-want +got):\n%s", when, diff)
+		}
+	}
+
+	check("no error", "kn1", "kn1|2|")
+	errs = []string{"first", "second"}
+	check("two errors", "kn1", "kn1|2|first\nsecond")
+	check("unknown host", "kn2", hostname+"||no route to host: kn2")
+	net.SetHook(func(_, _ string, _ interface{}) (bool, error) { return false, errors.New("no ACK") })
+	check("no ACK", "kn1", hostname+"||no ACK\n")
+}
+
+func TestMeshageMux(t *testing.T) {
+	net := meshTStart(t)
+	kn1 := net.Join("kn1", nil)
+	logs := meshTLog(t, log.INFO)
+
+	open, full := make(chan string, 1), make(chan string, 1)
+	full <- "old"
+	for name, c := range map[string]chan string{"mesh-open": open, "mesh-full": full} {
+		addStatusMessageChannel(name, c)
+		t.Cleanup(func() { delStatusMessageChannel(name) })
+	}
+
+	for _, body := range []interface{}{
+		meshageLogMessage{From: "kn1", Level: log.INFO, Log: "text 1"},
+		meshageLogMessage{From: "kn1", Level: log.WARN, Log: "text 2"},
+		meshageLogMessage{From: "kn1", Level: log.ERROR, Log: "text 3"},
+		meshageLogMessage{From: "kn1", Level: log.FATAL, Log: "text 4"},
+		meshageStatusMessage{From: "kn1", Status: "s"},
+		"a string",
+	} {
+		if _, err := kn1.Set([]string{hostname}, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// the mux handles the messages in order, so this is the end
+	polltest.Until(t, "the last message is in the log", func() bool { return strings.Contains(logs(), "got invalid message!") })
+
+	var got []string
+	for _, line := range strings.Split(logs(), "\n") {
+		if _, text, ok := strings.Cut(line, "[node: kn1] "); ok {
+			got = append(got, strings.Fields(line)[2]+" "+strings.TrimSpace(text))
+		}
+	}
+	if diff := cmp.Diff([]string{"INFO text 1", "WARN text 2", "ERROR text 3", "ERROR text 4"}, got); diff != "" {
+		t.Errorf("messages of kn1 in the log (-want +got):\n%s", diff)
+	}
+	if got := []string{<-open, <-full}; !slices.Equal(got, []string{"[kn1]: s", "old"}) {
+		t.Errorf("the status channels got %q, want the status and the old text", got)
+	}
+}
+
+// TestMeshReplyError checks that a reply that the mesh does not take is in the
+// log.
+func TestMeshReplyError(t *testing.T) {
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-reply")
+	logged := cliTLog(t)
+	kn1 := net.Join("kn1", nil)
+	net.SetHook(func(from, _ string, body interface{}) (bool, error) {
+		if from == hostname {
+			return false, fmt.Errorf("no ACK for %T", body)
+		}
+		return true, nil
+	})
+
+	for _, body := range []interface{}{
+		meshageCommand{TID: 1, Command: minicli.Command{Original: "version", Source: SourceMeshage, Namespace: ns.Name}},
+		meshageVMLaunch{TID: 2, QueuedVMs: &QueuedVMs{}, Namespace: "bad name!"},
+	} {
+		if _, err := kn1.Set([]string{hostname}, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	polltest.Until(t, "the two errors are in the log", func() bool {
+		return logged("no ACK for main.meshageResponse") == 1 && logged("no ACK for main.meshageVMResponse") == 1
+	})
+}
+
+func TestSendStatusMessage(t *testing.T) {
+	net := meshTStart(t)
+	kn1 := net.Join("kn1", nil)
+
+	sendStatusMessage("half", "kn1")
+	polltest.Within(t, "a status message", func() {
+		m, ok := (<-kn1.Receive()).Body.(meshageStatusMessage)
+		if !ok || m.From != hostname || m.Status != "half" || m.TID == 0 {
+			t.Errorf("the peer got %+v, want the status half from %v with a TID", m, hostname)
+		}
+	})
+}
+
+func TestHostnameSuggestPeers(t *testing.T) {
+	meshTHostname(t, "k-me")
+	net := meshTStart(t)
+	for _, name := range []string{"kn1", "kn2", "x"} {
+		net.Join(name, nil)
+	}
+
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"mesh hangup k", []string{"kn1", "kn2"}}, // direct peers
+		{"mesh send k", []string{"kn1", "kn2"}},
+		{"mesh send ", []string{"all", "kn1", "kn2", "x"}},
+	} {
+		got := minicli.Suggest(tc.cmd)
+		for i := range got {
+			got[i] = strings.TrimSpace(got[i])
+		}
+		slices.Sort(got)
+		if diff := cmp.Diff(tc.want, got); diff != "" {
+			t.Errorf("suggestions for %q (-want +got):\n%s", tc.cmd, diff)
+		}
+	}
+}
+
+// TestMeshageServeFilesError checks that no loop runs when the files folder
+// cannot be made. A loop would be a goroutine leak.
+func TestMeshageServeFilesError(t *testing.T) {
+	oldNode, oldIOM, oldPlumber, oldBase := meshageNode, iom, plumber, *f_iomBase
+	t.Cleanup(func() { meshageNode, iom, plumber, *f_iomBase = oldNode, oldIOM, oldPlumber, oldBase })
+
+	plumber = nil
+	*f_iomBase = filepath.Join(cliTWrite(t, t.TempDir(), "f", ""), "files")
+	messages := make(chan *meshage.Message)
+	node := &meshTNode{Node: meshtest.New().Join("me", messages)}
+	var snoop func(*meshage.Message)
+	if err := meshageServe(node, &snoop, messages); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("meshageServe = %v, want an error for the files folder", err)
+	}
+	if plumber != nil || snoop != nil {
+		t.Error("the plumber or the snooper, which needs iom, started after the error")
 	}
 }

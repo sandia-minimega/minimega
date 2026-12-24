@@ -301,5 +301,10 @@ func TestDeploySettingsParallel(t *testing.T) {
 				t.Errorf("deploy flags = %q, want -a or the default flags", got)
 			}
 		},
+		func(int) {
+			if got := deployCommand("/x", false); !strings.Contains(got, "/out") || !strings.Contains(got, "/err") {
+				t.Errorf("deployCommand = %q, want the two output files", got)
+			}
+		},
 	)
 }
