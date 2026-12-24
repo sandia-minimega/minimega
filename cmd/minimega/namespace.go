@@ -127,7 +127,8 @@ type Namespace struct {
 	ccAutoUpdate atomic.Int32
 
 	ccMounts map[string]ccMount
-	ccMu     sync.Mutex // protects ccFilter and ccPrefix
+	ccBusy   map[string]int // commands that mount or unmount the VM with the UUID now
+	ccMu     sync.Mutex     // protects ccFilter, ccPrefix, ccMounts, and ccBusy
 
 	// optimizations
 	hugepagesMountPath string
@@ -180,6 +181,7 @@ func NewNamespace(name string) *Namespace {
 		vmConfig:      NewVMConfig(),
 		savedVMConfig: make(map[string]VMConfig),
 		ccMounts:      make(map[string]ccMount),
+		ccBusy:        make(map[string]int),
 	}
 	ns.VMs.stopVNC = ns.stopVMRecordings
 
@@ -1426,14 +1428,15 @@ func (ns *Namespace) Start(target string) error {
 func (ns *Namespace) clearCCMount(s string) error {
 	var errs []error
 
-	for uuid, mnt := range ns.ccMounts {
-		if !mnt.matches(uuid, s) {
+	for uuid, mnt := range ns.listCCMounts() {
+		if !mnt.matches(uuid, s) || !ns.startCCUnmount(uuid, mnt) {
 			continue
 		}
 
 		if err := ns.unmountCC(uuid, mnt); err != nil {
 			errs = append(errs, err)
 		}
+		ns.endCCMount(uuid)
 	}
 
 	return errors.Join(errs...)
@@ -1460,7 +1463,7 @@ func (ns *Namespace) unmountCC(uuid string, mnt ccMount) error {
 		}
 	}
 
-	delete(ns.ccMounts, uuid)
+	ns.delCCMount(uuid)
 	return nil
 }
 

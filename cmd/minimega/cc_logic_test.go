@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/gob"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -52,6 +53,18 @@ func (g *ccTGuest) report(procs map[int]*ron.Process, resps ...*ron.Response) er
 	c.Processes, c.Responses = procs, resps
 
 	return g.send(&ron.Message{Type: ron.MESSAGE_CLIENT, UUID: c.UUID, Client: &c})
+}
+
+// waitUFS waits for the UFS sessions that the server opened and closed.
+func (g *ccTGuest) waitUFS(t *testing.T, want ...int) {
+	t.Helper()
+
+	polltest.Until(t, fmt.Sprintf("the guest has the UFS modes %v", want), func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+
+		return slices.Equal(g.ufsModes, want)
+	})
 }
 
 // pipe runs serve on one end of a pipe, and sends its output to the server as
@@ -223,6 +236,18 @@ func ccTVM(t *testing.T, ns *Namespace, id int, name string, g *ccTGuest) *Conta
 	}
 
 	return vm
+}
+
+// ccTTable returns the rows that cmd gives.
+func ccTTable(t *testing.T, ns *Namespace, cmd string) [][]string {
+	t.Helper()
+
+	var rows [][]string
+	for _, r := range runCmdOK(t, ns, cmd) {
+		rows = append(rows, r.Tabular...)
+	}
+
+	return rows
 }
 
 // Bug: a cc command read the filter and the prefix without a lock.

@@ -471,6 +471,10 @@ Without an argument, `clear cc mount` clears all mounts. This also occurs when
 you call `clear cc`. If an unmount fails, for example because the mount is in
 use, `clear cc mount` returns an error and keeps the mount in the list.
 
+A VM can have only one mount. A second `cc mount` of the VM returns an error,
+also while the first one still runs. To mount the VM again, run `clear cc mount`
+first.
+
 <a id="TOC_6."></a>
 
 ## Examining Responses
