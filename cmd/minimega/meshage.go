@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
@@ -74,7 +75,7 @@ var (
 	meshageVMLaunchChan   = make(chan *meshage.Message, 1024)
 	meshageVMResponseChan = make(chan *meshage.Message, 1024)
 
-	meshageTimeout = time.Duration(math.MaxInt64) // default is no timeout
+	meshageTimeout atomic.Int64 // a time.Duration, 0 is no timeout
 )
 
 func init() {
@@ -250,7 +251,7 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 				} else {
 					resps[body.Host] = &body.Response
 				}
-			case <-time.After(meshageTimeout):
+			case <-meshageExpired():
 				// Didn't hear back from any node within the timeout
 				break recvLoop
 			}
@@ -329,7 +330,7 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 					out <- minicli.Responses{resp}
 					return
 				}
-			case <-time.After(meshageTimeout):
+			case <-meshageExpired():
 				// Didn't hear back from any node within the timeout
 				log.Error("timed out waiting for %v to launch VMs", host)
 				return
@@ -338,4 +339,13 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 	}()
 
 	return out
+}
+
+// meshageExpired returns a channel that gets a value after the mesh timeout.
+func meshageExpired() <-chan time.Time {
+	if d := meshageTimeout.Load(); d != 0 {
+		return time.After(time.Duration(d))
+	}
+
+	return nil
 }

@@ -1,0 +1,206 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package main
+
+import (
+	"maps"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+)
+
+// meshTNode is a node of a mesh in this process. It records the calls of the
+// methods that meshtest does not have.
+type meshTNode struct {
+	*meshtest.Node
+
+	err    error // Dial and Hangup return it
+	degree uint
+	dialed []string
+	hungup []string
+}
+
+func (n *meshTNode) Dial(addr string) error {
+	n.dialed = append(n.dialed, addr)
+	return n.err
+}
+
+func (n *meshTNode) Hangup(host string) error {
+	n.hungup = append(n.hungup, host)
+	return n.err
+}
+
+func (n *meshTNode) GetDegree() uint       { return n.degree }
+func (n *meshTNode) SetDegree(degree uint) { n.degree = degree }
+func (n *meshTNode) Dot() string           { return "graph mesh {}" }
+
+func (n *meshTNode) BroadcastRecipients() []string {
+	return slices.DeleteFunc(slices.Sorted(maps.Keys(n.Mesh())), func(s string) bool { return s == n.Name() })
+}
+
+// meshTStart gives the test a mesh that has only this node, an empty files
+// folder, and a plumber, and runs the loops that handle the messages.
+func meshTStart(t *testing.T) *meshtest.Net {
+	t.Helper()
+	setTestHostname()
+
+	messages := make(chan *meshage.Message, 1024)
+	net := meshtest.New()
+	node := &meshTNode{Node: net.Join(hostname, messages)}
+
+	oldNode, oldIOM, oldPlumber, oldBase := meshageNode, iom, plumber, *f_iomBase
+	oldCommand, oldResponse := meshageCommandChan, meshageResponseChan
+	oldLaunch, oldVMResponse := meshageVMLaunchChan, meshageVMResponseChan
+
+	meshageNode = node
+	*f_iomBase = filepath.Join(t.TempDir(), "files")
+	meshageCommandChan, meshageResponseChan = make(chan *meshage.Message, 1024), make(chan *meshage.Message, 1024)
+	meshageVMLaunchChan, meshageVMResponseChan = make(chan *meshage.Message, 1024), make(chan *meshage.Message, 1024)
+	if err := iomeshageStart(node); err != nil {
+		t.Fatal(err)
+	}
+	plumberStart(node)
+
+	var mux, handlers sync.WaitGroup
+	mux.Add(1)
+	go func() {
+		defer mux.Done()
+		meshageMux(messages)
+	}()
+	for _, loop := range []func(){meshageHandler, meshageVMLauncher} {
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			loop()
+		}()
+	}
+
+	t.Cleanup(func() {
+		// a send can still run
+		meshageCommandLock.Lock()
+		defer meshageCommandLock.Unlock()
+
+		net.Leave(hostname)
+		close(messages)
+		mux.Wait()
+		close(meshageCommandChan)
+		close(meshageVMLaunchChan)
+		handlers.Wait()
+		close(plumber.Messages)
+
+		meshageNode, iom, plumber, *f_iomBase = oldNode, oldIOM, oldPlumber, oldBase
+		meshageCommandChan, meshageResponseChan = oldCommand, oldResponse
+		meshageVMLaunchChan, meshageVMResponseChan = oldLaunch, oldVMResponse
+	})
+
+	return net
+}
+
+// meshTPeer adds a node that sends what answer returns for each message, or
+// nothing for nil.
+func meshTPeer(t *testing.T, net *meshtest.Net, name string, answer func(m *meshage.Message) interface{}) *meshtest.Node {
+	t.Helper()
+
+	node := net.Join(name, nil)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+
+		for {
+			select {
+			case m := <-node.Receive():
+				if resp := answer(m); resp != nil {
+					node.Set([]string{m.Source}, resp)
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+
+	return node
+}
+
+// meshTRemote is an answer for meshTPeer. It runs each command in this process,
+// with the VMs and the files of this process, and answers as the node name.
+func meshTRemote(name string) func(m *meshage.Message) interface{} {
+	return func(m *meshage.Message) interface{} {
+		c, ok := m.Body.(meshageCommand)
+		if !ok {
+			return nil
+		}
+
+		resp := meshageExec(c)
+		resp.Host = name
+
+		return resp
+	}
+}
+
+// meshTRows returns the responses as "host|response|error", in the order of the
+// text.
+func meshTRows(resps minicli.Responses) []string {
+	var res []string
+	for _, r := range resps {
+		res = append(res, r.Host+"|"+r.Response+"|"+r.Error)
+	}
+	slices.Sort(res)
+
+	return res
+}
+
+// Bug: a negative timeout and one that does not fit in a time.Duration were
+// accepted, and then each command that waits for the mesh timed out at once.
+func TestMeshTimeout(t *testing.T) {
+	setTestHostname()
+	t.Cleanup(func() { runCmdOK(t, nil, "mesh timeout 0") })
+
+	const limits = "it must be from 0 to 9223372036 seconds"
+	for _, tc := range []struct{ set, wantErr, want string }{
+		{"", "", "unlimited"},
+		{"5", "", "5s"},
+		{"-1", "invalid mesh timeout -1: " + limits, "5s"},
+		{"9223372037", "invalid mesh timeout 9223372037: " + limits, "5s"},
+		{"x", `strconv.Atoi: parsing "x": invalid syntax`, "5s"},
+		{"0", "", "unlimited"},
+		{"9223372036", "", "2562047h47m16s"},
+	} {
+		if tc.set != "" {
+			if diff := cmp.Diff([]string{"|" + tc.wantErr}, cliTFlat(runCmd(t, nil, "mesh timeout "+tc.set))); diff != "" {
+				t.Errorf("mesh timeout %v (-want +got):\n%s", tc.set, diff)
+			}
+		}
+		if got := runCmdOK(t, nil, "mesh timeout")[0].Response; got != tc.want {
+			t.Errorf("after %q: mesh timeout = %q, want %q", tc.set, got, tc.want)
+		}
+	}
+}
+
+// Bug: commands run in parallel, and the timeout was a data race.
+func TestMeshTimeoutParallel(t *testing.T) {
+	setTestHostname()
+	t.Cleanup(func() { runCmdOK(t, nil, "mesh timeout 0") })
+	runCmdOK(t, nil, "mesh timeout 5")
+
+	cliTParallel(20,
+		func(int) { runCmdOK(t, nil, "mesh timeout 5") },
+		func(int) {
+			if got := runCmdOK(t, nil, "mesh timeout")[0].Response; got != "5s" {
+				t.Errorf("mesh timeout = %q, want 5s", got)
+			}
+		},
+	)
+}

@@ -202,19 +202,22 @@ func cliMeshageTimeout(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			return err
 		}
 
-		meshageTimeout = time.Duration(timeout) * time.Second
-		// If the timeout is 0, set to "unlimited"
-		if meshageTimeout == 0 {
-			meshageTimeout = math.MaxInt64
+		// the largest count of seconds that fits in a time.Duration
+		const largest = math.MaxInt64 / int64(time.Second)
+		if timeout < 0 || int64(timeout) > largest {
+			return fmt.Errorf("invalid mesh timeout %v: it must be from 0 to %v seconds", timeout, largest)
 		}
+
+		// 0 is "unlimited"
+		meshageTimeout.Store(int64(time.Duration(timeout) * time.Second))
 
 		return nil
 	}
 
-	if meshageTimeout == math.MaxInt64 {
+	if d := time.Duration(meshageTimeout.Load()); d == 0 {
 		resp.Response = "unlimited"
 	} else {
-		resp.Response = meshageTimeout.String()
+		resp.Response = d.String()
 	}
 
 	return nil
