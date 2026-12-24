@@ -90,6 +90,10 @@ minirouter over the command and control layer in minimega. Multiple
 configuration commands can be issued and then later committed with a single
 `commit` command.
 
+The log at the end of the output of `router foo` shows the errors of the router
+VM. For example, it shows the line that bird or dnsmasq refuses in its
+configuration file.
+
 <a id="TOC_4."></a>
 
 ## Interfaces

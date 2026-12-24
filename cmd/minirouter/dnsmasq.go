@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"text/template"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -31,8 +30,8 @@ type Dhcp struct {
 }
 
 var (
-	dnsmasqData *Dnsmasq
-	dnsmasqCmd  *exec.Cmd
+	dnsmasqData   *Dnsmasq
+	dnsmasqDaemon *daemon
 )
 
 func init() {
@@ -155,25 +154,7 @@ func DHCPFindOrCreate(addr string) *Dhcp {
 }
 
 func dnsmasqRestart() {
-	if dnsmasqCmd != nil {
-		err := dnsmasqCmd.Process.Kill()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-		_, err = dnsmasqCmd.Process.Wait()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-	}
-
-	dnsmasqCmd = exec.Command("dnsmasq", "-k", "-u", "root")
-	err := dnsmasqCmd.Start()
-	if err != nil {
-		log.Errorln(err)
-		dnsmasqCmd = nil
-	}
+	dnsmasqDaemon = restartDaemon(dnsmasqDaemon, "dnsmasq", "-k", "-u", "root")
 }
 
 var dnsmasqTmpl = `

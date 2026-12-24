@@ -12,6 +12,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"pgregory.net/rapid"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // syncBuffer is a log output that more than one goroutine can write.
@@ -32,6 +38,74 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 
 	return b.buf.String()
+}
+
+// take returns the text since the last call.
+func (b *syncBuffer) take() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	defer b.buf.Reset()
+
+	return b.buf.String()
+}
+
+// setVar sets a variable for the rest of the test.
+func setVar[T any](t testing.TB, p *T, v T) {
+	t.Helper()
+
+	old := *p
+	t.Cleanup(func() { *p = old })
+	*p = v
+}
+
+// newGuest gives the test a router with no state, config files of its own, and
+// the interfaces eth0 and eth1. It returns the errors that minirouter logs.
+func newGuest(t testing.TB) *syncBuffer {
+	t.Helper()
+
+	dir := t.TempDir()
+	setVar(t, f_path, dir)
+	setVar(t, &DNSMASQ_CONFIG, filepath.Join(dir, "dnsmasq.conf"))
+	setVar(t, &BIRD_CONFIG, filepath.Join(dir, "bird.conf"))
+	setVar(t, &BIRD6_CONFIG, filepath.Join(dir, "bird6.conf"))
+	setVar(t, &IPs, map[int][]string{})
+	setVar(t, &birdID, "9.9.9.9")
+	setVar(t, &birdData, nil)
+	setVar(t, &dnsmasqData, nil)
+	setVar(t, &sysClassNet, fakeSysClassNet(t, map[string]string{"lo": "772", "eth0": "1", "eth1": "1"}))
+	t.Cleanup(func() {
+		for _, d := range []**daemon{&dnsmasqDaemon, &birdDaemon, &bird6Daemon} {
+			(*d).stop()
+			*d = nil
+		}
+	})
+
+	logs := new(syncBuffer)
+	log.AddLogger("guest", logs, log.ERROR, false)
+	t.Cleanup(func() { log.DelLogger("guest") })
+
+	command(t, "bird flush")
+	command(t, "dnsmasq flush")
+
+	return logs
+}
+
+// command runs a command line on the goroutine of the test, and checks that it
+// replies one time, because the command socket waits for the reply.
+// minicli.ProcessString runs it on a new goroutine, which is not in the network
+// namespace of testenv.NetNS.
+func command(t rapid.TB, line string) {
+	t.Helper()
+
+	c, err := minicli.Compile(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := make(chan minicli.Responses, 2)
+	c.Call(c, r)
+	if len(r) != 1 {
+		t.Errorf("%q: %d replies, want 1", line, len(r))
+	}
 }
 
 // fakeProgram logs its arguments. It prints FAKE_OUTPUT and fails when they
@@ -77,4 +151,23 @@ func fakePrograms(t testing.TB, names ...string) func() []string {
 
 		return res
 	}
+}
+
+// wantLog checks that the log since the last call has this text, or is empty
+// for "".
+func wantLog(t testing.TB, logs *syncBuffer, want string) {
+	t.Helper()
+
+	if got := logs.take(); !strings.Contains(got, want) || want == "" && got != "" {
+		t.Errorf("log = %q, want %q", got, want)
+	}
+}
+
+// waitLog waits until the log has this text.
+func waitLog(t testing.TB, logs *syncBuffer, want string) {
+	t.Helper()
+
+	polltest.Until(t, fmt.Sprintf("the log has %q", want), func() bool {
+		return strings.Contains(logs.String(), want)
+	})
 }

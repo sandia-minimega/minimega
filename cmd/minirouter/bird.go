@@ -4,7 +4,6 @@ import (
 	"math/rand"
 	"net"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"text/template"
@@ -30,10 +29,10 @@ type Bird struct {
 }
 
 var (
-	birdData *Bird
-	birdCmd  *exec.Cmd
-	bird6Cmd *exec.Cmd
-	birdID   string
+	birdData    *Bird
+	birdDaemon  *daemon
+	bird6Daemon *daemon
+	birdID      string
 )
 
 type OSPF struct {
@@ -238,45 +237,8 @@ func birdConfig() {
 }
 
 func birdRestart() {
-	if birdCmd != nil {
-		err := birdCmd.Process.Kill()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-		_, err = birdCmd.Process.Wait()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-	}
-
-	birdCmd = exec.Command("bird", "-f", "-s", "/bird.sock", "-P", "/bird.pid", "-c", BIRD_CONFIG)
-	err := birdCmd.Start()
-	if err != nil {
-		log.Errorln(err)
-		birdCmd = nil
-	}
-
-	if bird6Cmd != nil {
-		err := bird6Cmd.Process.Kill()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-		_, err = bird6Cmd.Process.Wait()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-	}
-
-	bird6Cmd = exec.Command("bird6", "-f", "-s", "/bird6.sock", "-P", "/bird6.pid", "-c", BIRD6_CONFIG)
-	err = bird6Cmd.Start()
-	if err != nil {
-		log.Errorln(err)
-		bird6Cmd = nil
-	}
+	birdDaemon = restartDaemon(birdDaemon, "bird", "-f", "-s", "/bird.sock", "-P", "/bird.pid", "-c", BIRD_CONFIG)
+	bird6Daemon = restartDaemon(bird6Daemon, "bird6", "-f", "-s", "/bird6.sock", "-P", "/bird6.pid", "-c", BIRD6_CONFIG)
 }
 
 // Returns OSPF Area for the router
