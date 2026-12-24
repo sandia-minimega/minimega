@@ -37,6 +37,9 @@ func TestShellCommand(t *testing.T) {
 		{`shell true`, "", ""},
 		{`shell sh -c "echo out; echo note >&2"`, "out\n", "note\n"},
 		{`shell sh -c "exit 7"`, "", "exit status 7"},
+		// Bug: the error of a command that fails had no output.
+		{`shell sh -c "echo out; echo note >&2; echo; exit 7"`, "", "exit status 7: note\nout"},
+		{`shell sh -c "echo out; exit 7"`, "", "exit status 7: out"},
 		{`shell sh ` + killed, "", "signal: killed"},
 		{`shell sys-nosuch`, "", `exec: "sys-nosuch": executable file not found in $PATH`},
 		{`shell ` + script, "", "fork/exec " + script + ": exec format error"},
