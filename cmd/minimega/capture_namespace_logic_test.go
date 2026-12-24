@@ -379,8 +379,10 @@ func TestClearCaptureNSError(t *testing.T) {
 func TestNSCaptureDestroyLogs(t *testing.T) {
 	const heads = 10
 
-	capTShort(t, 5*time.Second, time.Second)
-	nsCaptureDestroyWait = 200 * time.Millisecond
+	const wait = 200 * time.Millisecond
+
+	// the wait ends before the captures do
+	capTShort(t, 5*time.Second, wait-5*time.Second)
 	logged := cliTLog(t)
 
 	var list []*headCapture
@@ -393,8 +395,8 @@ func TestNSCaptureDestroyLogs(t *testing.T) {
 
 	start := time.Now()
 	nsCaptureDestroy("nscapture-destroy")
-	if d := time.Since(start); d > heads*nsCaptureDestroyWait*3/4 {
-		t.Errorf("the destroy of %d captures took %v, want one wait of %v", heads, d, nsCaptureDestroyWait)
+	if d := time.Since(start); d > heads*wait*3/4 {
+		t.Errorf("the destroy of %d captures took %v, want one wait of %v", heads, d, wait)
 	}
 	if n := logged("did not stop in time"); n != heads {
 		t.Errorf("%d warnings of a timeout, want %d", n, heads)
@@ -1255,4 +1257,19 @@ func TestNSCaptureDeleteError(t *testing.T) {
 	endTestHead(hc, "ghost")
 	polltest.Within(t, "the end of the capture", func() { <-hc.done })
 	del("", nscapture.StateStopped)
+}
+
+// Bug: the destroy of a namespace did not wait for the end of a capture with a
+// host that does not answer, so the file could lose its last records.
+func TestNSCaptureDestroyWaits(t *testing.T) {
+	capTShort(t, 300*time.Millisecond, 5*time.Second)
+	nsCaptureDestroyWait = 10 * time.Millisecond
+	hc := newTestHead(t, "nscapture-destroy-waits", 1, []string{"ghost"})
+
+	nsCaptureDestroy(hc.ns)
+	select {
+	case <-hc.done:
+	default:
+		t.Error("the destroy returned before the end of the capture")
+	}
 }

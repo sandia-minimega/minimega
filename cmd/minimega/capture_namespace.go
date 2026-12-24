@@ -40,7 +40,7 @@ const (
 var (
 	nsCaptureStopWait    = 15 * time.Second // the head waits this long for the final batches
 	nsCaptureStopGrace   = 5 * time.Second  // after that, for the end of the file
-	nsCaptureDestroyWait = 5 * time.Second
+	nsCaptureDestroyWait = 5 * time.Second  // the wait for the member captures of a namespace
 	nsCaptureReconcile   = 2 * time.Second
 )
 
@@ -1218,11 +1218,12 @@ func nsCaptureStopList(list []*headCapture, wait time.Duration) ([][]string, err
 }
 
 // nsCaptureDestroy stops the head and member captures of a namespace that is
-// destroyed. It sends only OpStop and waits at most 5 s for the head captures
-// and 5 s for the member captures. The captures log their errors.
+// destroyed. It sends only OpStop. It waits for the head captures as long as a
+// delete does, and at most 5 s for the member captures. The captures log their
+// errors.
 func nsCaptureDestroy(ns string) {
 	list := nsHeads.list(ns)
-	nsCaptureStopHead(ns, Wildcard, nsCaptureDestroyWait)
+	nsCaptureStopHead(ns, Wildcard, nsCaptureStopWait+nsCaptureStopGrace)
 	// no later delete can remove the captures that nsCaptureStopHead keeps
 	for _, hc := range list {
 		nsHeads.remove(ns, hc.id)
