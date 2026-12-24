@@ -1241,8 +1241,7 @@ func cliCCDelete(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		return ns.ccServer.DeleteCommands(s)
 	} else if c.BoolArgs["response"] {
 		if s == Wildcard {
-			ns.ccServer.ClearResponses()
-			return nil
+			return clearCCResponses(ns)
 		} else if v, err := strconv.Atoi(s); err == nil {
 			return ns.ccServer.DeleteResponse(v)
 		}
@@ -1251,6 +1250,16 @@ func cliCCDelete(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	}
 
 	return unreachable()
+}
+
+// clearCCResponses deletes the responses. A response that arrives during the
+// delete can stay, so a folder that is not empty is not an error.
+func clearCCResponses(ns *Namespace) error {
+	if err := ns.ccServer.ClearResponses(); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+
+	return nil
 }
 
 func cliCCListen(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -1696,6 +1705,8 @@ func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts m
 func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// local behavior, see cli.go
 	if c.Source != "" {
+		var errs []error
+
 		for what := range ccCliSubHandlers {
 			// We only want to clear something if it was specified on the
 			// command line or if we're clearing everything (nothing was
@@ -1709,7 +1720,9 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 				case "commands":
 					ns.ccServer.ClearCommands()
 				case "responses":
-					ns.ccServer.ClearResponses()
+					if err := clearCCResponses(ns); err != nil {
+						errs = append(errs, err)
+					}
 				case "prefix":
 					ns.setCCPrefix("")
 				}
@@ -1719,11 +1732,11 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		if len(c.BoolArgs) == 0 {
 			// clear mounts too (not a sub handler)
 			if err := ns.clearCCMount(""); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 
-		return nil
+		return errors.Join(errs...)
 	}
 
 	if len(c.BoolArgs) != 0 {

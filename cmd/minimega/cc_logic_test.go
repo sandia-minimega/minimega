@@ -10,8 +10,11 @@ import (
 	"io"
 	"maps"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -248,6 +251,50 @@ func ccTTable(t *testing.T, ns *Namespace, cmd string) [][]string {
 	}
 
 	return rows
+}
+
+// Bug: "clear cc responses", "clear cc", and "cc delete response all" reported
+// success when the responses stayed.
+func TestCCClearResponsesError(t *testing.T) {
+	ns := nsTNew(t, "ccfail")
+	cliTWrite(t, *f_iomBase, ns.Name, "x") // a file at the place of the folder
+
+	for _, cmd := range []string{"clear cc responses", "clear cc", "cc delete response all"} {
+		runCmdOK(t, ns, "cc prefix p")
+		if got := runCmdErr(t, ns, cmd); !strings.HasSuffix(got, "not a directory") {
+			t.Errorf("%v: error = %q, want not a directory", cmd, got)
+		}
+		if got := runCmdOK(t, ns, "cc prefix")[0].Response; cmd == "clear cc" && got != "" {
+			t.Errorf("prefix after %v = %q, want none", cmd, got)
+		}
+	}
+}
+
+// A response that arrives during the clear is not an error.
+func TestCCClearResponsesDuringWrite(t *testing.T) {
+	ns := nsTNew(t, "ccwrite")
+	folder := filepath.Join(*f_iomBase, ns.Name, ron.RESPONSE_PATH, "1")
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				os.MkdirAll(filepath.Join(folder, strconv.Itoa(i%7)), 0o755)
+			}
+		}
+	}()
+	for range 50 {
+		for _, cmd := range []string{"clear cc responses", "cc delete response all"} {
+			if err := runCmd(t, ns, cmd)[0].Error; err != "" {
+				t.Errorf("%v: %v", cmd, err)
+			}
+		}
+	}
+	close(stop)
+	<-done
 }
 
 // Bug: a cc command read the filter and the prefix without a lock.
