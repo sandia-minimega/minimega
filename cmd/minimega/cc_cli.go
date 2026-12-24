@@ -798,55 +798,65 @@ func cliCCPrefix(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	return nil
 }
 
+// parseCCFilter returns the filter that args, the id=value pairs of "cc filter",
+// give.
+func parseCCFilter(args []string) (*ron.Filter, error) {
+	filter := &ron.Filter{}
+
+	for _, v := range args {
+		parts := strings.SplitN(v, "=", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("malformed id=value pair: %v", v)
+		}
+
+		switch strings.ToLower(parts[0]) {
+		case "uuid":
+			filter.UUID = strings.ToLower(parts[1])
+		case "hostname":
+			filter.Hostname = parts[1]
+		case "arch":
+			filter.Arch = parts[1]
+		case "os":
+			filter.OS = parts[1]
+		case "ip":
+			filter.IP = parts[1]
+		case "mac":
+			filter.MAC = parts[1]
+		case "tag":
+			// Explicit filter on tag
+			parts = parts[1:]
+			fallthrough
+		default:
+			// Implicit filter on a tag or `vm info` field
+			if filter.Tags == nil {
+				filter.Tags = make(map[string]string)
+			}
+
+			// Split on `=` or `:` -- who cares if they did `tag=foo=bar`,
+			// `tag=foo:bar` or `foo=bar`. `=` takes precedence.
+			if strings.Contains(parts[0], "=") {
+				parts = strings.SplitN(parts[0], "=", 2)
+			} else if strings.Contains(parts[0], ":") {
+				parts = strings.SplitN(parts[0], ":", 2)
+			}
+
+			if len(parts) == 1 {
+				filter.Tags[parts[0]] = ""
+			} else if len(parts) == 2 {
+				filter.Tags[parts[0]] = parts[1]
+			}
+		}
+	}
+
+	return filter, nil
+}
+
 // filter
 func cliCCFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	if len(c.ListArgs["filter"]) > 0 {
-		filter := &ron.Filter{}
-
-		// Process the id=value pairs
-		for _, v := range c.ListArgs["filter"] {
-			parts := strings.SplitN(v, "=", 2)
-			if len(parts) != 2 {
-				return fmt.Errorf("malformed id=value pair: %v", v)
-			}
-
-			switch strings.ToLower(parts[0]) {
-			case "uuid":
-				filter.UUID = strings.ToLower(parts[1])
-			case "hostname":
-				filter.Hostname = parts[1]
-			case "arch":
-				filter.Arch = parts[1]
-			case "os":
-				filter.OS = parts[1]
-			case "ip":
-				filter.IP = parts[1]
-			case "mac":
-				filter.MAC = parts[1]
-			case "tag":
-				// Explicit filter on tag
-				parts = parts[1:]
-				fallthrough
-			default:
-				// Implicit filter on a tag or `vm info` field
-				if filter.Tags == nil {
-					filter.Tags = make(map[string]string)
-				}
-
-				// Split on `=` or `:` -- who cares if they did `tag=foo=bar`,
-				// `tag=foo:bar` or `foo=bar`. `=` takes precedence.
-				if strings.Contains(parts[0], "=") {
-					parts = strings.SplitN(parts[0], "=", 2)
-				} else if strings.Contains(parts[0], ":") {
-					parts = strings.SplitN(parts[0], ":", 2)
-				}
-
-				if len(parts) == 1 {
-					filter.Tags[parts[0]] = ""
-				} else if len(parts) == 2 {
-					filter.Tags[parts[0]] = parts[1]
-				}
-			}
+	if args := c.ListArgs["filter"]; len(args) > 0 {
+		filter, err := parseCCFilter(args)
+		if err != nil {
+			return err
 		}
 
 		ns.setCCFilter(filter)
