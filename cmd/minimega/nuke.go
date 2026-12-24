@@ -43,7 +43,9 @@ Should be run with caution.`,
 //	  exit
 func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// nuke any state we have
-	DestroyNamespace(Wildcard)
+	if err := DestroyNamespace(Wildcard); err != nil {
+		log.Error("unable to destroy all namespaces: %v", err)
+	}
 
 	// destroy the defunct taps that remain on the managed bridges
 	reapTaps()

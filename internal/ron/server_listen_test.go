@@ -7,6 +7,7 @@ package ron
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -14,9 +15,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"go.uber.org/goleak"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -47,10 +50,10 @@ func TestListenUnixTwiceFails(t *testing.T) {
 	s := newSessionServer(t)
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
-	if err := s.ListenUnix(path); err == nil || !strings.Contains(err.Error(), "already listening") {
+	if err := s.ListenUnix(path, ""); err == nil || !strings.Contains(err.Error(), "already listening") {
 		t.Fatalf("second ListenUnix error = %v, want already listening", err)
 	}
 }
@@ -60,7 +63,7 @@ func TestListenUnixClientSetsCCActive(t *testing.T) {
 	s := newSessionServer(t, vm)
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -85,6 +88,54 @@ func TestListenUnixClientSetsCCActive(t *testing.T) {
 	}
 }
 
+// Bug: a guest on the cc socket of one container connected as another VM.
+func TestListenUnixKeepsVM(t *testing.T) {
+	for _, tt := range []struct {
+		name, reported string
+		wantErr        string
+	}{
+		{"own UUID", sessionUUID, ""},
+		{"swapped bytes", unmangle(sessionUUID), ""},
+		{"no UUID", "", ""},
+		{"other VM", otherUUID, "does not match"},
+		{"swapped bytes of other VM", unmangle(otherUUID), "does not match"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := log.NewRing(100)
+			log.AddLogRing(t.Name(), logs, log.ERROR)
+			t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+			s := newSessionServer(t, newSessionVM(sessionUUID), newSessionVM(otherUUID))
+			path := filepath.Join(socketDir(t), "cc")
+			if err := s.ListenUnix(path, sessionUUID); err != nil {
+				t.Fatalf("ListenUnix: %v", err)
+			}
+			conn, err := net.Dial("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			p := startPeer(t, conn, "", clientHello(tt.reported))
+			if tt.wantErr == "" {
+				p.waitReply(t)
+				polltest.Until(t, "the client connects", func() bool { return s.HasClient(sessionUUID) })
+			} else {
+				polltest.Within(t, "the server closes the connection", func() { <-p.done })
+				if got := strings.Join(logs.Dump(), "\n"); !strings.Contains(got, tt.wantErr) {
+					t.Errorf("log %q, want %q", got, tt.wantErr)
+				}
+				if s.HasClient(sessionUUID) {
+					t.Errorf("the guest connected as its own VM %v", sessionUUID)
+				}
+			}
+			if s.HasClient(otherUUID) {
+				t.Errorf("the guest of %v connected as the VM %v", sessionUUID, otherUUID)
+			}
+		})
+	}
+}
+
 func TestCloseUnix(t *testing.T) {
 	s := newSessionServer(t)
 	dir := socketDir(t)
@@ -96,7 +147,7 @@ func TestCloseUnix(t *testing.T) {
 
 	ignore := goleak.IgnoreCurrent()
 
-	if err := s.ListenUnix(first); err != nil {
+	if err := s.ListenUnix(first, ""); err != nil {
 		t.Fatalf("ListenUnix(first): %v", err)
 	}
 	if err := s.CloseUnix(first); err != nil {
@@ -108,7 +159,7 @@ func TestCloseUnix(t *testing.T) {
 	}
 	goleak.VerifyNone(t, ignore)
 
-	if err := s.ListenUnix(second); err != nil {
+	if err := s.ListenUnix(second, ""); err != nil {
 		t.Fatalf("ListenUnix(second): %v", err)
 	}
 	if !hasListener(s, second) {
@@ -185,7 +236,7 @@ func TestDialSerialReconnects(t *testing.T) {
 	vm.wantCalls(t, true, false, true, false)
 
 	second.conn.Close()
-	waitFor(t, "the serial connection to close", func() bool {
+	polltest.Until(t, "the serial connection to close", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 
@@ -207,7 +258,7 @@ func TestSilentConnDoesNotBlockAccept(t *testing.T) {
 	s := newSessionServer(t, vm)
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -237,7 +288,7 @@ func TestHandshakeTimeout(t *testing.T) {
 	s.handshakeTimeout = 200 * time.Millisecond
 	path := filepath.Join(socketDir(t), "cc")
 
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -296,7 +347,7 @@ func TestDialSerialRetriesAfterDialError(t *testing.T) {
 
 	s.UnregisterVM(vm)
 	p.conn.Close()
-	waitFor(t, "the serial connection to close", func() bool {
+	polltest.Until(t, "the serial connection to close", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 
@@ -351,7 +402,7 @@ func TestDialSerialOneMonitorPerPath(t *testing.T) {
 
 	// the monitor runs until the VM goes, and a later DialSerial then works
 	s.UnregisterVM(vm)
-	waitFor(t, "the monitor to stop", func() bool { return monitors() == 0 })
+	polltest.Until(t, "the monitor to stop", func() bool { return monitors() == 0 })
 
 	s.RegisterVM(vm)
 	if err := s.DialSerial(path, ccTestUUID); err != nil {
@@ -362,7 +413,7 @@ func TestDialSerialOneMonitorPerPath(t *testing.T) {
 	}
 
 	s.UnregisterVM(vm)
-	waitFor(t, "the new monitor to stop", func() bool { return monitors() == 0 })
+	polltest.Until(t, "the new monitor to stop", func() bool { return monitors() == 0 })
 }
 
 // The monitor also stops when the server is destroyed.
@@ -378,7 +429,7 @@ func TestDialSerialStopsAfterDestroy(t *testing.T) {
 	}
 
 	atomic.StoreUint64(&s.isdestroyed, 1)
-	waitFor(t, "the monitor to stop", func() bool {
+	polltest.Until(t, "the monitor to stop", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 		return len(s.serials) == 0
@@ -412,7 +463,7 @@ func TestDialSerialLogsFirstDialError(t *testing.T) {
 	if err := s.DialSerial(path, ccTestUUID); err != nil {
 		t.Fatalf("DialSerial: %v", err)
 	}
-	waitFor(t, "more dial errors", func() bool { return failed("DEBUG") >= 3 })
+	polltest.Until(t, "more dial errors", func() bool { return failed("DEBUG") >= 3 })
 	if n := failed("ERROR"); n != 1 {
 		t.Fatalf("dial errors logged as errors = %d, want 1", n)
 	}
@@ -429,33 +480,9 @@ func TestDialSerialLogsFirstDialError(t *testing.T) {
 
 	ln.Close()
 	p.conn.Close()
-	waitFor(t, "more dial errors after the connection", func() bool { return failed("DEBUG") >= before+3 })
+	polltest.Until(t, "more dial errors after the connection", func() bool { return failed("DEBUG") >= before+3 })
 	if n := failed("ERROR"); n != 2 {
 		t.Fatalf("dial errors logged as errors = %d, want 2", n)
-	}
-}
-
-func TestHandshakeTimeoutDefaults(t *testing.T) {
-	s := &Server{}
-	if got := s.handshakeReadLimit(); got != CLIENT_EXPIRED*time.Second {
-		t.Fatalf("default handshake read limit = %v", got)
-	}
-	if got := s.handshakeWriteLimit(); got != HEARTBEAT_RATE*time.Second {
-		t.Fatalf("default handshake write limit = %v", got)
-	}
-	if got := s.redialInterval(); got != CLIENT_RECONNECT_RATE*time.Second {
-		t.Fatalf("default redial interval = %v", got)
-	}
-
-	s = &Server{handshakeTimeout: 1, redialDelay: 1}
-	if got := s.handshakeReadLimit(); got != 1 {
-		t.Fatalf("handshake read limit = %v, want 1", got)
-	}
-	if got := s.handshakeWriteLimit(); got != 1 {
-		t.Fatalf("handshake write limit = %v, want 1", got)
-	}
-	if got := s.redialInterval(); got != 1 {
-		t.Fatalf("redial interval = %v, want 1", got)
 	}
 }
 
@@ -509,7 +536,7 @@ func TestHandshakeEOFIsNotLogged(t *testing.T) {
 
 	s := newSessionServer(t)
 	path := filepath.Join(socketDir(t), "cc")
-	if err := s.ListenUnix(path); err != nil {
+	if err := s.ListenUnix(path, ""); err != nil {
 		t.Fatalf("ListenUnix: %v", err)
 	}
 
@@ -633,7 +660,7 @@ func destroyBetweenCheckAndDial(t *testing.T) bool {
 	}
 	s.connsLock.Unlock()
 
-	waitFor(t, "the monitor to stop", func() bool {
+	polltest.Until(t, "the monitor to stop", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 		return len(s.serials) == 0
@@ -668,7 +695,7 @@ func TestDialSerialClosesConnOfOldClient(t *testing.T) {
 	m.Version = ""
 	p := startPeer(t, <-accepted, "", m)
 
-	waitFor(t, "the monitor to stop", func() bool {
+	polltest.Until(t, "the monitor to stop", func() bool {
 		s.connsLock.Lock()
 		defer s.connsLock.Unlock()
 		return len(s.serials) == 0
@@ -688,38 +715,33 @@ func TestDialSerialClosesConnOfOldClient(t *testing.T) {
 	}
 }
 
-// A mangled UUID and the UUID it maps to are the same client.
+// A mangled UUID and the UUID it maps to are the same client, on a listener and
+// on the serial port of the VM.
 func TestHandshakeMangledDuplicate(t *testing.T) {
-	s := newCCTestServer(&ccFakeVM{uuid: ccTestUUID})
+	for name, expectedUUID := range map[string]string{"listener": "", "serial": ccTestUUID} {
+		for _, uuid := range []string{ccTestUUID, unmangle(ccTestUUID)} {
+			t.Run(name+" "+uuid, func(t *testing.T) {
+				s := newCCTestServer(&ccFakeVM{uuid: ccTestUUID})
 
-	first, firstConn := connectCCClient(t, s, unmangle(ccTestUUID))
+				first, _, err := handshakePipe(t, s, "", clientHello(uuid), "")
+				if err != nil {
+					t.Fatalf("first handshake: %v", err)
+				}
 
-	serverConn, peer := net.Pipe()
-	t.Cleanup(func() { serverConn.Close(); peer.Close() })
+				_, _, err = handshakePipe(t, s, "", clientHello(unmangle(ccTestUUID)), expectedUUID)
+				if err == nil || !strings.Contains(err.Error(), "already exists") {
+					t.Fatalf("second handshake error = %v, want already exists", err)
+				}
 
-	go func() {
-		io.WriteString(peer, "RON")
-		io.ReadFull(peer, make([]byte, 3))
-		m := clientHello(unmangle(ccTestUUID))
-		gob.NewEncoder(peer).Encode(&m)
-		io.Copy(io.Discard, peer)
-	}()
-
-	serverConn.SetDeadline(time.Now().Add(5 * time.Second))
-	if c, err := s.handshake(serverConn, ""); err == nil {
-		close(c.cancelHeartbeat)
-		t.Fatal("a second mangled handshake replaced the first client")
+				s.clientLock.Lock()
+				got := s.clients[ccTestUUID]
+				s.clientLock.Unlock()
+				if got != first {
+					t.Fatal("the first client is no longer registered")
+				}
+			})
+		}
 	}
-
-	s.clientLock.Lock()
-	got := s.clients[ccTestUUID]
-	s.clientLock.Unlock()
-	if got != first {
-		t.Fatal("the first client is no longer registered")
-	}
-
-	startClientHandler(s, first)
-	firstConn.Close()
 }
 
 // A VM killed and started again gets a new serial monitor. The old one, if it
@@ -763,4 +785,135 @@ func TestDialSerialReplacesOldMonitor(t *testing.T) {
 		t.Fatal("the old monitor dialed the serial port of the new QEMU")
 	}
 	vm.wantCalls(t, true)
+}
+
+// flakyFails is the number of Accept calls of a flakyListener that fail before
+// the good one.
+const flakyFails = 7
+
+// flakyListener is a net.Listener whose first flakyFails Accept calls fail. The
+// next one returns conn, the next one fails, and each later one blocks until
+// Close.
+type flakyListener struct {
+	conn    net.Conn
+	accepts []time.Time // the start of each Accept, read it after serve returns
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	l.accepts = append(l.accepts, time.Now())
+	switch n := len(l.accepts); {
+	case n == flakyFails+1:
+		return l.conn, nil
+	case n <= flakyFails+2:
+		return nil, errors.New("too many open files")
+	}
+
+	<-l.closed
+	return nil, &net.OpError{Op: "accept", Net: "tcp", Err: net.ErrClosed}
+}
+
+func (l *flakyListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *flakyListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func TestIntervalDefaults(t *testing.T) {
+	s := &Server{}
+
+	for name, tc := range map[string]struct{ got, want time.Duration }{
+		"redialInterval":      {s.redialInterval(), CLIENT_RECONNECT_RATE * time.Second},
+		"heartbeatInterval":   {s.heartbeatInterval(), HEARTBEAT_RATE * time.Second},
+		"handshakeReadLimit":  {s.handshakeReadLimit(), CLIENT_EXPIRED * time.Second},
+		"handshakeWriteLimit": {s.handshakeWriteLimit(), HEARTBEAT_RATE * time.Second},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%v() = %v, want %v", name, tc.got, tc.want)
+		}
+	}
+}
+
+// The wait between two tries of Accept doubles up to one second.
+func TestNextAcceptDelay(t *testing.T) {
+	for last, want := range map[time.Duration]time.Duration{
+		0:                      5 * time.Millisecond,
+		5 * time.Millisecond:   10 * time.Millisecond,
+		640 * time.Millisecond: time.Second,
+		time.Second:            time.Second,
+	} {
+		if got := nextAcceptDelay(last); got != want {
+			t.Errorf("nextAcceptDelay(%v) = %v, want %v", last, got, want)
+		}
+	}
+}
+
+// Bug: one failed Accept stopped the listener, and no later guest could connect.
+func TestServeRetriesAccept(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { serverConn.Close() })
+	ln := &flakyListener{conn: serverConn, closed: make(chan struct{})}
+	t.Cleanup(func() { ln.Close() })
+
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		s.serve("flaky", "", ln)
+	}()
+
+	startPeer(t, clientConn, "", clientHello(sessionUUID)).waitReply(t)
+
+	ln.Close()
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return after the listener closed")
+	}
+
+	if len(ln.accepts) != flakyFails+3 {
+		t.Fatalf("got %v Accept calls, want %v", len(ln.accepts), flakyFails+3)
+	}
+	delay := 5 * time.Millisecond
+	for i := range flakyFails {
+		if got := ln.accepts[i+1].Sub(ln.accepts[i]); got < delay {
+			t.Errorf("retry %v came after %v, want %v or more", i+1, got, delay)
+		}
+		delay *= 2
+	}
+	// a good Accept resets the delay, which is 640ms here without the reset
+	if got := ln.accepts[flakyFails+2].Sub(ln.accepts[flakyFails+1]); got >= delay {
+		t.Errorf("the retry after a good Accept came after %v, want less than %v", got, delay)
+	}
+}
+
+func TestListenErrors(t *testing.T) {
+	s := newSessionServer(t)
+
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	if err := s.Listen(ln.Addr().(*net.TCPAddr).Port); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Errorf("Listen on a port in use: error = %v, want %v", err, syscall.EADDRINUSE)
+	}
+	if err := s.ListenUnix(filepath.Join(socketDir(t), "missing", "cc"), ""); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ListenUnix in a missing folder: error = %v, want %v", err, os.ErrNotExist)
+	}
+
+	s.listenersLock.Lock()
+	defer s.listenersLock.Unlock()
+	if len(s.listeners) != 0 {
+		t.Errorf("listeners = %v, want none", s.listeners)
+	}
+
+	file := writeStaged(t, t.TempDir(), "file", "data")
+	if _, err := NewServer(file, "", nil); !errors.Is(err, syscall.ENOTDIR) {
+		t.Errorf("NewServer with a file as the folder: error = %v, want %v", err, syscall.ENOTDIR)
+	}
 }

@@ -42,17 +42,16 @@ func (iom *IOMeshage) handleMessages() {
 // incoming response to be invalid, such as when a message times out, or
 // multiple nodes respond to a request, and the receiver is no longer expecting
 // the message to arrive. If so, drop the message. Responses are sent along
-// registered channels, which are closed when the receiver gives up. If we try
-// to send on a closed channel, recover and move on.
+// registered channels. When the receiver gives up, it closes the done channel of
+// the transaction, and we drop the message.
 func (iom *IOMeshage) handleResponse(m *Message) {
 	iom.tidLock.Lock()
-	c, ok := iom.TIDs[m.TID]
+	t, ok := iom.TIDs[m.TID]
 	iom.tidLock.Unlock()
 
 	if !ok {
-		// This will happen when, for example, the `whoHas` function sends a
-		// TYPE_WHOAS message to multiple nodes and multiple nodes respond but the
-		// `whoHas` function only cares about the first response.
+		// This will happen when, for example, the answer of a slow node arrives
+		// after the request timed out.
 		if log.WillLog(log.DEBUG) {
 			log.Debugln("dropping message for invalid TID: ", m.TID)
 		}
@@ -60,14 +59,10 @@ func (iom *IOMeshage) handleResponse(m *Message) {
 		return
 	}
 
-	defer func() {
-		recover()
-		if log.WillLog(log.DEBUG) {
-			log.Debugln("send on closed channel recovered")
-		}
-	}()
-
-	c <- m
+	select {
+	case t.c <- m:
+	case <-t.done:
+	}
 }
 
 // Handle incoming "get file info" messages by looking up if we have the file
@@ -131,9 +126,9 @@ func (iom *IOMeshage) newTID() (int64, <-chan *Message) {
 		log.Warn("found duplicated TID, number of TIDs: %v", len(iom.TIDs))
 	}
 
-	c := make(chan *Message)
-	iom.TIDs[tid] = c
-	return tid, c
+	t := &transaction{c: make(chan *Message), done: make(chan struct{})}
+	iom.TIDs[tid] = t
+	return tid, t.c
 }
 
 // Unregister TIDs from the mux.
@@ -141,10 +136,10 @@ func (iom *IOMeshage) unregisterTID(TID int64) {
 	iom.tidLock.Lock()
 	defer iom.tidLock.Unlock()
 
-	if _, ok := iom.TIDs[TID]; !ok {
+	if t, ok := iom.TIDs[TID]; !ok {
 		log.Errorln("TID does not exist")
 	} else {
-		close(iom.TIDs[TID])
+		close(t.done)
 		delete(iom.TIDs, TID)
 	}
 }
@@ -162,6 +157,15 @@ func (iom *IOMeshage) handleXfer(m *Message) {
 // Respond to message m with an ACK if a filepart exists, and optionally the
 // contents of that filepart.
 func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
+	resp := iom.partResponse(m, xfer)
+
+	if _, err := iom.node.Set([]string{m.From}, resp); err != nil {
+		log.Errorln("handlePart: sending message: ", err)
+	}
+}
+
+// partResponse builds the reply to a part request.
+func (iom *IOMeshage) partResponse(m *Message, xfer bool) Message {
 	// do we have this file, rooted at iom.base?
 	resp := Message{
 		From:     iom.node.Name(),
@@ -187,7 +191,12 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 		resp.Part = m.Part
 
 		if xfer {
-			resp.Data = iom.readPart(files[0].Path, m.Part)
+			data, err := iom.readPart(files[0].Path, m.Part)
+			if err != nil {
+				log.Error("reading %v part %v: %v", m.Filename, m.Part, err)
+				resp.ACK = false
+			}
+			resp.Data = data
 		} else {
 			resp.ModTime = files[0].ModTime
 			resp.Hash = iom.getHash(files[0].Path)
@@ -199,11 +208,7 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 	}
 
 	if resp.ACK {
-		_, err = iom.node.Set([]string{m.From}, resp)
-		if err != nil {
-			log.Errorln("handlePart: sending message: ", err)
-		}
-		return
+		return resp
 	}
 
 	// we don't have the file in a complete state at least, do we have that
@@ -214,23 +219,19 @@ func (iom *IOMeshage) handlePart(m *Message, xfer bool) {
 	if t, ok := iom.transfers[m.Filename]; ok && t.Parts[m.Part] {
 		// we are currently transferring parts of the file
 		partname := fmt.Sprintf("%v/%v.part_%v", t.Dir, filepath.Base(t.Filename), m.Part)
-		_, err := iom.List(partname, false)
-		if err == nil {
-			// we have it
-			resp.ACK = true
-			resp.Part = m.Part
-			if xfer {
-				resp.Data = iom.readPart(partname, 0)
-				log.Debug("sending partial %v", partname)
+		resp.ACK = true
+		resp.Part = m.Part
+		if xfer {
+			data, err := iom.readPart(partname, 0)
+			if err != nil {
+				log.Error("reading in-flight %v part %v: %v", m.Filename, m.Part, err)
+				resp.ACK = false
 			}
-		} else {
-			resp.ACK = false
+			resp.Data = data
+			log.Debug("sending partial %v", partname)
 		}
 	}
 	iom.transferLock.RUnlock()
 
-	_, err = iom.node.Set([]string{m.From}, resp)
-	if err != nil {
-		log.Errorln("handlePart: sending message: ", err)
-	}
+	return resp
 }
