@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 )
 
@@ -227,4 +228,34 @@ func TestReplayPipesWriterClosesDuringReplay(t *testing.T) {
 	if !reflect.DeepEqual(modes, want) {
 		t.Fatalf("got modes %v, want %v", modes, want)
 	}
+}
+
+// Bug: the data of a pipe waited for the send of a new reader or writer. mux
+// then read nothing until the server took the message.
+func TestPipeMessageDuringSlowSend(t *testing.T) {
+	w := blockWriter{make(chan struct{}, 1), make(chan struct{})}
+	setEncoder(gob.NewEncoder(w))
+	defer setEncoder(nil)
+
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		if r, err := NewPlumberReader("slow"); err == nil {
+			r.Close()
+		}
+	}()
+	<-w.started
+	defer func() {
+		close(w.release)
+		<-opened
+		polltest.Until(t, "the reader is closed", func() bool {
+			plumberLock.Lock()
+			defer plumberLock.Unlock()
+			return len(readerCount) == 0
+		})
+	}()
+
+	polltest.Within(t, "the message of the server", func() {
+		pipeMessage(&ron.Message{Pipe: "slow", PipeMode: ron.PIPE_DATA, PipeData: "x\n"})
+	})
 }
