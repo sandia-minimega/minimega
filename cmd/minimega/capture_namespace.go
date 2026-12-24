@@ -396,8 +396,10 @@ type headCapture struct {
 	hostOps chan hostOp
 	stop    chan struct{}
 	done    chan struct{}
+	late    chan struct{} // closed when the capture did not stop in time
 
 	stopOnce sync.Once
+	lateOnce sync.Once
 	sends    sync.WaitGroup // the goroutines of spawn
 
 	mu      sync.Mutex
@@ -420,11 +422,13 @@ type hostOp struct {
 	gen  uint64
 }
 
-// hostOp gives op to the merger and waits until the merger has it.
+// hostOp gives op to the merger and waits until the merger has it. It does not
+// wait for a capture that did not stop in time: its file can block the merger.
 func (c *headCapture) hostOp(op hostOp) {
 	select {
 	case c.hostOps <- op:
 	case <-c.done:
+	case <-c.late:
 	}
 }
 
@@ -475,11 +479,12 @@ func (r *headRegistry) list(ns string) []*headCapture {
 }
 
 // nsCaptureDispatcher gives each batch to its capture, or answers that the
-// head does not know the capture.
+// head does not know the capture. A capture that ended is not known, also when it
+// is still in nsHeads: the stop to its member can be lost.
 func nsCaptureDispatcher() {
 	for b := range nsCaptureInbox {
 		c := nsHeads.get(b.Namespace, b.ID)
-		if c == nil || b.Head != hostname || b.Token != c.token {
+		if c == nil || c.ended() || b.Head != hostname || b.Token != c.token {
 			host, ctrl := b.Host, nscapture.Control{
 				Op: nscapture.OpAck, Namespace: b.Namespace, Head: b.Head, ID: b.ID, Token: b.Token, Gen: b.Gen,
 				Bridge: b.Bridge, Unknown: true,
@@ -787,6 +792,26 @@ func (c *headCapture) signalStop() {
 	})
 }
 
+// stopAsked reports whether signalStop was called.
+func (c *headCapture) stopAsked() bool {
+	select {
+	case <-c.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// ended reports whether the capture ended.
+func (c *headCapture) ended() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // waitStop waits until the capture stops, at most until deadline. It reports
 // whether the capture stopped.
 func (c *headCapture) waitStop(deadline time.Time) bool {
@@ -797,13 +822,13 @@ func (c *headCapture) waitStop(deadline time.Time) bool {
 	}
 
 	// when both were ready, select took one of them at random
-	select {
-	case <-c.done:
+	if c.ended() {
 		return true
-	default:
-		log.Warn("namespace capture %v of %v did not stop in time", c.id, c.ns)
-		return false
 	}
+
+	c.lateOnce.Do(func() { close(c.late) })
+	log.Warn("namespace capture %v of %v did not stop in time", c.id, c.ns)
+	return false
 }
 
 func durString(d time.Duration, round time.Duration) string {
@@ -948,6 +973,7 @@ func newHeadCapture(ns string, hosts []string, o nsCaptureOptions, path, origina
 		hostOps: make(chan hostOp),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
+		late:    make(chan struct{}),
 		hosts:   append([]string(nil), hosts...),
 		gens:    map[string]uint64{},
 		state:   nscapture.StateStarting,
@@ -1155,15 +1181,21 @@ func nsCaptureMatch(ns, target string) []*headCapture {
 	return res
 }
 
-// nsCaptureStopHead stops the captures of ns that target selects and returns
-// their final rows. It stops all the captures, then waits at most wait. The
-// error has each capture that failed while it stopped or did not stop in time.
-// Only the rows have the error of a capture that failed before.
+// nsCaptureStopHead stops the captures of ns that target selects. See
+// nsCaptureStopList.
 func nsCaptureStopHead(ns, target string, wait time.Duration) ([][]string, error) {
+	return nsCaptureStopList(nsCaptureMatch(ns, target), wait)
+}
+
+// nsCaptureStopList stops the captures of list and returns their final rows. It
+// stops all the captures, then waits at most wait. The error has each capture that
+// failed while it stopped or did not stop in time. These captures stay in nsHeads,
+// so that a list shows them, and the next stop after their end removes them. Only
+// the rows have the error of a capture that failed before.
+func nsCaptureStopList(list []*headCapture, wait time.Duration) ([][]string, error) {
 	var rows [][]string
 	var errs []error
 
-	list := nsCaptureMatch(ns, target)
 	before := make([]error, len(list))
 	for i, hc := range list {
 		before[i] = hc.failure()
@@ -1176,9 +1208,10 @@ func nsCaptureStopHead(ns, target string, wait time.Duration) ([][]string, error
 			errs = append(errs, fmt.Errorf("namespace capture %v did not stop in time", hc.id))
 		} else if err := hc.failure(); err != nil && before[i] == nil {
 			errs = append(errs, fmt.Errorf("namespace capture %v failed while it stopped: %w", hc.id, err))
+		} else {
+			nsHeads.remove(hc.ns, hc.id)
 		}
 		rows = append(rows, hc.rows()...)
-		nsHeads.remove(ns, hc.id)
 	}
 
 	return rows, errors.Join(errs...)
@@ -1188,21 +1221,26 @@ func nsCaptureStopHead(ns, target string, wait time.Duration) ([][]string, error
 // destroyed. It sends only OpStop and waits at most 5 s for the head captures
 // and 5 s for the member captures. The captures log their errors.
 func nsCaptureDestroy(ns string) {
+	list := nsHeads.list(ns)
 	nsCaptureStopHead(ns, Wildcard, nsCaptureDestroyWait)
+	// no later delete can remove the captures that nsCaptureStopHead keeps
+	for _, hc := range list {
+		nsHeads.remove(ns, hc.id)
+	}
+
 	nsMembers.stopNamespace(ns)
 }
 
 func cliNSCapture(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	switch {
 	case c.BoolArgs["delete"]:
+		var err error
 		resp.Header = nsCaptureHeader
-		// the rows have the errors of the captures that failed; a capture that did
-		// not stop in time has only the state stopping
-		resp.Tabular, _ = nsCaptureStopHead(ns.Name, c.StringArgs["id"], nsCaptureStopWait+nsCaptureStopGrace)
+		resp.Tabular, err = nsCaptureStopHead(ns.Name, c.StringArgs["id"], nsCaptureStopWait+nsCaptureStopGrace)
 		if len(resp.Tabular) == 0 && c.StringArgs["id"] != Wildcard {
 			return fmt.Errorf("no namespace capture %v", c.StringArgs["id"])
 		}
-		return nil
+		return err
 	case c.StringArgs["filename"] != "":
 		if c.Source != "" {
 			return cliNSCaptureMember(ns, c, resp)

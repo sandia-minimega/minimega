@@ -247,6 +247,10 @@ final rows:
 	capture pcap delete namespace 3
 	capture pcap delete namespace all
 
+If a capture fails while it stops, or does not stop in time, the delete returns
+an error and the capture stays in the list. After the capture ends, delete it
+again to remove it.
+
 When "ns del-hosts" removes a host, the capture stops on that host, and the
 list does not show its rows. The file keeps the frames that arrived from it.
 When "ns add-hosts" adds the host again, the capture starts on it again. If

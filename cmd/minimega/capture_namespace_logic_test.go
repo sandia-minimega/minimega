@@ -228,7 +228,7 @@ func TestNSCaptureFullFileError(t *testing.T) {
 	}
 	endTestHead(hc, "ghost")
 
-	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
+	rows := runCmd(t, ns, "capture pcap delete namespace 1")[0].Tabular
 	if state, err := capTState(t, rows); state != nscapture.StateFailed || !strings.Contains(err, "file already closed") {
 		t.Errorf("state %v with error %q, want failed with the error of the close", state, err)
 	}
@@ -284,7 +284,7 @@ func TestNSCaptureFIFO(t *testing.T) {
 	ns := capTNamespace(t, "nscapture-fifo")
 	hc := capTFIFOHead(t, ns)
 
-	runCmdOK(t, ns, "capture pcap delete namespace 1")
+	runCmdErr(t, ns, "capture pcap delete namespace 1")
 	polltest.Within(t, "the end of the capture", func() { <-hc.done })
 	if state, err := capTState(t, hc.rows()); state != nscapture.StateFailed || !strings.Contains(err, "i/o timeout") {
 		t.Errorf("state %v with error %q, want failed with the timeout of the write", state, err)
@@ -315,7 +315,7 @@ func TestNSCaptureFIFOStopError(t *testing.T) {
 	ns := capTNamespace(t, "nscapture-fifo-error")
 
 	capTFIFOHead(t, ns)
-	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
+	rows := runCmd(t, ns, "capture pcap delete namespace 1")[0].Tabular
 	if state, err := capTState(t, rows); state != nscapture.StateFailed || !strings.Contains(err, "i/o timeout") {
 		t.Errorf("state %v with error %q after the delete, want failed with the timeout of the write", state, err)
 	}
@@ -1220,4 +1220,39 @@ func TestNSCaptureMemberErrors(t *testing.T) {
 	if n := logged("final batch to " + hostname + ": no route"); n != 1 {
 		t.Errorf("%d log lines about the final batch, want 1", n)
 	}
+}
+
+// Bug: "capture pcap delete namespace" succeeded when a capture failed while it
+// stopped or did not stop in time, and the capture left the list.
+func TestNSCaptureDeleteError(t *testing.T) {
+	capTShort(t, 500*time.Millisecond, 5*time.Second)
+	ns := capTNamespace(t, "nscapture-delete-error")
+	del := func(want, state string) {
+		t.Helper()
+		r := runCmd(t, ns, "capture pcap delete namespace 1")[0]
+		if (want == "") != (r.Error == "") || !strings.HasPrefix(r.Error, want) {
+			t.Errorf("delete: %q, want %q", r.Error, want)
+		}
+		if got, _ := capTState(t, r.Tabular); got != state {
+			t.Errorf("state %v after the delete, want %v", got, state)
+		}
+		if listed := len(runCmdOK(t, ns, "capture pcap namespace")[0].Tabular) > 0; listed != (want != "") {
+			t.Errorf("after the error %q, the capture is in the list: %v", r.Error, listed)
+		}
+	}
+
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "closed"), nil)
+	if err := hc.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	del("namespace capture 1 failed while it stopped: ", nscapture.StateFailed)
+	del("", nscapture.StateFailed)
+
+	// the wait ends before the capture does
+	nsCaptureStopGrace = 50*time.Millisecond - nsCaptureStopWait
+	hc = capTHead(t, ns, filepath.Join(t.TempDir(), "silent"), nil, "ghost")
+	del("namespace capture 1 did not stop in time", nscapture.StateStopping)
+	endTestHead(hc, "ghost")
+	polltest.Within(t, "the end of the capture", func() { <-hc.done })
+	del("", nscapture.StateStopped)
 }
