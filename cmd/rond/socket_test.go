@@ -9,10 +9,12 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // flakyListener fails the first accept.
@@ -100,5 +102,59 @@ func TestCommandSocket(t *testing.T) {
 	}
 	if texts, _ := run(t, c, ""); texts != nil {
 		t.Errorf("an empty command has the responses %q", texts)
+	}
+}
+
+// After an error of the connection, Run logs it and the next Run does not wait.
+func TestRunDisconnected(t *testing.T) {
+	ring := log.NewRing(16)
+	log.AddLogRing(t.Name(), ring, log.WARN)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	for _, tc := range []struct {
+		name, reply, want string
+	}{
+		{"disconnect", "", "server disconnected"},
+		{"bad reply", "x\n", "local command decode: invalid character"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rond")
+			l, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				conn.Read(make([]byte, 64))
+				conn.Write([]byte(tc.reply))
+			}()
+
+			c, err := Dial(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.conn.Close()
+
+			if texts, _ := run(t, c, "filter"); texts != nil {
+				t.Errorf("responses = %q, want none", texts)
+			}
+			if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, tc.want) {
+				t.Errorf("log = %q, want %q", got, tc.want)
+			}
+
+			// a send error kept the lock, so the second of these did not return
+			c.conn.Close()
+			for range 2 {
+				run(t, c, "filter")
+			}
+			if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, "local command encode: ") {
+				t.Errorf("log = %q, want the encode error", got)
+			}
+		})
 	}
 }
