@@ -125,6 +125,16 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	}
 	log.Debug("got expanded hosts: %v", hostsExpanded)
 
+	// scp and ssh would read these as options
+	if strings.HasPrefix(user, "-") {
+		return fmt.Errorf("invalid user %q: it starts with a dash", user)
+	}
+	for _, host := range hostsExpanded {
+		if strings.HasPrefix(host, "-") {
+			return fmt.Errorf("invalid host %q: it starts with a dash", host)
+		}
+	}
+
 	// Append timestamp to filename so that each deploy produces a new binary
 	// on the remote system. Using the timestamp allows us to quickly identify
 	// the latest binary after multiple deployments.

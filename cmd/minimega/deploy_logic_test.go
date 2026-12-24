@@ -111,6 +111,11 @@ func TestDeployLaunchErrors(t *testing.T) {
 		{"minimega cannot run", "broken", "deploy launch h1",
 			"no libpcap", []string{"scp h1", "ssh h1"}},
 		{"bad range", "", "deploy launch h[", "unterminated '['", nil},
+		// Bug: ssh read these as options, and can run a local command for one
+		{"host is an option", "", "deploy launch h1,-oProxyCommand=x",
+			`invalid host "-oProxyCommand=x": it starts with a dash`, nil},
+		{"user is an option", "", "deploy launch h1 -oProxyCommand=x sudo",
+			`invalid user "-oProxyCommand=x": it starts with a dash`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := meshTDeploy(t)
