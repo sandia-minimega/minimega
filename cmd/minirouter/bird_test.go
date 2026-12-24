@@ -6,9 +6,11 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -192,6 +194,40 @@ bird bgp b filter a-b`},
 	}
 }
 
+// BIRD accepts any mix of routes and prefixes of both IP versions, with names of
+// the characters that birdName has.
+func TestBirdAcceptsRandom(t *testing.T) {
+	testenv.RequireCommands(t, "bird", "bird6")
+	newGuest(t)
+
+	name := rapid.StringMatching(`[A-Za-z0-9_.:-]{1,20}`)
+	bits := func(t *rapid.T, ipv6 bool) string {
+		if ipv6 {
+			return fmt.Sprintf("fd00:%x::/64", rapid.IntRange(1, 0xffff).Draw(t, "net"))
+		}
+		return fmt.Sprintf("%v/24", net.IPv4(10, rapid.Byte().Draw(t, "b"), rapid.Byte().Draw(t, "c"), 0))
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		command(t, "bird flush")
+		for range rapid.IntRange(1, 6).Draw(t, "routes") {
+			ipv6 := rapid.Bool().Draw(t, "ipv6")
+			nh := map[bool]string{false: "192.168.0.1", true: "fd01::1"}[ipv6]
+			command(t, fmt.Sprintf("bird static %v %v %v", bits(t, ipv6), nh, name.Draw(t, "route name")))
+			area := rapid.IntRange(0, 2).Draw(t, "area")
+			command(t, fmt.Sprintf("bird ospf %v %v", area, rapid.IntRange(0, 1).Draw(t, "interface")))
+			command(t, fmt.Sprintf("bird ospf %v filter %v", area, bits(t, rapid.Bool().Draw(t, "ipv6 prefix"))))
+			command(t, fmt.Sprintf("bird ospf %v filter %v", area, name.Draw(t, "export")))
+		}
+		// BIRD has names of its own, such as kernel1, and keywords
+		bgp := "p-" + name.Draw(t, "bgp process")
+		command(t, fmt.Sprintf("bird bgp %v local 10.0.0.1 100", bgp))
+		command(t, fmt.Sprintf("bird bgp %v neighbor 20.0.0.1 200", bgp))
+		command(t, fmt.Sprintf("bird bgp %v filter %v", bgp, name.Draw(t, "bgp export")))
+
+		checkBird(t)
+	})
+}
+
 func TestBirdCommandErrors(t *testing.T) {
 	logs := newGuest(t)
 
@@ -231,4 +267,34 @@ func TestBirdCommandErrors(t *testing.T) {
 	BIRD_CONFIG, BIRD6_CONFIG = filepath.Join(t.TempDir(), "bird.conf"), "/dev/full"
 	birdConfig()
 	wantLog(t, logs, "write /dev/full: no space left on device")
+}
+
+// Each commit replaces the two programs, and they get the names of their files.
+func TestBirdCommit(t *testing.T) {
+	logs := newGuest(t)
+	calls := fakePrograms(t, "bird", "bird6")
+	want := []string{
+		"bird -f -s /bird.sock -P /bird.pid -c " + BIRD_CONFIG,
+		"bird6 -f -s /bird6.sock -P /bird6.pid -c " + BIRD6_CONFIG,
+	}
+
+	command(t, "bird commit")
+	old := []*daemon{birdDaemon, bird6Daemon}
+	waitCalls(t, calls, want)
+	command(t, "bird static 12.0.0.0/24 10.0.0.7 null")
+	command(t, "bird commit")
+	waitCalls(t, calls, want)
+	for _, d := range old {
+		<-d.ended
+	}
+	if !slices.Contains(configLines(t, BIRD_CONFIG), "route 12.0.0.0/24 via 10.0.0.7;") {
+		t.Error("the second commit did not write the route")
+	}
+	wantLog(t, logs, "")
+}
+
+func TestGetRouterID(t *testing.T) {
+	if a, b := getRouterID(), getRouterID(); !isIPv4(a) || a == b {
+		t.Errorf("router IDs %q and %q, want two IPv4 addresses", a, b)
+	}
 }

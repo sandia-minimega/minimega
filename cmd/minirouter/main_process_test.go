@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"net"
 	"os"
@@ -112,6 +113,26 @@ func connects(dir string) bool {
 	return true
 }
 
+// The -cli output is the source of the API reference.
+func TestMainCLI(t *testing.T) {
+	p := mainProcess(t, "-cli")
+	p.wait(t, 0, "")
+
+	var handlers []struct {
+		Patterns []string `json:"patterns"`
+	}
+	if err := json.Unmarshal([]byte(p.stdout.String()), &handlers); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(handlers, func(h struct {
+		Patterns []string `json:"patterns"`
+	}) bool {
+		return slices.Contains(h.Patterns, "bird <flush,>")
+	}) {
+		t.Errorf("-cli has no pattern of bird: %v", handlers)
+	}
+}
+
 // A daemon runs the config that "minirouter -u" sends, and ends at a SIGTERM.
 //
 // Bug: the statistics started before main read -miniccc. With the race
@@ -160,6 +181,28 @@ func TestMainDaemon(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, "minirouter")); !os.IsNotExist(err) {
 		t.Errorf("the socket after the end of the daemon: %v", err)
 	}
+}
+
+// A daemon that was killed leaves its socket. -force replaces it.
+func TestMainForce(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "minirouter")
+	if err := os.WriteFile(socket, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := mainProcess(t, "-path", dir, "-miniccc", "", "-force")
+	polltest.UntilWithin(t, "the command socket works", mainWait, func() bool { return connects(dir) })
+
+	// the end fails when the socket is gone
+	if err := os.Remove(socket); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	d.wait(t, 1, "no such file or directory")
 }
 
 func TestMainErrors(t *testing.T) {

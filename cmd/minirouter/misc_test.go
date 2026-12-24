@@ -5,10 +5,13 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"pgregory.net/rapid"
 )
 
 // fakeSysClassNet builds a /sys/class/net with one directory per interface,
@@ -151,8 +154,8 @@ func TestFindEthMissingDir(t *testing.T) {
 	t.Cleanup(func() { sysClassNet = old })
 	sysClassNet = filepath.Join(t.TempDir(), "missing")
 
-	if got, err := findEth(0); err == nil {
-		t.Errorf("findEth(0) = %q, want an error", got)
+	if got, err := findEth(0); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("findEth(0) = %q, %v, want %v", got, err, os.ErrNotExist)
 	}
 }
 
@@ -204,6 +207,22 @@ func TestEthLess(t *testing.T) {
 			t.Errorf("ethLess(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
 		}
 	}
+}
+
+// The order of any names is strict and total, so an index always names the same
+// interface.
+func TestEthLessOrder(t *testing.T) {
+	name := rapid.StringMatching(`[a-z]{0,2}[0-9]{0,2}(99999999999999999999)?`)
+
+	rapid.Check(t, func(t *rapid.T) {
+		a, b, c := name.Draw(t, "a"), name.Draw(t, "b"), name.Draw(t, "c")
+		if ethLess(a, b) == ethLess(b, a) && a != b || a == b && ethLess(a, b) {
+			t.Errorf("no order for %q and %q", a, b)
+		}
+		if ethLess(a, b) && ethLess(b, c) && !ethLess(a, c) {
+			t.Errorf("%q < %q < %q, but not %q < %q", a, b, c, a, c)
+		}
+	})
 }
 
 func TestEthIndex(t *testing.T) {

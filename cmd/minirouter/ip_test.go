@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -15,10 +16,53 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
+
+func TestIPCommands(t *testing.T) {
+	logs := newGuest(t)
+	calls := fakePrograms(t, "ip", "dhclient")
+
+	for _, tc := range []struct {
+		line, fail string
+		want       []string
+		log        string
+	}{
+		{line: "ip add 0 10.0.0.1/24", want: []string{"ip link set eth0 up", "ip addr replace 10.0.0.1/24 dev eth0"}},
+		{line: "ip add 0 fd00::1/64", want: []string{"ip link set eth0 up", "ip addr replace fd00::1/64 dev eth0"}},
+		{line: "ip add lo 11.0.0.1/32", want: []string{"ip link set lo up", "ip addr replace 11.0.0.1/32 dev lo"}},
+		{line: "ip add 1 10.0.1.1/24", fail: "ip link*", want: []string{"ip link set eth1 up"}, log: "exit status 1: it failed"},
+		{line: "ip add 1 10.0.1.1/24", fail: "ip addr*", want: []string{"ip link set eth1 up", "ip addr replace 10.0.1.1/24 dev eth1"}, log: "exit status 1: it failed"},
+		{line: "ip add 1 dhcp", fail: "dhclient*", want: []string{"ip link set eth1 up", "dhclient -pf /var/run/dhclient.minirouter-eth1.pid eth1"}, log: "exit status 1"},
+		{line: "ip add lo dhcp", want: []string{"ip link set lo up"}, log: "Cannot put dhcp on Loopback interface"},
+		{line: "ip add 2 10.0.2.1/24", log: "no such network"},
+		{line: "ip add eth0 10.0.2.1/24", log: `parsing "eth0": invalid syntax`},
+	} {
+		t.Setenv("FAKE_FAIL", tc.fail)
+		command(t, tc.line)
+		if d := cmp.Diff(tc.want, calls()); d != "" {
+			t.Errorf("%v: programs (-want +got):\n%s", tc.line, d)
+		}
+		wantLog(t, logs, tc.log)
+	}
+
+	// only the addresses that an interface has are in the record
+	want := map[int][]string{0: {"10.0.0.1/24", "fd00::1/64"}, -1: {"11.0.0.1/32"}}
+	if d := cmp.Diff(want, IPs); d != "" {
+		t.Errorf("addresses (-want +got):\n%s", d)
+	}
+
+	t.Setenv("FAKE_FAIL", "")
+	setVar(t, &sysClassNet, t.TempDir())
+	command(t, "ip flush")
+	wantLog(t, logs, "no such network")
+	if d := cmp.Diff([]string{"ip addr del 11.0.0.1/32 dev lo"}, calls()); d != "" {
+		t.Errorf("flush with no interfaces: programs (-want +got):\n%s", d)
+	}
+}
 
 // Bug: after a failed delete, "ip flush" forgot the address that stayed and
 // kept one that was gone.
@@ -96,6 +140,56 @@ func TestIPFlushReleasesLast(t *testing.T) {
 		t.Errorf("programs (-want +got):\n%s", d)
 	}
 	wantLog(t, logs, "")
+}
+
+// The record has the addresses that the interfaces have after any commits, also
+// when some of the programs fail.
+func TestIPRecordModel(t *testing.T) {
+	newGuest(t)
+	fakePrograms(t, "ip", "dhclient")
+
+	ips := []string{"10.0.0.1/24", "10.0.0.2/24", "dhcp"}
+	rapid.Check(t, func(t *rapid.T) {
+		clear(IPs)
+		want := map[int]map[string]bool{0: {}, 1: {}}
+
+		for range rapid.IntRange(1, 6).Draw(t, "commands") {
+			idx, ip := rapid.IntRange(0, 1).Draw(t, "index"), rapid.SampledFrom(ips).Draw(t, "ip")
+			fails := rapid.Bool().Draw(t, "fails")
+
+			if rapid.IntRange(0, 3).Draw(t, "flush") == 0 {
+				os.Setenv("FAKE_FAIL", "")
+				if fails {
+					os.Setenv("FAKE_FAIL", map[bool]string{
+						true:  fmt.Sprintf("dhclient -r * eth%d", idx),
+						false: fmt.Sprintf("ip addr del %v dev eth%d", ip, idx),
+					}[ip == "dhcp"])
+				}
+				kept := fails && want[idx][ip]
+				command(t, "ip flush")
+				want = map[int]map[string]bool{0: {}, 1: {}}
+				if kept {
+					want[idx][ip] = true
+				}
+				continue
+			}
+
+			os.Setenv("FAKE_FAIL", "")
+			if fails {
+				os.Setenv("FAKE_FAIL", "ip link*")
+			}
+			command(t, fmt.Sprintf("ip add %d %v", idx, ip))
+			if !fails {
+				want[idx][ip] = true
+			}
+		}
+
+		for idx, m := range want {
+			if d := cmp.Diff(slices.Sorted(maps.Keys(m)), slices.Sorted(slices.Values(IPs[idx]))); d != "" {
+				t.Fatalf("addresses of eth%d (-want +got):\n%s", idx, d)
+			}
+		}
+	})
 }
 
 // addrs returns the addresses that the kernel has for the interface, and no

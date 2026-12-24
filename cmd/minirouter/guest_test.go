@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -179,4 +180,19 @@ func waitLog(t testing.TB, logs *syncBuffer, want string) {
 	polltest.Until(t, fmt.Sprintf("the log has %q", want), func() bool {
 		return strings.Contains(logs.String(), want)
 	})
+}
+
+// waitCalls waits until the fake programs ran with these command lines, in any
+// order, because a daemon logs its command line after minirouter started it.
+func waitCalls(t testing.TB, calls func() []string, want []string) {
+	t.Helper()
+
+	var got []string
+	polltest.Until(t, fmt.Sprintf("the programs %q run", want), func() bool {
+		got = append(got, calls()...)
+		return len(got) >= len(want)
+	})
+	if d := cmp.Diff(want, slices.Sorted(slices.Values(got))); d != "" {
+		t.Errorf("programs (-want +got):\n%s", d)
+	}
 }

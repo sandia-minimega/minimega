@@ -111,6 +111,28 @@ address=/x.example/10.0.0.6`
 	}
 }
 
+func TestDnsmasqCommit(t *testing.T) {
+	logs := newGuest(t)
+	calls := fakePrograms(t, "dnsmasq")
+
+	command(t, "dnsmasq commit")
+	old := dnsmasqDaemon
+	waitCalls(t, calls, []string{"dnsmasq -k -u root"})
+	command(t, "dnsmasq commit")
+	waitCalls(t, calls, []string{"dnsmasq -k -u root"})
+	<-old.ended
+	wantLog(t, logs, "")
+
+	for path, want := range map[string]string{
+		filepath.Join(t.TempDir(), "gone", "dnsmasq.conf"): "dnsmasq.conf: no such file or directory",
+		"/dev/full": "write /dev/full: no space left on device",
+	} {
+		DNSMASQ_CONFIG = path
+		dnsmasqConfig()
+		wantLog(t, logs, want)
+	}
+}
+
 // Bug: each commit left its config files open.
 func TestConfigFilesClosed(t *testing.T) {
 	newGuest(t)

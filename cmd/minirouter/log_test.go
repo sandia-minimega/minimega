@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // fakeMiniccc makes minirouter use a miniccc that logs its arguments.
@@ -83,4 +85,49 @@ func TestTagInterfaceStats(t *testing.T) {
 	if err := tag("k", "v"); err == nil {
 		t.Error("tag() with no miniccc returned no error")
 	}
+}
+
+// minimega gets the last 20 lines of the log.
+func TestTagLogger(t *testing.T) {
+	newGuest(t)
+	calls := fakeMiniccc(t)
+	t.Cleanup(func() { log.DelLogger("taglogger") })
+	logSetupPushUp()
+
+	if err := log.SetLevel("taglogger", log.ERROR); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 21 {
+		calls()
+		log.Error("line %v", i)
+	}
+	got := strings.Join(calls(), "\n")
+	if n := strings.Count(got, "line "); n != 20 || strings.Contains(got, "line 0") || !strings.Contains(got, "line 20") {
+		t.Errorf("the tag has %d lines, want the last 20:\n%s", n, got)
+	}
+	if !strings.HasPrefix(got, "miniccc -tag minirouter_log ") {
+		t.Errorf("tag command %q", got)
+	}
+
+	*f_miniccc = ""
+	var l tagLogger
+	if n, err := l.Write([]byte("abc")); n != 3 || err == nil {
+		t.Errorf("Write() with no miniccc = %v, %v, want 3 and an error", n, err)
+	}
+}
+
+func TestLogLevel(t *testing.T) {
+	logs := newGuest(t)
+	t.Cleanup(func() { command(t, "log level error") })
+
+	for _, level := range []string{"debug", "info", "warn", "error", "fatal"} {
+		command(t, "log level "+level)
+		if got, err := log.GetLevel("guest"); err != nil || got.String() != level {
+			t.Errorf("log level = %v, %v, want %v", got, err, level)
+		}
+	}
+	command(t, "log level debug")
+	logs.take()
+	command(t, "dnsmasq dns 10.0.0.5 h.example")
+	wantLog(t, logs, "added ip 10.0.0.5 to host h.example")
 }

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -224,4 +225,43 @@ func TestCommitsInOrder(t *testing.T) {
 	idle.Close()
 	polltest.Within(t, "the idle client", func() { <-closed })
 	wantLog(t, logs, "")
+}
+
+// No stream of commands stops the daemon, and the next commit still writes its
+// config files. PATH has no programs, so a command cannot change the host.
+func FuzzCommandSocket(f *testing.F) {
+	for _, s := range []string{
+		"log level debug\nip flush\nip add 0 10.0.0.1/24\nip add lo dhcp\nroute add default gw 10.0.0.254\n",
+		"dnsmasq flush\ndnsmasq dhcp range a b c\ndnsmasq dhcp static a b c\ndnsmasq dns a b\ndnsmasq custom \"a\\nb\"\ndnsmasq commit\n",
+		"bird static a 10.0.0.1 b\nbird ospf 0 1 c d\nbird ospf 0 filter a/b\nbird bgp b local a 1\nbird bgp b filter all\nbird commit\n",
+		"fw flush\nfw default drop\nfw accept in 0 a:1 b\nfw chain c action drop a:1 b:2 tcp\nfw chain c apply in lo\n",
+	} {
+		f.Add([]byte(s))
+	}
+	f.Setenv("PATH", f.TempDir())
+
+	f.Fuzz(func(t *testing.T, stream []byte) {
+		logs := newGuest(t)
+
+		client, server := net.Pipe()
+		go func() {
+			client.Write(stream)
+			client.Close()
+		}()
+		polltest.Within(t, "the commands", func() { commandSocketHandle(server) })
+
+		// the stream can set the log level fatal
+		command(t, "log level error")
+		logs.take()
+		commands(t, "bird flush\nbird static 10.6.0.0/24 10.0.0.7 null\ndnsmasq flush\ndnsmasq upstream 8.8.8.8")
+		birdConfig()
+		dnsmasqConfig()
+		wantLog(t, logs, "")
+		if got := configLines(t, BIRD_CONFIG); !slices.Contains(got, "route 10.6.0.0/24 via 10.0.0.7;") {
+			t.Errorf("bird.conf = %q", got)
+		}
+		if got := configLines(t, DNSMASQ_CONFIG); !slices.Contains(got, "server=8.8.8.8") {
+			t.Errorf("dnsmasq.conf = %q", got)
+		}
+	})
 }
