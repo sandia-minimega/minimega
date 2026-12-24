@@ -103,6 +103,16 @@ func (u *ufsHost) walk(path ...string) {
 	u.do(protocol.Rwalk, func(b *bytes.Buffer) { protocol.MarshalTwalkPkt(b, 1, 0, 1, path) })
 }
 
+// read reads the open fid 1.
+func (u *ufsHost) read(want string) {
+	u.t.Helper()
+
+	body := u.do(protocol.Rread, func(b *bytes.Buffer) { protocol.MarshalTreadPkt(b, 1, 1, 0, 100) })
+	if data, _, err := protocol.UnmarshalRreadPkt(body); err != nil || string(data) != want {
+		u.t.Errorf("read = %q, %v, want %q", data, err, want)
+	}
+}
+
 func versionRequest(b *bytes.Buffer) { protocol.MarshalTversionPkt(b, protocol.NOTAG, 32768, "9P2000") }
 
 func openRequest(b *bytes.Buffer) { protocol.MarshalTopenPkt(b, 1, 1, protocol.OREAD) }
@@ -146,4 +156,22 @@ func TestUfsSplitRequest(t *testing.T) {
 			t.Fatalf("cut at %d: answer %v, want Rversion", i, protocol.RPCNames[typ])
 		}
 	}
+}
+
+// Bug: after a lost connection, the agent refused the files of the next mount
+// ("FID in use") and kept the old ones open.
+func TestUfsSessionsAreSeparate(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	u := openUFS(t, dir)
+	u.walk("f")
+	u.do(protocol.Ropen, openRequest)
+
+	ufsReset()
+	ufsMessage(&ron.Message{UfsMode: ron.UFS_OPEN})
+	u.walk("f")
+	u.do(protocol.Ropen, openRequest)
+	u.read("data")
 }

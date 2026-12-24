@@ -19,9 +19,6 @@ import (
 )
 
 var rootFS struct {
-	// embed
-	*protocol.Server
-
 	running bool
 
 	// active connection, set when running
@@ -55,22 +52,18 @@ func ufsMessage(m *ron.Message) {
 			return
 		}
 
-		if rootFS.Server == nil {
-			log.Info("init rootFS")
-			fs, err := ufs.NewServer(ufs.Root(ufsRoot()), ufs.Trace(log.Debug))
-			if err != nil {
-				log.Error("unable to create file server: %v", err)
-				return
-			}
+		// Each session has its own server. A server keeps the open files of a
+		// session that the host did not end, and refuses to use their IDs again.
+		fs, err := ufs.NewServer(ufs.Root(ufsRoot()), ufs.Trace(log.Debug))
+		if err != nil {
+			log.Error("unable to create file server: %v", err)
+			return
+		}
 
-			ps, err := protocol.NewServer(fs, protocol.Trace(log.Debug))
-			if err != nil {
-				log.Error("unable to create ninep server: %v", err)
-				return
-			}
-			rootFS.Server = ps
-
-			log.Info("init'd rootFS")
+		ps, err := protocol.NewServer(fs, protocol.Trace(log.Debug))
+		if err != nil {
+			log.Error("unable to create ninep server: %v", err)
+			return
 		}
 
 		rootFS.running = true
@@ -82,7 +75,7 @@ func ufsMessage(m *ron.Message) {
 
 		log.Info("accepting tunneled connection")
 
-		if err := rootFS.Accept(fullReads{rootFS.local}); err != nil {
+		if err := ps.Accept(fullReads{rootFS.local}); err != nil {
 			log.Error("ufs error: %v", err)
 			rootFS.running = false
 		}
