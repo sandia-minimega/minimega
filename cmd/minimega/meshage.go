@@ -259,18 +259,37 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 		// host -> response
 		resps := map[string]*minicli.Response{}
 
+		away := meshageAway{}
+		poll := time.NewTicker(meshageAwayPoll)
+		defer poll.Stop()
+
+		// only a response starts the timeout again, not a look at the mesh
+		expired := meshageExpired()
+
 		// wait on a response from each recipient
 	recvLoop:
 		for len(resps) < len(recipients) {
 			select {
 			case resp := <-meshageResponseChan:
+				expired = meshageExpired()
+
 				body := resp.Body.(meshageResponse)
 				if body.TID != meshageID {
 					log.Warn("invalid TID from response channel: %d", body.TID)
 				} else {
 					resps[body.Host] = &body.Response
 				}
-			case <-meshageExpired():
+			case <-poll.C:
+				mesh := meshageNode.Mesh()
+				for _, host := range recipients {
+					if resps[host] == nil && away.left(host, mesh) {
+						resps[host] = &minicli.Response{
+							Host:  host,
+							Error: "left the mesh before it answered",
+						}
+					}
+				}
+			case <-expired:
 				// Didn't hear back from any node within the timeout
 				break recvLoop
 			}
@@ -293,6 +312,43 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 	}()
 
 	return out, nil
+}
+
+// A command looks at the mesh every meshageAwayPoll. It waits for a host that is
+// away for meshageAwayMin or longer. Tests make them shorter.
+var (
+	meshageAwayPoll = 10 * time.Second
+	meshageAwayMin  = time.Minute
+)
+
+// meshageAwayLimit returns how long a command waits for a host that is away. A
+// host can need 4.5 MSA periods to come back after its link breaks: 2 until the
+// other end closes the link, 1.5 until the next MSA, and 1 until a node uses it.
+func meshageAwayLimit() time.Duration {
+	const periods = 5
+
+	// -msa can have a value that is too large for this product
+	msa := min(uint64(*f_msaTimeout), uint64(math.MaxInt64/(periods*time.Second)))
+
+	return max(meshageAwayMin, periods*time.Duration(msa)*time.Second)
+}
+
+// meshageAway has the hosts that are not in the mesh, with the time of the first
+// look that did not find them.
+type meshageAway map[string]time.Time
+
+// left looks for host in mesh, and returns true when it is away for the limit.
+func (a meshageAway) left(host string, mesh map[string][]string) bool {
+	if _, ok := mesh[host]; ok {
+		delete(a, host)
+		return false
+	}
+
+	if _, ok := a[host]; !ok {
+		a[host] = time.Now()
+	}
+
+	return time.Since(a[host]) >= meshageAwayLimit()
 }
 
 // meshageLaunchResponse wraps a remote launch response up into a

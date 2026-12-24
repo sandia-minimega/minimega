@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -318,6 +319,117 @@ func TestMeshSendDuplicateHost(t *testing.T) {
 	if diff := cmp.Diff([]string{hostname + "||wildcard included amongst list of recipients"}, got); diff != "" {
 		t.Errorf("responses to all,all (-want +got):\n%s", diff)
 	}
+}
+
+// mesh2TAway sets the time between the looks at the mesh, and the two values that
+// give the limit for a host that is away. Call it before meshTStart, whose
+// cleanup waits for the last send.
+func mesh2TAway(t *testing.T, poll, shortest time.Duration, msa uint) {
+	t.Helper()
+
+	oldPoll, oldMin, oldMSA := meshageAwayPoll, meshageAwayMin, *f_msaTimeout
+	meshageAwayPoll, meshageAwayMin, *f_msaTimeout = poll, shortest, msa
+	t.Cleanup(func() { meshageAwayPoll, meshageAwayMin, *f_msaTimeout = oldPoll, oldMin, oldMSA })
+}
+
+// mesh2TWaitSend waits until the send that runs has read each response before the
+// call. The send logs the response of node, because it has another TID.
+func mesh2TWaitSend(t *testing.T, node *meshtest.Node, logged func(string) int) {
+	t.Helper()
+
+	node.Set([]string{hostname}, meshageResponse{TID: 1})
+	polltest.Until(t, "the send logs the response", func() bool {
+		return logged("invalid TID from response channel: 1") == 1
+	})
+}
+
+// Bug: mesh send waited with no end for a host that left the mesh after it got
+// the command.
+func TestMeshSendHostLeaves(t *testing.T) {
+	mesh2TAway(t, 5*time.Millisecond, 50*time.Millisecond, 0)
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-leave")
+	logged := cliTLog(t)
+	meshTTimeout(t, 5*time.Second)
+	kn2 := net.Join("kn2", nil)
+	var kn1 *meshtest.Node
+	kn1 = meshTPeer(t, net, "kn1", func(m *meshage.Message) interface{} {
+		defer net.Leave("kn2") // it did not answer
+		defer net.Leave("kn1") // it answered, so its response stays
+
+		kn1.Set([]string{m.Source}, meshTRemote("kn1")(m))
+		mesh2TWaitSend(t, kn2, logged)
+		return nil
+	})
+	meshTPeer(t, net, "kn3", meshTRemote("kn3"))
+
+	got := meshTRows(runCmd(t, ns, "mesh send all echo hi"))
+	if diff := cmp.Diff([]string{"kn1|hi|", "kn2||left the mesh before it answered", "kn3|hi|"}, got); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+}
+
+// TestMeshSendTimeoutWhilePolling checks that a response starts the mesh timeout
+// again, and that a look at the mesh does not.
+func TestMeshSendTimeoutWhilePolling(t *testing.T) {
+	mesh2TAway(t, 5*time.Millisecond, 50*time.Millisecond, 0)
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-poll")
+	logged := cliTLog(t)
+	meshTTimeout(t, 0)
+	kn2 := net.Join("kn2", nil)
+	defer time.AfterFunc(4*time.Second, func() { net.Leave("kn2") }).Stop() // ends a send that still waits
+	meshTPeer(t, net, "kn1", func(m *meshage.Message) interface{} {
+		// the send already waits with no limit, so only the answer gives it one
+		mesh2TWaitSend(t, kn2, logged)
+		meshageTimeout.Store(int64(100 * time.Millisecond))
+		return meshTRemote("kn1")(m)
+	})
+
+	got := meshTRows(runCmd(t, ns, "mesh send all echo hi"))
+	if diff := cmp.Diff([]string{"kn1|hi|", "kn2||timed out"}, got); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: the limit was one minute for each -msa, so a command gave up on a host that
+// was back in the mesh, but not yet in the topology of this node.
+func TestMeshageAwayLimit(t *testing.T) {
+	const largest = uint(math.MaxInt64 / int64(2*time.Second)) // see meshageStart
+
+	for msa, want := range map[uint]time.Duration{
+		1:       time.Minute,
+		12:      time.Minute,
+		13:      65 * time.Second,
+		120:     10 * time.Minute,
+		largest: math.MaxInt64 / (5 * time.Second) * 5 * time.Second,
+	} {
+		mesh2TAway(t, meshageAwayPoll, meshageAwayMin, msa)
+		if got := meshageAwayLimit(); got != want {
+			t.Errorf("-msa=%d: limit = %v, want %v", msa, got, want)
+		}
+	}
+}
+
+// TestMeshageAway checks that only a host that is away for the full limit, here
+// five MSA periods, has left.
+func TestMeshageAway(t *testing.T) {
+	mesh2TAway(t, time.Hour, 0, 720)
+	in, out := map[string][]string{"kn1": nil}, map[string][]string{}
+
+	a := meshageAway{}
+	check := func(when string, mesh map[string][]string, want bool) {
+		t.Helper()
+
+		if got := a.left("kn1", mesh); got != want {
+			t.Errorf("%s: left = %v, want %v", when, got, want)
+		}
+	}
+	check("first look", out, false)
+	a["kn1"] = a["kn1"].Add(-time.Hour)
+	check("after the limit", out, true)
+	check("back in the mesh", in, false)
+	check("away again", out, false)
 }
 
 // Bug: "file stream" over the mesh gave only the first part of a file, with no

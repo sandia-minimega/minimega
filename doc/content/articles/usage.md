@@ -1035,4 +1035,9 @@ Messages can be sent to all nodes as a broadcast message using `mesh send all`,
 or to a subset of nodes using `mesh send <nodes>`. Messages are always sent
 along the shortest route. Each node waits up to 10 seconds for the next node to
 confirm a message. The `mesh timeout` command sets how long a command waits for
-the next response from a node. By default, there is no limit.
+the next response from a node. By default, there is no limit. But when a node
+leaves the mesh for one minute before it responds, the command stops waiting for
+that node, and its response is the error `left the mesh before it answered`. If
+the `-msa` flag is above 12 seconds, the limit is five times its value. If
+minimega restarts on a node and joins the mesh again within that time, only a
+mesh timeout ends the wait.
