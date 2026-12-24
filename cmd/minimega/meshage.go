@@ -393,13 +393,29 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 
 		log.Info("VM schedule sent to %v, waiting on response", host)
 
+		away := meshageAway{}
+		poll := time.NewTicker(meshageAwayPoll)
+		defer poll.Stop()
+
+		// a look at the mesh does not start the timeout again
+		expired := meshageExpired()
+
 		// wait on a response from the client
-		select {
-		case body := <-answer:
-			out <- minicli.Responses{meshageLaunchResponse(host, queued, body)}
-		case <-meshageExpired():
-			// Didn't hear back from the node within the timeout
-			out <- errResp(fmt.Errorf("timed out waiting for %v to launch VMs", host))
+		for {
+			select {
+			case body := <-answer:
+				out <- minicli.Responses{meshageLaunchResponse(host, queued, body)}
+				return
+			case <-poll.C:
+				if away.left(host, meshageNode.Mesh()) {
+					out <- errResp(fmt.Errorf("%v left the mesh before it answered", host))
+					return
+				}
+			case <-expired:
+				// Didn't hear back from the node within the timeout
+				out <- errResp(fmt.Errorf("timed out waiting for %v to launch VMs", host))
+				return
+			}
 		}
 	}()
 

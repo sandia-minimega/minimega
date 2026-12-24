@@ -476,13 +476,31 @@ func meshTLaunch(t *testing.T, host string, n int) []string {
 }
 
 // Bug: a launch that timed out gave no response, so the scheduler counted no
-// failure.
+// failure. A look at the mesh does not start the timeout again.
 func TestMeshLaunchTimeout(t *testing.T) {
+	mesh2TAway(t, 5*time.Millisecond, 50*time.Millisecond, 0)
 	net := meshTStart(t)
 	net.Join("kn1", nil)
+	defer time.AfterFunc(4*time.Second, func() { net.Leave("kn1") }).Stop() // ends a launch that still waits
 	meshTTimeout(t, 100*time.Millisecond)
 
 	want := []string{hostname + "||timed out waiting for kn1 to launch VMs"}
+	if diff := cmp.Diff(want, meshTLaunch(t, "kn1", 1)); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: a launch waited with no end for a host that left the mesh.
+func TestMeshLaunchHostLeaves(t *testing.T) {
+	mesh2TAway(t, 5*time.Millisecond, 50*time.Millisecond, 0)
+	net := meshTStart(t)
+	meshTTimeout(t, 4*time.Second)
+	meshTPeer(t, net, "kn1", func(*meshage.Message) interface{} {
+		net.Leave("kn1")
+		return nil
+	})
+
+	want := []string{hostname + "||kn1 left the mesh before it answered"}
 	if diff := cmp.Diff(want, meshTLaunch(t, "kn1", 1)); diff != "" {
 		t.Errorf("responses (-want +got):\n%s", diff)
 	}
