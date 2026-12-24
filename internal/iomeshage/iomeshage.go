@@ -121,7 +121,7 @@ var (
 const transferPrefix = "transfer_"
 
 // New returns a new iomeshage object service base directory via meshage
-func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, error) {
+func New(base string, node mesh, head string, hash bool) (*IOMeshage, error) {
 	return newIOMeshage(base, node, head, hash)
 }
 

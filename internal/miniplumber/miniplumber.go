@@ -184,9 +184,9 @@ func (r *Reader) send(v string) {
 }
 
 // New returns a new Plumber object over meshage node n
-func New(n *meshage.Node) *Plumber {
+func New(n mesh) *Plumber {
 	// a nil node must not become a mesh that is not nil
-	if n == nil {
+	if node, ok := n.(*meshage.Node); ok && node == nil {
 		return newPlumber(nil)
 	}
 
@@ -284,8 +284,8 @@ func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r int64, ca
 }
 
 func (p *Plumber) handleMessages() {
-	for {
-		m := (<-p.Messages).Body.(Message)
+	for got := range p.Messages {
+		m := got.Body.(Message)
 
 		log.Debug("got message type %v from %v", m.Type, m.From)
 

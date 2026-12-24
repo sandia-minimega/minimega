@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
-	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -87,7 +86,7 @@ form the original file. This command blocks until the stream is complete.`,
 	},
 }
 
-func iomeshageStart(node *meshage.Node) error {
+func iomeshageStart(node meshNode) error {
 	var err error
 	iom, err = iomeshage.New(*f_iomBase, node, *f_headnode, *f_hashfiles)
 	return err

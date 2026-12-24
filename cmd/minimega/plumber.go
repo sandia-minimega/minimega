@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
@@ -123,7 +122,7 @@ Pipes in other namespaces can be referenced with the syntax <namespace>//<pipe>.
 	},
 }
 
-func plumberStart(node *meshage.Node) {
+func plumberStart(node meshNode) {
 	plumber = miniplumber.New(node)
 }
 

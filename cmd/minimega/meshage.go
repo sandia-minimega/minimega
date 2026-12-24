@@ -52,9 +52,22 @@ type meshageVMResponse struct {
 	TID    int32    // unique ID for command/response pair
 }
 
+// meshNode has the methods of meshage.Node that minimega uses after the start.
+type meshNode interface {
+	Name() string
+	Mesh() map[string][]string
+	BroadcastRecipients() []string
+	Broadcast(body interface{}) ([]string, error)
+	Set(recipients []string, body interface{}) ([]string, error)
+	Dial(addr string) error
+	Hangup(host string) error
+	GetDegree() uint
+	SetDegree(degree uint)
+	Dot() string
+}
+
 var (
-	meshageNode     *meshage.Node
-	meshageMessages chan *meshage.Message
+	meshageNode meshNode
 
 	meshageCommandChan    = make(chan *meshage.Message, 1024)
 	meshageResponseChan   = make(chan *meshage.Message, 1024)
@@ -101,22 +114,28 @@ func meshageStart(host, namespace string, degree, msaTimeout uint, broadcastIP s
 		return fmt.Errorf("invalid broadcast IP %s for meshage", broadcastIP)
 	}
 
-	meshageNode, meshageMessages = meshage.NewNode(host, namespace, degree, bip, port, version.Revision)
+	node, messages := meshage.NewNode(host, namespace, degree, bip, port, version.Revision)
 
-	meshageNode.Snoop = meshageSnooper
+	node.Snoop = meshageSnooper
 
-	meshageNode.SetMSATimeout(msaTimeout)
+	node.SetMSATimeout(msaTimeout)
 
-	go meshageMux()
+	return meshageServe(node, messages)
+}
+
+// meshageServe starts what handles the messages of node.
+func meshageServe(node meshNode, messages <-chan *meshage.Message) error {
+	meshageNode = node
+
+	go meshageMux(messages)
 	go meshageHandler()
 	go meshageVMLauncher()
 
-	return iomeshageStart(meshageNode)
+	return iomeshageStart(node)
 }
 
-func meshageMux() {
-	for {
-		m := <-meshageMessages
+func meshageMux(messages <-chan *meshage.Message) {
+	for m := range messages {
 		switch m.Body.(type) {
 		case meshageCommand:
 			meshageCommandChan <- m

@@ -920,7 +920,7 @@ func TestNSCaptureSendNoRoute(t *testing.T) {
 
 	none := &meshage.Node{}
 	for _, tc := range []struct {
-		node       *meshage.Node
+		node       meshNode
 		host, want string
 	}{
 		{nil, "ghost", "meshage is not running"},

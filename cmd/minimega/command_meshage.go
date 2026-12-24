@@ -19,8 +19,7 @@ const SourceMeshage = "meshage"
 var meshageCommandLock sync.Mutex
 
 func meshageHandler() {
-	for {
-		m := <-meshageCommandChan
+	for m := range meshageCommandChan {
 		go func() {
 			resp := meshageExec(m.Body.(meshageCommand))
 			recipient := []string{m.Source}
