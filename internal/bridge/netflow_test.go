@@ -60,7 +60,7 @@ func TestDestroyNetflowFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "nf")
-	if err := nf.NewFileWriter(path, gonetflow.RAW, false); err != nil {
+	if err := nf.NewFileWriter(path, gonetflow.RAW, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -124,7 +124,7 @@ func TestDestroyNetflowFileError(t *testing.T) {
 			t.Fatal(err)
 		}
 		// the close of the file writes the gzip header
-		if err := nf.NewFileWriter("/dev/full", gonetflow.RAW, true); err != nil {
+		if err := nf.NewFileWriter("/dev/full", gonetflow.RAW, true, nil); err != nil {
 			t.Fatal(err)
 		}
 		return b

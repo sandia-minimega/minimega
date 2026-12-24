@@ -68,10 +68,11 @@ type output interface {
 }
 
 type writer struct {
-	c    chan *Packet
-	out  output
-	done chan struct{} // closed when out is closed
-	err  error         // the first error of out; read it after done is closed
+	c       chan *Packet
+	out     output
+	release func()        // runs after out is closed, can be nil
+	done    chan struct{} // closed when out is closed
+	err     error         // the first error of out; read it after done is closed
 }
 
 type Packet struct {
@@ -222,10 +223,13 @@ func (nf *Netflow) NewSocketWriter(network string, server string, mode Mode) err
 		return err
 	}
 
-	return nf.startWriter(name, conn, mode, false)
+	return nf.startWriter(name, conn, mode, false, nil)
 }
 
-func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) error {
+// NewFileWriter starts a writer to a new file. release, when it is not nil, runs
+// after the writer closed the file. It does not run when NewFileWriter returns an
+// error.
+func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool, release func()) error {
 	log.Debugln("NewFileWriter")
 	if nf.hasWriter(filename) {
 		return writerExists(filename)
@@ -236,7 +240,7 @@ func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) erro
 		return err
 	}
 
-	return nf.startWriter(filename, f, mode, compress)
+	return nf.startWriter(filename, f, mode, compress, release)
 }
 
 func writerExists(name string) error {
@@ -245,8 +249,8 @@ func writerExists(name string) error {
 
 // startWriter registers a writer to out and starts it. It closes out when it
 // cannot register the writer.
-func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool) error {
-	w := &writer{c: make(chan *Packet, BUFFER_DEPTH), out: out, done: make(chan struct{})}
+func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool, release func()) error {
+	w := &writer{c: make(chan *Packet, BUFFER_DEPTH), out: out, release: release, done: make(chan struct{})}
 	if err := nf.registerWriter(name, w); err != nil {
 		out.Close()
 		return err
@@ -289,6 +293,9 @@ func (w *writer) run(name string, mode Mode, compress bool) {
 		keep(gz.Close())
 	}
 	keep(w.out.Close())
+	if w.release != nil {
+		w.release()
+	}
 
 	if w.err != nil {
 		log.Error("netflow writer %v: %v", name, w.err)

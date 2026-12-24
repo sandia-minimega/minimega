@@ -41,7 +41,7 @@ func TestWriterChurnWhileReceiving(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err := nf.NewFileWriter(filepath.Join(dir, "base"), RAW, false); err != nil {
+	if err := nf.NewFileWriter(filepath.Join(dir, "base"), RAW, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,7 +52,7 @@ func TestWriterChurnWhileReceiving(t *testing.T) {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for i := 0; time.Now().Before(deadline); i++ {
 		p := filepath.Join(dir, fmt.Sprintf("f%d", i))
-		if err := nf.NewFileWriter(p, RAW, false); err != nil {
+		if err := nf.NewFileWriter(p, RAW, false, nil); err != nil {
 			t.Fatal(err)
 		}
 		_ = nf.HasWriter()

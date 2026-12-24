@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -380,22 +382,31 @@ func (c *captures) CaptureBridge(b, fname string, config bridge.CaptureConfig) (
 }
 
 // CaptureNetflowFile starts a new netflow recorder for all the traffic on the
-// specified bridge, writing the netflow records to the specified filename.
-func (c *captures) CaptureNetflowFile(bridge, fname string) error {
-	config := c.newNetflowConfig()
+// specified bridge, writing the netflow records to the specified filename. It
+// makes the directory of the file, and refuses a file that another capture writes.
+func (c *captures) CaptureNetflowFile(b, fname string) error {
+	nc := &netflowCapture{netflowConfig: c.newNetflowConfig(), Bridge: b, Path: fname}
 
-	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
-		return nf.NewFileWriter(fname, config.Mode, config.Compress)
+	err := startNetflow(b, func(nf *gonetflow.Netflow) error {
+		release, err := bridge.ClaimCapturePath(fname)
+		if err != nil {
+			return err
+		}
+
+		err = os.MkdirAll(filepath.Dir(fname), 0755)
+		if err == nil {
+			err = nf.NewFileWriter(fname, nc.Mode, nc.Compress, release)
+		}
+		if err != nil {
+			release()
+		}
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	c.addCapture(&netflowCapture{
-		netflowConfig: config,
-		Bridge:        bridge,
-		Path:          fname,
-	})
+	c.addCapture(nc)
 
 	return nil
 }

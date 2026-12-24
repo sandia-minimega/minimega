@@ -276,7 +276,7 @@ func TestNetflowStopAlreadyEnded(t *testing.T) {
 			defer nf.Stop()
 			path := filepath.Join(t.TempDir(), "f")
 			if tc.writer {
-				if err := nf.NewFileWriter(path, gonetflow.RAW, false); err != nil {
+				if err := nf.NewFileWriter(path, gonetflow.RAW, false, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -300,7 +300,7 @@ func TestNetflowStartDuringDestroy(t *testing.T) {
 
 	err := startNetflow("lo", func(nf *gonetflow.Netflow) error {
 		runCmdOK(t, ns, "bridge destroy lo")
-		return nf.NewFileWriter(path, gonetflow.RAW, false)
+		return nf.NewFileWriter(path, gonetflow.RAW, false, nil)
 	})
 	if want := "netflow writer " + path + ": netflow object is stopped"; err == nil || err.Error() != want {
 		t.Errorf("start = %v, want %v", err, want)
@@ -341,7 +341,7 @@ func TestNetflowStartKeepsObject(t *testing.T) {
 	runCmdOK(t, ns, "capture netflow bridge lo "+filepath.Join(dir, "first"))
 	if err := startNetflow("lo", func(nf *gonetflow.Netflow) error {
 		runCmdOK(t, ns, "capture netflow delete bridge lo")
-		return nf.NewFileWriter(second, gonetflow.RAW, false)
+		return nf.NewFileWriter(second, gonetflow.RAW, false, nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -395,8 +395,8 @@ func TestNetflowStartFailure(t *testing.T) {
 	o := capTNewOVS(t)
 	ns := capTNamespace(t, "netflow-start-failure")
 
-	path := filepath.Join(t.TempDir(), "nosuch", "f")
-	want := fmt.Sprintf("open %v: no such file or directory", path)
+	path := filepath.Join(os.DevNull, "x", "f")
+	want := "mkdir /dev/null: not a directory"
 	if got := runCmd(t, ns, "capture netflow bridge lo "+path)[0].Error; got != want {
 		t.Errorf("start: %q, want %q", got, want)
 	}
@@ -762,6 +762,62 @@ func TestParseCaptureVLANs(t *testing.T) {
 			t.Errorf("%q: %v, %v, want %v, %q", in, ids, err, want.ids, want.err)
 		}
 	}
+}
+
+// Bug: a netflow capture emptied the file of a running capture, and it did not
+// make the folder of its file.
+func TestNetflowFileInUse(t *testing.T) {
+	o := capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-file-in-use")
+	path := filepath.Join(t.TempDir(), "new", "f")
+	start := "capture netflow bridge lo " + path
+
+	runCmdOK(t, ns, start)
+	want := "file " + path + " is in use by another capture"
+	if got := runCmdErr(t, ns, start); got != want {
+		t.Errorf("second start: %q, want %q", got, want)
+	}
+	if _, err := bridge.ClaimCapturePath(path); err == nil || err.Error() != want {
+		t.Errorf("a pcap capture to the file: %v, want %v", err, want)
+	}
+	runCmdOK(t, ns, "capture netflow delete bridge lo")
+
+	// the file of a pcap capture
+	release, err := bridge.ClaimCapturePath(path)
+	if err != nil {
+		t.Fatalf("the file is not free after the delete: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("pcap"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCmdErr(t, ns, start); got != want {
+		t.Errorf("start to the file of a pcap capture: %q, want %q", got, want)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "pcap" {
+		t.Errorf("the file of the pcap capture has %q, %v", b, err)
+	}
+	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		t.Errorf("GetNetflow after the refused start = %v, want %v", err, bridge.ErrNoNetflow)
+	}
+	release()
+
+	// a start that fails does not keep the file
+	o.fail(t, "create NetFlow")
+	runCmdErr(t, ns, start)
+	o.fail(t, "")
+	long := filepath.Join(filepath.Dir(path), strings.Repeat("a", 256))
+	for _, tc := range []struct{ bad, want string }{
+		{filepath.Join(path, "x"), "mkdir " + path + ": not a directory"},
+		{long, "open " + long + ": file name too long"},
+	} {
+		for range 2 {
+			if got := runCmdErr(t, ns, "capture netflow bridge lo "+tc.bad); got != tc.want {
+				t.Errorf("start with a bad file: %q, want %q", got, tc.want)
+			}
+		}
+	}
+	runCmdOK(t, ns, start)
+	runCmdOK(t, ns, "capture netflow delete bridge lo")
 }
 
 // Bug: a delete of a VM capture did not take the ID or the UUID of the VM.

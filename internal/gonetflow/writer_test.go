@@ -87,7 +87,7 @@ func TestFileWriterError(t *testing.T) {
 		{true, nil}, // the close writes the header
 	} {
 		nf := newTestNetflow(t)
-		if err := nf.NewFileWriter("/dev/full", RAW, tc.compress); err != nil {
+		if err := nf.NewFileWriter("/dev/full", RAW, tc.compress, nil); err != nil {
 			t.Fatal(err)
 		}
 		sendPackets(t, nf, tc.packets...)
@@ -99,7 +99,7 @@ func TestFileWriterError(t *testing.T) {
 	// the close of the file fails
 	nf := newTestNetflow(t)
 	path := filepath.Join(t.TempDir(), "f")
-	if err := nf.NewFileWriter(path, RAW, false); err != nil {
+	if err := nf.NewFileWriter(path, RAW, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := nf.writers[path].out.Close(); err != nil {
@@ -121,7 +121,7 @@ func TestGzipFileComplete(t *testing.T) {
 	bad := 0
 	for i := range files {
 		path := filepath.Join(dir, fmt.Sprint(i))
-		if err := nf.NewFileWriter(path, RAW, true); err != nil {
+		if err := nf.NewFileWriter(path, RAW, true, nil); err != nil {
 			t.Fatal(err)
 		}
 		sendPackets(t, nf, testPacket(1), testPacket(2), testPacket(3))
@@ -145,11 +145,11 @@ func TestStopCompletesFiles(t *testing.T) {
 	nf := newTestNetflow(t)
 	dir := t.TempDir()
 	for i := range files {
-		if err := nf.NewFileWriter(filepath.Join(dir, fmt.Sprint(i)), RAW, true); err != nil {
+		if err := nf.NewFileWriter(filepath.Join(dir, fmt.Sprint(i)), RAW, true, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := nf.NewFileWriter("/dev/full", RAW, true); err != nil {
+	if err := nf.NewFileWriter("/dev/full", RAW, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	sendPackets(t, nf, testPacket(1), testPacket(2), testPacket(3))
@@ -216,7 +216,7 @@ func TestRemovalReleasesLock(t *testing.T) {
 				t.Fatal(err)
 			}
 			nf := newTestNetflow(t)
-			if err := nf.NewFileWriter(fifo, RAW, false); err != nil {
+			if err := nf.NewFileWriter(fifo, RAW, false, nil); err != nil {
 				t.Fatal(err)
 			}
 			w := nf.writers[fifo]
@@ -281,12 +281,12 @@ func TestRemovedWriterEnds(t *testing.T) {
 	}
 
 	nf := newTestNetflow(t)
-	if err := nf.NewFileWriter(fifo, RAW, false); err != nil {
+	if err := nf.NewFileWriter(fifo, RAW, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	conn, other := net.Pipe()
 	defer other.Close()
-	if err := nf.startWriter("socket", conn, RAW, false); err != nil {
+	if err := nf.startWriter("socket", conn, RAW, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -340,7 +340,7 @@ func TestSocketWriterTwice(t *testing.T) {
 	// two starts at the same time: the later one closes its connection
 	conn, other := net.Pipe()
 	defer other.Close()
-	if err := nf.startWriter("tcp:"+ln.Addr().String(), conn, RAW, false); err == nil || err.Error() != want {
+	if err := nf.startWriter("tcp:"+ln.Addr().String(), conn, RAW, false, nil); err == nil || err.Error() != want {
 		t.Errorf("second startWriter: %v, want %v", err, want)
 	}
 	conn.SetWriteDeadline(time.Now().Add(time.Second)) // an open pipe that nobody reads blocks the write
@@ -368,7 +368,7 @@ func TestWriterModes(t *testing.T) {
 		t.Run(fmt.Sprintf("%v, compress %v", tc.mode, tc.compress), func(t *testing.T) {
 			nf := newTestNetflow(t)
 			path := filepath.Join(t.TempDir(), "f")
-			if err := nf.NewFileWriter(path, tc.mode, tc.compress); err != nil {
+			if err := nf.NewFileWriter(path, tc.mode, tc.compress, nil); err != nil {
 				t.Fatal(err)
 			}
 			sendPackets(t, nf, packet, packet)
@@ -420,18 +420,18 @@ func TestWriterOpenErrors(t *testing.T) {
 	nf := newTestNetflow(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")
-	if err := nf.NewFileWriter(path, RAW, false); err != nil {
+	if err := nf.NewFileWriter(path, RAW, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := nf.NewFileWriter(filepath.Join(dir, "nosuch", "f"), RAW, false); !errors.Is(err, os.ErrNotExist) {
+	if err := nf.NewFileWriter(filepath.Join(dir, "nosuch", "f"), RAW, false, nil); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("file in a folder that does not exist: %v, want %v", err, os.ErrNotExist)
 	}
 	if err := nf.NewSocketWriter("tcp", refused, RAW); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Errorf("socket to a closed port: %v, want %v", err, syscall.ECONNREFUSED)
 	}
 	want := fmt.Sprintf("netflow writer %v already exists", path)
-	if err := nf.NewFileWriter(path, RAW, false); err == nil || err.Error() != want {
+	if err := nf.NewFileWriter(path, RAW, false, nil); err == nil || err.Error() != want {
 		t.Errorf("second writer to a file: %v, want %v", err, want)
 	}
 
@@ -450,7 +450,7 @@ func TestWriterOpenErrors(t *testing.T) {
 func TestReaderSkipsBadPackets(t *testing.T) {
 	nf := newTestNetflow(t)
 	path := filepath.Join(t.TempDir(), "f")
-	if err := nf.NewFileWriter(path, RAW, false); err != nil {
+	if err := nf.NewFileWriter(path, RAW, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -473,5 +473,54 @@ func TestReaderSkipsBadPackets(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, testPacket(2)) {
 		t.Errorf("the file has %x, %v, want only the good packet", got, err)
+	}
+}
+
+// The release of a file runs one time, after its close and before the removal
+// returns. It does not run for a writer that did not start.
+func TestFileWriterRelease(t *testing.T) {
+	for name, remove := range map[string]func(*Netflow, string) error{
+		"RemoveWriter": (*Netflow).RemoveWriter,
+		"Stop":         func(nf *Netflow, _ string) error { return nf.Stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			nf := newTestNetflow(t)
+			path := filepath.Join(t.TempDir(), "f")
+
+			var w *writer
+			var stats []error
+			release := func() {
+				_, err := w.out.(*os.File).Stat()
+				stats = append(stats, err)
+			}
+			if err := nf.NewFileWriter(path, RAW, false, release); err != nil {
+				t.Fatal(err)
+			}
+			w = nf.writers[path]
+			if err := nf.NewFileWriter(path, RAW, false, release); err == nil {
+				t.Error("a second writer to the file started")
+			}
+			if len(stats) != 0 {
+				t.Error("release before the end of the writer")
+			}
+
+			if err := remove(nf, path); err != nil {
+				t.Fatal(err)
+			}
+			if len(stats) != 1 || !errors.Is(stats[0], os.ErrClosed) {
+				t.Errorf("state of the file at each release: %v, want one closed file", stats)
+			}
+
+			// a writer that opened its file and could not start
+			if err := nf.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			if err := nf.NewFileWriter(path, RAW, false, release); !errors.Is(err, errStopped) {
+				t.Errorf("NewFileWriter after Stop = %v, want %v", err, errStopped)
+			}
+			if len(stats) != 1 {
+				t.Error("release of a writer that did not start")
+			}
+		})
 	}
 }
