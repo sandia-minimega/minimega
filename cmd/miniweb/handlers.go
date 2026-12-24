@@ -440,6 +440,13 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 	}
 }
 
+// isVMName reports whether minimega takes s for the name of one VM. It takes
+// other targets for "all" VMs, a VM ID, a list, or a range.
+func isVMName(s string) bool {
+	_, err := strconv.Atoi(s)
+	return s != "" && s != "all" && err != nil && !strings.ContainsAny(s, ",[]")
+}
+
 // vmHandler handles the following URLs:
 //
 //	/vm/<name>/connect/
@@ -475,6 +482,11 @@ func vmHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	case "start", "stop", "kill":
 		if r.Method == http.MethodPost && len(fields) == 3 {
+			if !isVMName(name) {
+				http.Error(w, "vm not found: "+name, http.StatusBadRequest)
+				return
+			}
+
 			cmd := NewCommand(r)
 			cmd.Command = fmt.Sprintf("vm %v %v", fields[2], quote(name))
 

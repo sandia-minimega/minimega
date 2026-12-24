@@ -132,6 +132,25 @@ func TestRoutesNoMinimega(t *testing.T) {
 	})
 }
 
+// "vm kill" also takes all VMs, an ID, a list, and a range.
+func TestVMControlTarget(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	f := fakeMinimega(t, vmTable)
+
+	for _, name := range []string{"all", "12", "+12", "a,b", "a[1-3]", "a,"} {
+		for _, action := range []string{"start", "stop", "kill"} {
+			w := do("POST", "/vm/"+name+"/"+action, "")
+			if w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != "vm not found: "+name {
+				t.Errorf("POST /vm/%v/%v = %v %q, want 400 vm not found", name, action, w.Code, w.Body.String())
+			}
+		}
+	}
+	if cmds := f.take(); cmds != nil {
+		t.Errorf("commands = %q, want none", cmds)
+	}
+}
+
 // A template error after a part of the page gave 200 with that part.
 func TestTemplateError(t *testing.T) {
 	root := t.TempDir()
