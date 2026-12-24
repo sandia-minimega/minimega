@@ -60,8 +60,8 @@ func commandSocketAccept(l net.Listener) {
 
 func commandSocketRemove() {
 	f := filepath.Join(*f_base, "minimega")
-	err := os.Remove(f)
-	if err != nil {
+	// nuke removes the base folder before the teardown
+	if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Errorln(err)
 	}
 }

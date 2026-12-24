@@ -83,8 +83,8 @@ func TestTeardownErrors(t *testing.T) {
 	ksmPathRun = kvmTReadOnly
 
 	GetOrCreateNamespace("busy").scheduleStats = []*scheduleStat{{state: SchedulerRunning}}
-	if err := os.MkdirAll(filepath.Join(*f_base, "taps", "x"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"taps", "minimega", "minimega.pid"} {
+		sysTMkdir(name+"/x")(t, *f_base)
 	}
 
 	teardown()
@@ -93,8 +93,8 @@ func TestTeardownErrors(t *testing.T) {
 		"could not remove taps file: ",
 		"unable to kill all dnsmasq servers: os: process already released",
 		"unable to restore the ksm values: ",
-		"remove " + filepath.Join(*f_base, "minimega") + ": no such file or directory",
-		"remove " + filepath.Join(*f_base, "minimega.pid") + ": no such file or directory",
+		"remove " + filepath.Join(*f_base, "minimega") + ": directory not empty",
+		"remove " + filepath.Join(*f_base, "minimega.pid") + ": directory not empty",
 	} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log has no %q:\n%s", want, logs)
@@ -108,6 +108,21 @@ func TestTeardownQuiet(t *testing.T) {
 	setCgroup(t, t.TempDir())
 	cliTWrite(t, *f_base, "minimega", "")
 	cliTWrite(t, *f_base, "minimega.pid", "")
+	logs := nsTLog(t, log.ERROR)
+
+	teardown()
+	if got := logs.String(); got != "" {
+		t.Errorf("log = %q", got)
+	}
+}
+
+// Bug: the teardown after "nuke" logged errors for the files that nuke removed.
+func TestTeardownAfterNuke(t *testing.T) {
+	nsTRegistry(t)
+	setCgroup(t, t.TempDir())
+	if err := os.RemoveAll(*f_base); err != nil {
+		t.Fatal(err)
+	}
 	logs := nsTLog(t, log.ERROR)
 
 	teardown()
