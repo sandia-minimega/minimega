@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
 
@@ -59,6 +61,32 @@ func do(method, target, body string, header ...string) *httptest.ResponseRecorde
 }
 
 var form = []string{"Content-Type", "application/x-www-form-urlencoded"}
+
+// vmTable answers "vm info" with one KVM VM.
+func vmTable(cmd string) []miniclient.Response {
+	switch {
+	case strings.HasSuffix(cmd, "false namespace"):
+		return table([]string{"namespace"}, []string{"minimega"}, []string{"foo"}, []string{"hosts"}, []string{"files"})
+	case strings.HasSuffix(cmd, "vm info"):
+		return table([]string{"name", "type"}, []string{"vm1", "kvm"})
+	}
+	return text("done")
+}
+
+// A null in the list of commands ended the request with a panic.
+func TestCommandsNull(t *testing.T) {
+	setFlag(t, f_console, "/bin/true")
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	f := fakeMinimega(t, vmTable)
+
+	if w := do("POST", "/commands", `[null, {"command":"a"}]`); w.Code != http.StatusOK {
+		t.Errorf("POST /commands = %v %q, want 200", w.Code, w.Body.String())
+	}
+	if diff := cmp.Diff([]string{".record false a"}, f.take()); diff != "" {
+		t.Errorf("commands (-want +got):\n%v", diff)
+	}
+}
 
 // An unreachable minimega gave 200 with an empty list, or a redirect for a VM
 // that did not launch.

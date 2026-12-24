@@ -908,7 +908,7 @@ func commandsHandler(w http.ResponseWriter, r *http.Request) {
 
 	resps := []minicli.Responses{}
 	for _, cmd := range cmds {
-		if cmd.Command == "" {
+		if cmd == nil || cmd.Command == "" {
 			log.Info("must specify command")
 			continue
 		}
