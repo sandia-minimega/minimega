@@ -235,16 +235,16 @@ func main() {
 		mm.TTY = minipager.IsTerminal()
 
 		if *f_e {
-			parts := []string{}
-			if *f_namespace != "" {
-				parts = append(parts, "namespace", *f_namespace)
+			// one argument is a whole command
+			cmd := flag.Arg(0)
+			if flag.NArg() > 1 {
+				cmd = quoteJoin(flag.Args(), " ")
 			}
-
-			parts = append(parts, flag.Args()...)
-
-			cmd := quoteJoin(parts, " ")
-			if len(parts) == 1 {
-				cmd = parts[0]
+			// a blank line or a comment after "namespace x" would select x for all clients
+			text := strings.TrimSpace(cmd)
+			bare := text == "" && flag.NArg() > 0 || strings.HasPrefix(text, minicli.CommentLeader)
+			if *f_namespace != "" && !bare {
+				cmd = "namespace " + quoteArg(*f_namespace) + " " + cmd
 			}
 			log.Info("got command: `%v`", cmd)
 

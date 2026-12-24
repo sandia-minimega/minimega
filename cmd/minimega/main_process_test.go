@@ -240,6 +240,10 @@ func TestMainDaemon(t *testing.T) {
 		t.Errorf("-e printed %q, want %q", got, want)
 	}
 	sysTRun(t, "", "-base", base, "-namespace", "lab", "-e", "vm", "config", "memory", "77")
+	// Bug: each of these lines made lab the active namespace of all clients.
+	for _, cmd := range []string{" # vm info", " \t", ""} {
+		sysTRun(t, "", "-base", base, "-namespace", "lab", "-e", cmd)
+	}
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -251,6 +255,11 @@ func TestMainDaemon(t *testing.T) {
 		if got, want := p.stdout.String(), host+": "+tc.want+"\n"; got != want {
 			t.Errorf("%q -e printed %q (%q), want %q", tc.args, got, p.stderr.String(), want)
 		}
+	}
+	// Bug: with -namespace, a command in one argument was "invalid command".
+	p = sysTRun(t, "", "-base", base, "-namespace", "lab", "-e", "vm config memory")
+	if got, want := p.stdout.String(), host+": 77\n"; got != want {
+		t.Errorf("one argument: -e printed %q (%q), want %q", got, p.stderr.String(), want)
 	}
 	p = sysTRun(t, "echo attached\ndisconnect\n", "-base", base, "-attach")
 	if got, want := p.stdout.String(), host+": attached\n"; !strings.Contains(got, want) {
