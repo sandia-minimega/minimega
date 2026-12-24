@@ -298,16 +298,11 @@ func wrapCCCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	}
 }
 
-// ccCLIWrapper returns rtunnel for "cc rtunnel", vmTarget for "cc rtunnel
-// list" with a VM name or UUID, and broadcast for the other cc subcommands.
-// vmTarget ignores the "vm not found" errors from the hosts that do not run
-// the VM.
+// ccCLIWrapper returns rtunnel for "cc rtunnel", vmTarget for a cc subcommand
+// with a VM name or UUID, and broadcast for the other cc subcommands. vmTarget
+// ignores the "vm not found" errors from the hosts that do not run the VM.
 func ccCLIWrapper(c *minicli.Command, broadcast, vmTarget, rtunnel minicli.CLIFunc) minicli.CLIFunc {
-	if !c.BoolArgs["rtunnel"] {
-		return broadcast
-	}
-
-	if !c.BoolArgs["list"] {
+	if c.BoolArgs["rtunnel"] && !c.BoolArgs["list"] {
 		return rtunnel
 	}
 
@@ -811,12 +806,16 @@ func cliCCExitCode(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 	}
 
 	vm := c.StringArgs["vm"]
-	if lookup := ns.VMs.FindVM(vm); lookup != nil {
+	lookup := ns.VMs.FindVM(vm)
+	if lookup != nil {
 		vm = lookup.GetUUID()
 	}
 
 	code, err := ns.ccServer.GetExitCode(id, vm)
-	if err != nil {
+	if lookup == nil && errors.Is(err, ron.ErrUnknownClient) {
+		// not on this host, see ccCLIWrapper
+		return vmNotFound(vm)
+	} else if err != nil {
 		return fmt.Errorf("unable to get exit code: %w", err)
 	}
 

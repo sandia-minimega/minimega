@@ -38,6 +38,10 @@ var errSerialReplaced = errors.New("replaced by a newer serial connection")
 // command that no client responded to.
 var ErrNoResponses = errors.New("no responses")
 
+// ErrUnknownClient is the error that GetExitCode wraps for a client that is not
+// connected.
+var ErrUnknownClient = errors.New("no client")
+
 type Server struct {
 	// UseVMs controls whether ron uses VM callbacks or not (see ron.VM)
 	UseVMs bool
@@ -627,7 +631,7 @@ func (s *Server) GetExitCode(id int, client string) (int, error) {
 	s.clientLock.Unlock()
 
 	if cid == "" {
-		return 0, fmt.Errorf("no client %s", client)
+		return 0, fmt.Errorf("%w %s", ErrUnknownClient, client)
 	}
 
 	path := filepath.Join(s.responsePath(&id), cid, "exitcode")

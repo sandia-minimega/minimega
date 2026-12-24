@@ -405,7 +405,7 @@ func TestCCCommandErrors(t *testing.T) {
 		"cc responses 9":                  "no responses for 9",
 		"cc exitcode x vm":                "invalid command ID provided",
 		"cc exitcode 1 vm":                "unable to get exit code: no client " + vm.UUID,
-		"cc exitcode 1 nosuch":            "unable to get exit code: no client nosuch",
+		"cc exitcode 1 nosuch":            "vm not found: nosuch",
 		"cc delete command 9":             "command 9 not found",
 		"cc delete command nosuch":        "no such prefix: `nosuch`",
 		"cc delete response nosuch":       "no such prefix: `nosuch`",
@@ -835,6 +835,72 @@ func TestCCTunnelListIPv6(t *testing.T) {
 	polltest.Until(t, "the tunnel is there", func() bool { return len(ccTTable(t, ns, "cc tunnel list vm")) == 1 })
 	if diff := cmp.Diff(want, ccTTable(t, ns, "cc tunnel list vm")); diff != "" {
 		t.Errorf("cc tunnel list (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: a cc command for one VM also had an error from each other host.
+func TestCCVMCommandsOnTwoHosts(t *testing.T) {
+	ns := nsTNew(t, "cctwohosts")
+	responses := filepath.Join(*f_iomBase, ns.Name, ron.RESPONSE_PATH)
+	net := meshTStart(t)
+	ns.setHosts(map[string]bool{hostname: true, "b": true})
+	// b runs the commands in a namespace that does not have the VM
+	remote := meshTRemote("b")
+	meshTPeer(t, net, "b", func(m *meshage.Message) interface{} {
+		c := m.Body.(meshageCommand)
+		c.Original = strings.Replace(c.Original, ns.Name, "onb", 1)
+		m.Body = c
+		return remote(m)
+	})
+
+	g := &ccTGuest{tunnel: true, answer: func(*ron.Command) *ron.Response { return &ron.Response{RecordExitCode: true, ExitCode: 7} }}
+	g.client.Hostname = "guest"
+	vm := ccTVM(t, ns, 1, "vm", g)
+	ns.ccServer.NewCommand(&ron.Command{Command: []string{"true"}})
+	polltest.Until(t, "the response is there", func() bool { return len(ns.ccServer.GetCommand(1).CheckedIn) == 1 })
+
+	port := strconv.Itoa(freeTCPPort(t))
+	ok := []string{hostname + "||"}
+	exit := []string{hostname + "|7|"}
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"cc tunnel vm " + port + " h 80", ok},
+		{"cc tunnel list vm", ok},
+		{"cc rtunnel list vm", ok},
+		{"cc process list vm", ok},
+		{"cc exitcode 1 vm", exit},
+		{"cc exitcode 1 " + vm.UUID, exit},
+		{"cc exitcode 1 guest", exit},
+		{"cc tunnel list all", []string{"b||", hostname + "||"}},
+
+		// an error of the host of the VM, and a VM that no host has
+		{"cc exitcode 2 vm", []string{hostname + "||unable to get exit code: stat " + filepath.Join(responses, "2", vm.UUID, "exitcode") + ": no such file or directory"}},
+		{"cc tunnel close vm 9", []string{hostname + "||forwarder with ID 9 not found"}},
+		{"cc exitcode 1 nosuch", []string{hostname + "||vm not found: nosuch"}},
+		{"cc process list nosuch", []string{hostname + "||vm not found: nosuch"}},
+	} {
+		if diff := cmp.Diff(tc.want, meshTRows(runCmd(t, ns, tc.cmd))); diff != "" {
+			t.Errorf("%v (-want +got):\n%s", tc.cmd, diff)
+		}
+	}
+	polltest.Until(t, "the tunnel is there", func() bool { return len(ccTTable(t, ns, "cc tunnel list vm")) == 1 })
+	if diff := cmp.Diff(ok, meshTRows(runCmd(t, ns, "cc tunnel close vm 1"))); diff != "" {
+		t.Errorf("cc tunnel close (-want +got):\n%s", diff)
+	}
+
+	// a host that does not answer can have the VM, so its error stays
+	net.Join("silent", nil)
+	ns.setHosts(map[string]bool{hostname: true, "b": true, "silent": true})
+	meshTTimeout(t, 500*time.Millisecond)
+	for cmd, want := range map[string][]string{
+		"cc exitcode 1 vm":     {"silent||timed out", hostname + "|7|"},
+		"cc exitcode 1 nosuch": {"silent||timed out"},
+	} {
+		if diff := cmp.Diff(want, meshTRows(runCmd(t, ns, cmd))); diff != "" {
+			t.Errorf("%v with a silent host (-want +got):\n%s", cmd, diff)
+		}
 	}
 }
 

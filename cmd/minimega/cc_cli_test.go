@@ -596,6 +596,13 @@ func TestCCCLIWrapper(t *testing.T) {
 		"cc rtunnel list server-vm":    "vmTarget",
 		"cc tunnel list all":           "broadcast",
 		"cc clients":                   "broadcast",
+		"cc process list all":          "broadcast",
+		"cc process killall sleep":     "broadcast",
+		"cc process list server-vm":    "vmTarget",
+		"cc tunnel server-vm 1 h 2":    "vmTarget",
+		"cc tunnel close server-vm 1":  "vmTarget",
+		"cc tunnel list server-vm":     "vmTarget",
+		"cc exitcode 1 server-vm":      "vmTarget",
 	} {
 		c, err := minicli.Compile(input)
 		if err != nil {
