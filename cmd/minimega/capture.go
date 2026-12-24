@@ -483,17 +483,18 @@ func (c *captures) StopID(id int) error {
 	})
 }
 
-// StopVM stops captures for a VM (wildcard supported for VM name). If iface
+// StopVM stops captures for a VM, by name, ID, or UUID (or the wildcard). If iface
 // is non-nil, only the capture for that interface index is stopped; otherwise
 // all captures for the VM are stopped. vmExists reports whether a VM name is
 // in the namespace, for the error when nothing matched.
 func (c *captures) StopVM(s string, iface *int, vmExists func(string) bool) error {
 	var found bool
+	id, isID := parseVMID(s)
 
 	err := c.stop(func(v capture) bool {
 		switch v := v.(type) {
 		case *pcapVMCapture:
-			r := v.VM.GetName() == s || s == Wildcard
+			r := s == Wildcard || v.VM.GetName() == s || v.VM.GetUUID() == s || isID && v.VM.GetID() == id
 			if iface != nil {
 				r = r && v.Interface == *iface
 			}

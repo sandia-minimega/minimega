@@ -136,8 +136,8 @@ the last column. To stop a capture, use the delete commands:
 
 	capture netflow delete bridge <bridge>
 	capture pcap delete bridge <bridge>
-	capture pcap delete vm <name>
-	capture pcap delete vm <name> <interface index>
+	capture pcap delete vm <name or ID>
+	capture pcap delete vm <name or ID> <interface index>
 	capture pcap delete id <id>
 
 To stop all captures of a particular kind, replace <bridge> or <vm> with "all".

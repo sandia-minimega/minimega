@@ -534,6 +534,8 @@ func TestCaptureCommandErrors(t *testing.T) {
 		{"capture pcap delete vm vm0 x", "invalid interface: `x`"},
 		{"capture pcap delete vm vm0 1", "no capture on interface 1 of VM vm0"},
 		{"capture pcap delete vm vm0", "no capture for VM vm0"},
+		{"capture pcap delete vm 0", "no capture for VM 0"},
+		{"capture pcap delete vm 7", "vm not found: 7"},
 		{"capture pcap vm vm0 x f", "invalid interface: `x`"},
 		{"capture pcap vm nope 0 f", "vm not found: nope"},
 		{"capture pcap vm vm0 0 snaplen=99", errFilenameOption.Error()},
@@ -758,6 +760,42 @@ func TestParseCaptureVLANs(t *testing.T) {
 		ids, err := parseCaptureVLANs("capture-vlans", in)
 		if diff := cmp.Diff(want.ids, ids); diff != "" || (err == nil) != (want.err == "") || (err != nil && err.Error() != want.err) {
 			t.Errorf("%q: %v, %v, want %v, %q", in, ids, err, want.ids, want.err)
+		}
+	}
+}
+
+// Bug: a delete of a VM capture did not take the ID or the UUID of the VM.
+func TestCaptureDeleteVMID(t *testing.T) {
+	noBridges(t)
+	ns := capTNamespace(t, "capture-delete-vm-id")
+	ns.VMs.m = map[int]VM{}
+	for id := 3; id <= 4; id++ {
+		vm := vmTKVM(t, id, fmt.Sprintf("vm%d", id))
+		vm.UUID = fmt.Sprintf("uuid-%d", id)
+		ns.VMs.m[id] = vm
+		for iface := range 2 {
+			ns.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: vm, Interface: iface})
+		}
+	}
+	left := func() (res []string) {
+		for _, row := range runCmdOK(t, ns, "capture")[0].Tabular {
+			res = append(res, row[2])
+		}
+		return res
+	}
+
+	for _, tc := range []struct {
+		target string
+		want   []string
+	}{
+		{"3 1", []string{"vm3:0", "vm4:0", "vm4:1"}},
+		{"4 0", []string{"vm3:0", "vm4:1"}},
+		{"uuid-4", []string{"vm3:0"}},
+		{"vm3 0", nil},
+	} {
+		runCmdOK(t, ns, "capture pcap delete vm "+tc.target)
+		if diff := cmp.Diff(tc.want, left()); diff != "" {
+			t.Errorf("captures after the delete of %v (-want +got):\n%v", tc.target, diff)
 		}
 	}
 }
