@@ -335,7 +335,7 @@ protocol static {
 {{ if ne $DOSTATIC 0 }}
 #Named static routes
 {{ range $name, $network := .NamedStatic }}
-protocol static static_{{$name}}{
+protocol static 'static_{{$name}}'{
 	import all;
 {{ range $net, $nh := $network }}
 	{{ if ne $nh "" }}
@@ -388,7 +388,7 @@ protocol ospf {
 {{ if ne $DOBGP 0 }}
 
 {{ range $v := .BGP }}
-protocol bgp {{ $v.ProcessName }} {
+protocol bgp '{{ $v.ProcessName }}' {
 	import all;
 	local {{ $v.LocalIP }} as {{ $v.LocalAS }};
 	neighbor {{ $v.NeighborIP }} as {{ $v.NeighborAS }};
