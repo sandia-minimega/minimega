@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -46,6 +47,7 @@ func init() {
 	gob.Register([]ron.Command{})
 	gob.Register([]ron.ClientInfo{})
 	gob.Register([]ron.ClientResponse{})
+	gob.Register(map[string][]string{})
 }
 
 var ccCLIHandlers = []minicli.Handler{
@@ -878,6 +880,9 @@ func cliCCFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	return nil
 }
 
+// ccSendFetch is a variable so that tests can replace the mesh.
+var ccSendFetch = iomHelper
+
 // send
 func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	files := make([]string, len(c.ListArgs["file"]))
@@ -893,7 +898,7 @@ func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		}
 
 		get := func(file string) error {
-			_, err := iomHelper(file, c.Source)
+			_, err := ccSendFetch(file, c.Source)
 			return err
 		}
 
@@ -928,12 +933,18 @@ func fetchCCSendFile(namespace, file string, get func(string) error) (string, er
 	}
 
 	// Try again, but this time with the namespace directory prepended.
-	file = filepath.Join(namespace, file)
-	if err := get(file); err != nil {
-		return "", err
+	nsFile := filepath.Join(namespace, file)
+	err2 := get(nsFile)
+	if err2 == nil {
+		return nsFile, nil
 	}
 
-	return file, nil
+	// ErrNotFound can also be about one file of a folder, so compare the text
+	if err.Error() == fmt.Sprintf("get %v: %v", filepath.Clean(file), iomeshage.ErrNotFound) {
+		return "", err2
+	}
+
+	return "", errors.Join(err, err2)
 }
 
 // recv

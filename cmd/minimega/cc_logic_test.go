@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -21,6 +22,7 @@ import (
 	ufs "github.com/Harvey-OS/ninep/filesystem"
 	"github.com/Harvey-OS/ninep/protocol"
 
+	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
 	"github.com/sandia-minimega/minimega/v2/internal/minitunnel"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -312,6 +314,92 @@ func TestCCProcessKillInvalid(t *testing.T) {
 	runCmdOK(t, ns, "cc process kill -1")
 	if got := ns.ccServer.GetCommands(); len(got) != 1 || got[1].PID != -1 {
 		t.Errorf("commands = %v, want only the kill of all processes", got)
+	}
+}
+
+// Bug: "cc send" dropped the first error, so a file whose transfer failed had
+// the error "file not found" of the file in the folder of the namespace. The same
+// occurred for a folder with a file that no node can send.
+func TestFetchCCSendFile(t *testing.T) {
+	missing := func(f string) error { return fmt.Errorf("get %v: %w", f, iomeshage.ErrNotFound) }
+	full := errors.New("disk full")
+
+	for _, tc := range []struct {
+		name, ns string
+		errs     map[string]error
+		want     string
+		wantErr  string
+		tries    []string
+	}{
+		{"first", "ns", nil, "f", "", []string{"f"}},
+		{"namespace", "ns", map[string]error{"f": missing("f")}, "ns/f", "", []string{"f", "ns/f"}},
+		{"namespace after another error", "ns", map[string]error{"f": full}, "ns/f", "", []string{"f", "ns/f"}},
+		{"missing", "ns", map[string]error{"f": missing("f"), "ns/f": missing("ns/f")}, "", "get ns/f: file not found", []string{"f", "ns/f"}},
+		{"both", "ns", map[string]error{"f": full, "ns/f": missing("ns/f")}, "", "disk full\nget ns/f: file not found", []string{"f", "ns/f"}},
+		{"file of a folder", "ns", map[string]error{"f": missing("f/link"), "ns/f": missing("ns/f")}, "", "get f/link: file not found\nget ns/f: file not found", []string{"f", "ns/f"}},
+		{"default namespace", DefaultNamespace, map[string]error{"f": full}, "", "disk full", []string{"f"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tries []string
+			got, err := fetchCCSendFile(tc.ns, "f", func(f string) error {
+				tries = append(tries, f)
+				return tc.errs[f]
+			})
+			if got != tc.want || (err != nil || tc.wantErr != "") && fmt.Sprint(err) != tc.wantErr {
+				t.Errorf("got %q, %v, want %q, %q", got, err, tc.want, tc.wantErr)
+			}
+			if !slices.Equal(tries, tc.tries) {
+				t.Errorf("tried %v, want %v", tries, tc.tries)
+			}
+		})
+	}
+
+	// the error of the mesh has the clean name
+	_, err := fetchCCSendFile("ns", "d/../f", func(f string) error { return missing(filepath.Clean(f)) })
+	if got, want := fmt.Sprint(err), "get ns/f: file not found"; got != want {
+		t.Errorf("missing file with a name that is not clean: got %q, want %q", got, want)
+	}
+}
+
+// "cc send" sends the file that it fetched, which can be in the folder of the
+// namespace.
+func TestCCSendNamespaceFolder(t *testing.T) {
+	old := ccSendFetch
+	t.Cleanup(func() { ccSendFetch = old })
+
+	for _, tc := range []struct{ ns, file, want, wantErr string }{
+		{"ccsend", "f", "ccsend/f", ""},
+		{"ccsend", "g", "", "unable to get file g via the mesh: get ccsend/g: file not found"},
+		{DefaultNamespace, "f", "", "unable to get file f via the mesh: get f: file not found"},
+	} {
+		t.Run(tc.ns+" "+tc.file, func(t *testing.T) {
+			ns := nsTNew(t, tc.ns)
+			dir := filepath.Join(*f_iomBase, "ccsend")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cliTWrite(t, dir, "f", "data")
+			ccSendFetch = func(file, _ string) (string, error) {
+				if file != "ccsend/f" {
+					return "", fmt.Errorf("get %v: %w", file, iomeshage.ErrNotFound)
+				}
+				return filepath.Join(*f_iomBase, file), nil
+			}
+
+			if got := runCmd(t, ns, "cc send "+tc.file)[0].Error; got != tc.wantErr {
+				t.Errorf("error = %q, want %q", got, tc.wantErr)
+			}
+			var got, want []string
+			for _, c := range ns.ccServer.GetCommands() {
+				got = append(got, c.FilesSend...)
+			}
+			if tc.want != "" {
+				want = []string{tc.want}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("files to send = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
