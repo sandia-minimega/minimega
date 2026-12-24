@@ -250,6 +250,11 @@ func cliVLANsAdd(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		writeState("vlans", vlanInfo)
 
 		if c.Source == "" {
+			// ParseVLAN reads a number before it looks for an alias
+			if n, err := strconv.Atoi(vlans.ParseAlias(ns.Name, alias).Value); err == nil && n != vlan {
+				log.Warn("VLAN alias %q is a number, so commands do not read it as an alias for VLAN %v", alias, vlan)
+			}
+
 			broadcastVLANAlias(ns.Name, alias, vlan)
 		}
 	}

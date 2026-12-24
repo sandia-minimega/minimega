@@ -89,6 +89,10 @@ namespace | alias | vlan
 dev2      | DMZ   | 999
 ```
 
+Do not use a number as an alias. minimega always reads a number as a VLAN, so
+after `vlans add 200 300`, `200` still means VLAN 200. minimega logs a warning
+for such an alias.
+
 VLANs may become blacklisted if users use the directly:
 
 ```text
