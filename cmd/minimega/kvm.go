@@ -746,10 +746,13 @@ func (vm *KvmVM) Migrate(filename string) error {
 		return vmNotRunning(strconv.Itoa(vm.ID))
 	}
 
-	// migrating the VM will pause it
-	vm.setState(VM_PAUSED)
+	err := vm.q.MigrateDisk(filename)
+	// migrating the VM will pause it, unless QEMU did not get the command
+	if !errors.Is(err, qmp.ErrBusy) {
+		vm.setState(VM_PAUSED)
+	}
 
-	return vm.q.MigrateDisk(filename)
+	return err
 }
 
 func (vm *KvmVM) QueryMigrate() (string, float64, error) {
@@ -1290,8 +1293,10 @@ func (vm *KvmVM) AddNIC(nic NetConfig) error {
 		return vm.setRecoverableErrorf("unable to write taps: %v", err)
 	}
 
-	if err := vm.qmpAddNIC(nic); err != nil {
-		rollback()
+	if late, err := vm.qmpAddNIC(nic); err != nil {
+		if !late {
+			rollback()
+		}
 		return err
 	}
 
@@ -1300,25 +1305,29 @@ func (vm *KvmVM) AddNIC(nic NetConfig) error {
 
 // qmpAddNIC adds the QEMU netdev and NIC device for nic. If the device cannot
 // be added, the netdev is deleted again so that QEMU does not keep the tap
-// open.
-func (vm *KvmVM) qmpAddNIC(nic NetConfig) error {
+// open. late is true after a timeout: QEMU can still use the tap, so the caller
+// must keep the tap and the record.
+func (vm *KvmVM) qmpAddNIC(nic NetConfig) (late bool, err error) {
 	// TODO: figure out a better naming convention for these
 	r, err := vm.q.NetDevAdd("tap", nic.Tap, nic.Tap)
 	if err = hmpResult(r, err); err != nil {
-		return err
+		return errors.Is(err, qmp.ErrTimeout), err
 	}
 	log.Debugln("qmp netdev_add response:", r)
 
 	r, err = vm.q.NicAdd(nic.Tap, nic.Tap, "pci.0", nic.Driver, nic.MAC)
+	if errors.Is(err, qmp.ErrTimeout) {
+		return true, err
+	}
 	if err = hmpResult(r, err); err != nil {
 		if err := hmpResult(vm.q.HumanMonitorCommand("netdev_del " + nic.Tap)); err != nil {
 			log.Error("unable to delete netdev %v: %v", nic.Tap, err)
 		}
-		return err
+		return false, err
 	}
 	log.Debugln("qmp device_add response:", r)
 
-	return nil
+	return false, nil
 }
 
 // hmpResult turns the reply of a human-monitor-command into an error. HMP

@@ -308,7 +308,7 @@ func TestQMPAddNICRefused(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			vm, rec := newTestHotplugKVM(t, tt.fail)
 			// the error is the first one of QEMU, not the one of the delete
-			if err := vm.qmpAddNIC(NetConfig{Tap: "t0", Driver: "e1000"}); err == nil || !strings.HasPrefix(err.Error(), "no ") {
+			if _, err := vm.qmpAddNIC(NetConfig{Tap: "t0", Driver: "e1000"}); err == nil || !strings.HasPrefix(err.Error(), "no ") {
 				t.Errorf("error %v, want the reply to the add", err)
 			}
 			if d := cmp.Diff(tt.want, kvmTVerbs(rec)); d != "" {
@@ -317,7 +317,7 @@ func TestQMPAddNICRefused(t *testing.T) {
 		})
 	}
 
-	if err := (&KvmVM{}).qmpAddNIC(NetConfig{}); !errors.Is(err, qmp.ERR_READY) {
+	if _, err := (&KvmVM{}).qmpAddNIC(NetConfig{}); !errors.Is(err, qmp.ERR_READY) {
 		t.Errorf("VM with no QEMU: error %v, want %v", err, qmp.ERR_READY)
 	}
 }

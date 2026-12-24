@@ -5,9 +5,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/qmp"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
 // qmpTLimits sets the limits for the answers of QEMU until the test ends.
@@ -198,5 +201,100 @@ func TestCdromWithNoAnswer(t *testing.T) {
 	polltest.Until(t, "vm cdrom eject to succeed", func() bool { return runCmd(t, ns, "vm cdrom eject vm0")[0].Error == "" })
 	if n := len(rec.executed("eject")); n != 1 {
 		t.Errorf("%v eject commands, want 1", n)
+	}
+}
+
+// Bug: a vm save that was not sent, because QEMU was busy, gave a running VM the state PAUSED.
+func TestSaveWithNoAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		hold, cmd string
+		state     VMState // after both commands
+		migrates  int
+	}{
+		{"screendump", "vm screenshot vm0", VM_RUNNING, 0},
+		// QEMU has the command, and can still run it
+		{"migrate", "vm save vm0", VM_PAUSED, 1},
+	} {
+		t.Run(tc.hold, func(t *testing.T) {
+			ns := nsTNew(t, "save")
+			handler, answer := qmpTHold(t, tc.hold)
+			vm, rec := nsTKVM(t, ns, 1, "vm0", VM_RUNNING, handler)
+			qmpTLimits(t, 50*time.Millisecond)
+
+			if got, want := qmpTErr(t, ns, tc.cmd), "QEMU did not answer "+tc.hold+" within 50ms"; got != want {
+				t.Errorf("%v: error %q, want %q", tc.cmd, got, want)
+			}
+			if got, want := qmpTErr(t, ns, "vm save vm0"), "QEMU is busy: it still has to answer "+tc.hold; got != want {
+				t.Errorf("vm save: error %q, want %q", got, want)
+			}
+			if n := len(rec.executed("migrate")); vm.GetState() != tc.state || n != tc.migrates {
+				t.Errorf("state %v after %v migrate commands, want %v after %v", vm.GetState(), n, tc.state, tc.migrates)
+			}
+
+			answer()
+			qmp.LongReplyLimit = time.Minute
+			polltest.Until(t, "vm save to succeed", func() bool { return runCmd(t, ns, "vm save vm0")[0].Error == "" })
+			if got := vm.GetState(); got != VM_PAUSED {
+				t.Errorf("state %v after vm save, want %v", got, VM_PAUSED)
+			}
+		})
+	}
+}
+
+// Bug: after a device_add with a late answer, the guest had a NIC with no tap and no record.
+func TestAddNICWithNoAnswer(t *testing.T) {
+	for _, hold := range []string{"netdev_add", "device_add"} {
+		for _, vmType := range []VMType{KVM, ANDROID} {
+			t.Run(fmt.Sprintf("%v %v", vmType, hold), func(t *testing.T) {
+				testenv.NetNS(t)
+				nsTRegistry(t)
+				recTBridge(t)
+				handler, answer := qmpTHold(t, hold)
+				kvm, _ := newTestKVM(t, handler)
+				var vm interface {
+					AddNIC(NetConfig) error
+					Flush() error
+				} = kvm
+				if vmType == ANDROID {
+					vm = &AndroidVM{BaseVM: kvm.BaseVM, q: kvm.q}
+				}
+				qmpTLimits(t, 50*time.Millisecond)
+
+				// the network namespace is only for this goroutine, so polltest.Within cannot run this
+				nic := NetConfig{Bridge: "lo", VLAN: 5, Driver: DefaultKVMDriver}
+				if err := vm.AddNIC(nic); !errors.Is(err, qmp.ErrTimeout) {
+					t.Errorf("AddNIC() = %v, want %v", err, qmp.ErrTimeout)
+				}
+				reapTaps()
+
+				var nics []string
+				for _, nic := range kvm.Networks {
+					nics = append(nics, nic.Tap)
+				}
+				if len(nics) != 1 {
+					t.Errorf("NICs %q, want 1", nics)
+				}
+				if taps := recTTaps(t); !slices.Equal(taps, nics) {
+					t.Errorf("tap devices %q, want %q", taps, nics)
+				}
+				if file, _ := os.ReadFile(kvm.path("taps")); string(file) != strings.Join(nics, "\n") {
+					t.Errorf("taps file %q, want %q", file, nics)
+				}
+
+				answer()
+				qmp.ReplyLimit = time.Minute
+				polltest.Until(t, "a second AddNIC to succeed", func() bool { return vm.AddNIC(nic) == nil })
+				if n := len(kvm.Networks); n != 2 {
+					t.Errorf("%v NICs after a second AddNIC, want 2", n)
+				}
+				if err := vm.Flush(); err != nil {
+					t.Error(err)
+				}
+				reapTaps()
+				if taps := recTTaps(t); len(taps) != 0 {
+					t.Errorf("tap devices after the flush %q, want none", taps)
+				}
+			})
+		}
 	}
 }

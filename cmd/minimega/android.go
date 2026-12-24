@@ -912,7 +912,19 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 		}
 	}
 
+	// the emulator can still use the tap after a timeout, so keep it and the record
+	keep := func() {
+		vm.Networks = append(vm.Networks, nic)
+		if err := vm.writeTaps(); err != nil {
+			log.Error("unable to write android taps: %v", err)
+		}
+	}
+
 	r, err := vm.q.NetDevAdd("tap", nic.Tap, nic.Tap)
+	if errors.Is(err, qmp.ErrTimeout) {
+		keep()
+		return err
+	}
 	if err != nil {
 		cleanupTap()
 		return err
@@ -927,6 +939,10 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 	// devices. qemuArgs creates pci.1 for minimega devices, so hot-add Android
 	// NICs there as well.
 	r, err = vm.q.NicAdd(nic.Tap, nic.Tap, "pci.1", nic.Driver, nic.MAC)
+	if errors.Is(err, qmp.ErrTimeout) {
+		keep()
+		return err
+	}
 	if err != nil {
 		cleanupNetdev()
 		cleanupTap()
