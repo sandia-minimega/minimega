@@ -511,6 +511,24 @@ func TestRecvFilesFailedTransferKeepsExistingFile(t *testing.T) {
 	}
 }
 
+// Bug: a file message without a file stopped the agent with a panic.
+func TestRecvFilesMessageWithoutFile(t *testing.T) {
+	dir, wrote := setupFiles(t)
+
+	go func() {
+		<-wrote
+		fileMessage(tsess, &ron.Message{Type: ron.MESSAGE_FILE})
+		fileMessage(tsess, chunk("a", 0, "fresh", true))
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "a")); err != nil || string(got) != "fresh" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
 // Bug: "cc recv" of a relative path always failed.
 func TestSendFilesRelativePath(t *testing.T) {
 	dir := t.TempDir()

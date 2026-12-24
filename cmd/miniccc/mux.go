@@ -126,6 +126,11 @@ func fileMessage(s *session, m *ron.Message) {
 		return
 	}
 
+	if m.File == nil {
+		log.Error("file message without a file: %v", m.Error)
+		return
+	}
+
 	s.files <- m
 }
 
