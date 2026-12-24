@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -27,7 +28,7 @@ target vms within the currently active namespace.
 qos constraints include:
 
 - loss		: packets will be randomly dropped with a specified probability
-- delay		: delay packets for specified unit of time (ms, ns, etc)
+- delay		: delay packets for specified unit of time (ns, us, ms, or s)
 - rate		: impose a maximum bandwidth on an interface in kbit, mbit, or gbit
 
 Note: due to limitations of the underlying tool, "tc", you can only add rate or
@@ -141,8 +142,9 @@ func cliParseQos(c *minicli.Command) (bridge.QosOption, error) {
 
 		rate := c.StringArgs["bw"]
 
-		_, err := strconv.ParseUint(rate, 10, 64)
-		if err != nil {
+		// tc refuses a rate of 0
+		v, err := strconv.ParseUint(rate, 10, 64)
+		if err != nil || v == 0 {
 			return op, fmt.Errorf("invalid rate: `%v`", rate)
 		}
 
@@ -153,7 +155,8 @@ func cliParseQos(c *minicli.Command) (bridge.QosOption, error) {
 		loss := c.StringArgs["percent"]
 
 		v, err := strconv.ParseFloat(loss, 64)
-		if err != nil || v >= float64(100) || v < 0 {
+		// tc takes only a value that starts with a digit, so not NaN, and no "_"
+		if err != nil || v >= float64(100) || loss[0] < '0' || loss[0] > '9' || strings.Contains(loss, "_") {
 			return op, fmt.Errorf("invalid loss: `%v`", loss)
 		}
 
@@ -176,6 +179,13 @@ func cliParseQos(c *minicli.Command) (bridge.QosOption, error) {
 
 		if v < 0 {
 			return op, errors.New("delay cannot be negative")
+		}
+
+		// tc takes one number with one of these units
+		switch strings.TrimLeft(delay, "+-.0123456789") {
+		case "", "ns", "us", "ms", "s":
+		default:
+			return op, fmt.Errorf("invalid duration: `%v`: the unit must be ns, us, ms, or s", delay)
 		}
 
 		op.Value = delay

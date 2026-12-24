@@ -108,6 +108,8 @@ func TestParseQos(t *testing.T) {
 		"delay 7":      {Type: bridge.Delay, Value: "7ms"},
 		"delay 1.5s":   {Type: bridge.Delay, Value: "1.5s"},
 		"delay 100us":  {Type: bridge.Delay, Value: "100us"},
+		"delay 100ns":  {Type: bridge.Delay, Value: "100ns"},
+		"delay 0":      {Type: bridge.Delay, Value: "0"},
 	} {
 		if got, err := cliParseQos(minicli.MustCompile("qos add vm0 0 " + args)); err != nil || got != want {
 			t.Errorf("qos add vm0 0 %v = %+v, %v, want %+v", args, got, err, want)
@@ -121,6 +123,15 @@ func TestParseQos(t *testing.T) {
 		{"qos add vm0 0 loss 100", "invalid loss: `100`"},
 		{"qos add vm0 0 loss -1", "invalid loss: `-1`"},
 		{"qos add vm0 0 loss x", "invalid loss: `x`"},
+		// Bug: tc refused these, and the earlier QoS was lost
+		{"qos add vm0 0 rate 0 mbit", "invalid rate: `0`"},
+		{"qos add vm0 0 loss NaN", "invalid loss: `NaN`"},
+		{"qos add vm0 0 loss +5", "invalid loss: `+5`"},
+		{"qos add vm0 0 loss 1_0", "invalid loss: `1_0`"},
+		{"qos add vm0 0 delay 1m", "invalid duration: `1m`: the unit must be ns, us, ms, or s"},
+		{"qos add vm0 0 delay 1h", "invalid duration: `1h`: the unit"},
+		{"qos add vm0 0 delay 1s500ms", "invalid duration: `1s500ms`: the unit"},
+		{"qos add vm0 0 delay 1µs", "invalid duration: `1µs`: the unit"},
 		{"qos add vm0 0 delay x", "invalid duration: `x`"},
 		{"qos add vm0 0 delay -5ms", "delay cannot be negative"},
 		{"qos add vm0 all loss 5", "wildcard qos not implemented"},
