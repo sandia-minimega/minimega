@@ -7,15 +7,18 @@ package main
 import (
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 	"golang.org/x/net/websocket"
 )
 
@@ -159,4 +162,92 @@ func readUntilClose(t *testing.T, h websocket.Handler, want string) {
 	if string(got) != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
+}
+
+// The terminal page of a container needs text frames.
+func TestConnectContainer(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		io.Copy(c, c)
+	}()
+
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	port := l.Addr().(*net.TCPAddr).Port
+	fakeMinimega(t, func(string) []miniclient.Response {
+		resp := table([]string{"type", "vnc_port", "console_port"}, []string{"container", "0", strconv.Itoa(port)})
+		resp[0].Resp[0].Host = "127.0.0.1"
+		return resp
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	w := do("GET", "/vm/c1/connect/", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "xterm") {
+		t.Errorf("GET /vm/c1/connect/ = %v, want the terminal page", w.Code)
+	}
+
+	ws, err := websocket.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/vm/c1/connect/ws", "", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	ws.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := io.WriteString(ws, "ls"); err != nil {
+		t.Fatal(err)
+	}
+
+	var frame byte
+	var got string
+	codec := websocket.Codec{Unmarshal: func(data []byte, payloadType byte, _ any) error {
+		got, frame = string(data), payloadType
+		return nil
+	}}
+	if err := codec.Receive(ws, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got != "ls" || frame != websocket.TextFrame {
+		t.Errorf("the console sent %q in a frame of type %v, want ls in a text frame", got, frame)
+	}
+}
+
+// TestConnectNotReady checks a VM with no host or port, and one that is gone.
+func TestConnectNotReady(t *testing.T) {
+	for _, rows := range [][]map[string]string{
+		nil,
+		{{"type": "kvm", "host": "", "vnc_port": "1"}},
+		{{"type": "kvm", "host": "h", "vnc_port": "0"}},
+		{{"type": "container", "host": "h", "console_port": ""}},
+	} {
+		old := runTabularFunc
+		runTabularFunc = func(*Command) []map[string]string { return rows }
+
+		w := httptest.NewRecorder()
+		vmHandler(w, httptest.NewRequest("GET", "/vm/a1/connect/", nil))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("connect with %v = %v, want 404", rows, w.Code)
+		}
+		runTabularFunc = old
+	}
+}
+
+// When the VM does not listen, the websocket closes.
+func TestConnectWsHandlerNoServer(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	readUntilClose(t, websocket.Handler(connectWsHandler("kvm", "127.0.0.1", port)), "")
 }

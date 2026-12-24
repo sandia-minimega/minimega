@@ -116,8 +116,23 @@ func TestVmHandlerControlNeedsPost(t *testing.T) {
 
 // fakeMM records the commands that miniweb sends to a fake minimega.
 type fakeMM struct {
-	mu   sync.Mutex
-	cmds []string
+	mu    sync.Mutex
+	cmds  []string
+	conns int // open connections
+}
+
+func (f *fakeMM) addConn(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.conns += n
+}
+
+func (f *fakeMM) openConns() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.conns
 }
 
 // take returns the commands since the last call.
@@ -150,7 +165,9 @@ func fakeMinimega(t testing.TB, answer func(cmd string) []miniclient.Response) *
 			if err != nil {
 				return
 			}
+			f.addConn(1)
 			go func() {
+				defer f.addConn(-1)
 				defer c.Close()
 				dec, enc := json.NewDecoder(c), json.NewEncoder(c)
 				for {

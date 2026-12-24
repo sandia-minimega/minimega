@@ -6,15 +6,20 @@ package main
 
 import (
 	"encoding/gob"
+	"fmt"
 	"io"
 	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -192,6 +197,74 @@ func write(t *testing.T, name, data string) {
 	}
 }
 
+// TestCommands checks the command that a client gets, with the filter.
+func TestCommands(t *testing.T) {
+	socket := newRond(t)
+	write(t, "a1", "")
+	write(t, "a2", "")
+	g := connect(t, socket, &guest{client: ron.Client{UUID: "u1", OS: "linux"}})
+	other := connect(t, socket, &guest{client: ron.Client{UUID: "u2", OS: "windows"}})
+
+	runCLIOK(t, "filter os=linux")
+	f := &ron.Filter{OS: "linux"}
+
+	want := []*ron.Command{}
+	for _, tc := range []struct {
+		line string
+		want ron.Command
+	}{
+		{`exec echo "a b"`, ron.Command{Command: []string{"echo", "a b"}}},
+		{"bg sleep 1", ron.Command{Command: []string{"sleep", "1"}, Background: true}},
+		{"exec-once a", ron.Command{Command: []string{"a"}, Once: true}},
+		{"bg-once a", ron.Command{Command: []string{"a"}, Once: true, Background: true}},
+		{"kill 12", ron.Command{PID: 12}},
+		{"kill -1", ron.Command{PID: -1}},
+		{"killall sleep", ron.Command{KillAll: "sleep"}},
+		{"recv /etc/hosts", ron.Command{FilesRecv: []string{"/etc/hosts"}}},
+		{"send a*", ron.Command{FilesSend: []string{"a1", "a2"}}},
+		{"send " + *f_path + "/a1", ron.Command{FilesSend: []string{"a1"}}},
+	} {
+		runCLIOK(t, tc.line)
+		tc.want.ID, tc.want.Filter = len(want)+1, f
+		want = append(want, &tc.want)
+	}
+
+	polltest.Until(t, "the client has each command", func() bool { return len(g.got()) == len(want) })
+	opts := []cmp.Option{cmpopts.IgnoreFields(ron.Command{}, "Serial", "CheckedIn", "Issued"), cmpopts.IgnoreUnexported(ron.Command{}), cmpopts.EquateEmpty()}
+	if diff := cmp.Diff(want, g.got(), opts...); diff != "" {
+		t.Errorf("commands (-want +got):\n%v", diff)
+	}
+
+	// the other client gets the first command with no filter
+	runCLIOK(t, "clear filter")
+	runCLIOK(t, "exec b")
+	polltest.Until(t, "the other client has a command", func() bool { return len(other.got()) > 0 })
+	if got := other.got()[0].Command; !slices.Equal(got, []string{"b"}) {
+		t.Errorf("first command of the other client = %q, want b", got)
+	}
+
+	resp := runCLIOK(t, "commands")
+	if diff := cmp.Diff([]string{"id", "command", "responses", "background", "once", "sent", "received", "filter"}, resp.Header); diff != "" {
+		t.Errorf("header (-want +got):\n%v", diff)
+	}
+	if len(resp.Tabular) != len(want)+1 {
+		t.Fatalf("%v commands, want %v", len(resp.Tabular), len(want)+1)
+	}
+	for _, row := range resp.Tabular {
+		if row[0] != "9" {
+			continue
+		}
+		if diff := cmp.Diff([]string{"9", "[]", "0", "false", "false", "[a1 a2]", "[]", f.String()}, row); diff != "" {
+			t.Errorf("command 9 (-want +got):\n%v", diff)
+		}
+	}
+
+	runCLIOK(t, "clear commands")
+	if resp := runCLIOK(t, "commands"); len(resp.Tabular) != 0 {
+		t.Errorf("commands after clear commands = %q", resp.Tabular)
+	}
+}
+
 // TestCommandErrors checks that a command with an error posts nothing.
 func TestCommandErrors(t *testing.T) {
 	newRond(t)
@@ -246,6 +319,22 @@ func TestSendRelativePath(t *testing.T) {
 	}
 }
 
+func TestFilterCommand(t *testing.T) {
+	newRond(t)
+
+	if got, want := runCLIOK(t, "filter").Response, "(*ron.Filter)(nil)"; got != want {
+		t.Errorf("filter = %v, want %v", got, want)
+	}
+	runCLIOK(t, "filter hostname=a")
+	if got, want := runCLIOK(t, "filter").Response, fmt.Sprintf("%#v", &ron.Filter{Hostname: "a"}); got != want {
+		t.Errorf("filter = %v, want %v", got, want)
+	}
+	runCLIOK(t, "clear filter")
+	if f := filter.Load(); f != nil {
+		t.Errorf("filter = %v after clear filter", f)
+	}
+}
+
 // The filter had no lock for the clients of the command socket.
 func TestFilterRace(t *testing.T) {
 	newRond(t)
@@ -263,6 +352,45 @@ func TestFilterRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestClientsAndResponses(t *testing.T) {
+	socket := newRond(t)
+	connect(t, socket, &guest{
+		client: ron.Client{
+			UUID: "u1", Arch: "amd64", OS: "linux", Hostname: "g", IPs: []string{"10.0.0.1"}, MACs: []string{"aa"},
+			Processes: map[int]*ron.Process{7: {PID: 7, Command: []string{"sleep", "9"}}},
+		},
+		answer: func(c *ron.Command) *ron.Response {
+			return &ron.Response{Stdout: fmt.Sprintf("out %v", c.ID), Stderr: "err"}
+		},
+	})
+
+	resp := runCLIOK(t, "clients")
+	if diff := cmp.Diff([][]string{{"u1", "amd64", "linux", "g", "[10.0.0.1]", "[aa]"}}, resp.Tabular); diff != "" {
+		t.Errorf("clients (-want +got):\n%v", diff)
+	}
+	resp = runCLIOK(t, "processes")
+	if diff := cmp.Diff([][]string{{"u1", "7", "[sleep 9]"}}, resp.Tabular); diff != "" {
+		t.Errorf("processes (-want +got):\n%v", diff)
+	}
+
+	runCLIOK(t, "exec a")
+	runCLIOK(t, "exec b")
+	for _, id := range []string{"1", "2"} {
+		polltest.Until(t, "the response "+id, func() bool {
+			_, err := os.Stat(filepath.Join(*f_path, ron.RESPONSE_PATH, id, "u1", "stdout"))
+			return err == nil
+		})
+	}
+
+	resp = runCLIOK(t, "responses 2")
+	if diff := cmp.Diff([][]string{{"2", "u1", "stderr", "err"}, {"2", "u1", "stdout", "out 2"}}, resp.Tabular); diff != "" {
+		t.Errorf("responses 2 (-want +got):\n%v", diff)
+	}
+	if resp = runCLIOK(t, "responses"); len(resp.Tabular) != 4 {
+		t.Errorf("responses = %q, want 4 rows", resp.Tabular)
+	}
 }
 
 // startCheckpoint runs checkpoint with a short interval.
@@ -287,6 +415,25 @@ func waitCheckpoint(t *testing.T, done <-chan string, want string) {
 			t.Errorf("checkpoint: error = %q, want %q", got, want)
 		}
 	})
+}
+
+func TestCheckpoint(t *testing.T) {
+	socket := newRond(t)
+	release := make(chan struct{})
+	connect(t, socket, &guest{client: ron.Client{UUID: "u1"}, answer: func(*ron.Command) *ron.Response {
+		<-release
+		return &ron.Response{}
+	}})
+
+	done := startCheckpoint(t)
+	polltest.Until(t, "the command", func() bool { return rond.GetCommand(1) != nil })
+	select {
+	case <-done:
+		t.Error("checkpoint ended before the client checked in")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	waitCheckpoint(t, done, "")
 }
 
 // checkpoint did not end when the number of clients changed, or when another
@@ -316,6 +463,9 @@ func TestCheckpointChanges(t *testing.T) {
 			// the new command has the same ID
 			runCLIOK(t, "exec a")
 		}, "command 1 is gone, it was cleared"},
+		{"clear commands, no new command", quiet, func(t *testing.T, _ string, _ *guest) {
+			runCLIOK(t, "clear commands")
+		}, "command 1 is gone, it was cleared"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			socket := newRond(t)
@@ -327,6 +477,64 @@ func TestCheckpointChanges(t *testing.T) {
 			waitCheckpoint(t, done, tc.want)
 		})
 	}
+}
+
+// When one client leaves, checkpoint still waits for the other one.
+func TestCheckpointWaitsForRest(t *testing.T) {
+	socket := newRond(t)
+	u1 := connect(t, socket, &guest{client: ron.Client{UUID: "u1"}})
+	u2 := connect(t, socket, &guest{client: ron.Client{UUID: "u2"}})
+
+	done := startCheckpoint(t)
+	polltest.Until(t, "the clients have the command", func() bool { return len(u1.got()) == 1 && len(u2.got()) == 1 })
+	u1.leave(t)
+	select {
+	case got := <-done:
+		t.Fatalf("checkpoint ended with %q before the second client checked in", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	u2.report(t, &ron.Response{ID: 1})
+	waitCheckpoint(t, done, "clients left and did not check in: u1")
+}
+
+// FuzzParseFilter checks that the filter has the value for its key and no other.
+func FuzzParseFilter(f *testing.F) {
+	for _, s := range []string{"", "uuid=A", "hostname=a=b", "ARCH=x", "os=linux", "ip=10.0.0.0/8", "mac=aa", "x=1", "x", "="} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, s string) {
+		got, err := parseFilter(s)
+		key, value, ok := strings.Cut(s, "=")
+
+		var want *ron.Filter
+		switch strings.ToLower(key) {
+		case "uuid":
+			want = &ron.Filter{UUID: strings.ToLower(value)}
+		case "hostname":
+			want = &ron.Filter{Hostname: value}
+		case "arch":
+			want = &ron.Filter{Arch: value}
+		case "os":
+			want = &ron.Filter{OS: value}
+		case "ip":
+			want = &ron.Filter{IP: value}
+		case "mac":
+			want = &ron.Filter{MAC: value}
+		default:
+			ok = false
+		}
+		if !ok {
+			want = nil
+		}
+
+		if wantErr := s != "" && !ok; (err != nil) != wantErr {
+			t.Errorf("parseFilter(%q) = %v, want an error: %v", s, err, wantErr)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("parseFilter(%q) (-want +got):\n%v", s, diff)
+		}
+	})
 }
 
 // FuzzSend checks that send posts only files in the folder of rond.

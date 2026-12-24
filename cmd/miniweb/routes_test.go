@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
 
@@ -76,6 +77,78 @@ func vmTable(cmd string) []miniclient.Response {
 	return text("done")
 }
 
+// TestRouteCommands checks the commands that each route sends to minimega.
+func TestRouteCommands(t *testing.T) {
+	setFlag(t, f_console, "/bin/true")
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	f := fakeMinimega(t, func(cmd string) []miniclient.Response {
+		switch {
+		case strings.HasSuffix(cmd, "file list \"a\u00a0f\""):
+			return table([]string{"dir", "name"}, []string{"", "a\u00a0f"})
+		case strings.HasSuffix(cmd, ".filter name=\"a\u00a0d\" vm info"):
+			return table([]string{"type"}, []string{"android"})
+		}
+		return vmTable(cmd)
+	})
+
+	const lookup = ".record false namespace"
+	info := `.columns "type" .filter name="vm1" vm info`
+
+	for _, tc := range []struct {
+		method, target, body string
+		header               []string
+		status               int
+		cmds                 []string
+	}{
+		{"GET", "/vms/info.json", "", nil, 200, []string{".record false .filter state!=error .filter state!=quit vm info"}},
+		{"GET", "/vms/top.json", "", nil, 200, []string{".record false vm top"}},
+		{"GET", "/hosts.json", "", nil, 200, []string{".record false host"}},
+		{"GET", "/vlans.json", "", nil, 200, []string{".record false vlans"}},
+		{"GET", "/namespaces.json", "", nil, 200, []string{".record false namespace"}},
+		{"GET", "/files.json?path=a%22b", "", nil, 200, []string{`.record false ns run file list "a\"b"`}},
+		{"GET", "/files/a%20b/", "", nil, 200, []string{`.record false ns run file list "a b/"`}},
+		{"GET", "/foo/vlans.json", "", nil, 200, []string{lookup, `.record false namespace "foo" vlans`}},
+		{"GET", "/vms/new", "", nil, 200, []string{".record false vm config restore"}},
+		{"POST", "/vms/new", "name=a+b&kind=kvm&config=c", form, 302, []string{`.record false vm launch "kvm" "a b" "c"`}},
+		{"POST", "/foo/vms/new", "name=a&kind=kvm&config=c", form, 302, []string{lookup, `.record false namespace "foo" vm launch "kvm" "a" "c"`}},
+		{"POST", "/vm/vm1/start", "", nil, 200, []string{`.record false vm start "vm1"`}},
+		{"POST", "/foo/vm/vm1/kill", "", nil, 200, []string{lookup, `.record false namespace "foo" vm kill "vm1"`}},
+		{"GET", "/vm/vm1/screenshot.png?size=20", "", nil, 404, []string{".record false " + info, `.record false vm screenshot "vm1" file /dev/null 20`}},
+		{"POST", "/command", `{"command":"vm info","columns":["name"],"filters":["state=building"]}`, nil, 200, []string{`.record false .columns "name" .filter state=building vm info`}},
+		{"POST", "/commands?namespace=foo", `[{"command":"a"},{},{"command":"b"}]`, nil, 200, []string{lookup, `.record false namespace "foo" a`, `.record false namespace "foo" b`}},
+
+		// %q writes \u00a0 for this space, which minicli does not read
+		{"GET", "/files.json?path=a%C2%A0b", "", nil, 200, []string{".record false ns run file list \"a\u00a0b\""}},
+		{"GET", "/files/a%C2%A0f", "", nil, 500, []string{".record false ns run file list \"a\u00a0f\"", ".record false file stream \"a\u00a0f\""}},
+		{"POST", "/vms/new", "name=a%C2%A0b&kind=k%C2%A0&config=c%C2%A0", form, 302, []string{".record false vm launch \"k\u00a0\" \"a\u00a0b\" \"c\u00a0\""}},
+		{"POST", "/vm/a%C2%A0b/kill", "", nil, 200, []string{".record false vm kill \"a\u00a0b\""}},
+		{"GET", "/vm/a%C2%A0b/connect/", "", nil, 404, []string{`.record false .columns "host","type","vnc_port","console_port" ` + ".filter name=\"a\u00a0b\" vm info"}},
+		{"GET", "/vm/a%C2%A0b/screenshot.png?size=20", "", nil, 404, []string{".record false .columns \"type\" .filter name=\"a\u00a0b\" vm info", ".record false vm screenshot \"a\u00a0b\" file /dev/null 20"}},
+		{"GET", "/vm/a%C2%A0d/android/api/v1/emulator/status", "", nil, 502, []string{".record false .columns \"type\" .filter name=\"a\u00a0d\" vm info", ".record false .columns \"host\",\"type\",\"android_grpc_port\" .filter name=\"a\u00a0d\" vm info"}},
+
+		// refused, with no command
+		{"PUT", "/vms/new", "", nil, 405, nil},
+		{"GET", "/command", "", nil, 405, nil},
+		{"POST", "/command", "{", nil, 400, nil},
+		{"POST", "/command", "{}", nil, 400, nil},
+		{"GET", "/commands", "", nil, 405, nil},
+		{"POST", "/commands", "{", nil, 400, nil},
+		{"POST", "/vm/vm1/reboot", "", nil, 404, nil},
+		{"POST", "/vm/vm1/start/now", "", nil, 404, nil},
+		{"GET", "/vm/vm1/screenshot.png/x", "", nil, 404, nil},
+		{"GET", "/vm/vm1/connect/ws/x", "", nil, 404, nil},
+	} {
+		w := do(tc.method, tc.target, tc.body, tc.header...)
+		if w.Code != tc.status {
+			t.Errorf("%v %v = %v %q, want %v", tc.method, tc.target, w.Code, w.Body.String(), tc.status)
+		}
+		if diff := cmp.Diff(tc.cmds, f.take()); diff != "" {
+			t.Errorf("%v %v: commands (-want +got):\n%v", tc.method, tc.target, diff)
+		}
+	}
+}
+
 // A null in the list of commands ended the request with a panic.
 func TestCommandsNull(t *testing.T) {
 	setFlag(t, f_console, "/bin/true")
@@ -91,6 +164,77 @@ func TestCommandsNull(t *testing.T) {
 	}
 }
 
+// TestPages renders each page with the templates of the repository.
+func TestPages(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	fakeMinimega(t, func(cmd string) []miniclient.Response {
+		if strings.HasSuffix(cmd, "vm config restore") {
+			return text("one\ntwo\n")
+		}
+		return vmTable(cmd)
+	})
+
+	// graph.js uses functions of glue.js
+	if body := do("GET", "/graph", "").Body.String(); !strings.Contains(body, `src="/js/glue.js"`) {
+		t.Error("/graph does not load glue.js")
+	}
+
+	for _, page := range []string{"/vms", "/hosts", "/vlans", "/graph", "/tilevnc", "/minibuilder", "/namespaces", "/files/", "/vms/new"} {
+		w := do("GET", page, "")
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "<title>minimega</title>") || !strings.Contains(w.Body.String(), "</html>") {
+			t.Errorf("GET %v = %v, %d bytes, want the complete page", page, w.Code, w.Body.Len())
+		}
+	}
+
+	body := do("GET", "/vms/new", "").Body.String()
+	for _, want := range []string{`<option value="one">`, `<option value="two">`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/vms/new has no %v", want)
+		}
+	}
+	if strings.Contains(body, `<option value="">`) {
+		t.Error("/vms/new has an empty config")
+	}
+
+	if w := do("GET", "/css/minimega.css", ""); w.Code != http.StatusOK {
+		t.Errorf("GET a web file = %v, want 200", w.Code)
+	}
+}
+
+// TestRoutesDisabled checks the routes that need or lose a flag.
+func TestRoutesDisabled(t *testing.T) {
+	setFlag(t, f_console, "")
+	setFlag(t, f_namespace, "foo")
+	newRoutes(t)
+	f := fakeMinimega(t, vmTable)
+
+	for _, path := range []string{"/console", "/command", "/commands", "/namespaces"} {
+		if w := do("POST", path, "{}"); w.Code != http.StatusNotImplemented {
+			t.Errorf("POST %v = %v, want 501", path, w.Code)
+		}
+	}
+	if w := do("GET", "/bar/vms", ""); w.Code != http.StatusNotFound {
+		t.Errorf("GET /bar/vms with -namespace = %v, want 404", w.Code)
+	}
+	if cmds := f.take(); cmds != nil {
+		t.Errorf("commands = %q, want none", cmds)
+	}
+
+	do("GET", "/vlans.json?namespace=bar", "")
+	if diff := cmp.Diff([]string{`.record false namespace "foo" vlans`}, f.take()); diff != "" {
+		t.Errorf("commands with -namespace (-want +got):\n%v", diff)
+	}
+}
+
+func TestRegisterRoutesNoRoot(t *testing.T) {
+	setFlag(t, f_root, filepath.Join(t.TempDir(), "missing"))
+
+	if err := registerRoutes(); !os.IsNotExist(err) {
+		t.Errorf("registerRoutes() = %v, want not exist", err)
+	}
+}
+
 // An unreachable minimega gave 200 with an empty list, or a redirect for a VM
 // that did not launch.
 func TestRoutesNoMinimega(t *testing.T) {
@@ -99,21 +243,22 @@ func TestRoutesNoMinimega(t *testing.T) {
 	newRoutes(t)
 
 	check := func(t *testing.T) {
-		for _, tc := range []struct{ method, target, body string }{
-			{"GET", "/vms/info.json", ""},
-			{"GET", "/vms/top.json", ""},
-			{"GET", "/hosts.json", ""},
-			{"GET", "/files.json", ""},
-			{"GET", "/files/a", ""},
-			{"GET", "/vms/new", ""},
-			{"POST", "/vms/new", "name=a&kind=kvm&config=c"},
-			{"POST", "/vm/vm1/kill", ""},
-			{"POST", "/command", `{"command":"vm info"}`},
-			{"POST", "/commands", `[{"command":"vm info"}]`},
+		const none = "no response from minimega\n"
+		for _, tc := range []struct{ method, target, body, want string }{
+			{"GET", "/vms/info.json", "", none},
+			{"GET", "/vms/top.json", "", none},
+			{"GET", "/hosts.json", "", none},
+			{"GET", "/files.json", "", none},
+			{"GET", "/files/a", "", none},
+			{"GET", "/vms/new", "", none},
+			{"POST", "/vms/new", "name=a&kind=kvm&config=c", none},
+			{"POST", "/vm/vm1/kill", "", none},
+			{"POST", "/command", `{"command":"vm info"}`, none},
+			{"POST", "/commands", `[{"command":"vm info"}]`, "vm info: " + none},
 		} {
 			w := do(tc.method, tc.target, tc.body, form...)
-			if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "no response from minimega") {
-				t.Errorf("%v %v = %v %q, want 502", tc.method, tc.target, w.Code, w.Body.String())
+			if w.Code != http.StatusBadGateway || w.Body.String() != tc.want {
+				t.Errorf("%v %v = %v %q, want 502 %q", tc.method, tc.target, w.Code, w.Body.String(), tc.want)
 			}
 		}
 	}
@@ -132,6 +277,18 @@ func TestRoutesNoMinimega(t *testing.T) {
 	})
 }
 
+// An error from minimega for "vm launch" is an error of the request.
+func TestNewVMError(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	fakeMinimega(t, func(string) []miniclient.Response { return failure("no such config") })
+
+	w := do("POST", "/vms/new", "name=a&kind=kvm&config=c", form...)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "no such config") {
+		t.Errorf("POST /vms/new = %v %q, want 400 with the error", w.Code, w.Body.String())
+	}
+}
+
 // "vm kill" also takes all VMs, an ID, a list, and a range.
 func TestVMControlTarget(t *testing.T) {
 	setFlag(t, f_namespace, "")
@@ -146,8 +303,23 @@ func TestVMControlTarget(t *testing.T) {
 			}
 		}
 	}
+	// the mux leaves an escaped slash, so the name can be empty
+	if w := do("POST", "/vm/%2Fkill", ""); w.Code != http.StatusBadRequest || w.Body.String() != "vm not found: \n" {
+		t.Errorf("POST /vm/%%2Fkill = %v %q, want 400 vm not found", w.Code, w.Body.String())
+	}
 	if cmds := f.take(); cmds != nil {
 		t.Errorf("commands = %q, want none", cmds)
+	}
+}
+
+func TestVMControlError(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	fakeMinimega(t, func(string) []miniclient.Response { return failure("VM state error: vm1") })
+
+	w := do("POST", "/vm/vm1/start", "")
+	if got := strings.TrimSpace(w.Body.String()); w.Code != http.StatusBadRequest || got != "Error (h): VM state error: vm1" {
+		t.Errorf("POST /vm/vm1/start = %v %q, want 400 with the error", w.Code, got)
 	}
 }
 
@@ -277,6 +449,8 @@ func TestDownloadError(t *testing.T) {
 		body   string
 	}{
 		{"error", failure("file not found"), 500, "file not found\n"},
+		// without drain, the goroutine of run does not end, and goleak finds it
+		{"error, then a response", append([]miniclient.Response{{Resp: minicli.Responses{{Error: "boom"}}, More: true}}, text("ok")...), 500, "boom\n"},
 		{"disconnect", nil, 502, "no response from minimega\n"},
 		{"wrong type", []miniclient.Response{part(1, false)}, 500, "unexpected data type: float64\n"},
 		{"error after a part", append([]miniclient.Response{part([]byte("abc"), true)}, failure("boom")...), 200, ""},

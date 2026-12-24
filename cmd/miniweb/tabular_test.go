@@ -36,3 +36,21 @@ func TestTabular(t *testing.T) {
 		}
 	}
 }
+
+func TestSortVMs(t *testing.T) {
+	row := func(host, id, name string) map[string]string {
+		return map[string]string{"host": host, "id": id, "name": name}
+	}
+	vms := []map[string]string{row("b", "1", "x"), row("a", "10", "x"), row("a", "", "z"), row("a", "", "y"), row("a", "9", "x")}
+
+	sortVMs(vms)
+
+	// the ID is a number, and rows with no ID are in the order of their names
+	var got []string
+	for _, vm := range vms {
+		got = append(got, vm["host"]+vm["id"]+vm["name"])
+	}
+	if diff := cmp.Diff([]string{"a9x", "a10x", "ay", "az", "b1x"}, got); diff != "" {
+		t.Errorf("order (-want +got):\n%v", diff)
+	}
+}

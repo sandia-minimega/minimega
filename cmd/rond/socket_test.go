@@ -17,16 +17,20 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// flakyListener fails the first accept.
+// flakyListener fails the first accept, and checks the pause before the next one.
 type flakyListener struct {
 	net.Listener
-	failed bool
+	t      *testing.T
+	failed time.Time
 }
 
 func (l *flakyListener) Accept() (net.Conn, error) {
-	if !l.failed {
-		l.failed = true
+	if l.failed.IsZero() {
+		l.failed = time.Now()
 		return nil, errors.New("too many open files")
+	}
+	if d := time.Since(l.failed); d < acceptRetryDelay {
+		l.t.Errorf("accept again after %v, want a pause of %v", d, acceptRetryDelay)
 	}
 	return l.Listener.Accept()
 }
@@ -50,7 +54,7 @@ func serveSocket(t *testing.T) *Conn {
 	go func() {
 		defer close(done)
 		// an error of accept ended rond with a panic
-		commandSocketAccept(&flakyListener{Listener: l})
+		commandSocketAccept(&flakyListener{Listener: l, t: t})
 	}()
 	t.Cleanup(func() {
 		l.Close()

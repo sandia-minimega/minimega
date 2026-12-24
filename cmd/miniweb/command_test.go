@@ -6,6 +6,7 @@ package main
 
 import (
 	"errors"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -100,6 +101,19 @@ func TestRunDuringSlowCommand(t *testing.T) {
 			t.Errorf("slow command = %q, want done", got)
 		}
 	})
+}
+
+// Each command has a connection of its own, and run must close it.
+func TestRunClosesConnection(t *testing.T) {
+	// the garbage collector also closes a connection that nothing uses
+	percent := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(percent) })
+
+	f := fakeMinimega(t, vmTable)
+	if _, err := runAll(&Command{Command: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, "the connection is closed", func() bool { return f.openConns() == 0 })
 }
 
 // A status message is not the last response, and an end without one is an error.

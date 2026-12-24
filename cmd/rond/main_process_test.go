@@ -120,12 +120,20 @@ func (p *process) wait(t *testing.T) int {
 
 func TestMainErrors(t *testing.T) {
 	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name, mode string
 		args       []string
 		want       string
 	}{
+		{"no server", "1", []string{"-path", dir, "-e", "clients"}, "unable to dial: dial unix " + dir + "/rond: connect: no such file or directory"},
+		{"path", "1", []string{"-path", file}, "unable to create server: mkdir " + file + ": not a directory"},
+		{"port", "1", []string{"-path", dir, "-port", "-1"}, "unable to listen: listen tcp: address -1: invalid port"},
+		{"socket", "1", []string{"-path", dir + "/" + strings.Repeat("x", 120), "-nostdin"}, "commandSocket: listen unix"},
 		// the text had the empty name and not the error
 		{"host name", "nohost", []string{"-path", dir}, "unable to get hostname: no host name"},
 	} {
@@ -183,5 +191,21 @@ func TestMainDaemon(t *testing.T) {
 
 	if got := d.wait(t); got != 0 {
 		t.Errorf("exit status %v after quit, want 0", got)
+	}
+}
+
+// TestMainStdin runs commands from stdin, which ends rond at its end.
+func TestMainStdin(t *testing.T) {
+	p := startRond(t, "1", "filter os=linux\nfilter\nnosuch\nfilter x\n", "-path", t.TempDir())
+	if got := p.wait(t); got != 0 {
+		t.Errorf("exit status %v, want 0", got)
+	}
+	if got, want := p.stdout.String(), `OS:"linux"`; !strings.Contains(got, want) {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	for _, want := range []string{"invalid command: `nosuch`", "malformed id=value pair: x"} {
+		if got := p.stderr.String(); !strings.Contains(got, want) {
+			t.Errorf("stderr = %q, want %q", got, want)
+		}
 	}
 }

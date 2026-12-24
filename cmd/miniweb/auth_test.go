@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"golang.org/x/crypto/bcrypt"
 	"pgregory.net/rapid"
 
@@ -334,4 +337,36 @@ func FuzzAuthFiles(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestPasswordsFile(t *testing.T) {
+	setRules(t, "/ jon", "/vm/fritz fritz")
+	want := passwords
+
+	fname := filepath.Join(t.TempDir(), "passwd")
+	if err := savePasswords(fname); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(fname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := fi.Mode().Perm(); mode != 0600 {
+		t.Errorf("mode of the password file = %v, want 0600", mode)
+	}
+
+	passwords = nil
+	if err := parsePasswords(fname); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, passwords); diff != "" {
+		t.Errorf("passwords (-want +got):\n%v", diff)
+	}
+
+	if err := savePasswords(filepath.Join(fname, "x")); err == nil {
+		t.Error("savePasswords to a bad path gave no error")
+	}
+	if err := parsePasswords(filepath.Join(fname, "x")); err == nil {
+		t.Error("parsePasswords of a missing file gave no error")
+	}
 }

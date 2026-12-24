@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/net/websocket"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
@@ -45,6 +48,46 @@ func waitConsoleEnd(t *testing.T, pid int) {
 		ptyMu.Unlock()
 		return !ok && syscall.Kill(pid, 0) != nil
 	})
+}
+
+func TestConsole(t *testing.T) {
+	consoleRoutes(t, `echo "args $*"; while read line; do stty size; done`)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	w := do("GET", "/console", "")
+	m := consolePid.FindStringSubmatch(w.Body.String())
+	if w.Code != http.StatusOK || m == nil {
+		t.Fatalf("GET /console = %v with no pid", w.Code)
+	}
+	pid, _ := strconv.Atoi(m[1])
+
+	ws, err := websocket.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/console/"+m[1]+"/ws", "", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	ws.SetDeadline(time.Now().Add(20 * time.Second))
+
+	lines := bufio.NewScanner(ws)
+	waitLine := func(want string) {
+		t.Helper()
+		for lines.Scan() {
+			if strings.TrimSpace(lines.Text()) == want {
+				return
+			}
+		}
+		t.Fatalf("the console did not print %q: %v", want, lines.Err())
+	}
+
+	waitLine("args -attach")
+	if w := do("POST", "/console/"+m[1]+"/size?rows=33&cols=77", ""); w.Code != http.StatusOK {
+		t.Errorf("size = %v %q, want 200", w.Code, w.Body.String())
+	}
+	waitLine("33 77")
+
+	ws.Close()
+	waitConsoleEnd(t, pid)
 }
 
 func TestConsoleErrors(t *testing.T) {
