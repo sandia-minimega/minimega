@@ -15,7 +15,8 @@ func (n *Node) Dot() string {
 
 	var ret string
 
-	ret = fmt.Sprintf("graph %s {\n", n.name)
+	// the names need quotes: graphviz refuses compute-1 with none
+	ret = fmt.Sprintf("graph %q {\n", n.name)
 	ret += "size=\"8,11\";\n"
 	ret += "overlap=false;\n"
 	ret += fmt.Sprintf("Legend [shape=box, shape=plaintext, label=\"total=%d\"];\n", len(n.effectiveNetwork))
@@ -31,10 +32,10 @@ func (n *Node) Dot() string {
 		} else {
 			color = "green"
 		}
-		ret += fmt.Sprintf("%s [style=filled, color=%s];\n", k, color)
+		ret += fmt.Sprintf("%q [style=filled, color=%s];\n", k, color)
 		for _, c := range v {
 			if _, ok := visited[c]; !ok {
-				ret += fmt.Sprintf("%s -- %s\n", k, c)
+				ret += fmt.Sprintf("%q -- %q\n", k, c)
 			}
 		}
 		ret += "\n"
