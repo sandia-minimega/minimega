@@ -23,8 +23,7 @@ The Docker image and the systemd unit only turn their own files into flags
 (see below), and their defaults differ from the defaults in the binary.
 
 The server ignores arguments that are not flags: no command file runs at
-startup, although the usage line shows `[file]...`. Run one after startup with
-`minimega -e read <file>`.
+startup. Run one after startup with `minimega -e read <file>`.
 
 ## Flags
 

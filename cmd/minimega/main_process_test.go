@@ -178,7 +178,7 @@ func TestMainOneShot(t *testing.T) {
 		{args: []string{"-completion", "bash"}, stdout: "# bash completion for minimega"},
 		{args: []string{"-completion", "nosuch"}, status: 1, stderr: `unsupported shell "nosuch"`},
 		{args: []string{"-version"}, env: []string{"MM_PORT=x"}, status: 2, stderr: "MM_PORT"},
-		{args: []string{"-h"}, stdout: "usage: minimega", stderr: "-vlanrange"},
+		{args: []string{"-h"}, stdout: "usage: minimega [option]...\n", stderr: "-vlanrange"},
 		{args: []string{"-e", "-base", "/nosuch", "version"}, status: 1, stderr: "/nosuch/minimega: connect: no such file or directory"},
 		{args: []string{"-pipe", "p", "-base", "/nosuch"}, status: 1, stderr: "/nosuch/minimega: connect: no such file or directory"},
 	} {

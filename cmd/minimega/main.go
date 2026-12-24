@@ -105,7 +105,7 @@ rights in this software.`, time.Now().Year())
 }
 
 func usage() {
-	fmt.Println("usage: minimega [option]... [file]...")
+	fmt.Println("usage: minimega [option]...")
 	flag.PrintDefaults()
 }
 
