@@ -1085,24 +1085,29 @@ func (c *headCapture) addHosts(hosts []string) ([]string, uint64) {
 // or show their streams.
 func nsCaptureDelHosts(ns string, hosts []string) {
 	for _, hc := range nsHeads.list(ns) {
-		hc.mu.Lock()
-		var keep, del []string
-		gens := map[string]uint64{}
-		for _, h := range hc.hosts {
-			if slices.Contains(hosts, h) {
-				del = append(del, h)
-				gens[h] = hc.gens[h]
-			} else {
-				keep = append(keep, h)
-			}
-		}
-		hc.hosts = keep
-		hc.mu.Unlock()
+		hc.delHosts(hosts)
+	}
+}
 
-		for _, h := range del {
-			hc.hostOp(hostOp{host: h})
-			hc.sendStopTo(h, gens[h])
+// delHosts removes hosts from the capture and stops their members.
+func (c *headCapture) delHosts(hosts []string) {
+	c.mu.Lock()
+	var keep, del []string
+	gens := map[string]uint64{}
+	for _, h := range c.hosts {
+		if slices.Contains(hosts, h) {
+			del = append(del, h)
+			gens[h] = c.gens[h]
+		} else {
+			keep = append(keep, h)
 		}
+	}
+	c.hosts = keep
+	c.mu.Unlock()
+
+	for _, h := range del {
+		c.hostOp(hostOp{host: h})
+		c.sendStopTo(h, gens[h])
 	}
 }
 
