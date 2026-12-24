@@ -12,7 +12,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// mesh node we are currently logging to
+// mesh node we are currently logging to, guarded by logStateLock
 var logMeshNode string
 
 // Message is a log message that can be sent over the minimega mesh to another
@@ -78,6 +78,16 @@ func (this meshageLogWriter) log(l []byte) {
 	}()
 }
 
+// startMeshageLogging is setupMeshageLogging for a caller that does not hold
+// logStateLock.
+func startMeshageLogging(node string) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
+	return setupMeshageLogging(node)
+}
+
+// setupMeshageLogging sends the logs to node. The caller holds logStateLock.
 func setupMeshageLogging(node string) error {
 	if node == "" {
 		// Do not error out here, since node will be an empty string if the -headnode

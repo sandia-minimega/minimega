@@ -5,6 +5,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,4 +102,54 @@ func TestLogFileCloseError(t *testing.T) {
 			runCmdOK(t, ns, cmd)
 		})
 	}
+}
+
+// Bug: the log commands of two clients used the log state with no lock.
+func TestLogCommandsRace(t *testing.T) {
+	ns := sysTLogs(t)
+	file := filepath.Join(t.TempDir(), "log")
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	addr := pc.LocalAddr().String()
+	names := strings.NewReplacer(file, "F", addr, "A")
+
+	// run returns a function that runs each command of cmds
+	run := func(cmds string) func(int) {
+		return func(int) {
+			for _, cmd := range strings.Split(cmds, "; ") {
+				runCmd(t, ns, cmd)
+			}
+		}
+	}
+	for _, tc := range [][2]string{
+		{"log level warn", "log level"},
+		{"log file " + file, "log file"},
+		{"log file " + file, "clear log file"},
+		{"log ring 5", "clear log ring"},
+		{"clear log mesh", "log mesh"},
+		// "log stderr true" reads the level only when the logger is off
+		{"log level warn", "log stderr false; log stderr true"},
+		{"log level warn", "log syslog remote udp " + addr},
+	} {
+		t.Run(names.Replace(tc[0]+","+tc[1]), func(t *testing.T) {
+			nsTRace(run(tc[0]), run(tc[1]))
+		})
+	}
+	// main starts the mesh logger when a node of the mesh can already send a command.
+	// A command here would also take the lock of the loggers, which can hide the race.
+	t.Run("log level,startMeshageLogging", func(t *testing.T) {
+		nsTRace(func(int) {
+			logStateLock.Lock()
+			defer logStateLock.Unlock()
+
+			logLevel = log.WARN
+		}, func(int) {
+			if err := startMeshageLogging("gone"); err != nil {
+				t.Error(err)
+			}
+		})
+	})
 }

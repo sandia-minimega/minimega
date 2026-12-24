@@ -220,6 +220,18 @@ Do not acquire another lock, and do not send a message, while you hold it.
 `deployLock` protects the flags, stdout, and stderr of `deploy`. Do not acquire
 another lock, and do not send a message, while you hold it.
 
+<a id="TOC_1.2.14."></a>
+
+#### `logStateLock`
+
+`logStateLock` protects the log level, the log file, the log ring, and the node
+of the mesh logger, and their loggers in `minilog`. The `log` and `clear log`
+commands acquire it. While you hold it, acquire only the locks of other
+packages, such as the lock of the mesh node or the lock of the loggers. Do not
+hold it while you open a log file or connect to a syslog server, because both
+can block. `minilog` calls the writer of a logger while it holds the lock of the
+loggers, so a writer must not acquire `logStateLock`.
+
 <a id="TOC_1.3."></a>
 
 ### Hierarchy of locks

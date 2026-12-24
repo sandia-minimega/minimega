@@ -325,7 +325,7 @@ func main() {
 	// wait a bit to let mesh settle
 	time.Sleep(500 * time.Millisecond)
 
-	if err := setupMeshageLogging(*f_headnode); err != nil {
+	if err := startMeshageLogging(*f_headnode); err != nil {
 		log.Fatal("unable to setup mesh logging: %v", err)
 	}
 
