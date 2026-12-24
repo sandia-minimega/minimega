@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -233,5 +234,41 @@ func TestServeReturnsListenError(t *testing.T) {
 	err := runServer(&http.Server{}, func() error { return want })
 	if !errors.Is(err, want) {
 		t.Fatalf("runServer() = %v, want %v", err, want)
+	}
+}
+
+// A client that did not finish its request held a connection forever.
+func TestServeClosesSlowHeaders(t *testing.T) {
+	checkConnCloses(t, &readHeaderTimeout, "GET / HTTP/1.1\r\n")
+}
+
+// A client that sent no request after its first one held a connection forever.
+func TestServeClosesIdleConnection(t *testing.T) {
+	checkConnCloses(t, &idleTimeout, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+}
+
+// checkConnCloses shortens limit, sends data to the server, and checks that the
+// server closes the connection.
+func checkConnCloses(t *testing.T, limit *time.Duration, data string) {
+	t.Helper()
+
+	old := *limit
+	*limit = 50 * time.Millisecond
+	t.Cleanup(func() { *limit = old })
+
+	url, _ := startServer(t, newServer())
+
+	conn, err := net.Dial("tcp", strings.Trim(strings.TrimPrefix(url, "http://"), "/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, data); err != nil {
+		t.Fatal(err)
+	}
+
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadAll(conn); err != nil {
+		t.Errorf("read after the time limit = %v, want the end of the connection", err)
 	}
 }

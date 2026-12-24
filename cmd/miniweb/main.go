@@ -54,6 +54,13 @@ var mux = http.NewServeMux()
 // SIGTERM. It is a variable only so that a test can shorten it.
 var shutdownTimeout = 5 * time.Second
 
+// readHeaderTimeout bounds how long a client can take to send the headers of a
+// request.
+var readHeaderTimeout = 30 * time.Second
+
+// idleTimeout bounds how long a connection stays open between two requests.
+var idleTimeout = 2 * time.Minute
+
 // runServer runs listen until it returns or SIGTERM arrives, and returns the
 // error of listen. On SIGTERM, it shuts server down: it waits up to
 // shutdownTimeout for open requests, then closes the connections that remain.
@@ -143,6 +150,10 @@ func newServer() *http.Server {
 	return &http.Server{
 		Addr:    *f_addr,
 		Handler: mux,
+
+		// a client that sends nothing must not hold a connection forever
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
 	}
 }
 
