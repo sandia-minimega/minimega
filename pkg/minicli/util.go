@@ -8,27 +8,10 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
-	"strings"
 	"text/tabwriter"
 )
 
-// identicalHelp checks whether the short and long help are identical for all
-// handlers in the provided slice.
-func identicalHelp(handlers []*Handler) bool {
-	for i := 1; i < len(handlers); i++ {
-		if handlers[i-1].HelpShort != handlers[i].HelpShort ||
-			handlers[i-1].HelpLong != handlers[i].HelpLong {
-			return false
-		}
-	}
-
-	return true
-}
-
 func printHelpShort(handlers []*Handler) string {
-	sort.Slice(handlers, func(i, j int) bool {
-		return strings.Compare(handlers[i].SharedPrefix, handlers[j].SharedPrefix) <= 0
-	})
 	keys := []string{}
 	vals := map[string]string{}
 	for _, h := range handlers {

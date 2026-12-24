@@ -81,5 +81,6 @@ func (b *Bridge) destroyMirror(tap string) error {
 
 	b.forgetEdgeMirror(tap)
 	delete(b.mirrors, tap)
+	delete(b.leftMirrors, tap)
 	return nil
 }

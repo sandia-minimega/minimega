@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -149,7 +150,8 @@ example:
 
 If queueing is enabled (see "ns"), VMs will be queued for launching until "vm
 launch" is called with no additional arguments. This allows the scheduler to
-better allocate resources across the cluster.
+better allocate resources across the cluster. If queueing is not enabled, VMs
+that cannot be scheduled do not stay in the queue.
 
 Android VMs use host-side emulator console/ADB port pairs. minimega currently
 uses 64 valid port pairs per host, so each host can run at most 64 Android VMs
@@ -234,7 +236,7 @@ target. See "vm start" for a full description of allowable targets.`,
 			"vm <flush,>",
 			"vm <flush,> <vm target>",
 		},
-		Call:    wrapBroadcastCLI(cliVMApply),
+		Call:    requireHosts(wrapBroadcastCLI(cliVMApply)),
 		Suggest: wrapVMSuggest((VM_QUIT | VM_ERROR), true),
 	},
 	{ // vm hotplug
@@ -341,7 +343,10 @@ Bonds can also be configured in "dot1q-tunnel" mode (QinQ) in OVS with the
 set to the VLAN the bonded interfaces originally belonged to. Note that a bond
 will also be configured in "dot1q-tunnel" mode if at least one of the bonded
 interfaces was configured in "dot1q-tunnel" mode, even without the "qinq"
-option.`,
+option.
+
+'vm net connect' and 'vm net disconnect' take an interface out of its bond. A
+bond with no interface left is deleted.`,
 		Patterns: []string{
 			"vm net <add,> <vm target> [netspec]...",
 			"vm net <connect,> <vm target> <tap position> <vlan> [bridge]",
@@ -623,11 +628,12 @@ func cliVMApply(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	case c.BoolArgs["kill"]:
 		return ns.VMs.Kill(c.StringArgs["vm"])
 	case c.BoolArgs["flush"]:
-		if len(c.StringArgs["vm"]) == 0 {
+		target, ok := c.StringArgs["vm"]
+		if !ok {
 			return ns.VMs.FlushAll(ns.ccServer)
-		} else {
-			return ns.VMs.Flush(c.StringArgs["vm"], ns.ccServer)
 		}
+
+		return ns.VMs.Flush(target, ns.ccServer)
 	}
 
 	return unreachable()
@@ -807,14 +813,21 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			return err
 		}
 
-		warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
+		q, warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
 		done()
 
 		resp.Response = strings.Join(warnings, "\n")
 
-		if err == nil && !ns.QueueVMs {
+		if err == nil && !ns.queueing() {
 			// no error queueing and user has disabled queueing -- launch now!
-			return ns.Schedule(false)
+			if err := ns.Schedule(false); err != nil && !errors.Is(err, errEmptyQueue) {
+				ns.unqueue(q)
+				return err
+			}
+
+			// a different launch can have taken the VMs from the queue
+			ns.waitLaunch(q)
+			return nil
 		}
 
 		return err
@@ -1172,9 +1185,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		bridge := c.StringArgs["bridge"]
 
 		fn = func(vm VM, _ bool) (bool, error) {
-			if err := vm.NetworkConnect(pos, vlan, bridge); err != nil {
-				return true, err
-			}
+			// write the config also after an error: the interface can have left
+			// its bond before it
+			err := vm.NetworkConnect(pos, vlan, bridge)
 
 			log.Debug("vm networks: %v", vm.GetNetworks())
 
@@ -1183,7 +1196,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	} else if c.BoolArgs["disconnect"] {
 		pos, err := strconv.Atoi(c.StringArgs["tap"])
@@ -1192,9 +1205,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 
 		fn = func(vm VM, _ bool) (bool, error) {
-			if err := vm.NetworkDisconnect(pos); err != nil {
-				return true, err
-			}
+			// write the config also after an error: the interface can be
+			// disconnected before it
+			err := vm.NetworkDisconnect(pos)
 
 			log.Debug("vm networks: %v", vm.GetNetworks())
 
@@ -1203,7 +1216,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	} else if c.BoolArgs["bond"] {
 		log.Debug("adding bond for VM %s", target)
@@ -1219,6 +1232,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			idx, err := strconv.Atoi(i)
 			if err != nil {
 				return fmt.Errorf("invalid interface index: %s", i)
+			}
+			if slices.Contains(ifaces, idx) {
+				return fmt.Errorf("interface index %d appears twice", idx)
 			}
 
 			ifaces = append(ifaces, idx)

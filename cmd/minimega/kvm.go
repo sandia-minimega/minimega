@@ -48,7 +48,8 @@ const (
 )
 
 type KVMConfig struct {
-	// Set the QEMU binary name to invoke. Relative paths are ok.
+	// Set the QEMU binary to invoke. A name or a relative path is a file in the
+	// files directory. minimega looks in $PATH only for the default, "kvm".
 	//
 	// Note: this configuration only applies to KVM-based VMs.
 	//
@@ -99,7 +100,7 @@ type KVMConfig struct {
 	// Note: this configuration only applies to KVM-based VMs.
 	//
 	// Default: "host"
-	CPU string `validate:"validCPU" suggest:"wrapSuggest(suggestCPU)"`
+	CPU string `validate:"validCPU" validate-unlocked:"true" suggest:"wrapSuggest(suggestCPU)"`
 
 	// Set the number of CPU sockets. If unspecified, QEMU will calculate
 	// missing values based on vCPUs, cores, and threads.
@@ -120,7 +121,7 @@ type KVMConfig struct {
 	// name specified by 'vm config qemu'.
 	//
 	// Note: this configuration only applies to KVM-based VMs.
-	Machine string `validate:"validMachine" suggest:"wrapSuggest(suggestMachine)"`
+	Machine string `validate:"validMachine" validate-unlocked:"true" suggest:"wrapSuggest(suggestMachine)"`
 
 	// Launch QEMU with only the devices required for a bare-metal firmware.
 	// This suppresses the PC-oriented display, VNC, USB, CD-ROM, keyboard,
@@ -298,6 +299,7 @@ func (old KVMConfig) Copy() KVMConfig {
 	copy(res.Disks, old.Disks)
 	res.QemuAppend = make([]string, len(old.QemuAppend))
 	copy(res.QemuAppend, old.QemuAppend)
+	res.QemuOverride = slices.Clone(old.QemuOverride)
 
 	return res
 }
@@ -315,7 +317,7 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 			}
 
 			var ideCount int
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
 				disk, err := ParseDiskConfig(spec, false)
@@ -355,13 +357,12 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				continue
 			}
 
-			config := strings.Fields(line)[3:]
+			config := splitArgs(line)[3:]
 			if len(config) < 2 {
 				return fmt.Errorf("malformed qemu-override line: %q", line)
 			}
-			match, repl := config[0], config[1]
 
-			vm.QemuOverride = append(vm.QemuOverride, qemuOverride{Match: match, Repl: repl})
+			vm.QemuOverride = append(vm.QemuOverride, qemuOverride{Match: config[0], Repl: config[1]})
 		}
 
 		if err := scanner.Err(); err != nil {
@@ -1571,7 +1572,7 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 
 	if vm.MigratePath != "" {
 		args = append(args, "-incoming")
-		args = append(args, fmt.Sprintf("exec:cat %v", vm.MigratePath))
+		args = append(args, fmt.Sprintf("exec:cat %v", qmp.ShellQuote(vm.MigratePath)))
 	}
 
 	if !vm.Baremetal {
@@ -1793,7 +1794,7 @@ func (vm VMConfig) applyQemuOverrides(args []string) []string {
 
 func (c QemuOverrides) WriteConfig(w io.Writer) error {
 	for _, o := range c {
-		if _, err := fmt.Fprintf(w, "vm config qemu-override %v %v\n", o.Match, o.Repl); err != nil {
+		if _, err := fmt.Fprintf(w, "vm config qemu-override %v %v\n", quoteArg(o.Match), quoteArg(o.Repl)); err != nil {
 			return err
 		}
 	}
@@ -1865,7 +1866,8 @@ func qemuSuggest(vals map[string]bool, prefix string) []string {
 }
 
 func suggestCPU(ns *Namespace, val, prefix string) []string {
-	cpus, err := qemu.CPUs(ns.vmConfig.QemuPath, ns.vmConfig.Machine)
+	config := ns.activeVMConfig()
+	cpus, err := qemu.CPUs(config.QemuPath, config.Machine)
 	if err != nil {
 		log.Info("suggest failed: %v", err)
 		return nil
@@ -1875,7 +1877,7 @@ func suggestCPU(ns *Namespace, val, prefix string) []string {
 }
 
 func suggestMachine(ns *Namespace, val, prefix string) []string {
-	machines, err := qemu.Machines(ns.vmConfig.QemuPath)
+	machines, err := qemu.Machines(ns.activeVMConfig().QemuPath)
 	if err != nil {
 		log.Info("suggest failed: %v", err)
 		return nil

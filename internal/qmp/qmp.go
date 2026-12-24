@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -87,6 +88,9 @@ func (q *Conn) connect(s string) error {
 }
 
 func success(v map[string]interface{}) bool {
+	if v == nil {
+		return false
+	}
 	for k, e := range v {
 		if k != "return" {
 			return false
@@ -162,7 +166,11 @@ func (q *Conn) Status() (map[string]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.(map[string]interface{}), nil
+	r, ok := status.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-status response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) Start() error {
@@ -335,6 +343,16 @@ func (q *Conn) SaveDisk(path, device string) error {
 	return nil
 }
 
+// ShellQuote quotes path for the shell that runs an "exec:" URI. It returns a
+// path with no character that is special to the shell as it is.
+func ShellQuote(path string) string {
+	if path != "" && !strings.ContainsAny(path, " \t\n|&;<>()$`\\\"'*?[]{}#~!^") {
+		return path
+	}
+
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
 func (q *Conn) MigrateDisk(path string) error {
 	if !q.ready {
 		return ERR_READY
@@ -342,7 +360,7 @@ func (q *Conn) MigrateDisk(path string) error {
 	s := map[string]interface{}{
 		"execute": "migrate",
 		"arguments": map[string]interface{}{
-			"uri": fmt.Sprintf("exec:cat > %v", path),
+			"uri": fmt.Sprintf("exec:cat > %v", ShellQuote(path)),
 		},
 	}
 	err := q.write(s)
@@ -392,7 +410,11 @@ func (q *Conn) QueryBlock() ([]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.([]interface{}), nil
+	r, ok := status.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-block response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
@@ -412,7 +434,11 @@ func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.([]interface{}), nil
+	r, ok := status.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-block-jobs response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) HumanMonitorCommand(command string) (string, error) {
@@ -434,7 +460,11 @@ func (q *Conn) HumanMonitorCommand(command string) (string, error) {
 	if response == nil {
 		return "", errors.New("received nil response")
 	}
-	return response.(string), nil
+	r, ok := response.(string)
+	if !ok {
+		return "", fmt.Errorf("invalid human-monitor-command response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) DriveAdd(id, file string) (string, error) {

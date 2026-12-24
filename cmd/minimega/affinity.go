@@ -33,6 +33,22 @@ func (ns *Namespace) initAffinity() {
 	}
 }
 
+// affinityOn reports whether affinity is enabled.
+func (ns *Namespace) affinityOn() bool {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
+	return ns.affinityEnabled
+}
+
+// setAffinityFilter sets the CPUs that the next initAffinity uses.
+func (ns *Namespace) setAffinityFilter(cpus []string) {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
+	ns.affinityFilter = cpus
+}
+
 // enableAffinity applies affinity to all VMs in the namespace. If affinity was
 // already assigned to some VMs, they will be reassigned.
 func (ns *Namespace) enableAffinity() error {
@@ -44,7 +60,9 @@ func (ns *Namespace) enableAffinity() error {
 	})
 
 	if err == nil {
+		ns.affinityMu.Lock()
 		ns.affinityEnabled = true
+		ns.affinityMu.Unlock()
 	}
 
 	return err
@@ -80,12 +98,12 @@ func (ns *Namespace) addAffinity(vm VM) error {
 }
 
 func (ns *Namespace) disableAffinity() error {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
 	if !ns.affinityEnabled {
 		return errors.New("affinity is not enabled for this namespace")
 	}
-
-	ns.affinityMu.Lock()
-	defer ns.affinityMu.Unlock()
 
 	var errs []error
 
@@ -127,11 +145,15 @@ func setAffinity(cpu string, pid int) error {
 	return nil
 }
 
+// allCPUs has each CPU number that Linux can have. taskset ignores the numbers
+// that the host does not have.
+const allCPUs = "0-8191"
+
 // clearAffinity removes the affinity for a PID.
 func clearAffinity(pid int) error {
 	log.Debug("clear affinity for %v", pid)
 
-	out, err := processWrapper("taskset", "-p", "0xffffffffffffffff", strconv.Itoa(pid))
+	out, err := processWrapper("taskset", "-a", "-c", "-p", allCPUs, strconv.Itoa(pid))
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, out)
 	}

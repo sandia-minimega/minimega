@@ -249,7 +249,8 @@ func (b Bridges) GetExisting(name string) (*Bridge, error) {
 	return b.Get(name)
 }
 
-// HostTaps returns a list of taps that are marked as host taps.
+// HostTaps returns a list of taps that are marked as host taps, without the
+// taps that captures made.
 func (b Bridges) HostTaps() []Tap {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -258,7 +259,7 @@ func (b Bridges) HostTaps() []Tap {
 
 	for _, br := range b.bridges {
 		for _, tap := range br.taps {
-			if tap.Host && !tap.Defunct {
+			if tap.Host && !tap.capture && !tap.Defunct {
 				res = append(res, *tap)
 			}
 		}
@@ -303,7 +304,7 @@ func (b Bridges) Info() []BridgeInfo {
 		// Populate VLANs
 		vlans := map[int]bool{}
 		for _, tap := range br.taps {
-			if !tap.Defunct {
+			if !tap.capture && !tap.Defunct {
 				vlans[tap.VLAN] = true
 			}
 		}
@@ -320,6 +321,7 @@ func (b Bridges) Info() []BridgeInfo {
 			for i := range v {
 				ifaces = append(ifaces, i)
 			}
+			sort.Strings(ifaces)
 
 			info.Bonds[k] = ifaces
 		}
