@@ -467,3 +467,52 @@ func TestMainNoPasswdEntry(t *testing.T) {
 		t.Errorf("stderr = %q, want %q", got, want)
 	}
 }
+
+// Bug: -e ended with 0 when minimega ended during the command.
+func TestMainLostConnection(t *testing.T) {
+	for _, tc := range []struct {
+		cmd, reply string
+		status     int
+		stderr     string
+	}{
+		{"version", "", 1, "server disconnected"},
+		{"version", `{"Rendered":"part","More":true}`, 1, "server disconnected"},
+		{"quit", "", 0, ""},
+		{".record false nuke", "", 0, ""},
+		// this ends a different minimega
+		{"mesh send node2 quit", "", 1, "server disconnected"},
+		// scripts and health checks use the exit status 0 after an error of the command
+		{"version", `{"Resp":[{"Host":"h","Error":"boom"}]}`, 0, "Error (h): boom\n"},
+	} {
+		t.Run(tc.cmd+tc.reply, func(t *testing.T) {
+			base := sysTBase(t)
+			l, err := net.Listen("unix", filepath.Join(base, "minimega"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				if _, err := readLocalRequest(json.NewDecoder(c)); err != nil {
+					t.Error(err)
+				}
+				io.WriteString(c, tc.reply)
+			}()
+			t.Cleanup(func() { l.Close(); <-done })
+
+			p := sysTRun(t, "", "-base", base, "-e", tc.cmd)
+			if got := p.wait(t); got != tc.status {
+				t.Errorf("exit status %d, want %d", got, tc.status)
+			}
+			if got := p.stderr.String(); !strings.Contains(got, tc.stderr) || tc.stderr == "" && got != "" {
+				t.Errorf("stderr = %q, want %q", got, tc.stderr)
+			}
+		})
+	}
+}

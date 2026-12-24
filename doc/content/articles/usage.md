@@ -185,6 +185,9 @@ $
 Using `e` will connect to the local minimega instance's command port in the
 base directory, issue the command, and print any results/errors. This is
 especially useful for pipelining minimega commands with other unix utilities.
+If minimega ends before it answers, `e` prints an error and ends with exit
+status 1. After `quit`, `nuke`, or a command that returns an error, the exit
+status is 0.
 
 <a id="TOC_2.3."></a>
 

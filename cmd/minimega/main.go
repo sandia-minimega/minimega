@@ -126,6 +126,15 @@ func containerShimRequested() bool {
 	return flag.NArg() > 1 && flag.Arg(0) == CONTAINER_MAGIC
 }
 
+// endsMinimega returns true if line is a command that ends the local minimega,
+// which closes the connection of the client.
+func endsMinimega(line string) bool {
+	cmd, err := minicli.Compile(line)
+
+	return err == nil && cmd != nil && !hasCommand(cmd, "mesh send") &&
+		(hasCommand(cmd, "quit") || hasCommand(cmd, "nuke"))
+}
+
 func localClientRequested(attach, execute bool, pipe string) bool {
 	return attach || execute || pipe != ""
 }
@@ -249,6 +258,10 @@ func main() {
 			log.Info("got command: `%v`", cmd)
 
 			mm.RunAndPrint(cmd, false)
+
+			if err := mm.Error(); err != nil && !endsMinimega(cmd) {
+				log.Fatalln(err)
+			}
 		} else {
 			attached = mm
 			mm.Attach(*f_namespace)
