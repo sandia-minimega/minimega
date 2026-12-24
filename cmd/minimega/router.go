@@ -32,7 +32,7 @@ type Router struct {
 	IPs          [][]string     // positional ip address (index 0 is the first listed network in vm config net)
 	Loopbacks    map[int]string //loopback where it takes index number from interface command as key
 	logLevel     string
-	updateIPs    bool // only update IPs if we've made changes
+	updateIPs    bool // the guest must remove its old IPs first
 	dhcp         map[string]*dhcp
 	dns          map[string][]string
 	upstream     string
@@ -47,7 +47,7 @@ type Router struct {
 	fw           *fw
 
 	// ipsCommand is the ID of the cc command that applies the last commit, or
-	// 0 when that commit has no IPs
+	// 0 when that commit does not flush the IPs
 	ipsCommand int
 }
 
@@ -369,19 +369,20 @@ func (r *Router) writeConfig(out io.Writer) error {
 	// log level
 	fmt.Fprintf(w, "log level %v\n", r.logLevel)
 
-	// only writeout ip changes if it's changed from the last commit in
-	// order to avoid upsetting existing connections the device may have
+	// only flush the ips if they changed from the last commit in order to
+	// avoid upsetting existing connections the device may have
 	if r.updateIPs {
-		// ips
 		fmt.Fprintf(w, "ip flush\n") // no need to manage state - just start over
-		for i, j := range r.IPs {
-			for _, k := range j {
-				fmt.Fprintf(w, "ip add %v %v\n", i, k)
-			}
+	}
+	// always write the ips: a guest that reboots runs only the last commit, and
+	// a running guest keeps an ip that it has
+	for i, j := range r.IPs {
+		for _, k := range j {
+			fmt.Fprintf(w, "ip add %v %v\n", i, k)
 		}
-		for _, v := range r.Loopbacks {
-			fmt.Fprintf(w, "ip add lo %v\n", v)
-		}
+	}
+	for _, v := range r.Loopbacks {
+		fmt.Fprintf(w, "ip add lo %v\n", v)
 	}
 
 	// dnsmasq
@@ -533,7 +534,7 @@ func (r *Router) writeConfig(out io.Writer) error {
 	return w.Flush()
 }
 
-// ipsPending reports if the last commit had IPs and nothing shows that the
+// ipsPending reports if the last commit flushes the IPs and nothing shows that the
 // guest ran it. The user can delete its commands, which have the prefix.
 func (r *Router) ipsPending(cc *ron.Server, prefix string) bool {
 	if r.ipsCommand == 0 {
@@ -645,7 +646,7 @@ func (r *Router) Commit(ns *Namespace) error {
 
 	prefix := fmt.Sprintf("minirouter-%v", r.vm.GetName())
 
-	// this commit replaces the last one, so it must have the IPs too
+	// this commit replaces the last one, so it must flush the IPs too
 	if r.ipsPending(ns.ccServer, prefix) {
 		r.updateIPs = true
 	}

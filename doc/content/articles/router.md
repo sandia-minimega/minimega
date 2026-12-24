@@ -90,6 +90,10 @@ minirouter over the command and control layer in minimega. Multiple
 configuration commands can be issued and then later committed with a single
 `commit` command.
 
+Each commit has the whole configuration, so a router VM that reboots gets its
+last configuration again. If a commit does not change any address, the router
+keeps the ones that it has. Otherwise, it removes all of its addresses first.
+
 The log at the end of the output of `router foo` shows the errors of the router
 VM. For example, it shows the line that bird or dnsmasq refuses in its
 configuration file.

@@ -147,7 +147,8 @@ func TestMainDaemon(t *testing.T) {
 	polltest.UntilWithin(t, "the daemon runs the config, and minimega gets the log and the counters", mainWait, func() bool {
 		got += strings.Join(calls(), "\n") + "\n"
 		_, tag, _ := strings.Cut(got, "miniccc -tag minirouter_log ")
-		return strings.Contains(got, "ip addr add 11.0.0.1/32 dev lo\n") && strings.Contains(tag, "Cannot put dhcp on Loopback interface")
+		return strings.Contains(got, "ip addr replace 11.0.0.1/32 dev lo\n") && strings.Contains(tag, "Cannot put dhcp on Loopback interface") &&
+			strings.Contains(got, "miniccc -tag minirouter_eth0_rx_bytes 7\n")
 	})
 
 	mainProcess(t, args...).wait(t, 1, "minirouter appears to already be running, override with -force")

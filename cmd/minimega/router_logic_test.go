@@ -582,7 +582,8 @@ func TestRouterCommitErrors(t *testing.T) {
 }
 
 // Bug: a second commit lost the addresses when the guest did not run the first
-// one, also when the user deleted its cc commands.
+// one, also when the user deleted its cc commands. Bug: a guest that rebooted
+// after a commit with no change of the addresses had none.
 func TestRouterCommitKeepsIPs(t *testing.T) {
 	ns, vm := rtrTNamespace(t)
 
@@ -593,8 +594,10 @@ func TestRouterCommitKeepsIPs(t *testing.T) {
 	}
 
 	runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+	runCmdOK(t, ns, "router rtr interface 1 11.0.0.1/32 lo")
+	const adds = "\nip add 0 10.0.0.1/24\nip add lo 11.0.0.1/32\n"
 	for i := range 3 {
-		if got := commit(); !strings.Contains(got, "\nip flush\nip add 0 10.0.0.1/24\n") {
+		if got := commit(); !strings.Contains(got, "\nip flush"+adds) {
 			t.Fatalf("commit %d has no addresses:\n%s", i, got)
 		}
 	}
@@ -622,28 +625,32 @@ func TestRouterCommitKeepsIPs(t *testing.T) {
 	}
 
 	ns.ccServer.ClearCommands()
-	if got := commit(); !strings.Contains(got, "\nip add 0 10.0.0.1/24\n") {
+	if got := commit(); !strings.Contains(got, adds) {
 		t.Errorf("the commit after the delete of the commands has no addresses:\n%s", got)
 	}
 
 	r := ns.FindRouter(vm)
 	for _, tc := range []struct {
 		name, prefix, ran string
-		ips               bool
+		flush             bool
 	}{
 		{"a different VM ran the last commit", "minirouter-rtr", "other-uuid", true},
 		{"a different command has the ID", "other", "rtr-uuid", true},
 		{"the guest ran the last commit", "minirouter-rtr", "rtr-uuid", false},
 	} {
 		r.ipsCommand = ns.ccServer.NewCommand(&ron.Command{Prefix: tc.prefix, CheckedIn: []string{tc.ran}})
-		if got := commit(); strings.Contains(got, "\nip ") != tc.ips {
-			t.Errorf("%v: want addresses %v, got:\n%s", tc.name, tc.ips, got)
+		got := commit()
+		if !strings.Contains(got, adds) {
+			t.Errorf("%v: the commit has no addresses:\n%s", tc.name, got)
+		}
+		if strings.Contains(got, "\nip flush\n") != tc.flush {
+			t.Errorf("%v: want a flush %v, got:\n%s", tc.name, tc.flush, got)
 		}
 	}
 
-	// the last commit had no addresses, so none are pending
-	if got := commit(); strings.Contains(got, "\nip ") {
-		t.Errorf("the commit after one with no addresses has addresses:\n%s", got)
+	// the last commit had no flush, so none is pending
+	if got := commit(); strings.Contains(got, "\nip flush\n") || !strings.Contains(got, adds) {
+		t.Errorf("the commit after one with no flush has a flush or no addresses:\n%s", got)
 	}
 }
 

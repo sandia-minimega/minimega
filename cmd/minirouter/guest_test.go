@@ -108,6 +108,15 @@ func command(t rapid.TB, line string) {
 	}
 }
 
+// commands runs each line of a config.
+func commands(t rapid.TB, lines string) {
+	t.Helper()
+
+	for _, l := range strings.Split(strings.TrimSpace(lines), "\n") {
+		command(t, l)
+	}
+}
+
 // fakeProgram logs its arguments. It prints FAKE_OUTPUT and fails when they
 // match the shell pattern FAKE_FAIL. A daemon then waits for its end.
 const fakeProgram = `#!/bin/sh

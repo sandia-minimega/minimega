@@ -174,11 +174,14 @@ func ipAdd(idx int, ip string) error {
 		return exec.Command("dhclient", iface).Run()
 	}
 
-	out, err = exec.Command("ip", "addr", "add", ip, "dev", iface).CombinedOutput()
+	// each commit has all addresses: replace keeps one that the interface has
+	out, err = exec.Command("ip", "addr", "replace", ip, "dev", iface).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, string(out))
 	}
 
-	IPs[idx] = append(IPs[idx], ip)
+	if !slices.Contains(IPs[idx], ip) {
+		IPs[idx] = append(IPs[idx], ip)
+	}
 	return nil
 }
