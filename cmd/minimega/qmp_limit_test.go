@@ -6,10 +6,14 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/qmp"
@@ -126,6 +130,44 @@ func TestVMStateAfterLateAnswer(t *testing.T) {
 			polltest.Until(t, tc.cmd+" to succeed", func() bool { return runCmd(t, ns, tc.cmd)[0].Error == "" })
 			if n := len(rec.executed(tc.hold)); vm.GetState() != tc.now || n != 2 {
 				t.Errorf("state %v after %v commands, want %v after 2", vm.GetState(), n, tc.now)
+			}
+		})
+	}
+}
+
+// Bug: after a drive_add with a late answer, each later hotplug used the same ID, which QEMU refuses.
+func TestHotplugWithNoAnswer(t *testing.T) {
+	for _, hold := range []string{"drive_add", "device_add"} {
+		t.Run(hold, func(t *testing.T) {
+			ns := nsTNew(t, "hotplug")
+			handler, answer := qmpTHold(t, hold)
+			vm, rec := nsTKVM(t, ns, 1, "vm0", VM_RUNNING, handler)
+			disk := filepath.Join(t.TempDir(), "disk")
+			if err := os.WriteFile(disk, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			qmpTLimits(t, 50*time.Millisecond)
+
+			if got, want := qmpTErr(t, ns, "vm hotplug add vm0 "+disk), hold+": QEMU did not answer human-monitor-command within 50ms"; got != want {
+				t.Errorf("vm hotplug add: error %q, want %q", got, want)
+			}
+			// a disk that QEMU did not get has no entry
+			if got := qmpTErr(t, ns, "vm hotplug add vm0 "+disk); !strings.Contains(got, "QEMU is busy") {
+				t.Errorf("second vm hotplug add: error %q, want busy", got)
+			}
+			if diff := cmp.Diff(map[int]vmHotplug{0: {disk, "1.1"}}, vm.HotplugInfo(), cmp.AllowUnexported(vmHotplug{})); diff != "" {
+				t.Errorf("hotplug disks (-want +got):\n%s", diff)
+			}
+
+			answer()
+			qmp.ReplyLimit = time.Minute
+			polltest.Until(t, "vm hotplug add to succeed", func() bool { return runCmd(t, ns, "vm hotplug add vm0 "+disk)[0].Error == "" })
+			if got := strings.Join(hmpLines(rec), "\n"); !strings.Contains(got, "drive_add 0 id=hotplug1,") {
+				t.Errorf("HMP commands %q, want a second disk hotplug1", got)
+			}
+			runCmdOK(t, ns, "vm hotplug remove vm0 all")
+			if got := strings.Join(hmpLines(rec), "\n"); !strings.Contains(got, "drive_del hotplug0") {
+				t.Errorf("HMP commands %q, want the removal of hotplug0", got)
 			}
 		})
 	}

@@ -1371,8 +1371,16 @@ func (vm *KvmVM) Hotplug(f, version, serial string) error {
 	hid := fmt.Sprintf("hotplug%v", id)
 	log.Debugln("hotplug generated id:", hid)
 
+	// after a timeout QEMU can still add the disk, so keep the entry for a remove
+	keep := func(err error) {
+		if errors.Is(err, qmp.ErrTimeout) {
+			vm.hotplug[id] = vmHotplug{f, version}
+		}
+	}
+
 	r, err := vm.q.DriveAdd(hid, f)
 	if err = hmpResult(r, err); err != nil {
+		keep(err)
 		return fmt.Errorf("drive_add: %v", err)
 	}
 	log.Debugln("hotplug drive_add response:", r)
@@ -1382,6 +1390,7 @@ func (vm *KvmVM) Hotplug(f, version, serial string) error {
 		if derr := hmpResult(vm.q.DriveDel(hid)); derr != nil {
 			log.Error("unable to remove drive %v: %v", hid, derr)
 		}
+		keep(err)
 		return fmt.Errorf("device_add: %v", err)
 	}
 
