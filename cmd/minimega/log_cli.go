@@ -109,7 +109,8 @@ over UDP to a syslog server foo on port 514:
 	{ // clear log
 		HelpShort: "reset state for logging",
 		HelpLong: `
-Resets state for logging. See "help log ..." for more information.`,
+Resets state for logging. The level and the logging to stderr go back to the
+values of the -level and -v flags. See "help log ..." for more information.`,
 		Patterns: []string{
 			"clear log",
 			"clear log <file,>",
@@ -175,13 +176,18 @@ func cliLogStderr(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		_, err := log.GetLevel("stderr")
 		resp.Response = strconv.FormatBool(err == nil)
 	} else if c.BoolArgs["true"] {
-		// Enable stderr logging if not already enabled
-		if _, err := log.GetLevel("stderr"); err != nil {
-			log.AddLogger("stderr", os.Stderr, logLevel, true)
-		}
+		startStderrLogger()
 	}
 
 	return nil
+}
+
+// startStderrLogger enables logging to stderr if it is not already enabled. The
+// caller holds logStateLock.
+func startStderrLogger() {
+	if _, err := log.GetLevel("stderr"); err != nil {
+		log.AddLogger("stderr", os.Stderr, logLevel, true)
+	}
 }
 
 func cliLogFile(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -392,8 +398,12 @@ func cliLogClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	// Reset stderr if explicitly cleared or we're clearing everything
 	if c.BoolArgs["stderr"] || len(c.BoolArgs) == 0 {
-		// Delete logger to stdout
-		log.DelLogger("stderr")
+		// Reset to the command line flag -v
+		if log.VerboseFlag {
+			startStderrLogger()
+		} else {
+			log.DelLogger("stderr")
+		}
 	}
 
 	// Reset log ring if explicitly cleared or we're clearing everything
