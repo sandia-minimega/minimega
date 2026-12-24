@@ -380,11 +380,11 @@ func stopFileLogger() error {
 		return nil
 	}
 
+	// the file is gone also after an error, and a second close always fails
 	err := logFile.Close()
+	logFile = nil
 	if err != nil {
 		log.Error("error closing log file: %v", err)
-	} else {
-		logFile = nil
 	}
 
 	return err

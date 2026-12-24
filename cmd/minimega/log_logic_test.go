@@ -5,6 +5,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -76,5 +77,28 @@ func TestLogCommands(t *testing.T) {
 		if tc.want != r.Response || (r.Error == "") != (tc.err == "") || !strings.Contains(r.Error, tc.err) {
 			t.Errorf("%q: response %q, error %q; want %q, %q", tc.cmd, r.Response, r.Error, tc.want, tc.err)
 		}
+	}
+}
+
+// Bug: after an error of Close, each later "log file" and "clear log" failed.
+func TestLogFileCloseError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x")
+	for _, cmd := range []string{"log file " + path, "clear log file"} {
+		t.Run(strings.ReplaceAll(cmd, path, "F"), func(t *testing.T) {
+			ns := sysTLogs(t)
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			logFile = f
+
+			if got, want := runCmdErr(t, ns, cmd), "file already closed"; !strings.Contains(got, want) {
+				t.Errorf("error %q, want %q", got, want)
+			}
+			runCmdOK(t, ns, cmd)
+		})
 	}
 }
