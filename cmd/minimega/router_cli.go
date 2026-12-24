@@ -251,13 +251,19 @@ func checkSingleLine(args map[string]string) error {
 	return nil
 }
 
-// checkNoBackslash returns an error for an argument with a backslash. The guest
-// reads \n in its config as a newline.
-func checkNoBackslash(args map[string]string) error {
+// checkUnquoted returns an error for an argument that writeConfig would have to
+// quote. The guest splits it at a space, cuts it at a #, or skips its line.
+func checkUnquoted(args map[string]string) error {
 	for k, v := range args {
-		// writeConfig quotes an OSPF option, and does not write the VM name
-		if k != "vm" && k != "option" && k != "value" && strings.Contains(v, `\`) {
+		switch {
+		case k == "vm" || k == "option" || k == "value":
+			// writeConfig quotes an OSPF option, and does not write the VM name
+		case v == "":
+			return fmt.Errorf("%v must not be empty", k)
+		case strings.Contains(v, `\`):
 			return fmt.Errorf("%v must not have a backslash: %q", k, v)
+		case quoteArg(v) != v:
+			return fmt.Errorf("%v must not have a space, a quote, or a #: %q", k, v)
 		}
 	}
 
@@ -296,7 +302,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	if err := checkSingleLine(c.StringArgs); err != nil {
 		return err
 	}
-	if err := checkNoBackslash(c.StringArgs); err != nil {
+	if err := checkUnquoted(c.StringArgs); err != nil {
 		return err
 	}
 

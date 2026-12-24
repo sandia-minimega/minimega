@@ -693,3 +693,42 @@ func TestRouterCommitAfterClear(t *testing.T) {
 		t.Errorf("the commit does not only remove the addresses:\n%s", got)
 	}
 }
+
+// Bug: the guest split a value at a space, cut it at a #, and skipped a line with
+// a quote or an empty value.
+func TestRouterArgsUnquoted(t *testing.T) {
+	ns, _ := rtrTNamespace(t)
+	for _, l := range strings.Split(rtrTAll, "\n") {
+		for k, v := range minicli.MustCompile("router rtr " + l).StringArgs {
+			if k == "vm" || k == "option" || k == "value" {
+				continue
+			}
+
+			for _, bad := range []string{"", v + " x", v + "#x"} {
+				c := minicli.MustCompile("router rtr " + l)
+				c.StringArgs[k] = bad
+
+				want := fmt.Sprintf("%v must not have a space, a quote, or a #: %q", k, bad)
+				if bad == "" {
+					want = k + " must not be empty"
+				}
+				if got := fmt.Sprint(cliRouter(ns, c, &minicli.Response{})); got != want {
+					t.Errorf("%v: %q in %v: got %q, want %q", l, bad, k, got, want)
+				}
+			}
+		}
+	}
+
+	// the check accepts a value only when the guest reads it as it is
+	t.Run("guest", func(t *testing.T) {
+		guest := rtrTGuest(t)
+		rapid.Check(t, func(t *rapid.T) {
+			v := rapid.OneOf(rapid.String(), rapid.StringOf(rapid.SampledFrom([]rune("a.#'\"\\ \t\u00a0")))).Draw(t, "value")
+			reply := guest("dnsmasq dns " + v + " h")
+			reads := reply.Err == "" && reply.Args["ip"] == v && reply.Args["host"] == "h"
+			if err := checkUnquoted(map[string]string{"ip": v}); (err == nil) != reads {
+				t.Fatalf("%q: check %v, but the guest gives %+v", v, err, reply)
+			}
+		})
+	})
+}
