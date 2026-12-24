@@ -459,7 +459,10 @@ func (r *Router) writeConfig(out io.Writer) error {
 		}
 	}
 
-	fmt.Fprintf(w, "bird routerid %v\n", r.setRouterID())
+	// bird6 refuses the ID 0.0.0.0. With no ID, the guest uses its own.
+	if id := r.setRouterID(); id != "0.0.0.0" {
+		fmt.Fprintf(w, "bird routerid %v\n", id)
+	}
 	fmt.Fprintf(w, "bird commit\n")
 
 	// ***** firewall stuff ***** //

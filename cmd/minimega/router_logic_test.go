@@ -732,3 +732,29 @@ func TestRouterArgsUnquoted(t *testing.T) {
 		})
 	})
 }
+
+// Bug: a router with no IPv4 address sent the ID 0.0.0.0, which bird6 refuses.
+func TestRouterNoIPv4ID(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	runCmdOK(t, ns, "router rtr interface 0 2001:db8::1/64")
+	runCmdOK(t, ns, "router rtr interface 1 dhcp")
+
+	for _, tc := range []struct{ args, want string }{
+		{"rid 0.0.0.0", ""}, // the default
+		{"rid 0.0.0.1", "bird routerid 0.0.0.1"},
+		{"rid 0.0.0.0", ""},
+		{"interface 1 10.0.0.1/24", "bird routerid 10.0.0.1"},
+	} {
+		runCmdOK(t, ns, "router rtr "+tc.args)
+
+		got := ""
+		for _, l := range rtrTLines(t, ns.FindRouter(vm)) {
+			if strings.HasPrefix(l, "bird routerid") {
+				got = l
+			}
+		}
+		if got != tc.want {
+			t.Errorf("after %q: got the line %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}

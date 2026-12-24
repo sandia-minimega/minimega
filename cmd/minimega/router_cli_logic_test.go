@@ -29,8 +29,8 @@ func TestClearRouterRemovesAll(t *testing.T) {
 		"fw default accept",
 	}
 	got := slices.DeleteFunc(rtrTLines(t, r), func(l string) bool {
-		// a router always has these two
-		return strings.HasPrefix(l, "log level ") || strings.HasPrefix(l, "bird routerid ")
+		// a router always has a log level
+		return strings.HasPrefix(l, "log level ")
 	})
 	if d := cmp.Diff(want, got); d != "" {
 		t.Errorf("config (-want +got):\n%s", d)
