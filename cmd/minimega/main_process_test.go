@@ -1,0 +1,449 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/creack/pty"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
+)
+
+// sysTMainEnv makes TestMainHelper run main in place of the tests.
+const sysTMainEnv = "MM_TEST_MAIN"
+
+// sysTSignalEnv makes TestMainHelper send itself a SIGTERM when its command
+// socket exists.
+const sysTSignalEnv = "MM_TEST_MAIN_SIGNAL"
+
+// sysTWait bounds the start and the end of a process that runs main.
+const sysTWait = 30 * time.Second
+
+// TestMainHelper is the process that sysTProcess returns: minimega with the
+// arguments after "--". In a normal run it does nothing.
+func TestMainHelper(t *testing.T) {
+	if os.Getenv(sysTMainEnv) != "1" {
+		return
+	}
+
+	if os.Getenv(sysTSignalEnv) == "1" {
+		commandSocketListen = func(network, address string) (net.Listener, error) {
+			l, err := net.Listen(network, address)
+
+			// a signal to the thread that sends it arrives before the call returns
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			syscall.Tgkill(os.Getpid(), syscall.Gettid(), syscall.SIGTERM)
+
+			return l, err
+		}
+	}
+
+	// main adds its own loggers
+	log.DelLogger("stderr")
+	os.Args = append([]string{"minimega"}, os.Args[slices.Index(os.Args, "--")+1:]...)
+	main()
+	os.Exit(0)
+}
+
+// sysTProc is a process that runs main.
+type sysTProc struct {
+	cmd            *exec.Cmd
+	stdout, stderr syncBuffer
+	exited         chan struct{}
+}
+
+// sysTProcess returns a process, not started, that runs main with args. It has
+// no MM_ variables and finds no programs, so it cannot change the host.
+func sysTProcess(t *testing.T, args ...string) *sysTProc {
+	t.Helper()
+
+	// main looks up its user
+	if _, err := user.Current(); err != nil {
+		testenv.Skipf(t, "no user entry: %v", err)
+	}
+
+	p := &sysTProc{exited: make(chan struct{})}
+	p.cmd = exec.Command(os.Args[0], append([]string{"-test.run=^TestMainHelper$", "--"}, args...)...)
+	p.cmd.Env = slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "MM_") })
+	p.cmd.Env = append(p.cmd.Env, sysTMainEnv+"=1", "TERM=dumb", "PATH="+t.TempDir())
+	if dir := flag.Lookup("test.gocoverdir").Value.String(); dir != "" {
+		p.cmd.Env = append(p.cmd.Env, "GOCOVERDIR="+dir)
+	}
+	p.cmd.Stdout, p.cmd.Stderr = &p.stdout, &p.stderr
+
+	return p
+}
+
+// start starts p with start and kills it when the test ends.
+func (p *sysTProc) start(t *testing.T, start func() error) *sysTProc {
+	t.Helper()
+
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(p.exited)
+		p.cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		p.cmd.Process.Kill()
+		<-p.exited
+	})
+
+	return p
+}
+
+// sysTRun runs main with args and stdin to its end and returns the process.
+func sysTRun(t *testing.T, stdin string, args ...string) *sysTProc {
+	t.Helper()
+
+	p := sysTProcess(t, args...)
+	p.cmd.Stdin = strings.NewReader(stdin)
+	p.start(t, p.cmd.Start).wait(t)
+
+	return p
+}
+
+// wait waits for the end of p and returns its exit status.
+func (p *sysTProc) wait(t *testing.T) int {
+	t.Helper()
+
+	polltest.UntilWithin(t, "minimega ends", sysTWait, func() bool {
+		select {
+		case <-p.exited:
+			return true
+		default:
+			return false
+		}
+	})
+
+	return p.cmd.ProcessState.ExitCode()
+}
+
+// up waits until the command socket of the daemon p in base exists.
+func (p *sysTProc) up(t *testing.T, base string) {
+	t.Helper()
+
+	polltest.UntilWithin(t, "the command socket exists", sysTWait, func() bool {
+		select {
+		case <-p.exited:
+			t.Fatalf("minimega ended with %v:\n%s", p.cmd.ProcessState, p.stderr.String())
+		default:
+		}
+		_, err := os.Stat(filepath.Join(base, "minimega"))
+		return err == nil
+	})
+}
+
+// sysTDaemon returns the arguments of a daemon with no peers. It listens on a
+// port that the kernel picks, and its cgroups are plain folders.
+func sysTDaemon(t *testing.T, base string, args ...string) []string {
+	t.Helper()
+
+	return append([]string{
+		"-base", base, "-port", "0", "-broadcast", "127.0.0.1", "-cgroup", t.TempDir(), "-level", "warn",
+	}, args...)
+}
+
+func TestMainOneShot(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		env    []string
+		status int
+		stdout string // the start of stdout
+		stderr string // a part of stderr
+	}{
+		{args: []string{"-version"}, stdout: versionString() + "\n"},
+		{args: []string{"-suggest", "vm conf"}, stdout: "config\n"},
+		{args: []string{"-completion", "bash"}, stdout: "# bash completion for minimega"},
+		{args: []string{"-completion", "nosuch"}, status: 1, stderr: `unsupported shell "nosuch"`},
+		{args: []string{"-version"}, env: []string{"MM_PORT=x"}, status: 2, stderr: "MM_PORT"},
+		{args: []string{"-h"}, stdout: "usage: minimega", stderr: "-vlanrange"},
+		{args: []string{"-e", "-base", "/nosuch", "version"}, status: 1, stderr: "/nosuch/minimega: connect: no such file or directory"},
+		{args: []string{"-pipe", "p", "-base", "/nosuch"}, status: 1, stderr: "/nosuch/minimega: connect: no such file or directory"},
+	} {
+		t.Run(strings.Join(append(tc.env, tc.args...), " "), func(t *testing.T) {
+			p := sysTProcess(t, tc.args...)
+			p.cmd.Env = append(p.cmd.Env, tc.env...)
+			if got := p.start(t, p.cmd.Start).wait(t); got != tc.status {
+				t.Errorf("exit status %d, want %d", got, tc.status)
+			}
+			if got := p.stdout.String(); !strings.HasPrefix(got, tc.stdout) || tc.stdout == "" && got != "" {
+				t.Errorf("stdout = %.200q, want %q first", got, tc.stdout)
+			}
+			if got := p.stderr.String(); !strings.Contains(got, tc.stderr) || tc.stderr == "" && got != "" {
+				t.Errorf("stderr = %.200q, want %q", got, tc.stderr)
+			}
+		})
+	}
+}
+
+// The -cli output is the source of the API reference.
+func TestMainCLI(t *testing.T) {
+	p := sysTRun(t, "", "-cli", "-abssnapshot")
+	var handlers []struct {
+		Patterns []string `json:"patterns"`
+	}
+	if err := json.Unmarshal([]byte(p.stdout.String()), &handlers); err != nil {
+		t.Fatal(err)
+	}
+	var patterns []string
+	for _, h := range handlers {
+		patterns = append(patterns, h.Patterns...)
+	}
+	for _, want := range []string{"nuke", "shell <command>..."} {
+		if !slices.Contains(patterns, want) {
+			t.Errorf("-cli has no pattern %q", want)
+		}
+	}
+}
+
+// One daemon with the clients that connect to it, and its end by a signal.
+func TestMainDaemon(t *testing.T) {
+	base := sysTBase(t)
+	d := sysTProcess(t, sysTDaemon(t, base, "-nostdin", "-headnode", "gone")...)
+	d.start(t, d.cmd.Start).up(t, base)
+
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := os.ReadFile(filepath.Join(base, "minimega.pid")); err != nil || string(got) != strconv.Itoa(d.cmd.Process.Pid) {
+		t.Errorf("pid file = %q, %v, want %d", got, err, d.cmd.Process.Pid)
+	}
+	// -base also moves the files folder
+	if _, err := os.Stat(filepath.Join(base, "files")); err != nil {
+		t.Error(err)
+	}
+
+	p := sysTRun(t, "", "-base", base, "-e", "echo", "a  b")
+	if got, want := p.stdout.String(), host+": a  b\n"; got != want {
+		t.Errorf("-e printed %q, want %q", got, want)
+	}
+	p = sysTRun(t, "", "-base", base, "-e", "echo one   argument")
+	if got, want := p.stdout.String(), host+": one argument\n"; got != want {
+		t.Errorf("-e printed %q, want %q", got, want)
+	}
+	sysTRun(t, "", "-base", base, "-namespace", "lab", "-e", "vm", "config", "memory", "77")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-namespace", "lab"}, "77"},
+		{nil, "2048"},
+	} {
+		p = sysTRun(t, "", append(append([]string{"-base", base}, tc.args...), "-e", "vm", "config", "memory")...)
+		if got, want := p.stdout.String(), host+": "+tc.want+"\n"; got != want {
+			t.Errorf("%q -e printed %q (%q), want %q", tc.args, got, p.stderr.String(), want)
+		}
+	}
+	p = sysTRun(t, "echo attached\ndisconnect\n", "-base", base, "-attach")
+	if got, want := p.stdout.String(), host+": attached\n"; !strings.Contains(got, want) {
+		t.Errorf("-attach printed %q, want %q", got, want)
+	}
+
+	// a second daemon in the same base folder
+	p = sysTRun(t, "", sysTDaemon(t, base, "-nostdin")...)
+	if want := "minimega appears to already be running"; p.wait(t) != 1 || !strings.Contains(p.stderr.String(), want) {
+		t.Errorf("second daemon: exit status %d, stderr %q, want 1 and %q", p.wait(t), p.stderr.String(), want)
+	}
+
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.wait(t); got != 0 {
+		t.Errorf("exit status %d after SIGTERM, want 0", got)
+	}
+	for _, want := range []string{"log destination node not found: gone", "caught Ctrl-C, shutting down"} {
+		if !strings.Contains(d.stderr.String(), want) {
+			t.Errorf("stderr has no %q:\n%s", want, d.stderr.String())
+		}
+	}
+	for _, name := range []string{"minimega", "minimega.pid", "taps", "bridges"} {
+		if _, err := os.Stat(filepath.Join(base, name)); !os.IsNotExist(err) {
+			t.Errorf("%v after the end: %v", name, err)
+		}
+	}
+}
+
+// The end of stdin ends the daemon, as "quit" does.
+func TestMainStdin(t *testing.T) {
+	base := sysTBase(t)
+	host, _ := os.Hostname()
+	// a daemon must not log to itself
+	p := sysTRun(t, "echo from stdin\n", sysTDaemon(t, base, "-headnode", host)...)
+	if got, want := p.stdout.String(), host+": from stdin\n"; p.wait(t) != 0 || !strings.Contains(got, want) {
+		t.Errorf("exit status %d, stdout %q, want 0 and %q", p.wait(t), got, want)
+	}
+	if want := ": quitting"; !strings.Contains(p.stderr.String(), want) {
+		t.Errorf("stderr %q, want %q", p.stderr.String(), want)
+	}
+}
+
+// A socket of a daemon that crashed: -force and -recover start in its place.
+func TestMainStaleSocket(t *testing.T) {
+	for _, flag := range []string{"-force", "-recover"} {
+		t.Run(flag, func(t *testing.T) {
+			base := sysTBase(t)
+			cliTWrite(t, base, "minimega", "")
+			p := sysTRun(t, "echo started\n", sysTDaemon(t, base, flag)...)
+			if got := p.stdout.String(); p.wait(t) != 0 || !strings.Contains(got, ": started\n") {
+				t.Errorf("exit status %d, stdout %q, stderr %q", p.wait(t), got, p.stderr.String())
+			}
+			if got, want := strings.Contains(p.stderr.String(), "proceed with caution"), flag == "-force"; got != want {
+				t.Errorf("warning: %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestMainStartErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, base string)
+		args  []string
+		want  string
+	}{
+		{"base is a file", func(t *testing.T, base string) {
+			os.Remove(base)
+			cliTWrite(t, filepath.Dir(base), filepath.Base(base), "")
+		}, nil, "mkdir base path: "},
+		{"pid file is a folder", sysTMkdir("minimega.pid"), nil, "minimega.pid failed: "},
+		{"socket is a folder", sysTMkdir("minimega/x"), []string{"-force"}, "minimega: directory not empty"},
+		{"socket is a folder, recover", sysTMkdir("minimega/x"), []string{"-recover"}, "minimega: directory not empty"},
+		{"mesh", nil, []string{"-msa", "0"}, "unable to start meshage: invalid MSA timeout 0"},
+		{"recovery", func(t *testing.T, base string) { os.Symlink("vlans", filepath.Join(base, "vlans")) }, []string{"-recover"}, "recovery failed: "},
+		{"vlan range", nil, []string{"-vlanrange", "5"}, "invalid VLAN range provided"},
+		{"vlan range, no number", nil, []string{"-vlanrange", "5-x"}, "expected integer values for VLAN range"},
+		{"long socket path", nil, []string{"-base", "LONG"}, "commandSocketStart: listen unix "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := sysTBase(t)
+			if tc.setup != nil {
+				tc.setup(t, base)
+			}
+			for i, a := range tc.args {
+				if a == "LONG" {
+					tc.args[i] = filepath.Join(base, strings.Repeat("x", 110))
+				}
+			}
+			p := sysTRun(t, "", sysTDaemon(t, base, append([]string{"-nostdin"}, tc.args...)...)...)
+			if p.wait(t) != 1 || !strings.Contains(p.stderr.String(), tc.want) {
+				t.Errorf("exit status %d, stderr %q, want 1 and %q", p.wait(t), p.stderr.String(), tc.want)
+			}
+		})
+	}
+}
+
+func sysTMkdir(name string) func(t *testing.T, base string) {
+	return func(t *testing.T, base string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(base, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Bug: on a terminal, the goroutine for the status messages took the first SIGTERM.
+func TestMainSignalOnTerminal(t *testing.T) {
+	base := sysTBase(t)
+	d := sysTProcess(t, sysTDaemon(t, base)...)
+	d.cmd.Env = append(d.cmd.Env, "TERM=xterm")
+	d.cmd.Stdout, d.cmd.Stderr = nil, nil
+
+	var term *os.File
+	d.start(t, func() (err error) {
+		term, err = pty.Start(d.cmd)
+		if err != nil {
+			testenv.Skipf(t, "no pty: %v", err)
+		}
+		return err
+	})
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		io.Copy(&d.stdout, term)
+	}()
+	t.Cleanup(func() {
+		// the read of a terminal ends only with its process
+		d.cmd.Process.Kill()
+		<-d.exited
+		term.Close()
+		<-copied
+	})
+
+	polltest.UntilWithin(t, "the terminal shows the prompt", sysTWait, func() bool { return strings.Contains(d.stdout.String(), "minimega[minimega]$ ") })
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.wait(t); got != 0 {
+		t.Errorf("exit status %d, want 0", got)
+	}
+	polltest.Until(t, "the terminal shows the warning", func() bool { return strings.Contains(d.stdout.String(), "caught Ctrl-C, shutting down") })
+}
+
+// Bug: a signal just after the command socket existed ended minimega with no teardown.
+func TestMainSignalAtSocket(t *testing.T) {
+	base := sysTBase(t)
+	d := sysTProcess(t, sysTDaemon(t, base, "-nostdin")...)
+	d.cmd.Env = append(d.cmd.Env, sysTSignalEnv+"=1")
+	if got, want := d.start(t, d.cmd.Start).wait(t), "caught Ctrl-C, shutting down"; got != 0 || !strings.Contains(d.stderr.String(), want) {
+		t.Errorf("%v, want exit status 0 and %q; stderr:\n%s", d.cmd.ProcessState, want, d.stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(base, "minimega")); !os.IsNotExist(err) {
+		t.Errorf("socket after the end: %v", err)
+	}
+}
+
+// With all programs, the daemon also removes the mirrors of a crashed daemon.
+func TestMainStaleMirrors(t *testing.T) {
+	base := sysTBase(t)
+	d := sysTProcess(t, sysTDaemon(t, base, "-nostdin")...)
+	dir := t.TempDir()
+	for name := range externalDependencies {
+		cliTWrite(t, dir, name, "#!/bin/sh\necho kvm version 99.0 99.0\n")
+		if err := os.Chmod(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.cmd.Env = append(d.cmd.Env, "PATH="+dir)
+	d.start(t, d.cmd.Start).up(t, base)
+	d.cmd.Process.Signal(syscall.SIGTERM)
+	if got := d.wait(t); got != 0 {
+		t.Errorf("exit status %d, want 0", got)
+	}
+	if want := "unable to remove stale capture mirrors: "; !strings.Contains(d.stderr.String(), want) {
+		t.Errorf("stderr has no %q:\n%s", want, d.stderr.String())
+	}
+}
+
+func TestMainPanic(t *testing.T) {
+	base := sysTBase(t)
+	d := sysTProcess(t, sysTDaemon(t, base, "-panic", "-nostdin")...)
+	d.start(t, d.cmd.Start).up(t, base)
+	d.cmd.Process.Signal(syscall.SIGTERM)
+	if got, want := d.wait(t), "panic: teardown"; got != 2 || !strings.Contains(d.stderr.String(), want) {
+		t.Errorf("exit status %d, want 2 and %q; stderr:\n%s", got, want, d.stderr.String())
+	}
+}

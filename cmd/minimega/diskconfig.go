@@ -87,6 +87,11 @@ func ParseDiskConfig(spec string, snapshot bool) (*DiskConfig, error) {
 		return nil, err
 	}
 
+	// an empty path would give the files folder
+	if p == "" {
+		return nil, errors.New("malformed diskspec")
+	}
+
 	log.Debug(`got path="%v", interface="%v", cache="%v"`, p, i, c)
 
 	p = checkPath(p)
@@ -96,6 +101,16 @@ func ParseDiskConfig(spec string, snapshot bool) (*DiskConfig, error) {
 		Cache:     c,
 		Interface: i,
 	}, nil
+}
+
+// file returns the file that QEMU opens for the disk of a VM with the snapshot
+// setting.
+func (c DiskConfig) file(snapshot bool) string {
+	if snapshot && c.SnapshotPath != "" {
+		return c.SnapshotPath
+	}
+
+	return c.Path
 }
 
 // String representation of DiskConfig, should be able to parse back into a
@@ -128,7 +143,7 @@ func (c DiskConfigs) String() string {
 
 func (c DiskConfigs) WriteConfig(w io.Writer) error {
 	if len(c) > 0 {
-		_, err := fmt.Fprintf(w, "vm config disks %v\n", c)
+		_, err := fmt.Fprintf(w, "vm config disks %v\n", quoteArgs(c))
 		return err
 	}
 

@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
@@ -123,7 +122,7 @@ Pipes in other namespaces can be referenced with the syntax <namespace>//<pipe>.
 	},
 }
 
-func plumberStart(node *meshage.Node) {
+func plumberStart(node meshNode) {
 	plumber = miniplumber.New(node)
 }
 
@@ -141,6 +140,9 @@ func cliPlumbLocal(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		// in this namespace.
 		if fqnsPipe(ns, e) != e {
 			f := fieldsQuoteEscape("\"", e)
+			if len(f) == 0 {
+				continue // Plumb rejects it
+			}
 			_, err := exec.LookPath(f[0])
 			if err != nil {
 				args[i] = fqnsPipe(ns, e)
@@ -235,19 +237,10 @@ func cliPipeClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 	pipe = fqnsPipe(ns, pipe)
 
 	if c.BoolArgs["mode"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Mode(pipe, miniplumber.MODE_ALL)
 	} else if c.BoolArgs["log"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Log(pipe, false)
 	} else if c.BoolArgs["via"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Via(pipe, []string{})
 	} else {
 		if ok {
@@ -276,6 +269,9 @@ func pipeMMHandler() {
 	}
 
 	r, w := mm.Pipe(pipe)
+	if r == nil {
+		log.Fatalln(mm.Error())
+	}
 	wait := make(chan struct{})
 
 	go func() {
@@ -289,6 +285,9 @@ func pipeMMHandler() {
 			}
 		}
 		if err := scanner.Err(); err != nil {
+			log.Fatalln(err)
+		}
+		if err := mm.Error(); err != nil {
 			log.Fatalln(err)
 		}
 		close(wait)

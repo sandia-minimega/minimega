@@ -5,6 +5,7 @@
 package bridge
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -53,8 +54,18 @@ func ovsAddBridge(name string) (bool, error) {
 }
 
 // ovsBridgeExists reports whether an openvswitch bridge with this name exists.
-func ovsBridgeExists(name string) bool {
-	return exec.Command("ovs-vsctl", "br-exists", name).Run() == nil
+func ovsBridgeExists(name string) (bool, error) {
+	out, err := exec.Command("ovs-vsctl", "br-exists", name).CombinedOutput()
+
+	// the exit code is 2 for no such bridge, and 1 for each other error
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("find bridge %v failed: %w: %s", name, err, bytes.TrimSpace(out))
+	}
+
+	return true, nil
 }
 
 // ovsDelBridge deletes a openvswitch bridge. --if-exists lets a retry succeed
@@ -108,6 +119,59 @@ func ovsAddPort(bridge, tap string, vlan int, host bool) error {
 	return nil
 }
 
+// ovsInterfaceType returns the type of an interface. It is empty for a device
+// that Open vSwitch did not make.
+func ovsInterfaceType(name string) (string, error) {
+	out, err := ovsCmdWrapper([]string{"get", "Interface", name, "type"})
+	if err != nil {
+		return "", fmt.Errorf("get interface type failed: %w", err)
+	}
+
+	return strings.Trim(strings.TrimSpace(out), `"`), nil
+}
+
+// PortVLANs returns the VLAN of the port of each interface in Open vSwitch, by
+// interface name. The interfaces of a bond have the VLAN of the bond, and a port
+// with no tag has VLAN 0.
+func PortVLANs() (map[string]int, error) {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	ifaces, err := ovsList("Interface", "_uuid", "name")
+	if err != nil {
+		return nil, err
+	}
+
+	ports, err := ovsList("Port", "interfaces", "tag")
+	if err != nil {
+		return nil, err
+	}
+
+	names := map[string]string{}
+	for _, i := range ifaces {
+		names[ovsString(i["_uuid"])] = ovsString(i["name"])
+	}
+
+	res := map[string]int{}
+	for _, p := range ports {
+		// a port with no tag has an empty set
+		var vlan int
+		if tag := string(p["tag"]); tag != `["set",[]]` {
+			if vlan, err = strconv.Atoi(tag); err != nil {
+				return nil, fmt.Errorf("unexpected tag %q of an Open vSwitch port", tag)
+			}
+		}
+
+		for _, u := range ovsAtoms(p["interfaces"]) {
+			if name, ok := names[u]; ok {
+				res[name] = vlan
+			}
+		}
+	}
+
+	return res, nil
+}
+
 // ovsDelPort removes a port from an openvswitch bridge.
 func ovsDelPort(bridge, tap string) error {
 	args := []string{
@@ -118,6 +182,20 @@ func ovsDelPort(bridge, tap string) error {
 
 	if _, err := ovsCmdWrapper(args); err != nil {
 		return fmt.Errorf("remove port failed: %w", err)
+	}
+
+	return nil
+}
+
+// ovsDelBondTap removes a tap from a bond port that has other taps.
+func ovsDelBondTap(bond, tap string) error {
+	args := []string{
+		"--", "--id=@tap", "get", "Interface", tap,
+		"--", "remove", "Port", bond, "interfaces", "@tap",
+	}
+
+	if _, err := ovsCmdWrapper(args); err != nil {
+		return fmt.Errorf("remove tap from bond failed: %w", err)
 	}
 
 	return nil
@@ -233,8 +311,8 @@ func ovsDelMirror(bridge, tap string) error {
 	return nil
 }
 
-// ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, stderr, and any
-// error produced running the command.
+// ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, or an error that
+// holds the output of the failed command.
 func ovsCmdWrapper(args []string) (string, error) {
 	out, err := ovsExec(args)
 	if err == nil {
@@ -247,15 +325,25 @@ func ovsCmdWrapper(args []string) (string, error) {
 		return "", errNoSuchPort
 	}
 
-	return "", fmt.Errorf("ovs cmd failed: %v %v", args, out)
+	return "", fmt.Errorf("ovs cmd failed: %v %v: %w", args, out, err)
 }
 
-// ovsExec runs ovs-vsctl with args and returns its combined output. Tests
-// replace it.
+// ovsExec runs ovs-vsctl with args and returns its stdout, and logs its stderr.
+// When ovs-vsctl fails, it returns both outputs and the error. Tests replace it.
 var ovsExec = func(args []string) (string, error) {
 	cmd := exec.Command("ovs-vsctl", args...)
 	log.Debug("running ovs cmd: %v", cmd)
 
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	if err := cmd.Run(); err != nil {
+		return stdout.String() + stderr.String(), err
+	}
+
+	if stderr.Len() > 0 {
+		log.Warn("ovs-vsctl %v: %v", args, strings.TrimSpace(stderr.String()))
+	}
+
+	return stdout.String(), nil
 }

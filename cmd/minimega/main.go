@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,7 +13,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,7 +50,7 @@ func oneShot(name string) string {
 var (
 	f_base        = flag.String("base", BASE_PATH, "base path for minimega data")
 	f_degree      = flag.Uint("degree", 0, "meshage starting degree")
-	f_msaTimeout  = flag.Uint("msa", 10, "meshage MSA timeout")
+	f_msaTimeout  = flag.Uint("msa", 10, "meshage MSA timeout in seconds (at least 1)")
 	f_broadcastIP = flag.String("broadcast", "255.255.255.255", "meshage broadcast address to use")
 	f_vlanRange   = flag.String("vlanrange", "101-4096", "default VLAN range for namespaces")
 	f_port        = flag.Int("port", 9000, "meshage port to listen on")
@@ -301,8 +301,10 @@ func main() {
 		log.Fatal("mkdir base path: %v", err)
 	}
 
-	pid := strconv.Itoa(os.Getpid())
-	mustWrite(filepath.Join(*f_base, "minimega.pid"), pid)
+	pidFile := filepath.Join(*f_base, "minimega.pid")
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0664); err != nil {
+		log.Fatal("write %v failed: %v", pidFile, err)
+	}
 
 	// fan out to the number of cpus on the system if GOMAXPROCS env variable
 	// is not set.
@@ -311,8 +313,8 @@ func main() {
 	}
 
 	// start services
-	// NOTE: the plumber needs a reference to the meshage node, and cc
-	// needs a reference to the plumber, so the order here counts
+	// NOTE: cc needs a reference to the plumber, which meshageStart makes, so
+	// the order here counts
 	tapReaperStart()
 
 	if err := meshageStart(hostname, *f_context, *f_degree, *f_msaTimeout, *f_broadcastIP, *f_port); err != nil {
@@ -323,14 +325,12 @@ func main() {
 	// wait a bit to let mesh settle
 	time.Sleep(500 * time.Millisecond)
 
-	plumberStart(meshageNode)
-
-	if err := setupMeshageLogging(*f_headnode); err != nil {
+	if err := startMeshageLogging(*f_headnode); err != nil {
 		log.Fatal("unable to setup mesh logging: %v", err)
 	}
 
 	if *f_recover { // has to happen after meshageNode is created
-		if err := recover(); err != nil {
+		if err := recoverState(); err != nil {
 			log.Fatal("recovery failed: %v", err)
 		}
 	}
@@ -340,33 +340,16 @@ func main() {
 	SetNamespace(DefaultNamespace)
 
 	// set default VLAN range
-	vlanRange := strings.Split(*f_vlanRange, "-")
-	if len(vlanRange) != 2 {
-		log.Fatal("invalid VLAN range provided")
+	if err := setStartVLANs(*f_vlanRange); err != nil {
+		log.Fatalln(err)
 	}
 
-	min, err := strconv.Atoi(vlanRange[0])
-	if err != nil {
-		log.Fatal("expected integer values for VLAN range")
-	}
-
-	max, err := strconv.Atoi(vlanRange[1])
-	if err != nil {
-		log.Fatal("expected integer values for VLAN range")
-	}
-
-	if max <= min {
-		log.Fatal("expected min < max for VLAN range")
-	}
-
-	if err := vlans.SetRange("", min, max); err != nil {
-		log.Fatal("unable to set default VLAN range to %s: %v", *f_vlanRange, err)
-	}
+	// set up signal handling, before a client can see that minimega runs
+	notifyShutdown()
 
 	commandSocketStart()
 
-	// set up signal handling
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
 
 	if !*f_nostdin {
 		// start status handler
@@ -377,7 +360,7 @@ func main() {
 
 			for {
 				select {
-				case <-shutdown:
+				case <-done:
 					delStatusMessageChannel("localcli")
 					return
 				case s := <-status:
@@ -396,7 +379,9 @@ func main() {
 		}()
 	}
 
+	// only main receives from shutdown: a signal is sent one time
 	sig := <-shutdown
+	close(done)
 	if sig != nil {
 		log.Warn("caught Ctrl-C, shutting down")
 
@@ -407,6 +392,45 @@ func main() {
 	}
 
 	teardown()
+}
+
+// setStartVLANs sets the default range of the VLANs from the value of -vlanrange.
+func setStartVLANs(value string) error {
+	vlanRange := strings.Split(value, "-")
+	if len(vlanRange) != 2 {
+		return errors.New("invalid VLAN range provided")
+	}
+
+	min, err := strconv.Atoi(vlanRange[0])
+	if err != nil {
+		return errors.New("expected integer values for VLAN range")
+	}
+
+	max, err := strconv.Atoi(vlanRange[1])
+	if err != nil {
+		return errors.New("expected integer values for VLAN range")
+	}
+
+	if max <= min {
+		return errors.New("expected min < max for VLAN range")
+	}
+
+	if err := vlans.SetStartRange(min, max); err != nil {
+		return fmt.Errorf("unable to set default VLAN range to %s: %w", value, err)
+	}
+
+	return nil
+}
+
+// notifyShutdown sends SIGINT and SIGTERM to shutdown. After Shutdown, which can
+// run before this, shutdown is closed, and a signal would panic.
+func notifyShutdown() {
+	// Shutdown never unlocks shutdownMu
+	if shutdownMu.TryLock() {
+		defer shutdownMu.Unlock()
+
+		signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	}
 }
 
 func Shutdown(format string, args ...interface{}) {
@@ -440,13 +464,21 @@ func Shutdown(format string, args ...interface{}) {
 
 func teardown() {
 	// destroy all namespaces
-	DestroyNamespace(Wildcard)
+	if err := DestroyNamespace(Wildcard); err != nil {
+		log.Error("unable to destroy all namespaces: %v", err)
+	}
 
 	// clean-up non-namespace things
 	dnsmasqLock.Lock()
-	dnsmasqKillAll()
+	if err := dnsmasqKillAll(); err != nil {
+		log.Error("unable to kill all dnsmasq servers: %v", err)
+	}
 	dnsmasqLock.Unlock()
-	ksmDisable()
+	if ksmEnabled {
+		if err := ksmDisable(); err != nil {
+			log.Error("unable to restore the ksm values: %v", err)
+		}
+	}
 	containerTeardown()
 
 	if err := bridgesDestroy(); err != nil {
@@ -459,8 +491,5 @@ func teardown() {
 		log.Errorln(err)
 	}
 
-	if cpuProfileOut != nil {
-		pprof.StopCPUProfile()
-		cpuProfileOut.Close()
-	}
+	stopCPUProfileAtExit()
 }

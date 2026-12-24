@@ -8,7 +8,15 @@
 package minilog
 
 import (
+	"io"
 	"log/syslog"
+	"sync"
+)
+
+// syslogConn is the connection of the syslog logger, guarded by syslogLock.
+var (
+	syslogLock sync.Mutex
+	syslogConn io.Closer
 )
 
 // Helper function to add syslog output by connecting to address raddr on the
@@ -30,6 +38,29 @@ func AddSyslog(network, raddr, tag string, level Level) error {
 		return err
 	}
 
+	syslogLock.Lock()
+	defer syslogLock.Unlock()
+
 	AddLogger("syslog", w, level, false)
+	closeSyslog()
+	syslogConn = w
 	return nil
+}
+
+// DelSyslog removes the syslog logger and closes its connection.
+func DelSyslog() {
+	syslogLock.Lock()
+	defer syslogLock.Unlock()
+
+	DelLogger("syslog")
+	closeSyslog()
+	syslogConn = nil
+}
+
+// closeSyslog closes the connection after its logger is gone, because a write
+// opens it again. The caller holds syslogLock.
+func closeSyslog() {
+	if syslogConn != nil {
+		syslogConn.Close()
+	}
 }

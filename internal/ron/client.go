@@ -111,6 +111,7 @@ type client struct {
 
 	ufsListener net.Listener
 	ufsConn     net.Conn
+	ufsDone     chan struct{} // closed when the goroutine of ufsListener ends
 
 	// used to stop the server --> client heartbeat Goroutine, and to cancel
 	// a pipe write blocked in pipeHandler, when the client is dropped
@@ -234,14 +235,14 @@ func (c *Client) matchesIP(f *Filter) bool {
 }
 
 // matchesMAC tests whether the MAC specified in the filter matches at least
-// one of the client's MACs.
+// one of the client's MACs. Letter case does not matter.
 func (c *Client) matchesMAC(f *Filter) bool {
 	if f.MAC == "" {
 		return true
 	}
 
 	for _, mac := range c.MACs {
-		if f.MAC == mac {
+		if strings.EqualFold(f.MAC, mac) {
 			return true
 		}
 
@@ -303,9 +304,15 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 			p := plumber.NewReader(pipe)
 			c.pipeReaders[pipe] = p
 			go func() {
+				in := p.C
 				for {
 					select {
-					case v := <-p.C:
+					case v, ok := <-in:
+						if !ok {
+							// p.Done is closed too: wait for that case
+							in = nil
+							continue
+						}
 						c.sendMessage(&Message{
 							Type:     MESSAGE_PIPE,
 							Pipe:     m.Pipe, // use the non-namespace pipe name for downstream

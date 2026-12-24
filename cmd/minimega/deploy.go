@@ -10,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
+	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"github.com/sandia-minimega/minimega/v2/pkg/ranges"
@@ -71,9 +74,13 @@ exit or act as a client.`,
 	},
 }
 
-var deployFlags []string
-var deployStdout string
-var deployStderr string
+var (
+	// deployLock protects the three settings
+	deployLock   sync.Mutex
+	deployFlags  []string
+	deployStdout string
+	deployStderr string
+)
 
 func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	hosts := c.StringArgs["hosts"]
@@ -81,29 +88,34 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	sudo := c.BoolArgs["sudo"]
 	flagsList := c.ListArgs["minimega"]
 
+	// pathSetting returns the setting, or stores the argument "path" in it
+	pathSetting := func(setting *string) {
+		deployLock.Lock()
+		defer deployLock.Unlock()
+
+		if path := c.StringArgs["path"]; path == "" {
+			resp.Response = *setting
+		} else {
+			*setting = path
+		}
+	}
+
 	if c.BoolArgs["flags"] {
 		if flagsList == nil {
-			resp.Response = deployGetFlags()
+			resp.Response = deployGetFlags(false)
 			return nil
 		}
+
+		deployLock.Lock()
+		defer deployLock.Unlock()
 
 		deployFlags = flagsList
 		return nil
 	} else if c.BoolArgs["stdout"] {
-		if c.StringArgs["path"] == "" {
-			resp.Response = deployStdout
-			return nil
-		}
-
-		deployStdout = c.StringArgs["path"]
+		pathSetting(&deployStdout)
 		return nil
 	} else if c.BoolArgs["stderr"] {
-		if c.StringArgs["path"] == "" {
-			resp.Response = deployStderr
-			return nil
-		}
-
-		deployStderr = c.StringArgs["path"]
+		pathSetting(&deployStderr)
 		return nil
 	}
 
@@ -121,17 +133,20 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	log.Debug("remotePath: %v", remotePath)
 
 	// copy minimega
-	errs := deployCopy(hostsExpanded, user, remotePath)
+	copied, errs := deployCopy(hostsExpanded, user, remotePath)
 
-	// launch minimega on each remote node
-	errs2 := deployRun(hostsExpanded, user, remotePath, sudo)
+	// launch minimega on each remote node that has the copy
+	errs2 := deployRun(copied, user, remotePath, sudo)
 
 	return makeErrSlice(append(errs, errs2...))
 }
 
-func deployCopy(hosts []string, user, remotePath string) []error {
+// deployCopy copies minimega to each host. It returns the hosts that have the
+// copy, and the errors of the others.
+func deployCopy(hosts []string, user, remotePath string) ([]string, []error) {
 	log.Debug("deployCopy: %v, %v", hosts, user)
 
+	var copied []string
 	var errs []error
 
 	minimegaBinary := fmt.Sprintf("/proc/%v/exe", os.Getpid())
@@ -149,10 +164,12 @@ func deployCopy(hosts []string, user, remotePath string) []error {
 		out, err := processWrapper(command...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			continue
 		}
+		copied = append(copied, host)
 	}
 
-	return errs
+	return copied, errs
 }
 
 func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
@@ -160,25 +177,7 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 
 	var errs []error
 
-	// minimega command
-	flags := deployGetFlags()
-	log.Debug("minimega flags: %v", flags)
-
-	stdout := "/dev/null"
-	if deployStdout != "" {
-		stdout = deployStdout
-	}
-	stderr := "/dev/null"
-	if deployStderr != "" {
-		stderr = deployStderr
-	}
-
-	var minimegaCommand string
-	if sudo {
-		minimegaCommand = fmt.Sprintf("sudo -b nohup %v %v > %v 2> %v &", remotePath, flags, stdout, stderr)
-	} else {
-		minimegaCommand = fmt.Sprintf("nohup %v %v > %v 2>%v &", remotePath, flags, stdout, stderr)
-	}
+	minimegaCommand := deployCommand(remotePath, sudo)
 
 	for _, host := range hosts {
 		command := []string{"ssh", "-o", "StrictHostKeyChecking=no"}
@@ -199,9 +198,55 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 	return errs
 }
 
-func deployGetFlags() string {
-	if deployFlags != nil {
-		f := strings.Join(deployFlags, " ")
+// deployCommand returns the command that starts minimega on a remote host. The
+// status of a command in the background is lost, so the script first runs
+// "minimega -version" and opens the output files in the foreground.
+func deployCommand(remotePath string, sudo bool) string {
+	flags := deployGetFlags(true)
+	log.Debug("minimega flags: %v", flags)
+
+	deployLock.Lock()
+	stdout, stderr := deployStdout, deployStderr
+	deployLock.Unlock()
+
+	minimega := qmp.ShellQuote(remotePath)
+	check, start := minimega, "nohup "+minimega
+	if sudo {
+		// the sudo rule of a user can allow only nohup
+		check, start = "sudo "+start, "sudo -b "+start
+	}
+
+	// no space after "2>", so that stderr can be "&1"
+	script := fmt.Sprintf("%v -version > /dev/null && exec > %v 2>%v && { %v %v & }",
+		check, deployOutput(stdout), deployOutput(stderr), start, flags)
+
+	// the login shell can have another syntax
+	return "sh -c " + qmp.ShellQuote(script)
+}
+
+// deployOutput returns the text for a redirect to path, which the user gave as
+// the shell reads it. A space with no quote ends the path, so quote that one.
+func deployOutput(path string) string {
+	if path == "" {
+		return "/dev/null"
+	}
+	if strings.ContainsFunc(path, unicode.IsSpace) && !strings.ContainsAny(path, `\"'`) {
+		return qmp.ShellQuote(path)
+	}
+
+	return path
+}
+
+// deployGetFlags returns the flags of the remote minimega as text. If quote is
+// true, it quotes the default flags for a shell.
+func deployGetFlags(quote bool) string {
+	deployLock.Lock()
+	flags := deployFlags
+	deployLock.Unlock()
+
+	if flags != nil {
+		// the user gives text for a shell, so quote does not change it
+		f := strings.Join(flags, " ")
 
 		if !strings.Contains(f, "nostdin") {
 			f += " -nostdin=true"
@@ -212,7 +257,14 @@ func deployGetFlags() string {
 
 	// Default to having all mesh nodes using this node as the head node for
 	// logging and file transfer purposes.
-	return strings.Join(deployFlagArgs(flag.CommandLine, hostname), " ")
+	args := deployFlagArgs(flag.CommandLine, hostname)
+	if quote {
+		for i, arg := range args {
+			args[i] = qmp.ShellQuote(arg)
+		}
+	}
+
+	return strings.Join(args, " ")
 }
 
 // deployFlagArgs returns the flags of fs as arguments for a remote minimega,
@@ -244,6 +296,9 @@ func deployFlagArgs(fs *flag.FlagSet, headnode string) []string {
 }
 
 func cliDeployClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	deployLock.Lock()
+	defer deployLock.Unlock()
+
 	deployFlags = nil
 	return nil
 }

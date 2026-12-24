@@ -19,6 +19,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/qemu"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -83,11 +84,11 @@ type BaseConfig struct {
 
 	// Set a limit on the number of VMs that should be scheduled on the same
 	// host as the VM. A limit of zero means that the VM should be scheduled by
-	// itself. A limit of -1 means that there is no limit. This is only used
-	// when launching VMs in a namespace.
+	// itself. A limit of -1 means that there is no limit, and a lower value is
+	// an error. This is only used when launching VMs in a namespace.
 	//
 	// Default: -1
-	Coschedule int64
+	Coschedule int64 `validate:"validCoschedule"`
 
 	// Enable/disable serial command and control layer for this VM.
 	//
@@ -101,7 +102,8 @@ type BaseConfig struct {
 	Bonds BondConfigs
 
 	// Set tags in the same manner as "vm tag". These tags will apply to all
-	// newly launched VMs.
+	// newly launched VMs. Unlike in "vm tag", "all" is a normal key here. To set
+	// an empty value, use "".
 	//
 	// Default: empty map
 	Tags map[string]string
@@ -158,6 +160,8 @@ func newConfigScanner(r io.Reader) *bufio.Scanner {
 	return s
 }
 
+// ReadConfig reads a written VM config. An alias with no VLAN gives an error after
+// the read: vm then has the whole config, with UnknownVLAN for that interface.
 func (vm *VMConfig) ReadConfig(r io.ReadSeeker, ns string) error {
 	readers := []func(io.Reader, string, *VMConfig) error{
 		vm.KVMConfig.ReadConfig,
@@ -174,6 +178,12 @@ func (vm *VMConfig) ReadConfig(r io.ReadSeeker, ns string) error {
 			if _, err := r.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
+		}
+	}
+
+	for _, nic := range vm.Networks {
+		if nic.VLAN == UnknownVLAN {
+			return fmt.Errorf("invalid VLAN %q: %w", nic.Alias, vlans.ErrUnallocated)
 		}
 	}
 
@@ -313,7 +323,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
 				nic, err := ParseNetConfig(spec, nics)
@@ -321,13 +331,23 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 					return fmt.Errorf("invalid network %q: %w", spec, err)
 				}
 
-				vlan, err := lookupVLAN(namespace, nic.Alias)
-				if err != nil {
+				if nic.Alias == "" && nic.Bridge == DefaultBridge {
+					// NetConfig.String writes no VLAN and no bridge for a disconnected interface
+					nic.VLAN, nic.Bridge = DisconnectedVLAN, ""
+					vm.Networks = append(vm.Networks, *nic)
+					continue
+				}
+
+				// the VM uses the old VLAN of the alias, so do not allocate a new one
+				vlan, err := parseVLAN(namespace, nic.Alias)
+				if errors.Is(err, vlans.ErrUnallocated) {
+					// VMConfig.ReadConfig returns the error when it has the rest
+					vlan = UnknownVLAN
+				} else if err != nil {
 					return fmt.Errorf("invalid VLAN %q: %w", nic.Alias, err)
 				}
 
 				nic.VLAN = vlan
-				nic.Raw = spec
 
 				vm.Networks = append(vm.Networks, *nic)
 			}
@@ -348,9 +368,9 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
-			for _, spec := range specs {
+			for i, spec := range specs {
 				bond, err := ParseBondConfig(spec)
 				if err != nil {
 					log.Warnln(err) // ??
@@ -383,6 +403,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				}
 
 				bond.Raw = spec
+				bond.saved = i
 
 				vm.Bonds = append(vm.Bonds, *bond)
 			}
@@ -408,7 +429,7 @@ func (ns *Namespace) validSchedule(vmConfig VMConfig, s string) error {
 	}
 
 	// check if s is in the namespace
-	if !ns.Hosts[s] {
+	if !ns.hostSet()[s] {
 		return fmt.Errorf("host is not in namespace: %v", s)
 	}
 
@@ -421,6 +442,14 @@ func validColocate(vmConfig VMConfig, s string) error {
 	}
 
 	// TODO: could check if s is a known VM
+	return nil
+}
+
+func validCoschedule(_ VMConfig, n int64) error {
+	if n < -1 {
+		return fmt.Errorf("invalid coschedule limit: %v (must be >= -1)", n)
+	}
+
 	return nil
 }
 
@@ -439,7 +468,7 @@ func parseMapConfig(line string) (key, value string) {
 		}
 	}
 
-	// WriteConfig uses %q, so only a double-quoted key is the new format;
+	// WriteConfig always quotes, so only a double-quoted key is the new format;
 	// a legacy key can start with ' or ` and must stay literal
 	rest = strings.TrimSpace(rest)
 	if q, err := strconv.QuotedPrefix(rest); err == nil && rest[0] == '"' && (len(q) == len(rest) || unicode.IsSpace(rune(rest[len(q)]))) {

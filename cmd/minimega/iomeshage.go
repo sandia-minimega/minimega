@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
-	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -25,6 +24,9 @@ const (
 
 var (
 	iom *iomeshage.IOMeshage
+
+	// iomStatus lists the transfers in flight for iomWait. Tests replace it.
+	iomStatus = func() []*iomeshage.Transfer { return iom.Status() }
 )
 
 var ioCLIHandlers = []minicli.Handler{
@@ -84,7 +86,7 @@ form the original file. This command blocks until the stream is complete.`,
 	},
 }
 
-func iomeshageStart(node *meshage.Node) error {
+func iomeshageStart(node meshNode) error {
 	var err error
 	iom, err = iomeshage.New(*f_iomBase, node, *f_headnode, *f_hashfiles)
 	return err
@@ -180,6 +182,11 @@ func cliFile(c *minicli.Command, respChan chan<- minicli.Responses) {
 // If updatee is provided, it will periodically be sent status update messages
 // about file transfer status.
 func iomHelper(file, updatee string) (string, error) {
+	return iomFetch(file, updatee, map[string]bool{})
+}
+
+// iomFetch is iomHelper. seen has the files of the chain of backing images.
+func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 	// remove any weirdness from the filename like '..'
 	file = filepath.Clean(file)
 
@@ -193,6 +200,11 @@ func iomHelper(file, updatee string) (string, error) {
 
 		file = rel
 	}
+
+	if seen[file] {
+		return "", fmt.Errorf("the backing images are a loop: %v", file)
+	}
+	seen[file] = true
 
 	// collect the failures of this transfer for iomWait
 	w := iom.AddWaiter(file)
@@ -227,7 +239,7 @@ func iomHelper(file, updatee string) (string, error) {
 
 		log.Info("fetching backing image: %v", file)
 
-		if _, err := iomHelper(file, updatee); err != nil {
+		if _, err := iomFetch(file, updatee, seen); err != nil {
 			return "", fmt.Errorf("failed to fetch backing image %v: %v", file, err)
 		}
 	}
@@ -249,8 +261,8 @@ func iomWait(file, updatee string, w *iomeshage.Waiter) error {
 
 outer:
 	for {
-		for _, f := range iom.Status() {
-			if strings.Contains(f.Filename, file) {
+		for _, f := range iomStatus() {
+			if strings.Contains(f.Filename, file) || w.Matches(f.Filename) {
 				log.Debug("iomHelper waiting on %v: %v/%v", f.Filename, len(f.Parts), f.NumParts)
 
 				if updatee != "" && time.Since(lastStatus) >= period {

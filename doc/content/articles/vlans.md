@@ -75,6 +75,10 @@ Now, aliases for dev2 will be restricted to [100, 200). minimega ensures that
 VLAN ranges for different namespaces do not overlap. Calling `vlans range`
 without any arguments will display the user-specified ranges.
 
+The range of the default namespace can cover the range of another namespace.
+minimega skips the VLANs of the other range when it assigns a VLAN from the
+default range.
+
 Sometimes, experiments require that some aliases map to specific VLANs. To fix
 the `DMZ` alias to VLAN 999, use the `vlans add` API:
 
@@ -84,6 +88,10 @@ minimega[dev2]$ vlan
 namespace | alias | vlan
 dev2      | DMZ   | 999
 ```
+
+Do not use a number as an alias. minimega always reads a number as a VLAN, so
+after `vlans add 200 300`, `200` still means VLAN 200. minimega logs a warning
+for such an alias.
 
 VLANs may become blacklisted if users use the directly:
 
@@ -151,6 +159,10 @@ minimega[dev3]$ vlan
 namespace | alias | vlan
 dev3      | DMZ   | 1000
 ```
+
+With no arguments, `clear vlans` also removes the range of the active namespace.
+With `all`, it removes the ranges of all namespaces. The range of the default
+namespace goes back to the value of `-vlanrange`.
 
 <a id="TOC_1.3."></a>
 

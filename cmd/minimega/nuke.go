@@ -6,9 +6,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +19,9 @@ import (
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// nukeWait is how long nuke waits for the QEMU and dnsmasq processes to end.
+var nukeWait = 5 * time.Second
 
 var nukeCLIHandlers = []minicli.Handler{
 	{ // nuke
@@ -33,6 +39,9 @@ Should be run with caution.`,
 	},
 }
 
+// nukeNetDir has an entry for each network interface of the host.
+var nukeNetDir = "/sys/class/net"
+
 // clean up after an especially bad crash
 // currently this will:
 //
@@ -43,7 +52,9 @@ Should be run with caution.`,
 //	  exit
 func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// nuke any state we have
-	DestroyNamespace(Wildcard)
+	if err := DestroyNamespace(Wildcard); err != nil {
+		log.Error("unable to destroy all namespaces: %v", err)
+	}
 
 	// destroy the defunct taps that remain on the managed bridges
 	reapTaps()
@@ -53,10 +64,7 @@ func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 
 	// walk the minimega root tree and do certain actions such as
 	// kill qemu pids, remove taps, and remove the bridge
-	err := filepath.Walk(*f_base, nukeWalker)
-	if err != nil {
-		log.Errorln(err)
-	}
+	nukeProcesses(*f_base)
 
 	// allow udev to sync
 	time.Sleep(time.Second * 1)
@@ -71,7 +79,7 @@ func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 
 	// remove all live mega_tap names
 	var tapNames []string
-	dirs, err := ioutil.ReadDir("/sys/class/net")
+	dirs, err := ioutil.ReadDir(nukeNetDir)
 	if err != nil {
 		log.Errorln(err)
 	} else {
@@ -115,6 +123,7 @@ func nukeBridgeNames(preExist bool) []string {
 		log.Errorln(err)
 		return nil
 	}
+	defer b.Close()
 
 	scanner := bufio.NewScanner(b)
 	// skip the first line
@@ -129,6 +138,9 @@ func nukeBridgeNames(preExist bool) []string {
 			ret = append(ret, f[0])
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		log.Error("unable to read all of the bridges file: %v", err)
+	}
 	log.Debug("nukeBridgeNames got: %v", ret)
 	return ret
 }
@@ -141,34 +153,98 @@ func nukeBridges() {
 	}
 }
 
-// Walks the f_base directory and kills procs read from any qemu or
-// dnsmasq pid files
-func nukeWalker(path string, info os.FileInfo, err error) error {
-	if err != nil {
-		return nil
-	}
-
-	log.Debug("walking file: %v", path)
-
-	switch info.Name() {
-	case "qemu.pid", "dnsmasq.pid":
-		d, err := ioutil.ReadFile(path)
-		t := strings.TrimSpace(string(d))
-		log.Debug("found pid: %v", t)
+// nukeProcesses kills the QEMU and dnsmasq processes that have a pid file below
+// the base folder. A base folder that is a symbolic link is followed.
+func nukeProcesses(base string) {
+	// with a slash at the end, Lstat follows the link
+	if fi, err := os.Lstat(filepath.Clean(base)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		dir, err := filepath.EvalSymlinks(base)
 		if err != nil {
-			return err
+			log.Error("unable to follow the base path %v: %v", base, err)
+			return
 		}
 
-		args := []string{
-			"kill",
-			t,
-		}
-		log.Infoln("killing process:", t)
+		log.Warn("base path %v is a symbolic link: nuke follows it to %v, removes the link and the PID files of the QEMU and dnsmasq processes that ended, and leaves the other files in that folder", base, dir)
+		base = dir
+	}
 
-		out, err := processWrapper(args...)
-		if err != nil && !strings.Contains(err.Error(), "No such process") {
-			log.Error("%v: %v", err, out)
+	entries, err := os.ReadDir(base)
+	if err != nil && !os.IsNotExist(err) {
+		log.Error("unable to read the base path %v: %v", base, err)
+	}
+
+	pids := make(map[string]int) // by pid file
+
+	// read only the files that QEMU and dnsmasq write: a guest can send a file with
+	// one of these names, which goes to another folder below the base path
+	for _, entry := range entries {
+		// a link can lead to the files of a different program
+		if !entry.IsDir() {
+			continue
+		}
+
+		var path string
+		if _, err := strconv.Atoi(entry.Name()); err == nil {
+			path = filepath.Join(base, entry.Name(), "qemu.pid")
+		} else if strings.HasPrefix(entry.Name(), "dnsmasq_") {
+			path = filepath.Join(base, entry.Name(), "dnsmasq.pid")
+		} else {
+			continue
+		}
+
+		if pid, ok := nukePIDFile(path); ok {
+			pids[path] = pid
 		}
 	}
-	return nil
+
+	// another process can get the number later, and a later nuke must not end it
+	deadline := time.Now().Add(nukeWait)
+	for path, pid := range pids {
+		for processRuns(pid) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		if processRuns(pid) {
+			log.Error("process %v still runs (pid file %v)", pid, path)
+		} else if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Error("unable to remove pid file: %v", err)
+		}
+	}
+}
+
+// processRuns returns true if the process exists and is not a zombie.
+func processRuns(pid int) bool {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%v/stat", pid))
+
+	// the state follows the name, which can have each character
+	return err == nil && !bytes.HasPrefix(stat[bytes.LastIndexByte(stat, ')')+1:], []byte(" Z"))
+}
+
+// nukePIDFile signals the process that the pid file names. It returns false if the
+// file gives no valid PID, or if the signal failed and the process still runs.
+func nukePIDFile(path string) (int, bool) {
+	d, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return 0, false
+	} else if err != nil {
+		log.Error("unable to read pid file: %v", err)
+		return 0, false
+	}
+
+	// a kill of 0 or of a negative number ends more than one process
+	pid, err := strconv.Atoi(strings.TrimSpace(string(d)))
+	if err != nil || pid <= 1 {
+		log.Error("invalid pid in %v: %q", path, d)
+		return 0, false
+	}
+
+	log.Info("killing process: %v", pid)
+
+	out, err := processWrapper("kill", strconv.Itoa(pid))
+	if err != nil && processRuns(pid) {
+		log.Error("%v: %v", err, out)
+		return 0, false
+	}
+
+	return pid, true
 }

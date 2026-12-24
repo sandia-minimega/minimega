@@ -6,7 +6,6 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"strconv"
 	"strings"
 
@@ -47,9 +46,9 @@ router takes a number of subcommands:
   and DNS server. For example, to serve a range of IPs, with 2 static IPs
   explicitly called out on router with IP 10.0.0.1:
 
-	router vm foo dhcp 10.0.0.0 range 10.0.0.2 10.0.0.254
-	router vm foo dhcp 10.0.0.0 static 00:11:22:33:44:55 10.0.0.10
-	router vm foo dhcp 10.0.0.0 static 00:11:22:33:44:56 10.0.0.11
+	router foo dhcp 10.0.0.0 range 10.0.0.2 10.0.0.254
+	router foo dhcp 10.0.0.0 static 00:11:22:33:44:55 10.0.0.10
+	router foo dhcp 10.0.0.0 static 00:11:22:33:44:56 10.0.0.11
 
   The router can instead relay DHCP requests that arrive on one of its
   addresses to one or more DHCP servers elsewhere in the experiment. Relaying
@@ -93,7 +92,7 @@ router takes a number of subcommands:
   next-hop, and optionally a name for this router. For example to specify a
   static route(s):
 
-	router foo route static 0.0.0.0/0 10.0.0.1 default-route
+	router foo route static 0.0.0.0/0 10.0.0.1 default_route
 
   OSPF routes include an area and a network index corresponding to the
   interface described in 'vm config net'. You can also specify what networks
@@ -109,11 +108,11 @@ router takes a number of subcommands:
   For example, to advertise specific networks, advertise a static route or
   use a static route as a filter:
 
-	router foo route static 11.0.0.0/24 0 bar-route
-	router foo route static 12.0.0.0/24 0 bar-route
+	router foo route static 11.0.0.0/24 0 bar_route
+	router foo route static 12.0.0.0/24 0 bar_route
 	router foo route ospf 0 export 10.0.0.0/24
-	router foo route ospf 0 export default-route
-	router foo route ospf 0 export bar-route
+	router foo route ospf 0 export default_route
+	router foo route ospf 0 export bar_route
 
   To configure BGP must specify the process name for the specific bgp context, local ip address and AS,
   Neighbor ip address and AS, and what networks need to be advertised
@@ -122,14 +121,14 @@ router takes a number of subcommands:
   and you want to advertise network 10.0.0.0/24:
 
 	router foo route static 10.0.0.0/24 0 foo_out
-	router foo bgp bar local 10.0.0.1 100
-	router foo bgp bar neighbor 20.0.0.1 200
-	router foo bgp bar export filter foo_out
+	router foo route bgp bar local 10.0.0.1 100
+	router foo route bgp bar neighbor 20.0.0.1 200
+	router foo route bgp bar export filter foo_out
 
   You can set up route reflection for BGP by using the rrclient command for that process.
   By using the command it indicates that the peer is a bgp client:
 
-	router foo bgp bar rrclient
+	router foo route bgp bar rrclient
 
 - 'rid': Sets the 32 bit router ID for the router. Typically this ID is unique
   across the organization's network and is used for various routing protocols ie OSPF
@@ -238,12 +237,76 @@ router takes a number of subcommands:
 	},
 }
 
+// checkSingleLine returns an error for an argument with a newline, which would
+// add a line to the file that gets the argument.
+func checkSingleLine(args map[string]string) error {
+	for k, v := range args {
+		// writeConfig escapes the newlines of an OSPF option
+		if k != "option" && k != "value" && strings.Contains(v, "\n") {
+			return fmt.Errorf("%v must be a single line: %q", k, v)
+		}
+	}
+
+	return nil
+}
+
+// checkUnquoted returns an error for an argument that writeConfig would have to
+// quote. The guest splits it at a space, cuts it at a #, or skips its line.
+func checkUnquoted(args map[string]string) error {
+	for k, v := range args {
+		switch {
+		case k == "vm" || k == "option" || k == "value":
+			// writeConfig quotes an OSPF option, and does not write the VM name
+		case v == "":
+			return fmt.Errorf("%v must not be empty", k)
+		case strings.Contains(v, `\`):
+			return fmt.Errorf("%v must not have a backslash: %q", k, v)
+		case quoteArg(v) != v:
+			return fmt.Errorf("%v must not have a space, a quote, or a #: %q", k, v)
+		}
+	}
+
+	return nil
+}
+
+// checkFwAddr returns an error for a firewall address with a port that is not a
+// number from 0 to 65535. side is "source" or "destination".
+func checkFwAddr(side, addr string) error {
+	fields := strings.Split(addr, ":")
+
+	switch len(fields) {
+	case 1: // no port
+		return nil
+	case 2:
+		port, err := strconv.Atoi(fields[1])
+		if err != nil {
+			return fmt.Errorf("validating fw %s port %s: %v", side, fields[1], err)
+		}
+		if port < 0 || port > 65535 {
+			return fmt.Errorf("validating fw %s port %s: must be from 0 to 65535", side, fields[1])
+		}
+		return nil
+	default:
+		return fmt.Errorf("malformed fw %s %s", side, addr)
+	}
+}
+
 func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.routersMu.Lock()
+	defer ns.routersMu.Unlock()
+
 	vmName := c.StringArgs["vm"]
 
 	vm := ns.FindVM(vmName)
 	if vm == nil {
 		return vmNotFound(vmName)
+	}
+
+	if err := checkSingleLine(c.StringArgs); err != nil {
+		return err
+	}
+	if err := checkUnquoted(c.StringArgs); err != nil {
+		return err
 	}
 
 	if vmName != "" && len(c.BoolArgs) == 0 { // a summary of a specific router
@@ -309,8 +372,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		return nil
 	} else if c.BoolArgs["upstream"] {
 		ip := c.StringArgs["ip"]
-		rtr.Upstream(ip)
-		return nil
+		return rtr.Upstream(ip)
 	} else if c.BoolArgs["dnsmasq"] {
 		return rtr.DnsmasqAdd(strings.Join(c.ListArgs["config"], " "))
 	} else if c.BoolArgs["gw"] {
@@ -318,30 +380,26 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		return nil
 	} else if c.BoolArgs["ra"] {
 		subnet := c.StringArgs["subnet"]
-		rtr.RADAdd(subnet)
-		return nil
+		return rtr.RADAdd(subnet)
 	} else if c.BoolArgs["route"] {
 		if c.BoolArgs["static"] {
 			network := c.StringArgs["network"]
 			nh := c.StringArgs["next-hop"]
-			if c.StringArgs["staticroutename"] != "" {
-				rtr.RouteStaticAdd(network, nh, c.StringArgs["staticroutename"])
-			} else {
-				rtr.RouteStaticAdd(network, nh, "")
-			}
-			return nil
+			return rtr.RouteStaticAdd(network, nh, c.StringArgs["staticroutename"])
 		} else if c.BoolArgs["ospf"] {
 			area := c.StringArgs["area"]
 			if c.StringArgs["network"] != "" {
 				iface := c.StringArgs["network"]
-				rtr.RouteOSPFAdd(area, iface, "")
+				if err := rtr.RouteOSPFAdd(area, iface, ""); err != nil {
+					return err
+				}
 
 				if opt := c.StringArgs["option"]; opt != "" {
 					rtr.RouteOSPFOption(area, iface, opt, c.StringArgs["value"])
 				}
 			} else if c.BoolArgs["export"] {
 				filter := c.StringArgs["Ipv4/Mask"]
-				rtr.RouteOSPFAdd(area, "", filter)
+				return rtr.RouteOSPFAdd(area, "", filter)
 			}
 		} else if c.BoolArgs["bgp"] {
 			var ip string
@@ -355,6 +413,9 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 				}
 			} else if c.BoolArgs["local"] || c.BoolArgs["neighbor"] {
 				ip = c.StringArgs["IPv4"]
+				if !isIPv4(ip) {
+					return fmt.Errorf("invalid BGP address: %v: BIRD needs an IPv4 address", ip)
+				}
 				as, err := strconv.Atoi(c.StringArgs["asnumber"])
 				if err != nil {
 					return fmt.Errorf("invalid AS number: %v", c.StringArgs["asnumber"])
@@ -368,7 +429,8 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			}
 		}
 	} else if c.BoolArgs["rid"] {
-		if net.ParseIP(c.StringArgs["id"]) == nil {
+		// BIRD needs an IPv4 router ID
+		if !isIPv4(c.StringArgs["id"]) {
 			return fmt.Errorf("invalid routerid: %v", c.StringArgs["id"])
 		}
 		rtr.routerID = c.StringArgs["id"]
@@ -391,34 +453,12 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			}
 
 			if c.BoolArgs["accept"] || c.BoolArgs["drop"] || c.BoolArgs["reject"] {
-				var src, dst string
-
-				if src = c.StringArgs["src"]; src != "" {
-					fields := strings.Split(src, ":")
-
-					switch len(fields) {
-					case 1: // all good here
-					case 2:
-						if _, err := strconv.Atoi(fields[1]); err != nil {
-							return fmt.Errorf("validating fw source port %s: %v", fields[1], err)
-						}
-					default:
-						return fmt.Errorf("malformed fw source %s", src)
-					}
+				src, dst := c.StringArgs["src"], c.StringArgs["dst"]
+				if err := checkFwAddr("source", src); err != nil {
+					return err
 				}
-
-				if dst = c.StringArgs["dst"]; dst != "" {
-					fields := strings.Split(dst, ":")
-
-					switch len(fields) {
-					case 1: // all good here
-					case 2:
-						if _, err := strconv.Atoi(fields[1]); err != nil {
-							return fmt.Errorf("validating fw destination port %s: %v", fields[1], err)
-						}
-					default:
-						return fmt.Errorf("malformed fw destination %s", dst)
-					}
+				if err := checkFwAddr("destination", dst); err != nil {
+					return err
 				}
 
 				var (
@@ -469,36 +509,15 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			var (
 				in    = c.BoolArgs["in"]
 				proto = c.StringArgs["proto"]
-				src   string
-				dst   string
+				src   = c.StringArgs["src"]
+				dst   = c.StringArgs["dst"]
 			)
 
-			if src = c.StringArgs["src"]; src != "" {
-				fields := strings.Split(src, ":")
-
-				switch len(fields) {
-				case 1: // all good here
-				case 2:
-					if _, err = strconv.Atoi(fields[1]); err != nil {
-						return fmt.Errorf("validating fw source port %s: %v", fields[1], err)
-					}
-				default:
-					return fmt.Errorf("malformed fw source %s", src)
-				}
+			if err := checkFwAddr("source", src); err != nil {
+				return err
 			}
-
-			if dst = c.StringArgs["dst"]; dst != "" {
-				fields := strings.Split(dst, ":")
-
-				switch len(fields) {
-				case 1: // all good here
-				case 2:
-					if _, err = strconv.Atoi(fields[1]); err != nil {
-						return fmt.Errorf("validating fw destination port %s: %v", fields[1], err)
-					}
-				default:
-					return fmt.Errorf("malformed fw destination %s", dst)
-				}
+			if err := checkFwAddr("destination", dst); err != nil {
+				return err
 			}
 
 			var action string
@@ -519,12 +538,13 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 }
 
 func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.routersMu.Lock()
+	defer ns.routersMu.Unlock()
+
 	vmName := c.StringArgs["vm"]
 
 	// clear all routers
 	if vmName == "" {
-		// this is safe to do because the only reference to the router
-		// map is in CLI calls
 		ns.routers = make(map[int]*Router)
 		return nil
 	}
@@ -657,6 +677,8 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 			return err
 		}
 		rtr.DNSDel("")
+		rtr.UpstreamDel()
+		rtr.GatewayDel()
 		rtr.DnsmasqDel("")
 		rtr.RADDel("")
 		rtr.RouteStaticDel("")

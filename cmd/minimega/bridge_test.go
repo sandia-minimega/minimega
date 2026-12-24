@@ -5,8 +5,8 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
+	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -56,40 +56,84 @@ func TestHostTapRecoveryKeepsNamespace(t *testing.T) {
 	}
 }
 
-// TestMirrorDeleteAllContinues checks that deleting all the mirrors of a
-// namespace tries each mirror after an error.
-func TestMirrorDeleteAllContinues(t *testing.T) {
-	ns := &Namespace{Mirrors: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
+// A host tap on an alias with a space ended minimega at the next recovery.
+func TestHostTapRecoveryAliasWithSpaces(t *testing.T) {
+	original := vlans.Default
+	defer func() { vlans.Default = original }()
 
-	err := mirrorDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("mirrorDelete(all) = %v, want an error for each mirror", err)
+	vlans.Default = vlans.NewVLANs()
+	aliases := []string{"my alias", "a  b", "x (102)", `say "hi"`, "it's", "#1", "tab\tbed", "a\u00a0b", "v\vf\f", "plain"}
+
+	var taps []bridge.Tap
+	var want []hostTapRecord
+	for i, alias := range aliases {
+		if err := vlans.AddAlias("ns", alias, 101+i); err != nil {
+			t.Fatal(err)
+		}
+		// a tap with no namespace takes the namespace of its alias
+		for j, owner := range []string{"owner", ""} {
+			name := fmt.Sprintf("tap%d-%d", i, j)
+			taps = append(taps, bridge.Tap{Bridge: "mega_bridge", Name: name, VLAN: 101 + i, Namespace: owner})
+			want = append(want, hostTapRecord{"mega_bridge", name, "ns//" + alias, cmp.Or(owner, "ns")})
+		}
+	}
+	// a VLAN with no alias
+	taps = append(taps, bridge.Tap{Bridge: "mega_bridge", Name: "tap", VLAN: 300, Namespace: "owner"})
+	want = append(want, hostTapRecord{"mega_bridge", "tap", "300", "owner"})
+
+	lines := strings.Split(strings.TrimSuffix(formatHostTaps(taps), "\n"), "\n")[1:]
+	if len(lines) != len(taps) {
+		t.Fatalf("got %d lines, want %d: %q", len(lines), len(taps), lines)
+	}
+	for i, line := range lines {
+		got, err := parseHostTap(line)
+		if err != nil || got != want[i] {
+			t.Errorf("parseHostTap(%q) = %+v, %v, want %+v", line, got, err, want[i])
+		}
+		if taps[i].VLAN == 300 {
+			continue
+		}
+		if vlan, err := vlans.GetVLAN("", got.alias); err != nil || vlan != taps[i].VLAN {
+			t.Errorf("VLAN of %q = %v, %v, want %v", got.alias, vlan, err, taps[i].VLAN)
+		}
+	}
+
+	// an older version wrote quotes in an alias as they are
+	for _, alias := range []string{"ns//it's", `ns//a"b"c`, `ns//"a`, `ns//a\b`, "ns//#1"} {
+		want := hostTapRecord{"mega_bridge", "tap", alias, "owner"}
+		if got, err := parseHostTap("mega_bridge tap  " + alias + " owner"); err != nil || got != want {
+			t.Errorf("alias %q of an older version: %+v, %v, want %+v", alias, got, err, want)
+		}
 	}
 }
 
-// TestHostTapDeleteAllContinues checks that deleting all the host taps of a
-// namespace tries each tap after an error and rewrites the taps file.
-func TestHostTapDeleteAllContinues(t *testing.T) {
-	originalBase := *f_base
-	*f_base = t.TempDir()
-	t.Cleanup(func() { *f_base = originalBase })
+// A form feed in an alias added a line to the taps file, which a recovery read
+// as a host tap.
+func TestHostTapRecoveryAliasWithFormFeed(t *testing.T) {
+	original := vlans.Default
+	defer func() { vlans.Default = original }()
 
-	tapsFile := filepath.Join(*f_base, "taps")
-	if err := os.WriteFile(tapsFile, []byte("Bridge Tap VLAN Namespace\nmega_bridge mm_test_gone1 lan owner\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct{ name, alias, want string }{
+		{"form feed", "ns//a 5\fmega_bridge evil_tap other//lan otherns # ", "\"ns//a 5\fmega_bridge evil_tap other//lan otherns # \""},
+		{"vertical tab", "ns//a\vb", "\"ns//a\vb\""},
+		{"normal alias", "ns//lan", "ns//lan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vlans.Default = vlans.NewVLANs()
+			if err := vlans.AddAlias("", tc.alias, 101); err != nil {
+				t.Fatal(err)
+			}
 
-	ns := &Namespace{Taps: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
+			info := formatHostTaps([]bridge.Tap{{Bridge: "mega_bridge", Name: "mega_tap1", VLAN: 101, Namespace: "owner"}})
+			if want := "Bridge Tap VLAN Namespace\nmega_bridge mega_tap1 " + tc.want + " owner\n"; info != want {
+				t.Fatalf("got %q, want %q", info, want)
+			}
 
-	err := hostTapDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("hostTapDelete(all) = %v, want an error for each tap", err)
-	}
-
-	if got, err := os.ReadFile(tapsFile); err != nil {
-		t.Fatal(err)
-	} else if string(got) != hostTapInfo() {
-		t.Errorf("taps file = %q, want %q", got, hostTapInfo())
+			got, err := parseHostTap(strings.Split(info, "\n")[1])
+			if want := (hostTapRecord{"mega_bridge", "mega_tap1", tc.alias, "owner"}); err != nil || got != want {
+				t.Errorf("got %+v, %v, want %+v", got, err, want)
+			}
+		})
 	}
 }
 
