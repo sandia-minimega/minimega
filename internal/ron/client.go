@@ -166,7 +166,8 @@ func (c *Client) Matches(f *Filter) bool {
 		return true
 	}
 
-	if f.UUID != "" && f.UUID != c.UUID {
+	// "cc filter" writes the UUID in lower case, and a VM can have upper case
+	if f.UUID != "" && !strings.EqualFold(f.UUID, c.UUID) {
 		log.Debug("failed match on UUID: %v != %v", f.UUID, c.UUID)
 		return false
 	}

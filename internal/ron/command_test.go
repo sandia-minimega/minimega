@@ -70,13 +70,15 @@ func TestFilterString(t *testing.T) {
 }
 
 func TestClientMatches(t *testing.T) {
-	c := &Client{UUID: "a", Hostname: "b", Arch: "amd64", OS: "linux"}
+	c := &Client{UUID: "A", Hostname: "b", Arch: "amd64", OS: "linux"}
 
 	for _, tc := range []struct {
 		filter Filter
 		want   bool
 	}{
-		{Filter{UUID: "a", Hostname: "b", Arch: "amd64", OS: "linux"}, true},
+		{Filter{UUID: "A", Hostname: "b", Arch: "amd64", OS: "linux"}, true},
+		// Bug: a filter in lower case did not match a UUID with upper case
+		{Filter{UUID: "a"}, true},
 		{Filter{UUID: "x"}, false},
 		{Filter{Hostname: "x"}, false},
 		{Filter{Arch: "amd64"}, true},
