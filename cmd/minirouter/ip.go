@@ -16,6 +16,11 @@ import (
 
 const (
 	INTERFACE_STATS_PERIOD = time.Second
+
+	// DHCLIENT_PID is the pid file of the dhclient of an interface. The AppArmor
+	// profile of dhclient allows only names of this form, and the images of
+	// misc/uminirouter have no /run.
+	DHCLIENT_PID = "/var/run/dhclient.minirouter-%v.pid"
 )
 
 var (
@@ -131,15 +136,12 @@ func ipDel(idx int, ip string) error {
 		}
 	}
 
-	// TODO: Need to send release ip reservation to dhcp server
+	cmd := exec.Command("ip", "addr", "del", ip, "dev", iface)
 	if ip == "dhcp" {
-		out, err := exec.Command("dhclient", "-r", iface).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("%v: %v", err, string(out))
-		}
-		return nil
+		// release the lease and end the dhclient of this interface only
+		cmd = exec.Command("dhclient", "-r", "-pf", fmt.Sprintf(DHCLIENT_PID, iface), iface)
 	}
-	out, err := exec.Command("ip", "addr", "del", ip, "dev", iface).CombinedOutput()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, string(out))
 	}
@@ -171,16 +173,26 @@ func ipAdd(idx int, ip string) error {
 		if iface == "lo" {
 			return errors.New("Cannot put dhcp on Loopback interface")
 		}
-		return exec.Command("dhclient", iface).Run()
+		if slices.Contains(IPs[idx], ip) {
+			return nil // its dhclient runs until the next flush
+		}
+		err := exec.Command("dhclient", "-pf", fmt.Sprintf(DHCLIENT_PID, iface), iface).Run()
+		if err != nil {
+			return err
+		}
+	} else {
+		// each commit has all addresses: replace keeps one that the interface has
+		out, err = exec.Command("ip", "addr", "replace", ip, "dev", iface).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%v: %v", err, string(out))
+		}
 	}
 
-	// each commit has all addresses: replace keeps one that the interface has
-	out, err = exec.Command("ip", "addr", "replace", ip, "dev", iface).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %v", err, string(out))
-	}
-
-	if !slices.Contains(IPs[idx], ip) {
+	if ip == "dhcp" {
+		// a flush runs from the end: the release of a lease removes the other
+		// IPv4 addresses of the interface too, so it must come last
+		IPs[idx] = slices.Insert(IPs[idx], 0, ip)
+	} else if !slices.Contains(IPs[idx], ip) {
 		IPs[idx] = append(IPs[idx], ip)
 	}
 	return nil
