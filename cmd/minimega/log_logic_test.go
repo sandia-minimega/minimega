@@ -275,3 +275,51 @@ func TestLogCommandsRace(t *testing.T) {
 		})
 	})
 }
+
+func TestLogMeshCommand(t *testing.T) {
+	ns := sysTLogs(t)
+	if err := setupMeshageLogging(""); err != nil || logMeshNode != "" {
+		t.Errorf("no node: %v, %q", err, logMeshNode)
+	}
+	if err := setupMeshageLogging(hostname); err == nil {
+		t.Error("the node logs to itself")
+	}
+	logLevel = log.DEBUG
+	if err := setupMeshageLogging("gone"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := log.GetLevel("meshage"); err != nil || got != log.INFO {
+		t.Errorf("level of the mesh logger = %v, %v, want info", got, err)
+	}
+	if got, want := runCmdOK(t, ns, "log mesh")[0].Response, "sending all logs to node gone"; got != want {
+		t.Errorf("log mesh = %q, want %q", got, want)
+	}
+	// a refused node keeps the logger
+	if got, want := runCmdErr(t, ns, "log mesh "+hostname), "cannot use self as destination node for mesh logging"; got != want {
+		t.Errorf("error %q, want %q", got, want)
+	}
+	if got, want := runCmdOK(t, ns, "log mesh")[0].Response, "sending all logs to node gone"; got != want {
+		t.Errorf("log mesh = %q, want %q", got, want)
+	}
+	if _, err := log.GetLevel("meshage"); err != nil {
+		t.Errorf("the mesh logger is gone: %v", err)
+	}
+	runCmdOK(t, ns, "clear log mesh")
+	if got, want := runCmdOK(t, ns, "log mesh")[0].Response, "mesh logging disabled"; got != want {
+		t.Errorf("log mesh = %q, want %q", got, want)
+	}
+	if _, err := log.GetLevel("meshage"); err == nil {
+		t.Error("the mesh logger is still there")
+	}
+	// a new node replaces the old one: the mesh of a node with no name has only that node
+	if err := setupMeshageLogging("gone"); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, ns, `log mesh ""`)
+	if got, want := runCmdOK(t, ns, "log mesh")[0].Response, "mesh logging disabled"; got != want {
+		t.Errorf("log mesh = %q, want %q", got, want)
+	}
+	if _, err := log.GetLevel("meshage"); err == nil {
+		t.Error("the logger of the old node is still there")
+	}
+}
