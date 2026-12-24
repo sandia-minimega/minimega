@@ -346,8 +346,8 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 					return
 				}
 			case <-meshageExpired():
-				// Didn't hear back from any node within the timeout
-				log.Error("timed out waiting for %v to launch VMs", host)
+				// Didn't hear back from the node within the timeout
+				out <- errResp(fmt.Errorf("timed out waiting for %v to launch VMs", host))
 				return
 			}
 		}

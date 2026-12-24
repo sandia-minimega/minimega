@@ -329,3 +329,30 @@ func TestMeshSendFileStream(t *testing.T) {
 		})
 	}
 }
+
+// meshTLaunch launches n VMs on host and returns the responses.
+func meshTLaunch(t *testing.T, host string, n int) []string {
+	t.Helper()
+
+	var resps minicli.Responses
+	polltest.Within(t, "the launch", func() {
+		for r := range meshageLaunch(host, "mesh-launch", &QueuedVMs{Names: make([]string, n)}) {
+			resps = append(resps, r...)
+		}
+	})
+
+	return meshTRows(resps)
+}
+
+// Bug: a launch that timed out gave no response, so the scheduler counted no
+// failure.
+func TestMeshLaunchTimeout(t *testing.T) {
+	net := meshTStart(t)
+	net.Join("kn1", nil)
+	meshTTimeout(t, 100*time.Millisecond)
+
+	want := []string{hostname + "||timed out waiting for kn1 to launch VMs"}
+	if diff := cmp.Diff(want, meshTLaunch(t, "kn1", 1)); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+}
