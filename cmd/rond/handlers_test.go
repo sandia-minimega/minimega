@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -179,6 +180,68 @@ func runCLIOK(t testing.TB, line string) *minicli.Response {
 	return resp
 }
 
+func write(t *testing.T, name, data string) {
+	t.Helper()
+
+	name = filepath.Join(*f_path, name)
+	if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCommandErrors checks that a command with an error posts nothing.
+func TestCommandErrors(t *testing.T) {
+	newRond(t)
+	write(t, "a", "")
+	outside := *f_path + "-outside"
+	if err := os.Mkdir(outside, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(outside) })
+
+	refused := "can only send files from " + *f_path
+	for line, want := range map[string]string{
+		"kill x":             `strconv.Atoi: parsing "x": invalid syntax`,
+		"filter x":           "malformed id=value pair: x",
+		"filter x=1":         "unknown filter `x`",
+		"send b*":            "non-existent files " + *f_path + "/b*",
+		"send [":             "non-existent files " + *f_path + "/[",
+		"send ../x":          refused,
+		"send /etc/hostname": refused,
+		// a folder whose name starts with the name of the folder of rond
+		"send " + outside: refused,
+		"responses x":     `strconv.Atoi: parsing "x": invalid syntax`,
+		"responses 1":     "open " + *f_path + "/miniccc_responses/1: no such file or directory",
+	} {
+		if got := runCLI(t, line).Error; got != want {
+			t.Errorf("%v: error = %q, want %q", line, got, want)
+		}
+	}
+
+	if n := len(rond.GetCommands()); n != 0 {
+		t.Errorf("%v commands posted, want 0", n)
+	}
+	if f := filter.Load(); f != nil {
+		t.Errorf("filter = %v after an error", f)
+	}
+}
+
+// With a path such as ./rond, send refused each relative file name.
+func TestSendRelativePath(t *testing.T) {
+	newRond(t)
+	t.Chdir(t.TempDir())
+	*f_path = "./rond"
+	write(t, "d/a", "")
+
+	runCLIOK(t, "send d/a")
+	if got := rond.GetCommand(1).FilesSend; !slices.Equal(got, []string{"d/a"}) {
+		t.Errorf("files = %q, want d/a", got)
+	}
+}
+
 // The filter had no lock for the clients of the command socket.
 func TestFilterRace(t *testing.T) {
 	newRond(t)
@@ -260,4 +323,35 @@ func TestCheckpointChanges(t *testing.T) {
 			waitCheckpoint(t, done, tc.want)
 		})
 	}
+}
+
+// FuzzSend checks that send posts only files in the folder of rond.
+func FuzzSend(f *testing.F) {
+	for _, s := range []string{"a", "*", "../*", "/etc/*", "d/../../*", "d/*/../a", "./a", "[", "", "../rond-other/a", "../rond-other/*"} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, s string) {
+		newRond(t)
+		*f_path = filepath.Join(*f_path, "rond")
+		for _, name := range []string{"a", "d/a", "../rond-other/a"} {
+			write(t, name, "")
+		}
+
+		c, err := minicli.Compile("send a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.StringArgs["file"] = s
+		for range minicli.ProcessCommand(c) {
+		}
+
+		for _, cmd := range rond.GetCommands() {
+			for _, name := range cmd.FilesSend {
+				if _, err := os.Lstat(filepath.Join(*f_path, name)); err != nil || !filepath.IsLocal(name) {
+					t.Errorf("send %q posts %q: %v", s, name, err)
+				}
+			}
+		}
+	})
 }

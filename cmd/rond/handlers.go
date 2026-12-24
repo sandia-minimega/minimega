@@ -200,7 +200,7 @@ Send one or more files. Supports globs such as:
 			}
 			arg = filepath.Clean(arg)
 
-			if !strings.HasPrefix(arg, *f_path) {
+			if rel, err := filepath.Rel(*f_path, arg); err != nil || !filepath.IsLocal(rel) {
 				return fmt.Errorf("can only send files from %v", *f_path)
 			}
 
