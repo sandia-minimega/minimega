@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -298,5 +299,33 @@ func TestMeshSendDuplicateHost(t *testing.T) {
 	got = meshTRows(runCmd(t, nil, "mesh send all,all echo hi"))
 	if diff := cmp.Diff([]string{hostname + "||wildcard included amongst list of recipients"}, got); diff != "" {
 		t.Errorf("responses to all,all (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: "file stream" over the mesh gave only the first part of a file, with no
+// error.
+func TestMeshSendFileStream(t *testing.T) {
+	net := meshTStart(t)
+	meshTPeer(t, net, "kn1", meshTRemote("kn1"))
+
+	for _, tc := range []struct {
+		name, wantErr string
+		size          int
+	}{
+		{"one part", "", iomeshage.PART_SIZE},
+		{"two parts", "the mesh sent only the first of 2 responses", iomeshage.PART_SIZE + 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Repeat([]byte("0123456789abcde"), iomeshage.PART_SIZE/15+1)[:tc.size]
+			cliTWrite(t, *f_iomBase, "f", string(data))
+
+			resps := runCmd(t, nil, "mesh send kn1 file stream f")
+			if diff := cmp.Diff([]string{"kn1||" + tc.wantErr}, meshTRows(resps)); diff != "" {
+				t.Fatalf("responses (-want +got):\n%s", diff)
+			}
+			if got, _ := resps[0].Data.([]byte); !bytes.Equal(got, data[:iomeshage.PART_SIZE]) {
+				t.Errorf("got %d bytes, want the first %d bytes of the file", len(got), iomeshage.PART_SIZE)
+			}
+		})
 	}
 }

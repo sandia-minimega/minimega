@@ -261,18 +261,25 @@ func TestNestedCommandLimits(t *testing.T) {
 }
 
 // TestMeshageExecManyResponses checks that a command with more than one
-// response sends the first and logs the others.
+// response sends the first with an error, and logs the others.
 func TestMeshageExecManyResponses(t *testing.T) {
 	ns := cliTNamespace(t, "mesh-many-responses")
 	logged := cliTLog(t)
-	file := cliTWrite(t, t.TempDir(), "f.mm", "echo one\necho two\n")
 
-	resp := meshageExec(meshageCommand{Command: minicli.Command{Original: "read " + file, Namespace: ns.Name}, TID: 7})
-	if resp.Response.Response != "one" || resp.Error != "" || resp.TID != 7 {
-		t.Errorf("response = %q, error %q, TID %d; want one, no error, 7", resp.Response.Response, resp.Error, resp.TID)
-	}
-	if n := logged("unsure how to process multiple responses"); n != 1 {
-		t.Errorf("the error was logged %d times, want 1", n)
+	for i, tc := range []struct{ script, want, wantErr string }{
+		{"echo one\necho two\n", "one", "the mesh sent only the first of 2 responses"},
+		// an error of the first response stays
+		{"mesh timeout x\necho two\n", "", `strconv.Atoi: parsing "x": invalid syntax`},
+	} {
+		file := cliTWrite(t, t.TempDir(), "f.mm", tc.script)
+
+		resp := meshageExec(meshageCommand{Command: minicli.Command{Original: "read " + file, Namespace: ns.Name}, TID: 7})
+		if resp.Response.Response != tc.want || resp.Error != tc.wantErr || resp.TID != 7 {
+			t.Errorf("response = %q, error %q, TID %d; want %q, %q, 7", resp.Response.Response, resp.Error, resp.TID, tc.want, tc.wantErr)
+		}
+		if n := logged("unsure how to process multiple responses"); n != i+1 {
+			t.Errorf("the error was logged %d times, want %d", n, i+1)
+		}
 	}
 }
 

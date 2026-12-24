@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -74,14 +75,17 @@ func meshageExec(mCmd meshageCommand) meshageResponse {
 		return fail("no response to command from mesh: `%s`", mCmd.Original)
 	}
 
-	if len(resps) > 1 || len(resps[0]) > 1 {
-		// This should never happen because the only commands that
-		// return multiple responses are `read` and `mesh send` which
-		// aren't supposed to be sent across meshage.
+	resp := *resps[0][0]
+
+	if n := len(slices.Concat(resps...)); n > 1 {
+		// Only one response goes back. `file stream` gives one for each part of
+		// a file. `read` and `mesh send` do not run across meshage.
 		log.Error("unsure how to process multiple responses!!")
+		if resp.Error == "" {
+			resp.Error = fmt.Sprintf("the mesh sent only the first of %d responses", n)
+		}
 	}
 
-	resp := *resps[0][0]
 	if resp.Host == "" {
 		// A failed preprocessor gives no host, and the source matches responses by host
 		resp.Host = hostname
