@@ -754,6 +754,20 @@ func TestCCTunnelCommands(t *testing.T) {
 	runCmdOK(t, ns, "cc tunnel close vm 2")
 }
 
+// Bug: "cc tunnel list" split an IPv6 destination at its first colon.
+func TestCCTunnelListIPv6(t *testing.T) {
+	ns := nsTNew(t, "cctunnel6")
+	ccTVM(t, ns, 1, "vm", &ccTGuest{tunnel: true})
+	port := strconv.Itoa(freeTCPPort(t))
+	runCmdOK(t, ns, "cc tunnel vm "+port+" [fd00::1] 80")
+
+	want := [][]string{{"vm", "1", port, "[fd00::1]", "80"}}
+	polltest.Until(t, "the tunnel is there", func() bool { return len(ccTTable(t, ns, "cc tunnel list vm")) == 1 })
+	if diff := cmp.Diff(want, ccTTable(t, ns, "cc tunnel list vm")); diff != "" {
+		t.Errorf("cc tunnel list (-want +got):\n%s", diff)
+	}
+}
+
 func TestCCListenCommand(t *testing.T) {
 	ns := nsTNew(t, "cclisten")
 	port := strconv.Itoa(freeTCPPort(t))

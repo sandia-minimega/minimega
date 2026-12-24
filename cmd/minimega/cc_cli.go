@@ -566,14 +566,16 @@ func cliCCTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			sort.Ints(ids)
 
 			for _, id := range ids {
-				tokens := strings.Split(forwards[id], ":")
+				// source:host:destination, where an IPv6 host has colons too
+				src, dst, _ := strings.Cut(forwards[id], ":")
+				i := strings.LastIndex(dst, ":")
 
 				resp.Tabular = append(resp.Tabular, []string{
 					name,
 					strconv.Itoa(id),
-					tokens[0],
-					tokens[1],
-					tokens[2],
+					src,
+					dst[:i],
+					dst[i+1:],
 				})
 			}
 		}
