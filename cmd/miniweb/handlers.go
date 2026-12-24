@@ -648,6 +648,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		tty, err := pty.Start(cmd)
 		if err != nil {
 			log.Error("start failed: %v", err)
+			http.Error(w, "unable to start the console", http.StatusInternalServerError)
 			return
 		}
 
@@ -656,7 +657,6 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		log.Info("spawned new minimega console, pid = %v", pid)
 
 		ptyMu.Lock()
-		defer ptyMu.Unlock()
 		ptys[pid] = tty
 		ptyReapers[pid] = time.AfterFunc(consoleAttachTimeout, func() {
 			ptyMu.Lock()
@@ -673,6 +673,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 			cmd.Process.Kill()
 			cmd.Wait()
 		})
+		ptyMu.Unlock()
 
 		data := struct{ Pid int }{
 			Pid: pid,
@@ -716,7 +717,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		log.Info("resize %v to %vx%x", pid, cols, rows)
+		log.Info("resize %v to %vx%v", pid, cols, rows)
 
 		ws := struct {
 			R, C, X, Y uint16
@@ -732,6 +733,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		if errno != 0 {
 			log.Error("unable to set winsize: %v", syscall.Errno(errno))
 			http.Error(w, "set winsize failed", http.StatusInternalServerError)
+			return
 		}
 
 		// make sure winsize gets processed, hopefully the user isn't typing...
@@ -743,6 +745,8 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		websocket.Handler(consoleWsHandler(tty, pid)).ServeHTTP(w, r)
 
 		return
+	default:
+		http.NotFound(w, r)
 	}
 }
 
