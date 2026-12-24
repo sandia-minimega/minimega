@@ -14,40 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
-
-func TestCommandSocketSkipsInvalidCommand(t *testing.T) {
-	defer func() {
-		dnsmasqData = &Dnsmasq{DHCP: map[string]*Dhcp{}, DNS: map[string][]string{}, RAD: map[string]bool{}}
-	}()
-
-	client, server := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		commandSocketHandle(server)
-		close(done)
-	}()
-
-	client.SetDeadline(time.Now().Add(5 * time.Second))
-
-	// a command this minirouter does not know must not stop the ones after it
-	for _, cmd := range []string{"dnsmasq flush", "no such command", `dnsmasq custom "x=1"`} {
-		if _, err := fmt.Fprintln(client, cmd); err != nil {
-			t.Fatalf("write %q: %v", cmd, err)
-		}
-	}
-	client.Close()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("command socket handler blocked after an invalid command")
-	}
-	if len(dnsmasqData.Custom) != 1 || dnsmasqData.Custom[0] != "x=1" {
-		t.Errorf("command after the invalid one not applied: %q", dnsmasqData.Custom)
-	}
-}
 
 // fakeListener returns the queued Accept results in order.
 type fakeListener struct {
@@ -146,6 +116,37 @@ func (l countListener) Accept() (net.Conn, error) {
 func (c countConn) Close() error {
 	defer func() { c.closed <- struct{}{} }()
 	return c.Conn.Close()
+}
+
+// The daemon runs the lines of the file that "minirouter -u" gets.
+func TestUpdate(t *testing.T) {
+	logs := newGuest(t)
+	path, closed := serve(t)
+
+	file := filepath.Join(t.TempDir(), "config")
+	// a line that minirouter does not know does not stop the lines after it, but
+	// a line that is too long does
+	config := "# a comment\n\ndnsmasq upstream 8.8.8.8\nnosuch\ndnsmasq dns 10.0.0.5 h\n" + strings.Repeat("x", 1<<16) + "\ndnsmasq upstream 9.9.9.9\n"
+	if err := os.WriteFile(file, []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := update(path, file); err != nil && !errors.Is(err, os.ErrClosed) {
+		t.Fatal(err)
+	}
+	polltest.Within(t, "the commit", func() { <-closed })
+
+	if d := cmp.Diff("8.8.8.8", dnsmasqData.Upstream); d != "" {
+		t.Errorf("upstream (-want +got):\n%s", d)
+	}
+	if d := cmp.Diff(map[string][]string{"h": {"10.0.0.5"}}, dnsmasqData.DNS); d != "" {
+		t.Errorf("DNS (-want +got):\n%s", d)
+	}
+	got := logs.String()
+	for _, want := range []string{"invalid command: `nosuch`", "bufio.Scanner: token too long"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log = %q, want %q", got, want)
+		}
+	}
 }
 
 // Bug: update did not return the error of the copy.
