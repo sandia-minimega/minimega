@@ -39,9 +39,12 @@ const (
 	// Android Emulator's QEMU backend does not support minimega's KVM default
 	// e1000 NIC. Use virtio-net-pci for Android tap-backed NICs.
 	DefaultAndroidNetDriver = "virtio-net-pci"
+)
 
-	AndroidQMPConnectRetry = 300
-	AndroidQMPConnectDelay = 100
+// The connection to QMP. These are variables so that tests can replace them.
+var (
+	androidQMPConnectRetry = 300
+	androidQMPConnectDelay = 100 * time.Millisecond
 )
 
 type AndroidVM struct {
@@ -95,10 +98,6 @@ func NewAndroid(name, namespace string, config VMConfig) (*AndroidVM, error) {
 	}
 
 	return vm, nil
-}
-
-func (vm *AndroidVM) Config() *BaseConfig {
-	return &vm.BaseConfig
 }
 
 func (vm *AndroidVM) Copy() VM {
@@ -331,16 +330,17 @@ func (vm *AndroidVM) Disconnect(cc *ron.Server) error {
 }
 
 func (vm *AndroidVM) ProcStats() (map[int]*ProcStats, error) {
-	if vm.Pid <= 0 {
+	pid := vm.GetPID()
+	if pid <= 0 {
 		return nil, errors.New("android VM has no PID")
 	}
 
-	p, err := GetProcStats(vm.Pid)
+	p, err := GetProcStats(pid)
 	if err != nil {
 		return nil, err
 	}
 
-	return map[int]*ProcStats{vm.Pid: p}, nil
+	return map[int]*ProcStats{pid: p}, nil
 }
 
 func (vm *AndroidVM) WriteConfig(w io.Writer) error {
@@ -360,9 +360,13 @@ func (vm *AndroidVM) WriteConfig(w io.Writer) error {
 func (vm *AndroidVM) launch() error {
 	log.Info("launching android vm: %v", vm.ID)
 
-	if vm.State == VM_BUILDING {
+	// the folder is also missing after a launch that could not make it
+	if fi, err := os.Stat(vm.instancePath); err != nil || !fi.IsDir() || vm.State == VM_BUILDING {
 		if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-			return fmt.Errorf("unable to create VM dir: %v", err)
+			// setErrorf writes the state in the folder. Without the new state,
+			// a kill waits forever for a process.
+			vm.State = VM_ERROR
+			return vm.setRecoverableErrorf("unable to create VM dir: %v", err)
 		}
 
 		if err := vm.createInstancePathAlias(); err != nil {
@@ -381,12 +385,6 @@ func (vm *AndroidVM) launch() error {
 	emulator, err := findAndroidTool(vm.EmulatorPath, "emulator")
 	if err != nil {
 		return vm.setErrorf("android emulator not found: %v", err)
-	}
-
-	// adb is not strictly required to exec the emulator, but validating it here
-	// catches common broken Android runtime configurations early.
-	if _, err := findAndroidTool(vm.ADBPath, "adb"); err != nil {
-		return vm.setErrorf("android adb not found: %v", err)
 	}
 
 	// Android reuses KVMConfig/qemuArgs for backend QEMU arguments, so apply
@@ -471,7 +469,7 @@ func (vm *AndroidVM) launch() error {
 		return vm.setErrorf("unable to connect to android QMP socket: %v", err)
 	}
 
-	go vm.qmpLogger()
+	go vm.qmpLogger(vm.q)
 
 	vm.waitToKill(cmd, waitChan)
 
@@ -583,9 +581,9 @@ func (vm *AndroidVM) androidEnv() []string {
 }
 
 func (vm *AndroidVM) connectQMP() (err error) {
-	delay := AndroidQMPConnectDelay * time.Millisecond
+	delay := androidQMPConnectDelay
 
-	for count := 0; count < AndroidQMPConnectRetry; count++ {
+	for count := 0; count < androidQMPConnectRetry; count++ {
 		vm.q, err = qmp.Dial(vm.path("qmp"))
 		if err == nil {
 			log.Debug("android qmp dial to %v successful", vm.ID)
@@ -613,6 +611,11 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 		vm.lock.Lock()
 		defer vm.lock.Unlock()
 
+		// after a new start, the state is that of the new emulator
+		if vm.cmd != cmd {
+			return
+		}
+
 		// Check if the process quit for some reason other than being killed.
 		if err != nil && err.Error() != "signal: killed" {
 			vm.setErrorf("android emulator exited: %v", err)
@@ -625,13 +628,16 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 }
 
 func (vm *AndroidVM) waitToKill(cmd *exec.Cmd, done chan struct{}) {
+	// a relaunch replaces vm.kill
+	kill := vm.kill
+
 	go func() {
 		defer vm.cond.Signal()
 
 		select {
 		case <-done:
 			log.Info("android VM %v exited", vm.ID)
-		case <-vm.kill:
+		case <-kill:
 			log.Info("killing android VM %v", vm.ID)
 
 			if cmd.Process != nil {
@@ -643,8 +649,9 @@ func (vm *AndroidVM) waitToKill(cmd *exec.Cmd, done chan struct{}) {
 	}()
 }
 
-func (vm *AndroidVM) qmpLogger() {
-	for v := vm.q.Message(); v != nil; v = vm.q.Message() {
+// qmpLogger logs the messages of q, because a relaunch replaces vm.q.
+func (vm *AndroidVM) qmpLogger(q qmp.Conn) {
+	for v := q.Message(); v != nil; v = q.Message() {
 		log.Info("Android VM %v received asynchronous QMP message: %v", vm.ID, v)
 	}
 }

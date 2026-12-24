@@ -47,7 +47,7 @@ func CPUs(qemu, machine string) (map[string]bool, error) {
 
 	res, err := caps(name, cmd, parseCPUs)
 	if err != nil && machine == "" {
-		return nil, errors.New("unable to determine valid QEMU CPUs, try configuring machine first")
+		return nil, fmt.Errorf("unable to determine valid QEMU CPUs, try configuring machine first: %w", err)
 	} else if err != nil {
 		return nil, fmt.Errorf("unable to determine valid QEMU CPUs -- %v", err)
 	}
@@ -123,6 +123,10 @@ func caps(name string, cmd []string, fn parser) (map[string]bool, error) {
 
 	out, err := exec.Command(cmd[0], cmd[1:]...).CombinedOutput()
 	if err != nil {
+		if line := firstLine(out); line != "" {
+			return nil, fmt.Errorf("%w: %s", err, line)
+		}
+
 		return nil, err
 	}
 
@@ -133,6 +137,15 @@ func caps(name string, cmd []string, fn parser) (map[string]bool, error) {
 
 	cache[name] = res
 	return copyCapabilities(res), nil
+}
+
+// firstLine returns the first line of out that is not empty, at most 200
+// characters of it.
+func firstLine(out []byte) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	runes := []rune(strings.TrimSpace(line))
+
+	return string(runes[:min(len(runes), 200)])
 }
 
 func parseCPUs(r io.Reader) (map[string]bool, error) {
@@ -205,6 +218,9 @@ func parseNICs(r io.Reader) (map[string]bool, error) {
 		}
 
 		res[strings.Trim(fields[1], `",`)] = true
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
 
 	return res, nil

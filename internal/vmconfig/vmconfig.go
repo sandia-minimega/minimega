@@ -10,9 +10,12 @@
 package vmconfig
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/scanner"
 
@@ -32,25 +35,21 @@ type Config struct {
 	Constraints []string // constraints used when parsing file
 }
 
-// matches tests whether c matches the constraints.
+// matches tests whether c matches all the constraints. A constraint "!x" matches
+// when x is not a constraint of c.
 func (c *Config) matches(constraints []string) bool {
-outer:
 	for _, v := range constraints {
-		for _, v2 := range c.Constraints {
-			if strings.HasPrefix(v, "!") && v[1:] == v2 {
-				// explicitly matched a ! rule -- return immediately
-				return false
-			} else if v == v2 {
-				// matched this constraint, check the next one
-				continue outer
-			}
+		name, negated := strings.CutPrefix(v, "!")
+		if negated && (name == "" || strings.ContainsAny(name, "!,")) {
+			// not the name of one constraint
+			return false
 		}
 
-		// didn't match this constraint
-		return false
+		if slices.Contains(c.Constraints, name) == negated {
+			return false
+		}
 	}
 
-	// must have matched all constraints
 	return true
 }
 
@@ -59,12 +58,34 @@ outer:
 func ReadConfig(path string, constraints ...string) (c Config, err error) {
 	c.Path = path
 	c.Constraints = constraints
-	err = read(path, "", &c)
+	err = read(path, "", nil, &c)
 	return
 }
 
+// errReader reads from r and keeps the first error that is not io.EOF.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF && e.err == nil {
+		e.err = err
+	}
+
+	return n, err
+}
+
+// source is a config file and the folder that it is read from. Through a link, a
+// file can be in two folders and have different parents in each one.
+type source struct {
+	file, dir os.FileInfo
+}
+
 // reentrant read routine. Will be called recursively if a 'parents' key exists in the config file
-func read(path, prev string, c *Config) error {
+// chain has the files that are being read, from the head config to prev.
+func read(path, prev string, chain []source, c *Config) error {
 	f, err := os.Open(path)
 	if err != nil {
 		// file doesn't exist, let's try some path magic
@@ -85,14 +106,54 @@ func read(path, prev string, c *Config) error {
 	}
 	defer f.Close()
 
+	file, err := f.Stat()
+	dir, dirErr := os.Stat(filepath.Dir(path))
+	if err := errors.Join(err, dirErr); err != nil {
+		return err
+	}
+	for _, p := range chain {
+		if os.SameFile(p.file, file) && os.SameFile(p.dir, dir) {
+			return fmt.Errorf("config %v is its own parent", path)
+		}
+	}
+	chain = append(chain, source{file, dir})
+
+	return parse(f, path, chain, c)
+}
+
+// parse adds the config that it reads from f to c. path is the path of the config,
+// and chain has the files that are being read, this config included.
+func parse(f io.Reader, path string, chain []source, c *Config) error {
+	// the scanner only prints a read error
+	r := &errReader{r: f}
+
 	var s scanner.Scanner
-	s.Init(f)
+	s.Init(r)
 	s.Filename = path
 	s.Mode ^= scanner.SkipComments // don't skip comments
+
+	// the scanner gives a string or a comment with no end as a normal token
+	var noEnd error
+	s.Error = func(s *scanner.Scanner, msg string) {
+		pos := s.Position
+		if !pos.IsValid() {
+			pos = s.Pos()
+		}
+
+		if r.err == nil && strings.HasSuffix(msg, "not terminated") {
+			noEnd = fmt.Errorf("%v malformed config: %s", pos, msg)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "%s: %s\n", pos, msg)
+	}
 
 	var constraints []string
 
 	for tok := s.Scan(); tok != scanner.EOF; tok = s.Scan() {
+		if noEnd != nil {
+			return noEnd
+		}
+
 		if tok == scanner.Comment {
 			// look for +build tags
 			txt := s.TokenText()
@@ -118,6 +179,9 @@ func read(path, prev string, c *Config) error {
 		}
 
 		tok = s.Scan()
+		if noEnd != nil {
+			return noEnd
+		}
 		if tok != scanner.String && tok != scanner.RawString {
 			return fmt.Errorf("%v malformed config %s, expected string, got %s", s.Pos(), s.TokenText(), scanner.TokenString(tok))
 		}
@@ -135,7 +199,7 @@ func read(path, prev string, c *Config) error {
 		case "parents":
 			for _, i := range d {
 				log.Infoln("reading config:", i)
-				err = read(i, path, c)
+				err := read(i, path, chain, c)
 				c.Parents = append(c.Parents, i)
 				if err != nil {
 					return err
@@ -161,5 +225,5 @@ func read(path, prev string, c *Config) error {
 			return fmt.Errorf("invalid key %s", k)
 		}
 	}
-	return nil
+	return r.err
 }

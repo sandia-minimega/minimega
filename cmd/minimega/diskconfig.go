@@ -87,6 +87,11 @@ func ParseDiskConfig(spec string, snapshot bool) (*DiskConfig, error) {
 		return nil, err
 	}
 
+	// an empty path would give the files folder
+	if p == "" {
+		return nil, errors.New("malformed diskspec")
+	}
+
 	log.Debug(`got path="%v", interface="%v", cache="%v"`, p, i, c)
 
 	p = checkPath(p)
@@ -128,7 +133,7 @@ func (c DiskConfigs) String() string {
 
 func (c DiskConfigs) WriteConfig(w io.Writer) error {
 	if len(c) > 0 {
-		_, err := fmt.Fprintf(w, "vm config disks %v\n", c)
+		_, err := fmt.Fprintf(w, "vm config disks %v\n", quoteArgs(c))
 		return err
 	}
 

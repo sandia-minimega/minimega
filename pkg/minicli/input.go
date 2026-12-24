@@ -17,9 +17,12 @@ type inputLexer struct {
 	s        *bufio.Scanner
 	items    []inputItem
 	terminal string
-	content  string
+	content  strings.Builder
 
 	emit bool // force emit, even if content is empty (e.g. "" as input)
+
+	pos int // bytes of the input that s has read
+	end int // offset of the comment, or the length of the input
 
 	prevState stateFn
 }
@@ -33,6 +36,11 @@ type inputItems []inputItem
 type Input struct {
 	Original string
 	items    inputItems
+	end      int // offset of the comment in Original, or its length
+
+	// suggested holds the suggestions for each nested command by its number of
+	// items, so that Suggest looks at each part of the input once.
+	suggested map[int][]string
 }
 
 var escapedChars = map[string]string{
@@ -73,14 +81,19 @@ func needsQuote(s string) bool {
 
 func lexInput(input string) (*Input, error) {
 	s := bufio.NewScanner(strings.NewReader(input))
-	s.Split(bufio.ScanRunes)
-	l := inputLexer{s: s, items: make([]inputItem, 0)}
+	l := inputLexer{s: s, items: make([]inputItem, 0), end: len(input)}
+	s.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		n, token, err := bufio.ScanRunes(data, atEOF)
+		l.pos += n
+
+		return n, token, err
+	})
 
 	if err := l.Run(); err != nil {
 		return nil, err
 	}
 
-	return &Input{Original: input, items: l.items}, nil
+	return &Input{Original: input, items: l.items, end: l.end, suggested: map[int][]string{}}, nil
 }
 
 func (l *inputLexer) Run() (err error) {
@@ -98,9 +111,9 @@ func (l *inputLexer) Run() (err error) {
 func (l *inputLexer) lexOutside() (stateFn, error) {
 	emitContent := func() {
 		// Emit item from processed content, if non-empty
-		if len(l.content) > 0 || l.emit {
-			l.items = append(l.items, inputItem{Value: l.content})
-			l.content = ""
+		if l.content.Len() > 0 || l.emit {
+			l.items = append(l.items, inputItem{Value: l.content.String()})
+			l.content.Reset()
 			l.emit = false
 		}
 	}
@@ -114,6 +127,7 @@ outer:
 			l.terminal = token
 			return l.lexQuote, nil
 		case CommentLeader:
+			l.end = l.pos - len(CommentLeader)
 			break outer
 		default:
 			// Found the end of a string literal
@@ -123,7 +137,7 @@ outer:
 				return l.lexOutside, nil
 			}
 
-			l.content += token
+			l.content.WriteString(token)
 		}
 	}
 
@@ -145,7 +159,7 @@ func (l *inputLexer) lexQuote() (stateFn, error) {
 			l.emit = true
 			return l.lexOutside, nil
 		default:
-			l.content += token
+			l.content.WriteString(token)
 		}
 	}
 
@@ -161,7 +175,7 @@ func (l *inputLexer) lexEscape() (stateFn, error) {
 
 	token := l.s.Text()
 	if v, ok := escapedChars[token]; ok {
-		l.content += v
+		l.content.WriteString(v)
 		return l.prevState, nil
 	}
 

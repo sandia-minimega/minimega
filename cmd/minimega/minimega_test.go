@@ -188,7 +188,7 @@ func queueAndCheck(t *testing.T, ns *Namespace, launch, wantErr string) []string
 
 	before := len(ns.queued())
 
-	warnings, err := ns.Queue(launch, KVM, VMConfig{})
+	_, warnings, err := ns.Queue(launch, KVM, VMConfig{})
 	if wantErr == "" {
 		if err != nil {
 			t.Fatalf("Queue(%q) = %v, want nil", launch, err)

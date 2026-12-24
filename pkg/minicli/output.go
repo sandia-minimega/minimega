@@ -9,7 +9,6 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"sort"
 	"strconv"
@@ -195,56 +194,54 @@ func (r Responses) tabularString(buf io.Writer, header []string, width int) {
 }
 
 func (r Responses) compressString(buf io.Writer) {
-	buckets := map[uint64][]*Response{}
-
-	// Find responses that have the same output by hashing them into buckets
-	for _, v := range r {
-		if v.Error == "" && v.Response != "" {
-			h := fnv.New64a()
-			h.Write([]byte(v.Response))
-			k := h.Sum64()
-
-			buckets[k] = append(buckets[k], v)
-		}
+	type group struct {
+		hosts []string
+		text  string
+		label string // hosts as a range
 	}
 
-	if len(buckets) == 0 {
-		return
-	}
+	// Hosts answer in any order, so sort them to give the groups a fixed order
+	sorted := append(Responses(nil), r...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Host < sorted[j].Host })
 
-	// Compress hostnames into ranges
-	res := map[string]uint64{}
-	for hash, resps := range buckets {
-		if len(resps) == 1 {
-			res[resps[0].Host] = hash
+	// Group the hosts that have the same output
+	var groups []*group
+
+	byText := map[string]*group{}
+
+	for _, v := range sorted {
+		if v.Error != "" || v.Response == "" {
 			continue
 		}
 
-		hosts := []string{}
-		for _, r := range resps {
-			hosts = append(hosts, r.Host)
+		g, ok := byText[v.Response]
+		if !ok {
+			g = &group{text: v.Response}
+			byText[v.Response] = g
+			groups = append(groups, g)
 		}
 
-		res[ranges.UnsplitList(hosts)] = hash
+		g.hosts = append(g.hosts, v.Host)
 	}
 
-	// Sort the keys of ranges
-	hosts := []string{}
-	for k := range res {
-		hosts = append(hosts, k)
+	// Compress hostnames into ranges
+	for _, g := range groups {
+		if len(g.hosts) == 1 {
+			g.label = g.hosts[0]
+		} else {
+			g.label = ranges.UnsplitList(g.hosts)
+		}
 	}
-	sort.Strings(hosts)
 
-	for _, h := range hosts {
-		resp := buckets[res[h]][0]
+	// Texts from the same hosts stay in the order that the first host gave them
+	sort.SliceStable(groups, func(i, j int) bool { return groups[i].label < groups[j].label })
 
+	for _, g := range groups {
 		if r.annotate() {
-			buf.Write([]byte(h))
-			buf.Write([]byte(": "))
+			io.WriteString(buf, g.label+": ")
 		}
 
-		buf.Write([]byte(resp.Response))
-		buf.Write([]byte("\n"))
+		io.WriteString(buf, g.text+"\n")
 	}
 }
 

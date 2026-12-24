@@ -44,11 +44,14 @@ const (
 	DEV_PER_VIRTIO = 30 // Max of 30 virtio ports/device (0 and 32 are reserved)
 
 	QMP_CONNECT_RETRY = 50
-	QMP_CONNECT_DELAY = 100
 )
 
+// qmpConnectDelay is the pause between two tries to connect to the QMP socket.
+var qmpConnectDelay = 100 * time.Millisecond
+
 type KVMConfig struct {
-	// Set the QEMU binary name to invoke. Relative paths are ok.
+	// Set the QEMU binary to invoke. A name or a relative path is a file in the
+	// files directory. minimega looks in $PATH only for the default, "kvm".
 	//
 	// Note: this configuration only applies to KVM-based VMs.
 	//
@@ -99,7 +102,7 @@ type KVMConfig struct {
 	// Note: this configuration only applies to KVM-based VMs.
 	//
 	// Default: "host"
-	CPU string `validate:"validCPU" suggest:"wrapSuggest(suggestCPU)"`
+	CPU string `validate:"validCPU" validate-unlocked:"true" suggest:"wrapSuggest(suggestCPU)"`
 
 	// Set the number of CPU sockets. If unspecified, QEMU will calculate
 	// missing values based on vCPUs, cores, and threads.
@@ -120,7 +123,7 @@ type KVMConfig struct {
 	// name specified by 'vm config qemu'.
 	//
 	// Note: this configuration only applies to KVM-based VMs.
-	Machine string `validate:"validMachine" suggest:"wrapSuggest(suggestMachine)"`
+	Machine string `validate:"validMachine" validate-unlocked:"true" suggest:"wrapSuggest(suggestMachine)"`
 
 	// Launch QEMU with only the devices required for a bare-metal firmware.
 	// This suppresses the PC-oriented display, VNC, USB, CD-ROM, keyboard,
@@ -298,6 +301,7 @@ func (old KVMConfig) Copy() KVMConfig {
 	copy(res.Disks, old.Disks)
 	res.QemuAppend = make([]string, len(old.QemuAppend))
 	copy(res.QemuAppend, old.QemuAppend)
+	res.QemuOverride = slices.Clone(old.QemuOverride)
 
 	return res
 }
@@ -314,8 +318,7 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				continue
 			}
 
-			var ideCount int
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
 				disk, err := ParseDiskConfig(spec, false)
@@ -324,15 +327,11 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 					continue
 				}
 
-				if disk.Interface == "ide" || (disk.Interface == "" && DefaultKVMDiskInterface == "ide") {
-					ideCount += 1
-				}
-
 				// check for disk conflicts in a single VM
 				for _, d := range vm.Disks {
 					if disk.Path == d.Path {
-						log.Warnln(err) // ??
-						continue
+						log.Warn("disk %v is in the configuration more than one time", disk.Path)
+						break
 					}
 				}
 
@@ -355,13 +354,12 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				continue
 			}
 
-			config := strings.Fields(line)[3:]
+			config := splitArgs(line)[3:]
 			if len(config) < 2 {
 				return fmt.Errorf("malformed qemu-override line: %q", line)
 			}
-			match, repl := config[0], config[1]
 
-			vm.QemuOverride = append(vm.QemuOverride, qemuOverride{Match: match, Repl: repl})
+			vm.QemuOverride = append(vm.QemuOverride, qemuOverride{Match: config[0], Repl: config[1]})
 		}
 
 		if err := scanner.Err(); err != nil {
@@ -485,10 +483,6 @@ func (vm *KvmVM) Flush() error {
 	return vm.BaseVM.Flush()
 }
 
-func (vm *KvmVM) Config() *BaseConfig {
-	return &vm.BaseConfig
-}
-
 func (vm *KvmVM) Start() (err error) {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -558,8 +552,6 @@ func (vm *KvmVM) Info(field string) (string, error) {
 	switch field {
 	case "vnc_port":
 		return strconv.Itoa(vm.VNCPort), nil
-	case "pid":
-		return strconv.Itoa(vm.Pid), nil
 	case "save":
 		return vm.MigratePath, nil
 	}
@@ -705,7 +697,11 @@ func (vm *KvmVM) Save(filename string) error {
 
 		// wait for drive-backup to finish
 		for {
-			if r, _ := vm.q.QueryBlockJobs(); len(r) == 0 {
+			r, err := vm.q.QueryBlockJobs()
+			if err != nil {
+				return err
+			}
+			if len(r) == 0 {
 				break
 			}
 			time.Sleep(time.Second * 1)
@@ -806,8 +802,6 @@ func (vm *KvmVM) Screenshot(size int) ([]byte, error) {
 }
 
 func (vm *KvmVM) connectQMP() (err error) {
-	delay := QMP_CONNECT_DELAY * time.Millisecond
-
 	for count := 0; count < QMP_CONNECT_RETRY; count++ {
 		vm.q, err = qmp.Dial(vm.path("qmp"))
 		if err == nil {
@@ -815,8 +809,8 @@ func (vm *KvmVM) connectQMP() (err error) {
 			return
 		}
 
-		log.Debug("qmp dial to %v : %v, redialing in %v", vm.ID, err, delay)
-		time.Sleep(delay)
+		log.Debug("qmp dial to %v : %v, redialing in %v", vm.ID, err, qmpConnectDelay)
+		time.Sleep(qmpConnectDelay)
 	}
 
 	// Never connected successfully
@@ -966,6 +960,11 @@ func (vm *KvmVM) createBonds() error {
 	return nil
 }
 
+// diskSnapshotPath returns the path of the snapshot of the disk at index i.
+func (vm *KvmVM) diskSnapshotPath(i int) string {
+	return vm.path(fmt.Sprintf("disk-%v.qcow2", i))
+}
+
 // launch is the low-level launch function for KVM VMs. The caller should hold
 // the VM's lock.
 func (vm *KvmVM) launch() error {
@@ -982,20 +981,25 @@ func (vm *KvmVM) launch() error {
 			return vm.setErrorf("unable to create VM dir: %v", err)
 		}
 
-		// Create a snapshot of each disk image
-		if vm.Snapshot {
-			for i, d := range vm.Disks {
-				dst := vm.path(fmt.Sprintf("disk-%v.qcow2", i))
-				if err := diskSnapshot(d.Path, dst); err != nil {
-					return vm.setErrorf("unable to snapshot %v: %v", d, err)
-				}
-
-				vm.Disks[i].SnapshotPath = dst
-			}
-		}
-
 		if err := vm.createInstancePathAlias(); err != nil {
 			return vm.setErrorf("createInstancePathAlias: %v", err)
+		}
+	}
+
+	// Create a snapshot of each disk image that has none. Not gated on
+	// VM_BUILDING: an earlier launch can have failed at a snapshot.
+	if vm.Snapshot {
+		for i, d := range vm.Disks {
+			if d.SnapshotPath != "" {
+				continue
+			}
+
+			dst := vm.diskSnapshotPath(i)
+			if err := diskSnapshot(d.Path, dst); err != nil {
+				return vm.setErrorf("unable to snapshot %v: %v", d, err)
+			}
+
+			vm.Disks[i].SnapshotPath = dst
 		}
 	}
 
@@ -1019,10 +1023,10 @@ func (vm *KvmVM) launch() error {
 	// if using bidirectionalCopyPaste, error out if dependencies aren't met
 	if vmConfig.BidirectionalCopyPaste {
 		if err := checkVersion("qemu", MIN_QEMU_COPY_PASTE, qemuVersion); err != nil {
-			return fmt.Errorf("bidirectional-copy-paste not supported. Please disable: %v", err)
+			return vm.setErrorf("bidirectional-copy-paste not supported. Please disable: %v", err)
 		}
 		if err := checkQemuChardev("qemu-vdagent"); err != nil {
-			return fmt.Errorf("bidirectional-copy-paste not supported. Please disable: %v", err)
+			return vm.setErrorf("bidirectional-copy-paste not supported. Please disable: %v", err)
 		}
 	}
 
@@ -1057,6 +1061,8 @@ func (vm *KvmVM) launch() error {
 		Args:   append([]string{qemu}, args...),
 		Stdout: stdout,
 		Stderr: stderr,
+		// a child of a QEMU wrapper can keep the output open after a kill
+		WaitDelay: time.Second,
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -1072,14 +1078,11 @@ func (vm *KvmVM) launch() error {
 	vm.Pid = cmd.Process.Pid
 	log.Debug("vm %v has pid %v", vm.ID, vm.Pid)
 
-	// Channel to signal when the process has exited
-	var waitChan = make(chan bool)
-
-	vm.waitForExit(cmd.Process, waitChan)
-
 	if err := vm.connectQMP(); err != nil {
-		// Failed to connect to qmp so clean up the process
+		// Failed to connect to qmp so clean up the process. Wait also ends the
+		// copy of the output to sErr.
 		cmd.Process.Kill()
+		cmd.Wait()
 		// Qemu stderr likely contains reason
 		return vm.setErrorf("unable to connect to qmp socket: %v. qemu output: %v", err, sErr.String())
 	}
@@ -1089,10 +1092,15 @@ func (vm *KvmVM) launch() error {
 	if err := vm.connectVNC(); err != nil {
 		// Failed to connect to vnc so clean up the process
 		cmd.Process.Kill()
+		cmd.Wait()
 
 		return vm.setErrorf("unable to connect to vnc shim: %v", err)
 	}
 
+	// Channel to signal when the process has exited
+	var waitChan = make(chan bool)
+
+	vm.waitForExit(cmd.Process, waitChan)
 	vm.waitToKill(cmd.Process, waitChan)
 
 	return nil
@@ -1158,6 +1166,9 @@ func (vm *KvmVM) waitForExit(p *os.Process, wait chan bool) {
 }
 
 func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
+	// a relaunch replaces vm.kill
+	kill := vm.kill
+
 	// Create goroutine to wait to kill the VM
 	go func() {
 		defer vm.cond.Signal()
@@ -1165,7 +1176,7 @@ func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
 		select {
 		case <-wait:
 			log.Info("VM %v exited", vm.ID)
-		case <-vm.kill:
+		case <-kill:
 			log.Info("Killing VM %v", vm.ID)
 			p.Kill()
 			<-wait
@@ -1331,7 +1342,7 @@ func (vm *KvmVM) Hotplug(f, version, serial string) error {
 
 	r, err = vm.q.USBDeviceAdd(hid, bus, serial)
 	if err = hmpResult(r, err); err != nil {
-		if _, derr := vm.q.DriveDel(hid); derr != nil {
+		if derr := hmpResult(vm.q.DriveDel(hid)); derr != nil {
 			log.Error("unable to remove drive %v: %v", hid, derr)
 		}
 		return fmt.Errorf("device_add: %v", err)
@@ -1450,12 +1461,14 @@ func (vm *KvmVM) ejectCD(force bool) error {
 }
 
 func (vm *KvmVM) ProcStats() (map[int]*ProcStats, error) {
-	p, err := GetProcStats(vm.Pid)
+	pid := vm.GetPID()
+
+	p, err := GetProcStats(pid)
 	if err != nil {
 		return nil, err
 	}
 
-	return map[int]*ProcStats{vm.Pid: p}, nil
+	return map[int]*ProcStats{pid: p}, nil
 }
 
 func (vm *KvmVM) WriteConfig(w io.Writer) error {
@@ -1571,7 +1584,7 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 
 	if vm.MigratePath != "" {
 		args = append(args, "-incoming")
-		args = append(args, fmt.Sprintf("exec:cat %v", vm.MigratePath))
+		args = append(args, fmt.Sprintf("exec:cat %v", qmp.ShellQuote(vm.MigratePath)))
 	}
 
 	if !vm.Baremetal {
@@ -1793,7 +1806,7 @@ func (vm VMConfig) applyQemuOverrides(args []string) []string {
 
 func (c QemuOverrides) WriteConfig(w io.Writer) error {
 	for _, o := range c {
-		if _, err := fmt.Fprintf(w, "vm config qemu-override %v %v\n", o.Match, o.Repl); err != nil {
+		if _, err := fmt.Fprintf(w, "vm config qemu-override %v %v\n", quoteArg(o.Match), quoteArg(o.Repl)); err != nil {
 			return err
 		}
 	}
@@ -1865,7 +1878,8 @@ func qemuSuggest(vals map[string]bool, prefix string) []string {
 }
 
 func suggestCPU(ns *Namespace, val, prefix string) []string {
-	cpus, err := qemu.CPUs(ns.vmConfig.QemuPath, ns.vmConfig.Machine)
+	config := ns.activeVMConfig()
+	cpus, err := qemu.CPUs(config.QemuPath, config.Machine)
 	if err != nil {
 		log.Info("suggest failed: %v", err)
 		return nil
@@ -1875,7 +1889,7 @@ func suggestCPU(ns *Namespace, val, prefix string) []string {
 }
 
 func suggestMachine(ns *Namespace, val, prefix string) []string {
-	machines, err := qemu.Machines(ns.vmConfig.QemuPath)
+	machines, err := qemu.Machines(ns.activeVMConfig().QemuPath)
 	if err != nil {
 		log.Info("suggest failed: %v", err)
 		return nil

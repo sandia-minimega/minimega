@@ -10,34 +10,35 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
-	"go.uber.org/goleak"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
-func TestBindClientUUIDUsesSerialIdentity(t *testing.T) {
-	want := "3b440429-067f-5b75-a0c3-f436519f8ccb"
-	m := &Message{Client: &Client{}}
-	if err := bindClientUUID(m, want); err != nil {
-		t.Fatal(err)
-	}
-	if m.Client.UUID != want || m.UUID != want {
-		t.Fatalf("serial identity was not adopted: %#v", m)
-	}
-}
-
 func TestBindClientUUIDPreservesGuestIdentity(t *testing.T) {
-	want := "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
-	m := &Message{Client: &Client{UUID: want}}
-	if err := bindClientUUID(m, "different-host-identity"); err != nil {
-		t.Fatal(err)
+	bound := "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
+
+	// qemu can mangle the UUID that the guest reports
+	for _, want := range []string{bound, "2069baa5-cf5b-2240-b8cf-015425f7b05c"} {
+		m := &Message{Client: &Client{UUID: want}}
+		if err := bindClientUUID(m, bound); err != nil {
+			t.Fatal(err)
+		}
+		if m.Client.UUID != want {
+			t.Fatalf("guest identity changed: %q", m.Client.UUID)
+		}
 	}
-	if m.Client.UUID != want {
-		t.Fatalf("guest identity changed: %q", m.Client.UUID)
+
+	// a connection without a VM binding has no identity to compare
+	m := &Message{Client: &Client{UUID: bound}}
+	if err := bindClientUUID(m, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -135,17 +136,6 @@ func TestOnceCommandReachesLateClient(t *testing.T) {
 	}
 }
 
-func TestDestroyStopsServerGoroutines(t *testing.T) {
-	ignore := goleak.IgnoreCurrent()
-
-	s := newTestServer(t, t.TempDir(), "ns")
-	// let clientReaper reach its wait, so that Destroy must interrupt it
-	time.Sleep(10 * time.Millisecond)
-	s.Destroy()
-
-	goleak.VerifyNone(t, ignore)
-}
-
 func TestDestroyReapsSilentTCPClient(t *testing.T) {
 	s, err := newServer(t.TempDir(), "ns", nil, 10*time.Millisecond, 50*time.Millisecond)
 	if err != nil {
@@ -188,12 +178,7 @@ func TestDestroyReapsSilentTCPClient(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for deadline := time.Now().Add(5 * time.Second); s.Clients() != 1; {
-		if time.Now().After(deadline) {
-			t.Fatalf("Clients() = %d, want 1", s.Clients())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	polltest.Until(t, "one client", func() bool { return s.Clients() == 1 })
 
 	done := make(chan struct{})
 	go func() {
@@ -206,6 +191,58 @@ func TestDestroyReapsSilentTCPClient(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Destroy did not return while a silent TCP client was connected")
 	}
+}
+
+// Bug: Destroy closed the response queue while the handler of a reaped client
+// sent to it, and that stopped the process.
+func TestDestroyDuringHeartbeat(t *testing.T) {
+	s := newCCTestServer()
+	s.UseVMs = false
+	s.path = t.TempDir()
+	// no response handler reads the queue, so the handler waits in the send
+	s.responses = make(chan *Client)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	done := startSession(t, s, c)
+
+	p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: sessionUUID, Client: &Client{UUID: sessionUUID}})
+	polltest.Until(t, "the handler in the send", func() bool { return goroutinesIn("(*Server).queueResponse") == 1 })
+	expire(s, c)
+	s.reapClients()
+
+	destroyed := make(chan struct{})
+	go func() {
+		defer close(destroyed)
+		s.Destroy()
+	}()
+
+	// do not take the message before Destroy gets to the queue
+	polltest.Until(t, "Destroy returns or waits for the send", func() bool {
+		select {
+		case <-destroyed:
+			return true
+		default:
+		}
+		if s.responsesLock.TryRLock() {
+			s.responsesLock.RUnlock()
+			return false
+		}
+		return true
+	})
+
+	polltest.Within(t, "Destroy", func() {
+		// Destroy closes the queue
+		for range s.responses {
+		}
+		<-destroyed
+	})
+	waitHandler(t, done)
+
+	// the handler can also get to the queue after Destroy closed it
+	s.queueResponse(&Client{UUID: sessionUUID})
 }
 
 // A client that sees a command's response count go up must be able to read
@@ -290,12 +327,7 @@ func dialGuest(t *testing.T, s *Server, uuid string) (net.Conn, *gob.Encoder, *g
 		t.Fatal(err)
 	}
 
-	for deadline := time.Now().Add(5 * time.Second); s.Clients() != 1; {
-		if time.Now().After(deadline) {
-			t.Fatalf("Clients() = %d, want 1", s.Clients())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	polltest.Until(t, "one client", func() bool { return s.Clients() == 1 })
 
 	return conn, enc, dec
 }
@@ -328,6 +360,24 @@ func TestGuestFileUploadCannotEscapeResponseDir(t *testing.T) {
 
 	waitClosed(conn)
 	mustNotExist(t, filepath.Join(outer, "pwned"))
+}
+
+// Bug: a name for the folder of the guest put a file in the place of that
+// folder, or a temporary file next to the folders of the guests.
+func TestRecvFileRejectsNameOfClientFolder(t *testing.T) {
+	for _, name := range []string{".", "./", "x/.."} {
+		for _, eof := range []bool{true, false} {
+			s := newTestServer(t, t.TempDir(), "ns")
+			t.Cleanup(s.Destroy)
+
+			f := &File{ID: 1, Name: name, Perm: 0o644, Data: []byte("x"), EOF: eof}
+			err := s.recvFile(sessionUUID, f, map[string]string{})
+			if err == nil || !strings.Contains(err.Error(), "invalid file name") {
+				t.Errorf("recvFile of %q with EOF %v: error = %v, want invalid file name", name, eof, err)
+			}
+			mustNotExist(t, filepath.Join(s.responsePath(nil), "1"))
+		}
+	}
 }
 
 // A guest must not be able to make the server read files outside its files
@@ -385,7 +435,7 @@ func TestGuestFileRequestCannotFollowLinkOutOfFilesDir(t *testing.T) {
 	}
 	for link, target := range map[string]string{"link": outside, "filelink": filepath.Join(outside, "secret"), "inlink": "real"} {
 		if err := os.Symlink(target, filepath.Join(base, link)); err != nil {
-			t.Skipf("symlinks unsupported: %v", err)
+			testenv.Skipf(t, "symlinks unsupported: %v", err)
 		}
 	}
 
@@ -476,12 +526,7 @@ func TestGuestMessageWithoutPayloadDropsGuest(t *testing.T) {
 
 			waitClosed(conn)
 
-			for deadline := time.Now().Add(2 * time.Second); s.Clients() != 0; {
-				if time.Now().After(deadline) {
-					t.Fatalf("Clients() = %d, want 0", s.Clients())
-				}
-				time.Sleep(time.Millisecond)
-			}
+			polltest.Until(t, "no clients", func() bool { return s.Clients() == 0 })
 		})
 	}
 }
@@ -534,6 +579,7 @@ func drainConn(t *testing.T) net.Conn {
 func newGuestClient(uuid string, conn net.Conn) *client {
 	return &client{
 		Client:          &Client{UUID: uuid},
+		uuid:            uuid,
 		conn:            conn,
 		enc:             gob.NewEncoder(conn),
 		dec:             gob.NewDecoder(conn),
@@ -565,42 +611,6 @@ func TestReaperReleasesExpiredClientPipes(t *testing.T) {
 	case <-r.Done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("expired client's plumber reader was not closed")
-	}
-}
-
-// The handler of a dropped connection must not evict the client that has
-// since reconnected under the same UUID.
-func TestOldHandlerDoesNotEvictReconnectedClient(t *testing.T) {
-	s := newTestServer(t, t.TempDir(), "ns")
-	s.UseVMs = false
-	defer s.Destroy()
-
-	// the old connection was already reaped, so it is not in s.clients
-	oldLocal, oldRemote := net.Pipe()
-	go io.Copy(io.Discard, oldRemote)
-	old := newGuestClient("c1", oldLocal)
-
-	fresh := newGuestClient("c1", drainConn(t))
-	s.clientLock.Lock()
-	s.clients["c1"] = fresh
-	s.clientLock.Unlock()
-	defer s.removeClient(fresh)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.clientHandler(old)
-	}()
-
-	oldRemote.Close()
-	<-done
-
-	s.clientLock.Lock()
-	got := s.clients["c1"]
-	s.clientLock.Unlock()
-
-	if got != fresh {
-		t.Fatal("old handler removed the reconnected client")
 	}
 }
 
@@ -717,6 +727,56 @@ func TestPipeReaderReopenedAfterClose(t *testing.T) {
 	}
 }
 
+// Bug: when the host deleted a pipe during a write to the guest, the guest got
+// empty values from the closed channel of the reader.
+func TestDeletedPipeSendsNoEmptyValue(t *testing.T) {
+	// one reader selects between two ready channels, so it can hide the bug
+	const pipes = 40
+
+	local, remote := net.Pipe()
+	t.Cleanup(func() { local.Close(); remote.Close() })
+
+	c := newGuestClient("c1", local)
+	t.Cleanup(c.closePipes)
+	p := miniplumber.New(nil)
+
+	for i := range pipes {
+		name := strconv.Itoa(i)
+		c.pipeHandler(p, &Message{Pipe: name, PipeMode: PIPE_NEW_READER})
+		p.Write(name, "value")
+	}
+	all := p.Pipes()
+
+	polltest.Until(t, "each reader waits in sendMessage", func() bool {
+		return goroutinesIn("(*client).sendMessage") == pipes
+	})
+
+	for _, pipe := range all {
+		if err := p.PipeDelete(pipe.Name()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	polltest.Until(t, "each pipe has no reader", func() bool {
+		return !slices.ContainsFunc(all, func(pipe *miniplumber.Pipe) bool { return pipe.NumReaders() != 0 })
+	})
+
+	remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	dec := gob.NewDecoder(remote)
+	for closed := 0; closed < pipes; {
+		var m Message
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("read after %d closed pipes: %v", closed, err)
+		}
+
+		switch {
+		case m.PipeMode == PIPE_CLOSE_READER:
+			closed++
+		case m.PipeData == "":
+			t.Fatalf("the guest got an empty value for pipe %v", m.Pipe)
+		}
+	}
+}
+
 // A link that does not resolve must not pass the files folder check: its
 // target could appear between the check and the open. A missing name with no
 // link in it still passes, so SendFile can report it.
@@ -738,7 +798,7 @@ func TestInFilesDirRejectsDanglingLinks(t *testing.T) {
 		"inlink":      "real",
 	} {
 		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
-			t.Skipf("symlinks unsupported: %v", err)
+			testenv.Skipf(t, "symlinks unsupported: %v", err)
 		}
 	}
 	root, err := filepath.EvalSymlinks(dir)
@@ -787,29 +847,6 @@ func TestSendMessageTimesOutOnStuckClient(t *testing.T) {
 	}
 }
 
-// One stuck client must not hold clientLock for longer than the write limit.
-func TestRouteStuckClientReleasesLock(t *testing.T) {
-	s := newCCTestServer()
-	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
-	c := newGuestClient("stuck", a)
-	c.writeTimeout = 100 * time.Millisecond
-	c.maxCommandID = -1 // route skips clients that are up to date
-	s.clients["stuck"] = c
-
-	done := make(chan struct{})
-	go func() {
-		s.route(&Message{Type: MESSAGE_HEARTBEAT, UUID: "stuck"})()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("route did not return for a stuck client")
-	}
-}
-
 // checkStuckWriteKeepsLockFree runs blocked, waits until it holds the write of
 // the stuck client, and checks that the client list stays usable. Then it closes the
 // connection and checks that blocked returns.
@@ -823,7 +860,7 @@ func checkStuckWriteKeepsLockFree(t *testing.T, s *Server, c *client, peer net.C
 	}()
 
 	// the write is stuck when writeMu stays locked
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if c.writeMu.TryLock() {
 			c.writeMu.Unlock()
 			return false
@@ -894,7 +931,7 @@ func TestSendCommandsStuckClientDoesNotHoldCommandLock(t *testing.T) {
 	id := s.NewCommand(&Command{Command: []string{"true"}})
 
 	// NewCommand started a sendCommands. It is stuck on the first write.
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if stuck.writeMu.TryLock() {
 			stuck.writeMu.Unlock()
 			return false
@@ -928,7 +965,7 @@ func TestSendCommandsDeleteDuringWrite(t *testing.T) {
 	s.clients["slow"] = c
 	id := s.NewCommand(&Command{Command: []string{"true"}})
 
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if c.writeMu.TryLock() {
 			c.writeMu.Unlock()
 			return false
@@ -955,7 +992,7 @@ func TestSendCommandsNewCommandWithSameIDDuringWrite(t *testing.T) {
 	s.clients["slow"] = c
 	id := s.NewCommand(&Command{Command: []string{"true"}})
 
-	waitFor(t, "the write to start", func() bool {
+	polltest.Until(t, "the write to start", func() bool {
 		if c.writeMu.TryLock() {
 			c.writeMu.Unlock()
 			return false

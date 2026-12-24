@@ -100,17 +100,54 @@ func TestReadClientMessageLimitBoundaries(t *testing.T) {
 	}
 }
 
+// A stream that ends in a message gives io.ErrUnexpectedEOF, and one that
+// ends between messages gives io.EOF.
 func TestReadClientMessageShortInput(t *testing.T) {
-	full := []byte{TypeKeyEvent, 1, 0, 0, 0, 0, 0, 0x41}
-	for i := 1; i < len(full); i++ {
-		_, err := ReadClientMessage(bytes.NewReader(full[:i]))
-		if !errors.Is(err, io.ErrUnexpectedEOF) {
-			t.Fatalf("%d of %d bytes: got %v, want io.ErrUnexpectedEOF", i, len(full), err)
+	for _, c := range messageCases() {
+		full := mustHex(t, c.raw)
+		for i := 1; i < len(full); i++ {
+			msg, err := ReadClientMessage(bytes.NewReader(full[:i]))
+			if msg != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("%v, %d of %d bytes: got %#v, %v; want io.ErrUnexpectedEOF", c.name, i, len(full), msg, err)
+			}
 		}
 	}
 
 	if _, err := ReadClientMessage(bytes.NewReader(nil)); err != io.EOF {
 		t.Fatalf("no input: got %v, want io.EOF", err)
+	}
+}
+
+// The reader doubles its buffer, or makes it as large as the message, but not
+// above the largest message. A message that fits does not change the buffer.
+func TestReaderBufferLimit(t *testing.T) {
+	steps := []struct{ text, buf int }{
+		{56, 64}, // fills the first buffer
+		{57, 128},
+		{200, 256},
+		{600 << 10, 8 + 600<<10},
+		{maxCutText, maxMessageSize},
+		{1, maxMessageSize},
+	}
+
+	var in bytes.Buffer
+	for i, s := range steps {
+		in.Write(cutTextHeader(int32(s.text)))
+		in.Write(bytes.Repeat([]byte{byte('a' + i)}, s.text))
+	}
+
+	mr := newMessageReader(&in)
+	for i, s := range steps {
+		_, msg, err := mr.next()
+		if err != nil {
+			t.Fatalf("message %d: %v", i, err)
+		}
+		if cut, ok := msg.(*ClientCutText); !ok || !bytes.Equal(cut.Text, bytes.Repeat([]byte{byte('a' + i)}, s.text)) {
+			t.Errorf("message %d is not the cut text of %d bytes", i, s.text)
+		}
+		if n := cap(mr.buf); n != s.buf {
+			t.Errorf("message %d: buffer has %d bytes, want %d", i, n, s.buf)
+		}
 	}
 }
 

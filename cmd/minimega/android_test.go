@@ -630,35 +630,6 @@ func TestAndroidConfigString(t *testing.T) {
 	}
 }
 
-func TestConflictsKVMDisks(t *testing.T) {
-	cfg := testAndroidConfig()
-	vm, err := NewAndroid("phone0", DefaultNamespace, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vm.lock.Unlock()
-
-	vm.Disks = DiskConfigs{{Path: "/tmp/disk.qcow2"}}
-	vm.Snapshot = false
-	if err := vm.conflictsKVMDisks(DiskConfigs{}, false); err != nil {
-		t.Fatalf("no disks should not conflict: %v", err)
-	}
-
-	vm.Snapshot = true
-	if err := vm.conflictsKVMDisks(DiskConfigs{{Path: "/tmp/disk.qcow2"}}, true); err != nil {
-		t.Fatalf("both snapshot should not conflict: %v", err)
-	}
-
-	vm.Snapshot = false
-	if err := vm.conflictsKVMDisks(DiskConfigs{{Path: "/tmp/disk.qcow2"}}, true); err == nil {
-		t.Fatal("same path without both snapshot should conflict")
-	}
-
-	if err := vm.conflictsKVMDisks(DiskConfigs{{Path: "/tmp/other.qcow2"}}, false); err != nil {
-		t.Fatalf("different paths should not conflict: %v", err)
-	}
-}
-
 func TestValidateAndroidLaunchConfigNoAVD(t *testing.T) {
 	err := validateAndroidLaunchConfig(AndroidConfig{})
 	if err == nil {

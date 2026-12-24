@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
@@ -323,13 +324,33 @@ func (o nsCaptureOptions) memberArgs() []string {
 	return args
 }
 
+// argEscaper writes only the escapes that minicli reads. strconv.Quote also
+// writes escapes such as \u00a0, which do not compile.
+var argEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", `\r`, "\n", `\n`, "\t", `\t`)
+
+// forceQuoteArg quotes an argument for a command string.
+func forceQuoteArg(s string) string {
+	return `"` + argEscaper.Replace(s) + `"`
+}
+
 // quoteArg quotes an argument for a command string when it needs quotes.
 func quoteArg(s string) string {
-	if s == "" || strings.ContainsAny(s, " \t\"'\\#") {
-		return strconv.Quote(s)
+	if s == "" || strings.ContainsAny(s, "\"'\\#") || strings.ContainsFunc(s, unicode.IsSpace) {
+		return forceQuoteArg(s)
 	}
 
 	return s
+}
+
+// quoteArgs returns the arguments with a space between them, each quoted when it
+// needs quotes.
+func quoteArgs[T fmt.Stringer](args []T) string {
+	res := make([]string, len(args))
+	for i, a := range args {
+		res[i] = quoteArg(a.String())
+	}
+
+	return strings.Join(res, " ")
 }
 
 // ---------------------------------------------------------------- head
@@ -870,6 +891,7 @@ func newHeadCapture(ns string, hosts []string, o nsCaptureOptions, path, origina
 
 	hc.merger = nscapture.NewMerger(nscapture.MergerConfig{
 		Namespace: ns,
+		ID:        o.id,
 		Window:    o.window,
 		SnapLen:   o.snaplen,
 		MaxSize:   o.maxSize,

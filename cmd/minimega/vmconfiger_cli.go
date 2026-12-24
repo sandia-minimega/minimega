@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,7 +26,7 @@ file served from the minimega files directory.
 			"vm config android-sdk [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.SDKPath
 				return nil
@@ -46,7 +48,7 @@ host PATH.
 			"vm config android-emulator [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.EmulatorPath
 				return nil
@@ -68,7 +70,7 @@ host PATH.
 			"vm config android-adb [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.ADBPath
 				return nil
@@ -88,7 +90,7 @@ Android VMs.
 			"vm config android-avd [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.AVDName
 				return nil
@@ -110,7 +112,7 @@ This should generally contain entries such as:
 			"vm config android-avd-dir [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.AVDDir
 				return nil
@@ -130,7 +132,7 @@ Default: true
 		Patterns: []string{
 			"vm config android-no-window [true,false]",
 		},
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.BoolArgs) == 0 {
 				r.Response = strconv.FormatBool(ns.vmConfig.NoWindow)
 				return nil
@@ -168,7 +170,7 @@ Default: 0
 			"vm config android-console-base-port [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.ConsoleBasePort, 10)
 				return nil
@@ -196,7 +198,7 @@ Default: 0
 			"vm config android-extra-args [value]...",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.ListArgs) == 0 {
 				if len(ns.vmConfig.ExtraArgs) == 0 {
 					return nil
@@ -220,7 +222,7 @@ Default: false
 		Patterns: []string{
 			"vm config android-writable-system [true,false]",
 		},
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.BoolArgs) == 0 {
 				r.Response = strconv.FormatBool(ns.vmConfig.WritableSystem)
 				return nil
@@ -253,7 +255,7 @@ Default: 0
 			"vm config android-grpc-base-port [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.GRPCBasePort, 10)
 				return nil
@@ -285,7 +287,7 @@ Note: this configuration only applies to containers and must be specified.
 			"vm config filesystem [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.FilesystemPath
 				return nil
@@ -310,7 +312,7 @@ Note: this configuration only applies to containers.
 			"vm config hostname [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.Hostname
 				return nil
@@ -334,7 +336,7 @@ Default: "/init"
 			"vm config init [value]...",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.ListArgs) == 0 {
 				if len(ns.vmConfig.Init) == 0 {
 					return nil
@@ -374,7 +376,7 @@ Note: this configuration only applies to containers.
 			"vm config preinit [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.Preinit
 				return nil
@@ -401,7 +403,7 @@ Note: this configuration only applies to containers.
 			"vm config fifos [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.Fifos, 10)
 				return nil
@@ -441,19 +443,20 @@ Default: empty map
 			"vm config volume <key> [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if c.StringArgs["key"] == "" {
 				var b bytes.Buffer
 
-				for k, v := range ns.vmConfig.VolumePaths {
-					fmt.Fprintf(&b, "%v -> %v\n", k, v)
+				for _, k := range slices.Sorted(maps.Keys(ns.vmConfig.VolumePaths)) {
+					fmt.Fprintf(&b, "%v -> %v\n", k, ns.vmConfig.VolumePaths[k])
 				}
 
 				r.Response = b.String()
 				return nil
 			}
 
-			if c.StringArgs["value"] == "" {
+			value, ok := c.StringArgs["value"]
+			if !ok || value == "" {
 				if ns.vmConfig.VolumePaths != nil {
 					r.Response = ns.vmConfig.VolumePaths[c.StringArgs["key"]]
 				}
@@ -464,16 +467,15 @@ Default: empty map
 				ns.vmConfig.VolumePaths = make(map[string]string)
 			}
 
-			v := checkPath(c.StringArgs["value"])
-
-			ns.vmConfig.VolumePaths[c.StringArgs["key"]] = v
+			ns.vmConfig.VolumePaths[c.StringArgs["key"]] = checkPath(value)
 
 			return nil
 		}),
 	},
 	{
 		HelpShort: "configures qemu",
-		HelpLong: `Set the QEMU binary name to invoke. Relative paths are ok.
+		HelpLong: `Set the QEMU binary to invoke. A name or a relative path is a file in the
+files directory. minimega looks in $PATH only for the default, "kvm".
 
 Note: this configuration only applies to KVM-based VMs.
 
@@ -483,7 +485,7 @@ Default: "kvm"
 			"vm config qemu [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.QemuPath
 				return nil
@@ -507,7 +509,7 @@ Note: this configuration only applies to KVM-based VMs.
 			"vm config kernel [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.KernelPath
 				return nil
@@ -531,7 +533,7 @@ Note: this configuration only applies to KVM-based VMs.
 			"vm config initrd [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.InitrdPath
 				return nil
@@ -555,7 +557,7 @@ Note: this configuration only applies to KVM-based VMs.
 			"vm config cdrom [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.CdromPath
 				return nil
@@ -589,7 +591,7 @@ Note: this configuration only applies to KVM-based VMs.
 			"vm config migrate [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.MigratePath
 				return nil
@@ -624,13 +626,17 @@ Default: "host"
 
 		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
-				r.Response = ns.vmConfig.CPU
+				r.Response = ns.activeVMConfig().CPU
 				return nil
 			}
 
-			if err := validCPU(ns.vmConfig, c.StringArgs["value"]); err != nil {
+			if err := validCPU(ns.activeVMConfig(), c.StringArgs["value"]); err != nil {
 				return err
 			}
+
+			// the check above can run QEMU, so it does not hold the lock
+			ns.configLock.Lock()
+			defer ns.configLock.Unlock()
 
 			ns.vmConfig.CPU = c.StringArgs["value"]
 
@@ -646,7 +652,7 @@ missing values based on vCPUs, cores, and threads.
 			"vm config sockets [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.Sockets, 10)
 				return nil
@@ -671,7 +677,7 @@ calculate missing values based on vCPUs, sockets, and threads.
 			"vm config cores [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.Cores, 10)
 				return nil
@@ -696,7 +702,7 @@ calculate missing values based on vCPUs, sockets, and cores.
 			"vm config threads [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.Threads, 10)
 				return nil
@@ -730,13 +736,17 @@ Note: this configuration only applies to KVM-based VMs.
 
 		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
-				r.Response = ns.vmConfig.Machine
+				r.Response = ns.activeVMConfig().Machine
 				return nil
 			}
 
-			if err := validMachine(ns.vmConfig, c.StringArgs["value"]); err != nil {
+			if err := validMachine(ns.activeVMConfig(), c.StringArgs["value"]); err != nil {
 				return err
 			}
+
+			// the check above can run QEMU, so it does not hold the lock
+			ns.configLock.Lock()
+			defer ns.configLock.Unlock()
 
 			ns.vmConfig.Machine = c.StringArgs["value"]
 
@@ -759,7 +769,7 @@ Default: false
 		Patterns: []string{
 			"vm config baremetal [true,false]",
 		},
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.BoolArgs) == 0 {
 				r.Response = strconv.FormatBool(ns.vmConfig.Baremetal)
 				return nil
@@ -783,7 +793,7 @@ This setting has no effect unless baremetal is enabled.
 			"vm config baremetal-network-driver [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.BaremetalNetworkDriver
 				return nil
@@ -818,7 +828,7 @@ Replace 4 with another number.
 			"vm config serial-ports [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.SerialPorts, 10)
 				return nil
@@ -861,7 +871,7 @@ The ports (on the guest) will then be mapped to /dev/virtio-port/foo and
 			"vm config virtio-ports [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.VirtioPorts
 				return nil
@@ -884,7 +894,7 @@ Default: "std"
 			"vm config vga [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.Vga
 				return nil
@@ -910,7 +920,7 @@ Note: this configuration only applies to KVM-based VMs.
 			"vm config append [value]...",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.ListArgs) == 0 {
 				if len(ns.vmConfig.Append) == 0 {
 					return nil
@@ -935,7 +945,7 @@ Default: true
 		Patterns: []string{
 			"vm config usb-use-xhci [true,false]",
 		},
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.BoolArgs) == 0 {
 				r.Response = strconv.FormatBool(ns.vmConfig.UsbUseXHCI)
 				return nil
@@ -955,7 +965,7 @@ socket at the path provided
 			"vm config tpm-socket [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.TpmSocketPath
 				return nil
@@ -979,7 +989,7 @@ Default: false
 		Patterns: []string{
 			"vm config bidirectional-copy-paste [true,false]",
 		},
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.BoolArgs) == 0 {
 				r.Response = strconv.FormatBool(ns.vmConfig.BidirectionalCopyPaste)
 				return nil
@@ -1002,7 +1012,7 @@ Note: this configuration only applies to KVM-based VMs.
 			"vm config qemu-append [value]...",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.ListArgs) == 0 {
 				if len(ns.vmConfig.QemuAppend) == 0 {
 					return nil
@@ -1026,7 +1036,7 @@ given a random one when it is launched.
 			"vm config uuid [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.UUID
 				return nil
@@ -1047,7 +1057,7 @@ Default: 1
 			"vm config vcpus [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.VCPUs, 10)
 				return nil
@@ -1073,7 +1083,7 @@ Default: 2048
 			"vm config memory [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatUint(ns.vmConfig.Memory, 10)
 				return nil
@@ -1101,7 +1111,7 @@ Default: true
 		Patterns: []string{
 			"vm config snapshot [true,false]",
 		},
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.BoolArgs) == 0 {
 				r.Response = strconv.FormatBool(ns.vmConfig.Snapshot)
 				return nil
@@ -1124,7 +1134,7 @@ Note: Cannot specify Schedule and Colocate in the same config.
 
 		Suggest: wrapHostnameSuggest(true, false, false),
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.Schedule
 				return nil
@@ -1150,7 +1160,7 @@ Note: Cannot specify Colocate and Schedule in the same
 			"vm config colocate [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = ns.vmConfig.Colocate
 				return nil
@@ -1169,8 +1179,8 @@ Note: Cannot specify Colocate and Schedule in the same
 		HelpShort: "configures coschedule",
 		HelpLong: `Set a limit on the number of VMs that should be scheduled on the same
 host as the VM. A limit of zero means that the VM should be scheduled by
-itself. A limit of -1 means that there is no limit. This is only used
-when launching VMs in a namespace.
+itself. A limit of -1 means that there is no limit, and a lower value is
+an error. This is only used when launching VMs in a namespace.
 
 Default: -1
 `,
@@ -1178,7 +1188,7 @@ Default: -1
 			"vm config coschedule [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.StringArgs) == 0 {
 				r.Response = strconv.FormatInt(ns.vmConfig.Coschedule, 10)
 				return nil
@@ -1186,6 +1196,10 @@ Default: -1
 
 			i, err := strconv.ParseInt(c.StringArgs["value"], 10, 64)
 			if err != nil {
+				return err
+			}
+
+			if err := validCoschedule(ns.vmConfig, i); err != nil {
 				return err
 			}
 
@@ -1203,7 +1217,7 @@ Default: true
 		Patterns: []string{
 			"vm config backchannel [true,false]",
 		},
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if len(c.BoolArgs) == 0 {
 				r.Response = strconv.FormatBool(ns.vmConfig.Backchannel)
 				return nil
@@ -1217,7 +1231,8 @@ Default: true
 	{
 		HelpShort: "configures tags",
 		HelpLong: `Set tags in the same manner as "vm tag". These tags will apply to all
-newly launched VMs.
+newly launched VMs. Unlike in "vm tag", "all" is a normal key here. To set
+an empty value, use "".
 
 Default: empty map
 `,
@@ -1226,19 +1241,20 @@ Default: empty map
 			"vm config tags <key> [value]",
 		},
 
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+		Call: wrapVMConfigCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
 			if c.StringArgs["key"] == "" {
 				var b bytes.Buffer
 
-				for k, v := range ns.vmConfig.Tags {
-					fmt.Fprintf(&b, "%v -> %v\n", k, v)
+				for _, k := range slices.Sorted(maps.Keys(ns.vmConfig.Tags)) {
+					fmt.Fprintf(&b, "%v -> %v\n", k, ns.vmConfig.Tags[k])
 				}
 
 				r.Response = b.String()
 				return nil
 			}
 
-			if c.StringArgs["value"] == "" {
+			value, ok := c.StringArgs["value"]
+			if !ok {
 				if ns.vmConfig.Tags != nil {
 					r.Response = ns.vmConfig.Tags[c.StringArgs["key"]]
 				}
@@ -1249,7 +1265,7 @@ Default: empty map
 				ns.vmConfig.Tags = make(map[string]string)
 			}
 
-			ns.vmConfig.Tags[c.StringArgs["key"]] = c.StringArgs["value"]
+			ns.vmConfig.Tags[c.StringArgs["key"]] = value
 
 			return nil
 		}),
@@ -1395,19 +1411,19 @@ func (v *AndroidConfig) Clear(mask string) {
 
 func (v *AndroidConfig) WriteConfig(w io.Writer) error {
 	if v.SDKPath != "" {
-		fmt.Fprintf(w, "vm config android-sdk %v\n", v.SDKPath)
+		fmt.Fprintf(w, "vm config android-sdk %v\n", quoteArg(v.SDKPath))
 	}
 	if v.EmulatorPath != "" {
-		fmt.Fprintf(w, "vm config android-emulator %v\n", v.EmulatorPath)
+		fmt.Fprintf(w, "vm config android-emulator %v\n", quoteArg(v.EmulatorPath))
 	}
 	if v.ADBPath != "" {
-		fmt.Fprintf(w, "vm config android-adb %v\n", v.ADBPath)
+		fmt.Fprintf(w, "vm config android-adb %v\n", quoteArg(v.ADBPath))
 	}
 	if v.AVDName != "" {
-		fmt.Fprintf(w, "vm config android-avd %v\n", v.AVDName)
+		fmt.Fprintf(w, "vm config android-avd %v\n", quoteArg(v.AVDName))
 	}
 	if v.AVDDir != "" {
-		fmt.Fprintf(w, "vm config android-avd-dir %v\n", v.AVDDir)
+		fmt.Fprintf(w, "vm config android-avd-dir %v\n", quoteArg(v.AVDDir))
 	}
 	if v.NoWindow != true {
 		fmt.Fprintf(w, "vm config android-no-window %t\n", v.NoWindow)
@@ -1416,7 +1432,11 @@ func (v *AndroidConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config android-console-base-port %v\n", v.ConsoleBasePort)
 	}
 	if len(v.ExtraArgs) > 0 {
-		fmt.Fprintf(w, "vm config android-extra-args %v\n", quoteJoin(v.ExtraArgs, " "))
+		fmt.Fprint(w, "vm config android-extra-args")
+		for _, s := range v.ExtraArgs {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if v.WritableSystem != false {
 		fmt.Fprintf(w, "vm config android-writable-system %t\n", v.WritableSystem)
@@ -1438,7 +1458,13 @@ func (v *AndroidConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) e
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // an older version wrote an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
@@ -1457,7 +1483,7 @@ func (v *AndroidConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) e
 		case "android-console-base-port":
 			v.ConsoleBasePort, _ = strconv.ParseUint(config[1], 10, 64)
 		case "android-extra-args":
-			v.ExtraArgs = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.ExtraArgs = config[1:]
 		case "android-writable-system":
 			v.WritableSystem, _ = strconv.ParseBool(config[1])
 		case "android-grpc-base-port":
@@ -1548,7 +1574,7 @@ func (v *BaseConfig) Clear(mask string) {
 
 func (v *BaseConfig) WriteConfig(w io.Writer) error {
 	if v.UUID != "" {
-		fmt.Fprintf(w, "vm config uuid %v\n", v.UUID)
+		fmt.Fprintf(w, "vm config uuid %v\n", quoteArg(v.UUID))
 	}
 	if v.VCPUs != 1 {
 		fmt.Fprintf(w, "vm config vcpus %v\n", v.VCPUs)
@@ -1560,10 +1586,10 @@ func (v *BaseConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config snapshot %t\n", v.Snapshot)
 	}
 	if v.Schedule != "" {
-		fmt.Fprintf(w, "vm config schedule %v\n", v.Schedule)
+		fmt.Fprintf(w, "vm config schedule %v\n", quoteArg(v.Schedule))
 	}
 	if v.Colocate != "" {
-		fmt.Fprintf(w, "vm config colocate %v\n", v.Colocate)
+		fmt.Fprintf(w, "vm config colocate %v\n", quoteArg(v.Colocate))
 	}
 	if v.Coschedule != -1 {
 		fmt.Fprintf(w, "vm config coschedule %v\n", v.Coschedule)
@@ -1578,7 +1604,7 @@ func (v *BaseConfig) WriteConfig(w io.Writer) error {
 		return err
 	}
 	for k, v := range v.Tags {
-		fmt.Fprintf(w, "vm config tags %q %q\n", k, v)
+		fmt.Fprintf(w, "vm config tags %v %v\n", forceQuoteArg(k), forceQuoteArg(v))
 	}
 
 	return nil
@@ -1594,7 +1620,13 @@ func (v *BaseConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) erro
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // an older version wrote an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
@@ -1684,22 +1716,26 @@ func (v *ContainerConfig) Clear(mask string) {
 
 func (v *ContainerConfig) WriteConfig(w io.Writer) error {
 	if v.FilesystemPath != "" {
-		fmt.Fprintf(w, "vm config filesystem %v\n", v.FilesystemPath)
+		fmt.Fprintf(w, "vm config filesystem %v\n", quoteArg(v.FilesystemPath))
 	}
 	if v.Hostname != "" {
-		fmt.Fprintf(w, "vm config hostname %v\n", v.Hostname)
+		fmt.Fprintf(w, "vm config hostname %v\n", quoteArg(v.Hostname))
 	}
 	if len(v.Init) > 0 {
-		fmt.Fprintf(w, "vm config init %v\n", quoteJoin(v.Init, " "))
+		fmt.Fprint(w, "vm config init")
+		for _, s := range v.Init {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if v.Preinit != "" {
-		fmt.Fprintf(w, "vm config preinit %v\n", v.Preinit)
+		fmt.Fprintf(w, "vm config preinit %v\n", quoteArg(v.Preinit))
 	}
 	if v.Fifos != 0 {
 		fmt.Fprintf(w, "vm config fifos %v\n", v.Fifos)
 	}
 	for k, v := range v.VolumePaths {
-		fmt.Fprintf(w, "vm config volume %q %q\n", k, v)
+		fmt.Fprintf(w, "vm config volume %v %v\n", forceQuoteArg(k), forceQuoteArg(v))
 	}
 
 	return nil
@@ -1715,7 +1751,13 @@ func (v *ContainerConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig)
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // an older version wrote an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
@@ -1724,7 +1766,7 @@ func (v *ContainerConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig)
 		case "hostname":
 			v.Hostname = config[1]
 		case "init":
-			v.Init = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.Init = config[1:]
 		case "preinit":
 			v.Preinit = config[1]
 		case "fifos":
@@ -1887,22 +1929,22 @@ func (v *KVMConfig) Clear(mask string) {
 
 func (v *KVMConfig) WriteConfig(w io.Writer) error {
 	if v.QemuPath != "kvm" {
-		fmt.Fprintf(w, "vm config qemu %v\n", v.QemuPath)
+		fmt.Fprintf(w, "vm config qemu %v\n", quoteArg(v.QemuPath))
 	}
 	if v.KernelPath != "" {
-		fmt.Fprintf(w, "vm config kernel %v\n", v.KernelPath)
+		fmt.Fprintf(w, "vm config kernel %v\n", quoteArg(v.KernelPath))
 	}
 	if v.InitrdPath != "" {
-		fmt.Fprintf(w, "vm config initrd %v\n", v.InitrdPath)
+		fmt.Fprintf(w, "vm config initrd %v\n", quoteArg(v.InitrdPath))
 	}
 	if v.CdromPath != "" {
-		fmt.Fprintf(w, "vm config cdrom %v\n", v.CdromPath)
+		fmt.Fprintf(w, "vm config cdrom %v\n", quoteArg(v.CdromPath))
 	}
 	if v.MigratePath != "" {
-		fmt.Fprintf(w, "vm config state %v\n", v.MigratePath)
+		fmt.Fprintf(w, "vm config state %v\n", quoteArg(v.MigratePath))
 	}
 	if v.CPU != "host" {
-		fmt.Fprintf(w, "vm config cpu %v\n", v.CPU)
+		fmt.Fprintf(w, "vm config cpu %v\n", quoteArg(v.CPU))
 	}
 	if v.Sockets != 0 {
 		fmt.Fprintf(w, "vm config sockets %v\n", v.Sockets)
@@ -1914,25 +1956,29 @@ func (v *KVMConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config threads %v\n", v.Threads)
 	}
 	if v.Machine != "" {
-		fmt.Fprintf(w, "vm config machine %v\n", v.Machine)
+		fmt.Fprintf(w, "vm config machine %v\n", quoteArg(v.Machine))
 	}
 	if v.Baremetal != false {
 		fmt.Fprintf(w, "vm config baremetal %t\n", v.Baremetal)
 	}
 	if v.BaremetalNetworkDriver != "" {
-		fmt.Fprintf(w, "vm config baremetal-network-driver %v\n", v.BaremetalNetworkDriver)
+		fmt.Fprintf(w, "vm config baremetal-network-driver %v\n", quoteArg(v.BaremetalNetworkDriver))
 	}
 	if v.SerialPorts != 0 {
 		fmt.Fprintf(w, "vm config serial-ports %v\n", v.SerialPorts)
 	}
 	if v.VirtioPorts != "" {
-		fmt.Fprintf(w, "vm config virtio-ports %v\n", v.VirtioPorts)
+		fmt.Fprintf(w, "vm config virtio-ports %v\n", quoteArg(v.VirtioPorts))
 	}
 	if v.Vga != "std" {
-		fmt.Fprintf(w, "vm config vga %v\n", v.Vga)
+		fmt.Fprintf(w, "vm config vga %v\n", quoteArg(v.Vga))
 	}
 	if len(v.Append) > 0 {
-		fmt.Fprintf(w, "vm config append %v\n", quoteJoin(v.Append, " "))
+		fmt.Fprint(w, "vm config append")
+		for _, s := range v.Append {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if err := v.Disks.WriteConfig(w); err != nil {
 		return err
@@ -1941,13 +1987,17 @@ func (v *KVMConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config usb-use-xhci %t\n", v.UsbUseXHCI)
 	}
 	if v.TpmSocketPath != "" {
-		fmt.Fprintf(w, "vm config tpm-socket %v\n", v.TpmSocketPath)
+		fmt.Fprintf(w, "vm config tpm-socket %v\n", quoteArg(v.TpmSocketPath))
 	}
 	if v.BidirectionalCopyPaste != false {
 		fmt.Fprintf(w, "vm config bidirectional-copy-paste %t\n", v.BidirectionalCopyPaste)
 	}
 	if len(v.QemuAppend) > 0 {
-		fmt.Fprintf(w, "vm config qemu-append %v\n", quoteJoin(v.QemuAppend, " "))
+		fmt.Fprint(w, "vm config qemu-append")
+		for _, s := range v.QemuAppend {
+			fmt.Fprintf(w, " %v", quoteArg(s))
+		}
+		fmt.Fprintln(w)
 	}
 	if err := v.QemuOverride.WriteConfig(w); err != nil {
 		return err
@@ -1966,7 +2016,13 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
+		if len(config) == 0 {
+			continue
+		}
+		if len(config) == 1 {
+			config = append(config, "") // an older version wrote an empty value as nothing
+		}
 		field := config[0]
 
 		switch field {
@@ -2001,7 +2057,7 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 		case "vga":
 			v.Vga = config[1]
 		case "append":
-			v.Append = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.Append = config[1:]
 		case "disks":
 			if err := v.ReadFieldConfig(strings.NewReader(line), "disks", ns, vmConfig); err != nil {
 				return err
@@ -2013,7 +2069,7 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 		case "bidirectional-copy-paste":
 			v.BidirectionalCopyPaste, _ = strconv.ParseBool(config[1])
 		case "qemu-append":
-			v.QemuAppend = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.QemuAppend = config[1:]
 		case "qemu-override":
 			if err := v.ReadFieldConfig(strings.NewReader(line), "qemu-override", ns, vmConfig); err != nil {
 				return err
