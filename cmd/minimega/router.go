@@ -287,7 +287,8 @@ func (r *Router) String() string {
 		sort.Strings(names)
 		for _, name := range names {
 			fmt.Fprintf(&o, "%v\n", name)
-			for network, nh := range r.namedRoutes[name] {
+			for _, network := range slices.Sorted(maps.Keys(r.namedRoutes[name])) {
+				nh := r.namedRoutes[name][network]
 				if nh != "" {
 					nh = "\t" + nh
 				}
@@ -337,7 +338,8 @@ func (r *Router) String() string {
 		if len(r.fw.chains) > 0 {
 			fmt.Fprintf(&o, "Firewall Chains:\n")
 
-			for name, chain := range r.fw.chains {
+			for _, name := range slices.Sorted(maps.Keys(r.fw.chains)) {
+				chain := r.fw.chains[name]
 				for _, rule := range chain.rules {
 					fmt.Fprintf(&o, "  %s\n", rule.ToString(name))
 				}

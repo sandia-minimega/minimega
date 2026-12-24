@@ -6,6 +6,7 @@ package main
 
 import (
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -167,7 +168,7 @@ func TestRouterErrors(t *testing.T) {
 		runCmdOK(t, ns, "router rtr "+args)
 	}
 	r := ns.FindRouter(vm)
-	before := rtrTSorted(rtrTLines(t, r))
+	before, summary := rtrTSorted(rtrTLines(t, r)), r.String()
 
 	const notNumber = `strconv.Atoi: parsing "x": invalid syntax`
 	for _, tc := range []struct{ cmd, want string }{
@@ -243,6 +244,10 @@ func TestRouterErrors(t *testing.T) {
 	if d := cmp.Diff(before, rtrTSorted(rtrTLines(t, r))); d != "" {
 		t.Errorf("the refused commands changed the config (-before +after):\n%s", d)
 	}
+	// the config does not show an OSPF area with no interface
+	if d := cmp.Diff(summary, r.String()); d != "" {
+		t.Errorf("the refused commands changed the summary (-before +after):\n%s", d)
+	}
 }
 
 // Each value of a command with a list of values gets to the config.
@@ -266,6 +271,7 @@ func TestRouterChoices(t *testing.T) {
 	}
 }
 
+// Bug: the named routes and the firewall chains had a random order.
 func TestRouterSummary(t *testing.T) {
 	const want = `IPs:
 Network: 0: [10.0.0.1/24]
@@ -337,37 +343,27 @@ Firewall Rules:
   (iface 2) outgoing: <any> --> <any> via <any> -> web
   Default Action: drop
 Firewall Chains:
+  Default Action (low): reject
+  Default Action (mid): drop
   web: <any> --> 10.0.0.5:443 via tcp -> accept
   web: 10.0.0.9:1 --> 10.0.0.5:2 via tcp -> drop
   web: <any> --> 10.0.0.9 via tcp -> reject
   Default Action (web): accept
-  Default Action (low): reject
-  Default Action (mid): drop
 Log:
 	one
 	two
 `
 
-	// the named routes and the chains have a random order, so sort the lines
-	// of each paragraph
-	paragraphs := func(s string) [][]string {
-		var res [][]string
-		for _, p := range strings.Split(s, "\n\n") {
-			lines := strings.Split(p, "\n")
-			for i, l := range lines {
-				lines[i] = strings.TrimRight(l, " ")
-			}
-			slices.Sort(lines)
-			res = append(res, lines)
-		}
-		return res
-	}
+	trailing := regexp.MustCompile(` +\n`)
 
 	ns, r := rtrTFull(t)
 	r.vm.SetTag("minirouter_log", "one\ntwo")
-	got := runCmdOK(t, ns, "router rtr")[0].Response
-	if d := cmp.Diff(paragraphs(want), paragraphs(got)); d != "" {
-		t.Errorf("summary (-want +got):\n%s", d)
+	// a random order can be the sorted one by chance
+	for range 200 {
+		got := trailing.ReplaceAllString(runCmdOK(t, ns, "router rtr")[0].Response, "\n")
+		if d := cmp.Diff(want, got); d != "" {
+			t.Fatalf("summary (-want +got):\n%s", d)
+		}
 	}
 }
 

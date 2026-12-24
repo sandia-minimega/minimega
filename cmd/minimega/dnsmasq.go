@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,20 +152,24 @@ func init() {
 	dnsmasqServers = make(map[int]*dnsmasqServer)
 }
 
+// dnsmasqIDs returns the sorted IDs of the servers that arg names: all of them
+// for the wildcard, else one. The caller checked arg.
+func dnsmasqIDs(arg string) []int {
+	if arg == Wildcard {
+		return slices.Sorted(maps.Keys(dnsmasqServers))
+	}
+
+	id, _ := strconv.Atoi(arg)
+
+	return []int{id}
+}
+
 func dnsmasqUpstreamInfo(c *minicli.Command, resp *minicli.Response) {
 	// print info about upstream servers
 	resp.Header = []string{"id", "upstream server"}
 	resp.Tabular = [][]string{}
 
-	if c.StringArgs["ID"] == Wildcard {
-		for id, v := range dnsmasqServers {
-			for _, upstream := range v.UpstreamServers {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), upstream})
-			}
-		}
-	} else {
-		// cliDnsmasqConfigure checked the ID
-		id, _ := strconv.Atoi(c.StringArgs["ID"])
+	for _, id := range dnsmasqIDs(c.StringArgs["ID"]) {
 		for _, upstream := range dnsmasqServers[id].UpstreamServers {
 			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), upstream})
 		}
@@ -174,17 +180,10 @@ func dnsmasqHostInfo(c *minicli.Command, resp *minicli.Response) {
 	// print info about the mapping
 	resp.Header = []string{"id", "mac", "ip"}
 	resp.Tabular = [][]string{}
-	if c.StringArgs["ID"] == Wildcard {
-		for id, v := range dnsmasqServers {
-			for mac, ip := range v.DHCPhosts {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), mac, ip})
-			}
-		}
-	} else {
-		// cliDnsmasqConfigure checked the ID
-		id, _ := strconv.Atoi(c.StringArgs["ID"])
-		for mac, ip := range dnsmasqServers[id].DHCPhosts {
-			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), mac, ip})
+	for _, id := range dnsmasqIDs(c.StringArgs["ID"]) {
+		hosts := dnsmasqServers[id].DHCPhosts
+		for _, mac := range slices.Sorted(maps.Keys(hosts)) {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), mac, hosts[mac]})
 		}
 	}
 }
@@ -193,17 +192,10 @@ func dnsmasqDNSInfo(c *minicli.Command, resp *minicli.Response) {
 	// print info
 	resp.Header = []string{"id", "ip", "hostname"}
 	resp.Tabular = [][]string{}
-	if c.StringArgs["ID"] == Wildcard {
-		for id, v := range dnsmasqServers {
-			for ip, host := range v.Hostnames {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ip, host})
-			}
-		}
-	} else {
-		// cliDnsmasqConfigure checked the ID
-		id, _ := strconv.Atoi(c.StringArgs["ID"])
-		for ip, host := range dnsmasqServers[id].Hostnames {
-			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ip, host})
+	for _, id := range dnsmasqIDs(c.StringArgs["ID"]) {
+		names := dnsmasqServers[id].Hostnames
+		for _, ip := range slices.Sorted(maps.Keys(names)) {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ip, names[ip]})
 		}
 	}
 }
@@ -211,15 +203,7 @@ func dnsmasqDNSInfo(c *minicli.Command, resp *minicli.Response) {
 func dnsmasqDHCPOptionInfo(c *minicli.Command, resp *minicli.Response) {
 	resp.Header = []string{"id", "option"}
 	resp.Tabular = [][]string{}
-	if c.StringArgs["ID"] == Wildcard {
-		for id, v := range dnsmasqServers {
-			for _, ent := range v.DHCPopts {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ent})
-			}
-		}
-	} else {
-		// cliDnsmasqConfigure checked the ID
-		id, _ := strconv.Atoi(c.StringArgs["ID"])
+	for _, id := range dnsmasqIDs(c.StringArgs["ID"]) {
 		for _, ent := range dnsmasqServers[id].DHCPopts {
 			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ent})
 		}
@@ -433,8 +417,8 @@ func cliDnsmasq(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	// Must be "list"
 	resp.Header = []string{"id", "address", "min", "max", "path", "pid"}
 	resp.Tabular = [][]string{}
-	for id, s := range dnsmasqServers {
-		pid := dnsmasqPID(id)
+	for _, id := range dnsmasqIDs(Wildcard) {
+		s, pid := dnsmasqServers[id], dnsmasqPID(id)
 		resp.Tabular = append(resp.Tabular, []string{
 			strconv.Itoa(id),
 			s.Addr,

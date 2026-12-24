@@ -158,7 +158,6 @@ func TestDnsmasqConfigureWriteError(t *testing.T) {
 		}
 
 		rows := runCmdOK(t, nil, "dnsmasq configure all "+tc.show)[0].Tabular
-		slices.SortFunc(rows, slices.Compare)
 		if d := cmp.Diff(tc.rows, rows); d != "" {
 			t.Errorf("%v after the failed writes (-want +got):\n%s", tc.show, d)
 		}
@@ -359,11 +358,46 @@ func TestDnsmasqConfigureFiles(t *testing.T) {
 			if d := cmp.Diff(tc.header, resp.Header); d != "" {
 				t.Errorf("%v %v: header (-want +got):\n%s", id, tc.show, d)
 			}
-			slices.SortFunc(want, slices.Compare)
-			slices.SortFunc(resp.Tabular, slices.Compare)
 			if d := cmp.Diff(want, resp.Tabular); d != "" {
 				t.Errorf("%v %v: rows (-want +got):\n%s", id, tc.show, d)
 			}
+		}
+	}
+}
+
+// Bug: the rows of the dnsmasq commands had a random order. The upstream servers
+// and the options keep the order of the commands that added them.
+func TestDnsmasqRowsSorted(t *testing.T) {
+	rtrTDnsmasq(t, rtrTServe)
+
+	servers := map[int]*dnsmasqServer{}
+	want := map[string][][]string{}
+	for id := 5; id < 15; id++ {
+		n := strconv.Itoa(id)
+		d := &dnsmasqServer{Addr: n, Path: "/none", DHCPhosts: map[string]string{}, Hostnames: map[string]string{},
+			UpstreamServers: []string{"9.9.9.9", "1.1.1.1"}, DHCPopts: []string{"6,10.0.0.1", "3,10.0.0.1"}}
+		servers[id] = d
+
+		want[""] = append(want[""], []string{n, n, "", "", "/none", "-1"})
+		for _, v := range []string{"a", "b", "c", "d", "e"} {
+			d.DHCPhosts[v], d.Hostnames[v] = "ip"+v, "host"+v
+			want["ip"] = append(want["ip"], []string{n, v, "ip" + v})
+			want["dns"] = append(want["dns"], []string{n, v, "host" + v})
+		}
+		want["dns upstream"] = append(want["dns upstream"], []string{n, "9.9.9.9"}, []string{n, "1.1.1.1"})
+		want["options"] = append(want["options"], []string{n, "6,10.0.0.1"}, []string{n, "3,10.0.0.1"})
+	}
+	dnsmasqLock.Lock()
+	dnsmasqServers = servers
+	dnsmasqLock.Unlock()
+
+	for show, rows := range want {
+		cmd := "dnsmasq"
+		if show != "" {
+			cmd += " configure all " + show
+		}
+		if d := cmp.Diff(rows, runCmdOK(t, nil, cmd)[0].Tabular); d != "" {
+			t.Errorf("%v (-want +got):\n%s", cmd, d)
 		}
 	}
 }
