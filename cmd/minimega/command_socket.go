@@ -24,12 +24,15 @@ import (
 // acceptRetryDelay is the pause after a failed accept on the command socket.
 var acceptRetryDelay = time.Second
 
+// commandSocketListen makes the command socket.
+var commandSocketListen = net.Listen
+
 // socketQueueLimit is the size in bytes of the responses that can wait for a client
 // of the command socket. Above it, the command waits for the client.
 var socketQueueLimit = 64 << 20
 
 func commandSocketStart() {
-	l, err := net.Listen("unix", filepath.Join(*f_base, "minimega"))
+	l, err := commandSocketListen("unix", filepath.Join(*f_base, "minimega"))
 	if err != nil {
 		log.Fatal("commandSocketStart: %v", err)
 	}

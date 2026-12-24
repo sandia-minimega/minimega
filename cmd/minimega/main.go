@@ -344,10 +344,10 @@ func main() {
 		log.Fatalln(err)
 	}
 
-	commandSocketStart()
-
-	// set up signal handling
+	// set up signal handling, before a client can see that minimega runs
 	notifyShutdown()
+
+	commandSocketStart()
 
 	if !*f_nostdin {
 		// start status handler
@@ -418,9 +418,15 @@ func setStartVLANs(value string) error {
 	return nil
 }
 
-// notifyShutdown sends SIGINT and SIGTERM to shutdown.
+// notifyShutdown sends SIGINT and SIGTERM to shutdown. After Shutdown, which can
+// run before this, shutdown is closed, and a signal would panic.
 func notifyShutdown() {
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	// Shutdown never unlocks shutdownMu
+	if shutdownMu.TryLock() {
+		defer shutdownMu.Unlock()
+
+		signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	}
 }
 
 func Shutdown(format string, args ...interface{}) {
