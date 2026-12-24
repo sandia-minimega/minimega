@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"maps"
@@ -156,6 +157,9 @@ var cliHandlers = []minicli.Handler{
 			if err != nil {
 				return err
 			}
+			if pid == 0 || pid < -1 {
+				return fmt.Errorf("invalid PID: `%v`", pid)
+			}
 
 			rond.NewCommand(&ron.Command{
 				PID:    pid,
@@ -171,6 +175,10 @@ var cliHandlers = []minicli.Handler{
 			"killall <name>",
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
+			if c.StringArgs["name"] == "" {
+				return errors.New("empty process name")
+			}
+
 			rond.NewCommand(&ron.Command{
 				KillAll: c.StringArgs["name"],
 				Filter:  filter.Load(),

@@ -215,6 +215,10 @@ func TestCommandErrors(t *testing.T) {
 		"send " + outside: refused,
 		"responses x":     `strconv.Atoi: parsing "x": invalid syntax`,
 		"responses 1":     "open " + *f_path + "/miniccc_responses/1: no such file or directory",
+		// these commands gave no error, and the client did nothing
+		"kill 0":     "invalid PID: `0`",
+		"kill -2":    "invalid PID: `-2`",
+		`killall ""`: "empty process name",
 	} {
 		if got := runCLI(t, line).Error; got != want {
 			t.Errorf("%v: error = %q, want %q", line, got, want)
