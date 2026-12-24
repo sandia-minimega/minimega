@@ -1653,6 +1653,7 @@ func (ns *Namespace) ccMountsByPath(id string, mounts map[string]ccMount) map[st
 func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts map[string]ccMount, rest ...string) []*minicli.Command {
 	busy := map[string]bool{}
 	gone := map[string][]string{}
+	byPath := ns.ccMountsByPath(id, mounts)
 	left := ns.listCCMounts()
 	for uuid, mnt := range mounts {
 		host, _, _ := strings.Cut(mnt.Addr, ":")
@@ -1666,12 +1667,17 @@ func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts m
 	var hosts []string
 	var cmds []*minicli.Command
 	for host := range ns.hostSet() {
-		if !busy[host] {
+		var lines []string
+		if busy[host] {
+			lines = slices.Concat(rest, gone[host])
+		} else {
 			hosts = append(hosts, host)
-			continue
+			if len(byPath[host]) > 0 {
+				lines = gone[host]
+			}
 		}
 
-		for _, line := range slices.Concat(rest, gone[host]) {
+		for _, line := range lines {
 			cmds = append(cmds, namespaceHostCommands(ns, []string{host}, minicli.MustCompile(line))...)
 		}
 	}
@@ -1741,10 +1747,37 @@ func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 	mounts := ns.listCCMounts()
 	err := ns.clearCCMount(id)
 
-	// the other hosts clear their mounts also after a failed unmount
-	if c.Source == "" {
-		cmds := clearCCMountCommands(ns, c, id, mounts)
-		if err2 := consume(runCommands(cmds...)); err == nil {
+	if c.Source != "" {
+		// The host of the user sends the clears. A "mesh send" from here can end in
+		// a deadlock: it needs meshageCommandLock, and other hosts wait for resp.
+		if byPath := ns.ccMountsByPath(id, mounts); len(byPath) > 0 {
+			resp.Data = byPath
+		}
+	} else {
+		var clears []*minicli.Command
+
+		// the other hosts clear their mounts also after a failed unmount
+		for resps := range runCommands(clearCCMountCommands(ns, c, id, mounts)...) {
+			for _, resp := range resps {
+				if resp.Error != "" && err == nil {
+					err = errors.New(resp.Error)
+				}
+
+				byPath, _ := resp.Data.(map[string][]string)
+				for host, uuids := range byPath {
+					if _, ok := ns.hostSet()[host]; !ok {
+						log.Error("%v gave mounts for %q, which is not in namespace %v", resp.Host, host, ns.Name)
+						continue
+					}
+
+					for _, uuid := range uuids {
+						clears = append(clears, namespaceHostCommands(ns, []string{host}, minicli.MustCompile("clear cc mount "+quoteArg(uuid)))...)
+					}
+				}
+			}
+		}
+
+		if err2 := consume(runCommands(clears...)); err == nil {
 			err = err2
 		}
 	}

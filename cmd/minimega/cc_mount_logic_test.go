@@ -6,12 +6,20 @@ package main
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
+
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // ccTMount replaces the mount system call until the test ends.
@@ -29,6 +37,120 @@ func ccTMount(t *testing.T, mount func(addr string, port int, path string) error
 		return mount(source, n, target)
 	}
 	t.Cleanup(func() { ccMountSyscall = old })
+}
+
+// ccTSent returns a function that returns the "mesh send" commands since its
+// last call, sorted. They are not in the history.
+func ccTSent(t *testing.T) func() []string {
+	t.Helper()
+
+	var mu sync.Mutex
+	var sent []string
+	old := minicli.Preprocessor
+	minicli.Preprocessor = func(c *minicli.Command) error {
+		if strings.HasPrefix(c.Original, "mesh send") {
+			mu.Lock()
+			defer mu.Unlock()
+			sent = append(sent, c.Original)
+		}
+		return old(c)
+	}
+	t.Cleanup(func() { minicli.Preprocessor = old })
+
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		s := sent
+		sent = nil
+		slices.Sort(s)
+		return s
+	}
+}
+
+// Bug: "clear cc mount <path>" left the session on the host of the VM, which
+// does not know the path.
+func TestClearCCMountRemotePath(t *testing.T) {
+	ns := nsTNew(t, "mountpath")
+	ns.setHosts(map[string]bool{hostname: true, "b": true, "c": true})
+	nsTUnmount(t, func(string) error { return nil })
+	sent := ccTSent(t)
+
+	const both = `mesh send "b","c" namespace "mountpath" `
+	const onlyB = `mesh send "b" namespace "mountpath" `
+	for arg, want := range map[string][]string{
+		"/m":     {both + "clear cc mount /m", onlyB + "clear cc mount uuid-a"},
+		"a":      {both + "clear cc mount a"},
+		"uuid-a": {both + "clear cc mount uuid-a"},
+		"/l":     {both + "clear cc mount /l"},
+	} {
+		ns.ccMounts = map[string]ccMount{
+			"uuid-a": {Name: "a", Addr: "b:1", Path: "/m"},
+			"uuid-l": {Name: "l", Addr: hostname + ":1", Path: "/l"},
+		}
+		runCmdOK(t, ns, "clear cc mount "+arg)
+		got := sent()
+		for i := range got {
+			got[i] = strings.Replace(got[i], `"c","b"`, `"b","c"`, 1)
+		}
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("clear cc mount %v sent (-want +got):\n%s", arg, diff)
+		}
+	}
+}
+
+// After a clear, each host has the sessions of the mounts that stayed, and no others.
+func TestClearCCMountCommandsModel(t *testing.T) {
+	ns := nsTNew(t, "mountmodel")
+	ns.setHosts(map[string]bool{"h0": true, "h1": true})
+	busy := map[string]bool{}
+	nsTUnmount(t, func(path string) error {
+		if busy[path] {
+			return syscall.EBUSY
+		}
+		return nil
+	})
+
+	rapid.Check(t, func(t *rapid.T) {
+		ns.ccMounts = map[string]ccMount{}
+		hosts := map[string]map[string]ccMount{"h0": {}, "h1": {}}
+		clear(busy)
+		ids := []string{"", "nosuch"}
+		for i := range rapid.IntRange(0, 4).Draw(t, "mounts") {
+			host := rapid.SampledFrom([]string{"h0", "h1"}).Draw(t, "host")
+			uuid, name := fmt.Sprintf("uuid-%d", i), fmt.Sprintf("vm%d", i)
+			path := rapid.SampledFrom([]string{"/a", "/b", "/c"}).Draw(t, "path")
+			busy[path] = rapid.Bool().Draw(t, "busy")
+			ns.ccMounts[uuid] = ccMount{Name: name, Addr: host + ":1", Path: path}
+			hosts[host][uuid] = ccMount{Name: name, Addr: host + ":1"}
+			ids = append(ids, uuid, name, path)
+		}
+		id := rapid.SampledFrom(ids).Draw(t, "id")
+
+		mounts := maps.Clone(ns.ccMounts)
+		ns.clearCCMount(id)
+		line := "clear cc mount"
+		if id != "" {
+			line += " " + id
+		}
+		for _, c := range clearCCMountCommands(ns, minicli.MustCompile(line), id, mounts) {
+			sub := c.Subcommand.Subcommand // mesh send, namespace
+			for host, records := range hosts {
+				if strings.Contains(strings.Fields(c.Original)[2], strconv.Quote(host)) {
+					maps.DeleteFunc(records, func(uuid string, m ccMount) bool { return m.matches(uuid, sub.StringArgs["uuid"]) })
+				}
+			}
+		}
+
+		var got []string
+		for _, records := range hosts {
+			got = slices.AppendSeq(got, maps.Keys(records))
+		}
+		slices.Sort(got)
+		if want := slices.Sorted(maps.Keys(ns.ccMounts)); !slices.Equal(got, want) {
+			t.Fatalf("sessions after %q = %v, want %v", line, got, want)
+		}
+	})
 }
 
 // Bug: two "cc mount" of one VM both started a session, and the second one
