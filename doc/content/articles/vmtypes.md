@@ -291,7 +291,8 @@ delegated that cgroup to minimega, and in the `-cgroup` path otherwise.
   cgroup next to it, for example
   `/sys/fs/cgroup/system.slice/minimega.service/minimega/<vm id>`. The
   containers are part of the service, and systemd stops them with it, also
-  after minimega crashed (`KillMode=control-group`), as on cgroup v1.
+  after minimega crashed (`KillMode=control-group`), as on cgroup v1. After a
+  crash, this can take 60 seconds (`TimeoutStopSec`).
   minimega looks for the attribute on its own cgroup. When its own cgroup is
   `init`, minimega also looks on the parent, if the parent enables the `cpu`
   and `memory` controllers for its children. Thus a minimega that starts again
