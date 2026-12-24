@@ -261,9 +261,32 @@ func TestMainDaemon(t *testing.T) {
 	if got, want := p.stdout.String(), host+": 77\n"; got != want {
 		t.Errorf("one argument: -e printed %q (%q), want %q", got, p.stderr.String(), want)
 	}
-	p = sysTRun(t, "echo attached\ndisconnect\n", "-base", base, "-attach")
-	if got, want := p.stdout.String(), host+": attached\n"; !strings.Contains(got, want) {
-		t.Errorf("-attach printed %q, want %q", got, want)
+	// with no argument, -e selects the namespace
+	sysTRun(t, "", "-base", base, "-namespace", "lab", "-e")
+	p = sysTRun(t, "", "-base", base, "-e", "vm config memory")
+	if got, want := p.stdout.String(), host+": 77\n"; got != want {
+		t.Errorf("no argument: -e printed %q (%q), want %q", got, p.stderr.String(), want)
+	}
+	// Bug: the prompt took an alias for quit in a line that is not a form of quit.
+	p = sysTRun(t, "echo attached\n.alias q=echo\nq one two\ndisconnect\n", "-base", base, "-attach")
+	for _, want := range []string{host + ": attached\n", host + ": one two\n"} {
+		if got := p.stdout.String(); !strings.Contains(got, want) {
+			t.Errorf("-attach printed %q, want %q", got, want)
+		}
+	}
+	// Bug: each of these lines ended the daemon with no question.
+	for _, tc := range []struct {
+		namespace, input string
+		want             int
+	}{
+		{"", "q\necho\nqui\necho\n.record false quit\necho\nnamespace lab quit 0\n", 4},
+		// with a namespace, minimega expands no alias
+		{"lab", "q\necho\nq one two\n", 2},
+	} {
+		p = sysTRun(t, tc.input, "-base", base, "-namespace", tc.namespace, "-attach")
+		if got := strings.Count(p.stdout.String(), "enter 'quit' again"); got != tc.want {
+			t.Errorf("-namespace %q -attach asked %d times, want %d:\n%s", tc.namespace, got, tc.want, p.stdout.String())
+		}
 	}
 
 	// a second daemon in the same base folder

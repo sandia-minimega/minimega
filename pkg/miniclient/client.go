@@ -325,6 +325,28 @@ func (mm *Conn) setErr(err error) {
 	mm.err = err
 }
 
+// isQuit returns true if line is a form of quit, such as "qui", "quit 5", or
+// ".record false quit". namespace is true for a line that gets a namespace in front
+// of it, where minimega expands no alias.
+func isQuit(line string, namespace bool) bool {
+	cmd, err := minicli.Compile(line)
+	if err != nil {
+		// phenix registers no command of minimega, so quit does not compile there. In
+		// minimega, the line can start with an alias, such as "q one two".
+		_, err := minicli.Compile("quit")
+
+		return (namespace || err != nil) && strings.HasPrefix("quit", strings.Fields(line)[0])
+	}
+
+	for ; cmd != nil && !strings.HasPrefix(cmd.Pattern(), "mesh send"); cmd = cmd.Subcommand {
+		if strings.HasPrefix(cmd.Pattern(), "quit") {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Attach creates a CLI interface to the dialed minimega instance
 func (mm *Conn) Attach(namespace string) {
 	fmt.Println("CAUTION: calling 'quit' will cause the minimega daemon to exit")
@@ -371,7 +393,7 @@ func (mm *Conn) Attach(namespace string) {
 		if line == "disconnect" {
 			log.Debugln("disconnecting")
 			return
-		} else if line == "quit" && !quit {
+		} else if isQuit(line, namespace != "") && !quit {
 			fmt.Println("CAUTION: calling 'quit' will cause the minimega daemon to exit")
 			fmt.Println("If you really want to stop the minimega daemon, enter 'quit' again")
 			quit = true
