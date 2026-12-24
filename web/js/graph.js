@@ -465,6 +465,7 @@ function graphTick () {
 
 
 // Put an italic "null" in the table where there are fields that aren't set
+// The result is HTML, so escape a value that is set
 function handleEmptyString (value) {
     if (
         (value === "") ||
@@ -472,7 +473,7 @@ function handleEmptyString (value) {
         (value === undefined) ||
         ((typeof(value) === "object") && (Object.keys(value).length === 0))
     ) return '<span class="empty-string">null</span>';
-    return value;
+    return escapeHTML(value);
 }
 
 
@@ -499,7 +500,7 @@ function tableString (field, toplevel) {
         } else {
             var toReturn = "";
             for (var key in field) {
-                toReturn += "<tr><td>" + key + "</td><td>" + ((typeof(field[key]) === "object") ? tableString(field[key]) : handleEmptyString(field[key])) + "</td></tr>";
+                toReturn += "<tr><td>" + escapeHTML(key) + "</td><td>" + ((typeof(field[key]) === "object") ? tableString(field[key]) : handleEmptyString(field[key])) + "</td></tr>";
             }
             return toReturn;
         }
@@ -532,7 +533,7 @@ function setPopupMachine (vm, node) {
 }
 
 function makeConnectLink(vm) {
-    return "<a target=\"_blank\" href=\"vm/" + vm.name + "/connect\">" + vm.name + "</a>"
+    return "<a target=\"_blank\" href=\"" + connectURL(vm) + "\">" + escapeHTML(vm.name) + "</a>"
 }
 
 function addConnectLink(parent, vm) {
