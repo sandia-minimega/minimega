@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func TestCommandSocketSkipsInvalidCommand(t *testing.T) {
@@ -68,7 +71,8 @@ func TestCommandSocketServeAcceptError(t *testing.T) {
 	l := &fakeListener{results: make(chan acceptResult, 3)}
 	server, client := net.Pipe()
 	l.results <- acceptResult{err: errors.New("accept: too many open files")}
-	l.results <- acceptResult{conn: server}
+	closed := make(chan struct{}, 1)
+	l.results <- acceptResult{conn: countConn{server, closed}}
 
 	done := make(chan struct{})
 	go func() {
@@ -96,6 +100,7 @@ func TestCommandSocketServeAcceptError(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not stop on closed listener")
 	}
+	polltest.Within(t, "the connection", func() { <-closed })
 }
 
 // serve starts the command socket of minirouter. It returns the path of the
@@ -158,4 +163,64 @@ func TestUpdateErrors(t *testing.T) {
 			t.Errorf("update(%q, %q) = %v, want %q", tc.path, tc.file, err, tc.want)
 		}
 	}
+}
+
+// Bug: the commands of two connections ran at the same time. When the first
+// commit waited for a DHCP lease, its old config later replaced the new one.
+func TestCommitsInOrder(t *testing.T) {
+	logs := newGuest(t)
+	path, closed := serve(t)
+
+	dir := t.TempDir()
+	started, lease := filepath.Join(dir, "started"), filepath.Join(dir, "lease")
+	tool(t, "ip", "exit 0")
+	tool(t, "dhclient", "echo > "+started+"; while [ ! -e "+lease+" ]; do sleep 0.01; done")
+
+	send := func(config string) {
+		t.Helper()
+
+		file := filepath.Join(t.TempDir(), "config")
+		if err := os.WriteFile(file, []byte(config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := update(path, file); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// a client that sends nothing blocks no commit
+	idle, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	send("ip add 0 dhcp\ndnsmasq flush\ndnsmasq upstream 1.1.1.1\n")
+	polltest.Until(t, "the first commit waits for its lease", func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	})
+	send("dnsmasq flush\ndnsmasq upstream 2.2.2.2\n")
+	open := 2
+	select {
+	case <-closed:
+		t.Error("the second commit ended before the first one")
+		open--
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if err := os.WriteFile(lease, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Within(t, "the commits", func() {
+		for range open {
+			<-closed
+		}
+	})
+	if got := dnsmasqData.Upstream; got != "2.2.2.2" {
+		t.Errorf("upstream after the two commits = %q, want 2.2.2.2", got)
+	}
+
+	idle.Close()
+	polltest.Within(t, "the idle client", func() { <-closed })
+	wantLog(t, logs, "")
 }
