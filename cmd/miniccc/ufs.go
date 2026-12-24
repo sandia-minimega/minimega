@@ -5,6 +5,7 @@
 package main
 
 import (
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -38,6 +39,12 @@ var ufsRoot = func() string {
 	}
 	return "/"
 }
+
+// fullReads is a connection whose Read fills p. The server ends its session at a
+// short read of a header, and ron can cut a request at each byte.
+type fullReads struct{ net.Conn }
+
+func (c fullReads) Read(p []byte) (int, error) { return io.ReadFull(c.Conn, p) }
 
 // ufsMessage handles a message from the server and relays it to UFS
 func ufsMessage(m *ron.Message) {
@@ -75,7 +82,7 @@ func ufsMessage(m *ron.Message) {
 
 		log.Info("accepting tunneled connection")
 
-		if err := rootFS.Accept(rootFS.local); err != nil {
+		if err := rootFS.Accept(fullReads{rootFS.local}); err != nil {
 			log.Error("ufs error: %v", err)
 			rootFS.running = false
 		}

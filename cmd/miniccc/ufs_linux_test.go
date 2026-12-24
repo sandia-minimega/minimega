@@ -133,3 +133,17 @@ func TestUfsBlockedOpenKeepsMux(t *testing.T) {
 	ufsMessage(&ron.Message{UfsMode: ron.UFS_OPEN})
 	u.do(protocol.Rversion, versionRequest)
 }
+
+// Bug: a request that arrived in two messages, cut inside its 7-byte header,
+// ended the 9p session. The host waited for good for the answers.
+func TestUfsSplitRequest(t *testing.T) {
+	u := openUFS(t, t.TempDir())
+
+	p := packet(versionRequest)
+	for i := 1; i < len(p); i++ {
+		u.send(p[:i], p[i:])
+		if typ, _ := u.reply(); typ != protocol.Rversion {
+			t.Fatalf("cut at %d: answer %v, want Rversion", i, protocol.RPCNames[typ])
+		}
+	}
+}
