@@ -182,6 +182,11 @@ func cliFile(c *minicli.Command, respChan chan<- minicli.Responses) {
 // If updatee is provided, it will periodically be sent status update messages
 // about file transfer status.
 func iomHelper(file, updatee string) (string, error) {
+	return iomFetch(file, updatee, map[string]bool{})
+}
+
+// iomFetch is iomHelper. seen has the files of the chain of backing images.
+func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 	// remove any weirdness from the filename like '..'
 	file = filepath.Clean(file)
 
@@ -195,6 +200,11 @@ func iomHelper(file, updatee string) (string, error) {
 
 		file = rel
 	}
+
+	if seen[file] {
+		return "", fmt.Errorf("the backing images are a loop: %v", file)
+	}
+	seen[file] = true
 
 	// collect the failures of this transfer for iomWait
 	w := iom.AddWaiter(file)
@@ -229,7 +239,7 @@ func iomHelper(file, updatee string) (string, error) {
 
 		log.Info("fetching backing image: %v", file)
 
-		if _, err := iomHelper(file, updatee); err != nil {
+		if _, err := iomFetch(file, updatee, seen); err != nil {
 			return "", fmt.Errorf("failed to fetch backing image %v: %v", file, err)
 		}
 	}
