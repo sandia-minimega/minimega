@@ -1363,6 +1363,11 @@ func cliCCTestConn(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		}
 	}
 
+	// the client waits for an answer, which it does not get with no packet
+	if scheme == "udp" && len(test.Packet) == 0 {
+		return errors.New("a udp test needs a base64 udp packet")
+	}
+
 	cmd := &ron.Command{ConnTest: &test}
 
 	resp.Data = ns.NewCommand(cmd)

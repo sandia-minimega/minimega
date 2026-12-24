@@ -396,6 +396,10 @@ func TestCCCommandErrors(t *testing.T) {
 		"cc rtunnel x h 2":                `non-integer src: x : strconv.Atoi: parsing "x": invalid syntax`,
 		"cc rtunnel 1 h x":                `non-integer dst: x : strconv.Atoi: parsing "x": invalid syntax`,
 		"cc rtunnel 1 h 2":                "no clients connected",
+
+		// Bug: these were posted, and the result was always fail
+		"cc test-conn udp h 80 wait 5s":    "a udp test needs a base64 udp packet",
+		`cc test-conn udp h 80 wait 5s ""`: "a udp test needs a base64 udp packet",
 	} {
 		if got := runCmdErr(t, ns, cmd); got != want {
 			t.Errorf("%v: error = %q, want %q", cmd, got, want)
