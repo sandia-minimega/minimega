@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -76,11 +75,6 @@ type sysTProc struct {
 // no MM_ variables and finds no programs, so it cannot change the host.
 func sysTProcess(t *testing.T, args ...string) *sysTProc {
 	t.Helper()
-
-	// main looks up its user
-	if _, err := user.Current(); err != nil {
-		testenv.Skipf(t, "no user entry: %v", err)
-	}
 
 	p := &sysTProc{exited: make(chan struct{})}
 	p.cmd = exec.Command(os.Args[0], append([]string{"-test.run=^TestMainHelper$", "--"}, args...)...)
@@ -446,5 +440,21 @@ func TestMainPanic(t *testing.T) {
 	d.cmd.Process.Signal(syscall.SIGTERM)
 	if got, want := d.wait(t), "panic: teardown"; got != 2 || !strings.Contains(d.stderr.String(), want) {
 		t.Errorf("exit status %d, want 2 and %q; stderr:\n%s", got, want, d.stderr.String())
+	}
+}
+
+// Bug: a user with no passwd entry, such as with "docker run --user", could not use -e.
+func TestMainNoPasswdEntry(t *testing.T) {
+	testenv.RequirePrivileged(t)
+
+	p := sysTProcess(t, "-base", "/nosuch", "-e", "version")
+	// the new user cannot open the folder of the test binary
+	p.cmd.Path = "/proc/self/exe"
+	p.cmd.Dir = "/"
+	p.cmd.Env = append(p.cmd.Env, "GOCOVERDIR=")
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 54321, Gid: 54321}}
+	p.start(t, p.cmd.Start).wait(t)
+	if got, want := p.stderr.String(), "/nosuch/minimega: connect: no such file or directory"; !strings.Contains(got, want) {
+		t.Errorf("stderr = %q, want %q", got, want)
 	}
 }

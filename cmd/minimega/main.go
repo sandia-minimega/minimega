@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -203,11 +202,7 @@ func main() {
 	}
 
 	// warn if we're not root
-	user, err := user.Current()
-	if err != nil {
-		log.Fatalln(err)
-	}
-	if user.Uid != "0" {
+	if os.Getuid() != 0 {
 		log.Warnln("not running as root")
 	}
 
