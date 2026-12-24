@@ -7,8 +7,10 @@ package main
 import (
 	"fmt"
 	"io/ioutil"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -290,25 +292,44 @@ Send one or more files. Supports globs such as:
 			"checkpoint",
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
-			clients := rond.Clients()
+			clients := slices.Sorted(maps.Keys(rond.GetClients()))
 
 			// echo -n is pretty close to a no-op...
-			id := rond.NewCommand(&ron.Command{
+			cmd := &ron.Command{
 				Command: []string{"echo", "-n"},
-			})
+			}
+			id := rond.NewCommand(cmd)
 
 			for {
 				log.Info("waiting for clients to check in for command %v", id)
 
+				// clear commands starts again at the first ID
 				c := rond.GetCommand(id)
-				if c != nil && len(c.CheckedIn) == clients {
-					break
+				if c == nil || c.Serial != cmd.Serial {
+					return fmt.Errorf("command %v is gone, it was cleared", id)
+				}
+
+				waiting := false
+				var gone []string
+				for _, uuid := range clients {
+					if slices.Contains(c.CheckedIn, uuid) {
+						continue
+					}
+					if rond.HasClient(uuid) {
+						waiting = true
+					} else {
+						gone = append(gone, uuid)
+					}
+				}
+				if !waiting && len(gone) > 0 {
+					return fmt.Errorf("clients left and did not check in: %v", strings.Join(gone, ", "))
+				}
+				if !waiting {
+					return nil
 				}
 
 				time.Sleep(checkpointInterval)
 			}
-
-			return nil
 		}),
 	},
 	{
