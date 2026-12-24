@@ -323,7 +323,7 @@ func ccCLIWrapper(c *minicli.Command, broadcast, vmTarget, rtunnel minicli.CLIFu
 func wrapCCRTunnelCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	localFunc := wrapSimpleCLI(fn)
 
-	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+	return requireHosts(func(c *minicli.Command, respChan chan<- minicli.Responses) {
 		ns := resolveNamespace(c)
 
 		// See note in wrapBroadcastCLI.
@@ -339,7 +339,7 @@ func wrapCCRTunnelCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 		}
 
 		respChan <- mergeCCRTunnelResponses(res)
-	}
+	})
 }
 
 // mergeCCRTunnelResponses removes the responses from hosts that have no
@@ -432,6 +432,11 @@ const (
 // "cc auto-update" succeeds on all hosts, it records the setting for hosts
 // added later.
 func cliCCBroadcast(c *minicli.Command, respChan chan<- minicli.Responses) {
+	if ccPosts(c) {
+		requireHosts(wrapBroadcastCLI(cliCC))(c, respChan)
+		return
+	}
+
 	if c.Source != "" || !c.BoolArgs["auto-update"] || !(c.BoolArgs["true"] || c.BoolArgs["false"]) {
 		wrapBroadcastCLI(cliCC)(c, respChan)
 		return
@@ -457,6 +462,21 @@ func cliCCBroadcast(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	respChan <- res
+}
+
+// ccPosts reports whether the cc command c posts a command to the clients.
+func ccPosts(c *minicli.Command) bool {
+	if c.BoolArgs["process"] {
+		return !c.BoolArgs["list"]
+	}
+
+	for _, k := range []string{"send", "recv", "exec", "exec-once", "background", "background-once", "log", "test-conn"} {
+		if c.BoolArgs[k] {
+			return true
+		}
+	}
+
+	return false
 }
 
 func cliCCAutoUpdate(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {

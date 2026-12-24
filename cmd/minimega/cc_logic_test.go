@@ -357,6 +357,35 @@ func TestCCTestConnIPv6(t *testing.T) {
 	}
 }
 
+// Bug: in a namespace with no hosts, a cc command that posts a command, and "cc
+// rtunnel", succeeded and did nothing.
+func TestCCPostNoHosts(t *testing.T) {
+	ns := nsTNew(t, "ccnohosts")
+	ns.setHosts(map[string]bool{})
+
+	for _, cmd := range []string{
+		"cc send f", "cc recv f", "cc exec a", "cc exec-once a", "cc background a", "cc background-once a", "cc process kill 1",
+		"cc process killall a", "cc log level info", "cc test-conn tcp h 1 wait 1s", "cc rtunnel 1 h 2",
+	} {
+		if diff := cmp.Diff([]string{"|namespace has no hosts"}, cliTFlat(runCmd(t, ns, cmd))); diff != "" {
+			t.Errorf("%v (-want +got):\n%s", cmd, diff)
+		}
+	}
+	for _, cmd := range []string{"cc", "cc commands", "cc clients", "cc process list all", "cc filter a=b", "cc responses all"} {
+		if got := cliTFlat(runCmd(t, ns, cmd)); got != nil {
+			t.Errorf("%v = %q, want no responses", cmd, got)
+		}
+	}
+
+	// a host that gets the command from another host posts it
+	c := minicli.MustCompile("cc exec a")
+	c.SetNamespace(ns.Name)
+	c.SetSource(ns.Name)
+	if err := consume(runCommands(c)); err != nil || len(ns.ccServer.GetCommands()) != 1 {
+		t.Errorf("cc exec from another host: %v, commands %v", err, ns.ccServer.GetCommands())
+	}
+}
+
 func TestCCCommandErrors(t *testing.T) {
 	ns := nsTNew(t, "ccerr")
 	vm := ccTVM(t, ns, 1, "vm", nil)
