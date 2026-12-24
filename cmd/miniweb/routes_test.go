@@ -5,6 +5,7 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -127,4 +128,100 @@ func TestRoutesNoMinimega(t *testing.T) {
 		})
 		check(t)
 	})
+}
+
+// fileMinimega answers the commands for one file, a b.txt, with parts of it.
+func fileMinimega(t *testing.T, parts ...miniclient.Response) {
+	fakeMinimega(t, func(cmd string) []miniclient.Response {
+		if strings.Contains(cmd, "file list") {
+			return table([]string{"dir", "name", "size"}, []string{"", "d/a b.txt", "6"})
+		}
+		if cmd != `.record false file stream "d/a b.txt"` {
+			t.Errorf("command = %v", cmd)
+		}
+		return parts
+	})
+}
+
+func part(data any, more bool) miniclient.Response {
+	r := text("")[0]
+	r.Resp[0].Data, r.More = data, more
+	return r
+}
+
+func TestDownload(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+
+	t.Run("two parts", func(t *testing.T) {
+		fileMinimega(t, part([]byte("abc"), true), part([]byte("def"), false))
+
+		w := do("GET", "/files/d/a%20b.txt", "")
+		if w.Code != http.StatusOK || w.Body.String() != "abcdef" {
+			t.Errorf("download = %v %q, want abcdef", w.Code, w.Body.String())
+		}
+		// without the quotes, a browser saved the file as "a"
+		if got, want := w.Header().Get("Content-Disposition"), `attachment; filename="a b.txt"`; got != want {
+			t.Errorf("Content-Disposition = %v, want %v", got, want)
+		}
+	})
+	t.Run("empty file", func(t *testing.T) {
+		fileMinimega(t, miniclient.Response{})
+
+		w := do("GET", "/files/d/a%20b.txt", "")
+		if w.Code != http.StatusOK || w.Body.Len() != 0 || w.Header().Get("Content-Disposition") == "" {
+			t.Errorf("download = %v %q %v, want an empty attachment", w.Code, w.Body.String(), w.Header())
+		}
+	})
+}
+
+// A download that failed gave 200, with an empty file or a part of the file.
+func TestDownloadError(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	for _, tc := range []struct {
+		name   string
+		parts  []miniclient.Response
+		status int
+		body   string
+	}{
+		{"error", failure("file not found"), 500, "file not found\n"},
+		{"disconnect", nil, 502, "no response from minimega\n"},
+		{"wrong type", []miniclient.Response{part(1, false)}, 500, "unexpected data type: float64\n"},
+		{"error after a part", append([]miniclient.Response{part([]byte("abc"), true)}, failure("boom")...), 200, ""},
+		{"disconnect after a part", []miniclient.Response{part([]byte("abc"), true)}, 200, ""},
+		{"not base64", []miniclient.Response{part("!", false)}, 200, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fileMinimega(t, tc.parts...)
+
+			resp, err := client.Get(srv.URL + "/files/d/a%20b.txt")
+			if err != nil {
+				// the server closed the connection before it sent the headers
+				if tc.status != 200 {
+					t.Error(err)
+				}
+				return
+			}
+			defer resp.Body.Close()
+
+			body, err := io.ReadAll(resp.Body)
+			if tc.status == 200 {
+				if err == nil {
+					t.Errorf("a part of the file is a complete response: %q", body)
+				}
+				return
+			}
+			if err != nil || resp.StatusCode != tc.status || string(body) != tc.body {
+				t.Errorf("download = %v %q %v, want %v %q", resp.StatusCode, body, err, tc.status, tc.body)
+			}
+			if d := resp.Header.Get("Content-Disposition"); d != "" {
+				t.Errorf("Content-Disposition = %v for an error", d)
+			}
+		})
+	}
 }

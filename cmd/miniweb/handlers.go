@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,7 +24,6 @@ import (
 	"unsafe"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
-	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/kr/pty"
@@ -205,54 +205,77 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 		f := data[0]
 
 		if f["name"] == subdir && f["dir"] == "" {
-			cmd := NewCommand(r)
-			cmd.Command = "file stream " + quote(subdir)
-
-			w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(subdir))
-			w.Header().Set("Content-Type", "application/octet-stream")
-
-			// create separate connection to minimega since this command may be long-lived
-			// and we don't need to block other commands from running
-			fileMm, err := miniclient.Dial(*f_base)
-			if err != nil {
-				log.Error("unable to dial: %v", err)
-				return
-			}
-			defer fileMm.Close()
-			defer log.Info("closing file mm connection")
-
-			ch := fileMm.Run(cmd.String())
-			defer drain(ch)
-
-			for resps := range ch {
-				for _, resp := range resps.Resp {
-					if resp.Error != "" {
-						log.Errorln(resp.Error)
-						continue
-					}
-
-					switch d := resp.Data.(type) {
-					case string:
-						// should be a base64 encoded string
-						dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(d))
-						_, err := io.Copy(w, dec)
-
-						if err != nil {
-							log.Warn("unable to stream file (user may have cancelled download): %v", err)
-							return
-						}
-					default:
-						log.Error("unexpected data type: %t", d)
-						return
-					}
-				}
-			}
-
+			downloadFile(w, r, subdir)
 			return
 		}
 	}
 
 	renderTemplate(w, r, "files.tmpl", nil)
+}
+
+// downloadFile sends a file from minimega. A failure that minimega reports before
+// the first part is an error response. A later one closes the connection, so that
+// an HTTP/1.1 client does not take the part that it has for the complete file.
+// minimega does not report a failed transfer from another host.
+func downloadFile(w http.ResponseWriter, r *http.Request, name string) {
+	cmd := NewCommand(r)
+	cmd.Command = "file stream " + quote(name)
+
+	started := false
+	start := func() {
+		if started {
+			return
+		}
+		started = true
+
+		disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(name)})
+		w.Header().Set("Content-Disposition", disposition)
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	fail := func(status int, msg string) {
+		log.Error("download %v: %v", name, msg)
+		if started {
+			panic(http.ErrAbortHandler)
+		}
+		http.Error(w, msg, status)
+	}
+
+	ch := run(cmd)
+	defer drain(ch)
+
+	done := false
+	for resps := range ch {
+		for _, resp := range resps.Resp {
+			if resp.Error != "" {
+				fail(http.StatusInternalServerError, resp.Error)
+				return
+			}
+
+			d, ok := resp.Data.(string)
+			if !ok {
+				fail(http.StatusInternalServerError, fmt.Sprintf("unexpected data type: %T", resp.Data))
+				return
+			}
+
+			// should be a base64 encoded string
+			start()
+			dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(d))
+			if _, err := io.Copy(w, dec); err != nil {
+				log.Warn("unable to stream file (user may have cancelled download): %v", err)
+				panic(http.ErrAbortHandler)
+			}
+		}
+
+		done = !resps.Status && !resps.More
+	}
+
+	if !done {
+		fail(http.StatusBadGateway, errNoResponse.Error())
+		return
+	}
+
+	// an empty file has no parts
+	start()
 }
 
 // screenshotHandler handles the following URLs via vmHandler:
