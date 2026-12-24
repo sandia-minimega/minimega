@@ -764,6 +764,24 @@ func TestParseCaptureVLANs(t *testing.T) {
 	}
 }
 
+// Bug: the row of a netflow socket said that the output is compressed.
+func TestNetflowSocketCompress(t *testing.T) {
+	capTNewOVS(t)
+	ns := capTNamespace(t, "netflow-socket-compress")
+
+	runCmdOK(t, ns, "capture netflow gzip true")
+	runCmdOK(t, ns, "capture netflow bridge lo udp 127.0.0.1:9")
+	runCmdOK(t, ns, "capture netflow bridge lo "+filepath.Join(t.TempDir(), "f"))
+	var got []string
+	for _, row := range runCmdOK(t, ns, "capture")[0].Tabular {
+		got = append(got, row[4])
+	}
+	if diff := cmp.Diff([]string{"false", "true"}, got); diff != "" {
+		t.Errorf("compress of the socket and the file (-want +got):\n%v", diff)
+	}
+	runCmdOK(t, ns, "clear capture netflow")
+}
+
 // Bug: a netflow capture emptied the file of a running capture, and it did not
 // make the folder of its file.
 func TestNetflowFileInUse(t *testing.T) {

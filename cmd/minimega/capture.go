@@ -415,20 +415,17 @@ func (c *captures) CaptureNetflowFile(b, fname string) error {
 // the specified bridge, writing the netflow record across the network to a
 // remote host.
 func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
-	config := c.newNetflowConfig()
+	nc := &netflowCapture{netflowConfig: c.newNetflowConfig(), Bridge: bridge, Path: fmt.Sprintf("%v:%v", transport, host)}
+	nc.Compress = false // only a file is compressed
 
 	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
-		return nf.NewSocketWriter(transport, host, config.Mode)
+		return nf.NewSocketWriter(transport, host, nc.Mode)
 	})
 	if err != nil {
 		return err
 	}
 
-	c.addCapture(&netflowCapture{
-		netflowConfig: config,
-		Bridge:        bridge,
-		Path:          fmt.Sprintf("%v:%v", transport, host),
-	})
+	c.addCapture(nc)
 
 	return nil
 }
