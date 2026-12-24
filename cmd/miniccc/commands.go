@@ -107,7 +107,7 @@ func processCommand(cmd *ron.Command, s *session) {
 	}
 
 	if len(cmd.FilesRecv) != 0 {
-		if err := sendFiles(cmd.ID, cmd.FilesRecv); err != nil {
+		if err := sendFiles(cmd.ID, cmd.FilesRecv, s); err != nil {
 			log.Errorln(err)
 			failResponse(resp, err)
 		}

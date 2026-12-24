@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -362,7 +363,7 @@ func TestRecvFilesAfterConnectionLost(t *testing.T) {
 func TestSendFilesReportsUnreadableFile(t *testing.T) {
 	setupFiles(t)
 
-	err := sendFiles(1, []string{t.TempDir()})
+	err := sendFiles(1, []string{t.TempDir()}, tsess)
 	if err == nil || !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("sendFiles of a directory = %v, want an error", err)
 	}
@@ -505,5 +506,23 @@ func TestRecvFilesFailedTransferKeepsExistingFile(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(dir, "a"))
 	if string(got) != "old" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// Bug: the rest of a file went to the next connection, and the command
+// reported a success for a file that did not arrive.
+func TestSendFilesFailsWhenConnectionLost(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(name, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf)) // the writer of the next connection
+	t.Cleanup(func() { setEncoder(nil) })
+
+	lost := newSession(nil)
+	lost.close()
+	if err := sendFiles(1, []string{name}, lost); !errors.Is(err, errNotConnected) || buf.Len() != 0 {
+		t.Errorf("sendFiles = %v and %d bytes on the next connection, want %v and none", err, buf.Len(), errNotConnected)
 	}
 }
