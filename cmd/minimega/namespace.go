@@ -1494,7 +1494,13 @@ func resolveNamespace(c *minicli.Command) *Namespace {
 		return GetOrCreateNamespace(c.Namespace)
 	}
 
-	return GetNamespace()
+	ns := GetNamespace()
+	if ns == nil && c != nil && c.Source == SourceMeshage {
+		// a peer can send a command before main sets the active namespace
+		return GetOrCreateNamespace(DefaultNamespace)
+	}
+
+	return ns
 }
 
 // checkNamespaceName returns an error for a name that a namespace cannot have.

@@ -222,7 +222,7 @@ func TestMeshTimeoutParallel(t *testing.T) {
 // Bug: the loops for the messages ran before iom and plumber existed, so a
 // message that came early ended the daemon.
 func TestMeshageServeEarlyMessages(t *testing.T) {
-	setTestHostname()
+	ns := cliTNamespace(t, "mesh-early")
 
 	oldNode, oldIOM, oldPlumber, oldBase := meshageNode, iom, plumber, *f_iomBase
 	oldCommand, oldLaunch := meshageCommandChan, meshageVMLaunchChan
@@ -246,7 +246,7 @@ func TestMeshageServeEarlyMessages(t *testing.T) {
 	for _, body := range []interface{}{
 		miniplumber.Message{TID: 1, From: "kn1", Type: miniplumber.MESSAGE_QUERY, Pipe: "p"},
 		iomeshage.Message{TID: 2, From: "kn1", Type: iomeshage.TYPE_INFO, Filename: "f"},
-		meshageCommand{TID: 3, Command: minicli.Command{Original: "version", Source: SourceMeshage}},
+		meshageCommand{TID: 3, Command: minicli.Command{Original: "version", Source: SourceMeshage, Namespace: ns.Name}},
 		meshageVMLaunch{TID: 4, From: "kn1", QueuedVMs: &QueuedVMs{}, Namespace: "bad name!"},
 	} {
 		if _, err := kn1.Set([]string{hostname}, body); err != nil {
@@ -287,17 +287,18 @@ func TestMeshageServeEarlyMessages(t *testing.T) {
 // waited for a response that did not come.
 func TestMeshSendDuplicateHost(t *testing.T) {
 	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-duplicate")
 	for _, name := range []string{"kn1", "kn2"} {
 		meshTPeer(t, net, name, meshTRemote(name))
 	}
 	meshTTimeout(t, 900*time.Millisecond)
 
-	got := meshTRows(runCmd(t, nil, "mesh send kn1,kn[1-2],kn1 echo hi"))
+	got := meshTRows(runCmd(t, ns, "mesh send kn1,kn[1-2],kn1 echo hi"))
 	if diff := cmp.Diff([]string{"kn1|hi|", "kn2|hi|"}, got); diff != "" {
 		t.Errorf("responses (-want +got):\n%s", diff)
 	}
 
-	got = meshTRows(runCmd(t, nil, "mesh send all,all echo hi"))
+	got = meshTRows(runCmd(t, ns, "mesh send all,all echo hi"))
 	if diff := cmp.Diff([]string{hostname + "||wildcard included amongst list of recipients"}, got); diff != "" {
 		t.Errorf("responses to all,all (-want +got):\n%s", diff)
 	}
@@ -307,6 +308,7 @@ func TestMeshSendDuplicateHost(t *testing.T) {
 // error.
 func TestMeshSendFileStream(t *testing.T) {
 	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-stream")
 	meshTPeer(t, net, "kn1", meshTRemote("kn1"))
 
 	for _, tc := range []struct {
@@ -320,7 +322,7 @@ func TestMeshSendFileStream(t *testing.T) {
 			data := bytes.Repeat([]byte("0123456789abcde"), iomeshage.PART_SIZE/15+1)[:tc.size]
 			cliTWrite(t, *f_iomBase, "f", string(data))
 
-			resps := runCmd(t, nil, "mesh send kn1 file stream f")
+			resps := runCmd(t, ns, "mesh send kn1 file stream f")
 			if diff := cmp.Diff([]string{"kn1||" + tc.wantErr}, meshTRows(resps)); diff != "" {
 				t.Fatalf("responses (-want +got):\n%s", diff)
 			}
@@ -431,5 +433,27 @@ func TestMeshLaunchSecondResponse(t *testing.T) {
 	}
 	if n := len(answer); n != 0 {
 		t.Errorf("%d more responses, want 0", n)
+	}
+}
+
+// Bug: a command from a peer ended the daemon when it came before main set the
+// active namespace.
+func TestMeshageExecBeforeNamespace(t *testing.T) {
+	nsTRegistry(t)
+	namespaceLock.Lock()
+	namespace = ""
+	namespaceLock.Unlock()
+
+	resp := meshageExec(meshageCommand{TID: 1, Command: minicli.Command{Original: "vm info", Source: SourceMeshage}})
+	if resp.Error != "" || resp.TID != 1 {
+		t.Errorf("got the error %q and TID %d, want no error and 1", resp.Error, resp.TID)
+	}
+
+	var names []string
+	for _, ns := range allNamespaces() {
+		names = append(names, ns.Name)
+	}
+	if diff := cmp.Diff([]string{DefaultNamespace}, names); diff != "" {
+		t.Errorf("namespaces (-want +got):\n%s", diff)
 	}
 }
