@@ -67,7 +67,7 @@ func main() {
 
 	if *f_tag {
 		if err := updateTag(); err != nil {
-			log.Errorln(err)
+			log.Fatalln(err)
 		}
 
 		return

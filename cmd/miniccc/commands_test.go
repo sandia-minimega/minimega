@@ -954,22 +954,23 @@ func TestCapWriter(t *testing.T) {
 	}
 }
 
-// safeBuffer is a log destination that many goroutines can write to.
+// safeBuffer is a log or output destination that many goroutines can write to.
+// It does not embed the buffer, because io.Copy calls ReadFrom with no lock.
 type safeBuffer struct {
-	sync.Mutex
-	bytes.Buffer
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
 func (b *safeBuffer) Write(p []byte) (int, error) {
-	b.Lock()
-	defer b.Unlock()
-	return b.Buffer.Write(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
 }
 
 func (b *safeBuffer) String() string {
-	b.Lock()
-	defer b.Unlock()
-	return b.Buffer.String()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // killProcess logs when the kill fails, and only then.

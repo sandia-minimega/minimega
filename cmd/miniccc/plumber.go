@@ -215,8 +215,7 @@ func pipeHandler(pipe string) {
 
 	conn, err := net.Dial("unix", host)
 	if err != nil {
-		log.Errorln(err)
-		return
+		log.Fatalln(err)
 	}
 
 	enc := gob.NewEncoder(conn)
