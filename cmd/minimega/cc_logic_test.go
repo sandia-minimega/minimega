@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -332,6 +333,26 @@ func TestCCPostCommands(t *testing.T) {
 		r := rows[id-1]
 		if diff := cmp.Diff(want, slices.Concat(r[2:3], r[5:11])); diff != "" {
 			t.Errorf("row %d of cc commands (-want +got):\n%s", id, diff)
+		}
+	}
+}
+
+// Bug: "cc test-conn" of an IPv6 address had an endpoint that the client cannot
+// use.
+func TestCCTestConnIPv6(t *testing.T) {
+	ns := nsTNew(t, "ccconn6")
+	for i, tc := range []struct{ host, want string }{
+		{"::1", "tcp://[::1]:80"},
+		{"[::1]", "tcp://[::1]:80"},
+		{"10.0.0.1", "tcp://10.0.0.1:80"},
+	} {
+		runCmdOK(t, ns, "cc test-conn tcp "+tc.host+" 80 wait 1s")
+		got := ns.ccServer.GetCommand(i + 1).ConnTest.Endpoint
+		if got != tc.want {
+			t.Errorf("endpoint of %v = %q, want %q", tc.host, got, tc.want)
+		}
+		if u, err := url.Parse(got); err != nil || u.Host != strings.TrimPrefix(tc.want, "tcp://") {
+			t.Errorf("host of %v = %v, %v", got, u, err)
 		}
 	}
 }

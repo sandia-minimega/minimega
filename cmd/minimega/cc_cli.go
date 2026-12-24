@@ -1344,8 +1344,13 @@ func cliCCTestConn(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		scheme = "udp"
 	}
 
+	host := c.StringArgs["ip"]
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]" // an IPv6 address
+	}
+
 	test := ron.ConnTest{
-		Endpoint: fmt.Sprintf("%s://%s:%s", scheme, c.StringArgs["ip"], c.StringArgs["port"]),
+		Endpoint: fmt.Sprintf("%s://%s:%s", scheme, host, c.StringArgs["port"]),
 		Wait:     wait,
 	}
 
