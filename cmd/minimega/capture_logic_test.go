@@ -285,7 +285,7 @@ func TestNetflowStopAlreadyEnded(t *testing.T) {
 			capTUseBridge(t, capTBridge{nf: nf, getErr: tc.getErr, destroyErr: tc.destroyErr})
 
 			c := newTestCaptures(t)
-			c.addCapture(&netflowCapture{Bridge: "br", Path: path})
+			c.addCapture(&netflowCapture{Bridge: "br", Path: path, nf: nf})
 			if err := c.StopAll(); !errors.Is(err, tc.want) {
 				t.Errorf("StopAll = %v, want %v", err, tc.want)
 			}
@@ -341,7 +341,9 @@ func TestNetflowStartKeepsObject(t *testing.T) {
 	second := filepath.Join(dir, "second")
 
 	runCmdOK(t, ns, "capture netflow bridge lo "+filepath.Join(dir, "first"))
+	var object *gonetflow.Netflow
 	if err := startNetflow("lo", func(nf *gonetflow.Netflow) error {
+		object = nf
 		runCmdOK(t, ns, "capture netflow delete bridge lo")
 		return nf.NewFileWriter(second, gonetflow.RAW, false, nil)
 	}); err != nil {
@@ -351,12 +353,34 @@ func TestNetflowStartKeepsObject(t *testing.T) {
 	if nf, err := o.br.GetNetflow(); err != nil || !nf.HasWriter() {
 		t.Errorf("the netflow object of the new capture is gone: %v", err)
 	}
-	if err := (&netflowCapture{Bridge: "lo", Path: second}).Stop(); err != nil {
+	if err := (&netflowCapture{Bridge: "lo", Path: second, nf: object}).Stop(); err != nil {
 		t.Errorf("stop of the new capture: %v", err)
 	}
 	if _, err := o.br.GetNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
 		t.Errorf("GetNetflow after the last stop = %v, want %v", err, bridge.ErrNoNetflow)
 	}
+}
+
+// Bug: after a bridge was destroyed and made again, the delete of an old capture
+// ended the capture of a different namespace to the same file.
+func TestNetflowStopAfterNewBridge(t *testing.T) {
+	capTNewOVS(t)
+	old, other := capTNamespace(t, "netflow-old-bridge"), capTNamespace(t, "netflow-new-bridge")
+	path := filepath.Join(t.TempDir(), "f")
+
+	runCmdOK(t, old, "capture netflow bridge lo "+path)
+	runCmdOK(t, old, "bridge destroy lo")
+	if _, err := bridges.Get("lo"); err != nil {
+		t.Fatal(err)
+	}
+	runCmdOK(t, other, "capture netflow bridge lo "+path)
+
+	runCmdOK(t, old, "clear capture netflow")
+	rows := runCmd(t, other, "capture")[0].Tabular
+	if len(rows) != 1 || rows[0][6] != "running" {
+		t.Errorf("captures of the other namespace = %q, want one that runs", rows)
+	}
+	runCmdOK(t, other, "clear capture netflow")
 }
 
 // Captures that start and stop at the same time share the netflow object.

@@ -259,6 +259,12 @@ func (c *netflowCapture) Stop() error {
 		return err
 	}
 
+	// the bridge is a new one, where the path can belong to a different capture
+	if nf != c.nf {
+		log.Debug("netflow capture %v on %v ended with its bridge", c.Path, c.Bridge)
+		return nil
+	}
+
 	err = nf.RemoveWriter(c.Path)
 	if errors.Is(err, gonetflow.ErrNoWriter) {
 		log.Debug("netflow capture %v on %v already ended", c.Path, c.Bridge)
