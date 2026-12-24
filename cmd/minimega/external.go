@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,32 +83,32 @@ versions not met.`,
 }
 
 // checkExternal checks for the presence of each of the external processes we
-// may call, and error if any aren't in our path.
+// may call, and returns all the problems that it finds.
 func checkExternal() error {
 	// make sure we're using a new enough kernel
-	if err := checkVersion("kernel", MIN_KERNEL, kernelVersion); err != nil {
-		return err
-	}
+	errs := []error{checkVersion("kernel", MIN_KERNEL, kernelVersion)}
 
 	// make sure we have all binaries
-	if err := checkDependencies(); err != nil {
-		return err
+	errs = append(errs, checkDependencies())
+
+	// check a few minimum versions, but not of a binary that is missing
+	if hasProgram("dnsmasq") {
+		errs = append(errs, checkVersion("dnsmasq", MIN_DNSMASQ, dnsmasqVersion))
+	}
+	if hasProgram("ovs-vsctl") {
+		errs = append(errs, checkVersion("ovs-vsctl", MIN_OVS, ovsVersion))
+
+		// now check that ovs is actually running...
+		if err := bridge.CheckOVS(); err != nil {
+			errs = append(errs, errors.New("openvswitch does not appear to be running"))
+		}
+	}
+	if hasProgram("kvm") {
+		errs = append(errs, checkVersion("qemu", MIN_QEMU, qemuVersion))
 	}
 
-	// everything we want exists, but we have a few minimum versions to check
-	if err := checkVersion("dnsmasq", MIN_DNSMASQ, dnsmasqVersion); err != nil {
+	if err := makeErrSlice(errs); err != nil {
 		return err
-	}
-	if err := checkVersion("ovs-vsctl", MIN_OVS, ovsVersion); err != nil {
-		return err
-	}
-	if err := checkVersion("qemu", MIN_QEMU, qemuVersion); err != nil {
-		return err
-	}
-
-	// now check that ovs is actually running...
-	if err := bridge.CheckOVS(); err != nil {
-		return errors.New("openvswitch does not appear to be running")
 	}
 
 	// check kvm module is loaded
@@ -136,12 +138,18 @@ func checkExternal() error {
 	return nil
 }
 
+// hasProgram returns true if the program is in our path.
+func hasProgram(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
 // checkDependencies checks whether each of the processes in
 // externalDependencies exists or not
 func checkDependencies() error {
 	var errs []error
 
-	for name := range externalDependencies {
+	for _, name := range slices.Sorted(maps.Keys(externalDependencies)) {
 		path, err := exec.LookPath(name)
 		if err == nil {
 			log.Info("%v found at: %v", name, path)

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -50,10 +52,12 @@ func TestCheckCommand(t *testing.T) {
 		{"dnsmasq fails", "dnsmasq", "exit 2", "check dnsmasq version failed: exit status 2"},
 		{"dnsmasq short", "dnsmasq", "echo Dnsmasq", "cannot parse dnsmasq version: Dnsmasq\n"},
 		{"dnsmasq old", "dnsmasq", "echo Dnsmasq version 2.72 Copyright", "dnsmasq version does not meet minimum: 2.72 < 2.73"},
-		{"ovs fails", "ovs-vsctl", "exit 2", "check ovs version failed: exit status 2"},
+		{"ovs fails", "ovs-vsctl", "exit 2", "check ovs version failed: exit status 2\nopenvswitch does not appear to be running"},
 		{"ovs short", "ovs-vsctl", "echo a b c", "cannot parse ovs version: a b c\n"},
 		{"ovs old", "ovs-vsctl", "echo 'ovs-vsctl (Open vSwitch) 1.10.3'", "ovs-vsctl version does not meet minimum: 1.10.3 < 1.11"},
 		{"ovs does not run", "ovs-vsctl", `[ "$1" = -V ] && echo a b c 3.5.0 && exit; exit 1`, "openvswitch does not appear to be running"},
+		{"no ovs", "ovs-vsctl", "", `exec: "ovs-vsctl": executable file not found in $PATH`},
+		{"no qemu", "kvm", "", `exec: "kvm": executable file not found in $PATH`},
 		{"qemu fails", "kvm", "exit 2", "check qemu version failed: exit status 2"},
 		{"qemu old", "kvm", "echo QEMU emulator version 1.5.3", "qemu version does not meet minimum: 1.5.3 < 1.6"},
 	} {
@@ -75,6 +79,29 @@ func TestCheckCommand(t *testing.T) {
 		sysTTools(t)
 		if got, want := runCmdErr(t, ns, "check"), "kernel version does not meet minimum: "; !strings.HasPrefix(got, want) {
 			t.Errorf("check = %q, want %q", got, want)
+		}
+	})
+
+	// Bug: check showed only the first problem.
+	t.Run("all problems", func(t *testing.T) {
+		old := MIN_KERNEL
+		t.Cleanup(func() { MIN_KERNEL = old })
+		MIN_KERNEL = []int{999}
+		set := sysTTools(t)
+		set("taskset", "")
+		set("cp", "")
+		set("dnsmasq", "")
+		set("ovs-vsctl", "echo a b c 1.0; exit $((1 - $#))")
+		set("kvm", "echo QEMU emulator version 1.5.3")
+		want := `exec: "cp": executable file not found in $PATH
+exec: "dnsmasq": executable file not found in $PATH
+exec: "taskset": executable file not found in $PATH
+ovs-vsctl version does not meet minimum: 1.0 < 1.11
+openvswitch does not appear to be running
+qemu version does not meet minimum: 1.5.3 < 1.6`
+		kernel, got, _ := strings.Cut(runCmdErr(t, ns, "check"), "\n")
+		if diff := cmp.Diff(want, got); diff != "" || !strings.HasPrefix(kernel, "kernel version does not meet minimum: ") {
+			t.Errorf("kernel %q, the rest (-want +got):\n%s", kernel, diff)
 		}
 	})
 
