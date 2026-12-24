@@ -386,7 +386,9 @@ and a JSON string, and returns the JSON encoded response. For example:
 
 The command gives an error when QEMU does not answer within 1 minute for a
 query, system_powerdown, or system_reset, or within 10 minutes for other
-commands. QEMU can still run the command after that.`,
+commands. QEMU can still run the command after that. A memory dump
+(dump-guest-memory, memsave, or pmemsave) and human-monitor-command have no
+limit. Until QEMU answers, other commands for the VM wait.`,
 		Patterns: []string{
 			"vm qmp <vm name> <qmp command>",
 		},

@@ -72,10 +72,28 @@ func TestReplyLimits(t *testing.T) {
 	for input, want := range map[string]string{
 		`{"execute":"system_powerdown"}`: "system_powerdown within " + short,
 		`{"execute":"system_reset"}`:     "system_reset within " + short,
-		`{"execute":"human-monitor-command","arguments":{"command-line":"savevm a"}}`: "human-monitor-command within " + long,
-		`{}`: "the command within " + long,
+		`{"execute":"device_add"}`:       "device_add within " + long,
+		`{}`:                             "the command within " + long,
 	} {
 		run(input, want, func(q *Conn) error { _, err := q.Raw(input); return err })
+	}
+}
+
+// A memory dump and an HMP command of the user have no limit.
+func TestRawWithNoLimit(t *testing.T) {
+	for _, name := range []string{"human-monitor-command", "dump-guest-memory", "memsave", "pmemsave"} {
+		t.Run(name, func(t *testing.T) {
+			qmpTLimits(t, time.Millisecond, time.Millisecond)
+			f := newFake(t, qmpTSilent)
+			q := f.dial(t)
+
+			time.AfterFunc(30*time.Millisecond, func() { f.send(`{"return":{"done":true}}`) })
+			polltest.Within(t, name, func() {
+				if got, err := q.Raw(`{"execute":"` + name + `"}`); err != nil || !strings.Contains(got, "done") {
+					t.Errorf("Raw() = %q, %v, want the late answer", got, err)
+				}
+			})
+		})
 	}
 }
 

@@ -225,22 +225,26 @@ func (q *Conn) dropLate() error {
 	}
 }
 
-// reply waits for the answer to the command name.
+// reply waits for the answer to the command name. A limit of 0 is no limit.
 func (q *Conn) reply(name string, limit time.Duration) (map[string]interface{}, error) {
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
+	var expired <-chan time.Time
+	if limit > 0 {
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		expired = timer.C
+	}
 
 	select {
 	case v := <-q.messageSync:
 		return v, nil
-	case <-timer.C:
+	case <-expired:
 		q.late = name
 		return nil, fmt.Errorf("%w %v within %v", ErrTimeout, name, limit)
 	}
 }
 
-// rawCommand returns the name and the time limit of a command of the user. A
-// command that is not a query can run for as long as its work takes.
+// rawCommand returns the name and the time limit of a command of the user. The
+// time of a memory dump and of an HMP command depends on the VM, so they have none.
 func rawCommand(input string) (string, time.Duration) {
 	var v struct {
 		Execute string `json:"execute"`
@@ -252,6 +256,8 @@ func rawCommand(input string) (string, time.Duration) {
 	switch {
 	case strings.HasPrefix(v.Execute, "query-"), v.Execute == "system_powerdown", v.Execute == "system_reset":
 		return v.Execute, ReplyLimit
+	case v.Execute == "human-monitor-command", v.Execute == "dump-guest-memory", v.Execute == "memsave", v.Execute == "pmemsave":
+		return v.Execute, 0
 	}
 
 	return v.Execute, LongReplyLimit
