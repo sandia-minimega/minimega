@@ -409,6 +409,9 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 				}
 			} else if c.BoolArgs["local"] || c.BoolArgs["neighbor"] {
 				ip = c.StringArgs["IPv4"]
+				if !isIPv4(ip) {
+					return fmt.Errorf("invalid BGP address: %v: BIRD needs an IPv4 address", ip)
+				}
 				as, err := strconv.Atoi(c.StringArgs["asnumber"])
 				if err != nil {
 					return fmt.Errorf("invalid AS number: %v", c.StringArgs["asnumber"])

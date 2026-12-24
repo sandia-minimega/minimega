@@ -798,3 +798,62 @@ func TestRouterRejectRoute(t *testing.T) {
 		t.Errorf("the summary does not have the next hop 0:\n%s", got)
 	}
 }
+
+// Bug: BIRD refused the whole config for a BGP address that is not IPv4.
+func TestRouterBGPAddress(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	for _, side := range []string{"local", "neighbor"} {
+		for _, ip := range []string{"2001:db8::1", "foo", "10.0.0.1/24", "::ffff:10.0.0.1"} {
+			got := runCmdErr(t, ns, "router rtr route bgp b "+side+" "+ip+" 100")
+			if want := "invalid BGP address: " + ip + ": BIRD needs an IPv4 address"; got != want {
+				t.Errorf("%v %v: got %q, want %q", side, ip, got, want)
+			}
+		}
+	}
+	if r := ns.FindRouter(vm); len(r.bgpRoutes) != 0 {
+		t.Errorf("the refused commands made a BGP process:\n%v", r)
+	}
+}
+
+// Bug: a commit with a BGP process that has only one side succeeded, but BIRD
+// refuses the whole config.
+func TestRouterCommitBGPOneSide(t *testing.T) {
+	ns, _ := rtrTNamespace(t)
+	const local, neighbor = "route bgp b local 10.0.0.1 100", "route bgp b neighbor 20.0.0.1 200"
+	runCmdOK(t, ns, "router rtr route bgp c local 10.0.0.1 100")
+	runCmdOK(t, ns, "router rtr route bgp c neighbor 20.0.0.1 200")
+	runCmdOK(t, ns, "router rtr commit")
+
+	// state returns the IDs of the cc commands and the config file
+	state := func() string {
+		file := readFile(t, filepath.Join(*f_iomBase, ns.Name, "minirouter-rtr"))
+		return fmt.Sprintf("%v\n%v", slices.Sorted(maps.Keys(ns.ccServer.GetCommands())), file)
+	}
+
+	for _, tc := range []struct{ cmds, want string }{
+		{"router rtr route bgp b export all x", "bgp process b has no local address"},
+		{"router rtr " + local, "bgp process b has no neighbor address"},
+		{"clear router rtr route bgp b\nrouter rtr " + neighbor, "bgp process b has no local address"},
+		{"router rtr " + local, ""},
+		{"clear router rtr route bgp b neighbor", "bgp process b has no neighbor address"},
+	} {
+		for _, cmd := range strings.Split(tc.cmds, "\n") {
+			runCmdOK(t, ns, cmd)
+		}
+		before := state()
+		if got := runCmd(t, ns, "router rtr commit")[0].Error; got != tc.want {
+			t.Errorf("commit after %q: got %q, want %q", tc.cmds, got, tc.want)
+		}
+		if d := cmp.Diff(before, state()); tc.want != "" && d != "" {
+			t.Errorf("the failed commit after %q changed the cc commands or the file (-before +after):\n%s", tc.cmds, d)
+		}
+	}
+
+	// the error names the first process. A random order can be the sorted one by chance
+	runCmdOK(t, ns, "router rtr route bgp a local 10.0.0.1 100")
+	for range 20 {
+		if got, want := runCmdErr(t, ns, "router rtr commit"), "bgp process a has no neighbor address"; got != want {
+			t.Fatalf("commit with two incomplete processes: got %q, want %q", got, want)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -571,9 +572,29 @@ func (r *Router) writeConfigFile(name string) (err error) {
 	return os.Rename(tmp, name)
 }
 
+// checkBGP returns an error for a BGP process with no local or no neighbor
+// address. BIRD refuses its whole config when a process has only one side.
+func (r *Router) checkBGP() error {
+	for _, name := range slices.Sorted(maps.Keys(r.bgpRoutes)) {
+		b := r.bgpRoutes[name]
+		if b.localIP == "" {
+			return fmt.Errorf("bgp process %v has no local address", name)
+		}
+		if b.neighborIP == "" {
+			return fmt.Errorf("bgp process %v has no neighbor address", name)
+		}
+	}
+
+	return nil
+}
+
 // Commit completes the changes to the Minirouter configuration file
 func (r *Router) Commit(ns *Namespace) error {
 	log.Debugln("Commit")
+
+	if err := r.checkBGP(); err != nil {
+		return err
+	}
 
 	filename := fmt.Sprintf("minirouter-%v", r.vm.GetName())
 
