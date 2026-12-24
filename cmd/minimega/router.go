@@ -149,11 +149,11 @@ func NewRouter(i int) *Router {
 func (ns *Namespace) FindOrCreateRouter(vm VM) *Router {
 	log.Debug("FindOrCreateRouter: %v", vm)
 
-	id := vm.GetID()
-	if r, ok := ns.routers[id]; ok {
+	if r := ns.FindRouter(vm); r != nil {
 		return r
 	}
 
+	id := vm.GetID()
 	r := NewRouter(len(vm.GetNetworks()))
 	r.vm = vm
 
@@ -164,10 +164,20 @@ func (ns *Namespace) FindOrCreateRouter(vm VM) *Router {
 	return r
 }
 
-// FindRouter returns an existing router if it exists, otherwise nil
+// FindRouter returns an existing router if it exists, otherwise nil. It adds an
+// empty entry for each interface that the VM got after the last router command.
 func (ns *Namespace) FindRouter(vm VM) *Router {
-	id := vm.GetID()
-	return ns.routers[id]
+	r := ns.routers[vm.GetID()]
+	if r == nil {
+		return nil
+	}
+
+	if n := len(vm.GetNetworks()) - len(r.IPs); n > 0 {
+		r.IPs = append(r.IPs, make([][]string, n)...)
+		r.fw.rules = append(r.fw.rules, make([][]*fwRule, n)...)
+	}
+
+	return r
 }
 
 // ToString for Router Object

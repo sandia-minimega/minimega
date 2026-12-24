@@ -646,3 +646,34 @@ func TestRouterCommitKeepsIPs(t *testing.T) {
 		t.Errorf("the commit after one with no addresses has addresses:\n%s", got)
 	}
 }
+
+// Bug: the router did not know an interface that "vm net add" gave to its VM.
+func TestRouterNewInterface(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+	runCmdOK(t, ns, "router rtr fw drop in 0 10.0.0.5 tcp")
+
+	vm.Networks = append(vm.Networks, NetConfig{})
+	if got := runCmdOK(t, ns, "router rtr")[0].Response; !strings.Contains(got, "\nNetwork: 3: []\n") {
+		t.Errorf("the summary does not have the new interface:\n%s", got)
+	}
+
+	vm.Networks = append(vm.Networks, NetConfig{})
+	for _, args := range []string{"interface 4 10.0.4.1/24", "fw accept out 4 10.0.4.5 tcp"} {
+		runCmdOK(t, ns, "router rtr "+args)
+	}
+	got := rtrTLines(t, ns.FindRouter(vm))
+	for _, l := range []string{
+		"ip add 0 10.0.0.1/24", "fw drop in 0 10.0.0.5 tcp",
+		"ip add 4 10.0.4.1/24", "fw accept out 4 10.0.4.5 tcp",
+	} {
+		if !slices.Contains(got, l) {
+			t.Errorf("no line %q in %q", l, got)
+		}
+	}
+
+	runCmdOK(t, ns, "clear router rtr interface 4")
+	if got, want := runCmdErr(t, ns, "router rtr interface 5 10.0.5.1/24"), "no such network index: 5"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
