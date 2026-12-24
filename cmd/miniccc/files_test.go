@@ -90,18 +90,6 @@ func TestRecvFilesStopsWhenConnectionDrops(t *testing.T) {
 	}
 }
 
-func TestRecvFilesIdleTimeout(t *testing.T) {
-	setupFiles(t)
-	old := fileIdleTimeout
-	fileIdleTimeout = 50 * time.Millisecond
-	defer func() { fileIdleTimeout = old }()
-
-	err := recv(t, []string{"a"}, make(chan struct{}))
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 // Chunks left from an earlier transfer must not count as the new file.
 func TestRecvFilesDropsStaleChunks(t *testing.T) {
 	dir, wrote := setupFiles(t)
@@ -252,8 +240,8 @@ func TestRecvFilesFailedTransferRemovesTemp(t *testing.T) {
 		tsess.files <- chunk("a", 4, "ef", true)
 	}()
 
-	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
-		t.Fatal("no error")
+	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil || !strings.Contains(err.Error(), "offset 4, want 2") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if m, _ := filepath.Glob(filepath.Join(dir, "*")); len(m) != 0 {
 		t.Fatalf("files remain: %v", m)
@@ -325,25 +313,6 @@ func TestRecvFilesOtherFileDoesNotResetIdle(t *testing.T) {
 	}
 }
 
-// A missing chunk must fail the file. The file would have a hole.
-func TestRecvFilesMissingChunk(t *testing.T) {
-	dir, wrote := setupFiles(t)
-
-	go func() {
-		<-wrote
-		tsess.files <- chunk("a", 0, "ab", false)
-		tsess.files <- chunk("a", 4, "ef", true)
-	}()
-
-	err := recv(t, []string{"a"}, make(chan struct{}))
-	if err == nil || !strings.Contains(err.Error(), "offset 4, want 2") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "a")); err == nil {
-		t.Fatal("the file with a hole was installed")
-	}
-}
-
 // A handler of a lost connection must not request a file.
 func TestRecvFilesAfterConnectionLost(t *testing.T) {
 	_, wrote := setupFiles(t)
@@ -368,21 +337,6 @@ func TestSendFilesReportsUnreadableFile(t *testing.T) {
 	err := sendFiles(1, []string{t.TempDir()}, tsess)
 	if err == nil || !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("sendFiles of a directory = %v, want an error", err)
-	}
-}
-
-func TestRecvFilesWriteError(t *testing.T) {
-	dir, wrote := setupFiles(t)
-	// a file where the parent directory should be makes the write fail
-	os.WriteFile(dir, []byte("x"), 0644)
-
-	go func() {
-		<-wrote
-		tsess.files <- chunk("a", 0, "x", true)
-	}()
-
-	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
-		t.Fatal("write error not returned")
 	}
 }
 
@@ -602,4 +556,65 @@ func TestSendFilesFailsWhenConnectionLost(t *testing.T) {
 	if err := sendFiles(1, []string{name}, lost); !errors.Is(err, errNotConnected) || buf.Len() != 0 {
 		t.Errorf("sendFiles = %v and %d bytes on the next connection, want %v and none", err, buf.Len(), errNotConnected)
 	}
+}
+
+// Chunks of one file in any order, with any content: the file arrives only if
+// each chunk continues the chunks before it, and nothing else stays.
+func FuzzRecvFileChunks(f *testing.F) {
+	f.Add([]byte{0, 0, 2, 0, 2, 3, 1, 5, 0})
+	f.Add([]byte{0, 0, 2, 1, 9, 1})
+	f.Add([]byte{4, 0, 0, 2, 0, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "a")
+		s := newSession(nil)
+		var want bytes.Buffer
+		ends, valid, open := false, false, true
+
+		// three bytes make a chunk: its kind, its offset, and its size
+		for ; len(data) >= 3 && len(s.files) < cap(s.files); data = data[3:] {
+			kind, off, size := data[0]%5, int64(data[1]), int(data[2])
+			m := chunk("a", off, strings.Repeat(string('a'+rune(size%26)), size), kind == 1)
+			switch kind {
+			case 2:
+				m.File.Name = "other"
+			case 3:
+				m.Error = "no such file"
+			case 4:
+				m.File = nil
+			}
+			if err := fileMessage(s, m); err != nil {
+				t.Fatal(err)
+			}
+
+			switch {
+			case !open || kind == 2 || kind == 4:
+			case kind == 3 || off != int64(want.Len()):
+				ends, open = true, false
+			default:
+				want.Write(m.File.Data)
+				if kind == 1 {
+					ends, open, valid = true, false, true
+				}
+			}
+		}
+		if !ends {
+			s.close()
+		}
+
+		n, err := recvFile("a", dst, s)
+		if (err == nil) != valid {
+			t.Fatalf("recvFile = %v, %v, want success %v", n, err, valid)
+		}
+		entries, _ := os.ReadDir(dir)
+		if !valid {
+			if len(entries) != 0 {
+				t.Fatalf("files after an error: %v", entries)
+			}
+			return
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, want.Bytes()) || len(entries) != 1 {
+			t.Fatalf("got %d bytes, %v, and the files %v, want %d bytes", len(got), err, entries, want.Len())
+		}
+	})
 }

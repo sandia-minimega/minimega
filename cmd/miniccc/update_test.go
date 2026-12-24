@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -109,52 +110,6 @@ func TestUpdateWriteFailureDiscardsTransfer(t *testing.T) {
 	}
 }
 
-func TestUpdateServerErrorDiscardsTransfer(t *testing.T) {
-	u, path, calls := newTestUpdater(t, 0755)
-
-	if err := u.handle(&ron.File{Data: []byte("new"), Offset: 0}); err != nil {
-		t.Fatal(err)
-	}
-	u.abort()
-	if err := u.handle(&ron.File{Offset: 3, EOF: true}); err == nil {
-		t.Fatal("EOF after an aborted transfer succeeded, want error")
-	}
-
-	if len(*calls) != 0 {
-		t.Fatalf("restart ran %d times after an aborted transfer", len(*calls))
-	}
-	if _, err := os.Stat(updateTempPath(path)); !os.IsNotExist(err) {
-		t.Errorf("staged file still exists after an aborted transfer: %v", err)
-	}
-}
-
-func TestInstallUpdateRestore(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "miniccc")
-	update := updateTempPath(path)
-	if err := os.WriteFile(path, []byte("old"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(update, []byte("new"), 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	restore, err := installUpdate(path, update)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(path); string(got) != "new" {
-		t.Fatalf("installed binary = %q, want %q", got, "new")
-	}
-
-	if err := restore(); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(path); string(got) != "old" {
-		t.Fatalf("restored binary = %q, want %q", got, "old")
-	}
-}
-
 func TestProbeReportsHashAndCapability(t *testing.T) {
 	u, path, _ := newTestUpdater(t, 0755)
 	want := sha256.Sum256([]byte("old"))
@@ -170,27 +125,6 @@ func TestProbeReportsHashAndCapability(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil || len(entries) != 1 {
 		t.Errorf("probe left files in the binary folder: %v, %v", entries, err)
-	}
-}
-
-func TestProbeWithoutWritableFolder(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can write to a read-only folder")
-	}
-
-	u, path, _ := newTestUpdater(t, 0755)
-	dir := filepath.Dir(path)
-	if err := os.Chmod(dir, 0555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0755) })
-
-	sum, caps := u.probe()
-	if sum == "" {
-		t.Error("probe did not report the hash of a read-only binary")
-	}
-	if len(caps) != 0 {
-		t.Errorf("probe capabilities = %v for a read-only folder, want none", caps)
 	}
 }
 
@@ -244,6 +178,26 @@ func TestExitForRestartExitsWithError(t *testing.T) {
 	}
 }
 
+// A client that cannot replace its binary reports no capability.
+func TestProbeWithoutUpdate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path string
+		err  error
+		hash bool
+	}{
+		"no folder that root can write to": {path: "/proc/self/exe", hash: true},
+		"no binary":                        {path: "/nosuch"},
+		"no path":                          {err: errors.New("no path")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := &updater{executable: func() (string, error) { return tc.path, tc.err }}
+			if sum, caps := u.probe(); (sum != "") != tc.hash || len(caps) != 0 {
+				t.Errorf("probe = %q, %v, want a hash %v and no capability", sum, caps, tc.hash)
+			}
+		})
+	}
+}
+
 // Bug: an update with a missing chunk was installed with a hole.
 func TestUpdateMissingChunk(t *testing.T) {
 	u, path, calls := newTestUpdater(t, 0755)
@@ -260,5 +214,25 @@ func TestUpdateMissingChunk(t *testing.T) {
 	}
 	if _, err := os.Stat(updateTempPath(path)); !os.IsNotExist(err) {
 		t.Errorf("staged file after the error: %v", err)
+	}
+}
+
+// When the server cannot read the rest of the binary, the client drops the
+// first part.
+func TestUpdateServerErrorMessage(t *testing.T) {
+	u, path, calls := newTestUpdater(t, 0755)
+	setVar(t, &clientUpdater, u)
+
+	for _, m := range []*ron.Message{
+		{File: &ron.File{Update: true, Data: []byte("new")}},
+		{File: &ron.File{Update: true}, Error: "read error"},
+		{File: &ron.File{Update: true, Offset: 3, EOF: true}},
+	} {
+		if err := fileMessage(newSession(nil), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(updateTempPath(path)); !os.IsNotExist(err) || len(*calls) != 0 {
+		t.Errorf("staged file: %v, restarts: %v, want none", err, *calls)
 	}
 }

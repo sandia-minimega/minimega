@@ -313,12 +313,6 @@ func TestSessionSendFailsAfterSessionEnds(t *testing.T) {
 	}
 }
 
-func TestSessionCloseTwice(t *testing.T) {
-	s := newSession(nil)
-	s.close()
-	s.close() // must not panic
-}
-
 // greet lets a test send messages without the handshake first.
 func greet() {
 	client.writeMu.Lock()

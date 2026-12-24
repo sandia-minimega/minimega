@@ -349,3 +349,35 @@ func TestMuxReconnectsWhenNoCommandTakesFiles(t *testing.T) {
 	}
 	a.accept(t)
 }
+
+// The agent connects again after each kind of error, and after a server that
+// rejects it.
+func TestMuxReconnects(t *testing.T) {
+	a := startAgent(t, agentUUID, nil)
+
+	// the server closes the connection before and after the handshake
+	a.dialed(t).host.Close()
+	a.accept(t).host.Close()
+
+	// a message that is not gob
+	h := a.accept(t)
+	h.host.Write([]byte("\x07garbage"))
+
+	// a type and a pipe mode that the agent does not know keep the connection
+	h = a.accept(t)
+	h.send(t, &ron.Message{Type: 99})
+	h.send(t, &ron.Message{Type: ron.MESSAGE_PIPE, PipeMode: 99})
+	h.send(t, &ron.Message{Type: ron.MESSAGE_HEARTBEAT})
+	h.send(t, &ron.Message{Type: ron.MESSAGE_COMMAND, Commands: map[int]*ron.Command{1: {ID: 1, Command: []string{"echo", "hi"}}}})
+	for {
+		if m := h.next(t, ron.MESSAGE_CLIENT); len(m.Client.Responses) != 0 {
+			if got := m.Client.Responses[0]; got.ID != 1 || got.Stdout != "hi\n" {
+				t.Errorf("response = %+v, want the output", got)
+			}
+			break
+		}
+	}
+	if len(a.hosts) != 0 {
+		t.Error("the agent dialed again after an unknown message")
+	}
+}

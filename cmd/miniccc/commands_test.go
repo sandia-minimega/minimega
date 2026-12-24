@@ -4,17 +4,21 @@ import (
 	"bytes"
 	"encoding/gob"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -1260,32 +1264,6 @@ func TestDispatchNeverBlocks(t *testing.T) {
 	}
 }
 
-// The commands that did not start on a lost connection run on the next one,
-// in order, with and without Once.
-func TestTakeCommandsKeepsOrder(t *testing.T) {
-	old, s := newSession(nil), newSession(nil)
-	old.queue(
-		queued{cmd: &ron.Command{ID: 1, Once: true}},
-		queued{cmd: &ron.Command{ID: 2}},
-		queued{cmd: &ron.Command{ID: 3}},
-		queued{cmd: &ron.Command{ID: 4, Once: true}},
-	)
-	old.close()
-
-	s.takeCommands(old)
-	s.takeCommands(nil)
-
-	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{1, 2, 3, 4}) {
-		t.Fatalf("queue is %v, want [1 2 3 4]", got)
-	}
-	if len(pendingIDs(old)) != 0 {
-		t.Fatal("commands left in the old queue")
-	}
-	if len(s.resent) != 2 || s.resent[2] == nil || s.resent[3] == nil {
-		t.Fatalf("resent = %v, want the commands without Once", s.resent)
-	}
-}
-
 // deliver returns c as the client gets it: a copy that went through gob.
 func deliver(t *testing.T, c *ron.Command) *ron.Command {
 	t.Helper()
@@ -1628,4 +1606,75 @@ func TestRunCommandReportsPipeError(t *testing.T) {
 			t.Errorf("%v: the command ran without its pipe", name)
 		}
 	}
+}
+
+// Each command runs in the order of the IDs, also when the connection is lost
+// again and again. A Once command runs one time.
+func TestCommandsAcrossReconnects(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		s := newSession(nil)
+		sent := map[int]*ron.Command{} // each command of the server
+		runs := map[int]int{}
+		var firsts []int
+		connections := 1
+
+		run := func(limit int) {
+			for ; limit > 0; limit-- {
+				q, ok := s.next()
+				if !ok {
+					return
+				}
+				if runs[q.cmd.ID]++; runs[q.cmd.ID] == 1 {
+					firsts = append(firsts, q.cmd.ID)
+				}
+			}
+		}
+
+		t.Repeat(map[string]func(*rapid.T){
+			"post": func(t *rapid.T) {
+				batch := map[int]*ron.Command{}
+				for range rapid.IntRange(1, 3).Draw(t, "commands") {
+					id := len(sent) + 1
+					sent[id] = &ron.Command{ID: id, Serial: uint64(id), Once: rapid.Bool().Draw(t, "once"), Command: []string{"true"}}
+					batch[id] = sent[id].Copy()
+				}
+				dispatchCommands(s, batch)
+			},
+			"run": func(t *rapid.T) { run(rapid.IntRange(1, 4).Draw(t, "runs")) },
+			"reconnect": func(t *rapid.T) {
+				s.close()
+				next := newSession(nil)
+				next.takeCommands(s)
+				s = next
+				connections++
+				// the server sends each command without Once again
+				again := map[int]*ron.Command{}
+				for id, c := range sent {
+					if !c.Once {
+						again[id] = c.Copy()
+					}
+				}
+				if len(again) != 0 {
+					dispatchCommands(s, again)
+				}
+			},
+			"": func(t *rapid.T) {
+				ids := pendingIDs(s)
+				slices.Sort(ids)
+				if len(slices.Compact(slices.Clone(ids))) != len(ids) {
+					t.Fatalf("the queue holds a command two times: %v", ids)
+				}
+			},
+		})
+
+		run(math.MaxInt)
+		if !slices.IsSorted(firsts) || len(firsts) != len(sent) {
+			t.Fatalf("first runs %v, want each of %d commands in order", firsts, len(sent))
+		}
+		for id, n := range runs {
+			if sent[id].Once && n != 1 || n > connections {
+				t.Fatalf("command %+v ran %d times on %d connections", sent[id], n, connections)
+			}
+		}
+	})
 }
