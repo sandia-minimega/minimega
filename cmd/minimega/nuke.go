@@ -6,6 +6,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
@@ -17,6 +19,9 @@ import (
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// nukeWait is how long nuke waits for the QEMU and dnsmasq processes to end.
+var nukeWait = 5 * time.Second
 
 var nukeCLIHandlers = []minicli.Handler{
 	{ // nuke
@@ -152,7 +157,7 @@ func nukeProcesses(base string) {
 			return
 		}
 
-		log.Warn("base path %v is a symbolic link: nuke follows it to %v, removes the link, and leaves the files in that folder", base, dir)
+		log.Warn("base path %v is a symbolic link: nuke follows it to %v, removes the link and the PID files of the QEMU and dnsmasq processes that ended, and leaves the other files in that folder", base, dir)
 		base = dir
 	}
 
@@ -161,39 +166,78 @@ func nukeProcesses(base string) {
 		log.Error("unable to read the base path %v: %v", base, err)
 	}
 
+	pids := make(map[string]int) // by pid file
+
 	// read only the files that QEMU and dnsmasq write: a guest can send a file with
 	// one of these names, which goes to another folder below the base path
 	for _, entry := range entries {
-		name := entry.Name()
-		if _, err := strconv.Atoi(name); err == nil {
-			nukePIDFile(filepath.Join(base, name, "qemu.pid"))
-		} else if strings.HasPrefix(name, "dnsmasq_") {
-			nukePIDFile(filepath.Join(base, name, "dnsmasq.pid"))
+		// a link can lead to the files of a different program
+		if !entry.IsDir() {
+			continue
+		}
+
+		var path string
+		if _, err := strconv.Atoi(entry.Name()); err == nil {
+			path = filepath.Join(base, entry.Name(), "qemu.pid")
+		} else if strings.HasPrefix(entry.Name(), "dnsmasq_") {
+			path = filepath.Join(base, entry.Name(), "dnsmasq.pid")
+		} else {
+			continue
+		}
+
+		if pid, ok := nukePIDFile(path); ok {
+			pids[path] = pid
+		}
+	}
+
+	// another process can get the number later, and a later nuke must not end it
+	deadline := time.Now().Add(nukeWait)
+	for path, pid := range pids {
+		for processRuns(pid) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		if processRuns(pid) {
+			log.Error("process %v still runs (pid file %v)", pid, path)
+		} else if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Error("unable to remove pid file: %v", err)
 		}
 	}
 }
 
-// nukePIDFile kills the process that the pid file names.
-func nukePIDFile(path string) {
+// processRuns returns true if the process exists and is not a zombie.
+func processRuns(pid int) bool {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%v/stat", pid))
+
+	// the state follows the name, which can have each character
+	return err == nil && !bytes.HasPrefix(stat[bytes.LastIndexByte(stat, ')')+1:], []byte(" Z"))
+}
+
+// nukePIDFile signals the process that the pid file names. It returns false if the
+// file gives no valid PID, or if the signal failed and the process still runs.
+func nukePIDFile(path string) (int, bool) {
 	d, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return
+		return 0, false
 	} else if err != nil {
 		log.Error("unable to read pid file: %v", err)
-		return
+		return 0, false
 	}
 
 	// a kill of 0 or of a negative number ends more than one process
 	pid, err := strconv.Atoi(strings.TrimSpace(string(d)))
 	if err != nil || pid <= 1 {
 		log.Error("invalid pid in %v: %q", path, d)
-		return
+		return 0, false
 	}
 
 	log.Info("killing process: %v", pid)
 
 	out, err := processWrapper("kill", strconv.Itoa(pid))
-	if err != nil && !strings.Contains(err.Error(), "No such process") {
+	if err != nil && processRuns(pid) {
 		log.Error("%v: %v", err, out)
+		return 0, false
 	}
+
+	return pid, true
 }
