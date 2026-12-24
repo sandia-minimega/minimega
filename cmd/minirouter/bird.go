@@ -1,9 +1,11 @@
 package main
 
 import (
+	"maps"
 	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -26,6 +28,7 @@ type Bird struct {
 	BGP         map[string]*BGP
 	RouterID    string
 	ExportOSPF  bool
+	IPv6        bool // the config is for bird6
 }
 
 var (
@@ -230,7 +233,7 @@ func birdConfig() {
 
 	// Weird hack: copy birdData and move Static6
 	// into Static so we can use the same template
-	bd2 := &Bird{Static: birdData.Static6, OSPF: birdData.OSPF, RouterID: birdData.RouterID}
+	bd2 := &Bird{Static: birdData.Static6, OSPF: birdData.OSPF, RouterID: birdData.RouterID, IPv6: true}
 	err = t.Execute(f, bd2)
 	if err != nil {
 		log.Errorln(err)
@@ -256,6 +259,18 @@ func OSPFFindOrCreate(area string) *OSPF {
 	}
 	birdData.OSPF[area] = o
 	return o
+}
+
+// Networks returns the prefixes of the area that are IPv6, or IPv4. BIRD refuses
+// a config that has a prefix of the other kind.
+func (o *OSPF) Networks(ipv6 bool) []string {
+	var res []string
+	for _, p := range slices.Sorted(maps.Keys(o.Prefixes)) {
+		if strings.Contains(p, ":") == ipv6 {
+			res = append(res, p)
+		}
+	}
+	return res
 }
 
 // Returns BGP Area for the router
@@ -364,10 +379,9 @@ protocol ospf {
 	{{ end }}
 {{ range $v := .OSPF }}
 	area {{ $v.Area }} {
-		{{ $DONETWORK := len $v.Prefixes }}
-		{{ if ne $DONETWORK 0 }}
+		{{ with $v.Networks $.IPv6 }}
 		networks {
-			{{ range $p, $options := $v.Prefixes }}
+			{{ range $p := . }}
 			{{ $p }};
 			{{ end }}
 		};

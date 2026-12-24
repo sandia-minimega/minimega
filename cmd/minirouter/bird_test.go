@@ -34,6 +34,9 @@ func TestBirdAccepts(t *testing.T) {
 		{"route name with a dash", "bird static 14.0.0.0/24 10.0.0.8 a-b\nbird static fd00:14::/64 fd00::8 a-b"},
 		{"route name that is a number", "bird static 14.0.0.0/24 10.0.0.8 100"},
 		{"BGP process with a dash", "bird bgp a-b local 10.0.0.1 100\nbird bgp a-b neighbor 20.0.0.1 200"},
+		// Bug: bird6 refused its config when an OSPF area had an IPv4 prefix
+		{"IPv4 prefix", "bird ospf 0 0\nbird ospf 0 filter 10.0.0.0/24"},
+		{"IPv6 prefix", "bird ospf 0 0\nbird ospf 0 filter fd00:10::/64"},
 		{"BGP filters", `bird static 14.0.0.0/24 null a-b
 bird bgp b local 10.0.0.1 100
 bird bgp b neighbor 20.0.0.1 100
