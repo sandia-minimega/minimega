@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -353,15 +354,9 @@ func iomCompleter(last string) []string {
 		}
 
 		paths := strings.Split(dir, string(filepath.Separator))
-		found := false
-		for _, d := range finalMatches {
-			if d == paths[0]+string(filepath.Separator) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			finalMatches = append(finalMatches, IOM_HELPER_MATCH+filepath.Join(drel, paths[0])+string(filepath.Separator))
+		match := IOM_HELPER_MATCH + filepath.Join(drel, paths[0]) + string(filepath.Separator)
+		if !slices.Contains(finalMatches, match) {
+			finalMatches = append(finalMatches, match)
 		}
 	}
 
@@ -370,7 +365,6 @@ func iomCompleter(last string) []string {
 
 // a simple longest common prefix function
 func lcp(s []string) string {
-	var lcp string
 	var p int
 
 	if len(s) == 0 {
@@ -381,17 +375,16 @@ func lcp(s []string) string {
 		var c byte
 		for _, v := range s {
 			if len(v) <= p {
-				return lcp
+				return s[0][:p]
 			}
 			if c == 0 {
 				c = v[p]
 				continue
 			}
 			if c != v[p] {
-				return lcp
+				return s[0][:p]
 			}
 		}
-		lcp += string(s[0][p])
 		p++
 	}
 }

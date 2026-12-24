@@ -432,6 +432,12 @@ func TestIOMCompleter(t *testing.T) {
 		{"file in a complete folder", []string{"d/x", "top"}, "file:d/", []string{"file:d/x"}},
 		{"folder in a complete folder", []string{"d/e/y", "d/x"}, "file:d/", []string{"file:d/e/", "file:d/x"}},
 		{"name with a star", []string{"a*b", "ac"}, "file:a", []string{"file:ac"}},
+		// Bug: lcp made a rune of each byte
+		{"folder name that is not ASCII", []string{"\u00e9t\u00e9/x"}, "file:", []string{"file:\u00e9t\u00e9/", "file:\u00e9t\u00e9/0"}},
+		{"names with the same first byte", []string{"d/\u00e8", "d/\u00e9"}, "file:d/", []string{"file:d/\u00e8", "file:d/\u00e9"}},
+		// Bug: a folder was there one time for each file in it
+		{"two files in a folder", []string{"d/x", "d/y", "top"}, "file:", []string{"file:d/", "file:top"}},
+		{"two files in a folder in a complete folder", []string{"d/e/x", "d/e/y", "d/x"}, "file:d/", []string{"file:d/e/", "file:d/x"}},
 		{"no match", []string{"one"}, "file:x", nil},
 		{"other prefix", []string{"one"}, "one", nil},
 	} {
