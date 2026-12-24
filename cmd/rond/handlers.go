@@ -20,6 +20,9 @@ import (
 
 var filter *ron.Filter
 
+// checkpointInterval is how often checkpoint looks for new check-ins.
+var checkpointInterval = 10 * time.Second
+
 // wrapCLI wraps handlers that return a single response. This greatly reduces
 // boilerplate code with minicli handlers.
 func wrapCLI(fn func(*minicli.Command, *minicli.Response) error) minicli.CLIFunc {
@@ -300,7 +303,7 @@ Send one or more files. Supports globs such as:
 					break
 				}
 
-				time.Sleep(10 * time.Second)
+				time.Sleep(checkpointInterval)
 			}
 
 			return nil

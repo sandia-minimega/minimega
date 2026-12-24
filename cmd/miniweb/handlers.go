@@ -68,24 +68,15 @@ func indexHandler(w http.ResponseWriter, r *http.Request) {
 	// potentially prefixed with a namespace
 	log.Debug("URL: %v", r.URL)
 
-	// split URL into <namespace>/<rest of URL>; split the escaped path so
-	// that an escaped "/" stays in the namespace
-	path := strings.TrimPrefix(r.URL.EscapedPath(), "/")
-	fields := strings.SplitN(path, "/", 2)
-
 	// only have a possible namespace -- redirect
-	if len(fields) == 1 {
+	path := strings.TrimPrefix(r.URL.EscapedPath(), "/")
+	if !strings.Contains(path, "/") {
 		http.Redirect(w, r, "/"+path+"/", 302)
 		return
 	}
 
-	ns, err := url.PathUnescape(fields[0])
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	rest, err := url.PathUnescape(fields[1])
-	if err != nil {
+	ns, rest, ok := splitNamespace(r.URL)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -101,12 +92,28 @@ func indexHandler(w http.ResponseWriter, r *http.Request) {
 
 	// patch up query and hand back to the mux
 	r.URL.RawQuery = v.Encode()
-	r.URL.Path = "/" + rest
+	r.URL.Path = rest
 	r.URL.RawPath = ""
 
 	log.Debug("new URL: %v", r.URL)
 
 	mux.ServeHTTP(w, r)
+}
+
+// splitNamespace splits the path of u into <namespace>/<rest of URL>. It splits
+// the escaped path so that an escaped "/" stays in the namespace.
+func splitNamespace(u *url.URL) (ns, rest string, ok bool) {
+	name, path, ok := strings.Cut(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	if !ok {
+		return "", "", false
+	}
+
+	ns, err := url.PathUnescape(name)
+	if err != nil {
+		return "", "", false
+	}
+	rest, err = url.PathUnescape(path)
+	return ns, "/" + rest, err == nil
 }
 
 // vmsPath returns the VMs page, keeping the request's namespace prefix, or the
@@ -118,10 +125,16 @@ func vmsPath(r *http.Request) string {
 	}
 
 	path := "/" + url.PathEscape(ns) + "/vms"
-	if _, pattern := mux.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: path}}); pattern != "/" {
+	if isRoute(path) {
 		return "/vms?" + url.Values{"namespace": {ns}}.Encode()
 	}
 	return path
+}
+
+// isRoute reports whether a handler other than indexHandler serves path.
+func isRoute(path string) bool {
+	_, pattern := mux.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: path}})
+	return pattern != "/"
 }
 
 func renderTemplate(w http.ResponseWriter, r *http.Request, t string, d interface{}) {
