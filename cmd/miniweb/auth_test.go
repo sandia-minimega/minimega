@@ -178,6 +178,9 @@ func TestAuthRules(t *testing.T) {
 			setRules(t, tc.rules...)
 
 			w := do(tc.method, tc.target, "", "user", tc.user)
+			if w.Code == http.StatusTemporaryRedirect {
+				w.Code = http.StatusMovedPermanently // newer versions of Go send 307
+			}
 			if w.Code != tc.status {
 				t.Errorf("rules %q, user %q: %v %v = %v %.60q, want %v", tc.rules, tc.user, tc.method, tc.target, w.Code, w.Body.String(), tc.status)
 			}
