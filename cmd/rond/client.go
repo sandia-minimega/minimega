@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -27,9 +26,6 @@ type Response struct {
 
 type Conn struct {
 	url string
-
-	// first error encountered
-	err error
 
 	conn net.Conn
 
@@ -61,10 +57,6 @@ func Dial(path string) (*Conn, error) {
 	return c, nil
 }
 
-func (c *Conn) Close() error {
-	return c.conn.Close()
-}
-
 // Run a command through a JSON pipe, hand back channel for responses.
 func (c *Conn) Run(cmd string) chan *Response {
 	out := make(chan *Response)
@@ -82,7 +74,8 @@ func (c *Conn) Run(cmd string) chan *Response {
 
 	err := c.enc.Encode(Request{Command: cmd})
 	if err != nil {
-		c.err = fmt.Errorf("local command gob encode: %v", err)
+		log.Error("local command encode: %v", err)
+		c.lock.Unlock()
 
 		// see above
 		close(out)
@@ -98,11 +91,12 @@ func (c *Conn) Run(cmd string) chan *Response {
 			var r Response
 			if err := c.dec.Decode(&r); err != nil {
 				if err == io.EOF {
-					c.err = errors.New("server disconnected")
+					// quit ends the server with no response
+					log.Warn("server disconnected")
 					return
 				}
 
-				c.err = fmt.Errorf("local command gob decode: %v", err)
+				log.Error("local command decode: %v", err)
 				return
 			}
 
@@ -132,11 +126,4 @@ func (c *Conn) RunAndPrint(cmd string, page bool) {
 			fmt.Fprintln(os.Stderr, err)
 		}
 	}
-}
-
-func (c *Conn) Error() error {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	return c.err
 }

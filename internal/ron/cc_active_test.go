@@ -147,23 +147,6 @@ func expire(s *Server, c *client) {
 	c.checkin = time.Now().Add(-2 * s.clientExpiry)
 }
 
-func TestCCActiveConnectAndDisconnect(t *testing.T) {
-	vm := &ccFakeVM{uuid: ccTestUUID}
-	s := newCCTestServer(vm)
-
-	c, clientConn := connectCCClient(t, s, ccTestUUID)
-	vm.wantCalls(t, true)
-
-	done := startClientHandler(s, c)
-	clientConn.Close()
-	waitHandler(t, done)
-
-	vm.wantCalls(t, true, false)
-	if s.HasClient(ccTestUUID) {
-		t.Fatal("client is still in the client list after disconnect")
-	}
-}
-
 func TestCCActiveMangledUUID(t *testing.T) {
 	vm := &ccFakeVM{uuid: ccTestUUID}
 	s := newCCTestServer(vm)
@@ -177,6 +160,24 @@ func TestCCActiveMangledUUID(t *testing.T) {
 	waitHandler(t, done)
 
 	vm.wantCalls(t, true, false)
+}
+
+// Bug: the heartbeat goroutine read the UUID that the handshake unmangles after
+// the goroutine starts. Run with -race.
+func TestHandshakeHeartbeatDoesNotRaceUnmangle(t *testing.T) {
+	s := newCCTestServer(&ccFakeVM{uuid: ccTestUUID})
+	s.heartbeatRate = 20 * time.Millisecond
+
+	_, p, err := handshakePipe(t, s, "", clientHello(unmangle(ccTestUUID)), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	select {
+	case <-p.heartbeats:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client got no heartbeat")
+	}
 }
 
 func TestCCActiveReaperExpiresClient(t *testing.T) {

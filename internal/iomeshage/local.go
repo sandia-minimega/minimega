@@ -5,11 +5,14 @@
 package iomeshage
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -64,19 +67,29 @@ func (iom *IOMeshage) Rel(info FileInfo) string {
 
 // List files and directories on the local node. List on a file returns the
 // info for that file only. List on a directory returns the contents of that
-// directory. Supports expanding globs. When recursive is true, reports all
-// files and directories below the specified path(s).
+// directory. Supports expanding globs, and skips a match that is a link with no
+// target. When recursive is true, reports all files and directories below the
+// specified path(s). A link to a directory acts as a directory if path names it.
+// Below path, it is one entry. When recursive is true, a link that leads back to
+// a parent directory is also one entry.
 func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
-	glob, err := filepath.Glob(iom.cleanPath(path))
+	pattern := iom.cleanPath(path)
+	glob, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, err
 	}
+
+	// the only match is the file that the caller named
+	exact := len(glob) == 1 && glob[0] == pattern
 
 	var res []FileInfo
 
 	for _, f := range glob {
 		info, err := os.Stat(f)
-		if err != nil {
+		if !exact && (os.IsNotExist(err) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR)) {
+			log.Info("skipping %v, a link with no target", f)
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 
@@ -99,8 +112,13 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 			continue
 		}
 
-		// recurse on a directory
-		err = filepath.Walk(f, func(path string, info os.FileInfo, err error) error {
+		// Recurse on a directory. The slash makes Walk follow f itself if it is a
+		// link. Walk does not follow the links below f.
+		root := f + string(filepath.Separator)
+		if iom.leadsBack(f) {
+			root = f
+		}
+		err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
@@ -120,8 +138,42 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 	return res, nil
 }
 
-// Delete a file or directory on the local node. Supports Globs.
+// leadsBack reports whether f is a link to a directory that the path f goes
+// through, or to a parent of one. A node that follows each list that it gets
+// would ask for the files below such a link again and again.
+func (iom *IOMeshage) leadsBack(f string) bool {
+	if f == iom.base || !isLink(f) {
+		return false
+	}
+
+	target, err := filepath.EvalSymlinks(f)
+	if err != nil {
+		return true
+	}
+
+	for dir := filepath.Dir(f); ; dir = filepath.Dir(dir) {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return true
+		}
+		if rel, err := filepath.Rel(target, resolved); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+
+		// a base directory whose name is a pattern can match another directory
+		if dir == iom.base || dir == filepath.Dir(dir) {
+			return false
+		}
+	}
+}
+
+// Delete a file or directory on the local node. Supports Globs. "/" deletes all
+// files, but an empty path is an error.
 func (iom *IOMeshage) Delete(path string) error {
+	if path == "" {
+		return errors.New("empty file name")
+	}
+
 	glob, err := filepath.Glob(iom.cleanPath(path))
 	if err != nil {
 		return err
@@ -167,42 +219,42 @@ func (iom *IOMeshage) cleanPath(path string) string {
 }
 
 // Read a filepart and return a byteslice.
-func (iom *IOMeshage) readPart(filename string, part int64) []byte {
+func (iom *IOMeshage) readPart(filename string, part int64) ([]byte, error) {
 	if !strings.HasPrefix(filename, iom.base) {
 		filename = filepath.Join(iom.base, filename)
 	}
 	f, err := os.Open(filename)
 	if err != nil {
-		log.Errorln(err)
-		return nil
+		return nil, err
 	}
 	defer f.Close()
 
 	// we do have the file, calculate the number of parts
 	fi, err := f.Stat()
 	if err != nil {
-		log.Errorln(err)
-		return nil
+		return nil, err
 	}
 
 	parts := (fi.Size() + PART_SIZE - 1) / PART_SIZE // integer divide with ceiling instead of floor
-	if part > parts {
-		log.Errorln("attempt to read beyond file")
-		return nil
+	if part < 0 || part >= parts {
+		return nil, fmt.Errorf("part %v is beyond the %v parts of the file", part, parts)
 	}
 
-	// read up to PART_SIZE
+	return readPartAt(f, part)
+}
+
+// readPartAt reads up to PART_SIZE bytes of part from f.
+func readPartAt(f io.ReaderAt, part int64) ([]byte, error) {
 	data := make([]byte, PART_SIZE)
 	n, err := f.ReadAt(data, part*PART_SIZE)
-
-	if err != nil {
-		if err != io.EOF {
-			log.Errorln(err)
-			return nil
-		}
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, fmt.Errorf("part %v is empty", part)
 	}
 
-	return data[:n]
+	return data[:n], nil
 }
 
 func (iom *IOMeshage) getHash(path string) string {

@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -34,6 +36,9 @@ var (
 	rond     *ron.Server
 	hostname string
 )
+
+// getHostname is a variable only so that a test can make it fail.
+var getHostname = os.Hostname
 
 func main() {
 	flag.Parse()
@@ -64,9 +69,9 @@ func main() {
 	}
 
 	var err error
-	hostname, err = os.Hostname()
+	hostname, err = getHostname()
 	if err != nil {
-		log.Fatal("unable to get hostname: %v", hostname)
+		log.Fatal("unable to get hostname: %v", err)
 	}
 
 	rond, err = ron.NewServer(*f_path, "", nil)
@@ -86,6 +91,15 @@ func main() {
 	}
 }
 
+// prompter is the part of liner.State that repl uses.
+type prompter interface {
+	Prompt(string) (string, error)
+	AppendHistory(string)
+}
+
+// promptRetryDelay is the pause after a failed read of the command line.
+var promptRetryDelay = time.Second
+
 func localREPL() {
 	input := liner.NewLiner()
 	defer input.Close()
@@ -93,12 +107,28 @@ func localREPL() {
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
 
+	repl(input)
+}
+
+// repl runs the commands from input until it ends.
+func repl(input prompter) {
+	failed := false
+
 	for {
 		line, err := input.Prompt("rond$ ")
 		if err == liner.ErrPromptAborted {
 			continue
 		} else if err == io.EOF {
 			break
+		} else if err != nil {
+			// nohup gives a stdin that always fails, so log it one time
+			if !failed {
+				log.Error("unable to read the command line: %v", err)
+				failed = true
+			}
+
+			time.Sleep(promptRetryDelay)
+			continue
 		}
 
 		log.Debug("got line from stdin: `%s`", line)
@@ -127,58 +157,76 @@ func commandSocket() {
 		log.Fatal("commandSocket: %v", err)
 	}
 
+	commandSocketAccept(l)
+}
+
+// acceptRetryDelay is the pause after a failed accept.
+var acceptRetryDelay = time.Second
+
+// commandSocketAccept handles each client of l until l closes.
+func commandSocketAccept(l net.Listener) {
 	for {
 		conn, err := l.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			return
+		} else if err != nil {
+			// without free descriptors, Accept fails at once each time
 			log.Error("commandSocket: accept: %v", err)
+			time.Sleep(acceptRetryDelay)
+			continue
 		}
 		log.Infoln("client connected")
 
-		go func(c net.Conn) {
-			defer c.Close()
-
-			enc := json.NewEncoder(c)
-			dec := json.NewDecoder(c)
-
-			var err error
-
-			for err == nil {
-				var r Request
-
-				if err = dec.Decode(&r); err != nil {
-					log.Errorln(err)
-					return
-				}
-
-				log.Debug("got commands from socket: `%v`", r.Command)
-
-				resps, err := minicli.ProcessString(r.Command, false)
-				if err != nil {
-					log.Errorln(err)
-					return
-				}
-
-				// HAX: Work around so that we can add the more boolean.
-				var prev minicli.Responses
-
-				// Keep sending until we hit the first error, then just consume the
-				// channel to ensure that we release any locks acquired by cmd.
-				for resp := range resps {
-					if prev != nil && err == nil {
-						err = sendLocalResp(enc, prev, true)
-					} else if err != nil && len(resp) > 0 {
-						log.Info("dropping resp from %v", resp[0].Host)
-					}
-
-					prev = resp
-				}
-
-				if err == nil {
-					err = sendLocalResp(enc, prev, false)
-				}
-			}
-		}(conn)
+		go commandSocketHandle(conn)
 	}
+}
+
+// commandSocketHandle runs the commands of one client.
+func commandSocketHandle(c net.Conn) {
+	defer c.Close()
+
+	enc := json.NewEncoder(c)
+	dec := json.NewDecoder(c)
+
+	var err error
+
+	for err == nil {
+		var r Request
+
+		if err = dec.Decode(&r); err != nil {
+			break
+		}
+
+		log.Debug("got commands from socket: `%v`", r.Command)
+
+		resps, cmdErr := minicli.ProcessString(r.Command, false)
+		if cmdErr != nil {
+			resp := &minicli.Response{Host: hostname, Error: cmdErr.Error()}
+			err = sendLocalResp(enc, minicli.Responses{resp}, false)
+			continue
+		}
+
+		// HAX: Work around so that we can add the more boolean.
+		var prev minicli.Responses
+
+		// Keep sending until we hit the first error, then just consume the
+		// channel to ensure that we release any locks acquired by cmd.
+		for resp := range resps {
+			if prev != nil && err == nil {
+				err = sendLocalResp(enc, prev, true)
+			} else if err != nil && len(resp) > 0 {
+				log.Info("dropping resp from %v", resp[0].Host)
+			}
+
+			prev = resp
+		}
+
+		if err == nil {
+			err = sendLocalResp(enc, prev, false)
+		}
+	}
+
+	log.Errorln(err)
 }
 
 func sendLocalResp(enc *json.Encoder, resp minicli.Responses, more bool) error {

@@ -32,6 +32,7 @@ type updater struct {
 	path string
 	tmp  string
 	perm os.FileMode
+	size int64 // bytes in file
 	file *os.File
 }
 
@@ -154,14 +155,20 @@ func (u *updater) receive(f *ron.File) error {
 		if err != nil {
 			return err
 		}
+		u.size = 0
 	}
 
 	if u.file == nil {
 		return fmt.Errorf("update started at offset %d", f.Offset)
 	}
+	// a chunk is missing, and the binary would have a hole
+	if f.Offset != u.size {
+		return fmt.Errorf("update chunk at offset %d, want %d", f.Offset, u.size)
+	}
 	if _, err := u.file.WriteAt(f.Data, f.Offset); err != nil {
 		return err
 	}
+	u.size += int64(len(f.Data))
 	if !f.EOF {
 		return nil
 	}

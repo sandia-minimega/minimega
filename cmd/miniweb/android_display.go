@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"time"
 
 	emupb "github.com/sandia-minimega/minimega/v2/internal/android/emupb"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -21,16 +22,25 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
+// androidInputTimeout bounds each input event and the end of the wheel stream, so
+// that an emulator that hangs does not block the browser.
+var androidInputTimeout = 5 * time.Second
+
 // resolveAndroidGRPC discovers the emulator gRPC endpoint for an Android VM.
 var resolveAndroidGRPC = resolveAndroidGRPCDefault
 
 func resolveAndroidGRPCDefault(r *http.Request, name string) (host string, port int, err error) {
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
-	cmd.Columns = []string{"host", "type", "android_grpc_port"}
-	cmd.Filters = []string{fmt.Sprintf("name=%q", name)}
+	cmd.Columns = []string{"name", "host", "type", "android_grpc_port"}
+	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
+		// the filter ignores letter case
+		if vm["name"] != name {
+			continue
+		}
+
 		if vm["type"] != "android" {
 			return "", 0, fmt.Errorf("VM %s is not an Android VM", name)
 		}
@@ -129,6 +139,8 @@ func androidDisplayWsHandler(host string, grpcPort int) func(*websocket.Conn) {
 
 		// Stream PNG frames to the browser
 		go func() {
+			// the browser connects again when the websocket closes
+			defer ws.Close()
 			defer cancel()
 			for {
 				img, err := stream.Recv()
@@ -155,6 +167,15 @@ func androidDisplayWsHandler(host string, grpcPort int) func(*websocket.Conn) {
 
 		log.Info("android display: streaming to ws client from %v", addr)
 
+		send := func(event string, fn func(context.Context) error) {
+			ctx, cancel := context.WithTimeout(ctx, androidInputTimeout)
+			defer cancel()
+
+			if err := fn(ctx); err != nil {
+				log.Warn("android display: %v event failed: %v", event, err)
+			}
+		}
+
 		// Read input events from the browser
 		for {
 			var raw string
@@ -169,11 +190,14 @@ func androidDisplayWsHandler(host string, grpcPort int) func(*websocket.Conn) {
 			}
 
 			if msg.Mouse != nil {
-				stub.SendMouse(ctx, &emupb.MouseEvent{
-					X:       msg.Mouse.X,
-					Y:       msg.Mouse.Y,
-					Buttons: msg.Mouse.Buttons,
-					Display: msg.Mouse.Display,
+				send("mouse", func(ctx context.Context) error {
+					_, err := stub.SendMouse(ctx, &emupb.MouseEvent{
+						X:       msg.Mouse.X,
+						Y:       msg.Mouse.Y,
+						Buttons: msg.Mouse.Buttons,
+						Display: msg.Mouse.Display,
+					})
+					return err
 				})
 			}
 
@@ -189,7 +213,10 @@ func androidDisplayWsHandler(host string, grpcPort int) func(*websocket.Conn) {
 				default:
 					ev.EventType = emupb.KeyboardEvent_keypress
 				}
-				stub.SendKey(ctx, ev)
+				send("key", func(ctx context.Context) error {
+					_, err := stub.SendKey(ctx, ev)
+					return err
+				})
 			}
 
 			if msg.Touch != nil {
@@ -202,18 +229,25 @@ func androidDisplayWsHandler(host string, grpcPort int) func(*websocket.Conn) {
 						Pressure:   t.Pressure,
 					}
 				}
-				stub.SendTouch(ctx, &emupb.TouchEvent{
-					Touches: touches,
-					Display: msg.Touch.Display,
+				send("touch", func(ctx context.Context) error {
+					_, err := stub.SendTouch(ctx, &emupb.TouchEvent{
+						Touches: touches,
+						Display: msg.Touch.Display,
+					})
+					return err
 				})
 			}
 
 			if msg.Wheel != nil && wheelStream != nil {
-				if err := wheelStream.Send(&emupb.WheelEvent{
+				// Send has no context of its own, so a timeout ends the display
+				timer := time.AfterFunc(androidInputTimeout, cancel)
+				err := wheelStream.Send(&emupb.WheelEvent{
 					Dx:      msg.Wheel.Dx,
 					Dy:      msg.Wheel.Dy,
 					Display: msg.Wheel.Display,
-				}); err != nil {
+				})
+				timer.Stop()
+				if err != nil {
 					log.Warn("android display: wheel send failed: %v", err)
 					wheelStream = nil
 				}
@@ -221,6 +255,9 @@ func androidDisplayWsHandler(host string, grpcPort int) func(*websocket.Conn) {
 		}
 
 		if wheelStream != nil {
+			timer := time.AfterFunc(androidInputTimeout, cancel)
+			defer timer.Stop()
+
 			wheelStream.CloseAndRecv()
 		}
 

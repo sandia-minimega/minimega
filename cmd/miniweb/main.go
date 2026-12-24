@@ -5,11 +5,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io/ioutil"
 	"net/http"
+	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -44,9 +50,57 @@ func usage() {
 
 var mux = http.NewServeMux()
 
-func main() {
-	var err error
+// shutdownTimeout bounds how long miniweb waits for open requests after
+// SIGTERM. It is a variable only so that a test can shorten it.
+var shutdownTimeout = 5 * time.Second
 
+// readHeaderTimeout bounds how long a client can take to send the headers of a
+// request.
+var readHeaderTimeout = 30 * time.Second
+
+// idleTimeout bounds how long a connection stays open between two requests.
+var idleTimeout = 2 * time.Minute
+
+// runServer runs listen until it returns or SIGTERM arrives, and returns the
+// error of listen. On SIGTERM, it shuts server down: it waits up to
+// shutdownTimeout for open requests, then closes the connections that remain.
+// It then returns nil, so that main returns, unless the shutdown or listen
+// failed. A coverage build does not write its counters when a signal ends the
+// process.
+func runServer(server *http.Server, listen func() error) error {
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM)
+	defer signal.Stop(stop)
+
+	errs := make(chan error, 1)
+	go func() { errs <- listen() }()
+
+	select {
+	case err := <-errs:
+		return err
+	case <-stop:
+	}
+
+	log.Info("caught SIGTERM, shutting down")
+
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); errors.Is(err, context.DeadlineExceeded) {
+		log.Warn("connections still open after %v, closing them", shutdownTimeout)
+		server.Close()
+	} else if err != nil {
+		return err
+	}
+
+	if err := <-errs; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+
+	return nil
+}
+
+func main() {
 	flag.Usage = usage
 	flag.Parse()
 
@@ -70,9 +124,44 @@ func main() {
 		}
 	}
 
+	if err := registerRoutes(); err != nil {
+		log.Fatalln(err)
+	}
+
+	server := newServer()
+
+	listen := server.ListenAndServe
+	if *f_cert != "" && *f_key != "" {
+		log.Info("serving HTTPS on %v", *f_addr)
+		listen = func() error { return server.ListenAndServeTLS(*f_cert, *f_key) }
+	} else if *f_cert != "" || *f_key != "" {
+		log.Fatalln("must specify both cert and key files to enable TLS")
+	} else {
+		log.Info("serving HTTP on %v", *f_addr)
+	}
+
+	if err := runServer(server, listen); err != nil {
+		log.Fatalln(err)
+	}
+}
+
+// newServer returns the server for the routes in mux.
+func newServer() *http.Server {
+	return &http.Server{
+		Addr:    *f_addr,
+		Handler: mux,
+
+		// a client that sends nothing must not hold a connection forever
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+}
+
+// registerRoutes adds the web files in -root and the handlers to mux.
+func registerRoutes() error {
 	files, err := ioutil.ReadDir(*f_root)
 	if err != nil {
-		log.Fatalln(err)
+		return err
 	}
 
 	for _, f := range files {
@@ -130,19 +219,5 @@ func main() {
 		mux.HandleFunc("/commands", disabled)
 	}
 
-	server := &http.Server{
-		Addr:    *f_addr,
-		Handler: mux,
-	}
-
-	if *f_cert != "" && *f_key != "" {
-		log.Info("serving HTTPS on %v", *f_addr)
-		log.Fatalln(server.ListenAndServeTLS(*f_cert, *f_key))
-	}
-	if *f_cert != "" || *f_key != "" {
-		log.Fatalln("must specify both cert and key files to enable TLS")
-	}
-
-	log.Info("serving HTTP on %v", *f_addr)
-	log.Fatalln(server.ListenAndServe())
+	return nil
 }

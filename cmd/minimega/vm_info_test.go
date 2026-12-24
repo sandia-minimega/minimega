@@ -5,14 +5,19 @@
 package main
 
 import (
+	"bytes"
+	"encoding/gob"
 	"encoding/json"
+	"io"
 	"net"
 	"path/filepath"
 	"reflect"
+	"runtime/pprof"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -368,6 +373,18 @@ func TestKVMConnectDialsOncePerQEMU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The monitor of DialSerial sleeps for its redial delay (5 s) before it
+	// sees that the server is gone. This cleanup runs after cc.Destroy.
+	t.Cleanup(func() {
+		polltest.UntilWithin(t, "the serial monitor to end", 15*time.Second, func() bool {
+			var stacks bytes.Buffer
+			if err := pprof.Lookup("goroutine").WriteTo(&stacks, 1); err != nil {
+				t.Fatal(err)
+			}
+
+			return !bytes.Contains(stacks.Bytes(), []byte("internal/ron.(*Server).DialSerial.func"))
+		})
+	})
 	t.Cleanup(cc.Destroy)
 
 	vm := testFlushableKVM(t, 1, "vm-1", "test", VM_RUNNING)
@@ -445,6 +462,71 @@ func TestContainerConnectAfterDisconnect(t *testing.T) {
 		if err := vm.Disconnect(cc); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Bug: a guest on the cc socket of one container connected as another VM.
+func TestContainerCCKeepsVM(t *testing.T) {
+	const own, other = "0b8a5a3e-6f2d-4c1b-9e7a-3d5f1c2b4a69", "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
+
+	for name, tt := range map[string]struct {
+		reported  string
+		connected bool
+	}{
+		"own UUID":   {own, true},
+		"no UUID":    {"", true},
+		"other UUID": {other, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc, err := ron.NewServer(t.TempDir(), "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cc.Destroy)
+
+			var paths []string
+			for i, uuid := range []string{own, other} {
+				vm := &ContainerVM{
+					BaseVM:        &BaseVM{ID: i, Type: CONTAINER, BaseConfig: BaseConfig{UUID: uuid, Backchannel: true}},
+					effectivePath: shortTempDir(t),
+				}
+				if err := vm.Connect(cc); err != nil {
+					t.Fatal(err)
+				}
+				paths = append(paths, filepath.Join(vm.effectivePath, "cc"))
+			}
+
+			conn, err := net.Dial("unix", paths[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			polltest.Within(t, "the handshake", func() {
+				m := ron.Message{Type: ron.MESSAGE_CLIENT, Client: &ron.Client{UUID: tt.reported}, Version: "v1"}
+				if _, err := io.WriteString(conn, "RON"); err != nil {
+					t.Error(err)
+				}
+				if _, err := io.ReadFull(conn, make([]byte, 3)); err != nil {
+					t.Error(err)
+				}
+				if err := gob.NewEncoder(conn).Encode(&m); err != nil {
+					t.Error(err)
+				}
+
+				// the server answers, or it closes the connection
+				_, err := conn.Read(make([]byte, 1))
+				if (err == nil) != tt.connected {
+					t.Errorf("read of the answer: error %v, want an answer: %v", err, tt.connected)
+				}
+			})
+			if tt.connected {
+				polltest.Until(t, "the client connects", func() bool { return cc.HasClient(own) })
+			}
+			if cc.HasClient(other) {
+				t.Errorf("the guest of %v connected as the VM %v", own, other)
+			}
+		})
 	}
 }
 

@@ -128,6 +128,7 @@ func TestLive(t *testing.T) {
 		p("Save", testSave, cc),
 		p("VMNameRules", testVMNameRules, inv),
 		p("KillFlushRelaunch", testKillFlushRelaunch, cc),
+		p("RouterReboot", testRouterReboot, network),
 
 		// tools shipped in the image
 		p("Passwordify", testPasswordify, cc),
@@ -1040,6 +1041,21 @@ func testRouterInterfaces(t *testing.T) {
 			t.Errorf("%v put an address on a fallback tunnel device:\n%s", s.Name, out)
 		}
 	}
+}
+
+// Bug: a commit that changed no address did not have the addresses, and a router
+// that rebooted after it had none.
+func testRouterReboot(t *testing.T) {
+	boot := strings.TrimSpace(harness.CCOK(t, "rtr-ab", "cat /proc/sys/kernel/random/boot_id"))
+
+	harness.MustRun(t, "router rtr-ab commit")
+	harness.MustRun(t, `vm qmp rtr-ab '{ "execute": "system_reset" }'`)
+	harness.CCEventually(t, "rtr-ab", "! grep "+boot+" /proc/sys/kernel/random/boot_id", harness.SettleTimeout)
+
+	for i, ip := range []string{"10.10.1.1", "10.10.2.1"} {
+		harness.CCEventually(t, "rtr-ab", fmt.Sprintf("ip -4 -o addr show dev eth%d | grep -q ' %s/'", i, ip), time.Minute)
+	}
+	harness.CCEventually(t, "rtr-ab", "ip route | grep -q '10.10.4.0/24 via 10.10.2.2'", harness.SettleTimeout)
 }
 
 // --- networking --------------------------------------------------------------

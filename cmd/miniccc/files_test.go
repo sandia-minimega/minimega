@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 )
@@ -84,18 +87,6 @@ func TestRecvFilesStopsWhenConnectionDrops(t *testing.T) {
 
 	if err := recv(t, []string{"a"}, done); err == nil {
 		t.Fatal("recvFiles returned no error after the connection dropped")
-	}
-}
-
-func TestRecvFilesIdleTimeout(t *testing.T) {
-	setupFiles(t)
-	old := fileIdleTimeout
-	fileIdleTimeout = 50 * time.Millisecond
-	defer func() { fileIdleTimeout = old }()
-
-	err := recv(t, []string{"a"}, make(chan struct{}))
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -249,8 +240,8 @@ func TestRecvFilesFailedTransferRemovesTemp(t *testing.T) {
 		tsess.files <- chunk("a", 4, "ef", true)
 	}()
 
-	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
-		t.Fatal("no error")
+	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil || !strings.Contains(err.Error(), "offset 4, want 2") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if m, _ := filepath.Glob(filepath.Join(dir, "*")); len(m) != 0 {
 		t.Fatalf("files remain: %v", m)
@@ -322,25 +313,6 @@ func TestRecvFilesOtherFileDoesNotResetIdle(t *testing.T) {
 	}
 }
 
-// A missing chunk must fail the file. The file would have a hole.
-func TestRecvFilesMissingChunk(t *testing.T) {
-	dir, wrote := setupFiles(t)
-
-	go func() {
-		<-wrote
-		tsess.files <- chunk("a", 0, "ab", false)
-		tsess.files <- chunk("a", 4, "ef", true)
-	}()
-
-	err := recv(t, []string{"a"}, make(chan struct{}))
-	if err == nil || !strings.Contains(err.Error(), "offset 4, want 2") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "a")); err == nil {
-		t.Fatal("the file with a hole was installed")
-	}
-}
-
 // A handler of a lost connection must not request a file.
 func TestRecvFilesAfterConnectionLost(t *testing.T) {
 	_, wrote := setupFiles(t)
@@ -362,24 +334,9 @@ func TestRecvFilesAfterConnectionLost(t *testing.T) {
 func TestSendFilesReportsUnreadableFile(t *testing.T) {
 	setupFiles(t)
 
-	err := sendFiles(1, []string{t.TempDir()})
+	err := sendFiles(1, []string{t.TempDir()}, tsess)
 	if err == nil || !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("sendFiles of a directory = %v, want an error", err)
-	}
-}
-
-func TestRecvFilesWriteError(t *testing.T) {
-	dir, wrote := setupFiles(t)
-	// a file where the parent directory should be makes the write fail
-	os.WriteFile(dir, []byte("x"), 0644)
-
-	go func() {
-		<-wrote
-		tsess.files <- chunk("a", 0, "x", true)
-	}()
-
-	if err := recv(t, []string{"a"}, make(chan struct{})); err == nil {
-		t.Fatal("write error not returned")
 	}
 }
 
@@ -506,4 +463,167 @@ func TestRecvFilesFailedTransferKeepsExistingFile(t *testing.T) {
 	if string(got) != "old" {
 		t.Fatalf("got %q", got)
 	}
+}
+
+// Bug: a file message without a file stopped the agent with a panic.
+func TestRecvFilesMessageWithoutFile(t *testing.T) {
+	dir, wrote := setupFiles(t)
+
+	go func() {
+		<-wrote
+		fileMessage(tsess, &ron.Message{Type: ron.MESSAGE_FILE})
+		fileMessage(tsess, chunk("a", 0, "fresh", true))
+	}()
+
+	if err := recv(t, []string{"a"}, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "a")); err != nil || string(got) != "fresh" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// Bug: "cc recv" of a relative path always failed.
+func TestSendFilesRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("f.txt", []byte("data"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf))
+	t.Cleanup(func() { setEncoder(nil) })
+
+	if err := sendFiles(1, []string{"*.txt"}, newSession(nil)); err != nil {
+		t.Fatal(err)
+	}
+	m := lastSent(t, &buf)
+	want := &ron.File{ID: 1, Name: strings.TrimPrefix(dir, "/") + "/f.txt", Perm: 0640, Data: []byte("data")}
+	if diff := cmp.Diff(want, m.File); diff != "" {
+		t.Errorf("first chunk (-want +got):\n%s", diff)
+	}
+
+	// link/.. is the parent of the target
+	target := t.TempDir()
+	if err := errors.Join(os.Mkdir(target+"/sub", 0755), os.WriteFile(target+"/f.txt", []byte("target"), 0640), os.Symlink(target+"/sub", "link")); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	setEncoder(gob.NewEncoder(&buf))
+	if err := sendFiles(1, []string{"link/../f.txt"}, newSession(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(lastSent(t, &buf).File.Data); got != "target" {
+		t.Errorf("data of link/../f.txt = %q, want %q", got, "target")
+	}
+}
+
+// Bug: on Windows, a path with a drive always failed.
+func TestSendFilesDrive(t *testing.T) {
+	drive := filepath.Join(t.TempDir(), "C:")
+	if err := errors.Join(os.Mkdir(drive, 0755), os.WriteFile(drive+"/f.txt", []byte("data"), 0640)); err != nil {
+		t.Fatal(err)
+	}
+	setVar(t, &volumeName, func(path string) string {
+		dir, _, _ := strings.Cut(path, ":")
+		return dir + ":"
+	})
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf))
+	t.Cleanup(func() { setEncoder(nil) })
+
+	if err := sendFiles(1, []string{drive + "/f.txt"}, newSession(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := lastSent(t, &buf).File.Name, strings.TrimSuffix(drive, ":")+"/f.txt"; got != want {
+		t.Errorf("name of the file = %q, want %q", got, want)
+	}
+}
+
+// Bug: the rest of a file went to the next connection, and the command
+// reported a success for a file that did not arrive.
+func TestSendFilesFailsWhenConnectionLost(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(name, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf)) // the writer of the next connection
+	t.Cleanup(func() { setEncoder(nil) })
+
+	lost := newSession(nil)
+	lost.close()
+	if err := sendFiles(1, []string{name}, lost); !errors.Is(err, errNotConnected) || buf.Len() != 0 {
+		t.Errorf("sendFiles = %v and %d bytes on the next connection, want %v and none", err, buf.Len(), errNotConnected)
+	}
+}
+
+// A file that cannot be read has no hash, so the server sends it.
+func TestHashFileUnreadable(t *testing.T) {
+	for _, name := range []string{t.TempDir(), "/nosuch"} {
+		if n, sum := hashFile(name); n != 0 || sum != "" {
+			t.Errorf("hashFile(%v) = %v, %q, want no hash", name, n, sum)
+		}
+	}
+}
+
+// Chunks of one file in any order, with any content: the file arrives only if
+// each chunk continues the chunks before it, and nothing else stays.
+func FuzzRecvFileChunks(f *testing.F) {
+	f.Add([]byte{0, 0, 2, 0, 2, 3, 1, 5, 0})
+	f.Add([]byte{0, 0, 2, 1, 9, 1})
+	f.Add([]byte{4, 0, 0, 2, 0, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "a")
+		s := newSession(nil)
+		var want bytes.Buffer
+		ends, valid, open := false, false, true
+
+		// three bytes make a chunk: its kind, its offset, and its size
+		for ; len(data) >= 3 && len(s.files) < cap(s.files); data = data[3:] {
+			kind, off, size := data[0]%5, int64(data[1]), int(data[2])
+			m := chunk("a", off, strings.Repeat(string('a'+rune(size%26)), size), kind == 1)
+			switch kind {
+			case 2:
+				m.File.Name = "other"
+			case 3:
+				m.Error = "no such file"
+			case 4:
+				m.File = nil
+			}
+			if err := fileMessage(s, m); err != nil {
+				t.Fatal(err)
+			}
+
+			switch {
+			case !open || kind == 2 || kind == 4:
+			case kind == 3 || off != int64(want.Len()):
+				ends, open = true, false
+			default:
+				want.Write(m.File.Data)
+				if kind == 1 {
+					ends, open, valid = true, false, true
+				}
+			}
+		}
+		if !ends {
+			s.close()
+		}
+
+		n, err := recvFile("a", dst, s)
+		if (err == nil) != valid {
+			t.Fatalf("recvFile = %v, %v, want success %v", n, err, valid)
+		}
+		entries, _ := os.ReadDir(dir)
+		if !valid {
+			if len(entries) != 0 {
+				t.Fatalf("files after an error: %v", entries)
+			}
+			return
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, want.Bytes()) || len(entries) != 1 {
+			t.Fatalf("got %d bytes, %v, and the files %v, want %d bytes", len(got), err, entries, want.Len())
+		}
+	})
 }

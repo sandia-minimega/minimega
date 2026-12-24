@@ -5,11 +5,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,7 +25,6 @@ import (
 	"unsafe"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
-	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/kr/pty"
@@ -68,24 +69,15 @@ func indexHandler(w http.ResponseWriter, r *http.Request) {
 	// potentially prefixed with a namespace
 	log.Debug("URL: %v", r.URL)
 
-	// split URL into <namespace>/<rest of URL>; split the escaped path so
-	// that an escaped "/" stays in the namespace
-	path := strings.TrimPrefix(r.URL.EscapedPath(), "/")
-	fields := strings.SplitN(path, "/", 2)
-
 	// only have a possible namespace -- redirect
-	if len(fields) == 1 {
+	path := strings.TrimPrefix(r.URL.EscapedPath(), "/")
+	if !strings.Contains(path, "/") {
 		http.Redirect(w, r, "/"+path+"/", 302)
 		return
 	}
 
-	ns, err := url.PathUnescape(fields[0])
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	rest, err := url.PathUnescape(fields[1])
-	if err != nil {
+	ns, rest, ok := splitNamespace(r.URL)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -101,12 +93,28 @@ func indexHandler(w http.ResponseWriter, r *http.Request) {
 
 	// patch up query and hand back to the mux
 	r.URL.RawQuery = v.Encode()
-	r.URL.Path = "/" + rest
+	r.URL.Path = rest
 	r.URL.RawPath = ""
 
 	log.Debug("new URL: %v", r.URL)
 
 	mux.ServeHTTP(w, r)
+}
+
+// splitNamespace splits the path of u into <namespace>/<rest of URL>. It splits
+// the escaped path so that an escaped "/" stays in the namespace.
+func splitNamespace(u *url.URL) (ns, rest string, ok bool) {
+	name, path, ok := strings.Cut(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	if !ok {
+		return "", "", false
+	}
+
+	ns, err := url.PathUnescape(name)
+	if err != nil {
+		return "", "", false
+	}
+	rest, err = url.PathUnescape(path)
+	return ns, "/" + rest, err == nil
 }
 
 // vmsPath returns the VMs page, keeping the request's namespace prefix, or the
@@ -118,10 +126,16 @@ func vmsPath(r *http.Request) string {
 	}
 
 	path := "/" + url.PathEscape(ns) + "/vms"
-	if _, pattern := mux.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: path}}); pattern != "/" {
+	if isRoute(path) {
 		return "/vms?" + url.Values{"namespace": {ns}}.Encode()
 	}
 	return path
+}
+
+// isRoute reports whether a handler other than indexHandler serves path.
+func isRoute(path string) bool {
+	_, pattern := mux.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: path}})
+	return pattern != "/"
 }
 
 func renderTemplate(w http.ResponseWriter, r *http.Request, t string, d interface{}) {
@@ -148,10 +162,15 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, t string, d interfac
 		return
 	}
 
-	if err := tmpl.ExecuteTemplate(w, "layout", d); err != nil {
+	// a template can fail after part of its output
+	var page bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&page, "layout", d); err != nil {
 		log.Error("%v", err.Error())
 		http.Error(w, http.StatusText(500), 500)
+		return
 	}
+
+	page.WriteTo(w)
 }
 
 // Templated HTML responses
@@ -170,8 +189,13 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 	subdir := r.URL.Path[i+len(base):]
 
 	cmd := NewCommand(r)
-	cmd.Command = fmt.Sprintf("ns run file list %q", subdir)
-	data := runTabular(cmd)
+	cmd.Command = "ns run file list " + quote(subdir)
+	data, err := tabular(cmd)
+	if err != nil {
+		log.Error("list %v: %v", subdir, err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 
 	log.Debug("path: `%v`, subdir: `%v`", path, subdir)
 
@@ -187,54 +211,77 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 		f := data[0]
 
 		if f["name"] == subdir && f["dir"] == "" {
-			cmd := NewCommand(r)
-			cmd.Command = fmt.Sprintf("file stream %q", subdir)
-
-			w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(subdir))
-			w.Header().Set("Content-Type", "application/octet-stream")
-
-			// create separate connection to minimega since this command may be long-lived
-			// and we don't need to block other commands from running
-			fileMm, err := miniclient.Dial(*f_base)
-			if err != nil {
-				log.Error("unable to dial: %v", err)
-				return
-			}
-			defer fileMm.Close()
-			defer log.Info("closing file mm connection")
-
-			ch := fileMm.Run(cmd.String())
-			defer drain(ch)
-
-			for resps := range ch {
-				for _, resp := range resps.Resp {
-					if resp.Error != "" {
-						log.Errorln(resp.Error)
-						continue
-					}
-
-					switch d := resp.Data.(type) {
-					case string:
-						// should be a base64 encoded string
-						dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(d))
-						_, err := io.Copy(w, dec)
-
-						if err != nil {
-							log.Warn("unable to stream file (user may have cancelled download): %v", err)
-							return
-						}
-					default:
-						log.Error("unexpected data type: %t", d)
-						return
-					}
-				}
-			}
-
+			downloadFile(w, r, subdir)
 			return
 		}
 	}
 
 	renderTemplate(w, r, "files.tmpl", nil)
+}
+
+// downloadFile sends a file from minimega. A failure that minimega reports before
+// the first part is an error response. A later one closes the connection, so that
+// an HTTP/1.1 client does not take the part that it has for the complete file.
+// minimega does not report a failed transfer from another host.
+func downloadFile(w http.ResponseWriter, r *http.Request, name string) {
+	cmd := NewCommand(r)
+	cmd.Command = "file stream " + quote(name)
+
+	started := false
+	start := func() {
+		if started {
+			return
+		}
+		started = true
+
+		disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(name)})
+		w.Header().Set("Content-Disposition", disposition)
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	fail := func(status int, msg string) {
+		log.Error("download %v: %v", name, msg)
+		if started {
+			panic(http.ErrAbortHandler)
+		}
+		http.Error(w, msg, status)
+	}
+
+	ch := run(cmd)
+	defer drain(ch)
+
+	done := false
+	for resps := range ch {
+		for _, resp := range resps.Resp {
+			if resp.Error != "" {
+				fail(http.StatusInternalServerError, resp.Error)
+				return
+			}
+
+			d, ok := resp.Data.(string)
+			if !ok {
+				fail(http.StatusInternalServerError, fmt.Sprintf("unexpected data type: %T", resp.Data))
+				return
+			}
+
+			// should be a base64 encoded string
+			start()
+			dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(d))
+			if _, err := io.Copy(w, dec); err != nil {
+				log.Warn("unable to stream file (user may have cancelled download): %v", err)
+				panic(http.ErrAbortHandler)
+			}
+		}
+
+		done = !resps.Status && !resps.More
+	}
+
+	if !done {
+		fail(http.StatusBadGateway, errNoResponse.Error())
+		return
+	}
+
+	// an empty file has no parts
+	start()
 }
 
 // screenshotHandler handles the following URLs via vmHandler:
@@ -275,7 +322,10 @@ func screenshotHandler(w http.ResponseWriter, r *http.Request, name string) {
 
 	default:
 		cmd := NewCommand(r)
-		cmd.Command = fmt.Sprintf("vm screenshot %s file /dev/null %s", name, size)
+		cmd.Command = fmt.Sprintf("vm screenshot %v file /dev/null", quote(name))
+		if sizeInt > 0 {
+			cmd.Command += fmt.Sprintf(" %d", sizeInt)
+		}
 
 		ch := run(cmd)
 		defer drain(ch)
@@ -333,10 +383,15 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
-	cmd.Columns = []string{"host", "type", "vnc_port", "console_port"}
-	cmd.Filters = []string{fmt.Sprintf("name=%q", name)}
+	cmd.Columns = []string{"name", "host", "type", "vnc_port", "console_port"}
+	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
+		// the filter ignores letter case
+		if vm["name"] != name {
+			continue
+		}
+
 		host = vm["host"]
 		vmType = vm["type"]
 
@@ -393,6 +448,13 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 	}
 }
 
+// isVMName reports whether minimega takes s for the name of one VM. It takes
+// other targets for "all" VMs, a VM ID, a list, or a range.
+func isVMName(s string) bool {
+	_, err := strconv.Atoi(s)
+	return s != "" && s != "all" && err != nil && !strings.ContainsAny(s, ",[]")
+}
+
 // vmHandler handles the following URLs:
 //
 //	/vm/<name>/connect/
@@ -428,26 +490,30 @@ func vmHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	case "start", "stop", "kill":
 		if r.Method == http.MethodPost && len(fields) == 3 {
+			if !isVMName(name) {
+				http.Error(w, "vm not found: "+name, http.StatusBadRequest)
+				return
+			}
+
 			cmd := NewCommand(r)
-			cmd.Command = fmt.Sprintf("vm %v %q", fields[2], name)
+			cmd.Command = fmt.Sprintf("vm %v %v", fields[2], quote(name))
 
 			var res string
 			var errs []string
-			done := false
-			for resps := range run(cmd) {
+			all, err := runAll(cmd)
+			for _, resps := range all {
 				res += resps.Rendered
 				if err := resps.Resp.Error(); err != "" {
 					errs = append(errs, err)
 				}
-				done = done || (!resps.Status && !resps.More)
 			}
 
 			if len(errs) > 0 {
 				http.Error(w, strings.Join(errs, "\n"), http.StatusBadRequest)
 				return
 			}
-			if !done {
-				http.Error(w, "no response from minimega", http.StatusBadGateway)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
 			}
 
@@ -492,8 +558,14 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 			// list the available VMs
 			cmd.Command = "vm config restore"
 
+			all, err := runAll(cmd)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+
 			var names []string
-			for resps := range run(cmd) {
+			for _, resps := range all {
 				for _, resp := range resps.Resp {
 					for _, name := range strings.Split(resp.Response, "\n") {
 						if name != "" {
@@ -511,19 +583,21 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 			kind := r.PostFormValue("kind")
 			config := r.PostFormValue("config")
 
-			cmd.Command = fmt.Sprintf("vm launch %q %q %q", kind, name, config)
+			cmd.Command = fmt.Sprintf("vm launch %v %v %v", quote(kind), quote(name), quote(config))
 
 			// check for error
-			ch := run(cmd)
-			defer drain(ch)
-
-			for resps := range ch {
+			all, err := runAll(cmd)
+			for _, resps := range all {
 				for _, resp := range resps.Resp {
 					if resp.Error != "" {
 						http.Error(w, resp.Error, http.StatusBadRequest)
 						return
 					}
 				}
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
 			}
 
 			http.Redirect(w, r, vmsPath(r), http.StatusFound)
@@ -537,7 +611,12 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vms := runTabular(cmd)
+	vms, err := tabular(cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
 	sortVMs(vms)
 	respondJSON(w, vms)
 }
@@ -559,13 +638,19 @@ func tabularHandler(w http.ResponseWriter, r *http.Request) {
 		cmd.Command = "namespace"
 	case "files.json":
 		path := r.URL.Query().Get("path")
-		cmd.Command = fmt.Sprintf("ns run file list %q", path)
+		cmd.Command = "ns run file list " + quote(path)
 	default:
 		http.NotFound(w, r)
 		return
 	}
 
-	respondJSON(w, runTabular(cmd))
+	rows, err := tabular(cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	respondJSON(w, rows)
 }
 
 // consoleHandler handles the following URLs:
@@ -583,6 +668,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		tty, err := pty.Start(cmd)
 		if err != nil {
 			log.Error("start failed: %v", err)
+			http.Error(w, "unable to start the console", http.StatusInternalServerError)
 			return
 		}
 
@@ -591,7 +677,6 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		log.Info("spawned new minimega console, pid = %v", pid)
 
 		ptyMu.Lock()
-		defer ptyMu.Unlock()
 		ptys[pid] = tty
 		ptyReapers[pid] = time.AfterFunc(consoleAttachTimeout, func() {
 			ptyMu.Lock()
@@ -608,6 +693,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 			cmd.Process.Kill()
 			cmd.Wait()
 		})
+		ptyMu.Unlock()
 
 		data := struct{ Pid int }{
 			Pid: pid,
@@ -651,7 +737,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		log.Info("resize %v to %vx%x", pid, cols, rows)
+		log.Info("resize %v to %vx%v", pid, cols, rows)
 
 		ws := struct {
 			R, C, X, Y uint16
@@ -667,6 +753,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		if errno != 0 {
 			log.Error("unable to set winsize: %v", syscall.Errno(errno))
 			http.Error(w, "set winsize failed", http.StatusInternalServerError)
+			return
 		}
 
 		// make sure winsize gets processed, hopefully the user isn't typing...
@@ -678,6 +765,8 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		websocket.Handler(consoleWsHandler(tty, pid)).ServeHTTP(w, r)
 
 		return
+	default:
+		http.NotFound(w, r)
 	}
 }
 
@@ -711,14 +800,20 @@ func commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cmd.Command == "" {
+	if cmd.blank() {
 		http.Error(w, "must specify command", http.StatusBadRequest)
+		return
+	}
+	cmd.UserText = true
+
+	all, err := runAll(cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
 	resps := []minicli.Responses{}
-
-	for resp := range run(cmd) {
+	for _, resp := range all {
 		resps = append(resps, resp.Resp)
 	}
 
@@ -796,11 +891,14 @@ func androidHandler(w http.ResponseWriter, r *http.Request, name string, fields 
 func vmTypeForName(r *http.Request, name string) (string, bool) {
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
-	cmd.Columns = []string{"type"}
-	cmd.Filters = []string{fmt.Sprintf("name=%q", name)}
+	cmd.Columns = []string{"name", "type"}
+	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
-		return vm["type"], true
+		// the filter ignores letter case
+		if vm["name"] == name {
+			return vm["type"], true
+		}
 	}
 
 	return "", false
@@ -811,6 +909,9 @@ func isAndroidVM(r *http.Request, name string) bool {
 	vmType, ok := vmTypeForName(r, name)
 	return ok && vmType == "android"
 }
+
+// dispositionEscaper escapes the quoted file name in a Content-Disposition header.
+var dispositionEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 func minibuilderHandler(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(r.URL.Path, "/")
@@ -836,11 +937,19 @@ func minibuilderHandler(w http.ResponseWriter, r *http.Request) {
 		data, err := url.QueryUnescape(r.FormValue("xml"))
 		if err != nil {
 			log.Warn("Unable to decode XML")
+			http.Error(w, "unable to decode the xml parameter: "+err.Error(), http.StatusBadRequest)
+			return
 		}
 
 		w.Header().Set("Content-Type", "text/plain")
 
-		dis := fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s", fname, fname)
+		// the web UI escapes the name one more time
+		name, err := url.PathUnescape(fname)
+		if err != nil {
+			name = fname
+		}
+
+		dis := fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s", dispositionEscaper.Replace(fname), url.PathEscape(name))
 		w.Header().Set("Content-Disposition", dis)
 		w.WriteHeader(http.StatusOK)
 
@@ -867,14 +976,21 @@ func commandsHandler(w http.ResponseWriter, r *http.Request) {
 
 	resps := []minicli.Responses{}
 	for _, cmd := range cmds {
-		if cmd.Command == "" {
+		if cmd == nil || cmd.blank() {
 			log.Info("must specify command")
 			continue
 		}
 
 		cmd.Namespace = ns
+		cmd.UserText = true
 
-		for resp := range run(cmd) {
+		all, err := runAll(cmd)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%v: %v", cmd.Command, err), http.StatusBadGateway)
+			return
+		}
+
+		for _, resp := range all {
 			resps = append(resps, resp.Resp)
 		}
 	}

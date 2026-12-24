@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -19,6 +20,19 @@ type Command struct {
 	Columns   []string `json:"columns"`
 	Filters   []string `json:"filters"`
 	Namespace string   `json:"-"`
+
+	// UserText is true for a command that the user wrote. Only for this one,
+	// minimega replaces variables, and URLs with the file behind them.
+	UserText bool `json:"-"`
+}
+
+// argEscaper writes only the escapes that minicli reads. %q also writes escapes
+// such as \u00a0, which do not compile.
+var argEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", `\r`, "\n", `\n`, "\t", `\t`)
+
+// quote quotes an argument for a minimega command.
+func quote(s string) string {
+	return `"` + argEscaper.Replace(s) + `"`
 }
 
 // NewCommand creates a command with the correct namespace.
@@ -104,6 +118,13 @@ func requireNamespace(f http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// blank reports whether c has no command, or only a comment. After "namespace x",
+// such a text would select x for all clients of minimega.
+func (c *Command) blank() bool {
+	text := strings.TrimSpace(c.Command)
+	return text == "" || strings.HasPrefix(text, minicli.CommentLeader)
+}
+
 func (c *Command) String() string {
 	cmd := c.Command
 
@@ -118,7 +139,7 @@ func (c *Command) String() string {
 
 		// quote all the columns in case there are spaces
 		for i := range c.Columns {
-			columns[i] = fmt.Sprintf("%q", c.Columns[i])
+			columns[i] = quote(c.Columns[i])
 		}
 
 		cmd = fmt.Sprintf(".columns %v %v", strings.Join(columns, ","), cmd)
@@ -126,7 +147,11 @@ func (c *Command) String() string {
 
 	// if there's a namespace, use it
 	if c.Namespace != "" {
-		cmd = fmt.Sprintf("namespace %q %v", c.Namespace, cmd)
+		cmd = fmt.Sprintf("namespace %v %v", quote(c.Namespace), cmd)
+	}
+
+	if !c.UserText {
+		cmd = ".preprocess false " + cmd
 	}
 
 	// don't record command in history

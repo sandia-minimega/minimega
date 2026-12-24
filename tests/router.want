@@ -419,6 +419,8 @@ dnsmasq dhcp static 1.2.3.4 00:1f:53:02:0b:51 1.2.3.250
 dnsmasq dns 1.1.1.1 foo.com
 dnsmasq dns 2.2.2.2 bar.com
 dnsmasq flush
+ip add 0 1.2.3.4/24
+ip add 0 5.6.7.8/24
 log level error
 route del default
 ## shell sleep 15

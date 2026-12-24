@@ -12,8 +12,11 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// mesh node we are currently logging to
+// mesh node we are currently logging to, guarded by logStateLock
 var logMeshNode string
+
+// meshageLogNoDest starts the warning about a destination that is not in the mesh.
+const meshageLogNoDest = "log destination node not found"
 
 // Message is a log message that can be sent over the minimega mesh to another
 // node in the mesh. It's primary use is to consolidate logs from all nodes in a
@@ -50,6 +53,12 @@ func (this meshageLogWriter) log(l []byte) {
 		return
 	}
 
+	// Each of these lines would cause the next one forever: a line that came
+	// from dest, and the warning below, after "clear log filter" removed its filter.
+	if strings.Contains(msg, "[node: "+this.dest+"] ") || strings.Contains(msg, meshageLogNoDest) {
+		return
+	}
+
 	// The incoming log will have already been formatted with the standard log
 	// flags, to include the log level as the 3rd word in the log. This should
 	// *always* be the case. If for some reason it's not, the level variable will
@@ -70,7 +79,7 @@ func (this meshageLogWriter) log(l []byte) {
 
 	go func() {
 		if _, ok := node.Mesh()[this.dest]; !ok {
-			log.Warn("log destination node not found: %s", this.dest)
+			log.Warn("%s: %s", meshageLogNoDest, this.dest)
 			return
 		}
 
@@ -78,6 +87,16 @@ func (this meshageLogWriter) log(l []byte) {
 	}()
 }
 
+// startMeshageLogging is setupMeshageLogging for a caller that does not hold
+// logStateLock.
+func startMeshageLogging(node string) error {
+	logStateLock.Lock()
+	defer logStateLock.Unlock()
+
+	return setupMeshageLogging(node)
+}
+
+// setupMeshageLogging sends the logs to node. The caller holds logStateLock.
 func setupMeshageLogging(node string) error {
 	if node == "" {
 		// Do not error out here, since node will be an empty string if the -headnode
@@ -106,9 +125,9 @@ func setupMeshageLogging(node string) error {
 
 	log.AddLogger("meshage", meshLogger, level, false)
 	// Add a filter for the log message that could be generated if the log
-	// destination node isn't in the mesh (defined above). Without this filter, we
-	// end up in a memory-consuming loop.
-	log.AddFilter("meshage", "log destination node not found")
+	// destination node isn't in the mesh (defined above). log() also drops it,
+	// because "clear log filter" removes this filter.
+	log.AddFilter("meshage", meshageLogNoDest)
 
 	logMeshNode = node
 	return nil

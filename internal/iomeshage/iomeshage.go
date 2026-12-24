@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,19 +26,30 @@ import (
 const (
 	MAX_ATTEMPTS = 3
 	QUEUE_LEN    = 3
+
+	// maxParts is the most parts that a node can report for a file: 40 TiB
+	maxParts = 1 << 22
 )
+
+// mesh is what iomeshage needs from a meshage node.
+type mesh interface {
+	Name() string
+	Mesh() map[string][]string
+	Set(recipients []string, body interface{}) ([]string, error)
+	Broadcast(body interface{}) ([]string, error)
+}
 
 // IOMeshage object, which must have a base path to serve files on and a
 // meshage node.
 type IOMeshage struct {
 	base      string                // base path for serving files
-	node      *meshage.Node         // meshage node to use
+	node      mesh                  // meshage node to use
 	Messages  chan *meshage.Message // Incoming messages from meshage
 	drainLock sync.RWMutex
 	queue     chan bool
 	rand      *rand.Rand
 
-	head string // node to prioritize getting files from (if set)
+	head string // node to prioritize getting files from (if set), needs hash
 	hash bool   // file hashing enabled
 
 	// transferLock guards transfers
@@ -48,11 +61,18 @@ type IOMeshage struct {
 
 	// tidLock guards TIDs
 	tidLock sync.Mutex
-	TIDs    map[int64]chan *Message // transfer ID -> channel
+	TIDs    map[int64]*transaction // transfer ID -> transaction
 
 	// hashLock guards hashes
 	hashLock sync.RWMutex
 	hashes   map[string]string
+}
+
+// transaction carries the responses to one request. The requester closes done
+// when it takes no more of them.
+type transaction struct {
+	c    chan *Message
+	done chan struct{}
 }
 
 // Transfer describes an in-flight transfer.
@@ -73,7 +93,27 @@ var (
 	// ErrNotFound is the error returned when no node on the mesh has a file.
 	ErrNotFound = errors.New("file not found")
 
+	// errPatternName is the error for a listed file that cannot be named,
+	// because its name is a pattern that matches other files.
+	errPatternName = errors.New("the name is a pattern that matches other files")
+
+	// errLinkedDir is the error for a listed file that is a link to a directory.
+	// get does not follow a second list.
+	errLinkedDir = errors.New("the name is a link to a directory")
+
+	// errSilent is the error when no node that answered has a file, but a node
+	// that did not answer can have it.
+	errSilent = errors.New("timeout")
+
 	timeout = time.Duration(30 * time.Second)
+
+	// retrySleep waits before another attempt to get a part. It is a variable
+	// only so that tests can replace it.
+	retrySleep = func() { time.Sleep(timeout) }
+
+	// watchDelay is how long assembleParts waits before it moves a file into
+	// place. It is a variable only so that tests can shorten it.
+	watchDelay = 500 * time.Millisecond
 )
 
 // transferPrefix is the name prefix of the temporary directories, directly
@@ -81,12 +121,21 @@ var (
 const transferPrefix = "transfer_"
 
 // New returns a new iomeshage object service base directory via meshage
-func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, error) {
+func New(base string, node mesh, head string, hash bool) (*IOMeshage, error) {
+	return newIOMeshage(base, node, head, hash)
+}
+
+func newIOMeshage(base string, node mesh, head string, hash bool) (*IOMeshage, error) {
 	base = filepath.Clean(base)
 
 	// hashes are keyed by absolute path, which a relative base would break
 	if abs, err := filepath.Abs(base); err == nil {
 		base = abs
+	}
+
+	// without hashes, a node cannot compare its files with those of the head node
+	if !hash {
+		head = ""
 	}
 
 	log.Debug("new iomeshage node on base %v", base)
@@ -99,7 +148,7 @@ func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, e
 		base:      base,
 		node:      node,
 		Messages:  make(chan *meshage.Message, 1024),
-		TIDs:      make(map[int64]chan *Message),
+		TIDs:      make(map[int64]*transaction),
 		transfers: make(map[string]*Transfer),
 		waiters:   make(map[*Waiter]struct{}),
 		queue:     make(chan bool, QUEUE_LEN),
@@ -118,7 +167,12 @@ func New(base string, node *meshage.Node, head string, hash bool) (*IOMeshage, e
 	return r, nil
 }
 
-func (iom *IOMeshage) info(file string) (*Files, error) {
+// info asks the other nodes about file. When a node that has the file answers,
+// a node that does not answer gives only a warning, unless it is the head node.
+// info adds the nodes that do not answer to silent, and does not wait for the
+// nodes that are in silent already. When no node that answered has the file and
+// silent has a node, the error is errSilent.
+func (iom *IOMeshage) info(file string, silent map[string]bool) (*Files, error) {
 	TID, c := iom.newTID()
 	defer iom.unregisterTID(TID)
 
@@ -140,26 +194,87 @@ func (iom *IOMeshage) info(file string) (*Files, error) {
 
 	info := NewFiles(iom.head, iom.hash)
 
-	// wait for n responses, or a timeout
-	for i := 0; i < len(recipients); i++ {
+	waiting := make(map[string]bool)
+	for _, name := range recipients {
+		if !silent[name] {
+			waiting[name] = true
+		}
+	}
+
+	answered := make(map[string]bool)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	// wait for a response of each node, or a timeout
+	for len(waiting) > 0 {
 		select {
 		case resp := <-c:
 			if log.WillLog(log.DEBUG) {
 				log.Debugln("got response: ", resp)
 			}
+
+			// a node sends one answer to a request
+			if answered[resp.From] {
+				log.Debug("dropping another answer about %v from %v", file, resp.From)
+				continue
+			}
+			answered[resp.From] = true
+
+			// only progress starts the wait again, or a node could hold it open
+			if waiting[resp.From] {
+				delete(waiting, resp.From)
+				timer.Reset(timeout)
+			}
+
 			if resp.ACK {
 				if log.WillLog(log.DEBUG) {
 					log.Debugln("got info from: ", resp.From)
 				}
 
+				if err := checkInfo(file, resp); err != nil {
+					log.Error("dropping info about %v from %v: %v", file, resp.From, err)
+					continue
+				}
+
 				info.add(resp)
 			}
-		case <-time.After(timeout):
-			return nil, fmt.Errorf("timeout")
+		case <-timer.C:
+			// only the hash of the head node tells which version to use
+			if waiting[info.head] {
+				return nil, fmt.Errorf("timeout")
+			}
+
+			maps.Copy(silent, waiting)
+			if len(info.messages()) > 0 {
+				names := slices.Sorted(maps.Keys(waiting))
+				log.Warn("no answer about %v from %v, using the answers of the other nodes", file, strings.Join(names, ", "))
+			}
+			clear(waiting)
 		}
 	}
 
+	if len(info.messages()) == 0 && len(silent) > 0 {
+		return nil, errSilent
+	}
+
 	return info, nil
+}
+
+// checkInfo returns an error if resp cannot be the answer of a node to an info
+// request for file.
+func checkInfo(file string, resp *Message) error {
+	if resp.Filename != file {
+		return fmt.Errorf("the answer is about %q", resp.Filename)
+	}
+	if resp.Part < 0 || resp.Part > maxParts {
+		return fmt.Errorf("invalid number of parts: %v", resp.Part)
+	}
+	// a node sends only the permission bits: refuse setuid and the like
+	if resp.Perm != resp.Perm.Perm() {
+		return fmt.Errorf("invalid permissions: %v", resp.Perm)
+	}
+
+	return nil
 }
 
 // search the mesh for the file/glob/directory, returning a slice of string
@@ -213,8 +328,8 @@ func (iom *IOMeshage) Info(file string) []string {
 				}
 			}
 		case <-time.After(timeout):
-			log.Errorln(fmt.Errorf("timeout"))
-			return nil
+			log.Warn("no answer about %v from %v of %v nodes, using the other answers", file, len(recipients)-i, len(recipients))
+			return ret
 		}
 	}
 
@@ -226,6 +341,14 @@ func (iom *IOMeshage) Info(file string) []string {
 // directory, the entire directory will be recursively transferred. If the file
 // already exists on this node, Get will return immediately with no error.
 func (iom *IOMeshage) Get(file string) error {
+	return iom.get(file, false, make(map[string]bool))
+}
+
+// get is Get. listed is true for a name from the list that a node sent for a
+// glob or a directory. It names one file, so get does not follow a second list:
+// a file named "a*" would ask for itself with no end. silent has the nodes that
+// did not answer, so that a directory does not wait for them for each file.
+func (iom *IOMeshage) get(file string, listed bool, silent map[string]bool) error {
 	// Short-circuit this entire process if there's only one node in the mesh,
 	// since the only node in the mesh will always have all the files.
 	if len(iom.node.Mesh()) == 1 {
@@ -237,6 +360,10 @@ func (iom *IOMeshage) Get(file string) error {
 	// If this is a file, and it currently exists locally on disk, and we're not
 	// in -headnode mode, then don't attempt to get the file from the mesh.
 	fi, err := os.Stat(filepath.Join(iom.base, file))
+	if err != nil || fi.IsDir() {
+		// a transfer writes to the clean path, so look there too
+		fi, err = os.Stat(iom.cleanPath(file))
+	}
 	if err == nil && !fi.IsDir() {
 		if iom.head == "" {
 			return nil
@@ -254,7 +381,7 @@ func (iom *IOMeshage) Get(file string) error {
 		return ErrInFlight
 	}
 
-	info, err := iom.info(file)
+	info, err := iom.info(file, silent)
 	if err != nil {
 		return err
 	}
@@ -263,6 +390,8 @@ func (iom *IOMeshage) Get(file string) error {
 	}
 
 	inflight := make(map[string]bool)
+	var missing error  // of a listed file that no node can send
+	var again []string // listed files that only a silent node can have
 
 	for _, v := range info.messages() {
 		// is this a single file or a directory/blob?
@@ -307,12 +436,24 @@ func (iom *IOMeshage) Get(file string) error {
 
 			go iom.getParts(use)
 			inflight[use.Filename] = true
+		} else if listed {
+			// this list matters only if no node sent the file
+			if len(info.msgMap[file]) > 0 {
+				continue
+			}
+
+			below := file + string(filepath.Separator)
+			if slices.ContainsFunc(v.Glob, func(x string) bool { return strings.HasPrefix(x, below) }) {
+				return fmt.Errorf("get %v: %w", file, errLinkedDir)
+			}
+
+			return fmt.Errorf("get %v: %w", file, errPatternName)
 		} else {
 			// call Get on each of the constituent files, queued in a random order
 
 			// fisher-yates shuffle
 			for i := int64(len(v.Glob)) - 1; i > 0; i-- {
-				j := iom.rand.Int63n(i + 1)
+				j := rand.Int63n(i + 1)
 				t := v.Glob[j]
 				v.Glob[j] = v.Glob[i]
 				v.Glob[i] = t
@@ -323,16 +464,31 @@ func (iom *IOMeshage) Get(file string) error {
 					continue
 				}
 
-				if err := iom.Get(x); err != nil {
-					if !errors.Is(err, ErrInFlight) {
-						return err
-					}
+				err := iom.get(x, true, silent)
+				if errors.Is(err, errSilent) {
+					again = append(again, x)
+				} else if errors.Is(err, errPatternName) || errors.Is(err, errLinkedDir) || errors.Is(err, ErrNotFound) {
+					// the other files can still arrive
+					missing = err
+				} else if err != nil && !errors.Is(err, ErrInFlight) {
+					return err
 				}
 			}
 		}
 	}
 
-	return nil
+	// a silent node can answer now, so wait for each of them one more time
+	silent = make(map[string]bool)
+	for _, x := range again {
+		err := iom.get(x, true, silent)
+		if errors.Is(err, errSilent) || errors.Is(err, errPatternName) || errors.Is(err, errLinkedDir) || errors.Is(err, ErrNotFound) {
+			missing = err
+		} else if err != nil && !errors.Is(err, ErrInFlight) {
+			return err
+		}
+	}
+
+	return missing
 }
 
 // Stream requests each part of the file in order, returning a channel to read
@@ -343,16 +499,17 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 
 	// If this is a file, and it currently exists locally on disk, and we're not
 	// in -headnode mode, then stream it.
-	fi, err := os.Stat(filepath.Join(iom.base, file))
+	path := iom.cleanPath(file)
+	fi, err := os.Stat(path)
 	if err == nil && !fi.IsDir() {
 		if iom.head == "" {
-			return stream(filepath.Join(iom.base, file))
+			return stream(path)
 		}
 
 		exists = true
 	}
 
-	info, err := iom.info(file)
+	info, err := iom.info(file, make(map[string]bool))
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +523,7 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 	}
 
 	if use == nil {
-		return stream(filepath.Join(iom.base, file))
+		return stream(path)
 	}
 
 	out := make(chan []byte)
@@ -386,6 +543,9 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 
 		for i := int64(0); i < use.Part; i++ {
 			data, err := iom.xfer(use, i)
+			if err == nil {
+				err = checkPart(i, data, use.Part)
+			}
 			if err != nil {
 				log.Error("stream failed: %v", err)
 				return
@@ -407,7 +567,7 @@ func (iom *IOMeshage) getParts(msg *Message) {
 
 	// corner case - empty file
 	if msg.Part == 0 {
-		fname := filepath.Join(iom.base, msg.Filename)
+		fname := iom.cleanPath(msg.Filename)
 		log.Debug("file %v has 0 parts, creating empty file", fname)
 
 		err = touch(fname, msg.Perm)
@@ -428,7 +588,7 @@ func (iom *IOMeshage) getParts(msg *Message) {
 
 	// fisher-yates shuffle
 	for i = msg.Part - 1; i > 0; i-- {
-		j := iom.rand.Int63n(i + 1)
+		j := rand.Int63n(i + 1)
 		t := parts[j]
 		parts[j] = parts[i]
 		parts[i] = t
@@ -456,10 +616,10 @@ Outer:
 				log.Error("get filepart %v:%v failed: %v", msg.Filename, p, err)
 				lastErr = err
 
-				if attempt > 0 {
+				if attempt > 0 && attempt < MAX_ATTEMPTS-1 {
 					// we're most likely issuing multiple attempts because of
 					// heavy traffic, wait a bit for things to calm down
-					time.Sleep(timeout)
+					retrySleep()
 				}
 				continue
 			}
@@ -517,7 +677,7 @@ func (iom *IOMeshage) assembleParts(msg *Message, t *Transfer) error {
 	tfile.Close()
 
 	// create subdirectories
-	fullPath := filepath.Join(iom.base, msg.Filename)
+	fullPath := iom.cleanPath(msg.Filename)
 
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
 		return err
@@ -525,7 +685,7 @@ func (iom *IOMeshage) assembleParts(msg *Message, t *Transfer) error {
 
 	// Give the file system watcher time to start watching the directory (if it's
 	// not already) before moving the file into it.
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(watchDelay)
 
 	// Set the permissions first. If Chmod fails, no file reaches fullPath.
 	log.Debug("changing permissions: %v %v", name, msg.Perm)
@@ -581,7 +741,7 @@ func (iom *IOMeshage) destroyTempTransfer(filename string, err error) {
 	delete(iom.transfers, filename)
 	if err != nil {
 		for w := range iom.waiters {
-			if failedMatches(filename, w.path) {
+			if w.Matches(filename) {
 				w.errs[filename] = err
 			}
 		}
@@ -589,12 +749,29 @@ func (iom *IOMeshage) destroyTempTransfer(filename string, err error) {
 	iom.transferLock.Unlock()
 }
 
-// failedMatches reports whether the failed transfer name is file, or is below
-// file when file is a directory. The directory "." holds every file.
-func failedMatches(name, file string) bool {
+// transferMatches reports whether the transfer name is one that Get starts for
+// file: file itself, a match of the glob file, or a file below a directory that
+// is one of these. The directory "." holds every file. If literal is true, file
+// is not a glob.
+func transferMatches(name, file string, literal bool) bool {
 	name, file = filepath.Clean(name), filepath.Clean(file)
+	if file == "." {
+		return true
+	}
 
-	return file == "." || name == file || strings.HasPrefix(name, file+string(filepath.Separator))
+	for p := name; p != filepath.Dir(p); p = filepath.Dir(p) {
+		if p == file {
+			return true
+		}
+		if literal {
+			continue
+		}
+		if ok, err := filepath.Match(file, p); err == nil && ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Waiter collects the errors of the transfers that fail while it waits for a
@@ -603,8 +780,11 @@ func failedMatches(name, file string) bool {
 type Waiter struct {
 	iom  *IOMeshage
 	path string
-	errs map[string]error // guarded by iom.transferLock
-	once sync.Once
+	// literal is true if path is a local file, for which Get starts no transfer.
+	// Its name can also be a glob that matches other files.
+	literal bool
+	errs    map[string]error // guarded by iom.transferLock
+	once    sync.Once
 }
 
 // AddWaiter registers a waiter of file, a file or a directory. Until Release,
@@ -612,6 +792,10 @@ type Waiter struct {
 // files below it. Call it before Get, so that no failure comes too early.
 func (iom *IOMeshage) AddWaiter(file string) *Waiter {
 	w := &Waiter{iom: iom, path: file, errs: make(map[string]error)}
+	if iom.head == "" {
+		fi, err := os.Stat(iom.cleanPath(file))
+		w.literal = err == nil && !fi.IsDir()
+	}
 
 	iom.transferLock.Lock()
 	defer iom.transferLock.Unlock()
@@ -629,6 +813,11 @@ func (w *Waiter) Release() {
 
 		delete(w.iom.waiters, w)
 	})
+}
+
+// Matches reports whether the waiter waits for the transfer of the file name.
+func (w *Waiter) Matches(name string) bool {
+	return transferMatches(name, w.path, w.literal)
 }
 
 // Err returns the errors of the failed transfers that the waiter collected,
@@ -652,50 +841,6 @@ func (w *Waiter) Err() error {
 	return errors.Join(errs...)
 }
 
-func (iom *IOMeshage) whoHas(filename string, p int64) (string, error) {
-	TID, c := iom.newTID()
-	defer iom.unregisterTID(TID)
-
-	m := &Message{
-		From:     iom.node.Name(),
-		Type:     TYPE_WHOHAS,
-		Filename: filename,
-		TID:      TID,
-		Part:     p,
-	}
-
-	recipients, err := iom.node.Broadcast(m)
-	if err != nil {
-		return "", err
-	}
-	log.Debug("sent info request to %v nodes", len(recipients))
-
-	var timeoutCount int
-
-	// wait for a response, or too many timeouts
-	for i := 0; i < len(recipients); i++ {
-		select {
-		case resp := <-c:
-			if log.WillLog(log.DEBUG) {
-				log.Debugln("got response: ", resp)
-			}
-			if resp.ACK {
-				log.Debug("%v has %v", resp.From, filename)
-
-				return resp.From, nil
-			}
-		case <-time.After(timeout):
-			timeoutCount++
-
-			if timeoutCount == MAX_ATTEMPTS {
-				return "", errors.New("too many timeouts")
-			}
-		}
-	}
-
-	return "", fmt.Errorf("who has %v: %w", filename, ErrNotFound)
-}
-
 func (iom *IOMeshage) getPart(msg *Message, p int64) error {
 	// did I already get this part via another node's request?
 	iom.transferLock.Lock()
@@ -706,20 +851,12 @@ func (iom *IOMeshage) getPart(msg *Message, p int64) error {
 	iom.transfers[msg.Filename].Inflight = p
 	iom.transferLock.Unlock()
 
-	/*
-		who, err := iom.whoHas(filename, p)
-		if err != nil {
-			return err
-		}
-
-		if log.WillLog(log.DEBUG) {
-			log.Debug("found part %v on node %v", p, who)
-		}
-	*/
-
 	// transfer the part from a specific node
 	data, err := iom.xfer(msg, p)
 	if err != nil {
+		return err
+	}
+	if err := checkPart(p, data, msg.Part); err != nil {
 		return err
 	}
 
@@ -738,6 +875,23 @@ func (iom *IOMeshage) getPart(msg *Message, p int64) error {
 	}
 
 	t.Parts[p] = true
+
+	return nil
+}
+
+// checkPart returns an error if data cannot be part p of a file with numParts
+// parts. Every part but the last is exactly PART_SIZE bytes long.
+func checkPart(p int64, data []byte, numParts int64) error {
+	n := len(data)
+
+	switch {
+	case p < 0 || p >= numParts:
+		return fmt.Errorf("part %v out of range [0, %v)", p, numParts)
+	case n == 0 || n > PART_SIZE:
+		return fmt.Errorf("part %v has invalid length %v", p, n)
+	case p < numParts-1 && n != PART_SIZE:
+		return fmt.Errorf("part %v is %v bytes, expected %v", p, n, PART_SIZE)
+	}
 
 	return nil
 }
@@ -790,6 +944,10 @@ func (iom *IOMeshage) MITM(m *Message) {
 	defer iom.transferLock.Unlock()
 	if f, ok := iom.transfers[m.Filename]; ok {
 		if f.Inflight == m.Part {
+			return
+		}
+		if err := checkPart(m.Part, m.Data, int64(f.NumParts)); err != nil {
+			log.Error("snooped filepart %v:%v: %v", f.Filename, m.Part, err)
 			return
 		}
 		if !f.Parts[m.Part] {

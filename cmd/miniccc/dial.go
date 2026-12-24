@@ -11,9 +11,15 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// Retry to connect for 120 minutes, fail after that
-const Retries = 480
-const RetryInterval = 15 * time.Second
+// Retry to connect for 120 minutes, fail after that. Both are variables so
+// that tests can shorten them.
+var (
+	Retries       = 480
+	RetryInterval = 15 * time.Second
+)
+
+// netDial is a variable so that tests can replace it.
+var netDial = net.Dial
 
 var errTimeout = fmt.Errorf("timeout waiting for function")
 
@@ -37,7 +43,7 @@ func dial() error {
 				log.Fatal("invalid ron dial network family: %v", *f_family)
 			}
 
-			client.conn, err = net.Dial(*f_family, addr)
+			client.conn, err = netDial(*f_family, addr)
 		} else {
 			client.conn, err = dialSerialPort(*f_serial)
 		}
@@ -46,7 +52,7 @@ func dial() error {
 		// from the client below. Attempt another connection if there's any errors.
 		if err != nil {
 			log.Error("%v, retries = %v", err, i)
-			time.Sleep(15 * time.Second)
+			time.Sleep(RetryInterval)
 			continue
 		}
 
@@ -70,7 +76,7 @@ func dial() error {
 			client.conn.Close()
 		}
 
-		time.Sleep(15 * time.Second)
+		time.Sleep(RetryInterval)
 	}
 
 	return err

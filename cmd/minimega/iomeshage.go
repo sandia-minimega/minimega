@@ -7,13 +7,14 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
-	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -25,6 +26,9 @@ const (
 
 var (
 	iom *iomeshage.IOMeshage
+
+	// iomStatus lists the transfers in flight for iomWait. Tests replace it.
+	iomStatus = func() []*iomeshage.Transfer { return iom.Status() }
 )
 
 var ioCLIHandlers = []minicli.Handler{
@@ -45,7 +49,8 @@ Files can be deleted with the delete command:
 
 	file delete /foo
 
-If a directory is given, the directory will be recursively deleted.
+If a directory is given, the directory will be recursively deleted. An empty
+name is an error, and "/" deletes all files.
 
 Files are transferred using the get command. When a get command is issued, the
 node will begin searching for a file matching the path and name within the mesh.
@@ -84,7 +89,7 @@ form the original file. This command blocks until the stream is complete.`,
 	},
 }
 
-func iomeshageStart(node *meshage.Node) error {
+func iomeshageStart(node meshNode) error {
 	var err error
 	iom, err = iomeshage.New(*f_iomBase, node, *f_headnode, *f_hashfiles)
 	return err
@@ -180,6 +185,11 @@ func cliFile(c *minicli.Command, respChan chan<- minicli.Responses) {
 // If updatee is provided, it will periodically be sent status update messages
 // about file transfer status.
 func iomHelper(file, updatee string) (string, error) {
+	return iomFetch(file, updatee, map[string]bool{})
+}
+
+// iomFetch is iomHelper. seen has the files of the chain of backing images.
+func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 	// remove any weirdness from the filename like '..'
 	file = filepath.Clean(file)
 
@@ -193,6 +203,11 @@ func iomHelper(file, updatee string) (string, error) {
 
 		file = rel
 	}
+
+	if seen[file] {
+		return "", fmt.Errorf("the backing images are a loop: %v", file)
+	}
+	seen[file] = true
 
 	// collect the failures of this transfer for iomWait
 	w := iom.AddWaiter(file)
@@ -216,6 +231,14 @@ func iomHelper(file, updatee string) (string, error) {
 		// try to fetch backing image too
 		file := filepath.Clean(info.BackingFile)
 
+		if outsideFiles(file) {
+			if _, err := os.Stat(file); err == nil {
+				// QEMU opens this path, and the mesh serves only the files folder
+				log.Info("not fetching backing image %v, it is outside of %v", file, *f_iomBase)
+				return dst, nil
+			}
+		}
+
 		if !strings.HasPrefix(file, *f_iomBase) {
 			file = filepath.Join(filepath.Dir(dst), file)
 		}
@@ -227,12 +250,22 @@ func iomHelper(file, updatee string) (string, error) {
 
 		log.Info("fetching backing image: %v", file)
 
-		if _, err := iomHelper(file, updatee); err != nil {
+		if _, err := iomFetch(file, updatee, seen); err != nil {
 			return "", fmt.Errorf("failed to fetch backing image %v: %v", file, err)
 		}
 	}
 
 	return dst, nil
+}
+
+// outsideFiles returns true for an absolute path that is not below f_iomBase.
+func outsideFiles(path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+
+	rel, err := filepath.Rel(*f_iomBase, path)
+	return err != nil || !filepath.IsLocal(rel)
 }
 
 // iomWait polls until the file transfer is completed, optionally periodically
@@ -249,8 +282,8 @@ func iomWait(file, updatee string, w *iomeshage.Waiter) error {
 
 outer:
 	for {
-		for _, f := range iom.Status() {
-			if strings.Contains(f.Filename, file) {
+		for _, f := range iomStatus() {
+			if strings.Contains(f.Filename, file) || w.Matches(f.Filename) {
 				log.Debug("iomHelper waiting on %v: %v/%v", f.Filename, len(f.Parts), f.NumParts)
 
 				if updatee != "" && time.Since(lastStatus) >= period {
@@ -321,15 +354,9 @@ func iomCompleter(last string) []string {
 		}
 
 		paths := strings.Split(dir, string(filepath.Separator))
-		found := false
-		for _, d := range finalMatches {
-			if d == paths[0]+string(filepath.Separator) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			finalMatches = append(finalMatches, IOM_HELPER_MATCH+filepath.Join(drel, paths[0])+string(filepath.Separator))
+		match := IOM_HELPER_MATCH + filepath.Join(drel, paths[0]) + string(filepath.Separator)
+		if !slices.Contains(finalMatches, match) {
+			finalMatches = append(finalMatches, match)
 		}
 	}
 
@@ -338,7 +365,6 @@ func iomCompleter(last string) []string {
 
 // a simple longest common prefix function
 func lcp(s []string) string {
-	var lcp string
 	var p int
 
 	if len(s) == 0 {
@@ -349,17 +375,16 @@ func lcp(s []string) string {
 		var c byte
 		for _, v := range s {
 			if len(v) <= p {
-				return lcp
+				return s[0][:p]
 			}
 			if c == 0 {
 				c = v[p]
 				continue
 			}
 			if c != v[p] {
-				return lcp
+				return s[0][:p]
 			}
 		}
-		lcp += string(s[0][p])
 		p++
 	}
 }

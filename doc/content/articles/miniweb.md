@@ -127,6 +127,22 @@ Access to a resource is recursive -- if there are rules for jon with `/` and
 fritz with `/vm/fritz`, then both jon and fritz can access `/vm/fritz`. To
 limit access to a namespace, `foo`, the path should be `/foo/`.
 
+Without the `-namespace` flag, a rule for a namespace covers both forms of its
+URLs, for example `/foo/vms` and `/vms?namespace=foo`. If a rule covers the path
+with the namespace, `miniweb` ignores the rules that cover only the path without
+the namespace, such as `/vm/fritz`, for that URL. With the `-namespace` flag, the
+rules have no namespace. Use a path such as `/vms`.
+
+The console, the files, and the list of the namespaces are the same in each
+namespace. If a rule covers `/files`, for example the rule for `/`, only a user who
+can open both `/files` and `/foo/` can open `/foo/files`. The same is true for
+`/console`, `/command`, `/commands`, and `/namespaces`. To give a user of `/foo/`
+access to the files, add a rule with the path `/files/` for this user.
+
+Always add a rule for `/`. Without the `-namespace` flag, a URL with no namespace,
+such as `/vms`, uses the active namespace of minimega, and a rule for `/foo/` does
+not cover it.
+
 The password file format is intentionally simple so that external scripts can
 generate it when there are dozens or hundreds of individual path rules.
 

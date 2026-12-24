@@ -71,6 +71,16 @@ minimega manages running `kvm` type VMs, including providing an interface to
 the VM's QMP socket. When a VM quits or crashes, minimega will reflect this in
 the `state` column of `vm info`.
 
+minimega waits at most 1 minute for the answer of QEMU to most commands. It
+waits at most 10 minutes for a start, a stop, a save, and most `vm qmp`
+commands. After that, the command gives the error `QEMU did not answer`. A
+start or a stop with this error does not change the state of the VM. QEMU can
+still run the command later. Until it answers, new commands that need QEMU give
+the error `QEMU is busy`. When QEMU answers again, run a start or a stop again to
+correct the state. `vm kill` ends a VM that does not answer. A launch, also in a
+`vm start` of a VM in `QUIT` or `ERROR`, has no limit, and `vm kill` waits for
+it.
+
 <a id="TOC_4.1.1."></a>
 
 #### KVM-specific configuration parameters
@@ -140,7 +150,8 @@ vm start freertos-mps2
 The firmware's first UART is then available at `serial0` in the VM instance
 directory. Bare-metal firmware normally has no framebuffer, so VNC is not
 created and the `vnc_port` field is zero. QEMU stdout and stderr diagnostics are
-captured in `qemu.log` in the same instance directory. Firmware console and Arm
+captured in `qemu.log` in the same instance directory. When minimega cannot
+connect to QEMU, the error gives the path of this file. Firmware console and Arm
 semihosting output remain available through the configured serial socket.
 Firmware that uses Arm semihosting can enable it with:
 
@@ -235,17 +246,28 @@ When the container shim is launched in a new set of namespaces, the following oc
 - The hostname is set
 - The rootfs is setup, including default mountpoints (dev, pts, sysfs, proc)
 - /dev is populated and pseudoterminals are created
-- Various symlinks and file masks are applied to prevent the container from having root access to the host
+- Various symlinks and file masks are applied to limit the access of the container to the host
 - The UUID is applied via a special bind mount in sysfs
 - cgroups are setup within the new mount namespace, applying memory and other provided restrictions
 - The container chroots into the rootfs (or overlayfs mount if snapshot mode is enabled)
-- root capabilities are applied to prevent the container from having root access to the host
+- root capabilities are applied to limit the access of the container to the host
 - The shim synchronizes with the parent (see above), and the parent minimega puts the container in the FREEZER state
 - When the container is "thawed", the provided init process is started with exec()
+
+**NOTE**: A container is not a security boundary. It shares the kernel with the
+host and has no user namespace, and its root user keeps capabilities such as
+`CAP_NET_ADMIN`, `CAP_MKNOD`, and `CAP_DAC_READ_SEARCH`. Do not run code that
+you do not trust in a container.
 
 <a id="TOC_4.2.3."></a>
 
 #### Notes
+
+minimega opens the console port of a container on all addresses of its host,
+with no login, because miniweb and phēnix connect to it from other hosts. Any
+host that can reach the port can use the console. If your network has hosts that
+you do not trust, use a firewall that lets only trusted hosts connect. The
+`console_port` column of `vm info` shows the port.
 
 minimega supports cgroup v1 and cgroup v2, and uses the one that is mounted at
 the path of the `-cgroup` flag (`/sys/fs/cgroup` by default).
@@ -269,7 +291,8 @@ delegated that cgroup to minimega, and in the `-cgroup` path otherwise.
   cgroup next to it, for example
   `/sys/fs/cgroup/system.slice/minimega.service/minimega/<vm id>`. The
   containers are part of the service, and systemd stops them with it, also
-  after minimega crashed (`KillMode=control-group`), as on cgroup v1.
+  after minimega crashed (`KillMode=control-group`), as on cgroup v1. After a
+  crash, this can take 60 seconds (`TimeoutStopSec`).
   minimega looks for the attribute on its own cgroup. When its own cgroup is
   `init`, minimega also looks on the parent, if the parent enables the `cpu`
   and `memory` controllers for its children. Thus a minimega that starts again

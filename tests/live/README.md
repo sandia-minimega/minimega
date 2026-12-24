@@ -41,7 +41,8 @@ flowchart LR
    initramfs lives in RAM (it may use about half of it), so the guests get
    352–448 MB each: 23 VMs take ~8.9 GB of a standard runner's 16 GB.
    CI caches the guest. The cache key changes each week and when
-   `image/`, `run.sh`, or the `vmbetter` source changes. With a cached guest,
+   `image/`, `run.sh`, or the non-test source of `vmbetter`, `vmconfig`, or
+   `nbd` changes. With a cached guest,
    `run.sh` replaces `miniccc`, `minirouter`, and `protonuke` in the initrd
    with the ones in the image under test (`LIVE_GUEST_AGENTS=1`).
 3. **Deployment** — the container starts with the flags from
@@ -147,7 +148,7 @@ phases (screenshots, QMP, serial, ...) still run.
 | Boot | all 23 VMs `RUNNING`, 22 miniccc clients, `cc_active` true for exactly the VMs in `cc clients`, every expected address learned from tap snooping |
 | Command and control | `cc exec` (one, all, tag and column filters), `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel`, named pipe ordering (`pipe` and `miniccc -pipe` into a VM reader) |
 | Guest view of config | SMBIOS serial from `qemu-append`, VM UUID, disk sizes per interface, snapshot isolation, Q35 vs i440FX, xHCI, SMP, NIC driver and MAC, dual-homed addressing, router addresses on the right NIC despite GRE fallback devices |
-| Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), QoS delay and loss, `capture pcap` |
+| Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), QoS delay and loss, `capture pcap`, addresses and OSPF routes of a router that rebooted |
 | VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp`, `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
 | Tools | `passwordify` on the guest initrd: a VM booted from it accepts the new root password and has the installed keys |
 | VNC | the RFB handshake and a frame through miniweb and the VNC shim, `vnc record fb` decoded, keys typed on the `host-d3` console with QEMU extended key events, `vnc record kb` + `vnc play`, paste as keys, `vnc type`, `vnc inject` (key and `LoadFile`, with and without a playback), `vm kill` while recording and playing (entries stop, files close) |
@@ -258,6 +259,34 @@ sudo LIVE_PULL=0 LIVE_GUEST_DIR=/path/to/x86-guest \
 
 The image must contain `qemu-system-x86_64`. The suite passes this way, only
 slower.
+
+## Coverage
+
+The Live Tests workflow builds the image itself for a pull request and for a
+manual run with no `image` input. In those runs, the job of the `core` group
+also measures coverage:
+
+1. It builds `minimega` and `miniweb` with coverage counters
+   (`--build-arg COVERAGE=1`) and sets `LIVE_COVERDIR`.
+2. `run.sh` mounts that directory in the container as `GOCOVERDIR`. It stops
+   the container with `docker stop`, so that both processes exit and write
+   their counters.
+3. The job runs the unit tests of the daemons (`cmd/minimega`, `cmd/miniccc`,
+   `cmd/miniweb`, `cmd/minirouter`, and `cmd/rond`) as root.
+4. It merges both profiles. If a daemon is under its floor in
+   `.github/coverage-floors-tier2.yml`, the job fails.
+
+The profiles are in the `live-coverage` artifact. The jobs of the other groups
+use a build without counters. A run on `master`, or a run with an `image`
+input, tests an image without counters and skips this check.
+
+To collect the counters locally:
+
+```bash
+docker build --build-arg COVERAGE=1 -t minimega:cover -f docker/Dockerfile .
+sudo LIVE_PULL=0 LIVE_COVERDIR=/tmp/live-cover tests/live/run.sh minimega:cover
+go tool covdata percent -i=/tmp/live-cover
+```
 
 ## Changing the tests
 

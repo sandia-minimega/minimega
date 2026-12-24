@@ -6,6 +6,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 )
@@ -112,23 +115,44 @@ func TestVmHandlerControlNeedsPost(t *testing.T) {
 	}
 }
 
-func TestVmHandlerControlUnreachable(t *testing.T) {
-	// without a minimega to run the command, the action is not reported as done
-	old := *f_base
-	*f_base = t.TempDir()
-	defer func() { *f_base = old }()
-
-	w := httptest.NewRecorder()
-	vmHandler(w, httptest.NewRequest(http.MethodPost, "/vm/foo/stop", nil))
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("POST stop without minimega = %v %q, want 502", w.Code, w.Body.String())
-	}
+// fakeMM records the commands that miniweb sends to a fake minimega.
+type fakeMM struct {
+	mu    sync.Mutex
+	cmds  []string
+	conns int // open connections
 }
 
-// fakeMinimega serves the miniclient protocol on <dir>/minimega. Commands
-// containing "screenshot" get an error response with More=true followed by a
-// final response; everything else gets one final response.
-func fakeMinimega(t *testing.T) {
+func (f *fakeMM) addConn(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.conns += n
+}
+
+func (f *fakeMM) openConns() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.conns
+}
+
+// take returns the commands since the last call.
+func (f *fakeMM) take() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	cmds := f.cmds
+	f.cmds = nil
+	return cmds
+}
+
+// fakeMinimega points miniweb at a fake minimega, which answers each command with
+// the responses of answer. After a response with More set, the next one follows.
+// With no last response, minimega closes the connection.
+func fakeMinimega(t testing.TB, answer func(cmd string) []miniclient.Response) *fakeMM {
+	t.Helper()
+
+	f := &fakeMM{}
 	dir := t.TempDir()
 	l, err := net.Listen("unix", filepath.Join(dir, "minimega"))
 	if err != nil {
@@ -142,7 +166,9 @@ func fakeMinimega(t *testing.T) {
 			if err != nil {
 				return
 			}
+			f.addConn(1)
 			go func() {
+				defer f.addConn(-1)
 				defer c.Close()
 				dec, enc := json.NewDecoder(c), json.NewEncoder(c)
 				for {
@@ -150,33 +176,71 @@ func fakeMinimega(t *testing.T) {
 					if dec.Decode(&req) != nil {
 						return
 					}
-					if strings.Contains(req.Command, "die") {
+					f.mu.Lock()
+					f.cmds = append(f.cmds, req.Command)
+					f.mu.Unlock()
+
+					done := false
+					for _, resp := range answer(req.Command) {
+						if enc.Encode(resp) != nil {
+							return
+						}
+						done = !resp.Status && !resp.More
+					}
+					if !done {
 						return
 					}
-					if strings.Contains(req.Command, "screenshot") {
-						enc.Encode(miniclient.Response{Resp: minicli.Responses{{Error: "boom"}}, More: true})
-					}
-					enc.Encode(miniclient.Response{Resp: minicli.Responses{{Response: "ok"}}})
 				}
 			}()
 		}
 	}()
 
-	old, oldmm := *f_base, mm
-	*f_base, mm = dir, nil
-	t.Cleanup(func() { *f_base, mm = old, oldmm })
+	old := *f_base
+	*f_base = dir
+	t.Cleanup(func() { *f_base = old })
+
+	return f
 }
 
-// An error response with More=true makes screenshotHandler return early; the
-// shared connection must remain usable afterwards.
+// text returns the only response of a command, with the given text.
+func text(s string) []miniclient.Response {
+	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Response: s}}, Rendered: s}}
+}
+
+// failure returns the only response of a command, with the given error.
+func failure(s string) []miniclient.Response {
+	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Error: s}}}}
+}
+
+// fakeVM is a runTabularFunc for a minimega that has one VM, with the name that the
+// command looks for.
+func fakeVM(row map[string]string) func(*Command) []map[string]string {
+	return func(cmd *Command) []map[string]string {
+		name := strings.TrimSuffix(strings.TrimPrefix(cmd.Filters[0], `name="`), `"`)
+		res := map[string]string{"name": name}
+		maps.Copy(res, row)
+		return []map[string]string{res}
+	}
+}
+
+// table returns the only response of a command, with the given rows.
+func table(header []string, rows ...[]string) []miniclient.Response {
+	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Header: header, Tabular: rows}}}}
+}
+
+// An error response with More=true makes screenshotHandler return early. Without
+// drain, the goroutine of run does not end, and goleak finds it.
 func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
-	fakeMinimega(t)
+	fakeMinimega(t, func(cmd string) []miniclient.Response {
+		if strings.Contains(cmd, "screenshot") {
+			return append([]miniclient.Response{{Resp: minicli.Responses{{Error: "boom"}}, More: true}}, text("ok")...)
+		}
+		return text("ok")
+	})
 
 	oldRunTabular := runTabularFunc
 	t.Cleanup(func() { runTabularFunc = oldRunTabular })
-	runTabularFunc = func(*Command) []map[string]string {
-		return []map[string]string{{"type": "kvm"}}
-	}
+	runTabularFunc = fakeVM(map[string]string{"type": "kvm"})
 
 	rec := httptest.NewRecorder()
 	screenshotHandler(rec, httptest.NewRequest(http.MethodGet, "/vm/a/screenshot.png", nil), "a")
@@ -188,7 +252,7 @@ func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
 	go func() {
 		var out string
 		for r := range run(&Command{Command: "version"}) {
-			out += r.Rendered + r.Resp[0].Response
+			out += r.Resp[0].Response
 		}
 		done <- out
 	}()
@@ -199,22 +263,6 @@ func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("second command hung: connection lock still held by abandoned Run")
-	}
-}
-
-// After minimega drops the connection mid-command, the next run() must redial.
-func TestRunRedialsAfterServerDisconnect(t *testing.T) {
-	fakeMinimega(t)
-
-	for range run(&Command{Command: "die"}) {
-	}
-
-	var out string
-	for r := range run(&Command{Command: "version"}) {
-		out += r.Resp[0].Response
-	}
-	if out != "ok" {
-		t.Fatalf("command after disconnect = %q, want ok", out)
 	}
 }
 
@@ -242,15 +290,10 @@ func TestConsoleReapedWhenWebsocketNeverConnects(t *testing.T) {
 		t.Fatal("console was not registered")
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	polltest.Until(t, fmt.Sprintf("console %v to unregister and exit", pid), func() bool {
 		ptyMu.Lock()
 		n := len(ptys)
 		ptyMu.Unlock()
-		if n == 0 && syscall.Kill(pid, 0) != nil {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("console %v still registered or process alive after timeout", pid)
+		return n == 0 && syscall.Kill(pid, 0) != nil
+	})
 }

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,14 +19,29 @@ import (
 )
 
 var rootFS struct {
-	// embed
-	*protocol.Server
-
 	running bool
 
 	// active connection, set when running
 	remote, local net.Conn
+	// sent is closed when the server read the data so far, or nil
+	sent chan struct{}
 }
+
+// ufsRoot returns the folder that the server shares. It is a variable so that
+// tests can replace it.
+var ufsRoot = func() string {
+	if runtime.GOOS == "windows" {
+		// TODO: what if there is more that one volume?
+		return filepath.VolumeName(os.Getenv("SYSTEMROOT")) + "\\"
+	}
+	return "/"
+}
+
+// fullReads is a connection whose Read fills p. The server ends its session at a
+// short read of a header, and ron can cut a request at each byte.
+type fullReads struct{ net.Conn }
+
+func (c fullReads) Read(p []byte) (int, error) { return io.ReadFull(c.Conn, p) }
 
 // ufsMessage handles a message from the server and relays it to UFS
 func ufsMessage(m *ron.Message) {
@@ -36,39 +52,30 @@ func ufsMessage(m *ron.Message) {
 			return
 		}
 
-		if rootFS.Server == nil {
-			log.Info("init rootFS")
-			root := "/"
-			if runtime.GOOS == "windows" {
-				// TODO: what if there is more that one volume?
-				root = filepath.VolumeName(os.Getenv("SYSTEMROOT")) + "\\"
-			}
+		// Each session has its own server. A server keeps the open files of a
+		// session that the host did not end, and refuses to use their IDs again.
+		fs, err := ufs.NewServer(ufs.Root(ufsRoot()), ufs.Trace(log.Debug))
+		if err != nil {
+			log.Error("unable to create file server: %v", err)
+			return
+		}
 
-			fs, err := ufs.NewServer(ufs.Root(root), ufs.Trace(log.Debug))
-			if err != nil {
-				log.Error("unable to create file server: %v", err)
-				return
-			}
-
-			ps, err := protocol.NewServer(fs, protocol.Trace(log.Debug))
-			if err != nil {
-				log.Error("unable to create ninep server: %v", err)
-				return
-			}
-			rootFS.Server = ps
-
-			log.Info("init'd rootFS")
+		ps, err := protocol.NewServer(fs, protocol.Trace(log.Debug))
+		if err != nil {
+			log.Error("unable to create ninep server: %v", err)
+			return
 		}
 
 		rootFS.running = true
 
 		rootFS.remote, rootFS.local = net.Pipe()
+		rootFS.sent = nil
 
 		go ron.Trunk(rootFS.remote, client.UUID, ufsSendMessage)
 
 		log.Info("accepting tunneled connection")
 
-		if err := rootFS.Accept(rootFS.local); err != nil {
+		if err := ps.Accept(fullReads{rootFS.local}); err != nil {
 			log.Error("ufs error: %v", err)
 			rootFS.running = false
 		}
@@ -86,8 +93,17 @@ func ufsMessage(m *ron.Message) {
 			return
 		}
 
-		// relay the Tunnel data from ron
-		rootFS.remote.Write(m.Tunnel)
+		// Relay the data in order, but do not make mux wait: the server handles
+		// one request at a time, and some never end, such as the open of a FIFO.
+		remote, prev, sent := rootFS.remote, rootFS.sent, make(chan struct{})
+		rootFS.sent = sent
+		go func() {
+			defer close(sent)
+			if prev != nil {
+				<-prev
+			}
+			remote.Write(m.Tunnel)
+		}()
 	}
 }
 

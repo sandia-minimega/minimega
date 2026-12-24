@@ -5,12 +5,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -18,7 +22,11 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var filter *ron.Filter
+// filter is for the commands of each client of the command socket.
+var filter atomic.Pointer[ron.Filter]
+
+// checkpointInterval is how often checkpoint looks for new check-ins.
+var checkpointInterval = 10 * time.Second
 
 // wrapCLI wraps handlers that return a single response. This greatly reduces
 // boilerplate code with minicli handlers.
@@ -69,13 +77,13 @@ var cliHandlers = []minicli.Handler{
 			arg := c.StringArgs["filter"]
 
 			if c.BoolArgs["clear"] {
-				filter = nil
+				filter.Store(nil)
 			} else if arg == "" {
-				resp.Response = fmt.Sprintf("%#v", filter)
+				resp.Response = fmt.Sprintf("%#v", filter.Load())
 			} else if f, err := parseFilter(arg); err != nil {
 				return err
 			} else {
-				filter = f
+				filter.Store(f)
 			}
 
 			return nil
@@ -90,7 +98,7 @@ var cliHandlers = []minicli.Handler{
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			rond.NewCommand(&ron.Command{
 				Command:    c.ListArgs["command"],
-				Filter:     filter,
+				Filter:     filter.Load(),
 				Background: c.BoolArgs["bg"],
 			})
 
@@ -106,7 +114,7 @@ var cliHandlers = []minicli.Handler{
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			rond.NewCommand(&ron.Command{
 				Command:    c.ListArgs["command"],
-				Filter:     filter,
+				Filter:     filter.Load(),
 				Background: c.BoolArgs["bg-once"],
 				Once:       true,
 			})
@@ -149,10 +157,13 @@ var cliHandlers = []minicli.Handler{
 			if err != nil {
 				return err
 			}
+			if pid == 0 || pid < -1 {
+				return fmt.Errorf("invalid PID: `%v`", pid)
+			}
 
 			rond.NewCommand(&ron.Command{
 				PID:    pid,
-				Filter: filter,
+				Filter: filter.Load(),
 			})
 
 			return nil
@@ -164,9 +175,13 @@ var cliHandlers = []minicli.Handler{
 			"killall <name>",
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
+			if c.StringArgs["name"] == "" {
+				return errors.New("empty process name")
+			}
+
 			rond.NewCommand(&ron.Command{
 				KillAll: c.StringArgs["name"],
-				Filter:  filter,
+				Filter:  filter.Load(),
 			})
 
 			return nil
@@ -184,7 +199,7 @@ Send one or more files. Supports globs such as:
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			cmd := &ron.Command{
-				Filter: filter,
+				Filter: filter.Load(),
 			}
 
 			arg := c.StringArgs["file"]
@@ -193,7 +208,7 @@ Send one or more files. Supports globs such as:
 			}
 			arg = filepath.Clean(arg)
 
-			if !strings.HasPrefix(arg, *f_path) {
+			if rel, err := filepath.Rel(*f_path, arg); err != nil || !filepath.IsLocal(rel) {
 				return fmt.Errorf("can only send files from %v", *f_path)
 			}
 
@@ -222,7 +237,7 @@ Send one or more files. Supports globs such as:
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			cmd := &ron.Command{
-				Filter: filter,
+				Filter: filter.Load(),
 			}
 			cmd.FilesRecv = append(cmd.FilesRecv, c.StringArgs["file"])
 
@@ -285,25 +300,44 @@ Send one or more files. Supports globs such as:
 			"checkpoint",
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
-			clients := rond.Clients()
+			clients := slices.Sorted(maps.Keys(rond.GetClients()))
 
 			// echo -n is pretty close to a no-op...
-			id := rond.NewCommand(&ron.Command{
+			cmd := &ron.Command{
 				Command: []string{"echo", "-n"},
-			})
+			}
+			id := rond.NewCommand(cmd)
 
 			for {
 				log.Info("waiting for clients to check in for command %v", id)
 
+				// clear commands starts again at the first ID
 				c := rond.GetCommand(id)
-				if c != nil && len(c.CheckedIn) == clients {
-					break
+				if c == nil || c.Serial != cmd.Serial {
+					return fmt.Errorf("command %v is gone, it was cleared", id)
 				}
 
-				time.Sleep(10 * time.Second)
-			}
+				waiting := false
+				var gone []string
+				for _, uuid := range clients {
+					if slices.Contains(c.CheckedIn, uuid) {
+						continue
+					}
+					if rond.HasClient(uuid) {
+						waiting = true
+					} else {
+						gone = append(gone, uuid)
+					}
+				}
+				if !waiting && len(gone) > 0 {
+					return fmt.Errorf("clients left and did not check in: %v", strings.Join(gone, ", "))
+				}
+				if !waiting {
+					return nil
+				}
 
-			return nil
+				time.Sleep(checkpointInterval)
+			}
 		}),
 	},
 	{

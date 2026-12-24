@@ -35,10 +35,9 @@ func init() {
 	writerCount = make(map[string]int)
 }
 
+// pipeMessage takes no plumberLock: the lock can be held during a send, and mux
+// must go on. The plumber has its own lock.
 func pipeMessage(m *ron.Message) {
-	plumberLock.Lock()
-	defer plumberLock.Unlock()
-
 	// incoming messages can be data writes or read closers
 	switch m.PipeMode {
 	case ron.PIPE_DATA:
@@ -131,8 +130,7 @@ func NewPlumberWriter(pipe string) (chan<- string, error) {
 // done belongs to the connection. It stops the replay when that connection is
 // lost.
 func replayPipes(done <-chan struct{}) {
-	// Copy the names. A send can block, and it must not hold the lock that
-	// incoming pipe data needs.
+	// Copy the names. A send can block, so do not hold plumberLock during it.
 	type pipe struct {
 		name string
 		mode int
@@ -217,8 +215,7 @@ func pipeHandler(pipe string) {
 
 	conn, err := net.Dial("unix", host)
 	if err != nil {
-		log.Errorln(err)
-		return
+		log.Fatalln(err)
 	}
 
 	enc := gob.NewEncoder(conn)

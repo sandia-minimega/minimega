@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/gob"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -954,22 +959,23 @@ func TestCapWriter(t *testing.T) {
 	}
 }
 
-// safeBuffer is a log destination that many goroutines can write to.
+// safeBuffer is a log or output destination that many goroutines can write to.
+// It does not embed the buffer, because io.Copy calls ReadFrom with no lock.
 type safeBuffer struct {
-	sync.Mutex
-	bytes.Buffer
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
 func (b *safeBuffer) Write(p []byte) (int, error) {
-	b.Lock()
-	defer b.Unlock()
-	return b.Buffer.Write(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
 }
 
 func (b *safeBuffer) String() string {
-	b.Lock()
-	defer b.Unlock()
-	return b.Buffer.String()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // killProcess logs when the kill fails, and only then.
@@ -1256,32 +1262,6 @@ func TestDispatchNeverBlocks(t *testing.T) {
 	// a handler that was not waiting yet must still wake up
 	if len(s.ready) != 1 {
 		t.Fatal("queue left no wakeup for the command handler")
-	}
-}
-
-// The commands that did not start on a lost connection run on the next one,
-// in order, with and without Once.
-func TestTakeCommandsKeepsOrder(t *testing.T) {
-	old, s := newSession(nil), newSession(nil)
-	old.queue(
-		queued{cmd: &ron.Command{ID: 1, Once: true}},
-		queued{cmd: &ron.Command{ID: 2}},
-		queued{cmd: &ron.Command{ID: 3}},
-		queued{cmd: &ron.Command{ID: 4, Once: true}},
-	)
-	old.close()
-
-	s.takeCommands(old)
-	s.takeCommands(nil)
-
-	if got := pendingIDs(s); !reflect.DeepEqual(got, []int{1, 2, 3, 4}) {
-		t.Fatalf("queue is %v, want [1 2 3 4]", got)
-	}
-	if len(pendingIDs(old)) != 0 {
-		t.Fatal("commands left in the old queue")
-	}
-	if len(s.resent) != 2 || s.resent[2] == nil || s.resent[3] == nil {
-		t.Fatalf("resent = %v, want the commands without Once", s.resent)
 	}
 }
 
@@ -1604,5 +1584,184 @@ func waitForPidFile(t *testing.T, path string) {
 	waitFor(t, "the pid file", func() bool {
 		b, err := os.ReadFile(path)
 		return err == nil && strings.HasSuffix(string(b), "\n")
+	})
+}
+
+// Bug: a command that could not open its named pipe had no error text.
+func TestRunCommandReportsPipeError(t *testing.T) {
+	newProcessTable(t)
+	setEncoder(nil)
+
+	for name, c := range map[string]*ron.Command{
+		"stdin":             {Stdin: "p"},
+		"stdout":            {Stdout: "p"},
+		"stderr":            {Stderr: "p"},
+		"background stderr": {Stderr: "p", Background: true},
+	} {
+		marker := filepath.Join(t.TempDir(), "ran")
+		c.Command = []string{"touch", marker}
+		if _, stderr, code := runCommand(c); stderr != errNotConnected.Error() || code != -1 {
+			t.Errorf("%v: stderr %q, exit code %v, want %q and -1", name, stderr, code, errNotConnected)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Errorf("%v: the command ran without its pipe", name)
+		}
+	}
+}
+
+// The session option does nothing on Linux, but an unknown one is an error.
+func TestRunCommandSession(t *testing.T) {
+	newProcessTable(t)
+
+	for session, want := range map[ron.Session][]any{
+		ron.SessionUser: {"hi\n", "", 0},
+		"x":             {"", "unknown session: x", -1},
+	} {
+		stdout, stderr, code := runCommand(&ron.Command{Command: []string{"echo", "hi"}, Session: session})
+		if got := []any{stdout, stderr, code}; !reflect.DeepEqual(got, want) {
+			t.Errorf("session %v: got %q, want %q", session, got, want)
+		}
+	}
+}
+
+func TestRunCommandNotFound(t *testing.T) {
+	setVar(t, f_path, "/nosuch")
+
+	for name, want := range map[string]string{
+		"nosuch-prog": `exec: "/nosuch/files/nosuch-prog": stat /nosuch/files/nosuch-prog: no such file or directory`,
+		"./nosuch":    `exec: "./nosuch": executable file not found in $PATH`,
+	} {
+		if _, stderr, code := runCommand(&ron.Command{Command: []string{name}}); stderr != want || code != -1 {
+			t.Errorf("%v: stderr %q, exit code %v, want %q and -1", name, stderr, code, want)
+		}
+	}
+}
+
+func TestKillUnknownPID(t *testing.T) {
+	newProcessTable(t)
+	var logs safeBuffer
+	log.AddLogger("test-kill-pid", &logs, log.ERROR, false)
+	defer log.DelLogger("test-kill-pid")
+
+	kill(4194305) // more than the largest PID of Linux
+	if got := logs.String(); !strings.Contains(got, "no such process: 4194305") {
+		t.Errorf("log = %q, want the error", got)
+	}
+}
+
+// A UDP test passes only when the endpoint answers the packet.
+func TestTestConnectUDP(t *testing.T) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	go func() {
+		buf := make([]byte, 16)
+		for {
+			n, addr, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if string(buf[:n]) == "ping" {
+				conn.WriteTo([]byte("pong"), addr)
+			}
+		}
+	}()
+
+	host := conn.LocalAddr().String()
+	for packet, want := range map[string]string{"ping": " | pass", "other": " | fail", "": " | fail"} {
+		if got, stderr := testConnect(&ron.ConnTest{Endpoint: "udp://" + host, Packet: []byte(packet), Wait: 5 * time.Second}); got != host+want || stderr != "" {
+			t.Errorf("packet %q: got %q %q, want %q", packet, got, stderr, host+want)
+		}
+	}
+
+	const bad = "tcp://h:port"
+	if got, stderr := testConnect(&ron.ConnTest{Endpoint: bad}); got != "" || !strings.HasPrefix(stderr, "unable to parse test URI "+bad) {
+		t.Errorf("bad endpoint: got %q %q, want an error", got, stderr)
+	}
+}
+
+func TestBothDone(t *testing.T) {
+	a, b := make(chan struct{}), make(chan struct{})
+	both := bothDone(a, b)
+	close(b)
+	select {
+	case <-both:
+		t.Fatal("done before the first channel")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(a)
+	polltest.Within(t, "both channels", func() { <-both })
+}
+
+// Each command runs in the order of the IDs, also when the connection is lost
+// again and again. A Once command runs one time.
+func TestCommandsAcrossReconnects(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		s := newSession(nil)
+		sent := map[int]*ron.Command{} // each command of the server
+		runs := map[int]int{}
+		var firsts []int
+		connections := 1
+
+		run := func(limit int) {
+			for ; limit > 0; limit-- {
+				q, ok := s.next()
+				if !ok {
+					return
+				}
+				if runs[q.cmd.ID]++; runs[q.cmd.ID] == 1 {
+					firsts = append(firsts, q.cmd.ID)
+				}
+			}
+		}
+
+		t.Repeat(map[string]func(*rapid.T){
+			"post": func(t *rapid.T) {
+				batch := map[int]*ron.Command{}
+				for range rapid.IntRange(1, 3).Draw(t, "commands") {
+					id := len(sent) + 1
+					sent[id] = &ron.Command{ID: id, Serial: uint64(id), Once: rapid.Bool().Draw(t, "once"), Command: []string{"true"}}
+					batch[id] = sent[id].Copy()
+				}
+				dispatchCommands(s, batch)
+			},
+			"run": func(t *rapid.T) { run(rapid.IntRange(1, 4).Draw(t, "runs")) },
+			"reconnect": func(t *rapid.T) {
+				s.close()
+				next := newSession(nil)
+				next.takeCommands(s)
+				s = next
+				connections++
+				// the server sends each command without Once again
+				again := map[int]*ron.Command{}
+				for id, c := range sent {
+					if !c.Once {
+						again[id] = c.Copy()
+					}
+				}
+				if len(again) != 0 {
+					dispatchCommands(s, again)
+				}
+			},
+			"": func(t *rapid.T) {
+				ids := pendingIDs(s)
+				slices.Sort(ids)
+				if len(slices.Compact(slices.Clone(ids))) != len(ids) {
+					t.Fatalf("the queue holds a command two times: %v", ids)
+				}
+			},
+		})
+
+		run(math.MaxInt)
+		if !slices.IsSorted(firsts) || len(firsts) != len(sent) {
+			t.Fatalf("first runs %v, want each of %d commands in order", firsts, len(sent))
+		}
+		for id, n := range runs {
+			if sent[id].Once && n != 1 || n > connections {
+				t.Fatalf("command %+v ran %d times on %d connections", sent[id], n, connections)
+			}
+		}
 	})
 }

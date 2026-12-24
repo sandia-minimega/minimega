@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -38,11 +39,28 @@ func commandSocketServe(l net.Listener) {
 	}
 }
 
+// commandMu makes the commands of a connection run one after the other, and not
+// between those of a different connection. Two commits can overlap, because
+// "minirouter -u" does not wait for its commands.
+var commandMu sync.Mutex
+
 func commandSocketHandle(conn net.Conn) {
-	// just read comments off the wire
+	defer conn.Close()
+
+	// read all lines before the lock, so that an idle client blocks nobody
+	var lines []string
 	scanner := bufio.NewScanner(conn)
 	for scanner.Scan() {
-		line := scanner.Text()
+		lines = append(lines, scanner.Text())
+	}
+	if err := scanner.Err(); err != nil {
+		log.Errorln(err)
+	}
+
+	commandMu.Lock()
+	defer commandMu.Unlock()
+
+	for _, line := range lines {
 		log.Debug("got command: %v", line)
 		r, err := minicli.ProcessString(line, false)
 		if err != nil {
@@ -52,8 +70,4 @@ func commandSocketHandle(conn net.Conn) {
 		}
 		<-r
 	}
-	if err := scanner.Err(); err != nil {
-		log.Errorln(err)
-	}
-	conn.Close()
 }

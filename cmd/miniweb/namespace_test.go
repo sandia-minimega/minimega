@@ -5,11 +5,8 @@
 package main
 
 import (
-	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -224,45 +221,14 @@ func TestRequireNamespaceLookupFails(t *testing.T) {
 func useMinimega(t *testing.T, resp *miniclient.Response) {
 	t.Helper()
 
-	base := t.TempDir()
-
-	oldBase, oldMm := *f_base, mm
-	t.Cleanup(func() {
-		if mm != nil {
-			mm.Close()
-		}
-		*f_base, mm = oldBase, oldMm
-	})
-	*f_base, mm = base, nil
-
-	if resp == nil {
+	if resp != nil {
+		fakeMinimega(t, func(string) []miniclient.Response { return []miniclient.Response{*resp} })
 		return
 	}
 
-	l, err := net.Listen("unix", filepath.Join(base, "minimega"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-
-	go func() {
-		conn, err := l.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-
-		dec, enc := json.NewDecoder(conn), json.NewEncoder(conn)
-		for {
-			var req miniclient.Request
-			if err := dec.Decode(&req); err != nil {
-				return
-			}
-			if err := enc.Encode(resp); err != nil {
-				return
-			}
-		}
-	}()
+	old := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = old })
 }
 
 func TestListNamespaces(t *testing.T) {

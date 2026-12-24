@@ -37,11 +37,19 @@ type Tunnel struct {
 	quit  chan bool // tell the message pump to quit
 	chans chans
 
+	remotes  atomic.Int64 // connections that the peer asked for
 	lastFID  atomic.Int64 // last forward ID, IDs start at 1
 	forwards map[int]*forward
 
+	// dialed is true for the end that called Dial. Only that end can ask for
+	// tunnels, so it does not open tunnels that the remote end asks for.
+	dialed bool
+
 	// reverses that the remote end acknowledged, protected by reverseLock
-	reverses    []ReverseTunnel
+	reverses []ReverseTunnel
+	// requested are the reverses that this end asked for and that did not
+	// fail, protected by reverseLock
+	requested   []ReverseTunnel
 	reverseLock sync.Mutex
 
 	sendLock sync.Mutex
@@ -104,10 +112,13 @@ func ListenAndServe(transport io.ReadWriteCloser) error {
 }
 
 // Dial a listening minitunnel. Only one tunnel connection is permitted per
-// transport.
+// transport. The remote end is not trusted: the returned Tunnel connects for
+// the remote end only to the destination of a Reverse call, and does not
+// listen on a port for the remote end.
 func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 	t := &Tunnel{
 		transport: transport,
+		dialed:    true,
 
 		enc:   gob.NewEncoder(transport),
 		dec:   gob.NewDecoder(transport),
@@ -158,11 +169,21 @@ func (t *Tunnel) Forward(source int, host string, dest int) error {
 
 // Create a reverse forwarded port from a source port on the remote end,
 // destination host, and destination port on the local end.
-func (t *Tunnel) Reverse(source int, host string, dest int) error {
+func (t *Tunnel) Reverse(source int, host string, dest int) (err error) {
+	// the remote end can connect before this end handles its ACK, so allow
+	// the destination before the request is sent
+	r := ReverseTunnel{Source: source, Host: host, Dest: dest}
+	t.requestReverse(r)
+	defer func() {
+		if err != nil {
+			t.cancelReverse(r)
+		}
+	}()
+
 	// create a temporary TID registration in order to get an ACK back
 	TID := rand.Int()
 	in := t.chans.add(TID)
-	defer t.chans.remove(TID)
+	defer t.chans.remove(TID, in)
 
 	// send a message to invoke Forward() on the remote side
 	m := &tunnelMessage{
@@ -183,7 +204,7 @@ func (t *Tunnel) Reverse(source int, host string, dest int) error {
 		return errors.New(m.Error)
 	}
 
-	t.addReverse(ReverseTunnel{Source: source, Host: host, Dest: dest})
+	t.addReverse(r)
 
 	return nil
 }
@@ -245,7 +266,16 @@ func (t *Tunnel) createTunnel(conn net.Conn, host string, dest int) {
 }
 
 func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
-	defer t.chans.remove(TID)
+	reg := t.chans.attach(TID, in, conn)
+	if reg == nil {
+		conn.Close()
+		return
+	}
+	defer t.chans.remove(TID, in)
+
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		tcp.SetWriteBuffer(writeBuffer)
+	}
 
 	// stops the writer when we return, remove() does not close in
 	done := make(chan struct{})
@@ -281,6 +311,7 @@ func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
 				break
 			}
 
+			reg.took(m)
 			if _, err := conn.Write(m.Data); err != nil {
 				log.Errorln(err)
 				conn.Close()

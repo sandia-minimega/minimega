@@ -26,7 +26,8 @@ If record is selected, a file will be created containing a record of mouse
 and keyboard actions by the user or of the framebuffer for the VM.
 
 Note: recordings are written to the host where the VM is running. When the VM
-is killed or flushed, its recordings stop.`,
+is killed or flushed, its recordings stop. Each recording needs a file of its
+own.`,
 		Patterns: []string{
 			"vnc <record,> <kb,fb> <vm name> <filename>",
 			"vnc <stop,> <kb,fb> <vm name>",

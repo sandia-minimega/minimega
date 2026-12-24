@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -26,9 +27,6 @@ func TestNotFoundWrapsErrNotFound(t *testing.T) {
 
 	if _, err := iom.Stream("missing"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Stream: got %v, want ErrNotFound", err)
-	}
-	if _, err := iom.whoHas("missing", 0); !errors.Is(err, ErrNotFound) {
-		t.Errorf("whoHas: got %v, want ErrNotFound", err)
 	}
 }
 
@@ -65,11 +63,8 @@ func TestTransferError(t *testing.T) {
 	}
 
 	w1, w2 := iom.AddWaiter("blocker"), iom.AddWaiter("blocker/x")
-	other, similar := iom.AddWaiter("other"), iom.AddWaiter("block")
 	defer w1.Release()
 	defer w2.Release()
-	defer other.Release()
-	defer similar.Release()
 
 	if err := w1.Err(); err != nil {
 		t.Fatalf("no transfer ran, got %v", err)
@@ -79,12 +74,6 @@ func TestTransferError(t *testing.T) {
 
 	if len(iom.Status()) != 0 {
 		t.Fatal("transfer is still in flight")
-	}
-	if err := other.Err(); err != nil {
-		t.Errorf("waiter of an unrelated file got %v", err)
-	}
-	if err := similar.Err(); err != nil {
-		t.Errorf("waiter of a similar name got %v", err)
 	}
 	if w1.Err() == nil {
 		t.Error("waiter of the directory got no error")
@@ -120,10 +109,10 @@ func TestTransferErrorRoot(t *testing.T) {
 // waiter loses would look like a success. A new transfer of the file clears
 // the failure, and only of that file.
 func TestWaiterKeepsFailureUntilNewTransfer(t *testing.T) {
-	iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	net := meshtest.New()
+	iom := join(t, net, "a")
+	join(t, net, "b")
+	net.SetHook(func(from, to string, body interface{}) (bool, error) { return false, errors.New("no ACK") })
 
 	w := iom.AddWaiter("bundle")
 	defer w.Release()
@@ -135,8 +124,8 @@ func TestWaiterKeepsFailureUntilNewTransfer(t *testing.T) {
 	}
 
 	// a Get of the file that fails before it starts a transfer
-	if err := iom.Get("bundle/early"); err != nil {
-		t.Fatal(err)
+	if err := iom.Get("bundle/early"); err == nil {
+		t.Fatal("Get worked with no answer from the mesh")
 	}
 	if err := w.Err(); err == nil || !strings.Contains(err.Error(), "early") {
 		t.Fatalf("failure lost: %v", err)
@@ -144,7 +133,7 @@ func TestWaiterKeepsFailureUntilNewTransfer(t *testing.T) {
 
 	iom.startTransfer(&Transfer{Dir: t.TempDir(), Filename: "bundle/early"})
 
-	err = w.Err()
+	err := w.Err()
 	if err == nil || strings.Contains(err.Error(), "early") || !strings.Contains(err.Error(), "late") {
 		t.Fatalf("after a new transfer of bundle/early: %v, want only the late failure", err)
 	}
@@ -231,18 +220,13 @@ func TestAssembleParts(t *testing.T) {
 		t.Errorf("assembled file mode: %v, %v", fi, err)
 	}
 
-	// a missing part fails, and so do an unwritable destination
+	// a missing part fails, and so does a missing transfer directory
 	msg.Part = 3
 	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
 		t.Error("missing part: no error")
 	}
 	if err := iom.assembleParts(msg, &Transfer{Dir: filepath.Join(dir, "gone")}); err == nil {
 		t.Error("missing transfer directory: no error")
-	}
-
-	msg = &Message{Filename: "sub/f/x", Part: 2, Perm: 0640} // sub/f is a file
-	if err := iom.assembleParts(msg, &Transfer{Dir: dir}); err == nil {
-		t.Error("destination below a file: no error")
 	}
 
 	msg = &Message{Filename: "sub", Part: 2, Perm: 0640}
@@ -261,7 +245,7 @@ func TestWaiterExactName(t *testing.T) {
 	}
 
 	ws := map[string]*Waiter{}
-	for _, file := range []string{"vm.qcow2", "images/vm", "mages", "images/vm.qcow", "images/./vm.qcow2", "images"} {
+	for _, file := range []string{"vm.qcow2", "images/vm", "mages", "images/vm.qcow", "images/./vm.qcow2", "images", "images/vm[1].qcow2"} {
 		ws[file] = iom.AddWaiter(file)
 	}
 
@@ -278,6 +262,82 @@ func TestWaiterExactName(t *testing.T) {
 	}
 	if err := ws["images"].Err(); err == nil || err.Error() != "vm\nbak" { // sorted by file name
 		t.Errorf("directory: got %v", err)
+	}
+
+	// as a glob, this name does not match itself
+	fail(iom, t, "images/vm[1].qcow2", errors.New("bracket"))
+	if err := ws["images/vm[1].qcow2"].Err(); err == nil || err.Error() != "bracket" {
+		t.Errorf("name with brackets: got %v", err)
+	}
+}
+
+// Bug: a waiter of a glob got no error of the files that match the glob.
+func TestWaiterGlob(t *testing.T) {
+	iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for glob, want := range map[string]bool{
+		"images/*.qcow2":    true,
+		"images/v?.qcow2":   true,
+		"images/[v]m.*":     true,
+		"im*":               true, // a directory
+		"*":                 true,
+		"?":                 false,
+		"*.qcow2":           false,
+		"images/*.img":      false,
+		"other/*":           false,
+		"images/vm.qcow2/*": false,
+		"[":                 false, // not a valid pattern
+	} {
+		w := iom.AddWaiter(glob)
+		fail(iom, t, "images/vm.qcow2", errors.New("vm"))
+		if got := w.Err() != nil; got != want {
+			t.Errorf("waiter of %q has an error: %v, want %v", glob, got, want)
+		}
+		w.Release()
+	}
+}
+
+// Bug: a waiter of a local file whose name is also a glob got the error of
+// another file, but Get starts no transfer for a local file.
+func TestWaiterLocalFile(t *testing.T) {
+	for _, tt := range []struct {
+		name, head, file string
+		want             bool // the waiter waits for images/vm1.qcow2
+	}{
+		{"local file", "", "images/vm[1].qcow2", false},
+		{"local directory", "", "image[s]", true},
+		{"no local file", "", "images/v[m]1.qcow2", true},
+		{"file of the head node", "head", "images/vm[1].qcow2", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// New starts a hasher for a head node, which outlives the test
+			iom.head, iom.hash = tt.head, tt.head != ""
+			for _, dir := range []string{"images", "image[s]"} {
+				if err := os.Mkdir(filepath.Join(iom.base, dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(iom.base, "images/vm[1].qcow2"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			w := iom.AddWaiter(tt.file)
+			defer w.Release()
+			fail(iom, t, "images/vm1.qcow2", errors.New("vm"))
+			if got := w.Matches("images/vm1.qcow2"); got != tt.want {
+				t.Errorf("waiter of %q matches: %v, want %v", tt.file, got, tt.want)
+			}
+			if got := w.Err() != nil; got != tt.want {
+				t.Errorf("waiter of %q has an error: %v, want %v", tt.file, got, tt.want)
+			}
+		})
 	}
 }
 

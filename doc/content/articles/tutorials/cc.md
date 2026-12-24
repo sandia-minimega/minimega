@@ -93,7 +93,7 @@ In Windows, the path is `\\.\Global\cc`.
 
 By default, miniccc will create the directory `/tmp/miniccc` to store state and
 files in. Files sent to the client will be stored in `/tmp/miniccc/files`. You
-can change this directory with the `-base` flag.
+can change this directory with the `-path` flag.
 
 <a id="TOC_3."></a>
 
@@ -150,9 +150,9 @@ binaries over the mesh, as `cc send` gets files. Put the binaries in the files
 directory of one host before you run the command. If no host has a miniccc
 binary, the command fails and the setting does not change.
 
-A host keeps its existing copy of a binary when no `-headnode` is set. To
-change the binaries, first remove the old copies from the files directory on
-the other hosts. Then run `cc auto-update true` again.
+A host keeps its existing copy of a binary unless `-headnode` and `-hashfiles`
+are both set. To change the binaries, first remove the old copies from the
+files directory on the other hosts. Then run `cc auto-update true` again.
 
 When you add hosts with `ns add-hosts`, the new hosts also get the setting.
 This occurs only when you run `ns add-hosts` on the node that ran
@@ -382,6 +382,11 @@ minimega$ cc send somedirectory/*
 Files will appear in the `files` subdirectory in the client's base directory.
 By default, this is `/tmp/miniccc/files`.
 
+**WARNING:** A VM that runs miniccc can request any file below the minimega
+`files` subdirectory by name, not only the files that you send. This includes
+the command responses of other VMs, which minimega stores there. Do not keep a
+file in this directory that a VM must not read.
+
 At this point we can both send and execute a file on the client. Let's execute
 the script we sent a moment ago:
 
@@ -404,8 +409,11 @@ After the client responds to the `cc exec` command, we can check the output.
 ### Receiving Files
 
 Receiving files is just like sending files, except that you can specify any
-path on the client to receive files from. Globs (wildcards) work with receiving
-files too, so you can receive entire directories of files.
+path on the client to receive files from. A relative path starts at the
+directory that miniccc runs in. Globs (wildcards) work with receiving
+files too, so you can receive entire directories of files. miniccc refuses a
+named pipe and a character device, such as `/dev/zero`, because the read may
+never end.
 
 Let's modify our example above and send a bash script that creates a file,
 execute it, and then get that file back. We'll have our bash script create the
@@ -463,7 +471,17 @@ clear cc mount [uuid or name or path].
 ```
 
 Without an argument, `clear cc mount` clears all mounts. This also occurs when
-you call `clear cc`.
+you call `clear cc`. If an unmount fails, for example because the mount is in
+use, `clear cc mount` returns an error and keeps the mount in the list.
+`clear namespace <name>` removes all mounts of the namespace, also a mount that
+is in use.
+
+A VM can have only one mount. A second `cc mount` of the VM returns an error,
+also while the first one still runs. To mount the VM again, run `clear cc mount`
+first.
+
+`clear cc mount` also ends a `cc mount` that still runs, for example because the
+guest does not answer.
 
 <a id="TOC_6."></a>
 
@@ -556,7 +574,8 @@ and port reachable from the minimega host, can be created by using
 `cc rtunnel`. Reverse tunnels do not require a UUID to be specified, and
 instead use the current client filter to restrict which clients create the
 tunnel. That means you can tunnel a port for every client to a resource outside
-of the experiment.
+of the experiment. A client can have at most 512 connections through its reverse
+tunnels at the same time.
 
 For example, to tunnel local port 4444 on each client to a web server reachable
 from the minimega host:

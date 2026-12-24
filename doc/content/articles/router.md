@@ -90,6 +90,15 @@ minirouter over the command and control layer in minimega. Multiple
 configuration commands can be issued and then later committed with a single
 `commit` command.
 
+Each commit has the whole configuration, so a router VM that reboots gets its
+last configuration again. If a commit does not change any address, the router
+keeps the ones that it has. Otherwise, it removes all of its addresses first,
+and an interface that uses DHCP gets a new lease.
+
+The log at the end of the output of `router foo` shows the errors of the router
+VM. For example, it shows the line that bird or dnsmasq refuses in its
+configuration file.
+
 <a id="TOC_4."></a>
 
 ## Interfaces
@@ -269,10 +278,10 @@ minimega$ router foo route static 2001:1:2:3::/64 2001:1:2:3::1
 You can also give names to static routes so you can combine multple routes
 under a single name. By doing so you can create simple filter or advertise
 this route in routing processes like OSPF and BGP. For example, setting a
-static route with the name bar-route
+static route with the name bar_route
 
 ```text
-minimega$ router foo route static 1.2.3.0/24 1.2.3.254 bar-route
+minimega$ router foo route static 1.2.3.0/24 1.2.3.254 bar_route
 ```
 
 <a id="TOC_6.2."></a>
@@ -313,8 +322,8 @@ The export command provides this functionality
 
 ```text
 # advertise network default route 0.0.0.0/0 in OSPF area 0
-minimega$router foo route static 0.0.0.0/0 1.2.3.254 default-route
-minimega$router foo route ospf export default-route
+minimega$router foo route static 0.0.0.0/0 1.2.3.254 default_route
+minimega$router foo route ospf 0 export default_route
 ```
 
 <a id="TOC_6.3."></a>
@@ -340,12 +349,12 @@ To configure BGP:
 
 ```text
 #Set up routes to be advertised by BGP
-minimega$router R1 route static 10.0.0.0/24 0 bar-route
+minimega$router R1 route static 10.0.0.0/24 0 bar_route
 
 #BGP Config
 minimega$router R1 route bgp BgpToR2 local 10.0.0.1 100
 minimega$router R1 route bgp BgpToR2 neighbor 20.0.0.1 200
-minimega$router R1 route bgp BgpToR2 export filter bar-route
+minimega$router R1 route bgp BgpToR2 export filter bar_route
 
 minimega$router R2 route bgp BgpToR1 local 20.0.0.1 200
 minimega$router R2 route bgp BgpToR1 neighbor 10.0.0.1 100

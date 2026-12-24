@@ -8,9 +8,12 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,7 +28,8 @@ var shellCLIHandlers = []minicli.Handler{
 Execute a command under the credentials of the running user.
 
 Commands run until they complete or error, so take care not to execute a command
-that does not return.`,
+that does not return. If a command fails, the error has its exit status and then
+its stderr and stdout.`,
 		Patterns: []string{
 			"shell <command>...",
 		},
@@ -121,6 +125,12 @@ func cliShell(c *minicli.Command, resp *minicli.Response) error {
 	}
 
 	if err = cmd.Wait(); err != nil {
+		// phenix reads the last "exit status N" of the error, so output with that
+		// text hides the name of the step that failed
+		out := strings.TrimSpace(strings.TrimSpace(sErr.String()) + "\n" + sOut.String())
+		if out != "" {
+			err = fmt.Errorf("%w: %v", err, out)
+		}
 		return err
 	}
 
@@ -146,13 +156,17 @@ func (bp BackgroundProcess) ToTabular() []string {
 	if bp.Error != nil {
 		errorsString = bp.Error.Error()
 	}
+	end := ""
+	if !bp.Running {
+		end = bp.TimeEnd.Format("Jan 02 15:04:05 MST")
+	}
 	return []string{
 		strconv.FormatInt(int64(bp.ID), 10),
 		strconv.FormatInt(int64(bp.Command.Process.Pid), 10),
 		strconv.FormatBool(bp.Running),
 		errorsString,
 		bp.TimeStart.Format("Jan 02 15:04:05 MST"),
-		bp.TimeEnd.Format("Jan 02 15:04:05 MST"),
+		end,
 		bp.Command.String(),
 	}
 }
@@ -185,7 +199,7 @@ func cliBackground(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	p, err := exec.LookPath(c.ListArgs["command"][0])
 	if err != nil {
-		respChan <- minicli.Responses{&minicli.Response{Error: fmt.Sprintf("%v", err)}}
+		respChan <- errResp(err)
 		return
 	}
 
@@ -290,8 +304,8 @@ func cliBackgroundStatusAll(respChan chan<- minicli.Responses) {
 	defer backgroundProcessesRWLock.RUnlock()
 
 	var table [][]string
-	for _, entry := range backgroundProcesses {
-		table = append(table, entry.ToTabular())
+	for _, id := range slices.Sorted(maps.Keys(backgroundProcesses)) {
+		table = append(table, backgroundProcesses[id].ToTabular())
 	}
 
 	resp := &minicli.Response{

@@ -199,6 +199,12 @@ Given those flags, you might start minimega like this (as root):
 $ /opt/minimega/bin/minimega -degree 3 -context john -nostdin &
 ```
 
+The mesh has no login and no encryption. Any host that can reach the mesh port
+(`-port`, 9000 by default) can join the mesh and send commands to every node.
+The `-context` string is not a password: it only keeps other minimega instances
+from joining your mesh by accident. Use a network that only trusted hosts can
+reach.
+
 <a id="TOC_3.2."></a>
 
 ### Start minimega on the other nodes
@@ -220,6 +226,22 @@ minimega$ deploy launch node[2-10]
 The `deploy` command copies the current minimega binary to the nodes
 you specify using `scp`, then launches them with `ssh` using the same
 set of command line flags as the minimega instance that ran `deploy`.
+
+`deploy launch` gives an error when the binary cannot run on a node, when
+`sudo` needs a password, or when an output file cannot be opened. It also gives
+an error when a node does not answer for 30 seconds at the start of a
+connection. If a node stops answering later, the limit is about 45 seconds.
+`deploy launch` does not see a minimega that ends later.
+
+On each node, `sh` reads the text of `deploy flags`, `deploy stdout`, and
+`deploy stderr`. A variable that only `bash` sets, such as `$HOSTNAME`, can be
+empty there.
+
+With `sudo`, root opens the output files, so a new file belongs to root. On many
+systems, root cannot open a file in `/tmp` that belongs to another user. If you
+set `deploy stdout` or `deploy stderr`, the sudo rule on each node must allow
+`nohup sh`. Use a folder that only root can write to. In another folder, a user
+can make root overwrite a file with a symbolic link.
 
 After a minute or so, the other instances of minimega should have located
 each other and created a communications mesh. You can check the status

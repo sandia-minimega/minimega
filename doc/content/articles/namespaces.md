@@ -59,6 +59,8 @@ newly-created namespace includes all nodes in the mesh **except** the local node
 which is treated as the head node. When there are not any nodes in the mesh, the
 namespace includes just the local node.
 
+The names `all`, `.`, and `..` are reserved.
+
 To return to the default namespace, use:
 
 ```text
@@ -105,7 +107,14 @@ minimega$ clear namespace foo
 
 Deleting a namespace will clean up all state associated with the namespace
 including: killing VMs, stopping captures, deleting VLAN aliases, removing
-host taps.
+host taps. It does this on every node in the mesh.
+
+`clear namespace all` deletes every namespace. `clear all` runs this command
+too, so it kills the VMs of every namespace on every node in the mesh, including
+the VMs of other users. This is a known behavior. If `clear all` cleared only the
+local node, the VMs on the other nodes would keep running with VLANs that the
+local node then assigns to new VMs. The rest of `clear all` runs only on the
+local node.
 
 <a id="TOC_2.3."></a>
 
@@ -309,6 +318,9 @@ To launch the VMs based on the edited VM placement, simply run `ns schedule`:
 minimega$ ns schedule dump
 ```
 
+The edited placement applies to the next launch only. `ns flush`,
+`ns del-hosts`, and each `vm launch` with new VM names clear it.
+
 Note that only named VMs can be manipulated in this manner. If you launch VMs
 with a number (i.e. `vm launch kvm 4`), the VMs do not have names until they
 are launched.
@@ -362,7 +374,9 @@ running VMs using the saved disk and memory files via the `vm config state`
 and `vm config disk` APIs. This snapshot capability will work for both KVM and
 container type VMs. For KVMs without a disk (kernel/initrd), only the memory
 state is saved. For containers, no state is saved -- the vm config is simply
-copied to the relaunch script.
+copied to the relaunch script. `vm save` copies only disk snapshots, so
+`ns save` fails if a KVM with a disk was launched with
+`vm config snapshot false`.
 
 The state files and relaunch script are saved in a user-specified subdirectory
 where `<name>` is the passed-in name of the saved experiment:
@@ -382,7 +396,8 @@ the background until finished. Progress can be monitored by running
 `ns save` or `vm save` without arguments. This command does not
 restart any VMs after it completes, so they will be left in a paused state. The
 saved experiment can be restarted using the `read` command and passing it
-the generated minimega script.
+the generated minimega script. If `ns save` fails, minimega deletes the folder
+of the saved experiment on the local node.
 
 Warning: The process of saving both disk and memory state for an entire
 experiment can result in large files created on the host filesystem. Before
@@ -436,6 +451,12 @@ captured on the node that runs the VM and can be retrieved with `file get` when
 the capture completes. Capturing traffic on a bridge (PCAP or netflow) is not
 advised -- it may contain traffic from other experiments. See `help capture`
 for more details.
+
+minimega opens the UDP port of a netflow capture on all addresses of its host.
+This is intended, so that an exporter on another host can send records to it.
+Any host that can reach the port can add records to the capture. If your network
+has hosts that you do not trust, use a firewall that lets only trusted hosts
+connect. The `targets` column of `ovs-vsctl list NetFlow` shows the port.
 
 VM and bridge captures accept options after the file name, such as
 `snaplen=128` or `filter="tcp port 80"`. These options apply to one capture

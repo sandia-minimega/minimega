@@ -24,6 +24,17 @@ var vmDataTable;
 var hostDataTable;
 var ssDataTable;
 
+// graph.tmpl loads this file without DataTables
+if ($.fn.dataTable) {
+    // Show the data of a column that has no render function as text, not as HTML
+    $.fn.dataTable.defaults.column.render = renderText;
+
+    // The default is an alert, at each refresh while minimega does not answer
+    $.fn.dataTable.ext.errMode = function(settings, techNote, message) {
+        console.warn(message);
+    };
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Update tables
@@ -70,13 +81,14 @@ function initVMInfoDataTable() {
             { "title": "Host", "data": "host" },
             { "title": "Name", "data": "name" },
             { "title": "State", "data": "state" , render:  function ( data, type, full, meta ) {
-                var res = "<span>"+data+"</span>";
+                var name = escapeHTML(full["name"]);
+                var res = "<span>"+escapeHTML(data)+"</span>";
                 if (data == "BUILDING" || data == "PAUSED") {
-                    res += '<i class="fa fa-play-circle" id="'+full["name"]+'-start"></i>';
+                    res += '<i class="fa fa-play-circle" id="'+name+'-start"></i>';
                 } else if (data == "RUNNING") {
-                    res += '<i class="fa fa-pause-circle" id="'+full["name"]+'-stop"></i>';
+                    res += '<i class="fa fa-pause-circle" id="'+name+'-stop"></i>';
                 }
-                res += '<i class="fa fa-times-circle" id="'+full["name"]+'-kill"></i>';
+                res += '<i class="fa fa-times-circle" id="'+name+'-kill"></i>';
 
                 return res;
             } },
@@ -140,7 +152,7 @@ function initVMInfoDataTable() {
         if (!p.endsWith("/")) {
             p += "/";
         }
-        p += "vm/"+name+"/"+action;
+        p += "vm/"+encodeURIComponent(name)+"/"+action;
 
         $.ajax({
             type: "POST",
@@ -328,14 +340,14 @@ function initNamespacesDataTable() {
         "pageLength": -1,
         "columns": [
             { "title": "Name", "data": "namespace", render:  function ( data, type, full, meta ) {
-                return '<a href="/'+data+'/vms">'+data+'</a>';
+                return '<a href="/'+encodeURIComponent(data)+'/vms">'+escapeHTML(data)+'</a>';
             } },
             { "title": "VLANs", "data": "vlans", render:  function ( data, type, full, meta ) {
                 if (data == "") {
                     data = "Inherited";
                 }
 
-                return '<a href="/'+full["namespace"]+'/vlans">'+data+'</a>';
+                return '<a href="/'+encodeURIComponent(full["namespace"])+'/vlans">'+escapeHTML(data)+'</a>';
             } },
             { "title": "Active", "data": "active" },
         ],
@@ -452,10 +464,12 @@ function initFilesDataTable() {
                     p += "/";
                 }
                 var base = data.split(/[\\/]/).pop();
+                var href = p + encodeURIComponent(base);
                 if (full["dir"] != "") {
                     base += "/";
+                    href += "/";
                 }
-                return '<a href="'+p+base+'">'+base+'</a>';
+                return '<a href="'+escapeHTML(href)+'">'+escapeHTML(base)+'</a>';
             } },
             { "title": "Size", "data": "size", render:  function ( data, type, full, meta ) {
                 // From https://stackoverflow.com/a/22023833
@@ -539,9 +553,9 @@ function updateScreenshotTable(vmsData) {
         //toAppend.find("a.connect-vm-button").attr("href", connectURL(vm));
         toAppend.find("a.connect-vm-wrapper").attr("href", connectURL(vm));
         toAppend.find("img").attr("data-url", screenshotURL(vm, 300));
-        toAppend.find(".screenshot-state").addClass(COLOR_CLASSES[vm.state]).html(vm.state);
-        toAppend.find(".screenshot-label").html(vm.name);
-        toAppend.find(".screenshot-label-host").html("Host: " + vm.host);
+        toAppend.find(".screenshot-state").addClass(COLOR_CLASSES[vm.state]).text(vm.state);
+        toAppend.find(".screenshot-label").text(vm.name);
+        toAppend.find(".screenshot-label-host").text("Host: " + vm.host);
         //if (vm.type != "kvm") toAppend.find(".connect-vm-button").css("visibility", "hidden");
 
         screenshotList.push({
@@ -576,7 +590,7 @@ function updateScreenshotTable(vmsData) {
                 { "title": "Name", "data": "name", "visible": false },
                 { "title": "State", "data": "state", "visible": false },
                 { "title": "Host", "data": "host", "visible": false },
-                { "title": "Model", "data": "model", "searchable": false },
+                { "title": "Model", "data": "model", "searchable": false, "render": null }, // the HTML built above
                 { "title": "VM", "data": "vm", "visible": false, "searchable": false },
             ],
             "rowCallback": loadOrRestoreImage,
@@ -590,6 +604,22 @@ function updateScreenshotTable(vmsData) {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Utility functions
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+// Escape a value from the server for HTML text and for quoted attributes
+function escapeHTML (value) {
+    var entities = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"};
+    return String(value).replace(/[&<>"']/g, function(c) { return entities[c]; });
+}
+
+
+// Render a column as text. DataTables also puts its search data into HTML.
+function renderText (data, type) {
+    if ((type !== "display" && type !== "filter") || data === null || data === undefined) {
+        return data;
+    }
+    return escapeHTML(data);
+}
 
 
 // Get latest JSON from URL and pass it to a callback
@@ -611,19 +641,19 @@ function colorSpanWithThresholds(text, value, thresholdRed, thresholdYellow) {
         spanClass = "yellow";
     }
 
-    return "<span class='" + spanClass + "'>" + text + "</span>";
+    return "<span class='" + spanClass + "'>" + escapeHTML(text) + "</span>";
 }
 
 
 // Generate the appropriate URL for requesting a screenshot
 function screenshotURL (vm, size) {
-    return "vm/" + vm.name + "/screenshot.png?size=" + size;
+    return "vm/" + encodeURIComponent(vm.name) + "/screenshot.png?size=" + size;
 }
 
 
 // Generate the appropriate URL for a connection
 function connectURL (vm) {
-    return "vm/" + vm.name + "/connect";
+    return "vm/" + encodeURIComponent(vm.name) + "/connect";
 }
 
 
@@ -697,13 +727,14 @@ function renderFilteredObject(filterFn) {
         var html = [];
         var keys = Object.keys(jsonified).filter(filterFn);
         for (var i = 0; i < keys.length; i++) {
-            html.push("<em>" + keys[i] + ":</em> " + jsonified[keys[i]]);
+            html.push("<em>" + escapeHTML(keys[i]) + ":</em> " + escapeHTML(jsonified[keys[i]]));
         }
-        return handleEmptyString(html.join(", "));
+        return html.length > 0 ? html.join(", ") : handleEmptyString("");
     }
 }
 
 // Put an italic "null" in the table where there are fields that aren't set
+// The result is HTML, so escape a value that is set
 function handleEmptyString (value, type) {
     if (
         (value === "") ||
@@ -720,5 +751,5 @@ function handleEmptyString (value, type) {
             return '<span class="empty-string">null</span>';
         }
     }
-    return value;
+    return escapeHTML(value);
 }

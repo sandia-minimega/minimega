@@ -22,9 +22,9 @@
 # Requirements: Linux with cgroup v2, root, and Docker (docker modes, which also
 # need the openvswitch kernel module), or systemd and the installed package
 # (systemd mode). The systemd mode starts and stops minimega.service with a
-# drop-in that sets its base directory, and leaves it stopped. Do not start
-# containers with another minimega while the check runs: the cleanup kills
-# every container of minimega on the host.
+# drop-in that sets its base directory and a stop time of 5 seconds, and leaves
+# it stopped. Do not start containers with another minimega while the check runs:
+# the cleanup kills every container of minimega on the host.
 #
 # Environment:
 #   LIVE_IMAGE        image for the docker modes (default: the argument after
@@ -155,7 +155,9 @@ if [[ "${MODE}" == "systemd" ]]; then
     printf 'MM_BASE=%s\nMM_FILEPATH=%s\nMM_LOGFILE=%s\nMM_LOGLEVEL=debug\n' \
         "${MM_BASE}" "${MM_BASE}/files" "${ARTIFACTS}/minimega.log" > "${ENVFILE}"
     mkdir -p "$(dirname "${DROPIN}")"
-    printf '[Service]\nEnvironmentFile=%s\n' "${ENVFILE}" > "${DROPIN}"
+    # The init of a container ignores SIGTERM. After a crash of minimega, systemd kills
+    # it at the end of TimeoutStopSec, which is longer than the check waits.
+    printf '[Service]\nEnvironmentFile=%s\nTimeoutStopSec=5\n' "${ENVFILE}" > "${DROPIN}"
     systemctl daemon-reload
     systemctl show -p Delegate -p KillMode "${UNIT}"
 else

@@ -66,7 +66,7 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
   scopes VMs, `vm config`, VLAN aliases, taps, and captures. The default is
   `minimega`. `namespace foo` makes and selects one, `namespace foo vm info`
   runs one command in it, and `clear namespace foo` destroys it and kills its
-  VMs. A context is not a namespace: it only limits automatic peer discovery.
+  VMs. `clear all` destroys every namespace on every node in the mesh. A context is not a namespace: it only limits automatic peer discovery.
   `mesh dial` ignores it.
 - **VM lifecycle.** `vm config` sets the values for the next launches. It
   stays set in the namespace and does not change VMs that exist; reset it with

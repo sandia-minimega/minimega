@@ -8,28 +8,20 @@
 package main
 
 import (
-	"os/exec"
-	"regexp"
-	"strings"
-
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 func getUUID() string {
-	out, err := exec.Command("wmic", "path", "win32_computersystemproduct", "get", "uuid").CombinedOutput()
+	uuid, err := readWindowsUUID()
 	if err != nil {
-		// Try powershell fallback
-		out, err = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance -ClassName Win32_ComputerSystemProduct | Select-Object -ExpandProperty UUID").CombinedOutput()
-		if err != nil {
+		if *f_serial == "" {
 			log.Fatal("unable to get UUID: %v", err)
 		}
+		// the host sets the UUID on a serial port, see uuid_linux.go
+		log.Warn("unable to get UUID locally; requesting serial-bound identity: %v", err)
+		return ""
 	}
 
-	// string must be in the form:
-	//	XXXXXXXX-XXXX-XXXX-YYYY-YYYYYYYYYYYY
-	re := regexp.MustCompile("[0-9a-z]{8}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{12}")
-
-	uuid := re.FindString(strings.ToLower(string(out)))
 	log.Debug("got UUID: %v", uuid)
 
 	return uuid
