@@ -5,9 +5,14 @@
 package main
 
 import (
+	"errors"
+
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// errNoResponse is the result of a command that minimega did not finish.
+var errNoResponse = errors.New("no response from minimega")
 
 // noOp returns a closed channel
 func noOp() chan *miniclient.Response {
@@ -48,4 +53,21 @@ func run(c *Command) chan *miniclient.Response {
 	}()
 
 	return out
+}
+
+// runAll runs a minimega command and returns its responses. It returns
+// errNoResponse unless minimega sent the last one.
+func runAll(c *Command) ([]*miniclient.Response, error) {
+	var res []*miniclient.Response
+
+	done := false
+	for resp := range run(c) {
+		res = append(res, resp)
+		done = !resp.Status && !resp.More
+	}
+
+	if !done {
+		return res, errNoResponse
+	}
+	return res, nil
 }

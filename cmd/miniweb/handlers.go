@@ -184,7 +184,12 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 
 	cmd := NewCommand(r)
 	cmd.Command = fmt.Sprintf("ns run file list %q", subdir)
-	data := runTabular(cmd)
+	data, err := tabular(cmd)
+	if err != nil {
+		log.Error("list %v: %v", subdir, err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 
 	log.Debug("path: `%v`, subdir: `%v`", path, subdir)
 
@@ -446,21 +451,20 @@ func vmHandler(w http.ResponseWriter, r *http.Request) {
 
 			var res string
 			var errs []string
-			done := false
-			for resps := range run(cmd) {
+			all, err := runAll(cmd)
+			for _, resps := range all {
 				res += resps.Rendered
 				if err := resps.Resp.Error(); err != "" {
 					errs = append(errs, err)
 				}
-				done = done || (!resps.Status && !resps.More)
 			}
 
 			if len(errs) > 0 {
 				http.Error(w, strings.Join(errs, "\n"), http.StatusBadRequest)
 				return
 			}
-			if !done {
-				http.Error(w, "no response from minimega", http.StatusBadGateway)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
 			}
 
@@ -505,8 +509,14 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 			// list the available VMs
 			cmd.Command = "vm config restore"
 
+			all, err := runAll(cmd)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+
 			var names []string
-			for resps := range run(cmd) {
+			for _, resps := range all {
 				for _, resp := range resps.Resp {
 					for _, name := range strings.Split(resp.Response, "\n") {
 						if name != "" {
@@ -527,16 +537,18 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 			cmd.Command = fmt.Sprintf("vm launch %q %q %q", kind, name, config)
 
 			// check for error
-			ch := run(cmd)
-			defer drain(ch)
-
-			for resps := range ch {
+			all, err := runAll(cmd)
+			for _, resps := range all {
 				for _, resp := range resps.Resp {
 					if resp.Error != "" {
 						http.Error(w, resp.Error, http.StatusBadRequest)
 						return
 					}
 				}
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
 			}
 
 			http.Redirect(w, r, vmsPath(r), http.StatusFound)
@@ -550,7 +562,12 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vms := runTabular(cmd)
+	vms, err := tabular(cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
 	sortVMs(vms)
 	respondJSON(w, vms)
 }
@@ -578,7 +595,13 @@ func tabularHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respondJSON(w, runTabular(cmd))
+	rows, err := tabular(cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	respondJSON(w, rows)
 }
 
 // consoleHandler handles the following URLs:
@@ -729,9 +752,14 @@ func commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resps := []minicli.Responses{}
+	all, err := runAll(cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 
-	for resp := range run(cmd) {
+	resps := []minicli.Responses{}
+	for _, resp := range all {
 		resps = append(resps, resp.Resp)
 	}
 
@@ -887,7 +915,13 @@ func commandsHandler(w http.ResponseWriter, r *http.Request) {
 
 		cmd.Namespace = ns
 
-		for resp := range run(cmd) {
+		all, err := runAll(cmd)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%v: %v", cmd.Command, err), http.StatusBadGateway)
+			return
+		}
+
+		for _, resp := range all {
 			resps = append(resps, resp.Resp)
 		}
 	}

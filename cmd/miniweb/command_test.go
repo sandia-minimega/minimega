@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -54,4 +55,28 @@ func TestRunDuringSlowCommand(t *testing.T) {
 			t.Errorf("slow command = %q, want done", got)
 		}
 	})
+}
+
+// A status message is not the last response, and an end without one is an error.
+func TestRunAll(t *testing.T) {
+	status := miniclient.Response{Status: true, Rendered: "half"}
+	for _, tc := range []struct {
+		name string
+		resp []miniclient.Response
+		n    int
+		err  error
+	}{
+		{"last", append([]miniclient.Response{status}, text("ok")...), 2, nil},
+		{"status only", []miniclient.Response{status}, 1, errNoResponse},
+		{"nothing", nil, 0, errNoResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeMinimega(t, func(string) []miniclient.Response { return tc.resp })
+
+			got, err := runAll(&Command{Command: "a"})
+			if len(got) != tc.n || !errors.Is(err, tc.err) {
+				t.Errorf("runAll() = %v responses, %v, want %v, %v", len(got), err, tc.n, tc.err)
+			}
+		})
+	}
 }

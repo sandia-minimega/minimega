@@ -28,6 +28,11 @@ var ssDataTable;
 if ($.fn.dataTable) {
     // Show the data of a column that has no render function as text, not as HTML
     $.fn.dataTable.defaults.column.render = renderText;
+
+    // The default is an alert, at each refresh while minimega does not answer
+    $.fn.dataTable.ext.errMode = function(settings, techNote, message) {
+        console.warn(message);
+    };
 }
 
 

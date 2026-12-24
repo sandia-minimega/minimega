@@ -52,7 +52,19 @@ func tabularToMapCols(columns []string) tabularToMapper {
 	}
 }
 
+// runTabular returns the rows of the command, and logs its errors.
 func runTabular(cmd *Command) []map[string]string {
+	res, err := tabular(cmd)
+	if err != nil {
+		log.Error("%v: %v", cmd.Command, err)
+	}
+
+	return res
+}
+
+// tabular returns the rows of the command. It logs the errors in the responses,
+// and returns an error when minimega did not answer.
+func tabular(cmd *Command) ([]map[string]string, error) {
 	// copy all fields in header order
 	mapper := tabularToMap
 
@@ -63,7 +75,8 @@ func runTabular(cmd *Command) []map[string]string {
 
 	res := []map[string]string{}
 
-	for resps := range run(cmd) {
+	all, err := runAll(cmd)
+	for _, resps := range all {
 		for _, resp := range resps.Resp {
 			if resp.Error != "" {
 				log.Errorln(resp.Error)
@@ -76,5 +89,5 @@ func runTabular(cmd *Command) []map[string]string {
 		}
 	}
 
-	return res
+	return res, err
 }
