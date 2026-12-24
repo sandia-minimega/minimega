@@ -76,12 +76,14 @@ func main() {
 		log.Fatal("mkdir base path: %v", err)
 	}
 
-	// start the domain socket service
-	go commandSocketStart()
-
-	// signal handling
+	// signal handling, before the socket exists: a killed daemon leaves its socket
 	sig := make(chan os.Signal, 1024)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+
+	go interfaceStats()
+
+	// start the domain socket service
+	go commandSocketStart()
 
 	<-sig
 

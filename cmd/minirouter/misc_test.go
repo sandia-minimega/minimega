@@ -13,7 +13,7 @@ import (
 
 // fakeSysClassNet builds a /sys/class/net with one directory per interface,
 // writing its type file unless the type is "".
-func fakeSysClassNet(t *testing.T, ifaces map[string]string) string {
+func fakeSysClassNet(t testing.TB, ifaces map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for name, typ := range ifaces {

@@ -29,7 +29,6 @@ func init() {
 		},
 		Call: handleIP,
 	})
-	go interfaceStats()
 }
 
 func interfaceStats() {
@@ -47,7 +46,7 @@ func interfaceStats() {
 
 // tagInterfaceStats sends the byte counters of each interface to minimega.
 func tagInterfaceStats() error {
-	dirs, err := ioutil.ReadDir("/sys/class/net")
+	dirs, err := ioutil.ReadDir(sysClassNet)
 	if err != nil {
 		return err
 	}
@@ -57,12 +56,12 @@ func tagInterfaceStats() error {
 		if f == "lo" {
 			continue
 		}
-		rx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/rx_bytes"))
+		rx, err := ioutil.ReadFile(filepath.Join(sysClassNet, f, "statistics/rx_bytes"))
 		if err != nil {
 			log.Errorln(err)
 			continue
 		}
-		tx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/tx_bytes"))
+		tx, err := ioutil.ReadFile(filepath.Join(sysClassNet, f, "statistics/tx_bytes"))
 		if err != nil {
 			log.Errorln(err)
 			continue
