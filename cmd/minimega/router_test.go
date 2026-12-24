@@ -269,7 +269,7 @@ func TestInterfaceDelLoopbackFlushesIPs(t *testing.T) {
 	}
 	r.updateIPs = false // simulate a commit
 
-	if err := r.InterfaceDel("2", "", true); err != nil {
+	if err := r.InterfaceDel("2", "11.0.0.1/32", true); err != nil {
 		t.Fatal(err)
 	}
 

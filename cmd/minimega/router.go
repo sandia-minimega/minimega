@@ -689,6 +689,9 @@ func (r *Router) InterfaceDel(n string, i string, lo bool) error {
 			r.updateIPs = true
 			return nil
 		}
+		if ip, ok := r.Loopbacks[network]; !ok || ip != i {
+			return fmt.Errorf("no such network: %v", i)
+		}
 		delete(r.Loopbacks, network)
 		r.updateIPs = true
 		return nil

@@ -200,6 +200,9 @@ func TestRouterErrors(t *testing.T) {
 		// Bug: the index -1 removed each address of the router.
 		{"clear router rtr interface -1", "no such network index: -1"},
 		{"clear router rtr interface -1 10.0.0.1/24", "no such network index: -1"},
+		// Bug: a wrong address removed the loopback address of the index.
+		{"clear router rtr interface 7 11.0.0.2/32 lo", "no such network: 11.0.0.2/32"},
+		{"clear router rtr interface 8 11.0.0.1/32 lo", "no such network: 11.0.0.1/32"},
 		{"clear router rtr dhcp 10.0.0.2", "no such address: 10.0.0.2"},
 		{"clear router rtr dhcp 10.0.0.1 static 00:11:22:33:44:55", "no such mac: 00:11:22:33:44:55"},
 		{"clear router rtr dns 10.0.0.5", "no such ip: 10.0.0.5"},
