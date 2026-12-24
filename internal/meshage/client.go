@@ -78,7 +78,7 @@ func (n *Node) clientHandler(host string) {
 
 	for {
 		var m Message
-		c.conn.SetReadDeadline(time.Now().Add(deadlineMultiplier * n.msaTimeout))
+		c.conn.SetReadDeadline(time.Now().Add(deadlineMultiplier * n.GetMSATimeout()))
 		err := c.dec.Decode(&m)
 		if err != nil {
 			if err != io.EOF && !strings.Contains(err.Error(), "connection reset by peer") {
@@ -90,14 +90,18 @@ func (n *Node) clientHandler(host string) {
 			log.Debug("decoded message: %v: %v", c.name, &m)
 		}
 		if m.Command == ACK {
-			c.ack <- m.ID
+			select {
+			case c.ack <- m.ID:
+			default:
+				log.Warn("client %v: ACK buffer full, dropping ACK %v", host, m.ID)
+			}
 		} else {
 			// send an ack
 			a := Message{
 				Command: ACK,
 				ID:      m.ID,
 			}
-			c.conn.SetWriteDeadline(time.Now().Add(deadlineMultiplier * n.msaTimeout))
+			c.conn.SetWriteDeadline(time.Now().Add(deadlineMultiplier * n.GetMSATimeout()))
 			err := c.enc.Encode(a)
 			if err != nil {
 				if err != io.EOF {
@@ -113,7 +117,9 @@ func (n *Node) clientHandler(host string) {
 	// client has disconnected
 	c.conn.Close()
 	n.clientLock.Lock()
-	delete(n.clients, c.name)
+	if n.clients[c.name] == c {
+		delete(n.clients, c.name)
+	}
 	n.clientLock.Unlock()
 	go n.checkDegree()
 

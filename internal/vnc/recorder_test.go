@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // kbLines returns the lines of a kb file without their delays.
@@ -241,7 +243,7 @@ func TestRecorderClear(t *testing.T) {
 	if info := rec.Info(); len(info) != 0 {
 		t.Fatalf("recordings after Clear: %q", info)
 	}
-	waitUntil(t, "no open connection", func() bool { return f.active.Load() == 0 })
+	polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
 
 	for _, vm := range []string{"vm-1", "vm-2"} {
 		if got, want := kbLines(t, filepath.Join(dir, vm+".kb")), []string{"KeyEvent,true,a"}; !reflect.DeepEqual(got, want) {
@@ -415,7 +417,7 @@ func TestFBRecordStop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitUntil(t, "3 requests", func() bool {
+	polltest.Until(t, "3 requests", func() bool {
 		_, reqs := s.state()
 		return len(reqs) >= 3
 	})

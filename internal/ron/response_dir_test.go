@@ -9,7 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 func newTestServer(t *testing.T, base, subpath string) *Server {
@@ -55,20 +56,12 @@ func writeStdoutResponse(t *testing.T, s *Server, id int, uuid, stdout string) {
 	}
 
 	path := filepath.Join(s.responsePath(&id), uuid, "stdout")
-	deadline := time.Now().Add(5 * time.Second)
 
 	// the file exists before its content is written, so wait for the content
-	for {
-		if data, err := os.ReadFile(path); err == nil && string(data) == stdout {
-			return
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatalf("response handler did not write %v", path)
-		}
-
-		time.Sleep(10 * time.Millisecond)
-	}
+	polltest.Until(t, "the response handler to write "+path, func() bool {
+		data, err := os.ReadFile(path)
+		return err == nil && string(data) == stdout
+	})
 }
 
 func TestNewServerDoesNotCreateResponseDir(t *testing.T) {

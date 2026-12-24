@@ -5,14 +5,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net"
 	"path/filepath"
 	"reflect"
+	"runtime/pprof"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -368,6 +371,18 @@ func TestKVMConnectDialsOncePerQEMU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The monitor of DialSerial sleeps for its redial delay (5 s) before it
+	// sees that the server is gone. This cleanup runs after cc.Destroy.
+	t.Cleanup(func() {
+		polltest.UntilWithin(t, "the serial monitor to end", 15*time.Second, func() bool {
+			var stacks bytes.Buffer
+			if err := pprof.Lookup("goroutine").WriteTo(&stacks, 1); err != nil {
+				t.Fatal(err)
+			}
+
+			return !bytes.Contains(stacks.Bytes(), []byte("internal/ron.(*Server).DialSerial.func"))
+		})
+	})
 	t.Cleanup(cc.Destroy)
 
 	vm := testFlushableKVM(t, 1, "vm-1", "test", VM_RUNNING)

@@ -67,14 +67,19 @@ func noBridges(t *testing.T) {
 	lookupBridge = func(string) (*bridge.Bridge, bool) { return nil, false }
 }
 
-func newTestCaptures() *captures {
-	return &captures{m: map[int]capture{}, counter: NewCounter()}
+func newTestCaptures(t *testing.T) *captures {
+	t.Helper()
+
+	c := &captures{m: map[int]capture{}, counter: NewCounter()}
+	t.Cleanup(c.counter.Stop)
+
+	return c
 }
 
 func TestCaptureStopErrors(t *testing.T) {
 	noBridges(t)
 
-	c := newTestCaptures()
+	c := newTestCaptures(t)
 	c.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: captureTestVM("foo"), Interface: 0})
 	c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
 	c.addCapture(&netflowCapture{Bridge: "br", Path: "x"})
@@ -116,7 +121,7 @@ func TestCaptureStopErrors(t *testing.T) {
 func TestCaptureStopType(t *testing.T) {
 	noBridges(t)
 
-	c := newTestCaptures()
+	c := newTestCaptures(t)
 	c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
 	c.addCapture(&netflowCapture{Bridge: "br", Path: "x"})
 
@@ -132,7 +137,7 @@ func TestCaptureStopType(t *testing.T) {
 func TestCaptureRows(t *testing.T) {
 	noBridges(t)
 
-	c := newTestCaptures()
+	c := newTestCaptures(t)
 	for i := 0; i < 20; i++ {
 		c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br", Path: "/f"}})
 	}

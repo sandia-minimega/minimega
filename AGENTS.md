@@ -76,6 +76,28 @@ Keep `topology.mm` and `topology_test.go` of each group in `tests/live/` in
 sync. Add a live test when a change affects VM lifecycle, networking,
 minirouter, miniccc, or container behavior.
 
+### Writing tests
+
+- Use the standard `testing` package, `go-cmp`, `rapid`, and `goleak`. Do not
+  add testify or a mock generator.
+- For a missing command, skip with [`internal/testenv`](internal/testenv/) and
+  not with `t.Skip`, so that the test fails in CI. A test that needs root calls
+  `RequirePrivileged`. `./scripts/test-privileged.bash <profile>` runs these
+  tests.
+- Wait with [`internal/polltest`](internal/polltest/), not with a loop or a
+  fixed sleep.
+- In `cmd/minimega`, run a command line with `runCmd`, `runCmdOK`, or
+  `runCmdErr` (`runcmd_test.go`). They follow the command socket path.
+- A package whose tests start goroutines has a `TestMain` with
+  `goleak.VerifyTestMain`. Stop what a test starts in `t.Cleanup`.
+- CI fails for a function in `cmd/` or `internal/` that nothing reaches
+  (`./scripts/deadcode.bash`, with the allowlist `scripts/deadcode-allow.txt`).
+  It also fails for a package under its floor in
+  `.github/coverage-floors.yml`, or for a daemon under its floor in
+  `.github/coverage-floors-tier2.yml`. When tests raise the coverage of a
+  package, raise its floor.
+- `./scripts/fuzz.bash` runs each fuzz target for `FUZZTIME` (default 2m).
+
 ## Generated files
 
 Regenerate these files; do not edit them.
