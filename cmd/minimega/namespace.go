@@ -127,6 +127,7 @@ type Namespace struct {
 	ccAutoUpdate atomic.Int32
 
 	ccMounts map[string]ccMount
+	ccMu     sync.Mutex // protects ccFilter and ccPrefix
 
 	// optimizations
 	hugepagesMountPath string
@@ -938,8 +939,8 @@ func (n *Namespace) waitLaunch(q *QueuedVMs) {
 // NewCommand takes a command, adds the current filter and prefix, and then
 // sends the command to ron.
 func (ns *Namespace) NewCommand(c *ron.Command) int {
-	c.Filter = ns.ccFilter
-	c.Prefix = ns.ccPrefix
+	c.Filter = ns.getCCFilter()
+	c.Prefix = ns.getCCPrefix()
 
 	// the server changes c from now on
 	id := ns.ccServer.NewCommand(c)

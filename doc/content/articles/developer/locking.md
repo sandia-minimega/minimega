@@ -157,6 +157,7 @@ These locks protect one part of a namespace each:
   both acquire the locks of the bridge.
 - `tapMu` protects the names of the host taps and of the mirrors. Use them only
   with `addName`, `delName`, `hasName`, and `listNames`.
+- `ccMu` protects the `cc` filter and the `cc` prefix.
 
 Do not acquire other minimega locks while you hold one of them.
 

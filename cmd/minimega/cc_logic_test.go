@@ -225,6 +225,20 @@ func ccTVM(t *testing.T, ns *Namespace, id int, name string, g *ccTGuest) *Conta
 	return vm
 }
 
+// Bug: a cc command read the filter and the prefix without a lock.
+func TestCCFilterAndPrefixRace(t *testing.T) {
+	ns := nsTNew(t, "ccrace")
+	nsTRace(
+		func(int) { runCmd(t, ns, "cc filter os=linux") },
+		func(int) { runCmd(t, ns, "cc filter") },
+		func(int) { runCmd(t, ns, "cc prefix p") },
+		func(int) { runCmd(t, ns, "cc prefix") },
+		func(int) { runCmd(t, ns, "cc exec true") },
+		func(int) { runCmd(t, ns, "clear cc filter") },
+		func(int) { runCmd(t, ns, "clear cc prefix") },
+	)
+}
+
 // Bug: at the log level debug, NewCommand read the command after the server had it.
 func TestCCNewCommandLogRace(t *testing.T) {
 	ns := nsTNew(t, "cclog")

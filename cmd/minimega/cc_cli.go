@@ -650,7 +650,7 @@ func cliCCRTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return fmt.Errorf("non-integer dst: %v : %v", c.StringArgs["dst"], err)
 	}
 
-	return ns.ccServer.Reverse(ns.ccFilter, src, c.StringArgs["host"], dst)
+	return ns.ccServer.Reverse(ns.getCCFilter(), src, c.StringArgs["host"], dst)
 }
 
 // rtunnel list
@@ -788,11 +788,11 @@ func cliCCExitCode(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 // prefix
 func cliCCPrefix(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if prefix, ok := c.StringArgs["prefix"]; ok {
-		ns.ccPrefix = prefix
+		ns.setCCPrefix(prefix)
 		return nil
 	}
 
-	resp.Response = ns.ccPrefix
+	resp.Response = ns.getCCPrefix()
 	return nil
 }
 
@@ -847,27 +847,27 @@ func cliCCFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			}
 		}
 
-		ns.ccFilter = filter
+		ns.setCCFilter(filter)
 		return nil
 	}
 
 	// Summary of current filter
-	if ns.ccFilter != nil {
+	if filter := ns.getCCFilter(); filter != nil {
 		resp.Header = []string{"uuid", "hostname", "arch", "os", "ip", "mac", "tags"}
 		row := []string{
-			ns.ccFilter.UUID,
-			ns.ccFilter.Hostname,
-			ns.ccFilter.Arch,
-			ns.ccFilter.OS,
-			fmt.Sprintf("%v", ns.ccFilter.IP),
-			fmt.Sprintf("%v", ns.ccFilter.MAC),
+			filter.UUID,
+			filter.Hostname,
+			filter.Arch,
+			filter.OS,
+			fmt.Sprintf("%v", filter.IP),
+			fmt.Sprintf("%v", filter.MAC),
 		}
 
 		// encode the tags using JSON
-		tags, err := json.Marshal(ns.ccFilter.Tags)
+		tags, err := json.Marshal(filter.Tags)
 		if err != nil {
 			log.Warn("Unable to json marshal tags: %v", err)
-		} else if ns.ccFilter.Tags == nil {
+		} else if filter.Tags == nil {
 			tags = []byte("{}")
 		}
 		row = append(row, string(tags))
@@ -1529,6 +1529,37 @@ func mountRemoteCC(ns *Namespace, vm VM, path string) error {
 	return nil
 }
 
+// getCCFilter returns the filter for new commands. A filter does not change
+// after setCCFilter stores it.
+func (ns *Namespace) getCCFilter() *ron.Filter {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	return ns.ccFilter
+}
+
+func (ns *Namespace) setCCFilter(f *ron.Filter) {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	ns.ccFilter = f
+}
+
+// getCCPrefix returns the prefix for new commands.
+func (ns *Namespace) getCCPrefix() string {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	return ns.ccPrefix
+}
+
+func (ns *Namespace) setCCPrefix(prefix string) {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	ns.ccPrefix = prefix
+}
+
 // clearCCMountCommands creates the fan out of c after clearCCMount(id). mounts
 // has the records from before that call. The host of a VM whose mount failed to
 // unmount must keep its connection, so instead of c it gets the commands in rest
@@ -1573,13 +1604,13 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 
 				switch what {
 				case "filter":
-					ns.ccFilter = nil
+					ns.setCCFilter(nil)
 				case "commands":
 					ns.ccServer.ClearCommands()
 				case "responses":
 					ns.ccServer.ClearResponses()
 				case "prefix":
-					ns.ccPrefix = ""
+					ns.setCCPrefix("")
 				}
 			}
 		}
