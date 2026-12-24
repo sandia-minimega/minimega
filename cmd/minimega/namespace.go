@@ -127,8 +127,9 @@ type Namespace struct {
 	ccAutoUpdate atomic.Int32
 
 	ccMounts map[string]ccMount
-	ccBusy   map[string]int // commands that mount or unmount the VM with the UUID now
-	ccMu     sync.Mutex     // protects ccFilter, ccPrefix, ccMounts, and ccBusy
+	ccStarts map[string]*ccStart // "cc mount" commands that still run, by UUID
+	ccBusy   map[string]int      // commands that mount or unmount the VM with the UUID now
+	ccMu     sync.Mutex          // protects ccFilter, ccPrefix, ccMounts, ccStarts, and ccBusy
 
 	// optimizations
 	hugepagesMountPath string
@@ -181,6 +182,7 @@ func NewNamespace(name string) *Namespace {
 		vmConfig:      NewVMConfig(),
 		savedVMConfig: make(map[string]VMConfig),
 		ccMounts:      make(map[string]ccMount),
+		ccStarts:      make(map[string]*ccStart),
 		ccBusy:        make(map[string]int),
 	}
 	ns.VMs.stopVNC = ns.stopVMRecordings
@@ -255,6 +257,7 @@ func (n *Namespace) Destroy() error {
 	}
 
 	// unmount
+	n.stopCCStarts("")
 	n.detachCCMounts()
 
 	// Stop all captures: namespace captures first, with OpStop only
@@ -1425,7 +1428,10 @@ func (ns *Namespace) Start(target string) error {
 	})
 }
 
+// clearCCMount ends each mount that s selects, also one that still starts.
 func (ns *Namespace) clearCCMount(s string) error {
+	ns.stopCCStarts(s)
+
 	var errs []error
 
 	for uuid, mnt := range ns.listCCMounts() {
@@ -1440,6 +1446,16 @@ func (ns *Namespace) clearCCMount(s string) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// stopCCStarts ends each "cc mount" that still runs and that s selects. The guest
+// of such a mount may never answer.
+func (ns *Namespace) stopCCStarts(s string) {
+	for uuid, start := range ns.markCCStarts(s) {
+		ns.endUFS(uuid)
+		<-start.done // short, because the mount has no server now
+		ns.endCCMount(uuid)
+	}
 }
 
 // unmountCC ends mnt, the mount of the VM with the UUID, and removes its record.

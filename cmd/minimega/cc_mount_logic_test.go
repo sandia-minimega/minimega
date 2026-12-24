@@ -259,8 +259,23 @@ func TestDestroyDetachesCCMounts(t *testing.T) {
 		return nil
 	}
 
+	// a mount that still starts ends too
+	other := &ccTGuest{}
+	ccTVM(t, ns, 2, "other", other).State = VM_QUIT
+	started := make(chan struct{})
+	ccTMount(t, func(addr string, port int, _ string) error {
+		started <- struct{}{}
+		_, err := ccTDial9p(addr, port)
+		other.conn.Close()
+		return err
+	})
+	res := cc2TStart(t, ns, "cc mount other "+t.TempDir(), started)
+
 	vm.State = VM_QUIT // a fake VM has no process to kill
 	runCmdOK(t, nil, "clear namespace mountgone")
+	if got := cc2TEnd(t, res); got != errCCMountStopped.Error() {
+		t.Errorf("error of the mount that still started = %q, want %q", got, errCCMountStopped)
+	}
 	slices.Sort(got)
 	if want := []string{"/b", dir}; !slices.Equal(got, want) {
 		t.Errorf("detached %v, want %v", got, want)
@@ -729,7 +744,7 @@ func TestCCMountOneAtATime(t *testing.T) {
 	if rows := ccTTable(t, ns, "cc mount"); rows != nil {
 		t.Errorf("cc mount during the mount = %v, want no rows", rows)
 	}
-	runCmdOK(t, ns, "clear cc mount vm") // there is no mount yet
+	runCmdOK(t, ns, "clear cc mount other")
 	finish <- struct{}{}
 	if err := <-first; err != "" {
 		t.Errorf("first mount: %v", err)
@@ -771,7 +786,283 @@ func TestCCMountRace(t *testing.T) {
 		func(int) { runCmd(t, ns, "clear cc mount vm") },
 		func(int) { runCmd(t, ns, "clear cc") },
 	)
-	if len(ns.ccBusy) != 0 {
-		t.Errorf("claims after the commands = %v, want none", ns.ccBusy)
+	if len(ns.ccBusy) != 0 || len(ns.ccStarts) != 0 {
+		t.Errorf("claims after the commands = %v and %v, want none", ns.ccBusy, ns.ccStarts)
+	}
+}
+
+// cc2TStart runs "cc mount" and waits until started gives a value, which the
+// fake mount sends. It returns the channel for the error of the command.
+func cc2TStart(t *testing.T, ns *Namespace, cmd string, started <-chan struct{}) <-chan string {
+	t.Helper()
+
+	res := make(chan string, 1)
+	go func() { res <- runCmd(t, ns, cmd)[0].Error }()
+	select {
+	case <-started:
+	case err := <-res:
+		t.Fatalf("%v ended before the mount: error = %q", cmd, err)
+	}
+
+	return res
+}
+
+// cc2TEnd returns the error of the "cc mount" that cc2TStart started.
+func cc2TEnd(t *testing.T, res <-chan string) (err string) {
+	t.Helper()
+	polltest.Within(t, "cc mount ends", func() { err = <-res })
+	return err
+}
+
+// Bug: a "cc mount" of a guest that never answers did not end, and no clear
+// found it.
+func TestClearCCMountEndsStart(t *testing.T) {
+	ns := nsTNew(t, "mountstart")
+	g := &ccTGuest{} // without a root, it does not answer
+	vm := ccTVM(t, ns, 1, "vm", g)
+	started := make(chan struct{})
+	ccTMount(t, func(addr string, port int, _ string) error {
+		started <- struct{}{}
+		// as in the kernel, the wait for the guest ends with the connection
+		_, err := ccTDial9p(addr, port)
+		return err
+	})
+	nsTUnmount(t, func(path string) error { t.Errorf("unmount of %v", path); return nil })
+	dir := t.TempDir()
+
+	var modes []int
+	for _, cmd := range []string{"clear cc mount vm", "clear cc mount " + vm.UUID, "clear cc mount " + dir, "clear cc mount", "clear cc"} {
+		res := cc2TStart(t, ns, "cc mount vm "+dir, started)
+		runCmdOK(t, ns, "clear cc mount other")
+		select {
+		case err := <-res:
+			t.Fatalf("a clear of another mount ended the mount: %v", err)
+		default:
+		}
+
+		// after the clear, the next cc mount can start at once
+		runCmdOK(t, ns, cmd)
+		if got := cc2TEnd(t, res); got != errCCMountStopped.Error() {
+			t.Errorf("error of cc mount after %v = %q, want %q", cmd, got, errCCMountStopped)
+		}
+		if rows := ccTTable(t, ns, "cc mount"); rows != nil || len(ns.ccBusy) != 0 || len(ns.ccStarts) != 0 {
+			t.Errorf("after %v: mounts %v, claims %v and %v, want none", cmd, rows, ns.ccBusy, ns.ccStarts)
+		}
+		modes = append(modes, ron.UFS_OPEN, ron.UFS_CLOSE)
+		g.waitUFS(t, modes...)
+	}
+}
+
+// The kernel ends the mount when a clear ends the session, also when it waits for
+// the guest.
+func TestClearCCMountEndsStartKernel(t *testing.T) {
+	testenv.RequirePrivileged(t)
+
+	ns := nsTNew(t, "mountstartkernel")
+	ccTVM(t, ns, 1, "vm", &ccTGuest{}) // it does not answer
+	started := make(chan struct{})
+	mount := ccMountSyscall
+	ccTMount(t, func(addr string, port int, path string) error {
+		started <- struct{}{}
+		return mount(addr, path, "9p", 0, ccMountOpts(port))
+	})
+	dir := t.TempDir()
+
+	for range 5 {
+		res := cc2TStart(t, ns, "cc mount vm "+dir, started)
+		runCmdOK(t, ns, "clear cc mount vm")
+		if got := cc2TEnd(t, res); got == syscall.ENODEV.Error() {
+			t.Skip("the kernel has no 9p")
+		} else if got != errCCMountStopped.Error() {
+			t.Errorf("error of cc mount = %q, want %q", got, errCCMountStopped)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Errorf("mount point = %v, %v, want it empty", entries, err)
+		}
+	}
+}
+
+// A clear can come at each step of "cc mount": before the mount system call, and
+// during one that then succeeds.
+func TestClearCCMountDuringStart(t *testing.T) {
+	ns := nsTNew(t, "mountsteps")
+	ccTMounts(t, "/m")
+	old := unmount
+	t.Cleanup(func() { unmount = old })
+
+	for _, tc := range []struct {
+		name string
+		host string
+		late bool // the clear comes during the system call
+		want []string
+	}{
+		{"before the mount", hostname, false, []string{"disconnect"}},
+		{"during the mount", hostname, true, []string{"mount", "disconnect", "detach"}},
+		{"before the remote mount", "b", false, []string{"disconnect"}},
+		{"during the remote mount", "b", true, []string{"mount", "disconnect", "detach"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start, err := ns.startCCMount("uuid", ccMount{Name: "vm", Addr: tc.host, Path: "/m"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got []string
+			clearStart := func() {
+				for uuid := range ns.markCCStarts("vm") {
+					ns.endCCMount(uuid)
+				}
+			}
+			ccTMount(t, func(string, int, string) error {
+				got = append(got, "mount")
+				clearStart()
+				return nil
+			})
+			unmount = func(path string, flags int) error {
+				if path != "/m" || flags != syscall.MNT_DETACH {
+					t.Errorf("unmount of %v with the flags %v", path, flags)
+				}
+				got = append(got, "detach")
+				return nil
+			}
+
+			if !tc.late {
+				clearStart()
+			}
+			err = ns.finishCCMount("uuid", start, "addr", 1, func() { got = append(got, "disconnect") })
+			if err != errCCMountStopped {
+				t.Errorf("error = %v, want %v", err, errCCMountStopped)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("steps = %v, want %v", got, tc.want)
+			}
+			ns.endCCStart("uuid", start)
+			if len(ns.ccMounts) != 0 || len(ns.ccBusy) != 0 || len(ns.ccStarts) != 0 {
+				t.Errorf("mounts %v, claims %v and %v, want none", ns.ccMounts, ns.ccBusy, ns.ccStarts)
+			}
+		})
+	}
+}
+
+// Bug: a mount that completed during listCCSessions was not in the list, so a
+// clear saw it as gone.
+func TestListCCSessionsDuringMount(t *testing.T) {
+	ns := nsTNew(t, "mountlist")
+	start := &ccStart{ccMount: ccMount{Name: "vm", Addr: "b"}}
+	ns.ccStarts["uuid"] = start
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ns.addCCMount("uuid", start, 1, nil)
+
+			// back to the start in one step
+			ns.ccMu.Lock()
+			delete(ns.ccMounts, "uuid")
+			ns.ccStarts["uuid"] = start
+			ns.ccMu.Unlock()
+		}
+	}()
+
+	lost := 0
+	for i := range 20000 {
+		if len(ns.listCCSessions(i%2 == 0)) != 1 {
+			lost++
+		}
+	}
+	close(stop)
+	<-done
+	if lost > 0 {
+		t.Errorf("%d of 20000 lists do not have the mount", lost)
+	}
+}
+
+// The host of the VM has the session of a "cc mount" that still runs, and does
+// not know its path. Bug: when the host missed a clear with the path, the next
+// one did not reach the session either.
+func TestClearCCMountEndsRemoteStart(t *testing.T) {
+	ns := nsTNew(t, "mountstartb")
+	vm := ccTVM(t, ns, 1, "vm", nil)
+	vm.Host = "127.0.0.1"
+	ns.setHosts(map[string]bool{hostname: true, vm.Host: true})
+	ccTPeer(t, func(*minicli.Command, string) (minicli.Responses, error) {
+		return minicli.Responses{{Response: "7"}}, nil
+	})
+	started, finish := make(chan struct{}), make(chan struct{})
+	ccTMount(t, func(string, int, string) error {
+		started <- struct{}{}
+		<-finish
+		return syscall.ECONNRESET
+	})
+	sent := ccTSent(t)
+	dir := t.TempDir()
+
+	const toHost = `mesh send "127.0.0.1" namespace "mountstartb" clear cc mount`
+	for arg, want := range map[string][]string{
+		"":    {toHost},
+		" vm": {toHost + " vm"},
+		// the host does not know the path
+		" " + dir: {toHost + " " + dir, toHost + " " + vm.UUID},
+	} {
+		res := cc2TStart(t, ns, "cc mount vm "+dir, started)
+		sent() // the search for the VM
+
+		runCmdOK(t, ns, "clear cc mount other")
+		if diff := cmp.Diff([]string{toHost + " other"}, sent()); diff != "" {
+			t.Errorf("commands of the clear of another mount (-want +got):\n%s", diff)
+		}
+
+		slices.Sort(want)
+		for i := range 2 {
+			runCmdOK(t, ns, "clear cc mount"+arg)
+			if diff := cmp.Diff(want, sent()); diff != "" {
+				t.Errorf("commands of clear %d with clear cc mount%v (-want +got):\n%s", i+1, arg, diff)
+			}
+		}
+		runCmdOK(t, ns, "clear cc mount other")
+		if diff := cmp.Diff([]string{toHost + " other"}, sent()); diff != "" {
+			t.Errorf("commands of the clear of another mount after clear cc mount%v (-want +got):\n%s", arg, diff)
+		}
+		finish <- struct{}{}
+		if got := cc2TEnd(t, res); got != errCCMountStopped.Error() {
+			t.Errorf("error of cc mount after clear cc mount%v = %q, want %q", arg, got, errCCMountStopped)
+		}
+		sent()
+	}
+}
+
+// A host with a mount that is in use gets a clear of each other mount, also of one
+// that still starts and that a clear marked before.
+func TestClearCCEndsRemoteStartOfBusyHost(t *testing.T) {
+	ns := nsTNew(t, "mountstartbusy")
+	ns.setHosts(map[string]bool{"b": true})
+	nsTUnmount(t, func(string) error { return syscall.EBUSY })
+	ns.ccMounts["uuid-a"] = ccMount{Name: "a", Addr: "b:1", Path: "/a"}
+	if _, err := ns.startCCMount("uuid-s", ccMount{Name: "s", Addr: "b", Path: "/s"}); err != nil {
+		t.Fatal(err)
+	}
+	sent := ccTSent(t)
+
+	const toB = `mesh send "b" namespace "mountstartbusy" clear cc `
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"clear cc", []string{toB + "commands", toB + "filter", toB + "mount uuid-s", toB + "prefix", toB + "responses"}},
+		{"clear cc", []string{toB + "commands", toB + "filter", toB + "mount uuid-s", toB + "prefix", toB + "responses"}},
+		{"clear cc mount", []string{toB + "mount uuid-s"}},
+		{"clear cc mount a", nil},
+	} {
+		if got, want := runCmdErr(t, ns, tc.cmd), "unable to unmount /a: device or resource busy"; got != want {
+			t.Errorf("%v: error = %q, want %q", tc.cmd, got, want)
+		}
+		if diff := cmp.Diff(tc.want, sent()); diff != "" {
+			t.Errorf("commands of %v (-want +got):\n%s", tc.cmd, diff)
+		}
 	}
 }

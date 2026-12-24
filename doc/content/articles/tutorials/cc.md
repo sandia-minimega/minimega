@@ -477,6 +477,9 @@ A VM can have only one mount. A second `cc mount` of the VM returns an error,
 also while the first one still runs. To mount the VM again, run `clear cc mount`
 first.
 
+`clear cc mount` also ends a `cc mount` that still runs, for example because the
+guest does not answer.
+
 <a id="TOC_6."></a>
 
 ## Examining Responses

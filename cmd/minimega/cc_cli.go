@@ -42,6 +42,20 @@ func (m ccMount) matches(uuid, s string) bool {
 	return s == "" || s == uuid || s == m.Name || s == m.Path
 }
 
+// ccStart is a "cc mount" that still runs.
+type ccStart struct {
+	// ccMount is the record that the mount gets. Its Addr has only the host.
+	ccMount
+
+	serves  bool // a clear can end the UFS session, protected by ccMu
+	stopped bool // a clear ends the mount, protected by ccMu
+
+	done chan struct{} // closed when the command has ended
+}
+
+// errCCMountStopped is the error of a "cc mount" that a clear ended.
+var errCCMountStopped = errors.New("a clear ended the mount before it was ready")
+
 func init() {
 	// for serializing Data across the mesh
 	gob.Register([]ron.Command{})
@@ -164,6 +178,8 @@ filesystem is mounted to the local machine at the provided path. "cc mount"
 without arguments displays the existing mounts. Users can use "clear cc mount"
 to unmount the filesystem of one or all VMs. This should be done before killing
 or stopping the VM ("clear namespace <name>" will handle this automatically).
+"clear cc mount" also ends a "cc mount" that still runs, for example because the
+guest does not answer.
 
 "cc tunnel" allows users to tunnel TCP connections to a local port through a VM
 to a remote port. The local port will be created on the minimega cluster host
@@ -1531,13 +1547,14 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 func mountCC(ns *Namespace, vm VM, path string, resp *minicli.Response) error {
 	uuid := vm.GetUUID()
 
-	if err := ns.startCCMount(uuid); err != nil {
+	start, err := ns.startCCMount(uuid, ccMount{Name: vm.GetName(), Addr: vm.GetHost(), Path: path})
+	if err != nil {
 		return err
 	}
-	defer ns.endCCMount(uuid)
+	defer ns.endCCStart(uuid, start)
 
 	if vm.GetHost() != hostname {
-		return mountRemoteCC(ns, vm, path)
+		return mountRemoteCC(ns, uuid, start)
 	}
 
 	// Start UFS
@@ -1548,32 +1565,17 @@ func mountCC(ns *Namespace, vm VM, path string, resp *minicli.Response) error {
 
 	log.Debug("ufs for %v started on %v", uuid, port)
 
-	if path == "" {
+	err = ns.finishCCMount(uuid, start, "127.0.0.1", port, func() { ns.endUFS(uuid) })
+	if err == nil && path == "" {
 		resp.Response = strconv.Itoa(port)
-	} else {
-		log.Info("mount for %v from :%v to %v", uuid, port, path)
-
-		if err := ccMountSyscall("127.0.0.1", path, "9p", 0, ccMountOpts(port)); err != nil {
-			if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
-				// zombie UFS
-				log.Error("unable to disconnect ufs for %v: %v", uuid, err)
-			}
-			return err
-		}
 	}
 
-	ns.addCCMount(uuid, ccMount{
-		Name: vm.GetName(),
-		Addr: fmt.Sprintf("%v:%v", vm.GetHost(), port),
-		Path: path,
-	})
-
-	return nil
+	return err
 }
 
-// mountRemoteCC mounts the filesystem of vm, which runs on a different host.
-func mountRemoteCC(ns *Namespace, vm VM, path string) error {
-	uuid, host := vm.GetUUID(), vm.GetHost()
+// mountRemoteCC does the mount of start for a VM that runs on a different host.
+func mountRemoteCC(ns *Namespace, uuid string, start *ccStart) error {
+	host := start.Addr
 
 	respChan, err := ccMountSend(ccMountCommand(ns, uuid), host)
 	if err != nil {
@@ -1591,7 +1593,7 @@ func mountRemoteCC(ns *Namespace, vm VM, path string) error {
 
 			if resp.Error == "timed out" {
 				// from meshageSend, which does not stop the command on the host
-				err = fmt.Errorf("timed out: %v can still start the session, run `clear cc mount %v` to end it", host, quoteArg(vm.GetName()))
+				err = fmt.Errorf("timed out: %v can still start the session, run `clear cc mount %v` to end it", host, quoteArg(start.Name))
 			} else if resp.Error != "" {
 				err = errors.New(resp.Error)
 			} else {
@@ -1606,32 +1608,59 @@ func mountRemoteCC(ns *Namespace, vm VM, path string) error {
 		return errors.New("unable to find UFS port")
 	}
 
-	log.Info("remote mount for %v from %v:%v to %v", uuid, host, port, path)
-
-	addr, err := net.ResolveIPAddr("ip", host)
-	if err == nil {
-		log.Info("resolved host %v to %v", host, addr)
-
-		// do the (remote) mount
-		err = ccMountSyscall(addr.IP.String(), path, "9p", 0, ccMountOpts(port))
-	}
-	if err != nil {
-		// the host of the VM still has the session, and refuses the next mount
+	// the host of the VM has the session, and refuses the next mount
+	disconnect := func() {
 		cmds := namespaceHostCommands(ns, []string{host}, minicli.MustCompile("clear cc mount "+quoteArg(uuid)))
 		if err := consume(runCommands(cmds...)); err != nil {
 			log.Error("unable to disconnect ufs for %v on %v: %v", uuid, host, err)
 		}
+	}
 
+	addr, err := net.ResolveIPAddr("ip", host)
+	if err != nil {
+		disconnect()
 		return err
 	}
 
-	ns.addCCMount(uuid, ccMount{
-		Name: vm.GetName(),
-		Addr: fmt.Sprintf("%v:%v", host, port),
-		Path: path,
-	})
+	log.Info("resolved host %v to %v", host, addr)
 
-	return nil
+	// do the (remote) mount
+	return ns.finishCCMount(uuid, start, addr.IP.String(), port, disconnect)
+}
+
+// endUFS ends the UFS session of the VM with the UUID, if there is one.
+func (ns *Namespace) endUFS(uuid string) {
+	if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
+		// the client left, or another command ended the session
+		log.Debug("no ufs session for %v: %v", uuid, err)
+	}
+}
+
+// finishCCMount mounts the files that the UFS session at addr and port serves,
+// if start has a path, and adds the record. After an error or a clear, it calls
+// disconnect, which ends the session, and leaves no mount. No lock is held during
+// the mount: the guest may never answer it.
+func (ns *Namespace) finishCCMount(uuid string, start *ccStart, addr string, port int, disconnect func()) error {
+	var err error
+	var mounted bool
+
+	if start.Path != "" && ns.serveCCMount(start) {
+		log.Info("mount for %v from %v:%v to %v", uuid, start.Addr, port, start.Path)
+
+		err = ccMountSyscall(addr, start.Path, "9p", 0, ccMountOpts(port))
+		mounted = err == nil
+	}
+
+	if err = ns.addCCMount(uuid, start, port, err); err == nil {
+		return nil
+	}
+
+	disconnect()
+	if mounted {
+		detachCCMount(start.Path)
+	}
+
+	return err
 }
 
 // getCCFilter returns the filter for new commands. A filter does not change
@@ -1677,11 +1706,43 @@ func (ns *Namespace) listCCMounts() map[string]ccMount {
 	return mounts
 }
 
-func (ns *Namespace) addCCMount(uuid string, mnt ccMount) {
+// listCCSessions is listCCMounts with the mounts that still start. It has the
+// ones that a clear ends only if stopped is true: the host of the VM can have
+// missed that clear.
+func (ns *Namespace) listCCSessions(stopped bool) map[string]ccMount {
 	ns.ccMu.Lock()
 	defer ns.ccMu.Unlock()
 
+	// one lock for both, because addCCMount moves a mount between them
+	mounts := make(map[string]ccMount, len(ns.ccMounts)+len(ns.ccStarts))
+	maps.Copy(mounts, ns.ccMounts)
+	for uuid, start := range ns.ccStarts {
+		if stopped || !start.stopped {
+			mounts[uuid] = start.ccMount
+		}
+	}
+
+	return mounts
+}
+
+// addCCMount adds the record of start, whose mount ended with err. It returns the
+// error of the command. After it, a clear works on the record and not on start.
+func (ns *Namespace) addCCMount(uuid string, start *ccStart, port int, err error) error {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	delete(ns.ccStarts, uuid)
+	if start.stopped {
+		return errCCMountStopped
+	} else if err != nil {
+		return err
+	}
+
+	mnt := start.ccMount
+	mnt.Addr = fmt.Sprintf("%v:%v", start.Addr, port)
 	ns.ccMounts[uuid] = mnt
+
+	return nil
 }
 
 func (ns *Namespace) delCCMount(uuid string) {
@@ -1692,20 +1753,69 @@ func (ns *Namespace) delCCMount(uuid string) {
 }
 
 // startCCMount lets one "cc mount" at a time work on the VM with the UUID, and
-// none during a clear. Call endCCMount after it, before the response.
-func (ns *Namespace) startCCMount(uuid string) error {
+// none during a clear. mnt is the record to be, with only the host in Addr. Call
+// endCCStart after it, before the response.
+func (ns *Namespace) startCCMount(uuid string, mnt ccMount) (*ccStart, error) {
 	ns.ccMu.Lock()
 	defer ns.ccMu.Unlock()
 
 	if mnt, ok := ns.ccMounts[uuid]; ok {
-		return fmt.Errorf("already connected to %v", mnt.Addr)
+		return nil, fmt.Errorf("already connected to %v", mnt.Addr)
 	}
 	if ns.ccBusy[uuid] > 0 {
-		return fmt.Errorf("another command mounts or unmounts the filesystem of vm %v", uuid)
+		return nil, fmt.Errorf("another command mounts or unmounts the filesystem of vm %v", uuid)
 	}
 
+	start := &ccStart{ccMount: mnt, done: make(chan struct{})}
 	ns.ccBusy[uuid]++
-	return nil
+	ns.ccStarts[uuid] = start
+
+	return start, nil
+}
+
+// serveCCMount returns false if a clear ends the mount of start. Otherwise a
+// later clear can end the UFS session if it is on this host. The clear of a
+// session on another host goes to that host.
+func (ns *Namespace) serveCCMount(start *ccStart) bool {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	start.serves = start.Addr == hostname
+	return !start.stopped
+}
+
+// markCCStarts marks each "cc mount" that s selects as stopped. It returns the
+// ones whose UFS session the caller must end, with a claim for each that
+// endCCMount ends. The others read the mark before or after their mount, and end
+// their own session.
+func (ns *Namespace) markCCStarts(s string) map[string]*ccStart {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	res := map[string]*ccStart{}
+	for uuid, start := range ns.ccStarts {
+		if !start.matches(uuid, s) {
+			continue
+		}
+
+		start.stopped = true
+		if start.serves {
+			ns.ccBusy[uuid]++
+			res[uuid] = start
+		}
+	}
+
+	return res
+}
+
+// endCCStart ends the claim of startCCMount.
+func (ns *Namespace) endCCStart(uuid string, start *ccStart) {
+	ns.ccMu.Lock()
+	delete(ns.ccStarts, uuid)
+	ns.ccMu.Unlock()
+
+	ns.endCCMount(uuid)
+	close(start.done)
 }
 
 // startCCUnmount returns false if mnt is no longer a mount of the VM with the
@@ -1722,7 +1832,7 @@ func (ns *Namespace) startCCUnmount(uuid string, mnt ccMount) bool {
 	return true
 }
 
-// endCCMount ends the claim of startCCMount or startCCUnmount.
+// endCCMount ends the claim of startCCUnmount or markCCStarts.
 func (ns *Namespace) endCCMount(uuid string) {
 	ns.ccMu.Lock()
 	defer ns.ccMu.Unlock()
@@ -1734,15 +1844,18 @@ func (ns *Namespace) endCCMount(uuid string) {
 }
 
 // ccMountsByPath returns the UUIDs of the VMs, by host, whose mount is gone after
-// clearCCMount(id) when id is not their name or UUID. The host of such a VM does
-// not know the path, so it needs a clear with the UUID. mounts has the records
-// from before that call.
+// clearCCMount(id) when id is the path. The host of such a VM does not know the
+// path, so it needs a clear with the UUID. mounts is listCCSessions(true) from
+// before that call.
 func (ns *Namespace) ccMountsByPath(id string, mounts map[string]ccMount) map[string][]string {
 	res := map[string][]string{}
-	left := ns.listCCMounts()
+	left := ns.listCCSessions(false)
 	for uuid, mnt := range mounts {
 		host, _, _ := strings.Cut(mnt.Addr, ":")
-		if _, ok := left[uuid]; !ok && host != hostname && !(ccMount{Name: mnt.Name}).matches(uuid, id) {
+		if _, ok := left[uuid]; ok || host == hostname || !mnt.matches(uuid, id) {
+			continue
+		}
+		if !(ccMount{Name: mnt.Name}).matches(uuid, id) {
 			res[host] = append(res[host], uuid)
 		}
 	}
@@ -1750,20 +1863,24 @@ func (ns *Namespace) ccMountsByPath(id string, mounts map[string]ccMount) map[st
 	return res
 }
 
-// clearCCMountCommands creates the fan out of c after clearCCMount(id). mounts
-// has the records from before that call. The host of a VM whose mount failed to
-// unmount must keep its connection, so instead of c it gets the commands in rest
-// and a clear of each mount that is gone.
+// clearCCMountCommands creates the fan out of c after clearCCMount(id). mounts is
+// listCCSessions(true) from before that call. The host of a VM whose mount failed
+// to unmount must keep its connection, so instead of c it gets the commands in
+// rest and a clear of each mount that is gone.
 func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts map[string]ccMount, rest ...string) []*minicli.Command {
 	busy := map[string]bool{}
 	gone := map[string][]string{}
 	byPath := ns.ccMountsByPath(id, mounts)
-	left := ns.listCCMounts()
+	left := ns.listCCSessions(false)
 	for uuid, mnt := range mounts {
+		if !mnt.matches(uuid, id) {
+			continue
+		}
+
 		host, _, _ := strings.Cut(mnt.Addr, ":")
 		if _, ok := left[uuid]; !ok {
 			gone[host] = append(gone[host], "clear cc mount "+quoteArg(uuid))
-		} else if host != hostname && mnt.matches(uuid, id) {
+		} else if host != hostname {
 			busy[host] = true
 		}
 	}
@@ -1831,7 +1948,7 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	}
 
 	// local clean up, clear mounts too (not a sub handler)
-	mounts := ns.listCCMounts()
+	mounts := ns.listCCSessions(true)
 	mountErr := ns.clearCCMount("")
 
 	// fan out behavior, also after a failed unmount
@@ -1852,7 +1969,7 @@ func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	id := c.StringArgs["uuid"]
 
-	mounts := ns.listCCMounts()
+	mounts := ns.listCCSessions(true)
 	err := ns.clearCCMount(id)
 
 	if c.Source != "" {
@@ -1864,8 +1981,14 @@ func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 	} else {
 		var clears []*minicli.Command
 
+		cmds := clearCCMountCommands(ns, c, id, mounts)
+		sent := map[string]bool{}
+		for _, cmd := range cmds {
+			sent[cmd.Original] = true
+		}
+
 		// the other hosts clear their mounts also after a failed unmount
-		for resps := range runCommands(clearCCMountCommands(ns, c, id, mounts)...) {
+		for resps := range runCommands(cmds...) {
 			for _, resp := range resps {
 				if resp.Error != "" && err == nil {
 					err = errors.New(resp.Error)
@@ -1879,7 +2002,12 @@ func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 					}
 
 					for _, uuid := range uuids {
-						clears = append(clears, namespaceHostCommands(ns, []string{host}, minicli.MustCompile("clear cc mount "+quoteArg(uuid)))...)
+						// this host can report a mount that cmds has
+						for _, cmd := range namespaceHostCommands(ns, []string{host}, minicli.MustCompile("clear cc mount "+quoteArg(uuid))) {
+							if !sent[cmd.Original] {
+								clears = append(clears, cmd)
+							}
+						}
 					}
 				}
 			}
