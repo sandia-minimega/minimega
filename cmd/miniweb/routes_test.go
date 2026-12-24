@@ -130,6 +130,36 @@ func TestRoutesNoMinimega(t *testing.T) {
 	})
 }
 
+func TestMinibuilderSave(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+
+	for _, tc := range []struct {
+		body        string
+		status      int
+		disposition string
+		want        string
+	}{
+		{"filename=net.xml&xml=%253Ca%253E", 200, `attachment; filename="net.xml"; filename*=UTF-8''net.xml`, "<a>"},
+		{"xml=a", 200, `attachment; filename="export"; filename*=UTF-8''export`, "a"},
+		// the web UI escapes the name two times
+		{"filename=my%2520net&xml=a", 200, `attachment; filename="my%20net"; filename*=UTF-8''my%20net`, "a"},
+		// a quote ended the name, and the rest was a new parameter
+		{"filename=a%22%3B+b%3D%22c%5C&xml=a", 200, `attachment; filename="a\"; b=\"c\\"; filename*=UTF-8''a%22%3B%20b=%22c%5C`, "a"},
+		{"filename=100%25&xml=a", 200, `attachment; filename="100%"; filename*=UTF-8''100%25`, "a"},
+		// xml with one level of escapes gave 200 and an empty file
+		{"filename=a&xml=width%3D100%25", 400, "", "unable to decode the xml parameter: invalid URL escape \"%\"\n"},
+	} {
+		w := do("POST", "/minibuilder/save", tc.body, form...)
+		if got := w.Body.String(); w.Code != tc.status || got != tc.want {
+			t.Errorf("%v: %v %q, want %v %q", tc.body, w.Code, got, tc.status, tc.want)
+		}
+		if got := w.Header().Get("Content-Disposition"); got != tc.disposition {
+			t.Errorf("%v: Content-Disposition = %v, want %v", tc.body, got, tc.disposition)
+		}
+	}
+}
+
 // fileMinimega answers the commands for one file, a b.txt, with parts of it.
 func fileMinimega(t *testing.T, parts ...miniclient.Response) {
 	fakeMinimega(t, func(cmd string) []miniclient.Response {

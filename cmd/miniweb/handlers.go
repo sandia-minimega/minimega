@@ -876,6 +876,9 @@ func isAndroidVM(r *http.Request, name string) bool {
 	return ok && vmType == "android"
 }
 
+// dispositionEscaper escapes the quoted file name in a Content-Disposition header.
+var dispositionEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 func minibuilderHandler(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(r.URL.Path, "/")
 	lp := parts[len(parts)-1]
@@ -900,11 +903,19 @@ func minibuilderHandler(w http.ResponseWriter, r *http.Request) {
 		data, err := url.QueryUnescape(r.FormValue("xml"))
 		if err != nil {
 			log.Warn("Unable to decode XML")
+			http.Error(w, "unable to decode the xml parameter: "+err.Error(), http.StatusBadRequest)
+			return
 		}
 
 		w.Header().Set("Content-Type", "text/plain")
 
-		dis := fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s", fname, fname)
+		// the web UI escapes the name one more time
+		name, err := url.PathUnescape(fname)
+		if err != nil {
+			name = fname
+		}
+
+		dis := fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s", dispositionEscaper.Replace(fname), url.PathEscape(name))
 		w.Header().Set("Content-Disposition", dis)
 		w.WriteHeader(http.StatusOK)
 
