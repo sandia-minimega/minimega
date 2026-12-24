@@ -118,11 +118,11 @@ To add a DNS entry:
 
 To see upstream DNS servers:
 
-	dnsmasq configure 0 upstream
+	dnsmasq configure 0 dns upstream
 
 To add an upstream DNS server:
 
-	dnsmasq configure 0 upstream server 1.1.1.1
+	dnsmasq configure 0 dns upstream server 1.1.1.1
 
 To see a list of all DHCP options:
 

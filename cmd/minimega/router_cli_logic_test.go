@@ -466,3 +466,31 @@ func TestRouterDnsmasqValuesOnDnsmasq(t *testing.T) {
 		}
 	}
 }
+
+// Bug: some examples in the help were not commands.
+func TestRouterHelpExamples(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+
+	n := 0
+	for _, h := range slices.Concat(routerCLIHandlers, dnsmasqCLIHandlers) {
+		for _, l := range strings.Split(h.HelpLong, "\n") {
+			cmd, ok := strings.CutPrefix(l, "\t")
+			if !ok || !strings.HasPrefix(cmd, "router ") && !strings.HasPrefix(cmd, "dnsmasq ") {
+				continue
+			}
+			n++
+
+			if _, err := minicli.Compile(cmd); err != nil {
+				t.Errorf("%q: %v", cmd, err)
+			} else if args := strings.Fields(cmd); args[0] == "router" {
+				vm.Name = args[1]
+				if got := runCmd(t, ns, cmd)[0].Error; got != "" {
+					t.Errorf("%q: %v", cmd, got)
+				}
+			}
+		}
+	}
+	if n == 0 {
+		t.Error("the help has no examples")
+	}
+}

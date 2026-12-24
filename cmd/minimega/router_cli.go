@@ -46,9 +46,9 @@ router takes a number of subcommands:
   and DNS server. For example, to serve a range of IPs, with 2 static IPs
   explicitly called out on router with IP 10.0.0.1:
 
-	router vm foo dhcp 10.0.0.0 range 10.0.0.2 10.0.0.254
-	router vm foo dhcp 10.0.0.0 static 00:11:22:33:44:55 10.0.0.10
-	router vm foo dhcp 10.0.0.0 static 00:11:22:33:44:56 10.0.0.11
+	router foo dhcp 10.0.0.0 range 10.0.0.2 10.0.0.254
+	router foo dhcp 10.0.0.0 static 00:11:22:33:44:55 10.0.0.10
+	router foo dhcp 10.0.0.0 static 00:11:22:33:44:56 10.0.0.11
 
   The router can instead relay DHCP requests that arrive on one of its
   addresses to one or more DHCP servers elsewhere in the experiment. Relaying
@@ -92,7 +92,7 @@ router takes a number of subcommands:
   next-hop, and optionally a name for this router. For example to specify a
   static route(s):
 
-	router foo route static 0.0.0.0/0 10.0.0.1 default-route
+	router foo route static 0.0.0.0/0 10.0.0.1 default_route
 
   OSPF routes include an area and a network index corresponding to the
   interface described in 'vm config net'. You can also specify what networks
@@ -108,11 +108,11 @@ router takes a number of subcommands:
   For example, to advertise specific networks, advertise a static route or
   use a static route as a filter:
 
-	router foo route static 11.0.0.0/24 0 bar-route
-	router foo route static 12.0.0.0/24 0 bar-route
+	router foo route static 11.0.0.0/24 0 bar_route
+	router foo route static 12.0.0.0/24 0 bar_route
 	router foo route ospf 0 export 10.0.0.0/24
-	router foo route ospf 0 export default-route
-	router foo route ospf 0 export bar-route
+	router foo route ospf 0 export default_route
+	router foo route ospf 0 export bar_route
 
   To configure BGP must specify the process name for the specific bgp context, local ip address and AS,
   Neighbor ip address and AS, and what networks need to be advertised
@@ -121,14 +121,14 @@ router takes a number of subcommands:
   and you want to advertise network 10.0.0.0/24:
 
 	router foo route static 10.0.0.0/24 0 foo_out
-	router foo bgp bar local 10.0.0.1 100
-	router foo bgp bar neighbor 20.0.0.1 200
-	router foo bgp bar export filter foo_out
+	router foo route bgp bar local 10.0.0.1 100
+	router foo route bgp bar neighbor 20.0.0.1 200
+	router foo route bgp bar export filter foo_out
 
   You can set up route reflection for BGP by using the rrclient command for that process.
   By using the command it indicates that the peer is a bgp client:
 
-	router foo bgp bar rrclient
+	router foo route bgp bar rrclient
 
 - 'rid': Sets the 32 bit router ID for the router. Typically this ID is unique
   across the organization's network and is used for various routing protocols ie OSPF
