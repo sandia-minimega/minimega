@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,5 +95,67 @@ func TestCommandSocketServeAcceptError(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not stop on closed listener")
+	}
+}
+
+// serve starts the command socket of minirouter. It returns the path of the
+// socket, and a channel that gets a value when minirouter closes a connection,
+// which it does after the commands of the connection.
+func serve(t *testing.T) (path string, closed chan struct{}) {
+	t.Helper()
+
+	path = filepath.Join(t.TempDir(), "minirouter")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, ended := make(chan struct{}, 10), make(chan struct{})
+	go func() {
+		defer close(ended)
+		commandSocketServe(countListener{l, closed})
+	}()
+	t.Cleanup(func() {
+		l.Close()
+		<-ended
+	})
+
+	return path, closed
+}
+
+// countListener reports each connection that the server closes.
+type countListener struct {
+	net.Listener
+	closed chan struct{}
+}
+
+type countConn struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (l countListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return countConn{c, l.closed}, err
+}
+
+func (c countConn) Close() error {
+	defer func() { c.closed <- struct{}{} }()
+	return c.Conn.Close()
+}
+
+// Bug: update did not return the error of the copy.
+func TestUpdateErrors(t *testing.T) {
+	newGuest(t)
+	path, _ := serve(t)
+
+	dir := t.TempDir()
+	for _, tc := range []struct{ path, file, want string }{
+		{filepath.Join(dir, "gone"), dir, "connect: no such file or directory"},
+		{path, filepath.Join(dir, "gone"), "open " + dir + "/gone: no such file or directory"},
+		{path, dir, "read " + dir + ": is a directory"},
+	} {
+		if err := update(tc.path, tc.file); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("update(%q, %q) = %v, want %q", tc.path, tc.file, err, tc.want)
+		}
 	}
 }

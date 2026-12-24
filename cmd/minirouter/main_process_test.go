@@ -160,3 +160,32 @@ func TestMainDaemon(t *testing.T) {
 		t.Errorf("the socket after the end of the daemon: %v", err)
 	}
 }
+
+func TestMainErrors(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	full := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(full, "minirouter", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		// Bug: minirouter -u succeeded when no daemon got the config
+		{"update with no daemon", []string{"-path", dir, "-u", file}, "minirouter: connect: no such file or directory"},
+		{"base path is a file", []string{"-path", file}, "mkdir base path: mkdir " + file + ": not a directory"},
+		{"force with a folder", []string{"-path", full, "-force"}, "minirouter: directory not empty"},
+		{"path is too long", []string{"-path", filepath.Join(dir, strings.Repeat("x", 120))}, "commandSocketStart: listen unix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mainProcess(t, append(tc.args, "-miniccc", "")...).wait(t, 1, tc.want)
+		})
+	}
+}

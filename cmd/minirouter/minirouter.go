@@ -49,7 +49,7 @@ func main() {
 
 		err := update(filepath.Join(*f_path, "minirouter"), *f_u)
 		if err != nil {
-			log.Errorln(err)
+			log.Fatalln(err)
 		}
 
 		return
