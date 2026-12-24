@@ -272,7 +272,7 @@ also measures coverage:
    the container with `docker stop`, so that both processes exit and write
    their counters.
 3. The job runs the unit tests of the daemons (`cmd/minimega`, `cmd/miniccc`,
-   `cmd/miniweb`, and `cmd/minirouter`) as root.
+   `cmd/miniweb`, `cmd/minirouter`, and `cmd/rond`) as root.
 4. It merges both profiles. If a daemon is under its floor in
    `.github/coverage-floors-tier2.yml`, the job fails.
 

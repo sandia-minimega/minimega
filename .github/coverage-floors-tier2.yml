@@ -11,13 +11,12 @@ threshold:
 override:
   # Tier 2: daemons (goal 80%)
   - path: ^cmd/miniccc$
-    threshold: 23
+    threshold: 95
   - path: ^cmd/minimega$
     threshold: 97
   - path: ^cmd/minirouter$
-    threshold: 14
+    threshold: 98
   - path: ^cmd/miniweb$
-    threshold: 58
-  # no tests yet: when it gets some, add it to the package tests of live.yml
+    threshold: 96
   - path: ^cmd/rond$
-    threshold: 0
+    threshold: 97

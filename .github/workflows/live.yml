@@ -195,7 +195,7 @@ jobs:
 
       - name: Run the Tier 2 package tests
         if: success() && env.COVER == 'true'
-        run: ./scripts/test-privileged.bash live-coverage/tier2.out cmd/minimega cmd/miniccc cmd/miniweb cmd/minirouter
+        run: ./scripts/test-privileged.bash live-coverage/tier2.out cmd/minimega cmd/miniccc cmd/miniweb cmd/minirouter cmd/rond
 
       - name: Check the Tier 2 coverage floors
         if: success() && env.COVER == 'true'
