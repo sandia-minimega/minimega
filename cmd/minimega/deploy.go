@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -71,9 +72,13 @@ exit or act as a client.`,
 	},
 }
 
-var deployFlags []string
-var deployStdout string
-var deployStderr string
+var (
+	// deployLock protects the three settings
+	deployLock   sync.Mutex
+	deployFlags  []string
+	deployStdout string
+	deployStderr string
+)
 
 func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	hosts := c.StringArgs["hosts"]
@@ -81,29 +86,34 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	sudo := c.BoolArgs["sudo"]
 	flagsList := c.ListArgs["minimega"]
 
+	// pathSetting returns the setting, or stores the argument "path" in it
+	pathSetting := func(setting *string) {
+		deployLock.Lock()
+		defer deployLock.Unlock()
+
+		if path := c.StringArgs["path"]; path == "" {
+			resp.Response = *setting
+		} else {
+			*setting = path
+		}
+	}
+
 	if c.BoolArgs["flags"] {
 		if flagsList == nil {
 			resp.Response = deployGetFlags()
 			return nil
 		}
 
+		deployLock.Lock()
+		defer deployLock.Unlock()
+
 		deployFlags = flagsList
 		return nil
 	} else if c.BoolArgs["stdout"] {
-		if c.StringArgs["path"] == "" {
-			resp.Response = deployStdout
-			return nil
-		}
-
-		deployStdout = c.StringArgs["path"]
+		pathSetting(&deployStdout)
 		return nil
 	} else if c.BoolArgs["stderr"] {
-		if c.StringArgs["path"] == "" {
-			resp.Response = deployStderr
-			return nil
-		}
-
-		deployStderr = c.StringArgs["path"]
+		pathSetting(&deployStderr)
 		return nil
 	}
 
@@ -164,13 +174,15 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 	flags := deployGetFlags()
 	log.Debug("minimega flags: %v", flags)
 
-	stdout := "/dev/null"
-	if deployStdout != "" {
-		stdout = deployStdout
+	deployLock.Lock()
+	stdout, stderr := deployStdout, deployStderr
+	deployLock.Unlock()
+
+	if stdout == "" {
+		stdout = "/dev/null"
 	}
-	stderr := "/dev/null"
-	if deployStderr != "" {
-		stderr = deployStderr
+	if stderr == "" {
+		stderr = "/dev/null"
 	}
 
 	var minimegaCommand string
@@ -200,8 +212,12 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 }
 
 func deployGetFlags() string {
-	if deployFlags != nil {
-		f := strings.Join(deployFlags, " ")
+	deployLock.Lock()
+	flags := deployFlags
+	deployLock.Unlock()
+
+	if flags != nil {
+		f := strings.Join(flags, " ")
 
 		if !strings.Contains(f, "nostdin") {
 			f += " -nostdin=true"
@@ -244,6 +260,9 @@ func deployFlagArgs(fs *flag.FlagSet, headnode string) []string {
 }
 
 func cliDeployClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	deployLock.Lock()
+	defer deployLock.Unlock()
+
 	deployFlags = nil
 	return nil
 }

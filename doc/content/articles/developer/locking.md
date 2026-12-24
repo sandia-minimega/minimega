@@ -213,6 +213,13 @@ the texts need. You can hold `namespaceLock` or `VM.lock` when you call
 `meshageVMWaitersLock` protects the list of the launches that wait for a peer.
 Do not acquire another lock, and do not send a message, while you hold it.
 
+<a id="TOC_1.2.13."></a>
+
+#### `deployLock`
+
+`deployLock` protects the flags, stdout, and stderr of `deploy`. Do not acquire
+another lock, and do not send a message, while you hold it.
+
 <a id="TOC_1.3."></a>
 
 ### Hierarchy of locks
