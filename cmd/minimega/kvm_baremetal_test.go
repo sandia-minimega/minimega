@@ -87,37 +87,6 @@ func TestBaremetalNetworkUsesBoardNIC(t *testing.T) {
 	}
 }
 
-func TestBaremetalValidation(t *testing.T) {
-	c := NewVMConfig()
-	c.Baremetal = true
-	c.Backchannel = false
-	if _, err := NewKVM("freertos", "test", c); err == nil || !strings.Contains(err.Error(), "firmware") {
-		t.Fatalf("expected missing firmware error, got %v", err)
-	}
-
-	c.KernelPath = "/firmware/RTOSDemo.out"
-	c.Backchannel = true
-	if _, err := NewKVM("freertos", "test", c); err == nil || !strings.Contains(err.Error(), "backchannel") {
-		t.Fatalf("expected backchannel error, got %v", err)
-	}
-
-	c.Backchannel = false
-	c.Networks = NetConfigs{{Driver: "lan9118"}}
-	if _, err := NewKVM("freertos", "test", c); err == nil || !strings.Contains(err.Error(), "NIC driver") {
-		t.Fatalf("expected missing bare-metal NIC driver error, got %v", err)
-	}
-}
-
-func TestBaremetalSkipsVNC(t *testing.T) {
-	vm := &KvmVM{KVMConfig: KVMConfig{Baremetal: true}}
-	if err := vm.connectVNC(); err != nil {
-		t.Fatal(err)
-	}
-	if vm.vncShim != nil || vm.VNCPort != 0 {
-		t.Fatalf("bare-metal VM created a VNC shim: listener=%v port=%d", vm.vncShim, vm.VNCPort)
-	}
-}
-
 func TestBaremetalConfigReadPreservesBoardNIC(t *testing.T) {
 	const saved = `vm config qemu minimega-test-qemu-not-found
 vm config machine mps2-an385

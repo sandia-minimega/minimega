@@ -50,3 +50,43 @@ func TestCommandCopy(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, c)
 	}
 }
+
+func TestFilterString(t *testing.T) {
+	for _, tc := range []struct {
+		filter *Filter
+		want   string
+	}{
+		{nil, ""},
+		{&Filter{}, ""},
+		{
+			&Filter{UUID: "a", Hostname: "b", Arch: "c", OS: "d", IP: "e", MAC: "f", Tags: map[string]string{"k": "v"}},
+			"uuid=a && hostname=b && arch=c && os=d && ip=e && mac=f && k=v",
+		},
+	} {
+		if got := tc.filter.String(); got != tc.want {
+			t.Errorf("String of %#v = %q, want %q", tc.filter, got, tc.want)
+		}
+	}
+}
+
+func TestClientMatches(t *testing.T) {
+	c := &Client{UUID: "a", Hostname: "b", Arch: "amd64", OS: "linux"}
+
+	for _, tc := range []struct {
+		filter Filter
+		want   bool
+	}{
+		{Filter{UUID: "a", Hostname: "b", Arch: "amd64", OS: "linux"}, true},
+		{Filter{UUID: "x"}, false},
+		{Filter{Hostname: "x"}, false},
+		{Filter{Arch: "amd64"}, true},
+		{Filter{Arch: "arm64"}, false},
+		{Filter{OS: "linux"}, true},
+		{Filter{OS: "windows"}, false},
+		{Filter{Arch: "amd64", OS: "windows"}, false},
+	} {
+		if got := c.Matches(&tc.filter); got != tc.want {
+			t.Errorf("Matches(%v) = %v, want %v", &tc.filter, got, tc.want)
+		}
+	}
+}

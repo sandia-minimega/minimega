@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -34,17 +36,27 @@ func (q *Conn) Message() map[string]interface{} {
 
 // Connect to a qmp socket.
 func Dial(s string) (Conn, error) {
+	return DialDeadline(s, time.Time{})
+}
+
+// DialDeadline is Dial with an absolute time limit for the handshake. A zero
+// deadline is no limit. The deadline has no effect on a Conn that is ready.
+func DialDeadline(s string, deadline time.Time) (Conn, error) {
 	var q Conn
-	err := q.connect(s)
+	err := q.connect(s, deadline)
 	return q, err
 }
 
-func (q *Conn) connect(s string) error {
+func (q *Conn) connect(s string, deadline time.Time) error {
 	log.Debug("qmp connect: %v", s)
 
 	q.socket = s
 	conn, err := net.Dial("unix", q.socket)
 	if err != nil {
+		return err
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
 		return err
 	}
 	q.conn = conn
@@ -78,6 +90,10 @@ func (q *Conn) connect(s string) error {
 		conn.Close()
 		return errors.New("failed success")
 	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return err
+	}
 
 	go q.reader()
 
@@ -87,6 +103,9 @@ func (q *Conn) connect(s string) error {
 }
 
 func success(v map[string]interface{}) bool {
+	if v == nil {
+		return false
+	}
 	for k, e := range v {
 		if k != "return" {
 			return false
@@ -162,7 +181,21 @@ func (q *Conn) Status() (map[string]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.(map[string]interface{}), nil
+	r, ok := status.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-status response: %v", v)
+	}
+	return r, nil
+}
+
+// refused returns the error msg for the reply v of a command that failed, with
+// the text of QEMU when v has one.
+func refused(msg string, v map[string]interface{}) error {
+	e, _ := v["error"].(map[string]interface{})
+	if desc, _ := e["desc"].(string); desc != "" {
+		return fmt.Errorf("%v: %v", msg, desc)
+	}
+	return errors.New(msg)
 }
 
 func (q *Conn) Start() error {
@@ -178,7 +211,7 @@ func (q *Conn) Start() error {
 	}
 	v := <-q.messageSync
 	if !success(v) {
-		return errors.New("could not start VM")
+		return refused("could not start VM", v)
 	}
 	return nil
 }
@@ -196,7 +229,7 @@ func (q *Conn) Stop() error {
 	}
 	v := <-q.messageSync
 	if !success(v) {
-		return errors.New("could not stop VM")
+		return refused("could not stop VM", v)
 	}
 	return nil
 }
@@ -335,6 +368,16 @@ func (q *Conn) SaveDisk(path, device string) error {
 	return nil
 }
 
+// ShellQuote quotes path for the shell that runs an "exec:" URI. It returns a
+// path with no character that is special to the shell as it is.
+func ShellQuote(path string) string {
+	if path != "" && !strings.ContainsAny(path, " \t\n|&;<>()$`\\\"'*?[]{}#~!^") {
+		return path
+	}
+
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
 func (q *Conn) MigrateDisk(path string) error {
 	if !q.ready {
 		return ERR_READY
@@ -342,7 +385,7 @@ func (q *Conn) MigrateDisk(path string) error {
 	s := map[string]interface{}{
 		"execute": "migrate",
 		"arguments": map[string]interface{}{
-			"uri": fmt.Sprintf("exec:cat > %v", path),
+			"uri": fmt.Sprintf("exec:cat > %v", ShellQuote(path)),
 		},
 	}
 	err := q.write(s)
@@ -392,7 +435,11 @@ func (q *Conn) QueryBlock() ([]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.([]interface{}), nil
+	r, ok := status.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-block response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
@@ -412,7 +459,11 @@ func (q *Conn) QueryBlockJobs() ([]interface{}, error) {
 	if status == nil {
 		return nil, errors.New("received nil status")
 	}
-	return status.([]interface{}), nil
+	r, ok := status.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid query-block-jobs response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) HumanMonitorCommand(command string) (string, error) {
@@ -434,7 +485,11 @@ func (q *Conn) HumanMonitorCommand(command string) (string, error) {
 	if response == nil {
 		return "", errors.New("received nil response")
 	}
-	return response.(string), nil
+	r, ok := response.(string)
+	if !ok {
+		return "", fmt.Errorf("invalid human-monitor-command response: %v", v)
+	}
+	return r, nil
 }
 
 func (q *Conn) DriveAdd(id, file string) (string, error) {

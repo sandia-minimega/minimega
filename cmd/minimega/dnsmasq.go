@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -33,6 +34,8 @@ type dnsmasqServer struct {
 	Hostnames       map[string]string // map IP to hostname
 	DHCPopts        []string          // DHCP options
 	UpstreamServers []string          // upstream DNS servers to use
+
+	proc *os.Process // dnsmasq child process that minimega started
 }
 
 var (
@@ -42,6 +45,10 @@ var (
 	// dnsmasqLock guards dnsmasqServers: held by the CLI handlers and by the
 	// waiter goroutines that remove exited servers.
 	dnsmasqLock sync.Mutex
+
+	// dnsmasqStartTimeout is how long a start waits for the PID file, which
+	// dnsmasq writes after it read its options and opened its sockets.
+	dnsmasqStartTimeout = time.Second
 )
 
 var dnsmasqCLIHandlers = []minicli.Handler{
@@ -155,18 +162,10 @@ func dnsmasqUpstreamInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-
-		if _, ok := dnsmasqServers[id]; ok {
-			for _, upstream := range dnsmasqServers[id].UpstreamServers {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), upstream})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for _, upstream := range dnsmasqServers[id].UpstreamServers {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), upstream})
 		}
 	}
 }
@@ -182,17 +181,10 @@ func dnsmasqHostInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-		if _, ok := dnsmasqServers[id]; ok {
-			for mac, ip := range dnsmasqServers[id].DHCPhosts {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), mac, ip})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for mac, ip := range dnsmasqServers[id].DHCPhosts {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), mac, ip})
 		}
 	}
 }
@@ -208,17 +200,10 @@ func dnsmasqDNSInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-		if _, ok := dnsmasqServers[id]; ok {
-			for ip, host := range dnsmasqServers[id].Hostnames {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ip, host})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for ip, host := range dnsmasqServers[id].Hostnames {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ip, host})
 		}
 	}
 }
@@ -233,22 +218,15 @@ func dnsmasqDHCPOptionInfo(c *minicli.Command, resp *minicli.Response) {
 			}
 		}
 	} else {
-		id, err := strconv.Atoi(c.StringArgs["ID"])
-		if err != nil {
-			resp.Error = "Invalid dnsmasq ID"
-			return
-		}
-		if _, ok := dnsmasqServers[id]; ok {
-			for _, ent := range dnsmasqServers[id].DHCPopts {
-				resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ent})
-			}
-		} else {
-			resp.Error = "Invalid dnsmasq ID"
+		// cliDnsmasqConfigure checked the ID
+		id, _ := strconv.Atoi(c.StringArgs["ID"])
+		for _, ent := range dnsmasqServers[id].DHCPopts {
+			resp.Tabular = append(resp.Tabular, []string{strconv.Itoa(id), ent})
 		}
 	}
 }
 
-func (d *dnsmasqServer) writeUpstreamServersFile() {
+func (d *dnsmasqServer) writeUpstreamServersFile() error {
 	// Generate the new file contents
 	var upstreamfile string
 	for _, upstream := range d.UpstreamServers {
@@ -256,10 +234,10 @@ func (d *dnsmasqServer) writeUpstreamServersFile() {
 	}
 
 	// ioutil.WriteFile to save it
-	ioutil.WriteFile(filepath.Join(d.Path, "resolv.conf"), []byte(upstreamfile), 0644)
+	return ioutil.WriteFile(filepath.Join(d.Path, "resolv.conf"), []byte(upstreamfile), 0644)
 }
 
-func (d *dnsmasqServer) writeHostFile() {
+func (d *dnsmasqServer) writeHostFile() error {
 	// Generate the new file contents
 	var hostsfile string
 	for ip, host := range d.Hostnames {
@@ -267,7 +245,37 @@ func (d *dnsmasqServer) writeHostFile() {
 	}
 
 	// ioutil.WriteFile to save it
-	ioutil.WriteFile(filepath.Join(d.Hostdir, "hosts"), []byte(hostsfile), 0755)
+	return ioutil.WriteFile(filepath.Join(d.Hostdir, "hosts"), []byte(hostsfile), 0755)
+}
+
+// addUpstreamServer adds an upstream DNS server, unless the write fails.
+func (d *dnsmasqServer) addUpstreamServer(ip string) error {
+	old := d.UpstreamServers
+	d.UpstreamServers = append(d.UpstreamServers, ip)
+
+	err := d.writeUpstreamServersFile()
+	if err != nil {
+		d.UpstreamServers = old
+	}
+
+	return err
+}
+
+// addHostname sets the hostname of an IP, unless the write fails.
+func (d *dnsmasqServer) addHostname(ip, hostname string) error {
+	old, ok := d.Hostnames[ip]
+	d.Hostnames[ip] = hostname
+
+	err := d.writeHostFile()
+	if err != nil {
+		if ok {
+			d.Hostnames[ip] = old
+		} else {
+			delete(d.Hostnames, ip)
+		}
+	}
+
+	return err
 }
 
 func (d *dnsmasqServer) writeDHCPhosts() {
@@ -305,6 +313,10 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		}
 	}
 
+	if err := checkSingleLine(c.StringArgs); err != nil {
+		return err
+	}
+
 	if c.BoolArgs["ip"] {
 		mac := c.StringArgs["mac"]
 		ip := c.StringArgs["ip"]
@@ -334,13 +346,14 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 				dnsmasqUpstreamInfo(c, resp)
 			} else {
 				if argID == Wildcard {
+					var errs []error
 					for _, v := range dnsmasqServers {
-						v.UpstreamServers = append(v.UpstreamServers, ip)
-						v.writeUpstreamServersFile()
+						errs = append(errs, v.addUpstreamServer(ip))
 					}
+
+					return makeErrSlice(errs)
 				} else {
-					dnsmasqServers[id].UpstreamServers = append(dnsmasqServers[id].UpstreamServers, ip)
-					dnsmasqServers[id].writeUpstreamServersFile()
+					return dnsmasqServers[id].addUpstreamServer(ip)
 				}
 			}
 
@@ -353,13 +366,14 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		if hostname != "" && ip != "" {
 			// Configure an ip->hostname mapping
 			if argID == Wildcard {
+				var errs []error
 				for _, v := range dnsmasqServers {
-					v.Hostnames[ip] = hostname
-					v.writeHostFile()
+					errs = append(errs, v.addHostname(ip, hostname))
 				}
+
+				return makeErrSlice(errs)
 			} else {
-				dnsmasqServers[id].Hostnames[ip] = hostname
-				dnsmasqServers[id].writeHostFile()
+				return dnsmasqServers[id].addHostname(ip, hostname)
 			}
 		} else {
 			dnsmasqDNSInfo(c, resp)
@@ -444,18 +458,29 @@ func dnsmasqKillAll() error {
 }
 
 func dnsmasqKill(id int) error {
-	pid := dnsmasqPID(id)
-	log.Debug("dnsmasq id %v has pid %v", id, pid)
-	if pid == -1 {
+	d, ok := dnsmasqServers[id]
+	if !ok {
 		return fmt.Errorf("invalid id")
 	}
 
-	log.Infoln("killing dnsmasq server:", pid)
-	return syscall.Kill(pid, syscall.SIGTERM)
+	log.Infoln("killing dnsmasq server:", d.proc.Pid)
+
+	// os.Process sends nothing after Wait reaped the child, whose PID the OS
+	// can give to another process
+	if err := d.proc.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+
+	return nil
 }
 
-func dnsmasqStart(ip, min, max, config string) error {
+func dnsmasqStart(ip, min, max, config string) (err error) {
 	path, err := dnsmasqPath()
+	defer func() {
+		if err != nil {
+			os.RemoveAll(path)
+		}
+	}()
 	if err != nil {
 		return err
 	}
@@ -535,16 +560,22 @@ func dnsmasqStart(ip, min, max, config string) error {
 		return err
 	}
 
+	// --keep-in-foreground stops dnsmasq from forking, so this child process
+	// is also the process that writes the PID file.
+	d.proc = cmd.Process
+
 	id := dnsmasqID.Next()
 	dnsmasqServers[id] = d
+
+	exited := make(chan struct{})
 
 	// wait on the server to finish or be killed
 	go func() {
 		if err := cmd.Wait(); err != nil {
-			if err.Error() != "signal 9" { // because we killed it
-				log.Error("killing dnsmasq: %v %v", err, sErr.String())
-			}
+			log.Error("dnsmasq: %v %v", err, sErr.String())
 		}
+		close(exited)
+
 		// remove it from the list of dnsmasq servers
 		dnsmasqLock.Lock()
 		delete(dnsmasqServers, id)
@@ -558,14 +589,30 @@ func dnsmasqStart(ip, min, max, config string) error {
 		log.Info("dnsmasq server %v quit", id)
 	}()
 
-	return nil
+	timeout := time.After(dnsmasqStartTimeout)
+	for {
+		select {
+		case <-exited:
+			delete(dnsmasqServers, id)
+			return fmt.Errorf("dnsmasq: %v: %v", cmd.ProcessState, strings.TrimSpace(sErr.String()))
+		case <-timeout:
+			log.Warn("dnsmasq server %v has no PID file after %v", id, dnsmasqStartTimeout)
+			return nil
+		case <-time.After(5 * time.Millisecond):
+			if _, err := os.Stat(filepath.Join(d.Path, "dnsmasq.pid")); err == nil {
+				return nil
+			}
+		}
+	}
 }
 
 func dnsmasqPath() (string, error) {
 	path, err := ioutil.TempDir(*f_base, "dnsmasq_")
-	os.Chmod(path, 0755)
+	if err != nil {
+		return "", err
+	}
 	log.Infoln("created dnsmasq server path: ", path)
-	return path, err
+	return path, os.Chmod(path, 0755)
 }
 
 func dnsmasqPID(id int) int {

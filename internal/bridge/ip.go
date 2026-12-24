@@ -41,21 +41,6 @@ var upInterface = func(name string, promisc bool) error {
 	return nil
 }
 
-// downInterface deactivates an interface through netlink.
-func downInterface(name string) error {
-	log.Info("down interface: %v", name)
-
-	link, err := netlink.LinkByName(name)
-	if err == nil {
-		err = netlink.LinkSetDown(link)
-	}
-	if err != nil {
-		return fmt.Errorf("down interface failed: %v: %w", name, err)
-	}
-
-	return nil
-}
-
 // createTap creates a persistent tuntap of the specified name with the same
 // flags as `ip tuntap add mode tap`.
 func createTap(name string) error {
@@ -63,8 +48,9 @@ func createTap(name string) error {
 
 	err := addTuntap(name)
 	if errors.Is(err, unix.EBUSY) {
-		return errAlreadyExists
-	} else if err != nil {
+		err = errAlreadyExists
+	}
+	if err != nil {
 		return fmt.Errorf("create tap failed: %v: %w", name, err)
 	}
 
@@ -151,6 +137,8 @@ func setMAC(netnsname, iface, mac string) error {
 func DestroyTap(name string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
+
+	delete(keptQos, name)
 
 	return destroyTap(name)
 }

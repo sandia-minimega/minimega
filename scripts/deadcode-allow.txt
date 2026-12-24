@@ -1,0 +1,4 @@
+# Functions that scripts/deadcode.bash reports as unreachable but keeps,
+# because an open pull request uses them. One entry for each line:
+# <package path> <function>  # <pull request>
+# Write a method as <Type>.<Method>, with no pointer mark.

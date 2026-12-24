@@ -9,6 +9,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,7 +44,9 @@ Should be run with caution.`,
 //	  exit
 func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// nuke any state we have
-	DestroyNamespace(Wildcard)
+	if err := DestroyNamespace(Wildcard); err != nil {
+		log.Error("unable to destroy all namespaces: %v", err)
+	}
 
 	// destroy the defunct taps that remain on the managed bridges
 	reapTaps()
@@ -53,10 +56,7 @@ func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 
 	// walk the minimega root tree and do certain actions such as
 	// kill qemu pids, remove taps, and remove the bridge
-	err := filepath.Walk(*f_base, nukeWalker)
-	if err != nil {
-		log.Errorln(err)
-	}
+	nukeProcesses(*f_base)
 
 	// allow udev to sync
 	time.Sleep(time.Second * 1)
@@ -141,34 +141,59 @@ func nukeBridges() {
 	}
 }
 
-// Walks the f_base directory and kills procs read from any qemu or
-// dnsmasq pid files
-func nukeWalker(path string, info os.FileInfo, err error) error {
-	if err != nil {
-		return nil
-	}
-
-	log.Debug("walking file: %v", path)
-
-	switch info.Name() {
-	case "qemu.pid", "dnsmasq.pid":
-		d, err := ioutil.ReadFile(path)
-		t := strings.TrimSpace(string(d))
-		log.Debug("found pid: %v", t)
+// nukeProcesses kills the QEMU and dnsmasq processes that have a pid file below
+// the base folder. A base folder that is a symbolic link is followed.
+func nukeProcesses(base string) {
+	// with a slash at the end, Lstat follows the link
+	if fi, err := os.Lstat(filepath.Clean(base)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		dir, err := filepath.EvalSymlinks(base)
 		if err != nil {
-			return err
+			log.Error("unable to follow the base path %v: %v", base, err)
+			return
 		}
 
-		args := []string{
-			"kill",
-			t,
-		}
-		log.Infoln("killing process:", t)
+		log.Warn("base path %v is a symbolic link: nuke follows it to %v, removes the link, and leaves the files in that folder", base, dir)
+		base = dir
+	}
 
-		out, err := processWrapper(args...)
-		if err != nil && !strings.Contains(err.Error(), "No such process") {
-			log.Error("%v: %v", err, out)
+	entries, err := os.ReadDir(base)
+	if err != nil && !os.IsNotExist(err) {
+		log.Error("unable to read the base path %v: %v", base, err)
+	}
+
+	// read only the files that QEMU and dnsmasq write: a guest can send a file with
+	// one of these names, which goes to another folder below the base path
+	for _, entry := range entries {
+		name := entry.Name()
+		if _, err := strconv.Atoi(name); err == nil {
+			nukePIDFile(filepath.Join(base, name, "qemu.pid"))
+		} else if strings.HasPrefix(name, "dnsmasq_") {
+			nukePIDFile(filepath.Join(base, name, "dnsmasq.pid"))
 		}
 	}
-	return nil
+}
+
+// nukePIDFile kills the process that the pid file names.
+func nukePIDFile(path string) {
+	d, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return
+	} else if err != nil {
+		log.Error("unable to read pid file: %v", err)
+		return
+	}
+
+	// a kill of 0 or of a negative number ends more than one process
+	pid, err := strconv.Atoi(strings.TrimSpace(string(d)))
+	if err != nil || pid <= 1 {
+		log.Error("invalid pid in %v: %q", path, d)
+		return
+	}
+
+	log.Info("killing process: %v", pid)
+
+	out, err := processWrapper("kill", strconv.Itoa(pid))
+	if err != nil && !strings.Contains(err.Error(), "No such process") {
+		log.Error("%v: %v", err, out)
+	}
 }

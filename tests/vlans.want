@@ -68,7 +68,7 @@ A     | 105
 ## # Specify ranges
 ## namespace foo
 ## vlans range 130 120
-E: expected min > max
+E: expected min < max
 ## vlans range 120 130
 ## vm config net B # should be 120
 ## vlans

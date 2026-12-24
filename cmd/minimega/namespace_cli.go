@@ -8,8 +8,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +33,8 @@ With no arguments, "namespace" prints summary info about namespaces:
 - active : active or not
 
 When a namespace is specified, it changes the active namespace or runs a single
-command in the different namespace.`,
+command in the different namespace. The names "all", ".", and ".."
+are reserved.`,
 		Patterns: []string{
 			"namespace [name]",
 			"namespace <name> (command)",
@@ -72,6 +75,8 @@ Display or modify the active namespace.
 
 add-hosts starts the running namespace captures on the new hosts. del-hosts
 stops them on the removed hosts. See "help capture pcap namespace".
+
+flush and del-hosts also clear the VM -> host assignments of a dry-run.
 
 Note: namespace save records Android VM configuration so Android VMs can be
 relaunched, but it does not capture Android Emulator runtime state, AVD data
@@ -152,8 +157,8 @@ func cliNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	if name, ok := c.StringArgs["name"]; ok {
 		// check the name is sane
-		if !validName.MatchString(name) {
-			resp.Error = validNameErr.Error()
+		if err := checkNamespaceName(name); err != nil {
+			resp.Error = err.Error()
 			respChan <- minicli.Responses{resp}
 			return
 		}
@@ -219,6 +224,41 @@ func cliNamespaceHosts(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	return nil
 }
 
+// addHostsList returns the hosts that "ns add-hosts" adds for the given names:
+// each listed host, plus all peers when the wildcard is one of the names.
+func addHostsList(names []string, peers map[string]bool) ([]string, error) {
+	var hosts []string
+	var all bool
+
+	// Test that the host is actually in the mesh. If it's not, we could
+	// try to mesh dial it... Returning an error is simpler, for now.
+	for _, host := range names {
+		if host == Wildcard {
+			all = true
+			continue
+		}
+
+		// Resolve `localhost` to actual hostname
+		if host == Localhost {
+			host = hostname
+		}
+
+		// Otherwise, ensure that the peer is in the mesh
+		if host != hostname && !peers[host] {
+			return nil, fmt.Errorf("unknown host: `%v`", host)
+		}
+
+		hosts = append(hosts, host)
+	}
+
+	// Add all the peers if we saw a wildcard
+	if all {
+		hosts = slices.AppendSeq(hosts, maps.Keys(peers))
+	}
+
+	return hosts, nil
+}
+
 func cliNamespaceAddHost(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	hosts, err := ranges.SplitList(c.StringArgs["hostname"])
 	if err != nil {
@@ -230,49 +270,29 @@ func cliNamespaceAddHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		peers[peer] = true
 	}
 
+	hosts, err = addHostsList(hosts, peers)
+	if err != nil {
+		return err
+	}
+
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
 
-	// Test that the host is actually in the mesh. If it's not, we could
-	// try to mesh dial it... Returning an error is simpler, for now.
-	for i := range hosts {
-		// Add all the peers if we see a wildcard
-		if hosts[i] == Wildcard {
-			var all, added []string
-			for peer := range peers {
-				if !ns.Hosts[peer] {
-					added = append(added, peer)
-				}
-				ns.Hosts[peer] = true
-				all = append(all, peer)
-			}
-
-			nsCaptureAddHosts(ns, all)
-			return ns.sendCCAutoUpdate(added)
-		}
-
-		// Resolve `localhost` to actual hostname
-		if hosts[i] == Localhost {
-			hosts[i] = hostname
-		}
-
-		// Otherwise, ensure that the peer is in the mesh
-		if hosts[i] != hostname && !peers[hosts[i]] {
-			return fmt.Errorf("unknown host: `%v`", hosts[i])
-		}
-	}
+	// other commands read the present map
+	next := maps.Clone(ns.hostSet())
 
 	// After all have been checked, updated the namespace
 	var added []string
 	for _, host := range hosts {
-		if !ns.Hosts[host] {
+		if !next[host] {
 			added = append(added, host)
 		}
-		ns.Hosts[host] = true
+		next[host] = true
 	}
+	ns.setHosts(next)
 
-	nsCaptureAddHosts(ns, hosts)
-	return ns.sendCCAutoUpdate(added)
+	err = nsCaptureAddHosts(ns, hosts)
+	return errors.Join(err, ns.sendCCAutoUpdate(added))
 }
 
 // sendCCAutoUpdate sends the cc auto-update setting of the namespace to hosts
@@ -300,11 +320,13 @@ func cliNamespaceDelHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
 
+	next := maps.Clone(ns.hostSet())
+
 	var removed []string
 	for _, host := range hosts {
 		if host == Wildcard {
-			removed = append(removed, ns.hostSlice()...)
-			ns.Hosts = map[string]bool{}
+			removed = slices.AppendSeq(removed, maps.Keys(next))
+			next = map[string]bool{}
 			break
 		}
 
@@ -313,9 +335,14 @@ func cliNamespaceDelHost(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 			host = hostname
 		}
 
-		delete(ns.Hosts, host)
+		delete(next, host)
 		removed = append(removed, host)
 	}
+	if !maps.Equal(ns.hostSet(), next) {
+		// the assignment can have VMs on the removed hosts
+		ns.assignment = nil
+	}
+	ns.setHosts(next)
 
 	nsCaptureDelHosts(ns.Name, removed)
 	return nil
@@ -325,12 +352,14 @@ func cliNamespaceLoad(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 	// check if we're updating the sort by func
 	for k := range hostSortByFns {
 		if c.BoolArgs[k] {
+			ns.configLock.Lock()
 			ns.HostSortBy = k
+			ns.configLock.Unlock()
 			return nil
 		}
 	}
 
-	resp.Response = ns.HostSortBy
+	resp.Response = ns.loadBy()
 	return nil
 }
 
@@ -362,13 +391,15 @@ func cliNamespaceQueue(ns *Namespace, c *minicli.Command, resp *minicli.Response
 
 func cliNamespaceQueueing(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if c.BoolArgs["true"] || c.BoolArgs["false"] {
+		ns.configLock.Lock()
 		ns.QueueVMs = c.BoolArgs["true"]
+		ns.configLock.Unlock()
 
 		if len(ns.queued()) > 0 {
 			log.Warn("queueing behavior changed when VMs already queued")
 		}
 	} else {
-		resp.Response = strconv.FormatBool(ns.QueueVMs)
+		resp.Response = strconv.FormatBool(ns.queueing())
 	}
 
 	return nil
@@ -378,7 +409,7 @@ func cliNamespaceFlush(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
 
-	ns.queue = nil
+	ns.queue, ns.assignment = nil, nil
 	return nil
 }
 
@@ -391,6 +422,9 @@ func cliNamespaceSchedule(ns *Namespace, c *minicli.Command, resp *minicli.Respo
 
 		fallthrough
 	case c.BoolArgs["dump"]:
+		ns.configLock.Lock()
+		defer ns.configLock.Unlock()
+
 		if ns.assignment == nil {
 			return errors.New("must run dry-run first")
 		}
@@ -415,7 +449,7 @@ func cliNamespaceSchedule(ns *Namespace, c *minicli.Command, resp *minicli.Respo
 			"start", "end", "state", "launched", "failures", "total", "hosts",
 		}
 
-		for _, stats := range ns.scheduleStats {
+		for _, stats := range ns.scheduleStatus() {
 			var end string
 			if !stats.end.IsZero() {
 				end = stats.end.Format(time.RFC822)
@@ -446,7 +480,7 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 		return errors.New("bridge name must not be empty string")
 	}
 
-	if len(ns.Hosts) == 1 {
+	if len(ns.hostSet()) == 1 {
 		return nil
 	}
 
@@ -460,7 +494,7 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 
 	// create a copy that we can shuffle
 	hosts := []string{}
-	for host := range ns.Hosts {
+	for host := range ns.hostSet() {
 		hosts = append(hosts, host)
 
 		res, err := net.LookupIP(host)
@@ -486,20 +520,22 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 	// create a random key for these tunnels
 	key := rand.Uint32()
 
+	quoted := forceQuoteArg(b)
+
 	// compute targets for each host, pairwise for now
 	for host, hosts := range mesh(hosts, true) {
 		// enable rstp before creating any tunnels because loops are bad
-		cmd := minicli.MustCompilef("mesh send %q bridge config %q rstp_enable=true", host, b)
+		cmd := minicli.MustCompilef("mesh send %q bridge config %v rstp_enable=true", host, quoted)
 		if host == hostname {
-			cmd = minicli.MustCompilef("bridge config %q rstp_enable=true", b)
+			cmd = minicli.MustCompilef("bridge config %v rstp_enable=true", quoted)
 		}
 
 		cmds = append(cmds, cmd)
 
 		for _, host2 := range hosts {
-			cmd := minicli.MustCompilef("mesh send %q bridge tunnel %v %q %v %v", host, tunnel, b, ips[host2], key)
+			cmd := minicli.MustCompilef("mesh send %q bridge tunnel %v %v %v %v", host, tunnel, quoted, ips[host2], key)
 			if host == hostname {
-				cmd = minicli.MustCompilef("bridge tunnel %v %q %v %v", tunnel, b, ips[host2], key)
+				cmd = minicli.MustCompilef("bridge tunnel %v %v %v %v", tunnel, quoted, ips[host2], key)
 			}
 
 			cmds = append(cmds, cmd)
@@ -511,6 +547,9 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 	}
 
 	// track bridge for later
+	ns.configLock.Lock()
+	defer ns.configLock.Unlock()
+
 	ns.Bridges[b] = key
 
 	return nil
@@ -522,16 +561,20 @@ func cliNamespaceDelBridge(ns *Namespace, c *minicli.Command, resp *minicli.Resp
 		return errors.New("bridge name must not be empty string")
 	}
 
-	if _, ok := ns.Bridges[b]; !ok {
+	ns.configLock.Lock()
+	_, ok := ns.Bridges[b]
+	ns.configLock.Unlock()
+
+	if !ok {
 		return errors.New("bridge is not associated with namespace")
 	}
 
 	cmds := []*minicli.Command{}
 
-	for host := range ns.Hosts {
-		cmd := minicli.MustCompilef("mesh send %q bridge destroy %q", host, b)
+	for host := range ns.hostSet() {
+		cmd := minicli.MustCompilef("mesh send %q bridge destroy %v", host, forceQuoteArg(b))
 		if host == hostname {
-			cmd = minicli.MustCompilef("bridge destroy %q", b)
+			cmd = minicli.MustCompilef("bridge destroy %v", forceQuoteArg(b))
 		}
 
 		cmds = append(cmds, cmd)
@@ -542,6 +585,9 @@ func cliNamespaceDelBridge(ns *Namespace, c *minicli.Command, resp *minicli.Resp
 	}
 
 	// stop tracking the bridge so clear namespace doesn't try to delete it again
+	ns.configLock.Lock()
+	defer ns.configLock.Unlock()
+
 	delete(ns.Bridges, b)
 
 	return nil
@@ -620,13 +666,28 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	// clean up any bridges that we created
 	if c.Source == "" {
-		ns := GetOrCreateNamespace(name)
+		var nss []*Namespace
+		if name == Wildcard {
+			nss = allNamespaces()
+		} else {
+			// a recovery can bring back a namespace with a name that is not valid
+			if err := checkNamespaceName(name); err != nil && !slices.Contains(ListNamespaces(), name) {
+				respChan <- errResp(err)
+				return
+			}
+
+			nss = append(nss, GetOrCreateNamespace(name))
+		}
 
 		cmds := []*minicli.Command{}
 
-		for b := range ns.Bridges {
-			cmd := minicli.MustCompilef("namespace %q ns del-bridge %q", name, b)
-			cmds = append(cmds, cmd)
+		for _, ns := range nss {
+			ns.configLock.Lock()
+			for b := range ns.Bridges {
+				cmd := minicli.MustCompilef("namespace %q ns del-bridge %v", ns.Name, forceQuoteArg(b))
+				cmds = append(cmds, cmd)
+			}
+			ns.configLock.Unlock()
 		}
 
 		if err := consume(runCommands(cmds...)); err != nil {
@@ -636,7 +697,12 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	// destroy the namespace locally first
-	if err := DestroyNamespace(name); err != nil {
+	err := DestroyNamespace(name)
+	if name == Wildcard {
+		// a VM of a namespace that stays can use an alias that is gone now
+		writeVLANState()
+	}
+	if err != nil {
 		respChan <- errResp(err)
 		return
 	}

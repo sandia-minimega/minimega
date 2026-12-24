@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +29,9 @@ type Recorder struct {
 
 	kb map[string]*kbRecorder
 	fb map[string]*fbRecorder
+
+	kbStarting map[string]*pendingStart
+	fbStarting map[string]*pendingStart
 }
 
 type recorder struct {
@@ -38,16 +44,22 @@ type recorder struct {
 type kbRecorder struct {
 	*recorder // embed
 
-	mu   sync.Mutex // guards last and the writes to file
-	last time.Time
+	mu       sync.Mutex // guards below and the writes to file
+	last     time.Time
+	writeErr error // first write error
 }
 
 type fbRecorder struct {
 	*recorder // embed
 
 	done     chan struct{} // closed by Stop, ends the request loop
+	fileDone chan struct{} // closed when the file is closed, ends the request loop
 	readDone chan struct{} // closed when the reader goroutine ends
 	readErr  error         // error that the reader gives, valid after readDone
+
+	// stopping is true after a stop, or after the server closed the
+	// connection. The file can still be open. Guarded by Recorder.mu.
+	stopping bool
 
 	stopOnce sync.Once
 	stopErr  error
@@ -55,15 +67,20 @@ type fbRecorder struct {
 
 func NewRecorder() *Recorder {
 	return &Recorder{
-		kb: make(map[string]*kbRecorder),
-		fb: make(map[string]*fbRecorder),
+		kb:         make(map[string]*kbRecorder),
+		fb:         make(map[string]*fbRecorder),
+		kbStarting: make(map[string]*pendingStart),
+		fbStarting: make(map[string]*pendingStart),
 	}
 }
 
-func newRecorder(rhost, filename string) (*recorder, error) {
-	c, err := Dial(rhost)
-	if err != nil {
-		return nil, err
+// newRecorder creates filename for a recording of c. It closes c if that
+// fails, or if a recording that stops still writes to filename. LOCK: Assumes
+// r.mu is held.
+func (r *Recorder) newRecorder(c *Conn, filename string) (*recorder, error) {
+	if id, ok := r.stoppingFile(filename); ok {
+		c.Close()
+		return nil, fmt.Errorf("the fb recording of %v still writes to %v", id, filename)
 	}
 
 	f, err := os.Create(filename)
@@ -77,6 +94,27 @@ func newRecorder(rhost, filename string) (*recorder, error) {
 		file:  f,
 		start: time.Now(),
 	}, nil
+}
+
+// stoppingFile returns the id of the fb recording that stops and still has
+// filename open. LOCK: Assumes r.mu is held.
+func (r *Recorder) stoppingFile(filename string) (string, bool) {
+	info, err := os.Stat(filename)
+	if err != nil {
+		return "", false
+	}
+
+	for id, fb := range r.fb {
+		if !fb.stopping {
+			continue
+		}
+		// Stat fails after the reader closes the file
+		if open, err := fb.file.Stat(); err == nil && os.SameFile(info, open) {
+			return id, true
+		}
+	}
+
+	return "", false
 }
 
 // close closes the connection and then the file. It closes both, even if
@@ -100,53 +138,81 @@ func (r *recorder) close() error {
 }
 
 func (r *Recorder) RecordKB(id, rhost, filename string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	running := func() bool { return r.kb[id] != nil }
 
-	// is this ID already being recorded?
-	if _, ok := r.kb[id]; ok {
-		return fmt.Errorf("kb recording for %v already running", id)
-	}
+	return r.record("kb", id, rhost, r.kbStarting, running, func(c *Conn) error {
+		rc, err := r.newRecorder(c, filename)
+		if err != nil {
+			return err
+		}
 
-	rc, err := newRecorder(rhost, filename)
-	if err != nil {
-		return err
-	}
+		r.kb[id] = &kbRecorder{
+			recorder: rc,
+			last:     time.Now(),
+		}
 
-	kb := &kbRecorder{
-		recorder: rc,
-		last:     time.Now(),
-	}
-	r.kb[id] = kb
-
-	return nil
+		return nil
+	})
 }
 
 func (r *Recorder) RecordFB(id, rhost, filename string) error {
+	running := func() bool { return r.fb[id] != nil }
+
+	return r.record("fb", id, rhost, r.fbStarting, running, func(c *Conn) error {
+		rc, err := r.newRecorder(c, filename)
+		if err != nil {
+			return err
+		}
+
+		fb := &fbRecorder{
+			recorder: rc,
+			done:     make(chan struct{}),
+			fileDone: make(chan struct{}),
+			readDone: make(chan struct{}),
+		}
+		r.fb[id] = fb
+
+		go r.readFB(id, fb)
+		go fb.request()
+
+		return nil
+	})
+}
+
+// record dials rhost and calls start with the connection. It dials without
+// r.mu, so that a slow dial does not block the other calls. During the dial, a
+// pending start in starting refuses other recordings of the same kind and id,
+// and a stop cancels it. record calls running and start with r.mu held. LOCK:
+// Assumes r.mu is not held.
+func (r *Recorder) record(kind, id, rhost string, starting map[string]*pendingStart, running func() bool, start func(*Conn) error) error {
+	r.mu.Lock()
+	if running() || starting[id] != nil {
+		r.mu.Unlock()
+		return fmt.Errorf("%v recording for %v already running", kind, id)
+	}
+	pending := &pendingStart{}
+	starting[id] = pending
+	r.mu.Unlock()
+
+	c, err := Dial(rhost)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// is this vm already being recorded?
-	if _, ok := r.fb[id]; ok {
-		return fmt.Errorf("fb recording for %v already running", id)
+	if starting[id] == pending {
+		delete(starting, id)
 	}
 
-	rc, err := newRecorder(rhost, filename)
 	if err != nil {
 		return err
 	}
 
-	fb := &fbRecorder{
-		recorder: rc,
-		done:     make(chan struct{}),
-		readDone: make(chan struct{}),
+	if pending.cancelled {
+		c.Close()
+		return fmt.Errorf("%v recording for %v stopped before it started", kind, id)
 	}
-	r.fb[id] = fb
 
-	go fb.read()
-	go fb.request()
-
-	return nil
+	return start(c)
 }
 
 // Route records a message for the correct recording based on the VM
@@ -160,53 +226,88 @@ func (r *Recorder) Route(id string, msg ClientMessage) {
 }
 
 // StopKB stops the kb recording of id. It always removes the recording, and
-// returns the errors from the Close calls.
+// returns the first write error and the errors from the Close calls. A
+// recording that dials does not start.
 func (r *Recorder) StopKB(id string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	cancelled := cancelStart(r.kbStarting, id)
 	kb, ok := r.kb[id]
-	if !ok {
-		return fmt.Errorf("kb recording %v not found", id)
+	delete(r.kb, id)
+	r.mu.Unlock()
+
+	if ok {
+		return kb.Stop()
+	}
+	if cancelled {
+		return nil
 	}
 
-	delete(r.kb, id)
-	return kb.Stop()
+	return fmt.Errorf("kb recording %v not found", id)
 }
 
 // StopFB stops the fb recording of id. It always removes the recording, and
-// returns the errors from the Close calls.
+// returns the errors from the Close calls. A recording that dials does not
+// start.
 func (r *Recorder) StopFB(id string) error {
+	r.mu.Lock()
+	cancelled := cancelStart(r.fbStarting, id)
+	fb, ok := r.fb[id]
+	if ok {
+		fb.stopping = true
+	}
+	r.mu.Unlock()
+
+	if ok {
+		return r.finishFB(id, fb)
+	}
+	if cancelled {
+		return nil
+	}
+
+	return fmt.Errorf("fb recording %v not found", id)
+}
+
+// finishFB stops fb, and then removes it. It waits for the last writes to the
+// file without r.mu, so that a slow file does not block the other calls. Until
+// then fb stays in r.fb, so that each other stop also waits. LOCK: Assumes
+// r.mu is not held.
+func (r *Recorder) finishFB(id string, fb *fbRecorder) error {
+	err := fb.Stop()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	fb, ok := r.fb[id]
-	if !ok {
-		return fmt.Errorf("fb recording %v not found", id)
+	if r.fb[id] == fb {
+		delete(r.fb, id)
 	}
 
-	delete(r.fb, id)
-	return fb.Stop()
+	return err
 }
 
 // StopVM stops the kb and fb recordings of id, if there are any. Use it when
 // the VM is killed or flushed.
 func (r *Recorder) StopVM(id string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	cancelStart(r.kbStarting, id)
+	cancelStart(r.fbStarting, id)
+	kb, okKB := r.kb[id]
+	delete(r.kb, id)
+	fb, okFB := r.fb[id]
+	if okFB {
+		fb.stopping = true
+	}
+	r.mu.Unlock()
 
 	var errs []error
 
-	if kb, ok := r.kb[id]; ok {
+	if okKB {
 		log.Debug("stopping kb recording for %v", id)
-		delete(r.kb, id)
 		errs = append(errs, kb.Stop())
 	}
 
-	if fb, ok := r.fb[id]; ok {
+	if okFB {
 		log.Debug("stopping fb recording for %v", id)
-		delete(r.fb, id)
-		errs = append(errs, fb.Stop())
+		errs = append(errs, r.finishFB(id, fb))
 	}
 
 	return errors.Join(errs...)
@@ -215,20 +316,29 @@ func (r *Recorder) StopVM(id string) error {
 // Clear stops all recordings
 func (r *Recorder) Clear() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	for id := range r.kbStarting {
+		cancelStart(r.kbStarting, id)
+	}
+	for id := range r.fbStarting {
+		cancelStart(r.fbStarting, id)
+	}
+	kbs, fbs := r.kb, maps.Clone(r.fb)
+	r.kb = make(map[string]*kbRecorder)
+	for _, fb := range fbs {
+		fb.stopping = true
+	}
+	r.mu.Unlock()
 
-	for k, kb := range r.kb {
+	for k, kb := range kbs {
 		log.Debug("stopping kb recording for %v", k)
-		delete(r.kb, k)
 		if err := kb.Stop(); err != nil {
 			log.Error("%v", err)
 		}
 	}
 
-	for k, fb := range r.fb {
+	for k, fb := range fbs {
 		log.Debug("stopping fb recording for %v", k)
-		delete(r.fb, k)
-		if err := fb.Stop(); err != nil {
+		if err := r.finishFB(k, fb); err != nil {
 			log.Error("%v", err)
 		}
 	}
@@ -261,12 +371,13 @@ func (r *Recorder) Info() [][]string {
 	return res
 }
 
-// Stop closes the connection and the file.
+// Stop closes the connection and the file. It returns the first write error
+// and the errors from the Close calls.
 func (kb *kbRecorder) Stop() error {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
 
-	return kb.close()
+	return errors.Join(kb.writeErr, kb.close())
 }
 
 // Record records a client-to-server message in plaintext
@@ -303,6 +414,9 @@ func (kb *kbRecorder) Record(msg ClientMessage) {
 	now := time.Now()
 	if _, err := fmt.Fprintf(kb.file, "%d:%s\n", now.Sub(kb.last).Nanoseconds(), e); err != nil {
 		log.Error("unable to write kb recording %v: %v", kb.file.Name(), err)
+		if kb.writeErr == nil {
+			kb.writeErr = err
+		}
 	}
 	kb.last = now
 }
@@ -315,7 +429,8 @@ func (fb *fbRecorder) Stop() error {
 		close(fb.done)
 
 		var errs []error
-		if err := fb.Conn.Close(); err != nil {
+		// the reader closes the connection when the server closed it
+		if err := fb.Conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			errs = append(errs, fmt.Errorf("close vnc connection: %v", err))
 		}
 
@@ -326,34 +441,75 @@ func (fb *fbRecorder) Stop() error {
 	return fb.stopErr
 }
 
-// read copies the server bytes to the gzip file in chunks until the
-// connection ends. Then it closes the gzip writer and the file.
-func (fb *fbRecorder) read() {
+// readFB copies the server bytes to the file of fb, and closes the file at the
+// end of the connection or at the first write error. When the server closes the
+// connection, readFB logs the cause and removes fb. LOCK: Assumes r.mu is not
+// held.
+func (r *Recorder) readFB(id string, fb *fbRecorder) {
 	defer close(fb.readDone)
 
 	writer := gzip.NewWriter(fb.file)
-	prev := time.Now()
-	buf := make([]byte, 4096)
+	readErr, writeErr := fb.copyChunks(writer)
 
-	var werr error
-	for werr == nil {
-		n, err := fb.Conn.Read(buf)
-		if n > 0 {
-			offset := time.Since(prev).Nanoseconds()
-			prev = time.Now()
+	var serverClosed bool
+	if writeErr != nil {
+		writeErr = fmt.Errorf("write %v: %v", fb.file.Name(), writeErr)
+		fb.readErr = errors.Join(writeErr, fb.closeFile(writer))
 
-			werr = fb.writeChunk(writer, offset, buf[:n])
+		// a stop returns the write error, so keep fb until the connection ends
+		if _, readErr = io.Copy(io.Discard, fb.Conn); readErr == nil {
+			readErr = io.EOF
 		}
-		if err != nil {
-			log.Debug("fb response read failed: %v", err)
-			break
-		}
+		serverClosed = r.endFB(fb)
+	} else {
+		serverClosed = r.endFB(fb)
+		fb.readErr = fb.closeFile(writer)
 	}
+	log.Debug("fb response read failed: %v", readErr)
+
+	if !serverClosed {
+		return
+	}
+
+	cause := fmt.Sprintf("the VNC server closed the connection: %v", readErr)
+	if fb.readErr != nil {
+		cause += "; " + strings.ReplaceAll(fb.readErr.Error(), "\n", "; ")
+	}
+	log.Warn("fb recording of %v to %v ended: %v", id, fb.file.Name(), cause)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.fb[id] == fb {
+		delete(r.fb, id)
+	}
+}
+
+// endFB marks fb as stopping after its connection ended. It returns false when
+// a stop ended the connection. If not, it closes the connection. LOCK: Assumes
+// r.mu is not held.
+func (r *Recorder) endFB(fb *fbRecorder) bool {
+	r.mu.Lock()
+	stopped := fb.stopping
+	fb.stopping = true
+	r.mu.Unlock()
+
+	if stopped {
+		return false
+	}
+
+	if err := fb.Conn.Close(); err != nil {
+		log.Debug("close vnc connection: %v", err)
+	}
+
+	return true
+}
+
+// closeFile writes the end of the gzip stream and closes the file.
+func (fb *fbRecorder) closeFile(writer *gzip.Writer) error {
+	defer close(fb.fileDone)
 
 	var errs []error
-	if werr != nil {
-		errs = append(errs, fmt.Errorf("write %v: %v", fb.file.Name(), werr))
-	}
 	if err := writer.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("write %v: %v", fb.file.Name(), err))
 	}
@@ -361,7 +517,27 @@ func (fb *fbRecorder) read() {
 		errs = append(errs, fmt.Errorf("close %v: %v", fb.file.Name(), err))
 	}
 
-	fb.readErr = errors.Join(errs...)
+	return errors.Join(errs...)
+}
+
+// copyChunks copies the server bytes to w in chunks until a read or a write
+// fails.
+func (fb *fbRecorder) copyChunks(w io.Writer) (readErr, writeErr error) {
+	prev := time.Now()
+	buf := make([]byte, 4096)
+
+	for readErr == nil && writeErr == nil {
+		var n int
+		n, readErr = fb.Conn.Read(buf)
+		if n > 0 {
+			offset := time.Since(prev).Nanoseconds()
+			prev = time.Now()
+
+			writeErr = fb.writeChunk(w, offset, buf[:n])
+		}
+	}
+
+	return readErr, writeErr
 }
 
 func (fb *fbRecorder) writeChunk(w io.Writer, offset int64, b []byte) error {
@@ -376,7 +552,7 @@ func (fb *fbRecorder) writeChunk(w io.Writer, offset int64, b []byte) error {
 }
 
 // request asks for the whole screen every fbRequestInterval until Stop or the
-// end of the reader. QEMU clamps the rectangle to the current screen size, so
+// end of the file. QEMU clamps the rectangle to the current screen size, so
 // the frames follow a guest resize.
 func (fb *fbRecorder) request() {
 	req := &FramebufferUpdateRequest{Width: 0xffff, Height: 0xffff}
@@ -393,7 +569,7 @@ func (fb *fbRecorder) request() {
 		select {
 		case <-fb.done:
 			return
-		case <-fb.readDone:
+		case <-fb.fileDone:
 			return
 		case <-ticker.C:
 		}

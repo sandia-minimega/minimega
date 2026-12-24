@@ -85,16 +85,18 @@ type Stream struct {
 	dropsBefore             uint32
 	kdrops, ifdrops         uint64
 	pathDrops               uint64
+	finalStats              bool // WriteStats set the drops
 	ports                   []PortInfo
 	portByMAC               map[string]uint32
 	portsChanged            bool
 
-	closed   bool
-	closeErr string
-	unknown  bool
-	done     chan struct{}
-	drained  chan struct{} // closed when Close stops waiting for the sender
-	drainErr error
+	closed    bool
+	closeErr  string
+	unknown   bool
+	finalSent bool
+	done      chan struct{}
+	drained   chan struct{} // closed when Close stops waiting for the sender
+	drainErr  error
 
 	// OnUnknown runs when the head does not know the capture.
 	OnUnknown func()
@@ -155,11 +157,15 @@ func (s *Stream) SetPorts(ports []PortInfo) {
 	s.portsChanged = true
 }
 
-// SetDrops sets the drop counters that the packet source reports.
+// SetDrops sets the drop counters that the packet source reports. It does
+// nothing after WriteStats, which has the final counters.
 func (s *Stream) SetDrops(kernel, iface, path uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.finalStats {
+		return
+	}
 	s.kdrops, s.ifdrops, s.pathDrops = kernel, iface, path
 }
 
@@ -181,9 +187,21 @@ func (s *Stream) Format() string {
 }
 
 func (s *Stream) AddInterface(pcapfile.Interface) (uint32, error) { return 0, nil }
-func (s *Stream) WriteStats(uint32, pcapfile.Stats, string) error { return nil }
 func (s *Stream) WriteNames([]pcapfile.Name) error                { return nil }
 func (s *Stream) Size() int64                                     { return 0 }
+
+// WriteStats takes the final counters of the capture engine, for the final
+// batch. The engine calls it one time, before Close.
+func (s *Stream) WriteStats(_ uint32, st pcapfile.Stats, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// IfDrop has the drops of the kernel and of the interface
+	s.kdrops, s.ifdrops = st.IfDrop, 0
+	s.finalStats = true
+
+	return nil
+}
 
 // WriteRecord adds a classic record to the current batch.
 func (s *Stream) WriteRecord(_ uint32, rec []byte, _ pcapfile.RecordOptions) error {
@@ -260,8 +278,9 @@ func (s *Stream) Flush() error {
 }
 
 // Close sends the final batch and waits until the queue is sent, at most
-// DrainLimit. It returns an error when the queue is not sent by then. Later
-// calls wait for the first one and return the same error.
+// DrainLimit. It returns an error when the queue is not sent by then, or when
+// the head does not know the capture before that. Later calls wait for the
+// first one and return the same error.
 func (s *Stream) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -277,6 +296,11 @@ func (s *Stream) Close() error {
 
 	select {
 	case <-s.done:
+		s.mu.Lock()
+		if s.unknown && !s.finalSent {
+			s.drainErr = fmt.Errorf("stream %v did not send all its batches: %v does not know the capture", s.cfg.Bridge, s.cfg.Head)
+		}
+		s.mu.Unlock()
 	case <-time.After(drainLimit):
 		s.drainErr = fmt.Errorf("stream %v did not send all its batches in %v", s.cfg.Bridge, drainLimit)
 		log.Warn("capture %v: %v", s.cfg.ID, s.drainErr)
@@ -384,7 +408,8 @@ func (s *Stream) Ack(c Control) {
 		return
 	}
 
-	if c.Seq > s.acked {
+	// an ack for a batch that was not sent is not valid
+	if c.Seq > s.acked && c.Seq <= s.sent {
 		s.acked = c.Seq
 		s.lastAck = now
 	}
@@ -480,15 +505,19 @@ func (s *Stream) sendLoop() {
 			return
 		}
 
-		if !s.send(b) {
-			s.mu.Lock()
+		sent := s.send(b)
+
+		s.mu.Lock()
+		if sent {
+			s.finalSent = b.Final
+		} else {
 			s.sendDrops += uint64(b.Packets)
 			if b.PortTable != nil {
 				// send the port table again in the next batch
 				s.portsChanged = true
 			}
-			s.mu.Unlock()
 		}
+		s.mu.Unlock()
 	}
 }
 

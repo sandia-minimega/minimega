@@ -21,13 +21,25 @@ type patternTrieKey struct {
 type patternTrie struct {
 	Children map[patternTrieKey]*patternTrie
 	Handler  *Handler
+
+	pattern string // the full pattern that set Handler
+}
+
+// compileState is what one call of Compile shares between all its branches.
+type compileState struct {
+	// nested holds the result for each nested command by its number of items,
+	// so that no part of the input compiles twice.
+	nested map[int]*Command
+
+	// ambiguous holds the patterns that match equally well.
+	ambiguous map[string]bool
 }
 
 // Add a new handler to the patternTrie. Returns an error if there is a
 // conflict.
 func (p *patternTrie) Add(h *Handler) error {
 	for _, v := range h.PatternItems {
-		if err := p.add(v, h); err != nil {
+		if err := p.add(v, h, PatternItems(v).String()); err != nil {
 			return err
 		}
 	}
@@ -36,16 +48,16 @@ func (p *patternTrie) Add(h *Handler) error {
 }
 
 // Add a pattern to the patternTrie. Returns an error if there is a conflict.
-func (p *patternTrie) add(v []PatternItem, h *Handler) error {
+func (p *patternTrie) add(v []PatternItem, h *Handler, pattern string) error {
 	// ran out of items
 	if len(v) == 0 {
-		return p.setHandler(h)
+		return p.setHandler(h, pattern)
 	}
 
 	// when we search for handlers, we don't want to have to deal with optional
 	// things so set the handler at this level and the next level
 	if v[0].IsOptional() {
-		if err := p.setHandler(h); err != nil {
+		if err := p.setHandler(h, pattern); err != nil {
 			return err
 		}
 	}
@@ -76,7 +88,7 @@ func (p *patternTrie) add(v []PatternItem, h *Handler) error {
 			}
 		}
 
-		if err := p.Children[key].add(v[1:], h); err != nil {
+		if err := p.Children[key].add(v[1:], h, pattern); err != nil {
 			return err
 		}
 	}
@@ -84,22 +96,37 @@ func (p *patternTrie) add(v []PatternItem, h *Handler) error {
 	return nil
 }
 
-func (p *patternTrie) setHandler(h *Handler) error {
+func (p *patternTrie) setHandler(h *Handler, pattern string) error {
 	if p.Handler != nil {
 		return fmt.Errorf("conflicting handlers: %v and %v", p.Handler, h)
 	}
 
 	p.Handler = h
+	p.pattern = pattern
 	return nil
 }
 
-// compile an input into a Command.
-func (p *patternTrie) compile(input inputItems) *Command {
+// matchesWord reports whether typed is a prefix of word that is not empty.
+func matchesWord(word, typed string) bool {
+	return typed != "" && strings.HasPrefix(word, typed)
+}
+
+// newCommand returns a new command for the handler at this depth.
+func (p *patternTrie) newCommand() *Command {
+	c := newCommand(p.Handler.Call)
+	c.pattern = p.pattern
+
+	return c
+}
+
+// compile an input into a Command. Returns nil if no pattern matches, or if
+// more than one matches equally well: state.ambiguous then has the patterns.
+func (p *patternTrie) compile(input inputItems, state *compileState) *Command {
 	if len(input) == 0 {
 		// reached the end of the input... return a new command if there is a
 		// handler at this depth
 		if p.Handler != nil {
-			return newCommand(p.Handler.Call)
+			return p.newCommand()
 		}
 
 		return nil
@@ -114,28 +141,28 @@ func (p *patternTrie) compile(input inputItems) *Command {
 		switch k.Type & ^optionalItem {
 		case literalItem:
 			// must match literal for current item
-			if !strings.HasPrefix(k.Value, input[0].Value) {
+			if !matchesWord(k.Value, input[0].Value) {
 				continue
 			}
 
-			c = p2.compile(input[1:])
+			c = p2.compile(input[1:], state)
 			if c != nil {
 				c.exact = c.exact && len(k.Value) == len(input[0].Value)
 			}
 		case stringItem:
 			// current item becomes StringArg if the remainder compiles
-			c = p2.compile(input[1:])
+			c = p2.compile(input[1:], state)
 			if c != nil {
 				c.StringArgs[k.Value] = input[0].Value
 			}
 		case choiceItem:
 			// must match literal for current item
-			if !strings.HasPrefix(k.Value, input[0].Value) {
+			if !matchesWord(k.Value, input[0].Value) {
 				continue
 			}
 
 			// current item becomes BoolArgs if the remainder compiles
-			c = p2.compile(input[1:])
+			c = p2.compile(input[1:], state)
 			if c != nil {
 				c.BoolArgs[k.Value] = true
 				c.exact = c.exact && len(k.Value) == len(input[0].Value)
@@ -147,7 +174,7 @@ func (p *patternTrie) compile(input inputItems) *Command {
 			}
 
 			// remaining items become ListArgs
-			c = newCommand(p2.Handler.Call)
+			c = p2.newCommand()
 			c.ListArgs[k.Value] = make([]string, len(input))
 			for i, v := range input {
 				c.ListArgs[k.Value][i] = v.Value
@@ -159,9 +186,15 @@ func (p *patternTrie) compile(input inputItems) *Command {
 			}
 
 			// remaining items are compiled as a nested command
-			c = newCommand(p2.Handler.Call)
-			if c.Subcommand = trie.compile(input); c.Subcommand == nil {
-				c = nil
+			sub, ok := state.nested[len(input)]
+			if !ok {
+				sub = trie.compile(input, state)
+				state.nested[len(input)] = sub
+			}
+
+			if sub != nil {
+				c = p2.newCommand()
+				c.Subcommand = sub
 			}
 		default:
 			log.Warn("found unknown pattern item: %v", k.Type)
@@ -189,13 +222,19 @@ func (p *patternTrie) compile(input inputItems) *Command {
 	} else if exact == 1 {
 		// have multiple ambiguous commands but already found the one exact
 		// match with optimism
-	} else if exact > 1 {
-		// this shouldn't happen -- patterns should be distinct
-		log.Error("found multiple exact matches, please report")
-		return nil
 	} else {
-		// multiple ambiguous and no exact
-		log.Warn("ambiguous command, found %v possibilities", len(cmds))
+		if exact > 1 {
+			// this shouldn't happen -- patterns should be distinct
+			log.Error("found multiple exact matches, please report")
+		} else {
+			// multiple ambiguous and no exact
+			log.Warn("ambiguous command, found %v possibilities", len(cmds))
+		}
+
+		for _, cmd := range cmds {
+			state.ambiguous[cmd.pattern] = true
+		}
+
 		return nil
 	}
 
@@ -238,40 +277,30 @@ func (p *patternTrie) help(input inputItems) []*Handler {
 	}
 
 	for k, p2 := range p.Children {
-		switch k.Type {
+		// ignore optional flag since we have input to consume
+		switch k.Type & ^optionalItem {
 		case literalItem, choiceItem:
 			// must match literal for current item
-			if !strings.HasPrefix(k.Value, input[0].Value) {
+			if !matchesWord(k.Value, input[0].Value) {
 				continue
 			}
 
 			add(p2.help(input[1:])...)
-		case stringItem, stringItem | optionalItem:
+		case stringItem:
 			// ignore the item itself
 			add(p2.help(input[1:])...)
-		case listItem, listItem | optionalItem, commandItem, commandItem | optionalItem:
-			if p.Handler == nil {
-				log.Warn("found list item without handler... odd")
+		case listItem, commandItem:
+			// the item takes the rest of the input
+			if p2.Handler == nil {
+				log.Warn("found list or command item without handler... odd")
 				continue
 			}
 
-			add(p.Handler)
+			add(p2.Handler)
 		default:
 			log.Warn("found unknown pattern item: %v", k.Type)
 		}
 	}
 
 	return flatten()
-}
-
-func (p *patternTrie) dump(depth int) {
-	indent := strings.Repeat("  ", depth)
-	if p.Handler != nil {
-		log.Info("%vHandler: %v", indent, p.Handler.HelpShort)
-	}
-	log.Info("%vChildren:", indent)
-	for k, v := range p.Children {
-		log.Info("%v Pattern: %v", indent, k)
-		v.dump(depth + 1)
-	}
 }

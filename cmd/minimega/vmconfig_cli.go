@@ -7,7 +7,8 @@ package main
 import (
 	"errors"
 	"fmt"
-	"strconv"
+	"maps"
+	"slices"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -38,9 +39,15 @@ To clone the configuration of an existing VM:
 
 	vm config clone <vm name>
 
-Clone reparses the original network "vm config net". If the cloned VM was
-configured with a static MAC, the VM config will not be launchable. Clone also
-clears the UUID.
+Clone copies the networks and the bonds of the VM as they are now, so it
+includes the changes of "vm net" and "vm net bond". A MAC address that
+minimega generated is not copied. If the user configured a static MAC, a VM
+launched with the config has the same MAC, and minimega logs a warning only
+if both VMs are on the same host and the same VLAN. A bond keeps a name that
+the user gave it, unless the name is mega_bond and a number, the form of a
+generated name. Change a name that the clone keeps before a launch on the same
+host, because two bonds on one host cannot have the same name, even on different
+bridges. Clone also clears the UUID.
 
 Calling clear vm config will clear all VM configuration options, but will not
 remove saved configurations.
@@ -263,7 +270,7 @@ Note: this configuration only applies to KVM-based VMs.`,
 			"vm config qemu-override",
 			"vm config qemu-override <match> <replacement>",
 		},
-		Call: wrapSimpleCLI(cliVMConfigQemuOverride),
+		Call: wrapVMConfigCLI(cliVMConfigQemuOverride),
 	},
 	{ // clear vm config tag
 		HelpShort: "remove tags for newly launched VMs",
@@ -272,8 +279,27 @@ Remove tags in the same manner as "clear vm tag".`,
 		Patterns: []string{
 			"clear vm config tag <key>",
 		},
-		Call: wrapSimpleCLI(cliClearVMConfigTag),
+		Call: wrapVMConfigCLI(cliClearVMConfigTag),
 	},
+}
+
+// wrapVMConfigCLI is wrapSimpleCLI for a handler that uses the active vmConfig.
+// It holds configLock while the handler runs.
+func wrapVMConfigCLI(fn wrappedCLIFunc) minicli.CLIFunc {
+	return wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+		ns.configLock.Lock()
+		defer ns.configLock.Unlock()
+
+		return fn(ns, c, resp)
+	})
+}
+
+// activeVMConfig returns a copy of the active vmConfig.
+func (n *Namespace) activeVMConfig() VMConfig {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	return n.vmConfig.Copy()
 }
 
 func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -303,7 +329,7 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 
 		// List the save configs
-		for k := range ns.savedVMConfig {
+		for _, k := range slices.Sorted(maps.Keys(ns.savedVMConfig)) {
 			resp.Response += fmt.Sprintln(k)
 		}
 
@@ -311,12 +337,12 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	} else if c.BoolArgs["clone"] {
 		// Clone the config of an existing vm, search across the namespace
 		name := c.StringArgs["vm"]
-		id, err := strconv.Atoi(name)
+		id, isID := parseVMID(name)
 
 		var found VM
 
 		for _, vm := range globalVMs(ns) {
-			if err == nil && id == vm.GetID() {
+			if isID && id == vm.GetID() {
 				found = vm
 			} else if name == vm.GetName() {
 				found = vm
@@ -355,32 +381,21 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		// clear UUID since we can't launch VMs with the same UUID
 		ns.vmConfig.UUID = ""
 
-		// reprocess the network configs from their original input
-		nets := []string{}
-		for _, nic := range ns.vmConfig.Networks {
-			nets = append(nets, nic.Raw)
-		}
-
-		// The VM can stop using its VLANs, so look up the VLANs again before use
+		// cloneVMNets sets the networks after it looks up their VLANs
+		nets := ns.vmConfig.Networks
 		ns.vmConfig.Networks = NetConfigs{}
+
+		for i, bond := range ns.vmConfig.Bonds {
+			ns.vmConfig.Bonds[i] = bond.config()
+		}
 
 		ns.configLock.Unlock()
 
-		if err := ns.processVMNets(nets); err != nil {
-			return err
-		}
-
-		// reprocess the bond configs from their original input
-		bonds := []string{}
-		for _, bond := range ns.vmConfig.Bonds {
-			bonds = append(bonds, bond.Raw)
-		}
-
-		return ns.processVMBonds(bonds)
+		return ns.cloneVMNets(nets)
 	}
 
 	// Print the config
-	resp.Response = ns.vmConfig.String(ns.Name)
+	resp.Response = ns.activeVMConfig().String(ns.Name)
 	return nil
 }
 
@@ -394,7 +409,8 @@ func (n *Namespace) clearVMConfig(mask string) {
 
 func cliVMConfigDisk(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.ListArgs) == 0 {
-		resp.Response = ns.vmConfig.DiskString(ns.Name)
+		config := ns.activeVMConfig()
+		resp.Response = config.DiskString(ns.Name)
 		return nil
 	}
 
@@ -403,7 +419,8 @@ func cliVMConfigDisk(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 
 func cliVMConfigNet(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.ListArgs) == 0 {
-		resp.Response = ns.vmConfig.NetworkString(ns.Name)
+		config := ns.activeVMConfig()
+		resp.Response = config.NetworkString(ns.Name)
 		return nil
 	}
 
@@ -412,7 +429,8 @@ func cliVMConfigNet(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 
 func cliVMConfigBond(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if len(c.ListArgs) == 0 {
-		resp.Response = ns.vmConfig.BondString(ns.Name)
+		config := ns.activeVMConfig()
+		resp.Response = config.BondString(ns.Name)
 		return nil
 	}
 
