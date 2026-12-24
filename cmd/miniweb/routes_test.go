@@ -69,7 +69,7 @@ var form = []string{"Content-Type", "application/x-www-form-urlencoded"}
 func vmTable(cmd string) []miniclient.Response {
 	switch {
 	case strings.HasSuffix(cmd, "false namespace"):
-		return table([]string{"namespace"}, []string{"minimega"}, []string{"foo"}, []string{"hosts"}, []string{"files"})
+		return table([]string{"namespace"}, []string{"minimega"}, []string{"foo"}, []string{"hosts"}, []string{"hosts2"}, []string{"files"})
 	case strings.HasSuffix(cmd, "vm info"):
 		return table([]string{"name", "type"}, []string{"vm1", "kvm"})
 	}
