@@ -92,8 +92,9 @@ router takes a number of subcommands:
   subnet.
 
 - 'route': Set static, OSPF, or BGP routes. Static routes include a subnet,
-  next-hop, and optionally a name for this router. For example to specify a
-  static route(s):
+  next-hop, and optionally a name for this router. The next-hop is an address
+  of the same IP version as the subnet, or 0 for an IPv4 route that rejects the
+  traffic. For example to specify a static route(s):
 
 	router foo route static 0.0.0.0/0 10.0.0.1 default_route
 

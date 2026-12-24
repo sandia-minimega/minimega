@@ -192,6 +192,14 @@ func TestRouterErrors(t *testing.T) {
 		// Bug: an empty option dropped its value and gave no error.
 		{`router rtr route ospf 0 1 "" x`, "option must not be empty"},
 		{"router rtr dhcp x netmask 255.0.0.0", "invalid listen address: x: netmask needs an IPv4 address"},
+		// Bug: the guest dropped a route to a next hop that is not an address, and BIRD
+		// refused its whole config for an address of the other IP version.
+		{"router rtr route static 9.0.0.0/8 gw.example", "invalid next hop: gw.example: it must be an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 9.0.0.0/8 10.0.0.7/24 out", "invalid next hop: 10.0.0.7/24: it must be an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 9.0.0.0/8 ::ffff:10.0.0.7", "invalid next hop: ::ffff:10.0.0.7: it must be an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 2001:db8::/64 fe80::1%eth0", "invalid next hop: fe80::1%eth0: it must be an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 9.0.0.0/8 2001:db8::7", "invalid next hop: 2001:db8::7: the route to 9.0.0.0/8 needs an address of the same IP version"},
+		{"router rtr route static 2001:db8::/64 10.0.0.7 out", "invalid next hop: 10.0.0.7: the route to 2001:db8::/64 needs an address of the same IP version"},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},
 		{"router rtr fw accept in 0 10.0.0.1:x tcp", "validating fw destination port x: " + notNumber},

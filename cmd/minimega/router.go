@@ -1350,12 +1350,35 @@ func (r *Router) RADDel(subnet string) error {
 	return nil
 }
 
+// checkNextHop returns an error for a next hop that the guest drops, or that BIRD
+// refuses together with its whole config.
+func checkNextHop(network, nh string) error {
+	v6 := strings.Contains(network, ":")
+
+	if nh == "0" || nh == "null" {
+		// the guest puts a reject route only in the config of the IPv4 bird
+		if v6 {
+			return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
+		}
+		return nil
+	}
+
+	ip, err := netip.ParseAddr(nh)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() {
+		return fmt.Errorf("invalid next hop: %v: it must be an IP address, or 0 to reject the traffic", nh)
+	}
+	if ip.Is6() != v6 {
+		return fmt.Errorf("invalid next hop: %v: the route to %v needs an address of the same IP version", nh, network)
+	}
+
+	return nil
+}
+
 // Adds a static routes for the router
 // These can be standard routes or named routes that can referenced by Bird
 func (r *Router) RouteStaticAdd(network, nh, name string) error {
-	// the guest puts a reject route only in the config of the IPv4 bird
-	if (nh == "0" || nh == "null") && strings.Contains(network, ":") {
-		return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
+	if err := checkNextHop(network, nh); err != nil {
+		return err
 	}
 
 	if name != "" {
