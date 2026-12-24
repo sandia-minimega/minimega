@@ -32,10 +32,15 @@ var resolveAndroidGRPC = resolveAndroidGRPCDefault
 func resolveAndroidGRPCDefault(r *http.Request, name string) (host string, port int, err error) {
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
-	cmd.Columns = []string{"host", "type", "android_grpc_port"}
+	cmd.Columns = []string{"name", "host", "type", "android_grpc_port"}
 	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
+		// the filter ignores letter case
+		if vm["name"] != name {
+			continue
+		}
+
 		if vm["type"] != "android" {
 			return "", 0, fmt.Errorf("VM %s is not an Android VM", name)
 		}

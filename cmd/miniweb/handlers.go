@@ -383,10 +383,15 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
-	cmd.Columns = []string{"host", "type", "vnc_port", "console_port"}
+	cmd.Columns = []string{"name", "host", "type", "vnc_port", "console_port"}
 	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
+		// the filter ignores letter case
+		if vm["name"] != name {
+			continue
+		}
+
 		host = vm["host"]
 		vmType = vm["type"]
 
@@ -886,11 +891,14 @@ func androidHandler(w http.ResponseWriter, r *http.Request, name string, fields 
 func vmTypeForName(r *http.Request, name string) (string, bool) {
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
-	cmd.Columns = []string{"type"}
+	cmd.Columns = []string{"name", "type"}
 	cmd.Filters = []string{"name=" + quote(name)}
 
 	for _, vm := range runTabularFunc(cmd) {
-		return vm["type"], true
+		// the filter ignores letter case
+		if vm["name"] == name {
+			return vm["type"], true
+		}
 	}
 
 	return "", false

@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -211,6 +212,17 @@ func failure(s string) []miniclient.Response {
 	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Error: s}}}}
 }
 
+// fakeVM is a runTabularFunc for a minimega that has one VM, with the name that the
+// command looks for.
+func fakeVM(row map[string]string) func(*Command) []map[string]string {
+	return func(cmd *Command) []map[string]string {
+		name := strings.TrimSuffix(strings.TrimPrefix(cmd.Filters[0], `name="`), `"`)
+		res := map[string]string{"name": name}
+		maps.Copy(res, row)
+		return []map[string]string{res}
+	}
+}
+
 // table returns the only response of a command, with the given rows.
 func table(header []string, rows ...[]string) []miniclient.Response {
 	return []miniclient.Response{{Resp: minicli.Responses{{Host: "h", Header: header, Tabular: rows}}}}
@@ -228,9 +240,7 @@ func TestScreenshotHandlerEarlyReturnKeepsConnectionUsable(t *testing.T) {
 
 	oldRunTabular := runTabularFunc
 	t.Cleanup(func() { runTabularFunc = oldRunTabular })
-	runTabularFunc = func(*Command) []map[string]string {
-		return []map[string]string{{"type": "kvm"}}
-	}
+	runTabularFunc = fakeVM(map[string]string{"type": "kvm"})
 
 	rec := httptest.NewRecorder()
 	screenshotHandler(rec, httptest.NewRequest(http.MethodGet, "/vm/a/screenshot.png", nil), "a")

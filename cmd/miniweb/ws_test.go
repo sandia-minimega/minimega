@@ -184,7 +184,7 @@ func TestConnectContainer(t *testing.T) {
 	newRoutes(t)
 	port := l.Addr().(*net.TCPAddr).Port
 	fakeMinimega(t, func(string) []miniclient.Response {
-		resp := table([]string{"type", "vnc_port", "console_port"}, []string{"container", "0", strconv.Itoa(port)})
+		resp := table([]string{"name", "type", "vnc_port", "console_port"}, []string{"c1", "container", "0", strconv.Itoa(port)})
 		resp[0].Resp[0].Host = "127.0.0.1"
 		return resp
 	})
@@ -224,9 +224,9 @@ func TestConnectContainer(t *testing.T) {
 func TestConnectNotReady(t *testing.T) {
 	for _, rows := range [][]map[string]string{
 		nil,
-		{{"type": "kvm", "host": "", "vnc_port": "1"}},
-		{{"type": "kvm", "host": "h", "vnc_port": "0"}},
-		{{"type": "container", "host": "h", "console_port": ""}},
+		{{"name": "a1", "type": "kvm", "host": "", "vnc_port": "1"}},
+		{{"name": "a1", "type": "kvm", "host": "h", "vnc_port": "0"}},
+		{{"name": "a1", "type": "container", "host": "h", "console_port": ""}},
 	} {
 		old := runTabularFunc
 		runTabularFunc = func(*Command) []map[string]string { return rows }

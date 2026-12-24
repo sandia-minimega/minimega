@@ -176,9 +176,7 @@ func setupFakeGRPC(t *testing.T) *fakeEmulatorServer {
 
 	oldRunTabular := runTabularFunc
 	t.Cleanup(func() { runTabularFunc = oldRunTabular })
-	runTabularFunc = func(cmd *Command) []map[string]string {
-		return []map[string]string{{"type": "android"}}
-	}
+	runTabularFunc = fakeVM(map[string]string{"type": "android"})
 
 	return emulator
 }
@@ -212,9 +210,7 @@ func TestConnectHandlerAndroidServesAndroidHTML(t *testing.T) {
 	oldRunTabularFunc := runTabularFunc
 	defer func() { runTabularFunc = oldRunTabularFunc }()
 
-	runTabularFunc = func(cmd *Command) []map[string]string {
-		return []map[string]string{{"host": "test-host", "type": "android", "vnc_port": "", "console_port": ""}}
-	}
+	runTabularFunc = fakeVM(map[string]string{"host": "test-host", "type": "android", "vnc_port": "", "console_port": ""})
 
 	oldRoot := *f_root
 	defer func() { *f_root = oldRoot }()
@@ -245,9 +241,7 @@ func TestConnectHandlerAndroidWebSocketReturns404(t *testing.T) {
 	oldRunTabularFunc := runTabularFunc
 	defer func() { runTabularFunc = oldRunTabularFunc }()
 
-	runTabularFunc = func(cmd *Command) []map[string]string {
-		return []map[string]string{{"host": "test-host", "type": "android"}}
-	}
+	runTabularFunc = fakeVM(map[string]string{"host": "test-host", "type": "android"})
 
 	req := httptest.NewRequest("GET", "/vm/android1/connect/ws", nil)
 	w := httptest.NewRecorder()
@@ -318,9 +312,7 @@ func TestAndroidHandlerGPSWrongMethod(t *testing.T) {
 	oldRunTabularFunc := runTabularFunc
 	defer func() { runTabularFunc = oldRunTabularFunc }()
 
-	runTabularFunc = func(cmd *Command) []map[string]string {
-		return []map[string]string{{"type": "android"}}
-	}
+	runTabularFunc = fakeVM(map[string]string{"type": "android"})
 
 	req := httptest.NewRequest("GET", "/vm/android1/android/api/v1/emulator/gps", nil)
 	w := httptest.NewRecorder()
@@ -340,9 +332,7 @@ func TestAndroidHandlerNonAndroidVM(t *testing.T) {
 	oldRunTabularFunc := runTabularFunc
 	defer func() { runTabularFunc = oldRunTabularFunc }()
 
-	runTabularFunc = func(cmd *Command) []map[string]string {
-		return []map[string]string{{"type": "kvm"}}
-	}
+	runTabularFunc = fakeVM(map[string]string{"type": "kvm"})
 
 	req := httptest.NewRequest("GET", "/vm/nonandroid/android/api/v1/emulator/status", nil)
 	w := httptest.NewRecorder()
@@ -376,12 +366,10 @@ func TestConnectHandlerUnknownVMTypeReturns404(t *testing.T) {
 	oldRunTabularFunc := runTabularFunc
 	defer func() { runTabularFunc = oldRunTabularFunc }()
 
-	runTabularFunc = func(cmd *Command) []map[string]string {
-		return []map[string]string{{
-			"host": "test-host",
-			"type": "weird",
-		}}
-	}
+	runTabularFunc = fakeVM(map[string]string{
+		"host": "test-host",
+		"type": "weird",
+	})
 
 	req := httptest.NewRequest("GET", "/vm/weird/connect/", nil)
 	w := httptest.NewRecorder()
@@ -668,7 +656,7 @@ func TestResolveAndroidGRPC(t *testing.T) {
 	t.Cleanup(func() { runTabularFunc = old })
 
 	row := func(typ, host, port string) []map[string]string {
-		return []map[string]string{{"type": typ, "host": host, "android_grpc_port": port}}
+		return []map[string]string{{"name": "a1", "type": typ, "host": host, "android_grpc_port": port}}
 	}
 	for _, tc := range []struct {
 		rows []map[string]string
@@ -730,7 +718,7 @@ func TestScreenshot(t *testing.T) {
 				if tc.vmType == "" {
 					return nil
 				}
-				return []map[string]string{{"type": tc.vmType}}
+				return []map[string]string{{"name": "a1", "type": tc.vmType}}
 			}
 
 			w := httptest.NewRecorder()

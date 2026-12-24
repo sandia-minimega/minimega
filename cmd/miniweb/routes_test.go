@@ -89,13 +89,15 @@ func TestRouteCommands(t *testing.T) {
 		case strings.HasSuffix(cmd, "file list \"a\u00a0f\""):
 			return table([]string{"dir", "name"}, []string{"", "a\u00a0f"})
 		case strings.HasSuffix(cmd, ".filter name=\"a\u00a0d\" vm info"):
-			return table([]string{"type"}, []string{"android"})
+			return table([]string{"name", "type"}, []string{"a\u00a0d", "android"})
+		case strings.HasSuffix(cmd, ".filter name=\"a\u00a0b\" vm info"):
+			return table([]string{"name", "type"}, []string{"a\u00a0b", "kvm"})
 		}
 		return vmTable(cmd)
 	})
 
 	const lookup = ".record false .preprocess false namespace"
-	info := `.columns "type" .filter name="vm1" vm info`
+	info := `.columns "name","type" .filter name="vm1" vm info`
 
 	for _, tc := range []struct {
 		method, target, body string
@@ -130,9 +132,9 @@ func TestRouteCommands(t *testing.T) {
 		{"GET", "/files/a%C2%A0f", "", nil, 500, []string{".record false .preprocess false ns run file list \"a\u00a0f\"", ".record false .preprocess false file stream \"a\u00a0f\""}},
 		{"POST", "/vms/new", "name=a%C2%A0b&kind=k%C2%A0&config=c%C2%A0", form, 302, []string{".record false .preprocess false vm launch \"k\u00a0\" \"a\u00a0b\" \"c\u00a0\""}},
 		{"POST", "/vm/a%C2%A0b/kill", "", nil, 200, []string{".record false .preprocess false vm kill \"a\u00a0b\""}},
-		{"GET", "/vm/a%C2%A0b/connect/", "", nil, 404, []string{`.record false .preprocess false .columns "host","type","vnc_port","console_port" ` + ".filter name=\"a\u00a0b\" vm info"}},
-		{"GET", "/vm/a%C2%A0b/screenshot.png?size=20", "", nil, 404, []string{".record false .preprocess false .columns \"type\" .filter name=\"a\u00a0b\" vm info", ".record false .preprocess false vm screenshot \"a\u00a0b\" file /dev/null 20"}},
-		{"GET", "/vm/a%C2%A0d/android/api/v1/emulator/status", "", nil, 502, []string{".record false .preprocess false .columns \"type\" .filter name=\"a\u00a0d\" vm info", ".record false .preprocess false .columns \"host\",\"type\",\"android_grpc_port\" .filter name=\"a\u00a0d\" vm info"}},
+		{"GET", "/vm/a%C2%A0b/connect/", "", nil, 404, []string{`.record false .preprocess false .columns "name","host","type","vnc_port","console_port" ` + ".filter name=\"a\u00a0b\" vm info"}},
+		{"GET", "/vm/a%C2%A0b/screenshot.png?size=20", "", nil, 404, []string{".record false .preprocess false .columns \"name\",\"type\" .filter name=\"a\u00a0b\" vm info", ".record false .preprocess false vm screenshot \"a\u00a0b\" file /dev/null 20"}},
+		{"GET", "/vm/a%C2%A0d/android/api/v1/emulator/status", "", nil, 502, []string{".record false .preprocess false .columns \"name\",\"type\" .filter name=\"a\u00a0d\" vm info", ".record false .preprocess false .columns \"name\",\"host\",\"type\",\"android_grpc_port\" .filter name=\"a\u00a0d\" vm info"}},
 
 		// refused, with no command
 		{"PUT", "/vms/new", "", nil, 405, nil},
@@ -339,6 +341,47 @@ func TestVMControlTarget(t *testing.T) {
 	if cmds := f.take(); cmds != nil {
 		t.Errorf("commands = %q, want none", cmds)
 	}
+}
+
+// The filter of minimega ignores letter case, so a URL for one VM opened the screen
+// of the other one.
+func TestVMNameCase(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+	f := fakeMinimega(t, func(cmd string) []miniclient.Response {
+		if !strings.HasSuffix(cmd, "vm info") {
+			return text("done")
+		}
+		resp := table([]string{"name", "type", "vnc_port", "console_port", "android_grpc_port"},
+			[]string{"Web", "android", "0", "0", "1"}, []string{"web", "container", "0", "1", ""})
+		resp[0].Resp[0].Host = "h"
+		return resp
+	})
+
+	for _, tc := range [][2]string{{"Web", "Android"}, {"web", "xterm"}} {
+		if w := do("GET", "/vm/"+tc[0]+"/connect/", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tc[1]) {
+			t.Errorf("page of %v = %v, want the %v page", tc[0], w.Code, tc[1])
+		}
+	}
+	for _, name := range []string{"WEB", "wEb"} {
+		if w := do("GET", "/vm/"+name+"/connect/", ""); w.Code != http.StatusNotFound {
+			t.Errorf("page of %v = %v, want 404", name, w.Code)
+		}
+	}
+
+	r := httptest.NewRequest("GET", "/", nil)
+	for name, want := range map[string]string{"Web": "android", "web": "container", "WEB": ""} {
+		if typ, ok := vmTypeForName(r, name); typ != want || ok != (want != "") {
+			t.Errorf("type of %v = %q, %v, want %q", name, typ, ok, want)
+		}
+	}
+	if _, port, err := resolveAndroidGRPCDefault(r, "Web"); port != 1 || err != nil {
+		t.Errorf("gRPC port of Web = %v, %v, want 1", port, err)
+	}
+	if _, _, err := resolveAndroidGRPCDefault(r, "web"); err == nil || err.Error() != "VM web is not an Android VM" {
+		t.Errorf("gRPC port of web: %v, want an error", err)
+	}
+	f.take()
 }
 
 func TestVMControlError(t *testing.T) {
