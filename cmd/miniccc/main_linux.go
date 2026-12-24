@@ -57,9 +57,7 @@ func main() {
 
 	log.Init()
 
-	// init client
-	NewClient()
-
+	// -pipe and -tag talk to the miniccc that runs, so they need no UUID
 	if *f_pipe != "" {
 		pipeHandler(*f_pipe)
 		return
@@ -72,6 +70,9 @@ func main() {
 
 		return
 	}
+
+	// init client
+	NewClient()
 
 	// attempt to set up the base path
 	if err := os.MkdirAll(*f_path, os.FileMode(0777)); err != nil {

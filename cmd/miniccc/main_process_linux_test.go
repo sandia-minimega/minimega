@@ -119,10 +119,10 @@ func TestMainOneShot(t *testing.T) {
 		{args: []string{"-uuid", "a", "-family", "unix", "-parent", "/nosuch"}, status: 1, stderr: "unable to connect: dial unix /nosuch: connect: no such file or directory"},
 		// the serial port gives the identity, so the UUID is not an error
 		{args: []string{"-serial", "/nosuch"}, status: 1, stderr: "unable to connect: dialing serial port: open /nosuch: no such file or directory"},
-		// Bug: these reported a success.
-		{args: []string{"-uuid", "a", "-tag", "a"}, status: 1, stderr: "invalid arguments: [a]"},
-		{args: []string{"-uuid", "a", "-tag", "a", "b"}, status: 1, stderr: "/miniccc: connect: no such file or directory"},
-		{args: []string{"-uuid", "a", "-pipe", "p"}, status: 1, stderr: "/miniccc: connect: no such file or directory"},
+		// Bug: these two reported a success, and they stopped without a UUID.
+		{args: []string{"-tag", "a"}, status: 1, stderr: "invalid arguments: [a]"},
+		{args: []string{"-tag", "a", "b"}, status: 1, stderr: "/miniccc: connect: no such file or directory"},
+		{args: []string{"-pipe", "p"}, status: 1, stderr: "/miniccc: connect: no such file or directory"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			if !slices.Contains(tc.args, "-path") {

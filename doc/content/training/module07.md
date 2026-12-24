@@ -55,7 +55,7 @@ To connect over TCP, provide the -parent flag with the host/ip of host running m
 miniccc -parent 10.0.0.1
 ```
 
-By default, miniccc will create the directory /tmp/miniccc to store state and files in. Files sent to the client will be stored in /tmp/miniccc/files. You can change this directory with the -base flag.
+By default, miniccc will create the directory /tmp/miniccc to store state and files in. Files sent to the client will be stored in /tmp/miniccc/files. You can change this directory with the -path flag.
 
 <a id="TOC_4."></a>
 

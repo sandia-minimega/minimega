@@ -93,7 +93,7 @@ In Windows, the path is `\\.\Global\cc`.
 
 By default, miniccc will create the directory `/tmp/miniccc` to store state and
 files in. Files sent to the client will be stored in `/tmp/miniccc/files`. You
-can change this directory with the `-base` flag.
+can change this directory with the `-path` flag.
 
 <a id="TOC_3."></a>
 
