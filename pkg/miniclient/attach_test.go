@@ -77,6 +77,21 @@ func TestAttach(t *testing.T) {
 			wantPrompts:      4,
 			wantQuitWarnings: 1,
 		},
+		// Bug: a comment made the namespace the active one for all clients.
+		{
+			name:        "comment",
+			ns:          "lab",
+			input:       "# one\n  # two\necho one # three\n",
+			wantCmds:    []string{`namespace "lab" echo one # three`},
+			wantPrompts: 4,
+		},
+		// The history of minimega has the comments.
+		{
+			name:        "comment without a namespace",
+			input:       "# one\n  # two\necho one\n",
+			wantCmds:    []string{"# one", "# two", "echo one"},
+			wantPrompts: 4,
+		},
 		{
 			name:        "server disconnects",
 			input:       "die\necho never\n",

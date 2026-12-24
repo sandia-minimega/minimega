@@ -399,6 +399,11 @@ func (mm *Conn) Attach(namespace string) {
 
 		input.AppendHistory(line)
 
+		// a comment after "namespace x" would select x for all clients
+		if prefix != "" && strings.HasPrefix(line, minicli.CommentLeader) {
+			continue
+		}
+
 		// HAX: Shortcut some commands without sending them to minimega
 		if line == "disconnect" {
 			log.Debugln("disconnecting")
