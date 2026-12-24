@@ -179,6 +179,9 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr interface 0 11.0.0.1 lo", "invalid IP: 11.0.0.1"},
 		{"router rtr interface 8 11.0.0.1/32 lo", "IP 11.0.0.1/32 already exists"},
 		{"router rtr rid x", "invalid routerid: x"},
+		// Bug: BIRD refused its whole config for an ID that is not IPv4.
+		{"router rtr rid 2001:db8::1", "invalid routerid: 2001:db8::1"},
+		{"router rtr rid ::ffff:1.1.1.1", "invalid routerid: ::ffff:1.1.1.1"},
 		{"router rtr dhcp x netmask 255.0.0.0", "invalid listen address: x: netmask needs an IPv4 address"},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},

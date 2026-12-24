@@ -6,7 +6,6 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"strconv"
 	"strings"
 
@@ -428,7 +427,8 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			}
 		}
 	} else if c.BoolArgs["rid"] {
-		if net.ParseIP(c.StringArgs["id"]) == nil {
+		// BIRD needs an IPv4 router ID
+		if !isIPv4(c.StringArgs["id"]) {
 			return fmt.Errorf("invalid routerid: %v", c.StringArgs["id"])
 		}
 		rtr.routerID = c.StringArgs["id"]

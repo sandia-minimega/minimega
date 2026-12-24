@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -912,6 +913,12 @@ func (r *Router) DHCPAddStatic(addr, mac, ip string) error {
 	d.static[mac] = ip
 
 	return nil
+}
+
+// isIPv4 reports if s is an IPv4 address in dotted form
+func isIPv4(s string) bool {
+	ip, err := netip.ParseAddr(s)
+	return err == nil && ip.Is4()
 }
 
 // mappedIPv4 reports if s writes the IPv4 address ip in IPv6 form, such as
