@@ -267,14 +267,20 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 
 	log.Info("setting range for %v: [%v, %v)", namespace, min, max)
 
-	// Test for conflicts with other ranges
-	for namespace2, r := range v.ranges {
-		if namespace == namespace2 || namespace2 == "" {
-			continue
+	if namespace == "" {
+		if err := v.checkDefaultRange(min, max); err != nil {
+			return err
 		}
+	} else {
+		// Test for conflicts with other ranges
+		for namespace2, r := range v.ranges {
+			if namespace == namespace2 || namespace2 == "" {
+				continue
+			}
 
-		if min < r.Max && r.Min < max {
-			return fmt.Errorf("range overlaps with another namespace: %v", namespace2)
+			if min < r.Max && r.Min < max {
+				return fmt.Errorf("range overlaps with another namespace: %v", namespace2)
+			}
 		}
 	}
 
@@ -298,6 +304,31 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 	}
 
 	return nil
+}
+
+// checkDefaultRange returns an error if the ranges of the namespaces contain each
+// VLAN in [min, max). allocate skips those ranges, so no VLAN would be free. This
+// should only be invoked if the caller has acquired the lock for v.
+func (v *VLANs) checkDefaultRange(min, max int) error {
+	next := min
+
+outer:
+	for {
+		for namespace, r := range v.ranges {
+			if namespace == "" || next < r.Min || next >= r.Max {
+				continue
+			}
+
+			if r.Max >= max {
+				return fmt.Errorf("range overlaps with another namespace: %v", namespace)
+			}
+
+			next = r.Max
+			continue outer
+		}
+
+		return nil
+	}
 }
 
 // SetStartRange sets the default range. Reset and ResetRange go back to it.

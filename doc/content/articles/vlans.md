@@ -75,6 +75,10 @@ Now, aliases for dev2 will be restricted to [100, 200). minimega ensures that
 VLAN ranges for different namespaces do not overlap. Calling `vlans range`
 without any arguments will display the user-specified ranges.
 
+The range of the default namespace can cover the range of another namespace.
+minimega skips the VLANs of the other range when it assigns a VLAN from the
+default range.
+
 Sometimes, experiments require that some aliases map to specific VLANs. To fix
 the `DMZ` alias to VLAN 999, use the `vlans add` API:
 

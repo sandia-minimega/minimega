@@ -387,6 +387,81 @@ func TestSetRangeOverlap(t *testing.T) {
 	}
 }
 
+// Bug: a default range that covers the range of a namespace was refused, but the
+// other order worked.
+func TestSetDefaultRangeAroundNamespace(t *testing.T) {
+	for name, order := range map[string][]string{"default first": {"", "foo"}, "namespace first": {"foo", ""}} {
+		t.Run(name, func(t *testing.T) {
+			v := NewVLANs()
+			for _, ns := range order {
+				r := map[string][2]int{"": {199, 212}, "foo": {200, 210}}[ns]
+				if err := v.SetRange(ns, r[0], r[1]); err != nil {
+					t.Fatalf("SetRange(%q, %v, %v) = %v, want nil", ns, r[0], r[1], err)
+				}
+			}
+
+			var got []int
+			for _, alias := range []string{"bar//a", "foo//a", "bar//b", "bar//c"} {
+				vlan, _, err := v.Allocate("", alias)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, vlan)
+			}
+			if diff := cmp.Diff([]int{199, 200, 210, 211}, got); diff != "" {
+				t.Errorf("VLANs (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Bug: a default range with no VLAN outside the ranges of the namespaces succeeded,
+// and each new alias then failed with "out of VLANs".
+func TestSetDefaultRangeInNamespace(t *testing.T) {
+	ranges := map[string][2]int{"foo": {200, 300}, "next": {300, 350}, "last": {351, 400}}
+
+	for _, tt := range []struct {
+		name     string
+		min, max int
+		wantErr  string // the namespace in the error
+		want     int    // the VLAN of a new alias
+	}{
+		{"in foo", 210, 220, "foo", VLANStart},
+		{"same as foo", 200, 300, "foo", VLANStart},
+		{"in foo and next", 210, 340, "next", VLANStart},
+		{"same as foo and next", 200, 350, "next", VLANStart},
+		{"one VLAN before foo", 199, 300, "", 199},
+		{"one VLAN before foo and next", 199, 350, "", 199},
+		{"one VLAN after next", 200, 351, "", 350},
+		{"one VLAN between next and last", 210, 390, "", 350},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v := NewVLANs()
+			for ns, r := range ranges {
+				if err := v.SetRange(ns, r[0], r[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var got string
+			if err := v.SetRange("", tt.min, tt.max); err != nil {
+				got = err.Error()
+			}
+			want := ""
+			if tt.wantErr != "" {
+				want = "range overlaps with another namespace: " + tt.wantErr
+			}
+			if got != want {
+				t.Errorf("SetRange(%q, %v, %v) error = %q, want %q", "", tt.min, tt.max, got, want)
+			}
+
+			if vlan, _, err := v.Allocate("bar", "a"); err != nil || vlan != tt.want {
+				t.Errorf("Allocate() = %v, %v, want %v, nil", vlan, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseVLANLimits(t *testing.T) {
 	tests := []struct {
 		input   string
