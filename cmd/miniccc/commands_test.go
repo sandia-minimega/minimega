@@ -1606,3 +1606,25 @@ func waitForPidFile(t *testing.T, path string) {
 		return err == nil && strings.HasSuffix(string(b), "\n")
 	})
 }
+
+// Bug: a command that could not open its named pipe had no error text.
+func TestRunCommandReportsPipeError(t *testing.T) {
+	newProcessTable(t)
+	setEncoder(nil)
+
+	for name, c := range map[string]*ron.Command{
+		"stdin":             {Stdin: "p"},
+		"stdout":            {Stdout: "p"},
+		"stderr":            {Stderr: "p"},
+		"background stderr": {Stderr: "p", Background: true},
+	} {
+		marker := filepath.Join(t.TempDir(), "ran")
+		c.Command = []string{"touch", marker}
+		if _, stderr, code := runCommand(c); stderr != errNotConnected.Error() || code != -1 {
+			t.Errorf("%v: stderr %q, exit code %v, want %q and -1", name, stderr, code, errNotConnected)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Errorf("%v: the command ran without its pipe", name)
+		}
+	}
+}
