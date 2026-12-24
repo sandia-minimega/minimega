@@ -7,25 +7,106 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"golang.org/x/net/websocket"
 
 	emupb "github.com/sandia-minimega/minimega/v2/internal/android/emupb"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-// fakeEmulatorServer implements the GetStatus RPC for testing.
+// fakeEmulatorServer plays the emulator. It records the input events.
 type fakeEmulatorServer struct {
 	emupb.UnimplementedEmulatorControllerServer
+
+	// hang makes key events and the end of the wheel stream wait for the client
+	hang bool
+	// noWheel makes the emulator read no wheel event
+	noWheel bool
+	// frames is the display: the stream ends when it closes
+	frames chan []byte
+
+	mu     sync.Mutex
+	events []proto.Message
+}
+
+func (s *fakeEmulatorServer) record(m proto.Message) (*emptypb.Empty, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.events = append(s.events, m)
+	return &emptypb.Empty{}, nil
+}
+
+func (s *fakeEmulatorServer) got() []proto.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.Clone(s.events)
+}
+
+func (s *fakeEmulatorServer) SendMouse(_ context.Context, m *emupb.MouseEvent) (*emptypb.Empty, error) {
+	return s.record(m)
+}
+
+func (s *fakeEmulatorServer) SendKey(ctx context.Context, m *emupb.KeyboardEvent) (*emptypb.Empty, error) {
+	if s.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.record(m)
+}
+
+func (s *fakeEmulatorServer) InjectWheel(stream emupb.EmulatorController_InjectWheelServer) error {
+	if s.noWheel {
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
+	for {
+		m, err := stream.Recv()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return err
+		}
+		s.record(m)
+	}
+	if s.hang {
+		<-stream.Context().Done()
+	}
+	return stream.SendAndClose(&emptypb.Empty{})
+}
+
+func (s *fakeEmulatorServer) StreamScreenshot(_ *emupb.ImageFormat, stream emupb.EmulatorController_StreamScreenshotServer) error {
+	for {
+		select {
+		case frame, ok := <-s.frames:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send(&emupb.Image{Image: frame}); err != nil {
+				return err
+			}
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		}
+	}
 }
 
 func (s *fakeEmulatorServer) GetStatus(_ context.Context, _ *emptypb.Empty) (*emupb.EmulatorStatus, error) {
@@ -52,15 +133,17 @@ func (s *fakeEmulatorServer) GetScreenshot(_ context.Context, _ *emupb.ImageForm
 	return &emupb.Image{Image: []byte("fake-png-data")}, nil
 }
 
-func setupFakeGRPC(t *testing.T) {
+func setupFakeGRPC(t *testing.T) *fakeEmulatorServer {
 	t.Helper()
+
+	emulator := &fakeEmulatorServer{frames: make(chan []byte)}
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	grpcServer := grpc.NewServer()
-	emupb.RegisterEmulatorControllerServer(grpcServer, &fakeEmulatorServer{})
+	emupb.RegisterEmulatorControllerServer(grpcServer, emulator)
 	go grpcServer.Serve(lis)
 	t.Cleanup(grpcServer.Stop)
 
@@ -78,6 +161,8 @@ func setupFakeGRPC(t *testing.T) {
 	runTabularFunc = func(cmd *Command) []map[string]string {
 		return []map[string]string{{"type": "android"}}
 	}
+
+	return emulator
 }
 
 // TestVmHandlerAndroidDispatch tests the complete flow through vmHandler
@@ -413,4 +498,82 @@ func TestAndroidHandlerEmptyFields(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("got status %d, want %d", w.Code, http.StatusNotFound)
 	}
+}
+
+// dialDisplay opens the display websocket of an Android VM. The channel closes
+// when the handler returns.
+func dialDisplay(t *testing.T) (*websocket.Conn, <-chan struct{}) {
+	t.Helper()
+
+	handled := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handled)
+		vmHandler(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	ws, err := websocket.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/vm/a1/android/display/ws", "", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ws.Close() })
+	ws.SetDeadline(time.Now().Add(20 * time.Second))
+
+	return ws, handled
+}
+
+func setInputTimeout(t *testing.T, d time.Duration) {
+	old := androidInputTimeout
+	androidInputTimeout = d
+	t.Cleanup(func() { androidInputTimeout = old })
+}
+
+// When the emulator ended the stream, the websocket stayed open, and the browser
+// showed the last frame.
+func TestAndroidDisplayEmulatorEnds(t *testing.T) {
+	emulator := setupFakeGRPC(t)
+	ws, handled := dialDisplay(t)
+
+	close(emulator.frames)
+	if _, err := ws.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("read of the websocket = %v, want EOF", err)
+	}
+	polltest.Within(t, "the end of the handler", func() { <-handled })
+}
+
+// An emulator that did not answer a key event blocked each later event, and the
+// handler did not end with the websocket.
+func TestAndroidDisplayEmulatorHangs(t *testing.T) {
+	setInputTimeout(t, 50*time.Millisecond)
+	emulator := setupFakeGRPC(t)
+	emulator.hang = true
+	ws, handled := dialDisplay(t)
+
+	for _, msg := range []string{`{"key":{"key":"a"}}`, `{"mouse":{"x":1}}`} {
+		if err := websocket.Message.Send(ws, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	polltest.Until(t, "the mouse event after the key event", func() bool { return len(emulator.got()) == 1 })
+
+	ws.Close()
+	polltest.Within(t, "the end of the handler", func() { <-handled })
+}
+
+// An emulator that did not read the wheel events blocked the handler forever, also
+// after the browser left.
+func TestAndroidDisplayWheelHangs(t *testing.T) {
+	setInputTimeout(t, 50*time.Millisecond)
+	emulator := setupFakeGRPC(t)
+	emulator.noWheel = true
+	ws, handled := dialDisplay(t)
+
+	// more than the send window of the wheel stream. The handler closes the
+	// websocket when an event takes too long.
+	for range 20000 {
+		if websocket.Message.Send(ws, `{"wheel":{"dx":-1,"dy":-1,"display":-1}}`) != nil {
+			break
+		}
+	}
+	polltest.Within(t, "the end of the handler", func() { <-handled })
 }
