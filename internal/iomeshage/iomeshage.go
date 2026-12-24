@@ -328,8 +328,8 @@ func (iom *IOMeshage) Info(file string) []string {
 				}
 			}
 		case <-time.After(timeout):
-			log.Errorln(fmt.Errorf("timeout"))
-			return nil
+			log.Warn("no answer about %v from %v of %v nodes, using the other answers", file, len(recipients)-i, len(recipients))
+			return ret
 		}
 	}
 

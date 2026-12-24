@@ -1122,8 +1122,8 @@ func TestSilentPeer(t *testing.T) {
 	if _, err := a.Stream("f"); err == nil || err.Error() != "timeout" {
 		t.Errorf("Stream: got %v, want a timeout", err)
 	}
-	if got := a.Info("here"); got != nil {
-		t.Errorf("Info: got %q, want nil", got)
+	if diff := cmp.Diff([]string{"here"}, a.Info("here")); diff != "" {
+		t.Errorf("Info (-want +got):\n%v", diff)
 	}
 
 	// now it tells about the file, but it does not send the part. The loops are
@@ -1146,6 +1146,26 @@ func TestSilentPeer(t *testing.T) {
 	})
 	if got := readStream(c); got != "" {
 		t.Errorf("streamed %q", got)
+	}
+}
+
+// Bug: one node that did not answer made Info drop the files of this node and
+// of the other nodes.
+func TestInfoSilentPeer(t *testing.T) {
+	setTimeout(t, 300*time.Millisecond)
+	logs := logRing(t, log.WARN)
+
+	net := meshtest.New()
+	a, b := join(t, net, "a"), join(t, net, "b")
+	mustWrite(t, filepath.Join(a.base, "f1"), nil)
+	mustWrite(t, filepath.Join(b.base, "f2"), nil)
+	playPeer(t, net, "silent", func(m Message) *Message { return nil })
+
+	if diff := cmp.Diff([]string{"f1", "f2"}, a.Info("f*")); diff != "" {
+		t.Errorf("files (-want +got):\n%v", diff)
+	}
+	if want := "no answer about f* from 1 of 2 nodes, using the other answers"; strings.Count(logs(), want) != 1 {
+		t.Errorf("log = %q, want %q one time", logs(), want)
 	}
 }
 
