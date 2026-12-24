@@ -1,0 +1,237 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package main
+
+import (
+	"encoding/gob"
+	"io"
+	"maps"
+	"net"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+
+	ufs "github.com/Harvey-OS/ninep/filesystem"
+	"github.com/Harvey-OS/ninep/protocol"
+
+	"github.com/sandia-minimega/minimega/v2/internal/minitunnel"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
+)
+
+// ccTGuest plays miniccc. Set the fields before ccTDial.
+type ccTGuest struct {
+	client ron.Client
+	tunnel bool                               // serve minitunnel, as miniccc does
+	root   string                             // folder that UFS serves; without it, UFS never answers
+	answer func(c *ron.Command) *ron.Response // nil: no response
+
+	conn  net.Conn
+	encMu sync.Mutex
+	enc   *gob.Encoder
+
+	mu       sync.Mutex // protects the fields below
+	commands []*ron.Command
+	ufsModes []int
+}
+
+func (g *ccTGuest) send(m *ron.Message) error {
+	g.encMu.Lock()
+	defer g.encMu.Unlock()
+
+	return g.enc.Encode(m)
+}
+
+// report sends a heartbeat with procs and resps.
+func (g *ccTGuest) report(procs map[int]*ron.Process, resps ...*ron.Response) error {
+	c := g.client
+	c.Processes, c.Responses = procs, resps
+
+	return g.send(&ron.Message{Type: ron.MESSAGE_CLIENT, UUID: c.UUID, Client: &c})
+}
+
+// pipe runs serve on one end of a pipe, and sends its output to the server as
+// messages of type typ. It returns the end for the messages of the server.
+func (g *ccTGuest) pipe(typ ron.Type, serve func(net.Conn)) net.Conn {
+	remote, local := net.Pipe()
+	go serve(local)
+	go func() {
+		ron.Trunk(remote, g.client.UUID, func(m *ron.Message) error {
+			m.Type = typ
+			if typ == ron.MESSAGE_UFS {
+				m.UfsMode = ron.UFS_DATA
+			}
+			return g.send(m)
+		})
+		remote.Close()
+	}()
+
+	return remote
+}
+
+func (g *ccTGuest) serve(dec *gob.Decoder) {
+	var files, tunnel net.Conn
+	stop := func(c net.Conn) {
+		if c != nil {
+			c.Close()
+		}
+	}
+	defer func() { stop(files); stop(tunnel) }()
+
+	if g.tunnel {
+		tunnel = g.pipe(ron.MESSAGE_TUNNEL, func(c net.Conn) { minitunnel.ListenAndServe(c) })
+	}
+
+	for {
+		var m ron.Message
+		if err := dec.Decode(&m); err != nil {
+			return
+		}
+
+		switch m.Type {
+		case ron.MESSAGE_COMMAND:
+			for _, id := range slices.Sorted(maps.Keys(m.Commands)) {
+				c := m.Commands[id]
+				g.mu.Lock()
+				g.commands = append(g.commands, c)
+				g.mu.Unlock()
+
+				if g.answer != nil {
+					r := g.answer(c)
+					r.ID = c.ID
+					g.report(nil, r)
+				}
+			}
+		case ron.MESSAGE_TUNNEL:
+			if tunnel != nil {
+				tunnel.Write(m.Tunnel)
+			}
+		case ron.MESSAGE_UFS:
+			if m.UfsMode == ron.UFS_DATA {
+				if files != nil {
+					files.Write(m.Tunnel)
+				}
+				continue
+			}
+
+			stop(files)
+			files = nil
+			if m.UfsMode == ron.UFS_OPEN && g.root != "" {
+				files = g.pipe(ron.MESSAGE_UFS, ccTFileServer(g.root))
+			}
+
+			// the server can send UFS_CLOSE two times for one session
+			g.mu.Lock()
+			if n := len(g.ufsModes); n == 0 || g.ufsModes[n-1] != m.UfsMode {
+				g.ufsModes = append(g.ufsModes, m.UfsMode)
+			}
+			g.mu.Unlock()
+		}
+	}
+}
+
+// ccTFileServer returns a function that serves root over 9p, as miniccc does.
+func ccTFileServer(root string) func(net.Conn) {
+	return func(c net.Conn) {
+		fs, err := ufs.NewServer(ufs.Root(root))
+		if err != nil {
+			panic(err)
+		}
+		s, err := protocol.NewServer(fs)
+		if err != nil {
+			panic(err)
+		}
+		s.Accept(c)
+	}
+}
+
+// ccTDial connects g to the cc server at path.
+func ccTDial(t *testing.T, path string, g *ccTGuest) *ccTGuest {
+	t.Helper()
+
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	if _, err := io.WriteString(conn, "RON"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, len("RON"))); err != nil {
+		t.Fatal(err)
+	}
+
+	g.conn, g.enc = conn, gob.NewEncoder(conn)
+	dec := gob.NewDecoder(conn)
+	hello := g.client
+	if err := g.send(&ron.Message{Type: ron.MESSAGE_CLIENT, UUID: hello.UUID, Version: "v1", Client: &hello}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.Decode(&ron.Message{}); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.serve(dec)
+	}()
+	t.Cleanup(func() {
+		conn.Close()
+		<-done
+	})
+
+	return g
+}
+
+// ccTVM adds a fake VM to ns and connects g as its miniccc.
+func ccTVM(t *testing.T, ns *Namespace, id int, name string, g *ccTGuest) *ContainerVM {
+	t.Helper()
+
+	vm := nsTVM(id, ns.Name, name)
+	ns.VMs.mu.Lock()
+	ns.VMs.m[id] = vm
+	ns.VMs.mu.Unlock()
+	if g == nil {
+		return vm
+	}
+
+	path := filepath.Join(t.TempDir(), "cc")
+	ns.ccServer.RegisterVM(vm)
+	if err := ns.ccServer.ListenUnix(path, vm.UUID); err != nil {
+		t.Fatal(err)
+	}
+	// Destroy waits 5 s for a client that is still there
+	t.Cleanup(func() {
+		ns.ccServer.CloseUnix(path)
+		polltest.Until(t, "the client is gone", func() bool { return !ns.ccServer.HasClient(vm.UUID) })
+	})
+
+	g.client.UUID = vm.UUID
+	ccTDial(t, path, g)
+	polltest.Until(t, "the client is there", func() bool { return ns.ccServer.HasClient(vm.UUID) })
+	if g.tunnel {
+		polltest.Until(t, "the tunnel is there", func() bool {
+			_, err := ns.ccServer.ListForwards(vm.UUID)
+			return err == nil
+		})
+	}
+
+	return vm
+}
+
+// Bug: at the log level debug, NewCommand read the command after the server had it.
+func TestCCNewCommandLogRace(t *testing.T) {
+	ns := nsTNew(t, "cclog")
+	ccTVM(t, ns, 1, "vm", &ccTGuest{})
+	log.AddLogger(t.Name(), io.Discard, log.DEBUG, false)
+	defer log.DelLogger(t.Name())
+	for range 200 {
+		runCmdOK(t, ns, "cc exec true")
+	}
+}
