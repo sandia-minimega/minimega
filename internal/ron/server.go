@@ -1912,7 +1912,14 @@ func (s *Server) getResponses(base string, raw bool) (string, error) {
 		}
 
 		if !info.IsDir() {
-			if strings.HasSuffix(path, "exitcode") {
+			relPath, err := filepath.Rel(s.responsePath(nil), path)
+			if err != nil {
+				return err
+			}
+
+			// Hide the file of writeResponse, and not a received file. A received
+			// /exitcode has the same path, so it stays hidden.
+			if ok, _ := filepath.Match("*/*/exitcode", relPath); ok {
 				return nil
 			}
 
@@ -1924,10 +1931,6 @@ func (s *Server) getResponses(base string, raw bool) (string, error) {
 			}
 
 			if !raw {
-				relPath, err := filepath.Rel(s.responsePath(nil), path)
-				if err != nil {
-					return err
-				}
 				res += fmt.Sprintf("%v:\n", relPath)
 			}
 

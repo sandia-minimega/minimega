@@ -184,6 +184,25 @@ func TestGetResponseFormat(t *testing.T) {
 	}
 }
 
+// Bug: the responses did not show a received file whose name ends in exitcode.
+func TestGetResponseShowsReceivedFiles(t *testing.T) {
+	s := &Server{path: t.TempDir(), subpath: "ns"}
+	writeResponse(t, s, 1, "guest", map[string]string{"exitcode": "7", "a/exitcode": "a", "my-exitcode": "b", "stdout": "c"})
+
+	want := "1/guest/a/exitcode:\na\n1/guest/my-exitcode:\nb\n1/guest/stdout:\nc\n"
+	for name, get := range map[string]func(raw bool) (string, error){
+		"GetResponse":  func(raw bool) (string, error) { return s.GetResponse(1, raw) },
+		"GetResponses": s.GetResponses,
+	} {
+		if got, err := get(false); err != nil || got != want {
+			t.Errorf("%v(false) = %q, %v; want %q", name, got, err, want)
+		}
+		if got, err := get(true); err != nil || got != "a\nb\nc\n" {
+			t.Errorf("%v(true) = %q, %v; want %q", name, got, err, "a\nb\nc\n")
+		}
+	}
+}
+
 func TestDeleteResponse(t *testing.T) {
 	s := &Server{path: t.TempDir()}
 	writeResponse(t, s, 1, sessionUUID, map[string]string{"stdout": "one"})
