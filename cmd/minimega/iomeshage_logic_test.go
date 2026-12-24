@@ -161,6 +161,7 @@ func TestFileCommands(t *testing.T) {
 		"file stream missing": "stream missing: file not found",
 		"file get missing":    "get missing: file not found",
 		"file delete [":       "syntax error in pattern",
+		`file delete ""`:      "empty file name",
 	} {
 		if got := runCmdErr(t, ns, cmd); got != want {
 			t.Errorf("%q: error %q, want %q", cmd, got, want)

@@ -47,7 +47,8 @@ Files can be deleted with the delete command:
 
 	file delete /foo
 
-If a directory is given, the directory will be recursively deleted.
+If a directory is given, the directory will be recursively deleted. An empty
+name is an error, and "/" deletes all files.
 
 Files are transferred using the get command. When a get command is issued, the
 node will begin searching for a file matching the path and name within the mesh.

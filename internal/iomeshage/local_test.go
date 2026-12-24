@@ -40,6 +40,21 @@ func TestDeleteBaseKeepsDirectory(t *testing.T) {
 	}
 }
 
+// Bug: an empty name, such as the value of an empty variable, deleted all the
+// files.
+func TestDeleteEmptyName(t *testing.T) {
+	iom := join(t, meshtest.New(), "a")
+	path := filepath.Join(iom.base, "f")
+	mustWrite(t, path, []byte("1"))
+
+	if err := iom.Delete(""); err == nil || err.Error() != "empty file name" {
+		t.Errorf(`Delete("") = %v, want the error "empty file name"`, err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the file after Delete: %v", err)
+	}
+}
+
 // List and Delete reach only the files below the base directory.
 func TestListAndDelete(t *testing.T) {
 	setup := func(t *testing.T) *IOMeshage {

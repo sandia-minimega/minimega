@@ -167,8 +167,13 @@ func (iom *IOMeshage) leadsBack(f string) bool {
 	}
 }
 
-// Delete a file or directory on the local node. Supports Globs.
+// Delete a file or directory on the local node. Supports Globs. "/" deletes all
+// files, but an empty path is an error.
 func (iom *IOMeshage) Delete(path string) error {
+	if path == "" {
+		return errors.New("empty file name")
+	}
+
 	glob, err := filepath.Glob(iom.cleanPath(path))
 	if err != nil {
 		return err
