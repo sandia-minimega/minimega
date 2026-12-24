@@ -755,6 +755,21 @@ func TestCCTunnelCommands(t *testing.T) {
 	runCmdOK(t, ns, "cc tunnel close vm 2")
 }
 
+// Bug: "cc tunnel list all" failed when one client had not opened its tunnel.
+func TestCCTunnelListClientWithoutTunnel(t *testing.T) {
+	ns := nsTNew(t, "cctunnelold")
+	ccTVM(t, ns, 1, "new", &ccTGuest{tunnel: true})
+	old := ccTVM(t, ns, 2, "old", &ccTGuest{})
+	port := strconv.Itoa(freeTCPPort(t))
+	runCmdOK(t, ns, "cc tunnel new "+port+" h 80")
+
+	want := [][]string{{"new", "1", port, "h", "80"}}
+	polltest.Until(t, "cc tunnel list all shows the tunnel", func() bool { return cmp.Equal(want, ccTTable(t, ns, "cc tunnel list all")) })
+	if got, want := runCmdErr(t, ns, "cc tunnel list old"), "tunnel has not been initialized for "+old.UUID; got != want {
+		t.Errorf("cc tunnel list old: error = %q, want %q", got, want)
+	}
+}
+
 // Bug: "cc tunnel list" split an IPv6 destination at its first colon.
 func TestCCTunnelListIPv6(t *testing.T) {
 	ns := nsTNew(t, "cctunnel6")

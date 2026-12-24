@@ -554,7 +554,9 @@ func cliCCTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 		for _, name := range names {
 			forwards, err := ns.ccServer.ListForwards(vms[name])
-			if err != nil {
+			if v == Wildcard && errors.Is(err, ron.ErrNoTunnel) {
+				continue
+			} else if err != nil {
 				return err
 			}
 
