@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -154,6 +156,74 @@ func TestLogCommands(t *testing.T) {
 	}
 }
 
+func TestLogFileContent(t *testing.T) {
+	ns := sysTLogs(t)
+	a, b := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+	for _, step := range []struct{ cmd, msg string }{
+		{"log file " + a, "sys one"},
+		{"log file " + b, "sys two"},
+		{"log file " + a, "sys three"},
+		{"clear log", "sys four"},
+	} {
+		runCmdOK(t, ns, step.cmd)
+		log.Warn("%s", step.msg)
+	}
+	for file, want := range map[string]string{a: "sys one sys three", b: "sys two"} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, l := range strings.Split(string(data), "\n") {
+			if _, msg, ok := strings.Cut(l, ": sys "); ok {
+				got = append(got, "sys "+msg)
+			}
+		}
+		if diff := cmp.Diff(want, strings.Join(got, " ")); diff != "" {
+			t.Errorf("%v (-want +got):\n%s", file, diff)
+		}
+	}
+}
+
+func TestLogRingDump(t *testing.T) {
+	ns := sysTLogs(t)
+	dump := func() string { return runCmdOK(t, ns, "log ring")[0].Response }
+
+	runCmdOK(t, ns, "log ring 2")
+	for i := range 3 {
+		log.Warn("sys-ring %d", i)
+	}
+	if got := dump(); strings.Contains(got, "sys-ring 0") || !strings.Contains(got, "sys-ring 1") || !strings.Contains(got, "sys-ring 2") {
+		t.Errorf("ring = %q, want the lines 1 and 2", got)
+	}
+	runCmdOK(t, ns, "log ring 3")
+	if got := dump(); strings.Contains(got, "sys-ring") {
+		t.Errorf("new ring = %q", got)
+	}
+}
+
+func TestLogFilterCommand(t *testing.T) {
+	ns := sysTLogs(t)
+	log.AddLogger("sys-a", io.Discard, log.WARN, false)
+	t.Cleanup(func() { log.DelLogger("sys-a") })
+	logs := nsTLog(t, log.WARN)
+
+	runCmdOK(t, ns, "log filter sys-secret")
+	runCmdOK(t, ns, "log filter sys-secret")
+	log.Warn("a sys-secret")
+	if got := runCmdOK(t, ns, "log filter")[0].Response; got != "[sys-secret]" {
+		t.Errorf("log filter = %q", got)
+	}
+	runCmdOK(t, ns, "clear log filter")
+	log.Warn("b sys-secret")
+	if got := runCmdOK(t, ns, "log filter")[0].Response; got != "" {
+		t.Errorf("log filter after the clear = %q", got)
+	}
+	if got := logs.String(); strings.Contains(got, "a sys-secret") || !strings.Contains(got, "b sys-secret") {
+		t.Errorf("log = %q", got)
+	}
+}
+
 // Bug: after an error of Close, each later "log file" and "clear log" failed.
 func TestLogFileCloseError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x")
@@ -224,6 +294,89 @@ func TestLogSyslogClosesConnection(t *testing.T) {
 	if got := ended(second); !strings.Contains(got, "sys two") || strings.Contains(got, "sys three") {
 		t.Errorf("second server got %q", got)
 	}
+}
+
+func TestLogSyslogUDP(t *testing.T) {
+	ns := sysTLogs(t)
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	runCmdOK(t, ns, "log syslog remote udp "+pc.LocalAddr().String())
+	log.Warn("sys udp")
+	pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil || !strings.Contains(string(buf[:n]), "sys udp") || !strings.Contains(string(buf[:n]), "minimega[") {
+		t.Errorf("packet %q, %v", buf[:n], err)
+	}
+}
+
+// Bug: the syslog logger kept the old level when "log level" ran during the dial.
+func TestLogSyslogLevelDuringDial(t *testing.T) {
+	ns := sysTLogs(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	// a blocked write holds the lock of the loggers, so AddSyslog waits after its dial
+	pr, pw := io.Pipe()
+	log.AddLogger("sys-block", pw, log.WARN, false)
+	t.Cleanup(func() { log.DelLogger("sys-block") })
+	defer pr.Close()
+	go log.Warn("sys block")
+	if _, err := pr.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if r := runCmd(t, ns, "log syslog remote tcp "+l.Addr().String()); r.Error() != "" {
+			t.Error(r.Error())
+		}
+	}()
+	if err := l.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	logStateLock.Lock()
+	logLevel = log.ERROR
+	logStateLock.Unlock()
+	pr.Close()
+	polltest.Within(t, "log syslog", func() { <-done })
+	if got, err := log.GetLevel("syslog"); err != nil || got != log.ERROR {
+		t.Errorf("level of the syslog logger = %v, %v, want error", got, err)
+	}
+}
+
+// Bug: "log filter" failed when "clear log file" removed a logger between its two steps.
+func TestLogFilterRace(t *testing.T) {
+	ns := sysTLogs(t)
+	file := filepath.Join(t.TempDir(), "log")
+	// with more loggers, the time between the two steps is longer
+	for i := range 50 {
+		name := fmt.Sprintf("sys-%d", i)
+		log.AddLogger(name, io.Discard, log.FATAL, false)
+		t.Cleanup(func() { log.DelLogger(name) })
+	}
+
+	nsTRace(func(int) {
+		if r := runCmd(t, ns, "log filter sys-secret"); r.Error() != "" {
+			t.Error(r.Error())
+		}
+	}, func(int) {
+		runCmd(t, ns, "log file "+file)
+		runCmd(t, ns, "clear log file")
+	})
 }
 
 // Bug: the log commands of two clients used the log state with no lock.

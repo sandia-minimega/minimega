@@ -45,6 +45,20 @@ func TestSignalAfterEarlyShutdown(t *testing.T) {
 	polltest.Within(t, "the signal", func() { <-teardownSignals })
 }
 
+func TestNotifyShutdown(t *testing.T) {
+	sysTShutdown(t)
+	notifyShutdown()
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Within(t, "the signal", func() {
+		if sig := <-shutdown; sig != syscall.SIGTERM {
+			t.Errorf("signal %v", sig)
+		}
+	})
+}
+
 // Bug: teardown dropped the errors of dnsmasq and of the restore of KSM.
 func TestTeardownErrors(t *testing.T) {
 	nsTRegistry(t)
@@ -85,5 +99,19 @@ func TestTeardownErrors(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log has no %q:\n%s", want, logs)
 		}
+	}
+}
+
+// A teardown with no error logs no error, also when KSM is not enabled.
+func TestTeardownQuiet(t *testing.T) {
+	nsTRegistry(t)
+	setCgroup(t, t.TempDir())
+	cliTWrite(t, *f_base, "minimega", "")
+	cliTWrite(t, *f_base, "minimega.pid", "")
+	logs := nsTLog(t, log.ERROR)
+
+	teardown()
+	if got := logs.String(); got != "" {
+		t.Errorf("log = %q", got)
 	}
 }

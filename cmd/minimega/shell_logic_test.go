@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -17,6 +18,33 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+func TestShellCommand(t *testing.T) {
+	testenv.RequireCommands(t, "sh", "printf")
+	ns := cliTNamespace(t, "sys-shell")
+	script := filepath.Join(t.TempDir(), "noshebang")
+	if err := os.WriteFile(script, []byte("echo hi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	killed := cliTWrite(t, t.TempDir(), "killed", "kill -9 $$\n")
+
+	// phenix reads the exit status from the error, and the error of a command that succeeds
+	for _, tc := range []struct{ cmd, want, err string }{
+		{`shell printf "%s|" a "b  c" "*"`, "a|b  c|*|", ""},
+		{`shell true`, "", ""},
+		{`shell sh -c "echo out; echo note >&2"`, "out\n", "note\n"},
+		{`shell sh -c "exit 7"`, "", "exit status 7"},
+		{`shell sh ` + killed, "", "signal: killed"},
+		{`shell sys-nosuch`, "", `exec: "sys-nosuch": executable file not found in $PATH`},
+		{`shell ` + script, "", "fork/exec " + script + ": exec format error"},
+	} {
+		r := runCmd(t, ns, tc.cmd)[0]
+		if r.Response != tc.want || r.Error != tc.err || r.Host != hostname {
+			t.Errorf("%s: response %q, error %q, host %q; want %q, %q", tc.cmd, r.Response, r.Error, r.Host, tc.want, tc.err)
+		}
+	}
+}
 
 // sysTBackground gives the test an empty list of background processes. The
 // cleanup waits for the end of the processes that the test started.
@@ -128,6 +156,36 @@ func TestBackgroundCommands(t *testing.T) {
 	for _, want := range []string{"Background process 1: out", "Background process 1: problem", "Background process 2: late"} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log has no %q", want)
+		}
+	}
+}
+
+// The start of a process drops the entries that ended first, down to the limit.
+func TestFlushOldBackgroundStatus(t *testing.T) {
+	sysTBackground(t)
+
+	const extra, running = 5, 3
+	start := time.Now()
+	want := map[int]bool{}
+	backgroundProcessesRWLock.Lock()
+	for id := range backgroundProcessMaxLen + extra {
+		// the entries that ended first have the highest IDs
+		backgroundProcesses[id] = &BackgroundProcess{ID: id, Running: id < running, TimeEnd: start.Add(-time.Duration(id) * time.Second)}
+		want[id] = id < backgroundProcessMaxLen
+	}
+	backgroundProcessesRWLock.Unlock()
+
+	flushOldBackgroundStatus()
+
+	backgroundProcessesRWLock.Lock()
+	defer backgroundProcessesRWLock.Unlock()
+	for id, keep := range want {
+		bp, ok := backgroundProcesses[id]
+		if ok != keep {
+			t.Errorf("entry %d is there: %v, want %v", id, ok, keep)
+		}
+		if ok {
+			bp.Running = false
 		}
 	}
 }
