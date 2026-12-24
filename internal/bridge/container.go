@@ -30,7 +30,7 @@ func (b *Bridge) CreateContainerTap(tap, ns, mac string, vlan, index int) (strin
 	}
 
 	if tap == "" {
-		tap = <-b.tapChan
+		tap = b.nextTapName()
 	}
 
 	// name of the interface inside the container
@@ -41,6 +41,7 @@ func (b *Bridge) CreateContainerTap(tap, ns, mac string, vlan, index int) (strin
 	err := createVeth(tap, iface, ns)
 	if err == nil {
 		created = true
+		delete(keptQos, tap)
 		err = upInterface(tap, false)
 	}
 	if err == nil {
@@ -50,11 +51,13 @@ func (b *Bridge) CreateContainerTap(tap, ns, mac string, vlan, index int) (strin
 		err = b.addTap(tap, mac, vlan, false)
 	}
 
-	// clean up the tap we created
-	if err != nil && created {
-		if err := destroyTap(tap); err != nil {
-			// Welp, we're boned
-			log.Error("zombie tap -- %v %v", tap, err)
+	if err != nil {
+		// clean up the tap we created
+		if created {
+			if err := destroyTap(tap); err != nil {
+				// Welp, we're boned
+				log.Error("zombie tap -- %v %v", tap, err)
+			}
 		}
 
 		return "", err

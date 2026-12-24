@@ -7,8 +7,10 @@ package main
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -85,6 +87,10 @@ type netflowCapture struct {
 }
 
 type captures struct {
+	// mu guards m and the two configs. Do not acquire another lock or stop a
+	// capture while you hold it.
+	mu sync.Mutex
+
 	m map[int]capture
 
 	counter *Counter // counter simply for keys in m, not used otherwise
@@ -94,11 +100,28 @@ type captures struct {
 }
 
 // Active timeout for connections in seconds. Due to a limitation with Open
-// vSwitch, this has to be shared across namespaces.
+// vSwitch, this has to be shared across namespaces. netflowLock guards it.
 var captureNFTimeout = 10
 
+// netflowLock is held while a capture creates or destroys a netflow object. The
+// destroy of a bridge also destroys its object, but does not hold netflowLock.
+// netflowStarts counts the captures that start on an object, so that the stop
+// of another capture does not destroy it.
+var (
+	netflowLock   sync.Mutex
+	netflowStarts = map[*gonetflow.Netflow]int{}
+)
+
+// bridgeCaptures is the part of a bridge that a capture uses.
+type bridgeCaptures interface {
+	CaptureInfo(int) (bridge.CaptureInfo, bool)
+	StopCapture(int) error
+	GetNetflow() (*gonetflow.Netflow, error)
+	DestroyNetflow() error
+}
+
 // lookupBridge for tests
-var lookupBridge = func(name string) (*bridge.Bridge, bool) {
+var lookupBridge = func(name string) (bridgeCaptures, bool) {
 	return bridges.Lookup(name)
 }
 
@@ -114,11 +137,13 @@ func (c *pcapCapture) Stop() error {
 		return nil
 	}
 
-	if err := br.StopCapture(c.ID); err != nil {
-		log.Debug("capture %v on %v already ended: %v", c.ID, c.Bridge, err)
+	err := br.StopCapture(c.ID)
+	if errors.Is(err, bridge.ErrUnknownCapture) {
+		log.Debug("capture %v on %v already ended", c.ID, c.Bridge)
+		return nil
 	}
 
-	return nil
+	return err
 }
 
 // info returns the state of the capture from its bridge.
@@ -198,6 +223,8 @@ func (c *netflowCapture) Row(id int) []string {
 	return row
 }
 
+// Stop stops the capture. As for a pcap capture, a missing bridge, netflow
+// object or writer means that the capture already ended.
 func (c *netflowCapture) Stop() error {
 	br, ok := lookupBridge(c.Bridge)
 	if !ok {
@@ -206,33 +233,80 @@ func (c *netflowCapture) Stop() error {
 
 	// get the netflow object associated with this bridge
 	nf, err := br.GetNetflow()
+	if errors.Is(err, bridge.ErrNoNetflow) {
+		log.Debug("netflow capture %v on %v already ended", c.Path, c.Bridge)
+		return nil
+	} else if err != nil {
+		return err
+	}
+
+	err = nf.RemoveWriter(c.Path)
+	if errors.Is(err, gonetflow.ErrNoWriter) {
+		log.Debug("netflow capture %v on %v already ended", c.Path, c.Bridge)
+		err = nil
+	}
+
+	return errors.Join(err, releaseNetflow(br, nf))
+}
+
+// releaseNetflow destroys the netflow object nf of br when nothing uses it.
+func releaseNetflow(br bridgeCaptures, nf *gonetflow.Netflow) error {
+	netflowLock.Lock()
+	defer netflowLock.Unlock()
+
+	if nf.HasWriter() || netflowStarts[nf] > 0 {
+		return nil
+	}
+
+	// another stop can have destroyed nf, and a new object can be in its place
+	if cur, err := br.GetNetflow(); err != nil || cur != nf {
+		return nil
+	}
+
+	if err := br.DestroyNetflow(); !errors.Is(err, bridge.ErrNoNetflow) {
+		return err
+	}
+	return nil
+}
+
+// startNetflow adds a writer with add to the netflow object of the bridge b.
+// When add fails, it destroys the object if nothing else uses it.
+func startNetflow(b string, add func(*gonetflow.Netflow) error) error {
+	netflowLock.Lock()
+	br, nf, err := getOrCreateNetflow(b)
+	if err == nil {
+		netflowStarts[nf]++
+	}
+	netflowLock.Unlock()
 	if err != nil {
 		return err
 	}
 
-	if err := nf.RemoveWriter(c.Path); err != nil {
-		return err
-	}
+	// add can wait for a remote host, so it runs without the lock
+	err = add(nf)
 
-	// we were the last writer -- clean up the netflow object
-	if !nf.HasWriter() {
-		return br.DestroyNetflow()
+	netflowLock.Lock()
+	netflowStarts[nf]--
+	if netflowStarts[nf] == 0 {
+		delete(netflowStarts, nf)
 	}
+	netflowLock.Unlock()
 
+	if err != nil {
+		return errors.Join(err, releaseNetflow(br, nf))
+	}
 	return nil
 }
 
 // Rows returns the listing rows of all captures, sorted by ID.
 func (c *captures) Rows() [][]string {
-	ids := make([]int, 0, len(c.m))
-	for id := range c.m {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
+	c.mu.Lock()
+	m := maps.Clone(c.m)
+	c.mu.Unlock()
 
 	res := [][]string{}
-	for _, id := range ids {
-		res = append(res, c.m[id].Row(id))
+	for _, id := range slices.Sorted(maps.Keys(m)) {
+		res = append(res, m[id].Row(id))
 	}
 
 	return res
@@ -308,17 +382,17 @@ func (c *captures) CaptureBridge(b, fname string, config bridge.CaptureConfig) (
 // CaptureNetflowFile starts a new netflow recorder for all the traffic on the
 // specified bridge, writing the netflow records to the specified filename.
 func (c *captures) CaptureNetflowFile(bridge, fname string) error {
-	nf, err := getOrCreateNetflow(bridge)
+	config := c.newNetflowConfig()
+
+	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
+		return nf.NewFileWriter(fname, config.Mode, config.Compress)
+	})
 	if err != nil {
 		return err
 	}
 
-	if err := nf.NewFileWriter(fname, c.Mode, c.Compress); err != nil {
-		return err
-	}
-
 	c.addCapture(&netflowCapture{
-		netflowConfig: c.netflowConfig,
+		netflowConfig: config,
 		Bridge:        bridge,
 		Path:          fname,
 	})
@@ -330,17 +404,17 @@ func (c *captures) CaptureNetflowFile(bridge, fname string) error {
 // the specified bridge, writing the netflow record across the network to a
 // remote host.
 func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
-	nf, err := getOrCreateNetflow(bridge)
+	config := c.newNetflowConfig()
+
+	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
+		return nf.NewSocketWriter(transport, host, config.Mode)
+	})
 	if err != nil {
 		return err
 	}
 
-	if err := nf.NewSocketWriter(transport, host, c.Mode); err != nil {
-		return err
-	}
-
 	c.addCapture(&netflowCapture{
-		netflowConfig: c.netflowConfig,
+		netflowConfig: config,
 		Bridge:        bridge,
 		Path:          fmt.Sprintf("%v:%v", transport, host),
 	})
@@ -352,9 +426,29 @@ func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
 // the ID.
 func (c *captures) addCapture(v capture) int {
 	id := c.counter.Next()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	c.m[id] = v
 
 	return id
+}
+
+// newPcapConfig returns the settings for a new pcap capture.
+func (c *captures) newPcapConfig() bridge.CaptureConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.CaptureConfig
+}
+
+// newNetflowConfig returns the settings for a new netflow capture.
+func (c *captures) newNetflowConfig() netflowConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.netflowConfig
 }
 
 // StopAll stops all captures.
@@ -373,7 +467,9 @@ func (c *captures) StopType(typ string) error {
 
 // StopID stops the pcap capture with the given ID.
 func (c *captures) StopID(id int) error {
+	c.mu.Lock()
 	v, ok := c.m[id]
+	c.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("no capture with ID %v", id)
 	}
@@ -452,54 +548,78 @@ func (c *captures) StopBridge(s, typ string) error {
 // stop stops all captures that fn returns true for. Captures are always
 // removed from the map, even if stopping them failed, so that a single bad
 // capture doesn't prevent the rest from being stopped or leave a permanently
-// unstoppable entry behind. Any errors encountered are aggregated.
+// unstoppable entry behind. Any errors encountered are aggregated. fn runs
+// with c.mu held.
 func (c *captures) stop(fn func(capture) bool) error {
-	var errs []error
+	var list []capture
 
+	c.mu.Lock()
 	for id, v := range c.m {
 		if fn(v) {
-			if err := v.Stop(); err != nil {
-				errs = append(errs, err)
-			}
-
+			list = append(list, v)
 			delete(c.m, id)
+		}
+	}
+	c.mu.Unlock()
+
+	var errs []error
+	for _, v := range list {
+		if err := v.Stop(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
 	return errors.Join(errs...)
 }
 
-// getOrCreateNetflow wraps calls to getBridge and getNetflowFromBridge,
-// creating the netflow object if needed. The bridge itself must already exist.
+// getOrCreateNetflow returns an existing bridge and its netflow object, creating
+// the object if needed. The bridge itself must already exist.
 //
 // Note that we cannot have a separate netflow object per namespace because OVS
-// doesn't support more than one netflow object per bridge.
-func getOrCreateNetflow(b string) (*gonetflow.Netflow, error) {
+// doesn't support more than one netflow object per bridge. Assumes that
+// netflowLock is held.
+func getOrCreateNetflow(b string) (bridgeCaptures, *gonetflow.Netflow, error) {
 	br, err := getExistingBridge(b)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	nf, err := br.GetNetflow()
-	if err == bridge.ErrNoNetflow {
-		return br.NewNetflow(captureNFTimeout)
+	if errors.Is(err, bridge.ErrNoNetflow) {
+		nf, err = br.NewNetflow(captureNFTimeout)
 	}
 
-	return nf, nil
+	return br, nf, err
 }
 
-// updateNetflowTimeouts updates the timeouts for all netflow objects
-func updateNetflowTimeouts() {
+// netflowTimeout returns the timeout of netflow objects.
+func netflowTimeout() int {
+	netflowLock.Lock()
+	defer netflowLock.Unlock()
+
+	return captureNFTimeout
+}
+
+// setNetflowTimeout sets the timeout of all netflow objects, also of later
+// ones.
+func setNetflowTimeout(timeout int) error {
+	netflowLock.Lock()
+	defer netflowLock.Unlock()
+
+	captureNFTimeout = timeout
+
+	var errs []error
 	for _, b := range bridges.Names() {
-		br, err := getBridge(b)
-		if err != nil {
-			log.Error("could not get bridge: %v", err)
+		br, ok := bridges.Lookup(b)
+		if !ok {
 			continue
 		}
 
-		err = br.SetNetflowTimeout(captureNFTimeout)
-		if err != nil && err != bridge.ErrNoNetflow {
-			log.Error("unable to update netflow timeout: %v", err)
+		err := br.SetNetflowTimeout(timeout)
+		if err != nil && !errors.Is(err, bridge.ErrNoNetflow) {
+			errs = append(errs, fmt.Errorf("bridge %v: %w", b, err))
 		}
 	}
+
+	return errors.Join(errs...)
 }

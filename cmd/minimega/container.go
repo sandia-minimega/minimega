@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
@@ -43,9 +46,8 @@ import (
 )
 
 const (
-	CONTAINER_MAGIC        = "CONTAINER"
-	CONTAINER_NONE         = "CONTAINER_NONE"
-	CONTAINER_KILL_TIMEOUT = 5 * time.Second
+	CONTAINER_MAGIC = "CONTAINER"
+	CONTAINER_NONE  = "CONTAINER_NONE"
 
 	// UnmountRetries is the maximum number of times to try to unmount a busy
 	// filesystem.
@@ -300,9 +302,6 @@ type ContainerVM struct {
 	ccListening     bool // cc listens on the cc socket of the container
 
 	ConsolePort int
-
-	scrollBack         *byteFifo
-	consoleMultiWriter *mutableMultiWriter
 }
 
 // Ensure that ContainerVM implements the VM interface
@@ -393,9 +392,10 @@ func containerTeardown() {
 //
 // A number of fds get passed to the child on specific fd numbers:
 //
-//	3: logging port, closed just before exec into init
+//	3: logging port, closed by the exec into init
 //	4: closed by the child before exec to elect to be frozen
-//	5: closed by the parent when the child returns to allow calling exec
+//	5: closed by the parent when the child returns to allow calling exec, and
+//	   by the exec in the child
 //	6: stdin
 //	7: stdout
 //	8: stderr
@@ -423,7 +423,7 @@ func containerShim() {
 		os.Exit(1)
 	}
 
-	// we log to fd(3), and close it before we move on to exec ourselves
+	// we log to fd(3), which the exec of init closes
 	logFile := os.NewFile(uintptr(3), "")
 	log.AddLogger("file", logFile, log.DEBUG, false)
 
@@ -603,8 +603,9 @@ func containerShim() {
 	sync2.Read(buf)
 	log.Debug("vm %v unfrozen", vmID)
 
-	// close fds we don't want in init
-	logFile.Close()
+	// close fds we don't want in init, but keep the log for a failed exec
+	syscall.CloseOnExec(3)
+	syscall.CloseOnExec(5)
 
 	// GO!
 	log.Debug("vm %v exec: %v", vmID, vmInit)
@@ -621,7 +622,10 @@ func containerFifos(vmFSPath string, vmInstancePath string, vmFifos int) error {
 	err := os.Mkdir(filepath.Join(vmFSPath, "/dev/fifos"), 0755)
 	if err != nil {
 		log.Errorln(err)
-		return nil
+		if vmFifos == 0 {
+			return nil
+		}
+		return err
 	}
 	for i := 0; i < vmFifos; i++ {
 		src := filepath.Join(vmInstancePath, fmt.Sprintf("fifo%v", i))
@@ -662,10 +666,6 @@ func (old ContainerConfig) Copy() ContainerConfig {
 	}
 
 	return res
-}
-
-func (vm *ContainerVM) Config() *BaseConfig {
-	return &vm.BaseConfig
 }
 
 func NewContainer(name, namespace string, config VMConfig) (*ContainerVM, error) {
@@ -741,11 +741,14 @@ func (vm *ContainerVM) Start() (err error) {
 		if err := vm.launch(); err != nil {
 			return err
 		}
+
+		// the process runs now, so vm kill must work when the start below fails
+		vm.setState(VM_PAUSED)
 	}
 
 	log.Info("starting VM: %v", vm.ID)
 	if err := vm.thaw(); err != nil {
-		return vm.setErrorf("unstartable: %v", err)
+		return vm.setRecoverableErrorf("unstartable: %v", err)
 	}
 
 	vm.setState(VM_RUNNING)
@@ -767,7 +770,7 @@ func (vm *ContainerVM) Stop() error {
 
 	log.Info("stopping VM: %v", vm.ID)
 	if err := vm.freeze(); err != nil {
-		return vm.setErrorf("unstoppable: %v", err)
+		return vm.setRecoverableErrorf("unstoppable: %v", err)
 	}
 
 	vm.setState(VM_PAUSED)
@@ -793,8 +796,6 @@ func (vm *ContainerVM) Info(field string) (string, error) {
 		return strconv.Itoa(vm.ConsolePort), nil
 	case "volume":
 		return marshal(vm.VolumePaths), nil
-	case "pid":
-		return strconv.Itoa(vm.Pid), nil
 	case "fifo":
 		return strconv.FormatUint(vm.Fifos, 10), nil
 	}
@@ -858,13 +859,10 @@ func (vm *ContainerConfig) String() string {
 func (vm *ContainerVM) launch() error {
 	log.Info("launching vm: %v", vm.ID)
 
-	// If this is the first time launching the VM, do the final configuration
-	// check, create a directory for it, and setup the FS.
-	if vm.State == VM_BUILDING {
-		if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-			return vm.setErrorf("unable to create VM dir: %v", err)
-		}
-
+	// a new folder also needs the FS and the alias
+	if made, err := vm.makeInstancePath(); err != nil {
+		return err
+	} else if made {
 		if vm.Snapshot {
 			if err := vm.overlayMount(); err != nil {
 				return vm.setErrorf("overlayMount: %v", err)
@@ -889,6 +887,13 @@ func (vm *ContainerVM) launch() error {
 
 	mustWrite(vm.path("name"), vm.Name)
 
+	// create the uuid path that will bind mount into sysfs in the
+	// container
+	uuidPath := vm.path("uuid")
+	if err := ioutil.WriteFile(uuidPath, []byte(vm.UUID+"\n"), 0400); err != nil {
+		return vm.setErrorf("uuid: %v", err)
+	}
+
 	// the child process will communicate with a fake console using pipes
 	// to mimic stdio, and a fourth pipe for logging before the child execs
 	// into the init program
@@ -906,11 +911,6 @@ func (vm *ContainerVM) launch() error {
 	if err != nil {
 		return vm.setErrorf("pipe: %v", err)
 	}
-
-	// create the uuid path that will bind mount into sysfs in the
-	// container
-	uuidPath := vm.path("uuid")
-	ioutil.WriteFile(uuidPath, []byte(vm.UUID+"\n"), 0400)
 
 	// create fifos
 	if err = mkfifos(vm.instancePath, vm.Fifos); err != nil {
@@ -1061,7 +1061,11 @@ func (vm *ContainerVM) launch() error {
 		errChan <- cmd.Wait()
 	}()
 
-	go func() {
+	// a later start replaces vm.kill
+	kill := vm.kill
+
+	var waitForExit func()
+	waitForExit = func() {
 		defer vm.cond.Signal()
 
 		cgroupFreezer := vm.cgroup("freezer")
@@ -1079,7 +1083,7 @@ func (vm *ContainerVM) launch() error {
 			if err != nil && vm.State != VM_ERROR {
 				vm.setErrorf("killed container: %v", err)
 			}
-		case <-vm.kill:
+		case <-kill:
 			log.Info("Killing VM %v", vm.ID)
 
 			vm.lock.Lock()
@@ -1089,6 +1093,15 @@ func (vm *ContainerVM) launch() error {
 
 			// containers cannot exit unless thawed, so thaw it if necessary
 			if err := vm.thaw(); err != nil {
+				// a frozen process of a cgroup v1 also ignores the kill. Keep the
+				// state, because it has a process, and wait for the next kill.
+				if vm.State != VM_RUNNING && !cgroupUnified() && !errors.Is(err, os.ErrNotExist) {
+					vm.setRecoverableErrorf("unable to thaw container: %v", err)
+					kill = make(chan bool)
+					vm.kill = kill
+					go waitForExit()
+					return
+				}
 				vm.setErrorf("unable to thaw container: %v", err)
 			}
 
@@ -1128,7 +1141,8 @@ func (vm *ContainerVM) launch() error {
 			// Set to QUIT unless we've already been put into the error state
 			vm.setState(VM_QUIT)
 		}
-	}()
+	}
+	go waitForExit()
 
 	return nil
 }
@@ -1164,6 +1178,15 @@ func (vm *ContainerVM) launchCleanup(nics []NetConfig) {
 	}
 
 	for _, net := range nics {
+		// a disconnected tap is on no bridge
+		if net.VLAN == DisconnectedVLAN {
+			if err := bridge.DestroyTap(net.Tap); err != nil {
+				// the kernel also removes it, with the network namespace
+				log.Debug("disconnected tap: %v", err)
+			}
+			continue
+		}
+
 		br, err := getBridge(net.Bridge)
 		if err != nil {
 			log.Error("get bridge: %v", err)
@@ -1186,17 +1209,30 @@ func containerShimReady(r io.ReadCloser) error {
 	return nil
 }
 
-// Connect listens for cc once per container. The socket outlives a restart.
+// Connect listens for cc once per container. The socket outlives a restart. When
+// the folder of the container went away with the socket, Connect listens again.
 func (vm *ContainerVM) Connect(cc *ron.Server) error {
-	if !vm.Backchannel || vm.ccListening {
+	if !vm.Backchannel {
 		return nil
+	}
+
+	ccPath := filepath.Join(vm.effectivePath, "cc")
+
+	if vm.ccListening {
+		if _, err := os.Lstat(ccPath); !os.IsNotExist(err) {
+			return nil
+		}
+
+		// ListenUnix refuses a path that has a listener
+		if err := cc.CloseUnix(ccPath); err != nil {
+			log.Error("unable to close the old cc socket of vm %v: %v", vm.ID, err)
+		}
+		vm.ccListening = false
 	}
 
 	cc.RegisterVM(vm)
 
-	ccPath := filepath.Join(vm.effectivePath, "cc")
-
-	if err := cc.ListenUnix(ccPath); err != nil {
+	if err := cc.ListenUnix(ccPath, vm.GetUUID()); err != nil {
 		return err
 	}
 
@@ -1228,6 +1264,9 @@ func (vm *ContainerVM) Disconnect(cc *ron.Server) error {
 // from the first, got a tap it created, so that a failed launch destroys only
 // those and not a tap that already held a requested name.
 func (vm *ContainerVM) launchNetwork() (int, error) {
+	// the taps of the last launch can be on a bridge that no interface uses now
+	reapTaps()
+
 	// create and add taps if we are associated with any networks
 	// expose the network namespace to iptool
 	if err := vm.symlinkNetns(); err != nil {
@@ -1237,19 +1276,32 @@ func (vm *ContainerVM) launchNetwork() (int, error) {
 	for i := range vm.Networks {
 		nic := &vm.Networks[i]
 
-		// squash driver, not used by containers
-		nic.Driver = ""
-
 		br, err := getBridge(nic.Bridge)
 		if err != nil {
 			return i, fmt.Errorf("get bridge: %v", err)
 		}
 
-		tap, err := br.CreateContainerTap(nic.Tap, vm.netns, nic.MAC, nic.VLAN, i)
+		disconnected := nic.VLAN == DisconnectedVLAN
+		vlan := nic.VLAN
+		if disconnected {
+			vlan = 0
+		}
+
+		tap, err := br.CreateContainerTap(nic.Tap, vm.netns, nic.MAC, vlan, i)
 		if err != nil {
 			return i, fmt.Errorf("create tap: %v", err)
 		}
 		nic.Tap = tap
+
+		if disconnected {
+			// the container has the interface, and vm net connect can use it
+			if err := br.RemoveTap(tap); err != nil {
+				// launchCleanup does not look for this tap on a bridge
+				br.DestroyTap(tap)
+				return i, fmt.Errorf("disconnect tap: %v", err)
+			}
+			continue
+		}
 
 		br.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
 
@@ -1263,6 +1315,20 @@ func (vm *ContainerVM) launchNetwork() (int, error) {
 	if len(vm.Networks) > 0 {
 		if err := vm.writeTaps(); err != nil {
 			return len(vm.Networks), fmt.Errorf("write taps: %v", err)
+		}
+	}
+
+	// the exit of a container removes its bonds with its taps, so each launch
+	// makes all of them
+	for i := range vm.Bonds {
+		if err := vm.addBond(&vm.Bonds[i]); err != nil {
+			return len(vm.Networks), fmt.Errorf("create bond %v: %v", i, err)
+		}
+	}
+
+	if len(vm.Bonds) > 0 {
+		if err := vm.writeBonds(); err != nil {
+			return len(vm.Networks), fmt.Errorf("write bonds: %v", err)
 		}
 	}
 
@@ -1280,25 +1346,26 @@ func (vm *ContainerVM) Flush() error {
 	return vm.BaseVM.Flush()
 }
 
-// NetworkConnect calls BaseVM.networkConnect when the container is running or
-// paused. Otherwise, it makes changes to the nic and returns.
+// NetworkConnect calls BaseVM.networkConnect when the container is launched,
+// running, or paused. Otherwise, it makes changes to the nic and returns.
 func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
 	switch vm.State {
-	case VM_RUNNING, VM_PAUSED:
-		// containers only have taps while they are running
+	case VM_BUILDING, VM_RUNNING, VM_PAUSED:
+		// containers have taps from their launch until they exit
 		return vm.BaseVM.networkConnect(pos, vlan, bridge)
 	}
 
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, container only has %v networks", pos, len(vm.Networks))
 	}
 
 	nic := &vm.Networks[pos]
 
 	nic.VLAN = vlan
+	nic.Alias = vlanAlias(vm.Namespace, vlan)
 
 	if bridge != "" {
 		nic.Bridge = bridge
@@ -1307,7 +1374,7 @@ func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 		nic.Bridge = DefaultBridge
 	}
 
-	return nil
+	return vm.leaveBonds(pos)
 }
 
 // NetworkDisconnect mirrors the behavior of NetworkConnect.
@@ -1316,26 +1383,81 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 	defer vm.lock.Unlock()
 
 	switch vm.State {
-	case VM_RUNNING, VM_PAUSED:
-		// containers only have taps while they are running
+	case VM_BUILDING, VM_RUNNING, VM_PAUSED:
+		// containers have taps from their launch until they exit
 		return vm.BaseVM.networkDisconnect(pos)
 	}
 
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, container only has %v networks", pos, len(vm.Networks))
 	}
 
 	nic := &vm.Networks[pos]
 
+	nic.Alias = ""
 	nic.Bridge = ""
 	nic.VLAN = DisconnectedVLAN
 
-	return nil
+	return vm.leaveBonds(pos)
+}
+
+// AddBond mirrors the behavior of NetworkConnect. Each launch makes the bonds of
+// the record, so it refuses a bond that a launch could not make.
+func (vm *ContainerVM) AddBond(bond *BondConfig) error {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	switch vm.State {
+	case VM_BUILDING, VM_RUNNING, VM_PAUSED:
+		// containers have taps from their launch until they exit
+		return vm.BaseVM.newBond(bond)
+	}
+
+	if _, err := vm.bondTaps(bond); err != nil {
+		return err
+	}
+
+	for _, info := range bridges.Info() {
+		if _, ok := info.Bonds[bond.Name]; ok && info.Name == bond.Bridge {
+			return fmt.Errorf("bond %s already exists on bridge %s", bond.Name, info.Name)
+		}
+	}
+	bond.Bridge = "" // no bridge has the bond, and the launch sets this again
+
+	for _, idx := range bond.Interfaces {
+		if vm.Networks[idx].VLAN == DisconnectedVLAN {
+			return fmt.Errorf("interface %d is not connected", idx)
+		}
+
+		for _, b := range vm.Bonds {
+			if b.Contains(idx) {
+				return fmt.Errorf("interface %d is in bond %s", idx, b.Name)
+			}
+		}
+	}
+
+	for _, b := range vm.Bonds {
+		// a launch gives a name to each bond that has none
+		if b.Name == bond.Name && b.Name != "" {
+			return fmt.Errorf("bond %s already exists on VM %s", b.Name, vm.Name)
+		}
+	}
+
+	return vm.setBonds(append(slices.Clone(vm.Bonds), *bond))
 }
 
 // containerNetnsDir holds the links to the network namespaces of containers,
 // where the ip command finds them. Tests replace it.
 var containerNetnsDir = "/var/run/netns"
+
+// Tests replace these, because containerNuke acts on the whole host.
+var (
+	containerMounts     = "/proc/mounts"
+	containerUnmount    = syscall.Unmount
+	containerKill       = syscall.Kill
+	containerRetryDelay = time.Second // before the next unmount of a busy overlay
+	containerNukeDelay  = time.Second // for udev, before the unmounts of nuke
+)
 
 // symlinkNetns links the network namespace of the container into
 // containerNetnsDir. It replaces a link that has no target, which a container
@@ -1431,7 +1553,7 @@ func (vm *ContainerVM) overlayUnmount() error {
 	}
 
 	for i := 0; i < UnmountRetries; i++ {
-		err := syscall.Unmount(vm.effectivePath, 0)
+		err := containerUnmount(vm.effectivePath, 0)
 		if err == nil {
 			vm.overlay = false
 			return nil
@@ -1439,7 +1561,7 @@ func (vm *ContainerVM) overlayUnmount() error {
 
 		if err, ok := err.(syscall.Errno); ok && err == syscall.EBUSY {
 			log.Info("filesystem busy for vm %v, sleeping", vm.ID)
-			time.Sleep(time.Second)
+			time.Sleep(containerRetryDelay)
 			continue
 		}
 
@@ -1449,18 +1571,39 @@ func (vm *ContainerVM) overlayUnmount() error {
 	return fmt.Errorf("unable to unmount overlay")
 }
 
+// containerDrainTimeout limits the wait for the last output of a container that
+// exited, because a console client that does not read blocks it. Tests replace it.
+var containerDrainTimeout = 5 * time.Second
+
 func (vm *ContainerVM) console(pseudotty *os.File) {
+	drainTimeout := containerDrainTimeout
+
 	// initialize scrollback
-	vm.scrollBack = NewByteFifo(1920) // 80x24 is 1920 characters, but we want a little history for e.g. vim
+	scrollBack := NewByteFifo(1920) // 80x24 is 1920 characters, but we want a little history for e.g. vim
 	// Create the multiwriter and add the scrollback to it to start
-	vm.consoleMultiWriter = NewMutableMultiWriter(vm.scrollBack)
-	go io.Copy(vm.consoleMultiWriter, pseudotty)
+	writers := NewMutableMultiWriter(scrollBack)
+
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		io.Copy(writers, pseudotty)
+	}()
+
+	// done after the container exits and its last output is in the connections,
+	// or after drainTimeout
+	ctx, cancel := context.WithCancel(context.Background())
+	context.AfterFunc(ctx, func() { pseudotty.Close() })
 
 	serve := func(l net.Listener) {
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				if strings.Contains(err.Error(), "use of closed network connection") {
+					select {
+					case <-drained:
+					case <-time.After(drainTimeout):
+					}
+					cancel()
 					return
 				}
 				log.Error("console %v for %v: %v", l.Addr(), vm.ID, err)
@@ -1469,18 +1612,24 @@ func (vm *ContainerVM) console(pseudotty *os.File) {
 
 			log.Info("new connection: %v -> %v for %v", conn.RemoteAddr(), l.Addr(), vm.ID)
 
-			// copy from the connection to the pty (user input)
+			// a client that does not read blocks AddWriter, so the accept loop
+			// must not wait for it
 			go func() {
+				stop := context.AfterFunc(ctx, func() { conn.Close() })
+				defer stop()
+
+				// register conn into the mutable-multiwriter
+				writers.AddWriter(conn)
+
+				// Copy scrollback to conn
+				conn.Write(scrollBack.Get())
+
+				// copy from the connection to the pty (user input)
 				io.Copy(pseudotty, conn)
 				log.Info("disconnection: %v -> %v for %v", conn.RemoteAddr(), l.Addr(), vm.ID)
-				vm.consoleMultiWriter.DelWriter(conn)
+				writers.DelWriter(conn)
+				conn.Close()
 			}()
-
-			// register conn into the mutable-multiwriter
-			vm.consoleMultiWriter.AddWriter(conn)
-
-			// Copy scrollback to conn
-			conn.Write(vm.scrollBack.Get())
 		}
 	}
 
@@ -1516,7 +1665,7 @@ func (vm *ContainerVM) freeze() error {
 
 func (vm *ContainerVM) thaw() error {
 	if err := cgroupFreeze(strconv.Itoa(vm.ID), false); err != nil {
-		return fmt.Errorf("freezer: %v", err)
+		return fmt.Errorf("freezer: %w", err)
 	}
 
 	return nil
@@ -1885,10 +2034,10 @@ func containerNuke() {
 	}
 
 	// Allow udev to sync
-	time.Sleep(time.Second * 1)
+	time.Sleep(containerNukeDelay)
 
 	// umount megamount_*, this include overlayfs mounts
-	d, err := ioutil.ReadFile("/proc/mounts")
+	d, err := ioutil.ReadFile(containerMounts)
 	if err != nil {
 		log.Errorln(err)
 	} else {
@@ -1896,7 +2045,7 @@ func containerNuke() {
 		for _, m := range mounts {
 			if strings.Contains(m, "megamount") {
 				mount := strings.Split(m, " ")[1]
-				if err := syscall.Unmount(mount, 0); err != nil {
+				if err := containerUnmount(mount, 0); err != nil {
 					log.Error("overlay unmount %s: %v", m, err)
 				}
 			}
@@ -1906,14 +2055,14 @@ func containerNuke() {
 	containerCleanCgroupDirs()
 
 	// remove meganet_* from /var/run/netns
-	if _, err := os.Stat("/var/run/netns"); err == nil {
-		netns, err := ioutil.ReadDir("/var/run/netns")
+	if _, err := os.Stat(containerNetnsDir); err == nil {
+		netns, err := ioutil.ReadDir(containerNetnsDir)
 		if err != nil {
 			log.Errorln(err)
 		} else {
 			for _, n := range netns {
 				if strings.Contains(n.Name(), "meganet") {
-					err := os.Remove(filepath.Join("/var/run/netns", n.Name()))
+					err := os.Remove(filepath.Join(containerNetnsDir, n.Name()))
 					if err != nil {
 						log.Errorln(err)
 					}
@@ -1949,9 +2098,11 @@ func containerNukeWalker(path string, info os.FileInfo, err error) error {
 				log.Debugln(err)
 			}
 
-			if i, err := strconv.Atoi(pid); err == nil {
+			// a process outside the pid namespace of minimega has the pid 0
+			// here, and a kill of 0 ends the process group of minimega
+			if i, err := strconv.Atoi(pid); err == nil && i > 0 {
 				log.Info("killing process: %v", i)
-				if err := syscall.Kill(i, syscall.SIGKILL); err == nil {
+				if err := containerKill(i, syscall.SIGKILL); err == nil {
 					continue
 				} else if !strings.Contains(err.Error(), "no such process") {
 					log.Error("unable to kill %v: %v", i, err)

@@ -140,7 +140,8 @@ vm start freertos-mps2
 The firmware's first UART is then available at `serial0` in the VM instance
 directory. Bare-metal firmware normally has no framebuffer, so VNC is not
 created and the `vnc_port` field is zero. QEMU stdout and stderr diagnostics are
-captured in `qemu.log` in the same instance directory. Firmware console and Arm
+captured in `qemu.log` in the same instance directory. When minimega cannot
+connect to QEMU, the error gives the path of this file. Firmware console and Arm
 semihosting output remain available through the configured serial socket.
 Firmware that uses Arm semihosting can enable it with:
 

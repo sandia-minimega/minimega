@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +41,10 @@ type Router struct {
 	bgpRoutes    map[string]*bgp
 	routerID     string
 	fw           *fw
+
+	// ipsCommand is the ID of the cc command that applies the last commit, or
+	// 0 when that commit has no IPs
+	ipsCommand int
 }
 
 type ospf struct {
@@ -340,7 +345,10 @@ func (r *Router) String() string {
 }
 
 // Write config performs the write operation to the Router configfile
-func (r *Router) writeConfig(w io.Writer) error {
+func (r *Router) writeConfig(out io.Writer) error {
+	// w keeps the first write error for Flush
+	w := bufio.NewWriter(out)
+
 	// log level
 	fmt.Fprintf(w, "log level %v\n", r.logLevel)
 
@@ -421,7 +429,7 @@ func (r *Router) writeConfig(w io.Writer) error {
 			fmt.Fprintf(w, "bird ospf %v %v\n", o.area, iface)
 			// set all the options
 			for k, v := range options {
-				fmt.Fprintf(w, "bird ospf %v %v %q %q\n", o.area, iface, k, v)
+				fmt.Fprintf(w, "bird ospf %v %v %v %v\n", o.area, iface, forceQuoteArg(k), forceQuoteArg(v))
 			}
 		}
 		for filter := range o.prefixes {
@@ -499,7 +507,50 @@ func (r *Router) writeConfig(w io.Writer) error {
 		}
 	}
 
-	return nil
+	return w.Flush()
+}
+
+// ipsPending reports if the last commit had IPs and nothing shows that the
+// guest ran it. The user can delete its commands, which have the prefix.
+func (r *Router) ipsPending(cc *ron.Server, prefix string) bool {
+	if r.ipsCommand == 0 {
+		return false
+	}
+
+	c := cc.GetCommand(r.ipsCommand)
+
+	return c == nil || c.Prefix != prefix || !slices.Contains(c.CheckedIn, r.vm.GetUUID())
+}
+
+// writeConfigFile writes the configuration to the file name. After an error, the
+// old file stays, because the commands of the last commit can still send it. The
+// name of the temporary file is always the same, so the caller must hold routersMu.
+func (r *Router) writeConfigFile(name string) (err error) {
+	tmp := filepath.Join(filepath.Dir(name), ".tmp-"+filepath.Base(name))
+
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+
+	if err := r.writeConfig(f); err != nil {
+		return err
+	}
+
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	return os.Rename(tmp, name)
 }
 
 // Commit completes the changes to the Minirouter configuration file
@@ -520,22 +571,18 @@ func (r *Router) Commit(ns *Namespace) error {
 		return err
 	}
 
-	f, err := os.Create(filepath.Join(path, filename))
-	if err != nil {
-		return err
+	prefix := fmt.Sprintf("minirouter-%v", r.vm.GetName())
+
+	// this commit replaces the last one, so it must have the IPs too
+	if r.ipsPending(ns.ccServer, prefix) {
+		r.updateIPs = true
 	}
 
-	defer f.Close()
-
-	if err := r.writeConfig(f); err != nil {
+	if err := r.writeConfigFile(filepath.Join(path, filename)); err != nil {
 		return err
 	}
-
-	f.Sync()
-	r.updateIPs = false // IPs are no longer stale
 
 	// remove any previous commands
-	prefix := fmt.Sprintf("minirouter-%v", r.vm.GetName())
 	if err := ns.ccServer.DeleteCommands(prefix); err != nil {
 		if !strings.HasPrefix(err.Error(), "no such prefix") {
 			return err
@@ -566,7 +613,13 @@ func (r *Router) Commit(ns *Namespace) error {
 		Prefix:  prefix,
 		Filter:  filter,
 	}
-	ns.ccServer.NewCommand(cmd)
+	id := ns.ccServer.NewCommand(cmd)
+
+	r.ipsCommand = 0
+	if r.updateIPs {
+		r.ipsCommand = id
+	}
+	r.updateIPs = false // IPs are no longer stale
 
 	return nil
 }

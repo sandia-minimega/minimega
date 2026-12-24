@@ -141,6 +141,9 @@ func cliPlumbLocal(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		// in this namespace.
 		if fqnsPipe(ns, e) != e {
 			f := fieldsQuoteEscape("\"", e)
+			if len(f) == 0 {
+				continue // Plumb rejects it
+			}
 			_, err := exec.LookPath(f[0])
 			if err != nil {
 				args[i] = fqnsPipe(ns, e)
@@ -276,6 +279,9 @@ func pipeMMHandler() {
 	}
 
 	r, w := mm.Pipe(pipe)
+	if r == nil {
+		log.Fatalln(mm.Error())
+	}
 	wait := make(chan struct{})
 
 	go func() {
@@ -289,6 +295,9 @@ func pipeMMHandler() {
 			}
 		}
 		if err := scanner.Err(); err != nil {
+			log.Fatalln(err)
+		}
+		if err := mm.Error(); err != nil {
 			log.Fatalln(err)
 		}
 		close(wait)

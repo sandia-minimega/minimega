@@ -238,12 +238,48 @@ router takes a number of subcommands:
 	},
 }
 
+// checkSingleLine returns an error for an argument with a newline, which would
+// add a line to the file that gets the argument.
+func checkSingleLine(args map[string]string) error {
+	for k, v := range args {
+		// writeConfig escapes the newlines of an OSPF option
+		if k != "option" && k != "value" && strings.Contains(v, "\n") {
+			return fmt.Errorf("%v must be a single line: %q", k, v)
+		}
+	}
+
+	return nil
+}
+
+// checkNoBackslash returns an error for an argument with a backslash. The guest
+// reads \n in its config as a newline.
+func checkNoBackslash(args map[string]string) error {
+	for k, v := range args {
+		// writeConfig quotes an OSPF option, and does not write the VM name
+		if k != "vm" && k != "option" && k != "value" && strings.Contains(v, `\`) {
+			return fmt.Errorf("%v must not have a backslash: %q", k, v)
+		}
+	}
+
+	return nil
+}
+
 func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.routersMu.Lock()
+	defer ns.routersMu.Unlock()
+
 	vmName := c.StringArgs["vm"]
 
 	vm := ns.FindVM(vmName)
 	if vm == nil {
 		return vmNotFound(vmName)
+	}
+
+	if err := checkSingleLine(c.StringArgs); err != nil {
+		return err
+	}
+	if err := checkNoBackslash(c.StringArgs); err != nil {
+		return err
 	}
 
 	if vmName != "" && len(c.BoolArgs) == 0 { // a summary of a specific router
@@ -519,12 +555,13 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 }
 
 func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.routersMu.Lock()
+	defer ns.routersMu.Unlock()
+
 	vmName := c.StringArgs["vm"]
 
 	// clear all routers
 	if vmName == "" {
-		// this is safe to do because the only reference to the router
-		// map is in CLI calls
 		ns.routers = make(map[int]*Router)
 		return nil
 	}
@@ -657,6 +694,8 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 			return err
 		}
 		rtr.DNSDel("")
+		rtr.UpstreamDel()
+		rtr.GatewayDel()
 		rtr.DnsmasqDel("")
 		rtr.RADDel("")
 		rtr.RouteStaticDel("")

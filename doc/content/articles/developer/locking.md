@@ -80,6 +80,10 @@ operations, updating attributes, and accessing tags.
 Note: newly created VMs are returned in the `locked` state. This ensures that
 the only valid operation on a new VM is `Launch`.
 
+A VM in the `QUIT` or `ERROR` state has no process. Call `setErrorf` only when
+the process has ended, or hold `VM.lock` until it ends. For other errors, call
+`setRecoverableErrorf`, which keeps the state.
+
 <a id="TOC_1.2.4."></a>
 
 #### `meshageCommandLock`
@@ -121,13 +125,78 @@ the uses that started before it. Other commands do not wait for `Wait`. Call
 
 #### `Namespace.configLock`
 
-`Namespace.configLock` protects the hosts, the saved VM configurations, the VM
-queue, and the launching VMs of a namespace. It also protects the writes that
-replace the VM configuration, its `BaseConfig`, or its `Networks`. Hold it to
+`Namespace.configLock` protects the VM configuration, the saved VM
+configurations, the VM queue, the launching VMs, the scheduler assignment, the
+bridges, and the settings for queueing and load of a namespace. Hold it to
 read these fields from a different goroutine. `clear vlans blacklist` holds it
-to read these fields from all namespaces. It is one of the other locks: acquire
-it after `VM.lock`. Do not acquire other minimega locks or send commands while
-you hold it.
+to read the VM configurations and the queues of all namespaces. It is one of the
+other locks: acquire it after `VM.lock`. Do not acquire other minimega locks,
+apart from `hostsMu`, or send commands while you hold it. `ns add-hosts` and
+`ns del-hosts` are the exception: they hold it while they acquire the locks of
+the namespace captures and send commands to the hosts.
+
+<a id="TOC_1.2.9."></a>
+
+#### Small locks of a `Namespace`
+
+These locks protect one part of a namespace each:
+
+- `hostsMu` protects the hosts. Read them with `hostSet` and replace them with
+  `setHosts`. A map of hosts does not change after `setHosts` stores it. You can
+  acquire this lock while you hold `configLock`.
+- `statsMu` protects the status of the scheduler. The removal of a namespace
+  acquires it while it holds `namespaceLock`.
+- `affinityMu` protects the settings and the CPU sets of `optimize affinity`.
+- `captures.mu` protects the list of the captures and the settings for new
+  captures. Do not hold it while you stop a capture or make its row, because
+  both acquire the locks of the bridge.
+- `tapMu` protects the names of the host taps and of the mirrors. Use them only
+  with `addName`, `delName`, `hasName`, and `listNames`.
+
+Do not acquire other minimega locks while you hold one of them.
+
+`scheduleMu` is not a small lock. `Schedule` holds it from the copy of the VM
+queue until the VMs leave the queue, so that two launches do not launch the same
+VMs. A dry run holds it until it stores the assignment. When the queue or the
+hosts change before that, the dry run makes a new assignment. A `vm launch` that
+fails holds it while it removes its VMs from the queue. The launch of the VMs
+runs without it. While `Schedule` holds it, `host` and `vm info` run on the
+hosts of the namespace. These commands acquire other locks, such as
+`namespaceLock` and `vmLock`. Do not hold a lock when you call `Schedule`, and
+do not call `Schedule` from a command that it runs.
+
+`launchEnded` is a condition variable of `configLock`, not a lock of its own. A
+different launch can take the VMs of a `vm launch` command from the queue. The
+command then calls `waitLaunch`, which waits on `launchEnded` until that launch
+ends. Do not hold a lock when you call `waitLaunch`, and do not call it from a
+launch.
+
+<a id="TOC_1.2.10."></a>
+
+#### `netflowLock`
+
+`netflowLock` protects the netflow timeout, and the creation and the removal of
+netflow objects by the captures. It also protects the count of the captures that
+start on each object, so that the stop of one capture does not remove the object
+of a capture that starts. Acquire it before the locks of the `bridge` and
+`gonetflow` packages. The removal of a namespace acquires it while it holds
+`namespaceLock`, so do not acquire `namespaceLock` while you hold it. Do not hold
+it while a netflow writer opens or closes its output: a connection to a remote
+host can take minutes.
+
+The destroy of a bridge also removes the netflow object of the bridge. It does
+not acquire `netflowLock`, and holds only the lock of the `bridge` package. A
+writer that opens its output during that time does not start.
+
+<a id="TOC_1.2.11."></a>
+
+#### `stateMu`
+
+`stateMu` lets one write of the state files `vlans`, `taps`, and `bridges` run at
+a time. `writeState` holds it while it makes the text and writes the file. While
+you hold it, take only the lock of the bridges or the lock of the VLANs, which
+the texts need. You can hold `namespaceLock` or `VM.lock` when you call
+`writeState`. Do not hold `tapMu`.
 
 <a id="TOC_1.3."></a>
 

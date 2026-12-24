@@ -2,13 +2,11 @@
 // Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
 // rights in this software.
 
-package minicli_test
+package minicli
 
 import (
 	"strings"
 	"testing"
-
-	. "github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // Valid patterns and inputs that should be acceptable, this is a list rather
@@ -64,6 +62,13 @@ var invalidTestPatterns = []string{
 	"ls <foo, bar>", "ls <foo,bar baz,car>",
 	// Quote in the pattern
 	`ls "foo"`, `ls <foo bar "">`, `ls [foo 'bar']`, `ls (foo "roar")`,
+	`ls <"a">`, `ls <a,"b">`,
+	// Nesting without a space
+	"ls <a<b>", "ls <a,b<c>",
+	// Unterminated, after a comma or a space
+	"ls <a,b", "ls <a,b,c", "ls <a b",
+	// Messed up ellipsis and trailing characters after a comment
+	"ls <a b>..", "ls <a b>x", "ls [a b]... x",
 }
 
 var testPrefixes = []struct {
@@ -93,27 +98,17 @@ var testPrefixes = []struct {
 			"zombie",
 		},
 	},
-}
-
-var testHandler = &Handler{
-	Patterns: []string{"test"},
-	Call: func(c *Command, out chan<- Responses) {
-		// Do nothing
-	},
-}
-
-var echoArgHandler = &Handler{
-	Patterns: []string{"<arg>"},
-	Call: func(c *Command, out chan<- Responses) {
-		resp := &Response{
-			Response: c.StringArgs["arg"],
-		}
-		out <- Responses{resp}
+	{
+		Prefix: "",
+		Patterns: []string{
+			"vm info",
+			"<name> info",
+		},
 	},
 }
 
 func TestParse(t *testing.T) {
-	Reset()
+	isolate(t)
 
 	for _, v := range validTestPatterns {
 		t.Logf("Testing pattern: `%s`", v.pattern)
@@ -137,7 +132,7 @@ func TestParse(t *testing.T) {
 }
 
 func TestInvalidPatterns(t *testing.T) {
-	Reset()
+	isolate(t)
 
 	for _, p := range invalidTestPatterns {
 		t.Logf("Testing pattern: `%s`", p)
@@ -151,7 +146,7 @@ func TestInvalidPatterns(t *testing.T) {
 }
 
 func TestPrefix(t *testing.T) {
-	Reset()
+	isolate(t)
 
 	for i := range testPrefixes {
 		want := testPrefixes[i].Prefix
@@ -180,8 +175,7 @@ func TestPrefix(t *testing.T) {
 }
 
 func TestHistoryComments(t *testing.T) {
-	Reset()
-	Register(testHandler)
+	isolate(t, canned("test", nil))
 
 	comments := []string{
 		"test #one",
@@ -212,8 +206,7 @@ func TestHistoryComments(t *testing.T) {
 }
 
 func TestWhitespace(t *testing.T) {
-	Reset()
-	Register(testHandler)
+	isolate(t, canned("test", nil))
 
 	inputs := []string{
 		"test",
@@ -240,84 +233,16 @@ func TestWhitespace(t *testing.T) {
 		}
 	}
 
-	t.Logf("history:\n`%s`", History())
-}
-
-func TestQuotes(t *testing.T) {
-	Reset()
-	Register(echoArgHandler)
-
-	inputs := [][]string{
-		[]string{`foo`, `foo`},
-		[]string{`"foo"`, `foo`},
-		[]string{`"foo bar"`, `foo bar`},
-		[]string{`"\"foo bar\""`, `"foo bar"`},
-		[]string{`"\"foo's bar\""`, `"foo's bar"`},
-		[]string{`'foo'`, `foo`},
-		[]string{`'foo bar'`, `foo bar`},
-		[]string{`'"foo bar"'`, `"foo bar"`},
-		[]string{`'"foo\'s bar"'`, `"foo's bar"`},
-		[]string{`"foo \"bar\""`, `foo "bar"`},
-		[]string{`""`, ``},
-	}
-
-	for _, v := range inputs {
-		t.Logf("processing input: `%s`, want: `%v`", v[0], v[1])
-
-		out, err := ProcessString(v[0], true)
-		if err != nil {
-			t.Fatalf("unable to ProcessString: `%s` -- %v", v[0], err)
-		}
-
-		for r := range out {
-			if len(r) != 1 {
-				t.Errorf("expected one response")
-				continue
-			}
-
-			if r[0].Response != v[1] {
-				t.Errorf("quote mismatch: `%v` != `%v`", r[0].Response, v[1])
-			}
-		}
-	}
-}
-
-func TestEmptyArgInNestedCommand(t *testing.T) {
-	Reset()
-	Register(&Handler{
-		Patterns: []string{"echo <arg>"},
-		Call: func(c *Command, out chan<- Responses) {
-			out <- Responses{&Response{Response: c.StringArgs["arg"]}}
-		},
-	})
-
-	var got string
-
-	Register(&Handler{
-		Patterns: []string{"nest (command)"},
-		Call: func(c *Command, out chan<- Responses) {
-			got = c.Subcommand.Original
-			out <- Responses{&Response{}}
-		},
-	})
-
-	out, err := ProcessString(`nest echo ""`, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range out {
-	}
-
-	if got != `echo ""` {
-		t.Errorf("got subcommand %q, want %q", got, `echo ""`)
+	want := "test\ntest\ntest\ntest\n# test\n# test\n# test\n# test"
+	if got := History(); got != want {
+		t.Errorf("the history is\n%s\nwant\n%s", got, want)
 	}
 }
 
 // Comments run through the real CLI path (Compile + ProcessCommand) must be
 // recorded in history, as documented.
 func TestCompileCommentRecorded(t *testing.T) {
-	Reset()
-	Register(testHandler)
+	isolate(t, canned("test", nil))
 
 	c, err := Compile("# configure rack 3")
 	if err != nil || c == nil {

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,7 +13,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,7 +50,7 @@ func oneShot(name string) string {
 var (
 	f_base        = flag.String("base", BASE_PATH, "base path for minimega data")
 	f_degree      = flag.Uint("degree", 0, "meshage starting degree")
-	f_msaTimeout  = flag.Uint("msa", 10, "meshage MSA timeout")
+	f_msaTimeout  = flag.Uint("msa", 10, "meshage MSA timeout in seconds (at least 1)")
 	f_broadcastIP = flag.String("broadcast", "255.255.255.255", "meshage broadcast address to use")
 	f_vlanRange   = flag.String("vlanrange", "101-4096", "default VLAN range for namespaces")
 	f_port        = flag.Int("port", 9000, "meshage port to listen on")
@@ -330,7 +330,7 @@ func main() {
 	}
 
 	if *f_recover { // has to happen after meshageNode is created
-		if err := recover(); err != nil {
+		if err := recoverState(); err != nil {
 			log.Fatal("recovery failed: %v", err)
 		}
 	}
@@ -340,27 +340,8 @@ func main() {
 	SetNamespace(DefaultNamespace)
 
 	// set default VLAN range
-	vlanRange := strings.Split(*f_vlanRange, "-")
-	if len(vlanRange) != 2 {
-		log.Fatal("invalid VLAN range provided")
-	}
-
-	min, err := strconv.Atoi(vlanRange[0])
-	if err != nil {
-		log.Fatal("expected integer values for VLAN range")
-	}
-
-	max, err := strconv.Atoi(vlanRange[1])
-	if err != nil {
-		log.Fatal("expected integer values for VLAN range")
-	}
-
-	if max <= min {
-		log.Fatal("expected min < max for VLAN range")
-	}
-
-	if err := vlans.SetRange("", min, max); err != nil {
-		log.Fatal("unable to set default VLAN range to %s: %v", *f_vlanRange, err)
+	if err := setStartVLANs(*f_vlanRange); err != nil {
+		log.Fatalln(err)
 	}
 
 	commandSocketStart()
@@ -409,6 +390,34 @@ func main() {
 	teardown()
 }
 
+// setStartVLANs sets the default range of the VLANs from the value of -vlanrange.
+func setStartVLANs(value string) error {
+	vlanRange := strings.Split(value, "-")
+	if len(vlanRange) != 2 {
+		return errors.New("invalid VLAN range provided")
+	}
+
+	min, err := strconv.Atoi(vlanRange[0])
+	if err != nil {
+		return errors.New("expected integer values for VLAN range")
+	}
+
+	max, err := strconv.Atoi(vlanRange[1])
+	if err != nil {
+		return errors.New("expected integer values for VLAN range")
+	}
+
+	if max <= min {
+		return errors.New("expected min < max for VLAN range")
+	}
+
+	if err := vlans.SetStartRange(min, max); err != nil {
+		return fmt.Errorf("unable to set default VLAN range to %s: %w", value, err)
+	}
+
+	return nil
+}
+
 func Shutdown(format string, args ...interface{}) {
 	// make sure we only close the shutdown channel once. There's no reason to
 	// unlock since we can only shutdown once.
@@ -440,7 +449,9 @@ func Shutdown(format string, args ...interface{}) {
 
 func teardown() {
 	// destroy all namespaces
-	DestroyNamespace(Wildcard)
+	if err := DestroyNamespace(Wildcard); err != nil {
+		log.Error("unable to destroy all namespaces: %v", err)
+	}
 
 	// clean-up non-namespace things
 	dnsmasqLock.Lock()
@@ -459,8 +470,5 @@ func teardown() {
 		log.Errorln(err)
 	}
 
-	if cpuProfileOut != nil {
-		pprof.StopCPUProfile()
-		cpuProfileOut.Close()
-	}
+	stopCPUProfileAtExit()
 }

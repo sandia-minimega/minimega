@@ -479,7 +479,7 @@ func (b Bridges) RecoverMirrors() ([]MirrorInfo, error) {
 		return nil, err
 	}
 
-	mirrors, err := ovsList("Mirror", "_uuid", "name", "output_port", "external_ids")
+	mirrors, err := ovsList("Mirror", "_uuid", "name", "output_port", "select_src_port", "external_ids")
 	if err != nil {
 		return nil, err
 	}
@@ -529,6 +529,7 @@ func (b Bridges) RecoverMirrors() ([]MirrorInfo, error) {
 
 				log.Info("recovered mirror %v on %v", mirror, name)
 				br.mirrors[out] = true
+				br.setTapMirror(out, tapMirror{src: portNames[ovsString(m["select_src_port"])], namespace: tags.Namespace})
 				res = append(res, MirrorInfo{Bridge: name, Mirror: mirror, Output: out, Namespace: tags.Namespace, Kind: MirrorKindTap})
 				continue
 			}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type filter struct {
@@ -154,7 +155,11 @@ If the column value is a list or an object (i.e. "[...]", "{...}"), then
 Substring matching can be specified explicitly:
 
 	.filter state~run vm info
-	.filter state!~run vm info`,
+	.filter state!~run vm info
+
+The first operator ends the column name, so the value can contain "=" and "~":
+
+	.filter filter~os=linux cc commands`,
 		Patterns: []string{
 			".filter <filter> (command)",
 		},
@@ -230,8 +235,11 @@ only to the beginning of a command. For example:
 
  .alias vmr=.filter state=running vm info
 
-The alias is interpreted as the text up to the first "=". Running .alias without
-any argument will list the existing aliases.
+The alias is interpreted as the text up to the first "=". The text after it is
+the expansion, and it keeps its quotes and spaces. Quotes around the whole
+expansion are removed. If another command comes before .alias, or if .alias is
+in a file for the read command, the quotes and spaces can change. Running .alias
+without any argument will list the existing aliases.
 
 This alias allows the user to type "vmr" rather than the using a filter to list
 the running VMs.
@@ -302,39 +310,39 @@ func hasPrefixSuffix(s, prefix, suffix string) bool {
 	return strings.HasPrefix(s, prefix) && strings.HasSuffix(s, suffix)
 }
 
+// parseFilter splits s at its first operator: =, !=, ~, or !~.
 func parseFilter(s string) (filter, error) {
-	filters := []struct {
-		Sep    string
-		Filter filter
-	}{
-		// Important that negate versions come first for proper Split
-		{"!~", filter{Fuzzy: true, Negate: true}},
-		{"~", filter{Fuzzy: true}},
-		{"!=", filter{Negate: true}},
-		{"=", filter{}},
+	i := strings.IndexAny(s, "=~")
+	if i < 0 {
+		return filter{}, errors.New("invalid filter, see help")
 	}
 
-	for _, f := range filters {
-		parts := strings.Split(s, f.Sep)
-		if len(parts) == 2 {
-			f.Filter.Col = strings.ToLower(parts[0])
-			f.Filter.Val = strings.ToLower(parts[1])
-			return f.Filter, nil
-		}
+	col, negate := strings.CutSuffix(s[:i], "!")
+	if col == "" {
+		return filter{}, errors.New("invalid filter, see help")
 	}
 
-	return filter{}, errors.New("invalid filter, see help")
+	return filter{
+		Col:    strings.ToLower(col),
+		Val:    strings.ToLower(s[i+1:]),
+		Negate: negate,
+		Fuzzy:  s[i] == '~',
+	}, nil
 }
 
+// findColumn returns the index of the header that is column, or that is the
+// only one with the prefix column. It ignores letter case.
 func findColumn(headers []string, column string) (int, error) {
+	lower := strings.ToLower(column)
+
 	foundI := -1
 	for i, header := range headers {
 		// if it's an exact match, don't check any further for collisions
-		if strings.ToLower(header) == column {
+		if strings.ToLower(header) == lower {
 			return i, nil
 		}
 
-		if !strings.HasPrefix(strings.ToLower(header), column) {
+		if !strings.HasPrefix(strings.ToLower(header), lower) {
 			continue
 		}
 
@@ -354,6 +362,23 @@ func findColumn(headers []string, column string) (int, error) {
 	return 0, fmt.Errorf("no such column `%s`", column)
 }
 
+// findRespColumn is findColumn for the header of r. It returns an error if a
+// row of r is too short to have the column.
+func findRespColumn(r *Response, column string) (int, error) {
+	i, err := findColumn(r.Header, column)
+	if err != nil {
+		return 0, err
+	}
+
+	for j, row := range r.Tabular {
+		if i >= len(row) {
+			return 0, fmt.Errorf("tabular width mismatch, host: %s, row: %d", r.Host, j)
+		}
+	}
+
+	return i, nil
+}
+
 // filterResp filters Response r based on the filter f. Returns bool for
 // whether to keep the response or not or an error.
 func filterResp(f filter, r *Response) (bool, error) {
@@ -368,7 +393,7 @@ func filterResp(f filter, r *Response) (bool, error) {
 		return true, nil
 	}
 
-	columnI, err := findColumn(r.Header, f.Col)
+	columnI, err := findRespColumn(r, f.Col)
 	if err != nil {
 		return false, err
 	}
@@ -421,12 +446,17 @@ outer:
 }
 
 func cliColumns(c *Command, out chan<- Responses) {
-	columns := strings.Split(c.StringArgs["columns"], ",")
+	requested := strings.Split(c.StringArgs["columns"], ",")
+	columns := requested
 
 	c.Subcommand.SetRecord(false)
 
 outer:
 	for resps := range ProcessCommand(c.Subcommand) {
+		// The reader can still hold the header of the last batch, so do not write to it
+		columns = append([]string(nil), columns...)
+		resolved := false // a response of this batch has set columns
+
 		for _, r := range resps {
 			if r.Header == nil {
 				continue
@@ -439,7 +469,12 @@ outer:
 
 			tabular := make([][]string, len(r.Tabular))
 			for i, col := range columns {
-				foundJ, err := findColumn(r.Header, col)
+				// Prefer the column of the last response, so that a prefix keeps its meaning
+				if _, err := findColumn(r.Header, col); err != nil && !resolved {
+					col = requested[i]
+				}
+
+				foundJ, err := findRespColumn(r, col)
 
 				if err != nil {
 					resp := &Response{
@@ -460,6 +495,7 @@ outer:
 
 			r.Tabular = tabular
 			r.Header = columns
+			resolved = true
 		}
 
 		out <- resps
@@ -473,7 +509,6 @@ func cliModeHelper(c *Command, out chan<- Responses, newMode int) {
 		}
 
 		flagsLock.Lock()
-		defer flagsLock.Unlock()
 
 		if c.BoolArgs["true"] {
 			defaultFlags.Mode = newMode
@@ -482,6 +517,7 @@ func cliModeHelper(c *Command, out chan<- Responses, newMode int) {
 		} else {
 			resp.Response = strconv.FormatBool(defaultFlags.Mode == newMode)
 		}
+		flagsLock.Unlock()
 
 		out <- Responses{resp}
 		return
@@ -513,7 +549,6 @@ func cliFlagHelper(c *Command, out chan<- Responses, get func(*Flags) *bool) {
 		}
 
 		flagsLock.Lock()
-		defer flagsLock.Unlock()
 
 		if c.BoolArgs["true"] || c.BoolArgs["false"] {
 			// Update the flag, can just get value for "true" since the default
@@ -522,6 +557,7 @@ func cliFlagHelper(c *Command, out chan<- Responses, get func(*Flags) *bool) {
 		} else {
 			resp.Response = strconv.FormatBool(*get(&defaultFlags))
 		}
+		flagsLock.Unlock()
 
 		out <- Responses{resp}
 		return
@@ -591,14 +627,48 @@ func cliWidth(c *Command, out chan<- Responses) {
 	}
 }
 
+// rawExpansion returns the text of an .alias line after the first "=", with its
+// quotes and without a comment. Returns false if the "=" is inside quotes, such
+// as in `.alias "x=echo a"`, because that text has only one of the two quotes.
+// Also returns false if quotes are around the whole text, as in `.alias x="echo a"`,
+// because the text with its quotes is one word and not a command.
+func rawExpansion(line string) (string, bool) {
+	in, err := lexInput(line)
+	if err != nil {
+		return "", false
+	}
+
+	head, expansion, ok := strings.Cut(line[:in.end], "=")
+	if !ok {
+		return "", false
+	}
+
+	if _, err := lexInput(head); err != nil {
+		return "", false
+	}
+
+	expansion = strings.TrimRightFunc(expansion, unicode.IsSpace)
+
+	if strings.IndexAny(strings.TrimSpace(expansion), `"'`) == 0 {
+		if in, err := lexInput(expansion); err == nil && len(in.items) == 1 {
+			return "", false
+		}
+	}
+
+	return expansion, true
+}
+
 func cliAlias(c *Command, out chan<- Responses) {
-	aliasesLock.Lock()
-	defer aliasesLock.Unlock()
+	alias := strings.Join(c.ListArgs["alias"], " ")
+	name, expansion, ok := strings.Cut(alias, "=")
+
+	if raw, isRaw := rawExpansion(c.Original); isRaw {
+		expansion = raw
+	}
 
 	resp := &Response{Host: hostname}
 
-	alias := strings.Join(c.ListArgs["alias"], " ")
-	parts := strings.SplitN(alias, "=", 2)
+	aliasesLock.Lock()
 
 	if alias == "" {
 		resp.Header = []string{"alias", "expansion"}
@@ -606,11 +676,12 @@ func cliAlias(c *Command, out chan<- Responses) {
 		for k, v := range aliases {
 			resp.Tabular = append(resp.Tabular, []string{k, v})
 		}
-	} else if len(parts) != 2 {
+	} else if !ok {
 		resp.Error = "expected alias of format `alias=expansion`"
 	} else {
-		aliases[parts[0]] = parts[1]
+		aliases[name] = expansion
 	}
+	aliasesLock.Unlock()
 
 	out <- Responses{resp}
 	return
@@ -618,10 +689,9 @@ func cliAlias(c *Command, out chan<- Responses) {
 
 func cliUnalias(c *Command, out chan<- Responses) {
 	aliasesLock.Lock()
-	defer aliasesLock.Unlock()
-
 	// don't care if doesn't exist
 	delete(aliases, c.StringArgs["alias"])
+	aliasesLock.Unlock()
 
 	resp := &Response{Host: hostname}
 
