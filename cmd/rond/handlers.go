@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -18,7 +19,8 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var filter *ron.Filter
+// filter is for the commands of each client of the command socket.
+var filter atomic.Pointer[ron.Filter]
 
 // checkpointInterval is how often checkpoint looks for new check-ins.
 var checkpointInterval = 10 * time.Second
@@ -72,13 +74,13 @@ var cliHandlers = []minicli.Handler{
 			arg := c.StringArgs["filter"]
 
 			if c.BoolArgs["clear"] {
-				filter = nil
+				filter.Store(nil)
 			} else if arg == "" {
-				resp.Response = fmt.Sprintf("%#v", filter)
+				resp.Response = fmt.Sprintf("%#v", filter.Load())
 			} else if f, err := parseFilter(arg); err != nil {
 				return err
 			} else {
-				filter = f
+				filter.Store(f)
 			}
 
 			return nil
@@ -93,7 +95,7 @@ var cliHandlers = []minicli.Handler{
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			rond.NewCommand(&ron.Command{
 				Command:    c.ListArgs["command"],
-				Filter:     filter,
+				Filter:     filter.Load(),
 				Background: c.BoolArgs["bg"],
 			})
 
@@ -109,7 +111,7 @@ var cliHandlers = []minicli.Handler{
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			rond.NewCommand(&ron.Command{
 				Command:    c.ListArgs["command"],
-				Filter:     filter,
+				Filter:     filter.Load(),
 				Background: c.BoolArgs["bg-once"],
 				Once:       true,
 			})
@@ -155,7 +157,7 @@ var cliHandlers = []minicli.Handler{
 
 			rond.NewCommand(&ron.Command{
 				PID:    pid,
-				Filter: filter,
+				Filter: filter.Load(),
 			})
 
 			return nil
@@ -169,7 +171,7 @@ var cliHandlers = []minicli.Handler{
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			rond.NewCommand(&ron.Command{
 				KillAll: c.StringArgs["name"],
-				Filter:  filter,
+				Filter:  filter.Load(),
 			})
 
 			return nil
@@ -187,7 +189,7 @@ Send one or more files. Supports globs such as:
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			cmd := &ron.Command{
-				Filter: filter,
+				Filter: filter.Load(),
 			}
 
 			arg := c.StringArgs["file"]
@@ -225,7 +227,7 @@ Send one or more files. Supports globs such as:
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			cmd := &ron.Command{
-				Filter: filter,
+				Filter: filter.Load(),
 			}
 			cmd.FilesRecv = append(cmd.FilesRecv, c.StringArgs["file"])
 
