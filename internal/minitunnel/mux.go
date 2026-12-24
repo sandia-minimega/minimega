@@ -147,6 +147,9 @@ func (t *Tunnel) mux() {
 	}
 }
 
+// netDial is a variable so that tests can replace it.
+var netDial = net.Dial
+
 func (t *Tunnel) handleRemote(m *tunnelMessage) {
 	host := m.Host
 	port := m.Port
@@ -162,7 +165,7 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 		// chans.add stops the process when the TID is in use
 		err = fmt.Errorf("TID %v is in use", TID)
 	} else {
-		conn, err = net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
+		conn, err = netDial("tcp", fmt.Sprintf("%v:%v", host, port))
 	}
 	if err == nil {
 		in := t.chans.add(TID)

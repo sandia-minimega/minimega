@@ -84,16 +84,7 @@ func mux(s *session) {
 		case ron.MESSAGE_COMMAND:
 			dispatchCommands(s, m.Commands)
 		case ron.MESSAGE_FILE:
-			if m.File != nil && m.File.Update {
-				if m.Error != "" {
-					abortUpdate()
-					log.Error("miniccc auto-update: %v", m.Error)
-				} else if err := handleUpdateFile(m.File); err != nil {
-					log.Error("miniccc auto-update: %v", err)
-				}
-			} else {
-				s.files <- &m
-			}
+			fileMessage(s, &m)
 		case ron.MESSAGE_TUNNEL:
 			_, err = remote.Write(m.Tunnel)
 		case ron.MESSAGE_PIPE:
@@ -120,6 +111,22 @@ func mux(s *session) {
 
 	waitToRedial(s, tunnelStarted)
 	resetClient()
+}
+
+// fileMessage gives a chunk of a file to the update or to the command handler
+// of s.
+func fileMessage(s *session, m *ron.Message) {
+	if m.File != nil && m.File.Update {
+		if m.Error != "" {
+			abortUpdate()
+			log.Error("miniccc auto-update: %v", m.Error)
+		} else if err := handleUpdateFile(m.File); err != nil {
+			log.Error("miniccc auto-update: %v", err)
+		}
+		return
+	}
+
+	s.files <- m
 }
 
 // waitToRedial ends s, then waits before the agent dials again. acked is true

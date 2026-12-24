@@ -27,6 +27,16 @@ var rootFS struct {
 	remote, local net.Conn
 }
 
+// ufsRoot returns the folder that the server shares. It is a variable so that
+// tests can replace it.
+var ufsRoot = func() string {
+	if runtime.GOOS == "windows" {
+		// TODO: what if there is more that one volume?
+		return filepath.VolumeName(os.Getenv("SYSTEMROOT")) + "\\"
+	}
+	return "/"
+}
+
 // ufsMessage handles a message from the server and relays it to UFS
 func ufsMessage(m *ron.Message) {
 	switch m.UfsMode {
@@ -38,13 +48,7 @@ func ufsMessage(m *ron.Message) {
 
 		if rootFS.Server == nil {
 			log.Info("init rootFS")
-			root := "/"
-			if runtime.GOOS == "windows" {
-				// TODO: what if there is more that one volume?
-				root = filepath.VolumeName(os.Getenv("SYSTEMROOT")) + "\\"
-			}
-
-			fs, err := ufs.NewServer(ufs.Root(root), ufs.Trace(log.Debug))
+			fs, err := ufs.NewServer(ufs.Root(ufsRoot()), ufs.Trace(log.Debug))
 			if err != nil {
 				log.Error("unable to create file server: %v", err)
 				return
