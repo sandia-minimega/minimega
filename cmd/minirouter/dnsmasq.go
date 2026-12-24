@@ -133,6 +133,7 @@ func dnsmasqConfig() {
 		log.Errorln(err)
 		return
 	}
+	defer f.Close()
 
 	err = t.Execute(f, dnsmasqData)
 	if err != nil {

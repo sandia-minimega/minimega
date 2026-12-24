@@ -212,6 +212,7 @@ func birdConfig() {
 		log.Errorln(err)
 		return
 	}
+	defer f.Close()
 	log.Debugln("bird: executing template")
 	err = t.Execute(f, birdData)
 	if err != nil {
@@ -225,6 +226,7 @@ func birdConfig() {
 		log.Errorln(err)
 		return
 	}
+	defer f.Close()
 
 	// Weird hack: copy birdData and move Static6
 	// into Static so we can use the same template

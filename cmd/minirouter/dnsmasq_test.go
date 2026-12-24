@@ -6,6 +6,9 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"text/template"
@@ -87,5 +90,30 @@ func TestDnsmasqTemplateRelay(t *testing.T) {
 	// a relayed address must not also be served
 	if strings.Contains(got, "set:10.0.1.1") {
 		t.Errorf("relayed address also has a DHCP range:\n%s", got)
+	}
+}
+
+// Bug: each commit left its config files open.
+func TestConfigFilesClosed(t *testing.T) {
+	newGuest(t)
+	// a collection of the garbage also closes the files
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	open := func() (names []string) {
+		fds, err := filepath.Glob("/proc/self/fd/*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fd := range fds {
+			if name, err := os.Readlink(fd); err == nil && strings.HasSuffix(name, ".conf") {
+				names = append(names, filepath.Base(name))
+			}
+		}
+		return names
+	}
+	dnsmasqConfig()
+	birdConfig()
+	if got := open(); got != nil {
+		t.Errorf("open files: %q", got)
 	}
 }
