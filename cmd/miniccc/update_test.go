@@ -243,3 +243,22 @@ func TestExitForRestartExitsWithError(t *testing.T) {
 		t.Errorf("installed binary = %q, want %q", got, "new")
 	}
 }
+
+// Bug: an update with a missing chunk was installed with a hole.
+func TestUpdateMissingChunk(t *testing.T) {
+	u, path, calls := newTestUpdater(t, 0755)
+
+	if err := u.handle(&ron.File{Data: []byte("new ")}); err != nil {
+		t.Fatal(err)
+	}
+	err := u.handle(&ron.File{Data: []byte("y"), Offset: 9, EOF: true})
+	if err == nil || err.Error() != "update chunk at offset 9, want 4" {
+		t.Errorf("error = %v, want the offsets", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("the client restarted with %q", (*calls)[0].data)
+	}
+	if _, err := os.Stat(updateTempPath(path)); !os.IsNotExist(err) {
+		t.Errorf("staged file after the error: %v", err)
+	}
+}
