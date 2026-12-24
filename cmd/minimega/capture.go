@@ -324,7 +324,7 @@ func (c *captures) CaptureVM(vm VM, iface int, fname string, config bridge.Captu
 		return 0, fmt.Errorf("interface %v of %v is disconnected", iface, vm.GetName())
 	}
 
-	br, err := getBridge(nic.Bridge)
+	br, err := getExistingBridge(nic.Bridge)
 	if err != nil {
 		return 0, err
 	}

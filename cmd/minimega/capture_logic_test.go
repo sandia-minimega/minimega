@@ -637,14 +637,19 @@ func TestCaptureOnBridge(t *testing.T) {
 	}
 }
 
+// Bug: a VM capture made the destroyed bridge of its VM again and then failed.
 func TestCaptureVMNoBridge(t *testing.T) {
 	o := capTNewOVS(t)
 	ns := capTNamespace(t, "capture-vm-no-bridge")
 	ns.VMs.m = map[int]VM{1: vmTKVM(t, 1, "vm0", NetConfig{VLAN: 101, Bridge: "capt_br", Tap: "t0"})}
 
-	o.fail(t, "add-br")
-	if got := runCmd(t, ns, "capture pcap vm vm0 0 f")[0].Error; got == "" {
-		t.Error("a start with no bridge succeeded")
+	o.fail(t, "br-exists")
+	o.calls(t)
+	if got, want := runCmd(t, ns, "capture pcap vm vm0 0 f")[0].Error, `bridge "capt_br" does not exist`; got != want {
+		t.Errorf("start with no bridge: %q, want %q", got, want)
+	}
+	if calls := o.calls(t); strings.Contains(calls, "add-br") {
+		t.Errorf("the start made the bridge: %q", calls)
 	}
 	if rows := runCmdOK(t, ns, "capture")[0].Tabular; len(rows) != 0 {
 		t.Errorf("captures %q, want none", rows)
