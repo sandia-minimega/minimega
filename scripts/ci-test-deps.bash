@@ -1,8 +1,9 @@
 #!/bin/bash
 #
 # Install the packages that the tests need on an Ubuntu CI runner, and start
-# Open vSwitch. The Test and Live Tests workflows run it. When a test needs a
-# new command, add its package to PACKAGES and the command to COMMANDS.
+# Open vSwitch. The Build Binaries, Test, and Live Tests workflows run it. When a
+# test needs a new command, add its package to PACKAGES and the command to
+# COMMANDS.
 #
 # Run it as root, or as a user with sudo.
 
