@@ -197,6 +197,9 @@ func TestRouterErrors(t *testing.T) {
 		{"clear router rtr interface 0 x", "invalid IP: x"},
 		{"clear router rtr interface 0 10.0.0.2/24", "no such network: 10.0.0.2/24"},
 		{"clear router rtr interface 3 all", "no such network index: 3"},
+		// Bug: the index -1 removed each address of the router.
+		{"clear router rtr interface -1", "no such network index: -1"},
+		{"clear router rtr interface -1 10.0.0.1/24", "no such network index: -1"},
 		{"clear router rtr dhcp 10.0.0.2", "no such address: 10.0.0.2"},
 		{"clear router rtr dhcp 10.0.0.1 static 00:11:22:33:44:55", "no such mac: 00:11:22:33:44:55"},
 		{"clear router rtr dns 10.0.0.5", "no such ip: 10.0.0.5"},

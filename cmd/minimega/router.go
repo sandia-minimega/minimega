@@ -669,24 +669,19 @@ func (r *Router) InterfaceAdd(n int, i string, loopback bool) error {
 func (r *Router) InterfaceDel(n string, i string, lo bool) error {
 	log.Debug("RouterInterfaceDel: %v, %v", n, i)
 
-	var network int
-	var err error
-
 	if n == "" {
-		network = -1 // delete all interfaces on all networks
-	} else {
-		network, err = strconv.Atoi(n)
-		if err != nil {
-			return err
-		}
-	}
-
-	if network == -1 {
+		// delete all interfaces on all networks
 		r.IPs = make([][]string, len(r.IPs))
 		r.Loopbacks = make(map[int]string)
 		r.updateIPs = true
 		return nil
 	}
+
+	network, err := strconv.Atoi(n)
+	if err != nil {
+		return err
+	}
+
 	// check if request is to delete all loopbacks or just specific loopback
 	if lo {
 		if i == "all" {
@@ -699,7 +694,7 @@ func (r *Router) InterfaceDel(n string, i string, lo bool) error {
 		return nil
 	}
 
-	if network < -1 || network >= len(r.IPs) {
+	if network < 0 || network >= len(r.IPs) {
 		return fmt.Errorf("no such network index: %v", network)
 	}
 
