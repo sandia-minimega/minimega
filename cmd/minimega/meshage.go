@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -223,6 +224,14 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 			break
 		}
 	}
+
+	// a host that is listed twice sends one response
+	seen := map[string]bool{}
+	recipients = slices.DeleteFunc(recipients, func(r string) bool {
+		twice := seen[r]
+		seen[r] = true
+		return twice
+	})
 
 	meshageCommandLock.Lock()
 	out := make(chan minicli.Responses)

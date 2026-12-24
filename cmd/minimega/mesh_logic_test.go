@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -153,6 +154,14 @@ func meshTRemote(name string) func(m *meshage.Message) interface{} {
 	}
 }
 
+// meshTTimeout sets the mesh timeout until the test ends.
+func meshTTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+
+	old := meshageTimeout.Swap(int64(d))
+	t.Cleanup(func() { meshageTimeout.Store(old) })
+}
+
 // meshTRows returns the responses as "host|response|error", in the order of the
 // text.
 func meshTRows(resps minicli.Responses) []string {
@@ -269,5 +278,25 @@ func TestMeshageServeEarlyMessages(t *testing.T) {
 	}
 	if diff := cmp.Diff(map[string]int64{"pipe": 1, "file": 2, "command": 3, "launch": 4}, got); diff != "" {
 		t.Errorf("TIDs of the answers (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: a host that a list had two times counted as two hosts, so mesh send
+// waited for a response that did not come.
+func TestMeshSendDuplicateHost(t *testing.T) {
+	net := meshTStart(t)
+	for _, name := range []string{"kn1", "kn2"} {
+		meshTPeer(t, net, name, meshTRemote(name))
+	}
+	meshTTimeout(t, 900*time.Millisecond)
+
+	got := meshTRows(runCmd(t, nil, "mesh send kn1,kn[1-2],kn1 echo hi"))
+	if diff := cmp.Diff([]string{"kn1|hi|", "kn2|hi|"}, got); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+
+	got = meshTRows(runCmd(t, nil, "mesh send all,all echo hi"))
+	if diff := cmp.Diff([]string{hostname + "||wildcard included amongst list of recipients"}, got); diff != "" {
+		t.Errorf("responses to all,all (-want +got):\n%s", diff)
 	}
 }
