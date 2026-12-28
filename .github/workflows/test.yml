@@ -125,7 +125,6 @@ jobs:
       - name: Run tests
         shell: bash
         run: |
-          ./scripts/version.bash
           go test -c -race -o "$RUNNER_TEMP/bridge.test" ./internal/bridge
           sudo MINIMEGA_OVS_TEST=1 "$RUNNER_TEMP/bridge.test" -test.run '^TestOVSCapture$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ovs.log"
           # a skipped test, or no test that matches, also exits with 0

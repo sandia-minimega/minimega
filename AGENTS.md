@@ -25,7 +25,6 @@ container.
 
 ```bash
 source scripts/env.bash        # once for each shell: binaries go to ./bin
-./scripts/version.bash         # once for each checkout: writes internal/version
 go test ./pkg/minicli          # run the narrowest test first
 go test -race ./cmd/minimega -run '^TestName$'
 ./scripts/check.bash           # gofmt and go vet
@@ -34,8 +33,6 @@ make lint                      # prek hooks on every file; first: make install-d
 ./scripts/build.bash           # every binary, into ./bin
 ```
 
-- Without `scripts/version.bash`, packages that import `internal/version`
-  (such as `cmd/minimega`) do not compile.
 - Use `-race` for concurrency, namespace, meshage, and VM lifecycle changes.
 - Before you submit, run `./scripts/check.bash`, `./scripts/test.bash`, and
   `make lint` for a Go change, and `make lint` for any other change.
@@ -84,7 +81,6 @@ Regenerate these files; do not edit them.
 |---|---|
 | `cmd/minimega/vmconfiger_cli.go` | `go install ./cmd/vmconfiger && go generate ./cmd/minimega`, after `source scripts/env.bash` |
 | `internal/android/emupb/*.pb.go` | `./scripts/android_proto.bash` |
-| `internal/version/version.go` (git-ignored) | `./scripts/version.bash` |
 | `doc/content/reference/minimega.md`, `doc/content/reference/minirouter.md`, `lib/minimega.py` (git-ignored) | `./scripts/build.bash && ./scripts/doc.bash` |
 
 `vmconfiger` reads the `BaseConfig`, `KVMConfig`, `ContainerConfig`, and

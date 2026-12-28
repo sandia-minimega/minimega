@@ -48,7 +48,6 @@ jobs:
         env:
           GOBIN: ${{ github.workspace }}/bin
         run: |
-          ./scripts/version.bash
           go install ./cmd/apigen ./cmd/minimega ./cmd/minirouter ./cmd/pyapigen
           ./scripts/doc.bash
 

@@ -14,9 +14,9 @@ case "$MODE" in
         ;;
 esac
 
-"$ROOT_DIR/scripts/version.bash"
+. "$ROOT_DIR/scripts/env.bash"
 
-GOBIN="$ROOT_DIR/bin" go install ./cmd/apigen ./cmd/minimega ./cmd/minirouter ./cmd/pyapigen
+go install ./cmd/apigen ./cmd/minimega ./cmd/minirouter ./cmd/pyapigen
 
 "$ROOT_DIR/scripts/doc.bash"
 python3 "$ROOT_DIR/scripts/check-docs.py" "$ROOT_DIR/doc/content"

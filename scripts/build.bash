@@ -5,8 +5,11 @@ ROOT_DIR="$( cd ${SCRIPT_DIR}/.. && pwd )"
 
 . $SCRIPT_DIR/env.bash
 
-# set the version from the repo
-"$SCRIPT_DIR/version.bash" || exit $?
+# the release number, for the Go programs and the Python package
+# shellcheck source=VERSION
+source "$ROOT_DIR/VERSION" || exit $?
+printf '%s\n' "$VERSION" > "$ROOT_DIR/lib/VERSION" || exit $?
+LDFLAGS="-s -w -X github.com/sandia-minimega/minimega/v2/internal/version.Version=$VERSION"
 
 DIRECTORY_ARRAY=("$ROOT_DIR/cmd" "$ROOT_DIR/cmd/plumbing")
 
@@ -33,7 +36,7 @@ for i in "${DIRECTORY_ARRAY[@]}"; do
         j=$(basename "$path")
         [[ $j == *plumbing* ]] && continue
         echo "$j"
-        go install -ldflags="-s -w" $i/$j
+        go install -ldflags="$LDFLAGS" $i/$j
         if [[ $? != 0 ]]; then
             exit 1
         fi
@@ -47,7 +50,7 @@ for i in "${DIRECTORY_ARRAY[@]}"; do
         j=$(basename "$path")
         [[ $j =~ protonuke|miniccc ]] || continue
         echo "$j"
-        GOOS=windows go build -ldflags="-s -w" -o $ROOT_DIR/bin/$j.exe $i/$j
+        GOOS=windows go build -ldflags="$LDFLAGS" -o $ROOT_DIR/bin/$j.exe $i/$j
         if [[ $? != 0 ]]; then
             exit 1
         fi
