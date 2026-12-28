@@ -14,5 +14,11 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m,
 		// New starts handleMessages, which runs for the life of the process and has no stop
 		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/iomeshage.(*IOMeshage).handleMessages"),
+		// newMeshIOM starts a real mesh node, which has no stop
+		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).connectionListener"),
+		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).broadcastListener"),
+		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).messageHandler"),
+		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).periodicMSA"),
+		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).periodicEffectiveNetwork"),
 	)
 }

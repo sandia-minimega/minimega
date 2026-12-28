@@ -30,9 +30,9 @@ override:
   - path: ^internal/bridge$
     threshold: 64
   - path: ^internal/iomeshage$
-    threshold: 44
+    threshold: 75
   - path: ^internal/meshage$
-    threshold: 14
+    threshold: 28
   - path: ^internal/miniplumber$
     threshold: 59
   - path: ^internal/minitunnel$
