@@ -50,9 +50,24 @@ flight:
 ```minimega
 minimega$ file get bigfile.qc2
 minimega$ file status
-host | filename     | tempdir                                | completed | queued
-mm1  | bigfile.qc2  | /tmp/minimega/files/transfer_442933642 | 65/103    | false
+host | filename     | tempdir                                    | completed | queued
+mm1  | bigfile.qc2  | /tmp/minimega/files/transfer_mm1_442933642 | 65/103    | false
 ```
+
+The parts go into one temporary file, which is moved into place when every part
+has arrived. A transfer therefore needs about as much free space as the file
+itself. With `-headnode`, replacing a local copy needs space for both copies
+until the new one is in place.
+
+When the node that serves the file reports its size, `file get` reserves the
+space before it returns, and fails with a `no space left on device` error if the
+file does not fit. For a directory or a glob, it reserves the space one file at
+a time, so the files before the one that does not fit are still transferred. If
+the serving node runs an older version that does not report the size, or if the
+file system cannot reserve space, a full disk fails the transfer later.
+
+minimega logs a transfer that fails after `file get` returns. Commands that wait
+for the file, such as `vm launch`, report the error.
 
 `file delete` removes a file, a glob, or a whole directory from the local node.
 `file stream` returns the contents of a file in parts as successive responses,

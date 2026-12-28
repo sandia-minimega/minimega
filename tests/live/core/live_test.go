@@ -134,6 +134,9 @@ func TestLive(t *testing.T) {
 		// tools shipped in the image
 		p("Passwordify", testPasswordify, cc),
 
+		// a second mesh node pulling files with iomeshage
+		p("FileTransfer", testFileTransfer, version),
+
 		// example scripts of the documentation, in their own namespaces
 		p("DocsScripts", testDocsScripts, version),
 
