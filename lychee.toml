@@ -1,5 +1,6 @@
 scheme = ["https", "http"]
-accept = ["200..=299", "429"]
+# 5xx: the site is down, but the link is not known to be dead.
+accept = ["200..=299", "429", "500..=599"]
 # Some sites take more than the default 20 seconds to answer.
 timeout = 60
 exclude_loopback = true
