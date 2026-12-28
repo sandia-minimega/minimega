@@ -3,11 +3,10 @@
     <div id="terminal"></div>
 </div>
 
-<link rel="stylesheet" href="/xterm.js/dist/xterm.css"/>
-<script src="/xterm.js/dist/xterm.js"></script>
-<script src="/xterm.js/addons/attach/attach.js"></script>
-<script src="/xterm.js/addons/attach/attach.js"></script>
-<script src="/xterm.js/addons/fit/fit.js"></script>
+<link rel="stylesheet" href="/xterm.js/css/xterm.css"/>
+<script src="/xterm.js/lib/xterm.js"></script>
+<script src="/xterm.js/lib/addon-attach.js"></script>
+<script src="/xterm.js/lib/addon-fit.js"></script>
 <script>
     $(document).ready(function() {
         var pid = "{{ .Pid }}";
@@ -16,8 +15,10 @@
 
         var terminalContainer = document.getElementById('terminal');
         var term = new Terminal();
+        var fit = new FitAddon.FitAddon();
+        term.loadAddon(fit);
 
-        term.on('resize', function (size) {
+        term.onResize(function (size) {
             var cols = size.cols;
             var rows = size.rows;
 
@@ -27,10 +28,10 @@
         });
 
         term.open(terminalContainer);
-        term.fit();
+        fit.fit();
 
         $(window).resize(function() {
-            term.fit();
+            fit.fit();
         });
 
         protocol = "ws://";
@@ -42,8 +43,7 @@
 
         socket = new WebSocket(socketURL);
         socket.onopen = function() {
-            term.attach(socket);
-            term._initialized = true;
+            term.loadAddon(new AttachAddon.AttachAddon(socket));
         };
     });
 </script>

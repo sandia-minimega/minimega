@@ -1,8 +1,8 @@
 <html>
     <head>
-        <link rel="stylesheet" href="/xterm.js/src/xterm.css"/>
-        <script src="/xterm.js/dist/xterm.js"></script>
-        <script src="/xterm.js/addons/attach/attach.js"></script>
+        <link rel="stylesheet" href="/xterm.js/css/xterm.css"/>
+        <script src="/xterm.js/lib/xterm.js"></script>
+        <script src="/xterm.js/lib/addon-attach.js"></script>
     <body>
         <div id="terminal"></div>
         <script>
@@ -21,8 +21,7 @@
         socket.onopen = runterminal;
 
         function runterminal() {
-            term.attach(socket);
-            term._initialized = true;
+            term.loadAddon(new AttachAddon.AttachAddon(socket));
         };
         </script>
     </body>

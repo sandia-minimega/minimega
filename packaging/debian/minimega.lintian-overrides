@@ -20,5 +20,3 @@ minimega: truetype-font-prohibits-installable-embedding (preview/print only) [op
 minimega: embedded-javascript-library please use * [opt/minimega/web/*]
 # This file is part of the bundled mxGraph source as upstream supplies it.
 minimega: national-encoding [opt/minimega/web/grapheditor/src/js/index.txt]
-# The bundled xterm.js demo page loads a script from a CDN; the minimega web pages do not use it.
-minimega: privacy-breach-generic * [opt/minimega/web/xterm.js/demo/index.html]
