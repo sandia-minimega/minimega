@@ -99,6 +99,23 @@ func blockHash(h *hasher, path, result string) (started, release chan struct{}) 
 	return started, release
 }
 
+// waitNoJobs waits until no hash is pending or running.
+func waitNoJobs(t *testing.T, h *hasher) {
+	t.Helper()
+
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		h.mu.Lock()
+		n := len(h.jobs)
+		h.mu.Unlock()
+
+		if n == 0 {
+			return
+		}
+	}
+
+	t.Fatal("a hash is still pending")
+}
+
 // waitIdle waits until no hash is running.
 func waitIdle(t *testing.T, h *hasher) {
 	t.Helper()
@@ -333,6 +350,8 @@ func TestHasherExistingFiles(t *testing.T) {
 func TestHasherHashesOnceAfterWrites(t *testing.T) {
 	base := t.TempDir()
 	iom, h := newTestHasher(t, base)
+	// long, so that a slow machine does not look like the end of the writes
+	hashDelay = time.Second
 	runs := countHashes(h)
 	startTestHasher(t, h)
 
@@ -348,14 +367,15 @@ func TestHasherHashesOnceAfterWrites(t *testing.T) {
 
 	var data []byte
 
-	// writes are closer together than hashDelay, like a copy in progress
+	// The writes are much closer together than hashDelay, like a copy in
+	// progress, and together they take longer than hashDelay.
 	for i := 0; i < 50; i++ {
 		if _, err := f.Write(chunk); err != nil {
 			t.Fatal(err)
 		}
 
 		data = append(data, chunk...)
-		time.Sleep(hashDelay / 10)
+		time.Sleep(hashDelay / 40)
 
 		if got := iom.getHash(path); got != "" {
 			t.Fatalf("file has hash %q while it is still being written", got)
@@ -365,7 +385,8 @@ func TestHasherHashesOnceAfterWrites(t *testing.T) {
 	waitHash(t, iom, path, mustHash(t, data))
 
 	// give any extra hashes a chance to show up
-	time.Sleep(3 * hashDelay)
+	time.Sleep(hashDelay / 4)
+	waitNoJobs(t, h)
 
 	if n := runs.Load(); n != 1 {
 		t.Errorf("file was hashed %d times, want 1", n)
