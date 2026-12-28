@@ -5,9 +5,6 @@ ROOT_DIR="$( cd ${SCRIPT_DIR}/.. && pwd )"
 
 . $SCRIPT_DIR/env.bash
 
-# set the version from the repo
-"$SCRIPT_DIR/version.bash" || exit $?
-
 DIRECTORY_ARRAY=("$ROOT_DIR/cmd" "$ROOT_DIR/internal" "$ROOT_DIR/pkg")
 
 echo "CHECKING FMT"

@@ -304,7 +304,6 @@ opencode_config.*
 bin
 volatile
 /LICENSES/go/
-internal/version/version.go
 lib/VERSION
 lib/minimega.py
 doc/content/reference/minimega.md

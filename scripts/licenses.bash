@@ -11,9 +11,6 @@ ROOT_DIR="$( cd "$SCRIPT_DIR/.." && pwd )"
 
 . "$SCRIPT_DIR/env.bash"
 
-# the programs import the generated version package
-"$SCRIPT_DIR/version.bash"
-
 GO_LICENSES_VERSION="v1.6.0"
 ALLOWED_LICENSES="Apache-2.0,BSD-2-Clause,BSD-3-Clause,GPL-3.0,ISC,MIT"
 # minimega's own LICENSE is installed separately

@@ -286,7 +286,7 @@ types_or = [
   "shell"
 ]
 # router_test.go expects output lines that end with a tab.
-exclude = '^(packages/|packaging/|lib/dist/|lib/minimega\.egg-info/|bin/|rpmbuild/|internal/version/version\.go$|cmd/minimega/router_test\.go$)'
+exclude = '^(packages/|packaging/|lib/dist/|lib/minimega\.egg-info/|bin/|rpmbuild/|cmd/minimega/router_test\.go$)'
 priority = "fix-whitespace"
 
 [[repos.hooks]]
@@ -314,7 +314,7 @@ types_or = [
   "markdown",
   "shell"
 ]
-exclude = '^(packages/|packaging/|lib/dist/|lib/minimega\.egg-info/|bin/|rpmbuild/|internal/version/version\.go$)'
+exclude = '^(packages/|packaging/|lib/dist/|lib/minimega\.egg-info/|bin/|rpmbuild/)'
 priority = "fix-eof"
 
 [[repos.hooks]]

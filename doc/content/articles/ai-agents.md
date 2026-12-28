@@ -64,9 +64,10 @@ agent, such as `~/.claude/skills/` for Claude Code.
 Each version of the skill describes the minimega version of the same commit.
 A skill version that is newer than your minimega version can name a command
 that your minimega version does not have. `minimega -version` prints the
-release, such as `3.4.0`, then the commit and the build date. Releases from
-3.3.0 on have the skill. Give the GitHub CLI the release or the commit of your
-minimega version:
+release, such as `3.4.0`, then the commit and the date of the commit. The
+release ends in `-dirty` if the build had uncommitted changes. Releases from
+3.3.0 on have the skill. Give the GitHub CLI the release, without `-dirty`, or
+the commit of your minimega version:
 
 ```bash
 gh skill install sandia-minimega/minimega minimega@3.4.0 --agent claude-code --scope user
