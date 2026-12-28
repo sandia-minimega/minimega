@@ -1,6 +1,8 @@
-# minimega 2.7 release notes
+---
+description: Release notes for minimega 2.7, which added minibuilder, the mini101 course, igorweb, a Dockerfile, and vncdrone.
+---
 
-<a id="TOC_1."></a>
+# minimega 2.7 release notes
 
 ## Introduction
 
@@ -13,15 +15,9 @@ front-end allowing rapid configuration and deployment of virtual machines and a
 suite of training modules that cover nearly every tool in the minimega suite,
 which can be found on minimega.org/training.
 
-<a id="TOC_2."></a>
-
 ## What's New?
 
-<a id="TOC_2.1."></a>
-
 ### Major Changes and Milestones
-
-<a id="TOC_2.1.1."></a>
 
 #### minibuilder: A UI for minimega
 
@@ -30,19 +26,15 @@ networks using a web interface built into miniweb.
 
 PR [#1429](https://github.com/sandia-minimega/minimega/v2/pull/1429)
 
-<a id="TOC_2.1.2."></a>
-
 #### mini101: Training course for minimega
 
 This PR represents a full course series on using minimega, comprised of 15
 modules that cover nearly every aspect of using minimega and its various tools.
 
 Training course modules can be found at
-[Mini101 training](../training/module01.md).
+[Mini101 training](../training/miniclass/index.md).
 
 PR [#1404](https://github.com/sandia-minimega/minimega/v2/pull/1404).
-
-<a id="TOC_2.1.3."></a>
 
 #### igorweb: A web interface to igor
 
@@ -54,8 +46,6 @@ package.
 So, `igor` works without `igorweb`, but `igorweb` can't work without `igor`.
 
 PR [#1371](https://github.com/sandia-minimega/minimega/v2/pull/1371).
-
-<a id="TOC_2.1.4."></a>
 
 #### Upgraded dependency packages
 
@@ -69,8 +59,6 @@ supported. Upgrades to
 PR [#1409](https://github.com/sandia-minimega/minimega/v2/pull/1409),
 PR [#1382](https://github.com/sandia-minimega/minimega/v2/pull/1382).
 
-<a id="TOC_2.1.5."></a>
-
 #### Docker File for minimega
 
 Dockerfile to build a minimega docker image
@@ -78,8 +66,6 @@ docker-compose script to run a minimega docker container using the image
 README with details
 
 PR [#1428](https://github.com/sandia-minimega/minimega/v2/pull/1428)
-
-<a id="TOC_2.1.6."></a>
 
 #### vncdrone: Improved VNC automation
 
@@ -93,11 +79,7 @@ work stage, logout) For example, you can have a drone
 
 PR [#1406](https://github.com/sandia-minimega/minimega/v2/pull/1406).
 
-<a id="TOC_2.2."></a>
-
 ### Additional New Features
-
-<a id="TOC_2.2.1."></a>
 
 #### minimega: Specify `flush` targets
 
@@ -109,8 +91,6 @@ This PR Changes 'all' VM flush method to 'FlushAll()'.
 
 PR [#1392](https://github.com/sandia-minimega/minimega/v2/issues/1392).
 
-<a id="TOC_2.2.2."></a>
-
 #### minimega: use "actual path" from qemu-img for backing image if present
 
 If you run qemu-img info in the same directory as the image you're passing to it
@@ -121,16 +101,12 @@ minimega always passes the full path of a disk image to qemu-img info.
 
 PR [#1437](https://github.com/sandia-minimega/minimega/v2/issues/1437).
 
-<a id="TOC_2.2.3."></a>
-
 #### minimega: package python bindings
 
 Packaging the minimega python bindings would allow users to easily install them
 into their python environments with pip.
 
 PR [#1415](https://github.com/sandia-minimega/minimega/v2/pull/1415).
-
-<a id="TOC_2.2.4."></a>
 
 #### minimega: create minimega group in deb package and use it in init script
 
@@ -150,8 +126,6 @@ in the systemctl script or by minimega on startup.
 
 PR [#1414](https://github.com/sandia-minimega/minimega/v2/pull/1414).
 
-<a id="TOC_2.2.5."></a>
-
 #### minimega: vm net add
 
 Adding `vm net add` command which allows the user to hotplug a nic to a kvm, and
@@ -161,16 +135,12 @@ specify some attributes - bridge, vlan, mac, and driver
 
 PR [#1363](https://github.com/sandia-minimega/minimega/v2/pull/1363).
 
-<a id="TOC_2.2.6."></a>
-
 #### igor: Specify VLAN for a reservation
 
 Allows users to specify which VLAN they'd like a reservation to connect to.
 `-vlan `can be specified for `sub` and `edit`
 
 PR [#1369](https://github.com/sandia-minimega/minimega/v2/pull/1369).
-
-<a id="TOC_2.2.7."></a>
 
 #### igor: Pause activity
 
@@ -180,16 +150,12 @@ message. `igorweb` will display the same message.
 
 PR [#1403](https://github.com/sandia-minimega/minimega/v2/pull/1403).
 
-<a id="TOC_2.2.8."></a>
-
 #### igor: Enhanced logging
 
 Logging now include all relevant reservation information
 
 PR [#1395](https://github.com/sandia-minimega/minimega/v2/pull/1395),
 PR [#1399](https://github.com/sandia-minimega/minimega/v2/pull/1399).
-
-<a id="TOC_2.2.9."></a>
 
 #### igor: extend clarification
 
@@ -201,15 +167,9 @@ limit.
 
 PR [#1432](https://github.com/sandia-minimega/minimega/v2/pull/1432)
 
-<a id="TOC_3."></a>
-
 ## Bug Fixes
 
-<a id="TOC_3.1."></a>
-
 ### minimega
-
-<a id="TOC_3.1.1."></a>
 
 #### Fixed issue adding virtual network interfaces to newer Ubuntu distribution
 
@@ -221,16 +181,12 @@ given within the container `netns`, whereas it didn't before and just gave the
 
 PR [#1378](https://github.com/sandia-minimega/minimega/v2/pull/1378).
 
-<a id="TOC_3.1.2."></a>
-
 #### Fixed error checking on '`vm config net`' when only using containers
 
 Throws warning instead of an error when running just with containers (no
 installation of `kvm/qemu`)
 
 PR [#1380](https://github.com/sandia-minimega/minimega/v2/pull/1380).
-
-<a id="TOC_3.1.3."></a>
 
 #### Fixed vm name check for rtunnel
 
@@ -239,16 +195,12 @@ occurs.
 
 PR [#1384](https://github.com/sandia-minimega/minimega/v2/issues/1384).
 
-<a id="TOC_3.1.4."></a>
-
 #### QOS Update
 
 Clarification for qos help and fixed an issue with burst computation where
 setting rate to kbits would result in a 0 burst value, causing an error in TC.
 
 PR [#1381](https://github.com/sandia-minimega/minimega/v2/pull/1381).
-
-<a id="TOC_3.1.5."></a>
 
 #### minimega.namespace_cli: don't use loopback addresses for GRE tunnels
 
@@ -257,11 +209,7 @@ cliNamespaceBridge in minimega.namespace_cli.go.
 
 PR [#1419](https://github.com/sandia-minimega/minimega/v2/pull/1419).
 
-<a id="TOC_3.2."></a>
-
 ### igor
-
-<a id="TOC_3.2.1."></a>
 
 #### Don't uninstall / clear network settings when deleting future reservation
 
@@ -270,15 +218,11 @@ active reservations.
 
 PR [#1391](https://github.com/sandia-minimega/minimega/v2/pull/1391).
 
-<a id="TOC_3.2.2."></a>
-
 #### Allow uninstall/clear for expired reservations
 
 Fixes an issue where the network is not cleared when a reservation expires.
 
 PR [#1401](https://github.com/sandia-minimega/minimega/v2/pull/1401).
-
-<a id="TOC_3.2.3."></a>
 
 #### Fix for the igor stats test to avoid issues with Daylight Savings Time
 
@@ -287,11 +231,7 @@ affecting test outcome.
 
 PR [#1405](https://github.com/sandia-minimega/minimega/v2/pull/1405).
 
-<a id="TOC_3.3."></a>
-
 ### miniweb
-
-<a id="TOC_3.3.1."></a>
 
 #### Forcing the href update before reload as the order of operations is
 
@@ -299,11 +239,7 @@ otherwise not guaranteed.
 
 PR [#1364](https://github.com/sandia-minimega/minimega/v2/pull/1364).
 
-<a id="TOC_3.4."></a>
-
 ### misc
-
-<a id="TOC_3.4.1."></a>
 
 #### ldd.go
 
@@ -312,8 +248,6 @@ makes it so you can build containers on 16.04
 
 PR [#1426](https://github.com/sandia-minimega/minimega/v2/pull/1426).
 
-<a id="TOC_3.4.2."></a>
-
 #### Update so git treats build artifacts of uminirouter as ignored.
 
 Changed perms on build.bash files from 664 to 775 so users don't get a git
@@ -321,15 +255,11 @@ modified flag upon changing it themselves.
 
 PR [#1417](https://github.com/sandia-minimega/minimega/v2/pull/1417).
 
-<a id="TOC_4."></a>
-
 ## Availability
 
 minimega is available in several ways, both as pre-built distributions and
 source. See the [installing guide](../articles/installing.md)
 guide for more information.
-
-<a id="TOC_4.1."></a>
 
 ### Debian package
 
@@ -338,8 +268,6 @@ minimega is available as an x86-64 debian package, available
 known to work in debian 9 (stretch) and ubuntu 16.04. It is known not to work on
 debian 10 (buster).
 
-<a id="TOC_4.2."></a>
-
 ### tarball
 
 A pre-built, x86-64 distribution is available in a single distributable tarball
@@ -347,8 +275,6 @@ here. It should be sufficient to simply unpack the tarball and run tools from
 the `bin/` directory directly. Most default paths in minimega, vmbetter, and
 other tools are built to be used in this way (i.e. `bin/minimega`, which will
 then look for the web directory in `misc/web`).
-
-<a id="TOC_4.3."></a>
 
 ### Building from source
 

@@ -1,6 +1,8 @@
-# minimega 2.2 release notes
+---
+description: Release notes for minimega 2.2, which added full system containers, the disk API, and a prefix that fetches a file from another node.
+---
 
-<a id="TOC_1."></a>
+# minimega 2.2 release notes
 
 ## Introduction
 
@@ -9,15 +11,9 @@ The minimega development team is pleased to announce the release of minimega
 system containers, and numerous bugfixes. In addition, several changes to the
 existing API have been for improved user experience and programmability.
 
-<a id="TOC_2."></a>
-
 ## What's new
 
-<a id="TOC_2.1."></a>
-
 ### Major changes and milestones
-
-<a id="TOC_2.1.1."></a>
 
 #### containers
 
@@ -32,16 +28,12 @@ containers on a single node (more than 8000 in our testing).
 More information can be found in the [VM types](../articles/vmtypes.md)
 article.
 
-<a id="TOC_2.1.2."></a>
-
 #### disk API
 
 The `vm inject` API has been replaced by the new `disk` API. Previously, the
 `vm inject` API allowed you to fork disk images and inject files in a single
 command. The `disk` API splits this and adds new capabilities such as creating
 new images and injecting with special mount options.
-
-<a id="TOC_2.1.3."></a>
 
 #### file: prefix
 
@@ -58,11 +50,7 @@ This will cause minimega to automatically fetch `foo.qcow2` from the remote
 node before executing the command. See the [file](../articles/file.md)
 guide for more information.
 
-<a id="TOC_2.2."></a>
-
 ### Additional new features
-
-<a id="TOC_2.2.1."></a>
 
 #### cc on by default
 
@@ -71,18 +59,14 @@ and the networkless backchannel options. When booting KVM based VMs, a
 virtio-serial device is created by default in `\\.\Global\cc`, and on container
 based VMs a UNIX domain socket is created in `/cc`.
 
-See the [cc](../articles/tutorials/cc.md) tutorial for more information.
-
-<a id="TOC_2.2.2."></a>
+See the [cc](../articles/cc.md) tutorial for more information.
 
 #### Process control in miniccc
 
 A new `cc process` API has been added to inspect and kill processes started
 with `cc background`.
 
-See the [cc](../articles/tutorials/cc.md) tutorial for more information.
-
-<a id="TOC_2.2.3."></a>
+See the [cc](../articles/cc.md) tutorial for more information.
 
 #### dnsmasq runtime configuration
 
@@ -91,15 +75,11 @@ hostname to IP DNS entries, and DHCP options to running dnsmasq instances.
 
 See the [dnsmasq API](../reference/minimega.md) for more information.
 
-<a id="TOC_2.2.4."></a>
-
 #### log filter API
 
 `minimega` can generate quite a bit of logging information, especially when
 debug logging is enabled. The `log filter` API now lets you discard log entries
 based on a simple string search.
-
-<a id="TOC_2.2.5."></a>
 
 #### minitest improvements
 
@@ -109,8 +89,6 @@ respectively, and run commands that prepare minimega for tests and clean up
 afterwards. Additionally, we have added several new tests to test newer
 features.
 
-<a id="TOC_2.2.6."></a>
-
 #### Unified vm info view
 
 `minimega` 2.1 introduced a suffix for displaying VM info by VM type. This has
@@ -118,14 +96,10 @@ been replaced with a unified view. KVM or container specific fields are simlpy
 left blank when displaying `vm info` of a VM of the other type. This enables
 simpler parsing and automation of `vm info` data.
 
-<a id="TOC_2.2.7."></a>
-
 #### vm config cpu API
 
 By default, `minimega` uses the `-host` option when specifying the CPU type for
 KVM type VMs. You can now override this with the `vm config cpu` flag.
-
-<a id="TOC_2.2.8."></a>
 
 #### vm config tag API
 
@@ -133,8 +107,6 @@ Users can provide arbitrary key-value pairs to any running VM using the
 `vm tag` API. To extend this, users can now assign tags before launching VMs
 using the `vm config tag` API. This allows setting tags during VM description
 and launching multiple VMs with the same starting tags.
-
-<a id="TOC_2.2.9."></a>
 
 #### New protonuke flags
 
@@ -146,14 +118,10 @@ HTTP and HTTPS servers.
 See the [protonuke](../articles/protonuke.md) article for more
 information.
 
-<a id="TOC_2.2.10."></a>
-
 #### rootfs support in vmbetter
 
 `vmetter` can now produce rootfs filesystems suitable for building container
 images. See the `vmbetter` help for more information.
-
-<a id="TOC_2.2.11."></a>
 
 #### Scripted multi-file VNC playback
 
@@ -170,8 +138,6 @@ For example:
 10000000000:LoadFile,/home/john/recordings/reboot_windows.vnc
 ```
 
-<a id="TOC_2.2.12."></a>
-
 #### Improved tab completion
 
 In 2.1, we added tab completion for minimega commands. In 2.2, we've made a
@@ -182,8 +148,6 @@ the TAB key.
 Leveraging the new `file:` API described above, we are also able to complete
 filenames across the mesh. Simply strike the TAB key for a filename prefixed by
 `file:` to see the list of possible completions.
-
-<a id="TOC_2.2.13."></a>
 
 #### Version checking in minimega, miniccc
 
@@ -196,23 +160,17 @@ warn the user. Likewise, `minimega` will warn the user if it connects to
 These changes will alert the user much sooner about a version mismatch and
 prevent subtle bugs in experiments due to version mismatches.
 
-<a id="TOC_3."></a>
-
 ## Availability
 
 minimega is available in several ways, both as pre-built distributions and
 source. See the [installing](../articles/installing.md)
 guide for more information.
 
-<a id="TOC_3.1."></a>
-
 ### Debian package
 
 minimega is available as an x86-64 debian package, available
 [here](https://storage.googleapis.com/minimega-files/minimega-2.2.deb). It
 is known to work in debian 7 (wheezy) and 8 (testing/jessie).
-
-<a id="TOC_3.2."></a>
 
 ### tarball
 
@@ -222,8 +180,6 @@ It should be sufficient to simply unpack the tarball and run tools from the
 `bin/` directory directly. Most default paths in minimega, vmbetter, and other
 tools are built to be used in this way (i.e. `bin/minimega`, which will then
 look for the web directory in `misc/web`).
-
-<a id="TOC_3.3."></a>
 
 ### Building from source
 

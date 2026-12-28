@@ -63,7 +63,7 @@ var (
 	f_cli         = flag.Bool(oneShot("cli"), false, "validate and print the minimega cli, in JSON, to stdout and exit")
 	f_completion  = flag.String(oneShot("completion"), "", "print a tab-completion script for the given shell (bash, zsh, fish) to stdout and exit")
 	f_suggest     = flag.String(oneShot("suggest"), "", "print minicli suggestions for a partial command, one per line, and exit (used by the bash completion script)")
-	f_panic       = flag.Bool("panic", false, "panic on quit, producing stack traces for debugging")
+	f_panic       = flag.Bool("panic", false, "panic on SIGINT or SIGTERM, producing stack traces for debugging")
 	f_cgroup      = flag.String("cgroup", "/sys/fs/cgroup", "path to cgroup mount")
 	f_pipe        = flag.String(oneShot("pipe"), "", "read/write to or from a named pipe")
 	f_headnode    = flag.String("headnode", "", "mesh node to send all logs to and get all files from")

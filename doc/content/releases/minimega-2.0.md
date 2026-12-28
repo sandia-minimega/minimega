@@ -1,6 +1,8 @@
-# minimega 2.0 release notes
+---
+description: Release notes for minimega 2.0, which brought a new command line, a new web interface, and virtio-serial support and tunnels for command and control.
+---
 
-<a id="TOC_1."></a>
+# minimega 2.0 release notes
 
 ## Introduction
 
@@ -8,15 +10,9 @@ The minimega development team is pleased to announce the release of minimega
 2.0. This release is marked by sweeping changes to the command line
 infrastructure, documentation, compatibility, and several new features.
 
-<a id="TOC_2."></a>
-
 ## What's new
 
-<a id="TOC_2.1."></a>
-
 ### Major changes and milestones
-
-<a id="TOC_2.1.1."></a>
 
 #### Transition to github.com
 
@@ -26,16 +22,12 @@ response to Google announcing the end of code.google.com, as well as to
 incorporate key features available at github, including better code review and
 ssh git access.
 
-<a id="TOC_2.1.2."></a>
-
 #### minimega.org
 
 minimega once again has a website at [minimega.org](http://minimega.org)
 which also serves installation, usage, and API documentation. minimega.org
 reflects the current release. To view documentation rendered from the head of
 the repository, see [tip.minimega.org](http://tip.minimega.org).
-
-<a id="TOC_2.1.3."></a>
 
 #### Documentation
 
@@ -45,8 +37,6 @@ website. Documents can be written as articles or slidedecks, and are rendered
 by the documentation tool `minidoc`. API documentation is now automatically
 generated at compile time, and include the entire API help text you will find
 on the command line.
-
-<a id="TOC_2.1.4."></a>
 
 #### minicli
 
@@ -75,8 +65,6 @@ annotation. `.json` and `.csv` can be used to change the output to JSON or
 CSV-formatted text. Consult `help` for a full list of the built-in commands and
 their uses.
 
-<a id="TOC_2.1.5."></a>
-
 #### New web interface
 
 The web interface has been completely rebuilt for minimega 2.0. In addition to
@@ -84,8 +72,6 @@ listing the running VMs and supporting VNC connections, as was supported by the
 old web interface, web 2.0 can display information about hosts connected to the
 mesh, show tiles of screenshots from all running VMs, and plot all running VMs
 on a map with the appropriate tags set via `vm tags`.
-
-<a id="TOC_2.1.6."></a>
 
 #### cc virtio-serial support
 
@@ -98,8 +84,6 @@ and control.
 See the [cc API](../reference/minimega.md) documentation for more
 information.
 
-<a id="TOC_2.1.7."></a>
-
 #### cc tunnelling
 
 The cc API now supports TCP tunnelling over the cc transport layer, including
@@ -110,11 +94,7 @@ tunnels over otherwise no-net VMs for networkless backchannel access.
 See the [cc API](../reference/minimega.md) documentation for more
 information.
 
-<a id="TOC_2.2."></a>
-
 ### Additional new features
-
-<a id="TOC_2.2.1."></a>
 
 #### Bandwidth stats
 
@@ -125,15 +105,11 @@ include bandwidth used by access ports on a given bridge.
 
 Additionally, per interface bandwidth is now reported in the `vm info` API.
 
-<a id="TOC_2.2.2."></a>
-
 #### Bridge trunk
 
 The ability to add trunk ports to an openvswitch bridge directly from minimega
 has been added to the `bridge` API. See the
 [bridge API](../reference/minimega.md) for more information.
-
-<a id="TOC_2.2.3."></a>
 
 #### Command line pager
 
@@ -141,8 +117,6 @@ Some minimega commands can return a lot of output to the terminal, especially
 when minimega is distributed across a small cluster. When minimega is being run
 interactively, it will automatically page the output from commands to the
 user's terminal height.
-
-<a id="TOC_2.2.4."></a>
 
 #### Debian release packaging
 
@@ -159,8 +133,6 @@ $ cd packaging/debian
 $ ./build-package.sh
 ```
 
-<a id="TOC_2.2.5."></a>
-
 #### Deploy api
 
 For simple cluster environments, the new `deploy` API supports copying and
@@ -172,8 +144,6 @@ running instance.
 
 See the [deploy API](../reference/minimega.md) for more information.
 
-<a id="TOC_2.2.6."></a>
-
 #### New python bindings
 
 It is now possible to automatically generate the python bindings for whichever
@@ -181,8 +151,6 @@ version of minimega you are using. The bindings generated are a 1:1 wrapper
 around the CLI, and should work for both python2 and python3. See the
 documentation in `misc/python/genapi.py` for instructions on building the
 `minimega.py` api file.
-
-<a id="TOC_2.2.7."></a>
 
 #### VNC
 
@@ -196,8 +164,6 @@ multiple recordings before playback. Second, the more complete protocol support
 should ensure that framebuffer recording (and playback with `rfbplay`) works
 consistently.
 
-<a id="TOC_2.2.8."></a>
-
 #### protonuke json email file
 
 protonuke now supports sending email attachments when using an optional
@@ -205,10 +171,8 @@ external email corpus. A single file or directory may be specified. If a
 directory is specified, a random file from that directory will be used when
 generating email.
 
-See the [SMTP](../articles/protonuke.md#TOC_2.2.3.) section of the
+See the [SMTP](../articles/protonuke.md#smtp) section of the
 protonuke guide for more information.
-
-<a id="TOC_2.2.9."></a>
 
 #### Recursive file api
 
@@ -218,8 +182,6 @@ with `file get` as usual. Additionally, the `file` API now allows only 3
 in-flight transfers at a time, queuing additional transfer requests.
 
 See the [file API](../reference/minimega.md) for more information.
-
-<a id="TOC_2.2.10."></a>
 
 #### vm migrate / vm config migrate
 
@@ -234,8 +196,6 @@ See the [vm migrate](../reference/minimega.md) and
 [vm config migrate](../reference/minimega.md) API for more
 information.
 
-<a id="TOC_2.2.11."></a>
-
 #### vm screenshot
 
 The `vm screenshot` API allows taking screenshots of a running VM's framebuffer
@@ -244,8 +204,6 @@ in the PNG format. Images are saved to the VM's runtime directory (by default
 
 See the [screenshot API](../reference/minimega.md)
 for more information.
-
-<a id="TOC_2.2.12."></a>
 
 #### vm tag
 
@@ -256,18 +214,12 @@ use of the tags to add interesting new features.
 
 See the [vm tag API](../reference/minimega.md) for more information.
 
-<a id="TOC_2.2.13."></a>
-
 #### vmbetter iso generation
 
 The vmbetter tool can now generate bootable ISO images. Simply specify
 the `-iso` flag to enable.
 
-<a id="TOC_2.3."></a>
-
 ### Changes from previous versions
-
-<a id="TOC_2.3.1."></a>
 
 #### cc api rewrite
 
@@ -278,8 +230,6 @@ processing of commands, are still valid.
 
 See the [cc API](../reference/minimega.md) for more information.
 
-<a id="TOC_2.3.2."></a>
-
 #### IP learning now bridge specific
 
 minimega snoops ARP and neighbor discovery traffic on local VMs in order to
@@ -289,8 +239,6 @@ This was problematic if VMs with identical MAC addresses existed on different
 bridges. Snooping is now bridge-specific, and identical MAC addresses (on
 different bridges) now behave correctly.
 
-<a id="TOC_2.3.3."></a>
-
 #### vm cdrom eject/change
 
 The `vm cdrom` commands allow the user to change the CDROM image in
@@ -299,22 +247,16 @@ use by a running VM.
 See the [vm cdrom API](../reference/minimega.md)
 documentation for more information.
 
-<a id="TOC_3."></a>
-
 ## Availability
 
 minimega is available in several ways, both as pre-built distributions and
 source. See the [installing](../articles/installing.md)
 guide for more information.
 
-<a id="TOC_3.1."></a>
-
 ### Debian package
 
 minimega is available as an x86-64 debian package, available [here](https://docs.google.com/uc?export=download&confirm=LWmy&id=0BzR9HKxE1M90MzNZWlJ3bEV4YUk). It is
 known to work in debian 7 (wheezy) and 8 (testing/jessie).
-
-<a id="TOC_3.2."></a>
 
 ### tarball
 
@@ -323,8 +265,6 @@ A pre-built, x86-64 distribution is available in a single distributable tarball
 from the `bin/` directory directly. Most default paths in minimega, vmbetter,
 and other tools are built to be used in this way (i.e. `bin/minimega`, which
 will then look for the web directory in `misc/web`).
-
-<a id="TOC_3.3."></a>
 
 ### Building from source
 

@@ -1,7 +1,9 @@
+---
+description: A presentation on techniques that scale cyber emulation, such as oversubscription, KSM, hugepages, containers, and smart scheduling.
+---
+
 # Scaling techniques for cyber emulation
 
-
-<a id="TOC_1."></a>
 
 ## Funding statement
 
@@ -12,8 +14,6 @@
 ![NNSA.png](scale_content/NNSA.png){ width="200" }
 
 Sandia National Laboratories is a multimission laboratory managed and operated by National Technology and Engineering Solutions of Sandia LLC, a wholly owned subsidiary of Honeywell International Inc. for the U.S. Department of Energy’s National Nuclear Security Administration under contract DE-NA0003525. SAND2017-8709 C.
-
-<a id="TOC_2."></a>
 
 ## Introduction
 
@@ -27,8 +27,6 @@ One of the biggest reasons for using Emulytics toolsets for experimentation is t
 - Network considerations
 - Buying more nodes
 
-<a id="TOC_3."></a>
-
 ## Scaling
 
 In creating an Emulytics environment, we aim for:
@@ -37,8 +35,6 @@ In creating an Emulytics environment, we aim for:
 - Realism: we want VMs to behave like the real-world systems we're emulating
 
 Defining the environment involves striking a balance between getting enough VMs per host to accomplish your goal without packing them so tightly nothing can actually get done.
-
-<a id="TOC_4."></a>
 
 ## Resources
 
@@ -54,8 +50,6 @@ If we wanted to be extra careful, we'd allocate VMs something like this:
 - 100 GB of available memory = no more than 50 VMs with 2GB RAM each
 - 10Gbps Ethernet card = no more than 10 VMs with 1 gig interfaces
 
-<a id="TOC_5."></a>
-
 ## Oversubscription
 
 Oversubscription is core to Emulytics, but you have to be smart about it:
@@ -68,8 +62,6 @@ Oversubscription is core to Emulytics, but you have to be smart about it:
 
 General rule: start cautious and scale from there.
 
-<a id="TOC_6."></a>
-
 ## KSM
 
 Kernel Same-page Merging is a capability in the Linux kernel which can improve memory density. It scans through all allocated memory pages on the system and merges any duplicate pages into a single copy-on-write page.
@@ -81,8 +73,6 @@ Kernel Same-page Merging is a capability in the Linux kernel which can improve m
 - When the VMs start, they'll consume the 'normal' amount of memory, then slowly drop as KSM works
 - So you launch incrementally smaller batches of VMs until memory is mostly full--you need to leave some buffer in case some VMs need it.
 
-<a id="TOC_7."></a>
-
 ## KSM
 
 In a simple experiment, 500 VMs were booted from a Debian disk image. Without KSM, the VMs consumed 200MB of memory per VM. With KSM enabled, they consumed only 80 MB/VM.
@@ -90,8 +80,6 @@ In a simple experiment, 500 VMs were booted from a Debian disk image. Without KS
 Note that if you go in and start **different** programs on each VM (e.g. Chrome on one, Firefox on another, MS Word on a third, etc.), memory use will balloon and could cause an Out-Of-Memory condition. Use KSM when you know what programs VMs will run and are confident they won't suddenly exceed available memory.
 
 minimega allows you to turn KSM on and off with the `optimize ksm [true,false]` command.
-
-<a id="TOC_8."></a>
 
 ## Hugepages
 
@@ -104,8 +92,6 @@ Using hugepages for VM processes has several advantages:
 - Fewer page allocations
 
 minimega can run VMs with 2MB pages using the `optimize hugepages <path>` command, where `<path>` is the path to a mounted hugetlbfs.
-
-<a id="TOC_9."></a>
 
 ## Containers
 
@@ -122,8 +108,6 @@ Containers also have some disadvantages:
 - No iptables for containers
 - Container breakout considered easier than VM breakout--avoid running untrusted code
 
-<a id="TOC_10."></a>
-
 ## Smart scheduling
 
 VM scheduling is the process by which the orchestration system distributes VMs to physical hosts. Although automatic scheduling may be possible, it is sometimes useful to add some human intervention for better performance/scale:
@@ -137,8 +121,6 @@ We've started adding more advanced scheduling to minimega.
 - This allows a crude prioritization of memory, CPU, or networking.
 - minimega also allows the user to specify that a VM must land on one node, or that a given node cannot have more than N VMs.
 
-<a id="TOC_11."></a>
-
 ## Networking options
 
 minimega provides three ways to move virtual network traffic over the cluster's physical network. Each option has tradeoffs between performance, realism, and ease of use.
@@ -148,8 +130,6 @@ minimega provides three ways to move virtual network traffic over the cluster's 
 - VXLAN tunnels. Faster than GRE, supports large numbers of virtual networks. Requires explicit tunnel creation.
 
 VLAN tagging is fast and easy to set up, and makes hardware-in-the-loop easy, but it means no VLAN tagging **inside** the experiment. GRE and VXLAN tunnels require more configuration but can allow a more flexible virtual environment or enable federation of clusters over the Internet.
-
-<a id="TOC_12."></a>
 
 ## More nodes
 
@@ -163,15 +143,11 @@ We also tried launching 1,000 VMs **per** **node** and found smooth scaling:
 
 ![Nk.png](scale_content/Nk.png){ width="225" }
 
-<a id="TOC_13."></a>
-
 ## Putting it together
 
 Here's the network at SC 2016:
 
 ![sc16.jpg](scale_content/sc16.jpg){ width="450" }
-
-<a id="TOC_14."></a>
 
 ## Putting it together
 
@@ -186,8 +162,6 @@ We could use minimobile to boot Android devices and emulate the physical locatio
 We could 'zoom in' on one subnet, instantiating it with KVM VMs booting full-size Linux and Windows VMs and using containers in the other subnets to generate traffic and provide a milieu.
 
 With enough nodes (perhaps a dozen), we could simply instantiate every VM as a full-size Linux, Windows, or Android device.
-
-<a id="TOC_15."></a>
 
 ## Audience participation time
 
