@@ -221,7 +221,8 @@ func testVNCRecordFB(t *testing.T) {
 		t.Errorf("vnc does not list the recording: %v", harness.MustTable(t, "vnc"))
 	}
 
-	// the gzip writer writes the frames out as they fill its buffer
+	// the recorder flushes each update, and an idle screen gives one update
+	// every ten seconds
 	harness.Eventually(t, time.Minute, time.Second, func() error {
 		rec, err := harness.ReadFBRecording(host)
 		if err != nil {
@@ -241,6 +242,9 @@ func testVNCRecordFB(t *testing.T) {
 	t.Logf("recording: %+v", rec)
 	if !rec.Closed {
 		t.Errorf("the gzip stream is not complete after vnc stop fb")
+	}
+	if !rec.Stopped {
+		t.Errorf("the recording has no stop marker after vnc stop fb")
 	}
 	if rec.Updates < 2 || rec.Colors < 2 {
 		t.Errorf("recording has %d updates with %d colors, want 2 or more of each", rec.Updates, rec.Colors)
@@ -316,8 +320,8 @@ func testVNCKill(t *testing.T) {
 	if fds := openFiles(t); strings.Contains(fds, kbHost) || strings.Contains(fds, fbHost) {
 		t.Errorf("minimega has the recordings open after the kill:\n%s", fds)
 	}
-	if rec, err := harness.ReadFBRecording(fbHost); err != nil || !rec.Closed {
-		t.Errorf("fb recording after the kill: %+v, %v; want a complete gzip stream", rec, err)
+	if rec, err := harness.ReadFBRecording(fbHost); err != nil || !rec.Closed || !rec.Stopped {
+		t.Errorf("fb recording after the kill: %+v, %v; want a complete gzip stream with a stop marker", rec, err)
 	}
 
 	harness.MustRun(t, "vm flush "+vm)

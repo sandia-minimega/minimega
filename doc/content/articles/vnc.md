@@ -98,7 +98,7 @@ level, so `#: logging in` is a useful progress marker.
 
 ### Framebuffer
 
-Framebuffer recording captures what the VM displays, at ten frames per
+Framebuffer recording captures what the VM displays, at up to ten frames per
 second, without anyone connected to the console:
 
 ```minimega title="vnc1.mm"
@@ -114,12 +114,14 @@ second, without anyone connected to the console:
 [Download this example](vnc/vnc2.mm){ download="vnc2.mm" }
 
 The `stop` command ends the recording at once. The file is then a complete
-gzip stream.
+gzip stream. When you stop a recording, or when the VM exits, the file ends
+with an empty update at the stop time.
 
 An `.fb` file is not a video. Use `rfbplay` to view or transcode it.
 
-Each update request asks for the full screen. If the guest changes its screen
-size, the recording continues at the new size.
+minimega records the full screen at the start and every ten seconds, and only
+the parts that change between them. If the guest changes its screen size, the
+recording continues at the new size.
 
 ### Listing and clearing
 

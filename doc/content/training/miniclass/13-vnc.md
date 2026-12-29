@@ -78,9 +78,10 @@ you can edit it.
 
 ## Record the screen and play the session back
 
-A framebuffer recording captures what the VM displays, ten frames a second,
-whether or not anyone is watching. Start one and play the keyboard recording
-into the same VM. When the playback is done, stop the framebuffer recording:
+A framebuffer recording captures what the VM displays, up to ten frames a
+second, whether or not anyone is watching. Start one and play the keyboard
+recording into the same VM. When the playback is done, stop the framebuffer
+recording:
 
 ```minimega
 minimega[sandwich]$ vnc record fb vm-right session.fb

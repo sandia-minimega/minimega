@@ -321,6 +321,40 @@ func TestStreamChunkTime(t *testing.T) {
 	}
 }
 
+// While the screen does not change, the stream repeats the last image, so
+// that the number of images gives the recording time.
+func TestStreamRepeatsImage(t *testing.T) {
+	got := streamFile(t,
+		chunk{0, fbUpdate(rawRect(0, 0, 4, 4, testColor(1)))},
+		chunk{300 * time.Millisecond, fbUpdate(rawRect(0, 0, 2, 2, testColor(2)))},
+	)
+
+	if len(got) != 4 {
+		t.Errorf("got %d images, want 4", len(got))
+	}
+}
+
+// An update with no rectangles marks the stop of a recording. The stream
+// keeps the last image until that time.
+func TestStreamStopMarker(t *testing.T) {
+	const ms = time.Millisecond
+	full := fbUpdate(rawRect(0, 0, 4, 4, testColor(1)))
+
+	begin := time.Now()
+	got := streamFile(t, chunk{0, full}, chunk{300 * ms, fbUpdate()})
+	if d := time.Since(begin); d < 300*ms {
+		t.Errorf("the stream took %v, want 300ms or more", d)
+	}
+	if len(got) != 3 {
+		t.Errorf("got %d images, want 3", len(got))
+	}
+
+	// a playback that starts after the last change shows the screen
+	if got := streamFileFrom(t, 100*ms, chunk{0, full}, chunk{200 * ms, fbUpdate()}); len(got) != 1 {
+		t.Errorf("got %d images from 100ms, want 1", len(got))
+	}
+}
+
 // The handler returns an error for a bad file and closes the file.
 func TestStreamBadFile(t *testing.T) {
 	dir := t.TempDir()

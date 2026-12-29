@@ -16,12 +16,28 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// fbRequestInterval is the time between two FramebufferUpdateRequests of an
-// fb recording.
-const fbRequestInterval = 100 * time.Millisecond
+const (
+	// fbRequestInterval is the time between two FramebufferUpdateRequests of
+	// an fb recording.
+	fbRequestInterval = 100 * time.Millisecond
+
+	// fbKeyFrameInterval is the time between two requests for the full screen.
+	// The requests between them ask only for the changes.
+	fbKeyFrameInterval = 10 * time.Second
+
+	// fbChunkSize is the size of the largest chunk of an fb recording.
+	fbChunkSize = 4096
+
+	// fbStopGrace is the time that the reader waits for Stop after the
+	// connection ends, because the VM exit hook calls Stop a moment after QEMU
+	// closes the connection.
+	fbStopGrace = 2 * time.Second
+)
 
 // Recorder keeps track of active recordings.
 type Recorder struct {
+	stopGrace time.Duration // fbStopGrace. Tests change it before RecordFB.
+
 	mu sync.RWMutex // guards below
 
 	kb map[string]*kbRecorder
@@ -33,13 +49,13 @@ type recorder struct {
 
 	file  *os.File
 	start time.Time
+
+	mu   sync.Mutex // guards below, and the writes to file of a kbRecorder
+	last time.Time  // time of the last event or update in file
 }
 
 type kbRecorder struct {
 	*recorder // embed
-
-	mu   sync.Mutex // guards last and the writes to file
-	last time.Time
 }
 
 type fbRecorder struct {
@@ -49,14 +65,18 @@ type fbRecorder struct {
 	readDone chan struct{} // closed when the reader goroutine ends
 	readErr  error         // error that the reader gives, valid after readDone
 
+	keyFrame  time.Time // time of the last request for the full screen, guarded by mu
+	stopGrace time.Duration
+
 	stopOnce sync.Once
 	stopErr  error
 }
 
 func NewRecorder() *Recorder {
 	return &Recorder{
-		kb: make(map[string]*kbRecorder),
-		fb: make(map[string]*fbRecorder),
+		stopGrace: fbStopGrace,
+		kb:        make(map[string]*kbRecorder),
+		fb:        make(map[string]*fbRecorder),
 	}
 }
 
@@ -72,11 +92,22 @@ func newRecorder(rhost, filename string) (*recorder, error) {
 		return nil, err
 	}
 
+	now := time.Now()
+
 	return &recorder{
 		Conn:  c,
 		file:  f,
-		start: time.Now(),
+		start: now,
+		last:  now,
 	}, nil
+}
+
+// mark makes now the time of the last event or update in the file. It returns
+// the time since the previous one. Call it with mu held.
+func (r *recorder) mark(now time.Time) time.Duration {
+	d := now.Sub(r.last)
+	r.last = now
+	return d
 }
 
 // close closes the connection and then the file. It closes both, even if
@@ -113,11 +144,7 @@ func (r *Recorder) RecordKB(id, rhost, filename string) error {
 		return err
 	}
 
-	kb := &kbRecorder{
-		recorder: rc,
-		last:     time.Now(),
-	}
-	r.kb[id] = kb
+	r.kb[id] = &kbRecorder{recorder: rc}
 
 	return nil
 }
@@ -137,9 +164,10 @@ func (r *Recorder) RecordFB(id, rhost, filename string) error {
 	}
 
 	fb := &fbRecorder{
-		recorder: rc,
-		done:     make(chan struct{}),
-		readDone: make(chan struct{}),
+		recorder:  rc,
+		done:      make(chan struct{}),
+		readDone:  make(chan struct{}),
+		stopGrace: r.stopGrace,
 	}
 	r.fb[id] = fb
 
@@ -300,11 +328,9 @@ func (kb *kbRecorder) Record(msg ClientMessage) {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
 
-	now := time.Now()
-	if _, err := fmt.Fprintf(kb.file, "%d:%s\n", now.Sub(kb.last).Nanoseconds(), e); err != nil {
+	if _, err := fmt.Fprintf(kb.file, "%d:%s\n", kb.mark(time.Now()).Nanoseconds(), e); err != nil {
 		log.Error("unable to write kb recording %v: %v", kb.file.Name(), err)
 	}
-	kb.last = now
 }
 
 // Stop ends the request loop, closes the connection, and waits for the
@@ -326,28 +352,39 @@ func (fb *fbRecorder) Stop() error {
 	return fb.stopErr
 }
 
-// read copies the server bytes to the gzip file in chunks until the
-// connection ends. Then it closes the gzip writer and the file.
+// read writes the updates of the server to the gzip file until the
+// connection ends. After a stop or a VM exit, it ends the file with a
+// marker. Then it closes the gzip writer and the file.
 func (fb *fbRecorder) read() {
 	defer close(fb.readDone)
 
 	writer := gzip.NewWriter(fb.file)
-	prev := time.Now()
-	buf := make([]byte, 4096)
+	sr := &serverReader{r: fb.Conn}
 
-	var werr error
-	for werr == nil {
-		n, err := fb.Conn.Read(buf)
-		if n > 0 {
-			offset := time.Since(prev).Nanoseconds()
-			prev = time.Now()
-
-			werr = fb.writeChunk(writer, offset, buf[:n])
-		}
+	var rest time.Duration // time since the last update in the file
+	var werr, end error
+	for end == nil {
+		offset, msg, err := fb.next(sr)
 		if err != nil {
-			log.Debug("fb response read failed: %v", err)
-			break
+			rest, end = offset, err
+		} else if msg != nil {
+			werr = fb.writeUpdate(writer, offset, msg)
+			end = werr
 		}
+	}
+
+	fb.mu.Lock()
+	rest += fb.mark(time.Now())
+	fb.mu.Unlock()
+
+	stopped := werr == nil && fb.waitStop()
+	if stopped {
+		log.Debug("fb recording %v stopped: %v", fb.file.Name(), end)
+
+		// an update with no rectangles marks the stop time
+		werr = fb.writeUpdate(writer, rest, []byte{TypeFramebufferUpdate, 0, 0, 0})
+	} else {
+		log.Info("fb recording %v ended: %v", fb.file.Name(), end)
 	}
 
 	var errs []error
@@ -364,6 +401,67 @@ func (fb *fbRecorder) read() {
 	fb.readErr = errors.Join(errs...)
 }
 
+// waitStop reports whether Stop ends the recording. It waits for Stop for
+// stopGrace, because the VM exit hook calls Stop after the connection ends.
+func (fb *fbRecorder) waitStop() bool {
+	timer := time.NewTimer(fb.stopGrace)
+	defer timer.Stop()
+
+	select {
+	case <-fb.done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// next reads the next server message. It returns the bytes of an update and
+// the time from the previous update to its first byte. It returns nil for a
+// message that does not go into the file. With an error, the time is that of
+// an update that the end of the connection cut.
+func (fb *fbRecorder) next(sr *serverReader) (time.Duration, []byte, error) {
+	msgType, err := sr.readType()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var offset time.Duration
+	if msgType == TypeFramebufferUpdate {
+		fb.mu.Lock()
+		offset = fb.mark(time.Now())
+		fb.mu.Unlock()
+	}
+
+	msg, err := sr.readBody(msgType)
+	if err != nil {
+		return offset, nil, err
+	}
+
+	if sr.resized {
+		// ask for the full screen at the new size
+		fb.mu.Lock()
+		fb.keyFrame = time.Time{}
+		fb.mu.Unlock()
+	}
+
+	return offset, msg, nil
+}
+
+// writeUpdate writes one update as chunks. The first chunk has the offset,
+// and the others have offset 0. It flushes w, so that the file on disk holds
+// each update.
+func (fb *fbRecorder) writeUpdate(w *gzip.Writer, offset time.Duration, msg []byte) error {
+	for len(msg) > 0 {
+		n := min(len(msg), fbChunkSize)
+		if err := fb.writeChunk(w, offset.Nanoseconds(), msg[:n]); err != nil {
+			return err
+		}
+		offset, msg = 0, msg[n:]
+	}
+
+	return w.Flush()
+}
+
 func (fb *fbRecorder) writeChunk(w io.Writer, offset int64, b []byte) error {
 	if _, err := fmt.Fprintf(w, "%d %d\r\n", offset, len(b)); err != nil {
 		return err
@@ -375,17 +473,16 @@ func (fb *fbRecorder) writeChunk(w io.Writer, offset int64, b []byte) error {
 	return err
 }
 
-// request asks for the whole screen every fbRequestInterval until Stop or the
-// end of the reader. QEMU clamps the rectangle to the current screen size, so
-// the frames follow a guest resize.
+// request asks for the changes of the screen every fbRequestInterval, and for
+// the full screen as nextRequest says, until Stop or the end of the reader.
+// QEMU clamps the rectangle to the current screen size, so the frames follow a
+// guest resize.
 func (fb *fbRecorder) request() {
-	req := &FramebufferUpdateRequest{Width: 0xffff, Height: 0xffff}
-
 	ticker := time.NewTicker(fbRequestInterval)
 	defer ticker.Stop()
 
 	for {
-		if err := req.Write(fb.Conn); err != nil {
+		if err := fb.nextRequest(time.Now()).Write(fb.Conn); err != nil {
 			log.Debug("fb update request failed: %v", err)
 			return
 		}
@@ -398,4 +495,19 @@ func (fb *fbRecorder) request() {
 		case <-ticker.C:
 		}
 	}
+}
+
+// nextRequest returns the request to send now. It asks for the full screen at
+// the start, every fbKeyFrameInterval, and after a change of the screen size.
+func (fb *fbRecorder) nextRequest(now time.Time) *FramebufferUpdateRequest {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+
+	req := &FramebufferUpdateRequest{Incremental: 1, Width: 0xffff, Height: 0xffff}
+	if fb.keyFrame.IsZero() || now.Sub(fb.keyFrame) >= fbKeyFrameInterval {
+		req.Incremental = 0
+		fb.keyFrame = now
+	}
+
+	return req
 }

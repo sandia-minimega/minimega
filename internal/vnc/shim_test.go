@@ -1045,10 +1045,10 @@ func newTestKBRecorder(t *testing.T, id string) (*Recorder, string) {
 		t.Fatal(err)
 	}
 
+	now := time.Now()
 	rec := NewRecorder()
 	rec.kb[id] = &kbRecorder{
-		recorder: &recorder{file: f, start: time.Now()},
-		last:     time.Now(),
+		recorder: &recorder{file: f, start: now, last: now},
 	}
 
 	return rec, path
