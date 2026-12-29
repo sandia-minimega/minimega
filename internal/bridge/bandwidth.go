@@ -24,7 +24,9 @@ func readNetStats(tap, name string) (int, error) {
 	return strconv.Atoi(strings.TrimSpace(string(d)))
 }
 
-func (b Bridges) updateBandwidthStats() {
+// updateBandwidthStats has a pointer receiver so that the stats loop does not
+// copy the Bridges struct, and with it the fields that a caller can set.
+func (b *Bridges) updateBandwidthStats() {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
