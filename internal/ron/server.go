@@ -585,12 +585,20 @@ func (s *Server) CloseUnix(path string) error {
 	return err
 }
 
-// listening reports whether ln is still the listener on addr.
-func (s *Server) listening(addr string, ln net.Listener) bool {
+// countAccepted adds a connection from ln to acceptWG. It returns false, and
+// does not add the connection, when ln is not the listener on addr any more.
+// It holds listenersLock, so Destroy, which waits after the listeners are gone,
+// waits for each connection that they accepted.
+func (s *Server) countAccepted(addr string, ln net.Listener) bool {
 	s.listenersLock.Lock()
 	defer s.listenersLock.Unlock()
 
-	return s.listeners[addr] == ln
+	if s.listeners[addr] != ln {
+		return false
+	}
+
+	s.acceptWG.Add(1)
+	return true
 }
 
 // track records conn as accepted on addr. It returns false, and does not
@@ -1128,7 +1136,7 @@ func (s *Server) serve(addr string, ln net.Listener, expectedUUID string) {
 			continue
 		}
 
-		if !s.listening(addr, ln) {
+		if !s.countAccepted(addr, ln) {
 			// CloseUnix closed ln, and may not see conn
 			s.untrack(addr, conn)
 			conn.Close()
@@ -1137,7 +1145,6 @@ func (s *Server) serve(addr string, ln net.Listener, expectedUUID string) {
 
 		log.Debug("client connected: %v -> %v", conn.RemoteAddr(), addr)
 
-		s.acceptWG.Add(1)
 		go s.serveConn(addr, conn, expectedUUID)
 	}
 }

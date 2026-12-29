@@ -117,6 +117,77 @@ func TestCloseUnix(t *testing.T) {
 	}
 }
 
+// oneConnListener accepts one connection, and then waits for Close.
+type oneConnListener struct {
+	net.Listener
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *oneConnListener) Close() error {
+	close(l.closed)
+	return nil
+}
+
+// hookConn calls onLog when serve logs the new connection, which is after the
+// check that the listener is open and before the handler starts.
+type hookConn struct {
+	net.Conn
+	once  sync.Once
+	onLog func()
+}
+
+func (c *hookConn) RemoteAddr() net.Addr {
+	c.once.Do(c.onLog)
+	return c.Conn.RemoteAddr()
+}
+
+func TestDestroyWaitsForAcceptedConnection(t *testing.T) {
+	const addr = "cc"
+
+	s := newResponseDirServer(t, t.TempDir(), "ns")
+	destroyed := make(chan struct{})
+
+	client, server := net.Pipe()
+	defer client.Close()
+
+	conn := &hookConn{Conn: server, onLog: func() {
+		go func() {
+			defer close(destroyed)
+			if err := s.CloseUnix(addr); err != nil {
+				t.Errorf("CloseUnix: %v", err)
+			}
+			s.Destroy()
+		}()
+
+		select {
+		case <-destroyed:
+			t.Error("Destroy returned before the handler of an accepted connection")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}}
+
+	ln := &oneConnListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
+	ln.conns <- conn
+
+	s.listenersLock.Lock()
+	s.listeners[addr] = ln
+	s.listenersLock.Unlock()
+
+	s.serve(addr, ln, "")
+
+	polltest.Within(t, "Destroy", func() { <-destroyed })
+}
+
 func TestListenTCPTwiceFails(t *testing.T) {
 	s := newSessionServer(t)
 	port := freePort(t)
