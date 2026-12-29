@@ -43,7 +43,7 @@ const (
 	recRunning recState = iota
 	recPaused
 	recFull      // the file reached its size limit and is closed
-	recConnEnded // the connection ended and the file is closed
+	recConnEnded // the recording ended by itself and the file is closed
 )
 
 // Recorder keeps track of active recordings.
@@ -74,6 +74,7 @@ type kbRecorder struct {
 	// guarded by mu
 	down    map[uint32]int // keysym of each key that is down, with the number of its press
 	presses int
+	pointer kbPointerEvent // last pointer event in file
 }
 
 type fbRecorder struct {
@@ -260,8 +261,9 @@ func (r *Recorder) Route(id string, msg ClientMessage) {
 	}
 }
 
-// PauseKB pauses the kb recording of id. It writes a release of each key that
-// is down in the file. The recording is paused also when that write fails.
+// PauseKB pauses the kb recording of id. It writes a release of the mouse
+// buttons and of each key that is down. The recording is paused also when that
+// write fails.
 func (r *Recorder) PauseKB(id string) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -283,7 +285,9 @@ func (r *Recorder) PauseKB(id string) error {
 	return kb.releaseKeys(now)
 }
 
-// ContinueKB continues the paused kb recording of id in the same file.
+// ContinueKB continues the paused kb recording of id in the same file. It
+// writes a press of each key that is down, the oldest press first. The
+// recording runs also when that write fails.
 func (r *Recorder) ContinueKB(id string) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -300,8 +304,9 @@ func (r *Recorder) ContinueKB(id string) error {
 		return stateError("kb", id, kb.state)
 	}
 
-	kb.resume(time.Now())
-	return nil
+	now := time.Now()
+	kb.resume(now)
+	return kb.writeKeys(now, 1, kb.heldKeys())
 }
 
 // PauseFB pauses the fb recording of id. An update whose first byte arrived
@@ -451,16 +456,23 @@ func (r *Recorder) Info() [][]string {
 	return res
 }
 
-// Stop closes the connection and the file.
+// Stop closes the connection and the file. For a running recording, it first
+// writes a release of the mouse buttons and of each key that is down. It
+// closes both also when that write fails.
 func (kb *kbRecorder) Stop() error {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
 
-	return kb.close()
+	var err error
+	if kb.state == recRunning {
+		// at the time of the last event, so that a playback does not wait
+		err = kb.releaseKeys(kb.last)
+	}
+	return errors.Join(err, kb.close())
 }
 
 // Record records a client-to-server message in plaintext. A paused recording
-// drops it.
+// does not write it, but keeps track of the keys that are down.
 func (kb *kbRecorder) Record(msg ClientMessage) {
 	var e fmt.Stringer
 
@@ -491,11 +503,14 @@ func (kb *kbRecorder) Record(msg ClientMessage) {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
 
+	if ke, ok := e.(*KeyEvent); ok {
+		kb.track(ke)
+	}
 	if kb.state != recRunning {
 		return
 	}
-	if ke, ok := e.(*KeyEvent); ok {
-		kb.track(ke)
+	if pe, ok := e.(*kbPointerEvent); ok {
+		kb.pointer = *pe
 	}
 
 	if err := kb.write(time.Now(), e); err != nil {
@@ -509,7 +524,8 @@ func (kb *kbRecorder) write(now time.Time, e fmt.Stringer) error {
 	return err
 }
 
-// track keeps the keys that are down in the file. Call it with mu held.
+// track keeps the keys that are down, also during a pause. Call it with mu
+// held.
 func (kb *kbRecorder) track(e *KeyEvent) {
 	if e.DownFlag == 0 {
 		delete(kb.down, e.Key)
@@ -519,16 +535,35 @@ func (kb *kbRecorder) track(e *KeyEvent) {
 	}
 }
 
-// releaseKeys writes a release of each key that is down, the newest press
-// first, so that a playback leaves no key down. Call it with mu held.
-func (kb *kbRecorder) releaseKeys(now time.Time) error {
-	keys := slices.SortedFunc(maps.Keys(kb.down), func(a, b uint32) int {
-		return kb.down[b] - kb.down[a]
+// heldKeys returns the keys that are down, the oldest press first. Call it
+// with mu held.
+func (kb *kbRecorder) heldKeys() []uint32 {
+	return slices.SortedFunc(maps.Keys(kb.down), func(a, b uint32) int {
+		return kb.down[a] - kb.down[b]
 	})
-	clear(kb.down)
+}
 
+// releaseKeys writes a release of the mouse buttons and then of each key that
+// is down, the newest press first, so that a playback leaves no button or key
+// down. Call it with mu held.
+func (kb *kbRecorder) releaseKeys(now time.Time) error {
+	if kb.pointer.Mask != 0 {
+		kb.pointer.Mask = 0
+		if err := kb.write(now, &kb.pointer); err != nil {
+			return fmt.Errorf("write %v: %v", kb.file.Name(), err)
+		}
+	}
+
+	keys := kb.heldKeys()
+	slices.Reverse(keys)
+	return kb.writeKeys(now, 0, keys)
+}
+
+// writeKeys writes a KeyEvent with downFlag for each of keys. Call it with mu
+// held.
+func (kb *kbRecorder) writeKeys(now time.Time, downFlag uint8, keys []uint32) error {
 	for _, key := range keys {
-		if err := kb.write(now, &KeyEvent{Key: key}); err != nil {
+		if err := kb.write(now, &KeyEvent{DownFlag: downFlag, Key: key}); err != nil {
 			return fmt.Errorf("write %v: %v", kb.file.Name(), err)
 		}
 	}
@@ -568,9 +603,10 @@ func (c *countWriter) Write(b []byte) (int, error) {
 }
 
 // read writes the updates of the server to the gzip file until the
-// connection ends or the file reaches maxSize. After a stop or a VM exit, it
-// ends the file of a running recording with a marker. Then it closes the gzip
-// writer, the file, and the connection.
+// connection ends or the file reaches maxSize. It ends the file with a marker
+// after a stop or a VM exit, and when a paused recording ends. The marker of a
+// paused recording has the time of the pause. Then it closes the gzip writer,
+// the file, and the connection.
 func (fb *fbRecorder) read() {
 	defer close(fb.readDone)
 
@@ -596,29 +632,41 @@ func (fb *fbRecorder) read() {
 	}
 
 	fb.mu.Lock()
-	running := fb.state == recRunning
-	rest += fb.mark(time.Now())
+	paused, endTime := fb.state == recPaused, time.Now()
+	if paused {
+		endTime = fb.pausedAt
+	}
+	rest += fb.mark(endTime)
 	fb.mu.Unlock()
 
-	stopped := running && state != recFull && werr == nil && fb.waitStop()
-	if stopped {
-		log.Debug("fb recording %v stopped: %v", fb.file.Name(), end)
+	marker := state != recFull && werr == nil && (paused || fb.waitStop())
 
-		// an update with no rectangles marks the stop time
-		werr = fb.writeUpdate(writer, rest, []byte{TypeFramebufferUpdate, 0, 0, 0})
-	} else {
+	select {
+	case <-fb.done:
+		log.Debug("fb recording %v stopped: %v", fb.file.Name(), end)
+	default:
 		log.Info("fb recording %v ended: %v", fb.file.Name(), end)
+	}
+
+	if marker {
+		// an update with no rectangles marks the end time
+		werr = fb.writeUpdate(writer, rest, []byte{TypeFramebufferUpdate, 0, 0, 0})
+	}
+
+	// after a failed write, Close returns the same error
+	if err := writer.Close(); werr == nil {
+		werr = err
 	}
 
 	var errs []error
 	if werr != nil {
 		errs = append(errs, fmt.Errorf("write %v: %v", fb.file.Name(), werr))
 	}
-	if err := writer.Close(); err != nil {
-		errs = append(errs, fmt.Errorf("write %v: %v", fb.file.Name(), err))
-	}
 	if err := fb.file.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("close %v: %v", fb.file.Name(), err))
+	}
+	for _, err := range errs {
+		log.Error("fb recording: %v", err)
 	}
 
 	fb.readErr = errors.Join(errs...)

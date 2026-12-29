@@ -45,8 +45,10 @@ the same file:
 	vnc pause fb vm-0
 	vnc continue fb vm-0
 
-The file does not contain the paused time. When a kb recording pauses, minimega
-writes a release event for each key that is down.`,
+The file does not contain the paused time. When a kb recording pauses or stops,
+minimega writes release events for the keys and mouse buttons that are down.
+When a kb recording continues, minimega writes a press event for each key that
+is still down.`,
 		Patterns: []string{
 			"vnc <record,> <kb,fb> <vm name> <filename> [option]...",
 			"vnc <stop,> <kb,fb> <vm name>",
@@ -130,10 +132,12 @@ The time of a recording is its recorded time, without pauses, or one of these:
 
 	PAUSED  the recording is paused
 	FULL    the file reached its maxsize
-	ENDED   the VNC connection of an fb recording ended
+	ENDED   an fb recording ended by itself: its VNC connection ended, or
+	        minimega could not read from the server or write the file
 
-The file of a FULL or ENDED recording is complete. The recording stays in the
-list until you stop it.`,
+The file of a FULL or ENDED recording is complete, unless a write to it failed.
+"vnc stop" then returns the error. The recording stays in the list until you
+stop it.`,
 		Patterns: []string{
 			"vnc",
 		},

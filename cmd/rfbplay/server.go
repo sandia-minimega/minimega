@@ -105,12 +105,15 @@ func dirList(w http.ResponseWriter, f http.File) {
 }
 
 // streamRecording sends the recording in f as a stream of JPEG images, with
-// the recorded delays between them. It skips the images before start. It
-// returns when the recording ends, when the client disconnects, or when ctx
-// is canceled, and it stops the reader of f before it returns. It repeats the
-// last image every frameInterval while the screen does not change, because
-// ffmpeg gives each image the same time. It keeps the last image until the
-// time of an update with no rectangles, which marks the stop of a recording.
+// the recorded delays between them. It skips the images before start. If the
+// first update after start comes frameInterval or more later, the stream begins
+// with the screen at start. If no update comes after start, the stream is one
+// image of the last screen. It returns when the recording ends, when the client
+// disconnects, or when ctx is canceled, and it stops the reader of f before it
+// returns. It repeats the last image every frameInterval while the screen does
+// not change, because ffmpeg gives each image the same time. It keeps the last
+// image until the time of an update with no rectangles, which marks the stop of
+// a recording.
 func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, start time.Duration) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -167,8 +170,32 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 		return true
 	}
 
+	// show sends the canvas as a new image at recording time at. It returns
+	// false when the stream ends.
+	show := func(at time.Duration) bool {
+		buf.Reset()
+
+		log.Debug("writing image: %v", canvas.Bounds())
+		if err := jpeg.Encode(&buf, canvas, nil); err != nil {
+			log.Error("unable to encode jpeg: %v", err)
+			return false
+		}
+
+		if images == 0 {
+			first, begin = at, time.Now()
+		}
+		return send(at)
+	}
+
 	for update := range updates {
 		elapsed := update.Elapsed
+
+		// send the screen at start before this update changes it
+		if images == 0 && !canvas.Rect.Empty() && elapsed-start >= frameInterval {
+			if !show(start) {
+				return
+			}
+		}
 
 		// repeat the last image while the screen does not change
 		if images > 0 {
@@ -194,20 +221,14 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 			continue
 		}
 
-		buf.Reset()
-
-		log.Debug("writing image: %v", canvas.Bounds())
-		if err := jpeg.Encode(&buf, canvas, nil); err != nil {
-			log.Error("unable to encode jpeg: %v", err)
+		if !show(elapsed) {
 			return
 		}
+	}
 
-		if images == 0 {
-			first, begin = elapsed, time.Now()
-		}
-		if !send(elapsed) {
-			return
-		}
+	// no update follows start
+	if images == 0 && !canvas.Rect.Empty() {
+		show(0)
 	}
 }
 

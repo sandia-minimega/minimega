@@ -118,8 +118,9 @@ second, without anyone connected to the console:
 [Download this example](vnc/vnc2.mm){ download="vnc2.mm" }
 
 The `stop` command ends the recording at once. The file is then a complete
-gzip stream. When you stop a running recording, or when its VM exits, the file
-ends with an empty update at the stop time.
+gzip stream. When you stop a running or paused recording, or when its VM exits,
+the file ends with an empty update at the stop time, or at the pause time for a
+paused recording.
 
 To limit the size of the file, add `maxsize=<size>` after the file name, in
 bytes or with a K, M, or G suffix:
@@ -148,10 +149,11 @@ vnc pause fb desktop
 vnc continue fb desktop
 ```
 
-The file does not contain the paused time. When you pause a keyboard and mouse
-recording, minimega releases each key that is down in the file, so that a
-playback leaves no key pressed. A framebuffer recording continues with a full
-screen.
+The file does not contain the paused time. When you pause or stop a keyboard
+and mouse recording, minimega releases each key and mouse button that is down
+in the file, so that a playback leaves no key or button pressed. When you
+continue the recording, minimega presses again each key that is still down. A
+framebuffer recording continues with a full screen.
 
 ### Listing and clearing
 
@@ -172,10 +174,11 @@ one of these states:
 |---|---|
 | `PAUSED` | The recording is paused. |
 | `FULL` | The file reached its `maxsize`. |
-| `ENDED` | The VNC connection of a framebuffer recording ended, for example because another client took exclusive access. |
+| `ENDED` | A framebuffer recording ended by itself: its VNC connection ended, for example because another client took exclusive access, or minimega could not read from the server or write the file. |
 
-The file of a `FULL` or `ENDED` recording is complete. Stop the recording to
-remove it from the list.
+The file of a `FULL` or `ENDED` recording is complete, unless a write to it
+failed. `vnc stop` then returns the error. Stop the recording to remove it from
+the list.
 
 ## Playback
 
