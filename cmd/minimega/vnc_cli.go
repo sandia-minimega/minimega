@@ -48,7 +48,8 @@ the same file:
 The file does not contain the paused time. When a kb recording pauses or stops,
 minimega writes release events for the keys and mouse buttons that are down.
 When a kb recording continues, minimega writes a press event for each key that
-is still down.`,
+is still down. When a VNC client disconnects, QEMU releases the keys that are
+down, and minimega writes their release events.`,
 		Patterns: []string{
 			"vnc <record,> <kb,fb> <vm name> <filename> [option]...",
 			"vnc <stop,> <kb,fb> <vm name>",

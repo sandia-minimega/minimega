@@ -82,8 +82,13 @@ type fakeRFBServer struct {
 
 func newFakeRFBServer(t *testing.T) *fakeRFBServer {
 	t.Helper()
+	return listenFakeRFB(t, "tcp", "127.0.0.1:0")
+}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+func listenFakeRFB(t *testing.T, network, address string) *fakeRFBServer {
+	t.Helper()
+
+	ln, err := net.Listen(network, address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -598,6 +603,68 @@ func TestVNCRecordingsStopOnRecoveredVMExit(t *testing.T) {
 
 	if info := ns.Recorder.Info(); len(info) != 0 {
 		t.Fatalf("recordings after the guest exit: %q", info)
+	}
+}
+
+// A client that disconnects with a key down releases the key in the kb
+// recording, as QEMU does. A continue does not press the key again.
+func TestVNCRecordKBDisconnect(t *testing.T) {
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	ns := &Namespace{Name: "test", Recorder: vnc.NewRecorder(), Player: vnc.NewPlayer("")}
+	t.Cleanup(ns.Recorder.Clear)
+
+	vm := testRunningKVM(1, "vm-0", ns.Name)
+	if err := os.MkdirAll(vm.instancePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	listenFakeRFB(t, "unix", vm.path("vnc"))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	addr := ln.Addr().String()
+
+	disconnected := make(chan struct{}, 8)
+	go vnc.Serve(ln, func(c net.Conn) {
+		vm.proxyVNC(ns, addr, c)
+		disconnected <- struct{}{}
+	})
+
+	path := filepath.Join(t.TempDir(), "vm-0.kb")
+	if err := ns.Recorder.RecordKB("vm-0", addr, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := ns.Player.Inject("vm-0", addr, "KeyEvent,true,Shift_L"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the client to disconnect")
+	}
+
+	for _, fn := range []func(string) error{ns.Recorder.PauseKB, ns.Recorder.ContinueKB, ns.Recorder.StopKB} {
+		if err := fn("vm-0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		_, event, _ := strings.Cut(line, ":")
+		got = append(got, event)
+	}
+	if want := []string{"KeyEvent,true,Shift_L", "KeyEvent,false,Shift_L"}; !slices.Equal(got, want) {
+		t.Errorf("kb lines = %q, want %q", got, want)
 	}
 }
 

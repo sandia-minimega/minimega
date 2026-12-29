@@ -83,6 +83,9 @@ minimega records each extended key event as a `KeyEvent` line with its keysym.
 The recording does not keep the scancode. minimega does not record key events
 with keysym 0.
 
+When a VNC client disconnects, QEMU releases every key that is down, and
+minimega records the release of each of these keys.
+
 A click and someone typing `foo` look like this:
 
 ```text

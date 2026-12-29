@@ -114,16 +114,25 @@ func (sr *serverReader) readRect() error {
 	}
 }
 
-// desktopSizeUpdate returns a FramebufferUpdate with one DesktopSize
-// rectangle.
-func desktopSizeUpdate(w, h uint16) []byte {
+// desktopSizeRect returns a DesktopSize rectangle.
+func desktopSizeRect(w, h uint16) []byte {
 	be := binary.BigEndian
 	enc := int32(DesktopSizePseudoEncoding)
 
-	b := []byte{TypeFramebufferUpdate, 0, 0, 1, 0, 0, 0, 0}
+	b := make([]byte, 4, 12)
 	b = be.AppendUint16(b, w)
 	b = be.AppendUint16(b, h)
 	return be.AppendUint32(b, uint32(enc))
+}
+
+// prependRect returns a copy of the FramebufferUpdate msg with rect before its
+// rectangles.
+func prependRect(msg, rect []byte) []byte {
+	be := binary.BigEndian
+
+	b := slices.Concat(msg[:4], rect, msg[4:])
+	be.PutUint16(b[2:], be.Uint16(msg[2:])+1)
+	return b
 }
 
 // read appends n bytes from the stream to buf and returns them.

@@ -633,6 +633,7 @@ func pipeFB(t *testing.T, grace time.Duration) (*Recorder, *fbRecorder, net.Conn
 		recorder:  &recorder{Conn: &Conn{Conn: client, r: bufio.NewReader(client)}, file: file, start: now, last: now},
 		closeConn: sync.OnceValue(client.Close),
 		stopGrace: grace,
+		stopping:  make(chan struct{}),
 		done:      make(chan struct{}),
 		readDone:  make(chan struct{}),
 	}
@@ -645,6 +646,19 @@ func pipeFB(t *testing.T, grace time.Duration) (*Recorder, *fbRecorder, net.Conn
 	})
 
 	return rec, fb, server, path
+}
+
+// waitFBEnd waits until the reader of fb saw the end of the connection. Call
+// ageLast first.
+func waitFBEnd(t *testing.T, fb *fbRecorder) {
+	t.Helper()
+
+	polltest.Until(t, "the reader saw the end of the connection", func() bool {
+		fb.mu.Lock()
+		defer fb.mu.Unlock()
+
+		return time.Since(fb.last) < time.Minute
+	})
 }
 
 // put sends b and a Bell. It returns after the recorder handled b.
@@ -674,12 +688,7 @@ func TestFBRecordStopMarker(t *testing.T) {
 		}},
 		{"VM exit", func(t *testing.T, rec *Recorder, fb *fbRecorder, server net.Conn) {
 			server.Close()
-			polltest.Until(t, "the reader saw the end of the connection", func() bool {
-				fb.mu.Lock()
-				defer fb.mu.Unlock()
-
-				return time.Since(fb.last) < time.Minute
-			})
+			waitFBEnd(t, fb)
 			if err := rec.StopVM("vm"); err != nil {
 				t.Errorf("StopVM: %v", err)
 			}
@@ -742,6 +751,50 @@ func TestFBRecordStopMarker(t *testing.T) {
 				t.Errorf("recorded %d bytes before the marker, want the %d bytes sent", len(got), len(a))
 			}
 		})
+	}
+}
+
+// A VM exit writes the marker also when a record command of another VM waits
+// for a VNC server, and thus holds the lock that StopVM needs, for longer than
+// stopGrace.
+func TestFBRecordStopVMInDial(t *testing.T) {
+	logs := captureLog(t)
+	a := fbUpdate(rawRect(0, 0, 64, 64, 1))
+	rec, fb, server, path := pipeFB(t, fbStopGrace)
+	put(t, server, a)
+
+	// a server that accepts and sends nothing
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	recorded, stopped := make(chan error, 1), make(chan error, 1)
+	go func() { recorded <- rec.RecordFB("vm-2", ln.Addr().String(), path+"2", 0) }()
+	stalled, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stalled.Close() })
+
+	server.Close()
+	go func() { stopped <- rec.StopVM("vm") }()
+	recv(t, fb.readDone, "fb reader end")
+
+	stalled.Close()
+	if err := recv(t, recorded, "RecordFB"); err == nil {
+		t.Error("RecordFB of a server that sends nothing gave no error")
+	}
+	if err := recv(t, stopped, "StopVM"); err != nil {
+		t.Errorf("StopVM: %v", err)
+	}
+
+	if got, want := readFBFile(t, path), append(a, fbUpdate()...); !bytes.Equal(got, want) {
+		t.Errorf("recorded %d bytes, want the %d bytes of the update and the marker", len(got), len(want))
+	}
+	if lines := logs.lines(" ended: "); len(lines) != 0 {
+		t.Errorf("StopVM logged %q", lines)
 	}
 }
 
@@ -1051,14 +1104,16 @@ func checkStatus(t *testing.T, rec *Recorder, want string) {
 }
 
 // An fb recording that pauses in an update keeps the whole update, and it
-// leaves out the updates that start in the pause and the paused time. It keeps
-// a change of the screen size.
+// leaves out the updates that start in the pause and the paused time. The first
+// update after the pause gets the last screen size of the pause.
 func TestFBPause(t *testing.T) {
 	a := fbUpdate(rawRect(0, 0, 16, 16, 1))
 	b := fbUpdate(rawRect(0, 0, 16, 16, 2))
-	size := fbUpdate(rect(0, 0, 8, 8, DesktopSizePseudoEncoding))
+	oldSize := fbUpdate(rect(0, 0, 32, 24, DesktopSizePseudoEncoding))
+	size := rect(0, 0, 8, 8, DesktopSizePseudoEncoding)
 	lost := fbUpdate(rawRect(0, 0, 8, 8, 3))
-	d := fbUpdate(rawRect(0, 0, 8, 8, 4))
+	d := rawRect(0, 0, 8, 8, 4)
+	e := fbUpdate(rawRect(0, 0, 8, 8, 5))
 
 	rec, fb, server, path := pipeFB(t, time.Millisecond)
 	put(t, server, a)
@@ -1073,7 +1128,8 @@ func TestFBPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	put(t, server, b[21:])
-	put(t, server, size)
+	put(t, server, oldSize)
+	put(t, server, fbUpdate(size))
 	put(t, server, lost)
 	checkStatus(t, rec, "PAUSED")
 
@@ -1082,7 +1138,8 @@ func TestFBPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkStatus(t, rec, "")
-	put(t, server, d)
+	put(t, server, fbUpdate(d))
+	put(t, server, e)
 	server.Close()
 	recv(t, fb.readDone, "fb reader end")
 
@@ -1092,10 +1149,13 @@ func TestFBPause(t *testing.T) {
 		got = append(got, c.data...)
 		total += c.offset
 	}
-	if want := bytes.Join([][]byte{a, b, size, d}, nil); !bytes.Equal(got, want) {
-		t.Errorf("recorded %d bytes, want the %d bytes of A, B, the size change, and D", len(got), len(want))
-		for name, u := range map[string][]byte{"A": a, "B": b, "the size change": size, "L": lost, "D": d} {
-			t.Logf("%v is in the file: %v", name, bytes.Contains(got, u))
+	if want := bytes.Join([][]byte{a, b, fbUpdate(size, d), e}, nil); !bytes.Equal(got, want) {
+		t.Errorf("recorded %d bytes, want the %d bytes of A, B, one update with the last size and D, and E", len(got), len(want))
+		for name, u := range map[string][]byte{
+			"A": a, "B": b, "the first size": oldSize[4:], "the last size": size,
+			"the last size as its own update": fbUpdate(size), "L": lost, "D": d, "E": e,
+		} {
+			t.Logf("%v is in the file %d times", name, bytes.Count(got, u))
 		}
 	}
 	if total >= time.Minute {
@@ -1311,6 +1371,16 @@ func TestKBPauseHeldKeys(t *testing.T) {
 			"+Control_L -Control_L +c -c",
 		},
 		{
+			"client disconnects",
+			"+Control_L +Alt_L disconnect pause continue +c -c",
+			"+Control_L +Alt_L -Alt_L -Control_L +c -c",
+		},
+		{
+			"client disconnects in the pause",
+			"+Control_L pause +Alt_L disconnect continue +c -c",
+			"+Control_L -Control_L +c -c",
+		},
+		{
 			"second pause",
 			"+a -a pause continue +b pause",
 			"+a -a +b -b",
@@ -1337,6 +1407,8 @@ func TestKBPauseHeldKeys(t *testing.T) {
 					if err := rec.ContinueKB("vm"); err != nil {
 						t.Fatal(err)
 					}
+				case "disconnect":
+					rec.Disconnect("vm")
 				default:
 					e, err := parseEvent(step)
 					if err != nil {
@@ -1423,6 +1495,20 @@ func TestKBPauseWriteError(t *testing.T) {
 	}
 	if info := rec.Info(); len(info) != 0 {
 		t.Errorf("recordings after StopKB: %q", info)
+	}
+}
+
+// The log has the error of a failed write of the releases after a disconnect.
+func TestKBDisconnectWriteError(t *testing.T) {
+	logs := captureLog(t)
+	rec, path := newTestKBRecorder(t, "vm")
+	rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
+	rec.kb["vm"].file.Close()
+
+	rec.Disconnect("vm")
+
+	if lines := logs.lines("ERROR", "kb recording: write "+path); len(lines) != 1 {
+		t.Errorf("got %d error log lines, want 1: %q", len(lines), lines)
 	}
 }
 
@@ -1689,6 +1775,31 @@ func TestFBRecordEnded(t *testing.T) {
 	stopFB(t, rec, "vm")
 	if info := rec.Info(); len(info) != 0 {
 		t.Errorf("recordings after StopFB: %q", info)
+	}
+}
+
+// When the connection of an fb recording ends, a pause and a continue give an
+// error at once, also while the reader waits for a stop.
+func TestFBPauseEndedConnection(t *testing.T) {
+	a := fbUpdate(rawRect(0, 0, 16, 16, 1))
+	rec, fb, server, path := pipeFB(t, time.Hour)
+	put(t, server, a)
+	ageLast(fb.recorder, time.Hour)
+	server.Close()
+	waitFBEnd(t, fb)
+
+	const want = "fb recording for vm has ended"
+	if err := rec.PauseFB("vm"); err == nil || err.Error() != want {
+		t.Errorf("PauseFB error = %v, want %q", err, want)
+	}
+	if err := rec.ContinueFB("vm"); err == nil || err.Error() != want {
+		t.Errorf("ContinueFB error = %v, want %q", err, want)
+	}
+	checkStatusHour(t, rec)
+
+	stopFB(t, rec, "vm")
+	if got, want := readFBFile(t, path), append(a, fbUpdate()...); !bytes.Equal(got, want) {
+		t.Errorf("recorded %d bytes, want the %d bytes of the update and the marker", len(got), len(want))
 	}
 }
 

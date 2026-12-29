@@ -30,9 +30,9 @@ const (
 	// fbChunkSize is the size of the largest chunk of an fb recording.
 	fbChunkSize = 4096
 
-	// fbStopGrace is the time that the reader waits for Stop after the
-	// connection ends, because the VM exit hook calls Stop a moment after QEMU
-	// closes the connection.
+	// fbStopGrace is the time that the reader waits for a stop after the
+	// connection ends, because the VM exit hook calls StopVM a moment after
+	// QEMU closes the connection.
 	fbStopGrace = 2 * time.Second
 )
 
@@ -54,6 +54,10 @@ type Recorder struct {
 
 	kb map[string]*kbRecorder
 	fb map[string]*fbRecorder
+
+	// fbMu also guards each write to fb, so that expectStop can read fb
+	// without mu. Take it after mu.
+	fbMu sync.Mutex
 }
 
 type recorder struct {
@@ -83,16 +87,19 @@ type fbRecorder struct {
 	maxSize   int64        // file size that ends the recording, or 0
 	closeConn func() error // closes the connection one time
 
+	stopping chan struct{} // closed by expectStop
 	done     chan struct{} // closed by Stop, ends the request loop
 	readDone chan struct{} // closed when the reader goroutine ends
 	readErr  error         // error that the reader gives, valid after readDone
 
 	keyFrame  time.Time // time of the last request for the full screen, guarded by mu
-	resize    []byte    // DesktopSize update that arrived during a pause, used only by read
+	endState  recState  // recFull or recConnEnded when the reader has ended, guarded by mu
+	resize    []byte    // DesktopSize rectangle that arrived during a pause, used only by read
 	stopGrace time.Duration
 
-	stopOnce sync.Once
-	stopErr  error
+	stoppingOnce sync.Once
+	stopOnce     sync.Once
+	stopErr      error
 }
 
 func NewRecorder() *Recorder {
@@ -239,11 +246,15 @@ func (r *Recorder) RecordFB(id, rhost, filename string, maxSize int64) error {
 		recorder:  rc,
 		maxSize:   maxSize,
 		closeConn: sync.OnceValue(rc.Conn.Close),
+		stopping:  make(chan struct{}),
 		done:      make(chan struct{}),
 		readDone:  make(chan struct{}),
 		stopGrace: r.stopGrace,
 	}
+
+	r.fbMu.Lock()
 	r.fb[id] = fb
+	r.fbMu.Unlock()
 
 	go fb.read()
 	go fb.request()
@@ -258,6 +269,18 @@ func (r *Recorder) Route(id string, msg ClientMessage) {
 
 	if r, ok := r.kb[id]; ok {
 		r.Record(msg)
+	}
+}
+
+// Disconnect tells the kb recording of id that a VNC client of the VM
+// disconnected. QEMU then releases each key that is down, also a key that
+// another client pressed.
+func (r *Recorder) Disconnect(id string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if kb, ok := r.kb[id]; ok {
+		kb.disconnect()
 	}
 }
 
@@ -310,7 +333,8 @@ func (r *Recorder) ContinueKB(id string) error {
 }
 
 // PauseFB pauses the fb recording of id. An update whose first byte arrived
-// before the pause still goes into the file.
+// before the pause still goes into the file. It refuses a recording whose
+// connection ended, also before the list shows that.
 func (r *Recorder) PauseFB(id string) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -323,8 +347,8 @@ func (r *Recorder) PauseFB(id string) error {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
 
-	if fb.state != recRunning {
-		return stateError("fb", id, fb.state)
+	if s := fb.userState(); s != recRunning {
+		return stateError("fb", id, s)
 	}
 
 	fb.pause(time.Now())
@@ -345,8 +369,8 @@ func (r *Recorder) ContinueFB(id string) error {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
 
-	if fb.state != recPaused {
-		return stateError("fb", id, fb.state)
+	if s := fb.userState(); s != recPaused {
+		return stateError("fb", id, s)
 	}
 
 	fb.resume(time.Now())
@@ -380,13 +404,34 @@ func (r *Recorder) StopFB(id string) error {
 		return fmt.Errorf("fb recording %v not found", id)
 	}
 
-	delete(r.fb, id)
+	r.removeFB(id)
 	return fb.Stop()
+}
+
+// removeFB removes the fb recording of id from the list. Call it with mu held.
+func (r *Recorder) removeFB(id string) {
+	r.fbMu.Lock()
+	defer r.fbMu.Unlock()
+
+	delete(r.fb, id)
+}
+
+// expectStop tells the reader of the fb recording of id that a stop comes. It
+// does not take mu, which RecordKB and RecordFB hold while they dial.
+func (r *Recorder) expectStop(id string) {
+	r.fbMu.Lock()
+	defer r.fbMu.Unlock()
+
+	if fb, ok := r.fb[id]; ok {
+		fb.expectStop()
+	}
 }
 
 // StopVM stops the kb and fb recordings of id, if there are any. Use it when
 // the VM is killed or flushed.
 func (r *Recorder) StopVM(id string) error {
+	r.expectStop(id)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -400,7 +445,7 @@ func (r *Recorder) StopVM(id string) error {
 
 	if fb, ok := r.fb[id]; ok {
 		log.Debug("stopping fb recording for %v", id)
-		delete(r.fb, id)
+		r.removeFB(id)
 		errs = append(errs, fb.Stop())
 	}
 
@@ -422,7 +467,7 @@ func (r *Recorder) Clear() {
 
 	for k, fb := range r.fb {
 		log.Debug("stopping fb recording for %v", k)
-		delete(r.fb, k)
+		r.removeFB(k)
 		if err := fb.Stop(); err != nil {
 			log.Error("%v", err)
 		}
@@ -535,6 +580,24 @@ func (kb *kbRecorder) track(e *KeyEvent) {
 	}
 }
 
+// disconnect writes a release of each key that is down, the newest press
+// first, and forgets these keys. A paused recording only forgets them.
+func (kb *kbRecorder) disconnect() {
+	kb.mu.Lock()
+	defer kb.mu.Unlock()
+
+	keys := kb.heldKeys()
+	clear(kb.down)
+	if kb.state != recRunning {
+		return
+	}
+
+	slices.Reverse(keys)
+	if err := kb.writeKeys(time.Now(), 0, keys); err != nil {
+		log.Error("kb recording: %v", err)
+	}
+}
+
 // heldKeys returns the keys that are down, the oldest press first. Call it
 // with mu held.
 func (kb *kbRecorder) heldKeys() []uint32 {
@@ -576,6 +639,7 @@ func (kb *kbRecorder) writeKeys(now time.Time, downFlag uint8, keys []uint32) er
 // calls and from the writes to the file.
 func (fb *fbRecorder) Stop() error {
 	fb.stopOnce.Do(func() {
+		fb.expectStop()
 		close(fb.done)
 
 		var errs []error
@@ -588,6 +652,22 @@ func (fb *fbRecorder) Stop() error {
 	})
 
 	return fb.stopErr
+}
+
+// expectStop makes the reader treat the end of the connection as a stop.
+func (fb *fbRecorder) expectStop() {
+	fb.stoppingOnce.Do(func() { close(fb.stopping) })
+}
+
+// userState returns the state for a pause or a continue. It is the end state
+// as soon as the reader has ended, and the list shows that state only when the
+// file is closed. Call it with mu held.
+func (fb *fbRecorder) userState() recState {
+	if fb.endState != recRunning {
+		return fb.endState
+	}
+
+	return fb.state
 }
 
 // countWriter counts the bytes that it writes to w.
@@ -637,12 +717,13 @@ func (fb *fbRecorder) read() {
 		endTime = fb.pausedAt
 	}
 	rest += fb.mark(endTime)
+	fb.endState = state
 	fb.mu.Unlock()
 
 	marker := state != recFull && werr == nil && (paused || fb.waitStop())
 
 	select {
-	case <-fb.done:
+	case <-fb.stopping:
 		log.Debug("fb recording %v stopped: %v", fb.file.Name(), end)
 	default:
 		log.Info("fb recording %v ended: %v", fb.file.Name(), end)
@@ -678,14 +759,15 @@ func (fb *fbRecorder) read() {
 	fb.mu.Unlock()
 }
 
-// waitStop reports whether Stop ends the recording. It waits for Stop for
-// stopGrace, because the VM exit hook calls Stop after the connection ends.
+// waitStop reports whether a stop ends the recording. It waits for expectStop
+// for stopGrace, because the VM exit hook calls StopVM after the connection
+// ends.
 func (fb *fbRecorder) waitStop() bool {
 	timer := time.NewTimer(fb.stopGrace)
 	defer timer.Stop()
 
 	select {
-	case <-fb.done:
+	case <-fb.stopping:
 		return true
 	case <-timer.C:
 		return false
@@ -727,14 +809,15 @@ func (fb *fbRecorder) next(sr *serverReader) (time.Duration, []byte, error) {
 
 	if !keep {
 		if sr.resized {
-			fb.resize = desktopSizeUpdate(sr.width, sr.height)
+			fb.resize = desktopSizeRect(sr.width, sr.height)
 		}
 		return 0, nil, nil
 	}
 
 	if fb.resize != nil {
-		// the file needs the size change that the pause dropped
-		msg, fb.resize = append(fb.resize, msg...), nil
+		// the file needs the size change that the pause dropped, in the same
+		// update, so that a player does not show the old screen at the new size
+		msg, fb.resize = prependRect(msg, fb.resize), nil
 	}
 
 	return offset, msg, nil

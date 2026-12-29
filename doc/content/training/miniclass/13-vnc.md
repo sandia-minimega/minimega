@@ -66,6 +66,7 @@ minimega[sandwich]$ shell cat /tmp/minimega/files/session.kb
 1054:KeyEvent,true,i
 ...
 1077231944:KeyEvent,true,Return
+8412:KeyEvent,false,Return
 19827:KeyEvent,false,Return
 ```
 
@@ -75,6 +76,9 @@ and `space`, `minus`, `period`, and `Return` appear by name. A capital letter
 or a shifted symbol has `Shift_L` press and release events around it. Pointer
 events look like `PointerEvent,<buttons>,<x>,<y>`. The file is plain text, so
 you can edit it.
+
+Return has two releases because each `vnc inject` is a VNC client of its own,
+and QEMU releases every key that is down when a client disconnects.
 
 ## Record the screen and play the session back
 
