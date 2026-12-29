@@ -58,7 +58,7 @@ override:
   - path: ^internal/vmconfig$
     threshold: 72
   - path: ^internal/vnc$
-    threshold: 86
+    threshold: 88
   - path: ^pkg/minicli$
     threshold: 46
   - path: ^pkg/miniclient$
@@ -83,7 +83,7 @@ override:
   - path: ^cmd/pyapigen$
     threshold: 0
   - path: ^cmd/rfbplay$
-    threshold: 51
+    threshold: 53
   - path: ^cmd/vmbetter$
     threshold: 1
   - path: ^cmd/vmconfiger$
