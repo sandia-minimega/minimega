@@ -37,10 +37,21 @@ An fb recording takes an option after the file name:
 A full recording has a complete file. It stays in the "vnc" list, with FULL as
 its time, until you stop it. For example, to record at most 1 GiB:
 
-	vnc record fb vm-0 foo.fb maxsize=1G`,
+	vnc record fb vm-0 foo.fb maxsize=1G
+
+The pause command pauses a recording, and the continue command continues it in
+the same file:
+
+	vnc pause fb vm-0
+	vnc continue fb vm-0
+
+The file does not contain the paused time. When a kb recording pauses, minimega
+writes a release event for each key that is down.`,
 		Patterns: []string{
 			"vnc <record,> <kb,fb> <vm name> <filename> [option]...",
 			"vnc <stop,> <kb,fb> <vm name>",
+			"vnc <pause,> <kb,fb> <vm name>",
+			"vnc <continue,> <kb,fb> <vm name>",
 		},
 		Call:    wrapVMTargetCLI(cliVNCRecord),
 		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
@@ -113,7 +124,16 @@ Resets the state for VNC recordings. See "help vnc" for more information.`,
 	{
 		HelpShort: "list all running vnc playback/recording instances",
 		HelpLong: `
-List all running vnc playback/recording instances. See "help vnc" for more information.`,
+List all running vnc playback/recording instances. See "help vnc" for more information.
+
+The time of a recording is its recorded time, without pauses, or one of these:
+
+	PAUSED  the recording is paused
+	FULL    the file reached its maxsize
+	ENDED   the VNC connection of an fb recording ended
+
+The file of a FULL or ENDED recording is complete. The recording stays in the
+list until you stop it.`,
 		Patterns: []string{
 			"vnc",
 		},
@@ -251,6 +271,20 @@ func cliVNCRecord(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 			return ns.RecordKB(id, rhost, fname)
 		}
 		return ns.RecordFB(id, rhost, fname, maxSize)
+	}
+
+	if c.BoolArgs["pause"] {
+		if c.BoolArgs["kb"] {
+			return ns.Recorder.PauseKB(id)
+		}
+		return ns.Recorder.PauseFB(id)
+	}
+
+	if c.BoolArgs["continue"] {
+		if c.BoolArgs["kb"] {
+			return ns.Recorder.ContinueKB(id)
+		}
+		return ns.Recorder.ContinueFB(id)
 	}
 
 	if c.BoolArgs["kb"] {

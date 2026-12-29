@@ -869,3 +869,517 @@ func TestFBNextRequest(t *testing.T) {
 		}
 	}
 }
+
+// agePause makes the current pause of r longer by d.
+func agePause(r *recorder, d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.start, r.last, r.pausedAt = r.start.Add(-d), r.last.Add(-d), r.pausedAt.Add(-d)
+}
+
+// checkStatus checks the time of the only recording in the list. An empty want
+// means a duration of less than one minute.
+func checkStatus(t *testing.T, rec *Recorder, want string) {
+	t.Helper()
+
+	info := rec.Info()
+	if len(info) != 1 {
+		t.Fatalf("recordings = %q, want 1", info)
+	}
+
+	got := info[0][2]
+	if want != "" {
+		if got != want {
+			t.Errorf("time = %q, want %q", got, want)
+		}
+		return
+	}
+	if d, err := time.ParseDuration(got); err != nil || d < 0 || d >= time.Minute {
+		t.Errorf("time = %q, want a duration of less than one minute", got)
+	}
+}
+
+// An fb recording that pauses in an update keeps the whole update, and it
+// leaves out the updates that start in the pause and the paused time. It keeps
+// a change of the screen size.
+func TestFBPause(t *testing.T) {
+	a := fbUpdate(rawRect(0, 0, 16, 16, 1))
+	b := fbUpdate(rawRect(0, 0, 16, 16, 2))
+	size := fbUpdate(rect(0, 0, 8, 8, DesktopSizePseudoEncoding))
+	lost := fbUpdate(rawRect(0, 0, 8, 8, 3))
+	d := fbUpdate(rawRect(0, 0, 8, 8, 4))
+
+	rec, fb, server, path := pipeFB(t, time.Millisecond)
+	put(t, server, a)
+
+	// the second write returns after the recorder saw the first
+	for _, part := range [][]byte{b[:20], b[20:21]} {
+		if _, err := server.Write(part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rec.PauseFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	put(t, server, b[21:])
+	put(t, server, size)
+	put(t, server, lost)
+	checkStatus(t, rec, "PAUSED")
+
+	agePause(fb.recorder, time.Hour)
+	if err := rec.ContinueFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(t, rec, "")
+	put(t, server, d)
+	server.Close()
+	recv(t, fb.readDone, "fb reader end")
+
+	var got []byte
+	var total time.Duration
+	for _, c := range readFBChunks(t, path) {
+		got = append(got, c.data...)
+		total += c.offset
+	}
+	if want := bytes.Join([][]byte{a, b, size, d}, nil); !bytes.Equal(got, want) {
+		t.Errorf("recorded %d bytes, want the %d bytes of A, B, the size change, and D", len(got), len(want))
+		for name, u := range map[string][]byte{"A": a, "B": b, "the size change": size, "L": lost, "D": d} {
+			t.Logf("%v is in the file: %v", name, bytes.Contains(got, u))
+		}
+	}
+	if total >= time.Minute {
+		t.Errorf("the offsets give %v, want less than one minute", total)
+	}
+}
+
+// A paused fb recording sends no request, and the first request after the
+// pause asks for the full screen.
+func TestFBPauseRequests(t *testing.T) {
+	fb := &fbRecorder{recorder: &recorder{}}
+	rec := NewRecorder()
+	rec.fb["vm"] = fb
+
+	now := time.Now()
+	check := func(what string, want uint8) {
+		t.Helper()
+
+		now = now.Add(fbRequestInterval)
+		if req := fb.nextRequest(now); req == nil {
+			t.Errorf("%v: no request", what)
+		} else if req.Incremental != want {
+			t.Errorf("%v has Incremental %d, want %d", what, req.Incremental, want)
+		}
+	}
+
+	check("request 1", 0)
+	check("request 2", 1)
+
+	if err := rec.PauseFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	if req := fb.nextRequest(now.Add(fbKeyFrameInterval)); req != nil {
+		t.Errorf("request in the pause: %+v, want none", req)
+	}
+
+	if err := rec.ContinueFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	check("request 1 after the pause", 0)
+	check("request 2 after the pause", 1)
+}
+
+// The server gets no request while the recording is paused, and then a request
+// for the full screen.
+func TestFBPauseServer(t *testing.T) {
+	s, addr := newFBServer(t, 0)
+	path := filepath.Join(t.TempDir(), "fb")
+
+	rec := NewRecorder()
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rec.Clear)
+
+	requests := func() []FramebufferUpdateRequest {
+		_, reqs := s.state()
+		return reqs
+	}
+	polltest.Until(t, "2 requests", func() bool { return len(requests()) >= 2 })
+
+	if err := rec.PauseFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	before := len(requests())
+	time.Sleep(3*fbRequestInterval + fbRequestInterval/2)
+	paused := len(requests())
+	if paused > before+1 {
+		t.Errorf("server got %d requests in the pause, want at most the one in flight", paused-before)
+	}
+
+	if err := rec.ContinueFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, "2 requests after the pause", func() bool { return len(requests()) >= paused+2 })
+	for i, want := range []uint8{0, 1} {
+		if got := requests()[paused+i].Incremental; got != want {
+			t.Errorf("request %d after the pause has Incremental %d, want %d", i+1, got, want)
+		}
+	}
+
+	stopFB(t, rec, "vm")
+	if got := readFBFile(t, path); !bytes.HasSuffix(got, fbUpdate()) {
+		t.Error("the file does not end with the stop marker")
+	}
+}
+
+// A pause writes a release for each key that is down in the file, the newest
+// press first. The events in the pause do not go into the file.
+func TestKBPauseReleasesKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		keys []ClientMessage
+		want []string
+	}{
+		{
+			"Control_L and Alt_L",
+			[]ClientMessage{
+				&KeyEvent{DownFlag: 1, Key: 0xffe3},
+				&QEMUExtendedKeyEvent{DownFlag: 1, Keysym: 0xffe9, Keycode: 0x38},
+			},
+			[]string{
+				"KeyEvent,true,Control_L", "KeyEvent,true,Alt_L",
+				"KeyEvent,false,Alt_L", "KeyEvent,false,Control_L",
+			},
+		},
+		{
+			"Super_L extended",
+			[]ClientMessage{&QEMUExtendedKeyEvent{DownFlag: 1, Keysym: 0xffeb, Keycode: 0xdb}},
+			[]string{"KeyEvent,true,Super_L", "KeyEvent,false,Super_L"},
+		},
+		{
+			"Super_L",
+			[]ClientMessage{&KeyEvent{DownFlag: 1, Key: 0xffeb}},
+			[]string{"KeyEvent,true,Super_L", "KeyEvent,false,Super_L"},
+		},
+		{
+			"Shift_L with a repeated key",
+			[]ClientMessage{
+				&KeyEvent{DownFlag: 1, Key: 0xffe1},
+				&KeyEvent{DownFlag: 1, Key: 'a'},
+				&KeyEvent{DownFlag: 1, Key: 'a'},
+				&KeyEvent{DownFlag: 0, Key: 'a'},
+			},
+			[]string{
+				"KeyEvent,true,Shift_L", "KeyEvent,true,a", "KeyEvent,true,a", "KeyEvent,false,a",
+				"KeyEvent,false,Shift_L",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec, path := newTestKBRecorder(t, "vm")
+			for _, m := range tt.keys {
+				rec.Route("vm", m)
+			}
+
+			if err := rec.PauseKB("vm"); err != nil {
+				t.Fatal(err)
+			}
+			rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'c'})
+			if err := rec.ContinueKB("vm"); err != nil {
+				t.Fatal(err)
+			}
+			rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'd'})
+			rec.Route("vm", &KeyEvent{DownFlag: 0, Key: 'd'})
+			if err := rec.StopKB("vm"); err != nil {
+				t.Fatal(err)
+			}
+
+			want := append(tt.want, "KeyEvent,true,d", "KeyEvent,false,d")
+			if got := kbLines(t, path); !reflect.DeepEqual(got, want) {
+				t.Errorf("kb lines = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// The delay of the first event after a pause and the time in the list leave
+// the paused time out.
+func TestKBPauseCutsTime(t *testing.T) {
+	rec, path := newTestKBRecorder(t, "vm")
+
+	rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
+	if err := rec.PauseKB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(t, rec, "PAUSED")
+	agePause(rec.kb["vm"].recorder, time.Hour)
+	if err := rec.ContinueKB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'b'})
+	checkStatus(t, rec, "")
+	if err := rec.StopKB("vm"); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	last := lines[len(lines)-1]
+	delay, ok := strings.CutSuffix(last, ":KeyEvent,true,b")
+	if !ok {
+		t.Fatalf("last line = %q, want the press of b", last)
+	}
+	if ns, err := strconv.ParseInt(delay, 10, 64); err != nil || time.Duration(ns) >= time.Minute {
+		t.Errorf("the press of b has delay %v (%v), want less than one minute", time.Duration(ns), err)
+	}
+}
+
+// The key sequences that Windows uses replay as they were typed. A recording
+// that stops in a pause leaves no key down.
+func TestKBReplayWindowsKeys(t *testing.T) {
+	const down, up = 1, 0
+	key := func(downFlag uint16, keysym, keycode uint32) ClientMessage {
+		return &QEMUExtendedKeyEvent{DownFlag: downFlag, Keysym: keysym, Keycode: keycode}
+	}
+
+	for _, tt := range []struct {
+		name  string
+		keys  []ClientMessage
+		pause bool
+		want  []string
+	}{
+		{
+			name: "login and Run",
+			keys: []ClientMessage{
+				key(down, 0xffe3, 0x1d), key(down, 0xffe9, 0x38), key(down, 0xffff, 0xd3),
+				key(up, 0xffff, 0xd3), key(up, 0xffe9, 0x38), key(up, 0xffe3, 0x1d),
+				key(down, 0xffeb, 0xdb), key(down, 'r', 0x13), key(up, 'r', 0x13), key(up, 0xffeb, 0xdb),
+			},
+			want: []string{
+				"+Control_L", "+Alt_L", "+Delete", "-Delete", "-Alt_L", "-Control_L",
+				"+Super_L", "+r", "-r", "-Super_L",
+			},
+		},
+		{
+			name:  "pause with keys down",
+			keys:  []ClientMessage{key(down, 0xffe3, 0x1d), key(down, 0xffe9, 0x38)},
+			pause: true,
+			want:  []string{"+Control_L", "+Alt_L", "-Alt_L", "-Control_L"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec, path := newTestKBRecorder(t, "vm")
+			for _, m := range tt.keys {
+				rec.Route("vm", m)
+			}
+			if tt.pause {
+				if err := rec.PauseKB("vm"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rec.StopKB("vm"); err != nil {
+				t.Fatal(err)
+			}
+
+			var lines []string
+			for _, k := range tt.want {
+				lines = append(lines, fmt.Sprintf(keyEventFmt, k[0] == '+', k[1:]))
+			}
+			if got := kbLines(t, path); !reflect.DeepEqual(got, lines) {
+				t.Errorf("kb lines = %q, want %q", got, lines)
+			}
+
+			f := &fakeRFB{width: 640, height: 480, pf: clientFormat}
+			addr := f.listen(t)
+			if err := newTestPlayer(t, "").Playback("vm", addr, path); err != nil {
+				t.Fatal(err)
+			}
+			for i, want := range tt.want {
+				if got := keyName(nextKey(t, f)); got != want {
+					t.Errorf("key event %d = %v, want %v", i+1, got, want)
+				}
+			}
+		})
+	}
+}
+
+// A pause and a continue that the state of the recording does not allow give
+// an error.
+func TestRecorderPauseErrors(t *testing.T) {
+	check := func(t *testing.T, what string, err error, want string) {
+		t.Helper()
+
+		if err == nil || err.Error() != want {
+			t.Errorf("%v error = %v, want %q", what, err, want)
+		}
+	}
+
+	rec, _ := newTestKBRecorder(t, "vm")
+	check(t, "ContinueKB of a running recording", rec.ContinueKB("vm"), "kb recording for vm is not paused")
+	if err := rec.PauseKB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	check(t, "PauseKB of a paused recording", rec.PauseKB("vm"), "kb recording for vm already paused")
+	if err := rec.StopKB("vm"); err != nil {
+		t.Fatal(err)
+	}
+
+	fb := &fbRecorder{recorder: &recorder{}}
+	rec.fb["vm"] = fb
+	check(t, "ContinueFB of a running recording", rec.ContinueFB("vm"), "fb recording for vm is not paused")
+	if err := rec.PauseFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	check(t, "PauseFB of a paused recording", rec.PauseFB("vm"), "fb recording for vm already paused")
+	for state, want := range map[recState]string{
+		recFull:      "fb recording for vm is full",
+		recConnEnded: "fb recording for vm has ended",
+	} {
+		fb.state = state
+		check(t, "PauseFB", rec.PauseFB("vm"), want)
+		check(t, "ContinueFB", rec.ContinueFB("vm"), want)
+	}
+
+	rec = NewRecorder()
+	check(t, "PauseKB", rec.PauseKB("vm"), "kb recording vm not found")
+	check(t, "ContinueKB", rec.ContinueKB("vm"), "kb recording vm not found")
+	check(t, "PauseFB", rec.PauseFB("vm"), "fb recording vm not found")
+	check(t, "ContinueFB", rec.ContinueFB("vm"), "fb recording vm not found")
+}
+
+// A VM exit (StopVM) and clear vnc (Clear) end a paused recording at the
+// pause: its file is complete and has no stop marker.
+func TestRecorderStopPaused(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		stop func(rec *Recorder) error
+	}{
+		{"StopVM", func(rec *Recorder) error { return rec.StopVM("vm") }},
+		{"Clear", func(rec *Recorder) error { rec.Clear(); return nil }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			s, addr := newFBServer(t, 0)
+			dir := t.TempDir()
+			kbPath, fbPath := filepath.Join(dir, "kb"), filepath.Join(dir, "fb")
+
+			rec := NewRecorder()
+			t.Cleanup(rec.Clear)
+			if err := rec.RecordKB("vm", addr, kbPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.RecordFB("vm", addr, fbPath, 0); err != nil {
+				t.Fatal(err)
+			}
+			rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
+			polltest.Until(t, "the fb file has an update", func() bool {
+				fi, err := os.Stat(fbPath)
+				return err == nil && fi.Size() > 0
+			})
+			if err := rec.PauseKB("vm"); err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.PauseFB("vm"); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := within(t, tt.name, func() error { return tt.stop(rec) }); err != nil {
+				t.Errorf("%v: %v", tt.name, err)
+			}
+			if info := rec.Info(); len(info) != 0 {
+				t.Errorf("recordings after %v: %q", tt.name, info)
+			}
+			if lines := logs.lines("ERROR"); len(lines) != 0 {
+				t.Errorf("%v logged %q", tt.name, lines)
+			}
+			polltest.Until(t, "no open connection", func() bool { return s.active.Load() == 0 })
+
+			if got, want := kbLines(t, kbPath), []string{"KeyEvent,true,a", "KeyEvent,false,a"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("kb lines = %q, want %q", got, want)
+			}
+			if got := readFBFile(t, fbPath); len(got) == 0 || bytes.HasSuffix(got, fbUpdate()) {
+				t.Errorf("the fb file has %d bytes, want updates with no stop marker", len(got))
+			}
+		})
+
+		t.Run(tt.name+" after an update", func(t *testing.T) {
+			a := fbUpdate(rawRect(0, 0, 16, 16, 1))
+			rec, _, server, path := pipeFB(t, fbStopGrace)
+			put(t, server, a)
+			if err := rec.PauseFB("vm"); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := within(t, tt.name, func() error { return tt.stop(rec) }); err != nil {
+				t.Errorf("%v: %v", tt.name, err)
+			}
+			if info := rec.Info(); len(info) != 0 {
+				t.Errorf("recordings after %v: %q", tt.name, info)
+			}
+			if got := readFBFile(t, path); !bytes.Equal(got, a) {
+				t.Errorf("recorded %d bytes, want the %d bytes of the update", len(got), len(a))
+			}
+		})
+	}
+}
+
+// waitEnded waits until the list shows the fb recording of "vm" as ended.
+func waitEnded(t *testing.T, rec *Recorder) {
+	t.Helper()
+
+	polltest.Until(t, "the fb recording is ENDED", func() bool {
+		info := rec.Info()
+		return len(info) == 1 && info[0][0] == "vm" && info[0][1] == "record fb" && info[0][2] == "ENDED"
+	})
+}
+
+// An fb recording whose connection ends with no Stop has a complete file, and
+// it stays in the list as ENDED until StopFB.
+func TestFBRecordEnded(t *testing.T) {
+	s, addr := newFBServer(t, 2)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fb")
+
+	rec := NewRecorder()
+	rec.stopGrace = time.Millisecond
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rec.Clear)
+
+	waitEnded(t, rec)
+	if sent, _ := s.state(); !bytes.Equal(readFBFile(t, path), sent) {
+		t.Errorf("the file does not hold the %d bytes sent, with no stop marker", len(sent))
+	}
+
+	err := rec.RecordFB("vm", addr, filepath.Join(dir, "new.fb"), 0)
+	if err == nil || err.Error() != "fb recording for vm already running" {
+		t.Errorf("record while the entry is ENDED: %v, want an already running error", err)
+	}
+
+	stopFB(t, rec, "vm")
+	if info := rec.Info(); len(info) != 0 {
+		t.Errorf("recordings after StopFB: %q", info)
+	}
+}
+
+// A paused fb recording whose connection ends does not wait for Stop.
+func TestFBRecordEndedPaused(t *testing.T) {
+	a := fbUpdate(rawRect(0, 0, 16, 16, 1))
+	rec, _, server, path := pipeFB(t, time.Hour)
+	put(t, server, a)
+	if err := rec.PauseFB("vm"); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+
+	waitEnded(t, rec)
+	if got := readFBFile(t, path); !bytes.Equal(got, a) {
+		t.Errorf("recorded %d bytes, want the %d bytes of the update", len(got), len(a))
+	}
+	stopFB(t, rec, "vm")
+}

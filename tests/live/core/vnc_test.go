@@ -233,6 +233,29 @@ func testVNCRecordFB(t *testing.T) {
 		}
 		return nil
 	})
+
+	harness.MustRun(t, "vnc pause fb host-a1")
+	if rows := vncRows(t, "host-a1"); len(rows) != 1 || rows[0]["time"] != "PAUSED" {
+		t.Errorf("vnc does not list the recording as PAUSED: %v", rows)
+	}
+	paused, err := harness.ReadFBRecording(host)
+	if err != nil {
+		t.Fatalf("decode %v in the pause: %v", host, err)
+	}
+
+	// the full screen after the pause and the one ten seconds later give two
+	// updates on any guest
+	harness.MustRun(t, "vnc continue fb host-a1")
+	harness.Eventually(t, time.Minute, time.Second, func() error {
+		rec, err := harness.ReadFBRecording(host)
+		if err != nil {
+			return err
+		}
+		if rec.Updates < paused.Updates+2 {
+			return fmt.Errorf("recording has %d complete updates so far, and it had %d in the pause", rec.Updates, paused.Updates)
+		}
+		return nil
+	})
 	harness.MustRun(t, "vnc stop fb host-a1")
 
 	rec, err := harness.ReadFBRecording(host)

@@ -635,30 +635,48 @@ func TestVNCRecordOptions(t *testing.T) {
 	}
 }
 
-// vnc record fb with maxsize lists the recording as FULL when the file reaches
-// the size, until vnc stop fb.
-func TestVNCRecordMaxSizeCLI(t *testing.T) {
+// newVNCNamespace registers a namespace with a KVM VM for each name. The VMs
+// share one fake VNC server.
+func newVNCNamespace(t *testing.T, name string, vms ...string) *Namespace {
+	t.Helper()
+
 	host, port := splitAddr(t, newFakeRFBServer(t).addr)
-	kvm := &KvmVM{BaseVM: &BaseVM{ID: 1, Name: "vm-0", Type: KVM, Host: host}, VNCPort: port}
+	m := map[int]VM{}
+	for i, vm := range vms {
+		m[i+1] = &KvmVM{BaseVM: &BaseVM{ID: i + 1, Name: vm, Type: KVM, Host: host}, VNCPort: port}
+	}
 	ns := &Namespace{
-		Name:     "vnc-record-maxsize",
+		Name:     name,
 		Hosts:    map[string]bool{hostname: true},
 		Recorder: vnc.NewRecorder(),
 		Player:   vnc.NewPlayer(""),
-		VMs:      VMs{m: map[int]VM{1: kvm}},
+		VMs:      VMs{m: m},
 	}
 	addTestNamespace(t, ns)
 	t.Cleanup(ns.Recorder.Clear)
+
+	return ns
+}
+
+// vncRows returns the rows of the vnc command.
+func vncRows(t *testing.T, ns *Namespace) [][]string {
+	t.Helper()
+
+	var res [][]string
+	for _, r := range runCmdOK(t, ns, "vnc") {
+		res = append(res, r.Tabular...)
+	}
+	return res
+}
+
+// vnc record fb with maxsize lists the recording as FULL when the file reaches
+// the size, until vnc stop fb.
+func TestVNCRecordMaxSizeCLI(t *testing.T) {
+	ns := newVNCNamespace(t, "vnc-record-maxsize", "vm-0")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vm-0.fb")
 
-	rows := func() [][]string {
-		var res [][]string
-		for _, r := range runCmdOK(t, ns, "vnc") {
-			res = append(res, r.Tabular...)
-		}
-		return res
-	}
+	rows := func() [][]string { return vncRows(t, ns) }
 
 	runCmdOK(t, ns, "vnc record fb vm-0 "+path+" maxsize=1")
 	want := [][]string{{"vm-0", "record fb", "FULL", path}}
@@ -680,4 +698,54 @@ func TestVNCRecordMaxSizeCLI(t *testing.T) {
 	if got := rows(); len(got) != 0 {
 		t.Errorf("vnc after the refused commands = %q, want no row", got)
 	}
+}
+
+// vnc pause and vnc continue with kb or fb act on the recording. With only a
+// VM, they act on its playback, also for a VM with the name kb.
+func TestVNCRecordPauseCLI(t *testing.T) {
+	ns := newVNCNamespace(t, "vnc-record-pause", "vm-0", "kb")
+	dir := t.TempDir()
+
+	for _, kind := range []string{"kb", "fb"} {
+		path := filepath.Join(dir, "vm-0."+kind)
+		row := func(when string) []string {
+			t.Helper()
+
+			rows := vncRows(t, ns)
+			if len(rows) != 1 || len(rows[0]) != 4 || rows[0][0] != "vm-0" || rows[0][1] != "record "+kind || rows[0][3] != path {
+				t.Fatalf("vnc %v = %q, want the %v recording", when, rows, kind)
+			}
+			return rows[0]
+		}
+
+		runCmdOK(t, ns, "vnc record "+kind+" vm-0 "+path)
+		runCmdOK(t, ns, "vnc pause "+kind+" vm-0")
+		if got := row("in the pause")[2]; got != "PAUSED" {
+			t.Errorf("%v time in the pause = %q, want PAUSED", kind, got)
+		}
+		if got, want := runCmdErr(t, ns, "vnc pause "+kind+" vm-0"), kind+" recording for vm-0 already paused"; got != want {
+			t.Errorf("second vnc pause %v error = %q, want %q", kind, got, want)
+		}
+
+		runCmdOK(t, ns, "vnc continue "+kind+" vm-0")
+		if got := row("after the pause")[2]; !isDuration(got) {
+			t.Errorf("%v time after the pause = %q, want a duration", kind, got)
+		}
+
+		runCmdOK(t, ns, "vnc stop "+kind+" vm-0")
+		if rows := vncRows(t, ns); len(rows) != 0 {
+			t.Errorf("vnc after vnc stop %v = %q, want no row", kind, rows)
+		}
+	}
+
+	for _, cmd := range []string{"vnc pause vm-0", "vnc continue vm-0", "vnc pause kb"} {
+		if got, want := runCmdErr(t, ns, cmd), "kb playback not found"; !strings.Contains(got, want) {
+			t.Errorf("%q error = %q, want %q", cmd, got, want)
+		}
+	}
+}
+
+func isDuration(s string) bool {
+	_, err := time.ParseDuration(s)
+	return err == nil
 }

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,7 +41,9 @@ type recState int
 
 const (
 	recRunning recState = iota
-	recFull             // the file reached its size limit and is closed
+	recPaused
+	recFull      // the file reached its size limit and is closed
+	recConnEnded // the connection ended and the file is closed
 )
 
 // Recorder keeps track of active recordings.
@@ -55,16 +59,21 @@ type Recorder struct {
 type recorder struct {
 	*Conn // embed
 
-	file  *os.File
-	start time.Time
+	file *os.File
 
-	mu    sync.Mutex // guards below, and the writes to file of a kbRecorder
-	state recState
-	last  time.Time // time of the last event or update in file
+	mu       sync.Mutex // guards below, and the writes to file of a kbRecorder
+	state    recState
+	start    time.Time
+	last     time.Time // time of the last event or update in file
+	pausedAt time.Time // time of the last pause
 }
 
 type kbRecorder struct {
 	*recorder // embed
+
+	// guarded by mu
+	down    map[uint32]int // keysym of each key that is down, with the number of its press
+	presses int
 }
 
 type fbRecorder struct {
@@ -78,6 +87,7 @@ type fbRecorder struct {
 	readErr  error         // error that the reader gives, valid after readDone
 
 	keyFrame  time.Time // time of the last request for the full screen, guarded by mu
+	resize    []byte    // DesktopSize update that arrived during a pause, used only by read
 	stopGrace time.Duration
 
 	stopOnce sync.Once
@@ -122,14 +132,47 @@ func (r *recorder) mark(now time.Time) time.Duration {
 	return d
 }
 
-// status returns the time column of the recording in the vnc list.
+// pause pauses a running recording. Call it with mu held.
+func (r *recorder) pause(now time.Time) {
+	r.state, r.pausedAt = recPaused, now
+}
+
+// resume continues a paused recording. It moves start and last forward, so
+// that the file and the list leave the paused time out. Call it with mu held.
+func (r *recorder) resume(now time.Time) {
+	d := now.Sub(r.pausedAt)
+	r.start, r.last = r.start.Add(d), r.last.Add(d)
+	r.state = recRunning
+}
+
+// stateError returns the error for a pause or a continue that the recording
+// refuses in state s.
+func stateError(kind, id string, s recState) error {
+	switch s {
+	case recPaused:
+		return fmt.Errorf("%v recording for %v already paused", kind, id)
+	case recFull:
+		return fmt.Errorf("%v recording for %v is full", kind, id)
+	case recConnEnded:
+		return fmt.Errorf("%v recording for %v has ended", kind, id)
+	}
+
+	return fmt.Errorf("%v recording for %v is not paused", kind, id)
+}
+
+// status returns the time column of the recording in the vnc list. The
+// duration leaves the pauses out.
 func (r *recorder) status() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	switch r.state {
+	case recPaused:
+		return "PAUSED"
 	case recFull:
 		return "FULL"
+	case recConnEnded:
+		return "ENDED"
 	}
 
 	return time.Since(r.start).String()
@@ -169,7 +212,7 @@ func (r *Recorder) RecordKB(id, rhost, filename string) error {
 		return err
 	}
 
-	r.kb[id] = &kbRecorder{recorder: rc}
+	r.kb[id] = &kbRecorder{recorder: rc, down: make(map[uint32]int)}
 
 	return nil
 }
@@ -215,6 +258,95 @@ func (r *Recorder) Route(id string, msg ClientMessage) {
 	if r, ok := r.kb[id]; ok {
 		r.Record(msg)
 	}
+}
+
+// PauseKB pauses the kb recording of id. It writes a release of each key that
+// is down in the file. The recording is paused also when that write fails.
+func (r *Recorder) PauseKB(id string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	kb, ok := r.kb[id]
+	if !ok {
+		return fmt.Errorf("kb recording %v not found", id)
+	}
+
+	kb.mu.Lock()
+	defer kb.mu.Unlock()
+
+	if kb.state != recRunning {
+		return stateError("kb", id, kb.state)
+	}
+
+	now := time.Now()
+	kb.pause(now)
+	return kb.releaseKeys(now)
+}
+
+// ContinueKB continues the paused kb recording of id in the same file.
+func (r *Recorder) ContinueKB(id string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	kb, ok := r.kb[id]
+	if !ok {
+		return fmt.Errorf("kb recording %v not found", id)
+	}
+
+	kb.mu.Lock()
+	defer kb.mu.Unlock()
+
+	if kb.state != recPaused {
+		return stateError("kb", id, kb.state)
+	}
+
+	kb.resume(time.Now())
+	return nil
+}
+
+// PauseFB pauses the fb recording of id. An update whose first byte arrived
+// before the pause still goes into the file.
+func (r *Recorder) PauseFB(id string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	fb, ok := r.fb[id]
+	if !ok {
+		return fmt.Errorf("fb recording %v not found", id)
+	}
+
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+
+	if fb.state != recRunning {
+		return stateError("fb", id, fb.state)
+	}
+
+	fb.pause(time.Now())
+	return nil
+}
+
+// ContinueFB continues the paused fb recording of id in the same file. The
+// next request asks for the full screen.
+func (r *Recorder) ContinueFB(id string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	fb, ok := r.fb[id]
+	if !ok {
+		return fmt.Errorf("fb recording %v not found", id)
+	}
+
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+
+	if fb.state != recPaused {
+		return stateError("fb", id, fb.state)
+	}
+
+	fb.resume(time.Now())
+	fb.keyFrame = time.Time{}
+	return nil
 }
 
 // StopKB stops the kb recording of id. It always removes the recording, and
@@ -327,7 +459,8 @@ func (kb *kbRecorder) Stop() error {
 	return kb.close()
 }
 
-// Record records a client-to-server message in plaintext
+// Record records a client-to-server message in plaintext. A paused recording
+// drops it.
 func (kb *kbRecorder) Record(msg ClientMessage) {
 	var e fmt.Stringer
 
@@ -358,9 +491,49 @@ func (kb *kbRecorder) Record(msg ClientMessage) {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
 
-	if _, err := fmt.Fprintf(kb.file, "%d:%s\n", kb.mark(time.Now()).Nanoseconds(), e); err != nil {
+	if kb.state != recRunning {
+		return
+	}
+	if ke, ok := e.(*KeyEvent); ok {
+		kb.track(ke)
+	}
+
+	if err := kb.write(time.Now(), e); err != nil {
 		log.Error("unable to write kb recording %v: %v", kb.file.Name(), err)
 	}
+}
+
+// write writes e with the time since the last event. Call it with mu held.
+func (kb *kbRecorder) write(now time.Time, e fmt.Stringer) error {
+	_, err := fmt.Fprintf(kb.file, "%d:%s\n", kb.mark(now).Nanoseconds(), e)
+	return err
+}
+
+// track keeps the keys that are down in the file. Call it with mu held.
+func (kb *kbRecorder) track(e *KeyEvent) {
+	if e.DownFlag == 0 {
+		delete(kb.down, e.Key)
+	} else if _, ok := kb.down[e.Key]; !ok {
+		kb.presses++
+		kb.down[e.Key] = kb.presses
+	}
+}
+
+// releaseKeys writes a release of each key that is down, the newest press
+// first, so that a playback leaves no key down. Call it with mu held.
+func (kb *kbRecorder) releaseKeys(now time.Time) error {
+	keys := slices.SortedFunc(maps.Keys(kb.down), func(a, b uint32) int {
+		return kb.down[b] - kb.down[a]
+	})
+	clear(kb.down)
+
+	for _, key := range keys {
+		if err := kb.write(now, &KeyEvent{Key: key}); err != nil {
+			return fmt.Errorf("write %v: %v", kb.file.Name(), err)
+		}
+	}
+
+	return nil
 }
 
 // Stop ends the request loop, closes the connection, and waits for the
@@ -396,8 +569,8 @@ func (c *countWriter) Write(b []byte) (int, error) {
 
 // read writes the updates of the server to the gzip file until the
 // connection ends or the file reaches maxSize. After a stop or a VM exit, it
-// ends the file with a marker. Then it closes the gzip writer, the file, and
-// the connection.
+// ends the file of a running recording with a marker. Then it closes the gzip
+// writer, the file, and the connection.
 func (fb *fbRecorder) read() {
 	defer close(fb.readDone)
 
@@ -405,7 +578,7 @@ func (fb *fbRecorder) read() {
 	writer := gzip.NewWriter(out)
 	sr := &serverReader{r: fb.Conn}
 
-	state := recRunning
+	state := recConnEnded
 	var rest time.Duration // time since the last update in the file
 	var werr, end error
 	for end == nil {
@@ -423,10 +596,11 @@ func (fb *fbRecorder) read() {
 	}
 
 	fb.mu.Lock()
+	running := fb.state == recRunning
 	rest += fb.mark(time.Now())
 	fb.mu.Unlock()
 
-	stopped := state != recFull && werr == nil && fb.waitStop()
+	stopped := running && state != recFull && werr == nil && fb.waitStop()
 	if stopped {
 		log.Debug("fb recording %v stopped: %v", fb.file.Name(), end)
 
@@ -472,8 +646,9 @@ func (fb *fbRecorder) waitStop() bool {
 
 // next reads the next server message. It returns the bytes of an update and
 // the time from the previous update to its first byte. It returns nil for a
-// message that does not go into the file. With an error, the time is that of
-// an update that the end of the connection cut.
+// message that does not go into the file, and for an update that starts while
+// the recording is paused. With an error, the time is that of an update that
+// the end of the connection cut.
 func (fb *fbRecorder) next(sr *serverReader) (time.Duration, []byte, error) {
 	msgType, err := sr.readType()
 	if err != nil {
@@ -481,9 +656,12 @@ func (fb *fbRecorder) next(sr *serverReader) (time.Duration, []byte, error) {
 	}
 
 	var offset time.Duration
+	var keep bool
 	if msgType == TypeFramebufferUpdate {
 		fb.mu.Lock()
-		offset = fb.mark(time.Now())
+		if keep = fb.state == recRunning; keep {
+			offset = fb.mark(time.Now())
+		}
 		fb.mu.Unlock()
 	}
 
@@ -497,6 +675,18 @@ func (fb *fbRecorder) next(sr *serverReader) (time.Duration, []byte, error) {
 		fb.mu.Lock()
 		fb.keyFrame = time.Time{}
 		fb.mu.Unlock()
+	}
+
+	if !keep {
+		if sr.resized {
+			fb.resize = desktopSizeUpdate(sr.width, sr.height)
+		}
+		return 0, nil, nil
+	}
+
+	if fb.resize != nil {
+		// the file needs the size change that the pause dropped
+		msg, fb.resize = append(fb.resize, msg...), nil
 	}
 
 	return offset, msg, nil
@@ -529,17 +719,19 @@ func (fb *fbRecorder) writeChunk(w io.Writer, offset int64, b []byte) error {
 }
 
 // request asks for the changes of the screen every fbRequestInterval, and for
-// the full screen as nextRequest says, until Stop or the end of the reader.
-// QEMU clamps the rectangle to the current screen size, so the frames follow a
-// guest resize.
+// the full screen as nextRequest says, until Stop or the end of the reader. A
+// paused recording asks for nothing. QEMU clamps the rectangle to the current
+// screen size, so the frames follow a guest resize.
 func (fb *fbRecorder) request() {
 	ticker := time.NewTicker(fbRequestInterval)
 	defer ticker.Stop()
 
 	for {
-		if err := fb.nextRequest(time.Now()).Write(fb.Conn); err != nil {
-			log.Debug("fb update request failed: %v", err)
-			return
+		if req := fb.nextRequest(time.Now()); req != nil {
+			if err := req.Write(fb.Conn); err != nil {
+				log.Debug("fb update request failed: %v", err)
+				return
+			}
 		}
 
 		select {
@@ -552,11 +744,16 @@ func (fb *fbRecorder) request() {
 	}
 }
 
-// nextRequest returns the request to send now. It asks for the full screen at
-// the start, every fbKeyFrameInterval, and after a change of the screen size.
+// nextRequest returns the request to send now, or nil when the recording does
+// not run. It asks for the full screen at the start, every fbKeyFrameInterval,
+// after a change of the screen size, and after a pause.
 func (fb *fbRecorder) nextRequest(now time.Time) *FramebufferUpdateRequest {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
+
+	if fb.state != recRunning {
+		return nil
+	}
 
 	req := &FramebufferUpdateRequest{Incremental: 1, Width: 0xffff, Height: 0xffff}
 	if fb.keyFrame.IsZero() || now.Sub(fb.keyFrame) >= fbKeyFrameInterval {

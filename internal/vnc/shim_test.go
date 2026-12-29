@@ -1049,6 +1049,7 @@ func newTestKBRecorder(t *testing.T, id string) (*Recorder, string) {
 	rec := NewRecorder()
 	rec.kb[id] = &kbRecorder{
 		recorder: &recorder{file: f, start: now, last: now},
+		down:     make(map[uint32]int),
 	}
 
 	return rec, path

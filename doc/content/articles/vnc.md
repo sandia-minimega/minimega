@@ -29,6 +29,10 @@ that connects directly to the UNIX socket of QEMU.
 When you kill or flush a VM, or when the guest shuts down, minimega stops all
 recordings of that VM and closes their files.
 
+Recording and playback work for Linux and Windows guests, and a playback types
+the expected characters only on a guest with a US keyboard layout (see
+[Keyboard layout](#keyboard-layout)).
+
 ### Keyboard and mouse
 
 ```minimega title="vnc3.mm"
@@ -114,8 +118,8 @@ second, without anyone connected to the console:
 [Download this example](vnc/vnc2.mm){ download="vnc2.mm" }
 
 The `stop` command ends the recording at once. The file is then a complete
-gzip stream. When you stop a recording, or when the VM exits, the file ends
-with an empty update at the stop time.
+gzip stream. When you stop a running recording, or when its VM exits, the file
+ends with an empty update at the stop time.
 
 To limit the size of the file, add `maxsize=<size>` after the file name, in
 bytes or with a K, M, or G suffix:
@@ -134,6 +138,21 @@ minimega records the full screen at the start and every ten seconds, and only
 the parts that change between them. If the guest changes its screen size, the
 recording continues at the new size.
 
+### Pausing
+
+To pause a recording and continue it in the same file, give `kb` or `fb` and
+the VM name:
+
+```minimega
+vnc pause fb desktop
+vnc continue fb desktop
+```
+
+The file does not contain the paused time. When you pause a keyboard and mouse
+recording, minimega releases each key that is down in the file, so that a
+playback leaves no key pressed. A framebuffer recording continues with a full
+screen.
+
 ### Listing and clearing
 
 `vnc` with no arguments lists active recordings and playbacks across the
@@ -145,6 +164,18 @@ host | name    | type        | time                    | filename
 mm1  | desktop | record kb   | 42.103856214s           | /tmp/minimega/files/recording.kb
 mm1  | kiosk   | playback kb | 35.991204377s remaining | /tmp/minimega/files/login.kb
 ```
+
+For a recording, the `time` column shows the recorded time without pauses, or
+one of these states:
+
+| State | Meaning |
+|---|---|
+| `PAUSED` | The recording is paused. |
+| `FULL` | The file reached its `maxsize`. |
+| `ENDED` | The VNC connection of a framebuffer recording ended, for example because another client took exclusive access. |
+
+The file of a `FULL` or `ENDED` recording is complete. Stop the recording to
+remove it from the list.
 
 ## Playback
 

@@ -114,6 +114,18 @@ func (sr *serverReader) readRect() error {
 	}
 }
 
+// desktopSizeUpdate returns a FramebufferUpdate with one DesktopSize
+// rectangle.
+func desktopSizeUpdate(w, h uint16) []byte {
+	be := binary.BigEndian
+	enc := int32(DesktopSizePseudoEncoding)
+
+	b := []byte{TypeFramebufferUpdate, 0, 0, 1, 0, 0, 0, 0}
+	b = be.AppendUint16(b, w)
+	b = be.AppendUint16(b, h)
+	return be.AppendUint32(b, uint32(enc))
+}
+
 // read appends n bytes from the stream to buf and returns them.
 func (sr *serverReader) read(n int) ([]byte, error) {
 	start := len(sr.buf)
