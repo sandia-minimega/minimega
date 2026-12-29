@@ -808,6 +808,27 @@ func TestFBRecordWriteError(t *testing.T) {
 	}
 }
 
+// When only the end of the gzip stream cannot be written, the log has the error
+// one time, and StopFB returns it.
+func TestFBRecordCloseError(t *testing.T) {
+	logs := captureLog(t)
+	rec, fb, server, path := pipeFB(t, time.Millisecond)
+	put(t, server, fbUpdate(rawRect(0, 0, 16, 16, 1)))
+
+	// with no Stop there is no marker, so the gzip Close is the next write
+	fb.file.Close()
+	server.Close()
+	waitEnded(t, rec)
+
+	want := "write " + path
+	if lines := logs.lines("ERROR", "fb recording: "+want); len(lines) != 1 {
+		t.Errorf("got %d error log lines for %q, want 1: %q", len(lines), want, lines)
+	}
+	if err := rec.StopFB("vm"); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("StopFB = %v, want an error with %q", err, want)
+	}
+}
+
 // waitFull waits until the list shows the fb recording of "vm" as full.
 func waitFull(t *testing.T, rec *Recorder) {
 	t.Helper()

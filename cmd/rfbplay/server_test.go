@@ -361,7 +361,8 @@ func TestStreamStopMarker(t *testing.T) {
 }
 
 // A playback offset gives the screen at that time and the images after it. An
-// offset after the last change gives one image.
+// offset after the last change gives one image. When no screen comes before the
+// first update, the stream begins with that update.
 func TestStreamOffset(t *testing.T) {
 	const ms = time.Millisecond
 	c := testColor(1)
@@ -378,6 +379,7 @@ func TestStreamOffset(t *testing.T) {
 		{"offset after the last update", time.Hour, []chunk{{0, small}, {300 * ms, large}}, 0, 1},
 		{"offset after the marker", time.Hour, []chunk{{0, large}, {300 * ms, fbUpdate()}}, 0, 1},
 		{"no screen", time.Hour, []chunk{{0, fbUpdate()}}, 0, 0},
+		{"late first update", 0, []chunk{{200 * ms, small}, {200 * ms, large}}, 2, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var want []image.Rectangle
