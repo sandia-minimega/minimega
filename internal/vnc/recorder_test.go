@@ -10,6 +10,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
@@ -186,7 +187,7 @@ func TestRecorderStopVM(t *testing.T) {
 	if err := rec.RecordKB("vm", addr, oldKB); err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.RecordFB("vm", addr, oldFB); err != nil {
+	if err := rec.RecordFB("vm", addr, oldFB, 0); err != nil {
 		t.Fatal(err)
 	}
 	rec.Route("vm", &KeyEvent{DownFlag: 1, Key: 'a'})
@@ -232,7 +233,7 @@ func TestRecorderClear(t *testing.T) {
 		if err := rec.RecordKB(vm, addr, filepath.Join(dir, vm+".kb")); err != nil {
 			t.Fatal(err)
 		}
-		if err := rec.RecordFB(vm, addr, filepath.Join(dir, vm+".fb")); err != nil {
+		if err := rec.RecordFB(vm, addr, filepath.Join(dir, vm+".fb"), 0); err != nil {
 			t.Fatal(err)
 		}
 		rec.Route(vm, &KeyEvent{DownFlag: 1, Key: 'a'})
@@ -413,7 +414,7 @@ func TestFBRecordAllFrames(t *testing.T) {
 
 	rec := NewRecorder()
 	rec.stopGrace = time.Millisecond
-	if err := rec.RecordFB("vm", addr, path); err != nil {
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -469,7 +470,7 @@ func TestFBRecordWholeUpdates(t *testing.T) {
 
 	rec := NewRecorder()
 	rec.stopGrace = time.Millisecond
-	if err := rec.RecordFB("vm", addr, path); err != nil {
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(rec.Clear)
@@ -526,7 +527,7 @@ func TestFBRecordResize(t *testing.T) {
 
 	rec := NewRecorder()
 	rec.stopGrace = time.Millisecond
-	if err := rec.RecordFB("vm", addr, path); err != nil {
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(rec.Clear)
@@ -552,7 +553,7 @@ func TestFBRecordStop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fb")
 
 	rec := NewRecorder()
-	if err := rec.RecordFB("vm", addr, path); err != nil {
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -594,6 +595,7 @@ func pipeFB(t *testing.T, grace time.Duration) (*Recorder, *fbRecorder, net.Conn
 	now := time.Now()
 	fb := &fbRecorder{
 		recorder:  &recorder{Conn: &Conn{Conn: client, r: bufio.NewReader(client)}, file: file, start: now, last: now},
+		closeConn: sync.OnceValue(client.Close),
 		stopGrace: grace,
 		done:      make(chan struct{}),
 		readDone:  make(chan struct{}),
@@ -704,6 +706,145 @@ func TestFBRecordEndNoMarker(t *testing.T) {
 
 	if got := readFBFile(t, path); !bytes.Equal(got, a) {
 		t.Errorf("recorded %d bytes, want the %d bytes sent", len(got), len(a))
+	}
+}
+
+// waitFull waits until the list shows the fb recording of "vm" as full.
+func waitFull(t *testing.T, rec *Recorder) {
+	t.Helper()
+
+	polltest.Until(t, "the fb recording is FULL", func() bool {
+		info := rec.Info()
+		return len(info) == 1 && info[0][0] == "vm" && info[0][1] == "record fb" && info[0][2] == "FULL"
+	})
+}
+
+// A recording that reaches its size limit ends with a complete file that
+// holds whole updates and no stop marker. It closes its connection, and it
+// stays in the list as FULL until StopFB.
+func TestFBRecordMaxSize(t *testing.T) {
+	const limit = 40000
+
+	// random pixels do not compress, so 3 updates reach the limit
+	rng := rand.New(rand.NewSource(1))
+	var mu sync.Mutex // guards rng and sent
+	var sent [][]byte
+	f := &fakeRFB{width: 64, height: 64, pf: clientFormat}
+	f.handle = func(c net.Conn, m ClientMessage) error {
+		if _, ok := m.(*FramebufferUpdateRequest); !ok {
+			return nil
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		pixels := make([]byte, 64*64*4)
+		rng.Read(pixels)
+		b := fbUpdate(append(rect(0, 0, 64, 64, RawEncoding), pixels...))
+		sent = append(sent, b)
+		_, err := c.Write(b)
+		return err
+	}
+	addr := f.listen(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fb")
+
+	rec := NewRecorder()
+	rec.stopGrace = time.Hour // a full recording does not wait for Stop
+	if err := rec.RecordFB("vm", addr, path, limit); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rec.Clear)
+
+	waitFull(t, rec)
+	polltest.Until(t, "no open connection", func() bool { return f.active.Load() == 0 })
+	if info := rec.Info(); len(info) != 1 || info[0][3] != path {
+		t.Errorf("recordings after the limit: %q, want the full recording", info)
+	}
+
+	mu.Lock()
+	want := bytes.Join(sent[:min(len(sent), 3)], nil)
+	mu.Unlock()
+	if got := readFBFile(t, path); !bytes.Equal(got, want) {
+		t.Errorf("recorded %d bytes, want the %d bytes of the first 3 updates", len(got), len(want))
+	}
+	if fi, err := os.Stat(path); err != nil {
+		t.Error(err)
+	} else if fi.Size() < limit || fi.Size() > limit+17000 {
+		t.Errorf("the file has %d bytes, want %d to %d", fi.Size(), limit, limit+17000)
+	}
+
+	newPath := filepath.Join(dir, "new.fb")
+	if err := rec.RecordFB("vm", addr, newPath, 0); err == nil || err.Error() != "fb recording for vm already running" {
+		t.Errorf("record while the entry is FULL: %v, want an already running error", err)
+	}
+
+	stopFB(t, rec, "vm")
+	if info := rec.Info(); len(info) != 0 {
+		t.Errorf("recordings after StopFB: %q", info)
+	}
+
+	if err := rec.RecordFB("vm", addr, newPath, 0); err != nil {
+		t.Fatalf("record after StopFB: %v", err)
+	}
+	if info := rec.Info(); len(info) != 1 || info[0][2] == "FULL" {
+		t.Errorf("recordings after a new RecordFB: %q, want one that runs", info)
+	}
+	stopFB(t, rec, "vm")
+}
+
+// A VM exit (StopVM) and clear vnc (Clear) remove a full recording and do not
+// change its file.
+func TestFBRecordFullStopVM(t *testing.T) {
+	tests := []struct {
+		name string
+		stop func(rec *Recorder) error
+	}{
+		{"StopVM", func(rec *Recorder) error { return rec.StopVM("vm") }},
+		{"Clear", func(rec *Recorder) error { rec.Clear(); return nil }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			_, addr := newFBServer(t, 0)
+			path := filepath.Join(t.TempDir(), "fb")
+
+			rec := NewRecorder()
+			rec.stopGrace = time.Hour // a full recording does not wait for Stop
+			if err := rec.RecordFB("vm", addr, path, 1); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(rec.Clear)
+			waitFull(t, rec)
+
+			// the first update of the server
+			if got, want := readFBFile(t, path), fbUpdate(rawRect(0, 0, 4, 3, 1)); !bytes.Equal(got, want) {
+				t.Errorf("recorded %d bytes, want the %d bytes of one update", len(got), len(want))
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := within(t, tt.name, func() error { return tt.stop(rec) }); err != nil {
+				t.Errorf("%v: %v", tt.name, err)
+			}
+			if info := rec.Info(); len(info) != 0 {
+				t.Errorf("recordings after %v: %q", tt.name, info)
+			}
+			if lines := logs.lines("close vnc connection"); len(lines) != 0 {
+				t.Errorf("%v logged %q", tt.name, lines)
+			}
+
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Errorf("%v changed the file from %d to %d bytes", tt.name, len(before), len(after))
+			}
+		})
 	}
 }
 

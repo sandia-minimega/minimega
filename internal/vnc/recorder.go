@@ -34,6 +34,14 @@ const (
 	fbStopGrace = 2 * time.Second
 )
 
+// recState is the state of a recording.
+type recState int
+
+const (
+	recRunning recState = iota
+	recFull             // the file reached its size limit and is closed
+)
+
 // Recorder keeps track of active recordings.
 type Recorder struct {
 	stopGrace time.Duration // fbStopGrace. Tests change it before RecordFB.
@@ -50,8 +58,9 @@ type recorder struct {
 	file  *os.File
 	start time.Time
 
-	mu   sync.Mutex // guards below, and the writes to file of a kbRecorder
-	last time.Time  // time of the last event or update in file
+	mu    sync.Mutex // guards below, and the writes to file of a kbRecorder
+	state recState
+	last  time.Time // time of the last event or update in file
 }
 
 type kbRecorder struct {
@@ -60,6 +69,9 @@ type kbRecorder struct {
 
 type fbRecorder struct {
 	*recorder // embed
+
+	maxSize   int64        // file size that ends the recording, or 0
+	closeConn func() error // closes the connection one time
 
 	done     chan struct{} // closed by Stop, ends the request loop
 	readDone chan struct{} // closed when the reader goroutine ends
@@ -110,6 +122,19 @@ func (r *recorder) mark(now time.Time) time.Duration {
 	return d
 }
 
+// status returns the time column of the recording in the vnc list.
+func (r *recorder) status() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	switch r.state {
+	case recFull:
+		return "FULL"
+	}
+
+	return time.Since(r.start).String()
+}
+
 // close closes the connection and then the file. It closes both, even if
 // the first Close fails.
 func (r *recorder) close() error {
@@ -149,7 +174,10 @@ func (r *Recorder) RecordKB(id, rhost, filename string) error {
 	return nil
 }
 
-func (r *Recorder) RecordFB(id, rhost, filename string) error {
+// RecordFB records the screen of id into filename. When the file reaches
+// maxSize bytes, the recording ends as full and stays in the list until
+// StopFB. 0 sets no limit.
+func (r *Recorder) RecordFB(id, rhost, filename string, maxSize int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -165,6 +193,8 @@ func (r *Recorder) RecordFB(id, rhost, filename string) error {
 
 	fb := &fbRecorder{
 		recorder:  rc,
+		maxSize:   maxSize,
+		closeConn: sync.OnceValue(rc.Conn.Close),
 		done:      make(chan struct{}),
 		readDone:  make(chan struct{}),
 		stopGrace: r.stopGrace,
@@ -272,7 +302,7 @@ func (r *Recorder) Info() [][]string {
 		res = append(res, []string{
 			id,
 			"record kb",
-			time.Since(kb.start).String(),
+			kb.status(),
 			kb.file.Name(),
 		})
 	}
@@ -281,7 +311,7 @@ func (r *Recorder) Info() [][]string {
 		res = append(res, []string{
 			id,
 			"record fb",
-			time.Since(fb.start).String(),
+			fb.status(),
 			fb.file.Name(),
 		})
 	}
@@ -341,7 +371,7 @@ func (fb *fbRecorder) Stop() error {
 		close(fb.done)
 
 		var errs []error
-		if err := fb.Conn.Close(); err != nil {
+		if err := fb.closeConn(); err != nil {
 			errs = append(errs, fmt.Errorf("close vnc connection: %v", err))
 		}
 
@@ -352,15 +382,30 @@ func (fb *fbRecorder) Stop() error {
 	return fb.stopErr
 }
 
+// countWriter counts the bytes that it writes to w.
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(b []byte) (int, error) {
+	n, err := c.w.Write(b)
+	c.n += int64(n)
+	return n, err
+}
+
 // read writes the updates of the server to the gzip file until the
-// connection ends. After a stop or a VM exit, it ends the file with a
-// marker. Then it closes the gzip writer and the file.
+// connection ends or the file reaches maxSize. After a stop or a VM exit, it
+// ends the file with a marker. Then it closes the gzip writer, the file, and
+// the connection.
 func (fb *fbRecorder) read() {
 	defer close(fb.readDone)
 
-	writer := gzip.NewWriter(fb.file)
+	out := &countWriter{w: fb.file}
+	writer := gzip.NewWriter(out)
 	sr := &serverReader{r: fb.Conn}
 
+	state := recRunning
 	var rest time.Duration // time since the last update in the file
 	var werr, end error
 	for end == nil {
@@ -370,6 +415,10 @@ func (fb *fbRecorder) read() {
 		} else if msg != nil {
 			werr = fb.writeUpdate(writer, offset, msg)
 			end = werr
+			if werr == nil && fb.maxSize > 0 && out.n >= fb.maxSize {
+				state = recFull
+				end = fmt.Errorf("file reached maxsize %v", fb.maxSize)
+			}
 		}
 	}
 
@@ -377,7 +426,7 @@ func (fb *fbRecorder) read() {
 	rest += fb.mark(time.Now())
 	fb.mu.Unlock()
 
-	stopped := werr == nil && fb.waitStop()
+	stopped := state != recFull && werr == nil && fb.waitStop()
 	if stopped {
 		log.Debug("fb recording %v stopped: %v", fb.file.Name(), end)
 
@@ -399,6 +448,12 @@ func (fb *fbRecorder) read() {
 	}
 
 	fb.readErr = errors.Join(errs...)
+
+	_ = fb.closeConn() // Stop returns the error
+
+	fb.mu.Lock()
+	fb.state = state
+	fb.mu.Unlock()
 }
 
 // waitStop reports whether Stop ends the recording. It waits for Stop for

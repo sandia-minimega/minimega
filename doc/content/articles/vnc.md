@@ -117,6 +117,17 @@ The `stop` command ends the recording at once. The file is then a complete
 gzip stream. When you stop a recording, or when the VM exits, the file ends
 with an empty update at the stop time.
 
+To limit the size of the file, add `maxsize=<size>` after the file name, in
+bytes or with a K, M, or G suffix:
+
+```minimega
+vnc record fb desktop recording.fb maxsize=1G
+```
+
+When the file reaches the limit, minimega completes the file and lists the
+recording with the time `FULL` until you stop it. The file can exceed the
+limit by one screen update.
+
 An `.fb` file is not a video. Use `rfbplay` to view or transcode it.
 
 minimega records the full screen at the start and every ten seconds, and only
