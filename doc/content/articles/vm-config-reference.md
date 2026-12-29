@@ -68,6 +68,7 @@ generated [command reference](../reference/minimega.md) is authoritative.
 | `usb-use-xhci` | boolean | `true` | Use an xHCI USB controller (USB 3.0 capable) instead of EHCI. | [`vm config usb-use-xhci`](../reference/minimega.md#vm-config-usb-use-xhci) |
 | `tpm-socket` | path | none | Unix socket of a software TPM (swtpm) to attach. | [`vm config tpm-socket`](../reference/minimega.md#vm-config-tpm-socket) |
 | `bidirectional-copy-paste` | boolean | `false` | Share the clipboard both ways through a SPICE vdagent. Needs QEMU 6.1+ with `qemu-vdagent` and the guest agent. | [`vm config bidirectional-copy-paste`](../reference/minimega.md#vm-config-bidirectional-copy-paste) |
+| `sound` | string | none | Sound device: `hda` (Intel HD Audio) or `ac97`. A VNC client that supports the QEMU audio extension can play the sound. Needs QEMU 4.2+ and a driver in the guest. | [`vm config sound`](../reference/minimega.md#vm-config-sound) |
 | `qemu-append` | list of strings | none | Extra arguments appended to the QEMU command line. | [`vm config qemu-append`](../reference/minimega.md#vm-config-qemu-append) |
 | `qemu-override <match> <replacement>` | list of pairs | none | Rewrite parts of the generated QEMU command line. The pairs apply in order. | [`vm config qemu-override`](../reference/minimega.md#vm-config-qemu-override) |
 | `baremetal` | boolean | `false` | Launch a bare-metal firmware machine. See the [bare metal](#bare-metal) group. | [`vm config baremetal`](../reference/minimega.md#vm-config-baremetal) |
@@ -121,8 +122,8 @@ With `baremetal true`:
 
 - `kernel` is required, `backchannel` must be `false`, and you must set
   `serial-ports` explicitly for any UART that you want.
-- minimega rejects `disks`, `cdrom`, `state`, `tpm-socket`, `virtio-ports`, and
-  `bidirectional-copy-paste`.
+- minimega rejects `disks`, `cdrom`, `state`, `tpm-socket`, `virtio-ports`,
+  `bidirectional-copy-paste`, and `sound`.
 - minimega uses `qemu`, `machine`, `cpu`, `memory`, `vcpus`, `networks`,
   `append`, and `qemu-append` as it does for any KVM VM.
 
@@ -168,6 +169,7 @@ that appears first in the output comes from the `.annotate` builtin, not from
 | `tpm-socket` | kvm | TPM socket path. |
 | `bidirectional-copy-paste` | kvm | Whether bidirectional clipboard is on. |
 | `vga` | kvm | Emulated graphics adapter. |
+| `sound` | kvm | Sound device (`hda` or `ac97`), or empty for none. |
 | `android_avd` | android | AVD name. |
 | `android_console_port` | android | Emulator console port. |
 | `android_adb_port` | android | ADB port (console + 1). |

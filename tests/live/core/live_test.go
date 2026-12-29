@@ -121,6 +121,7 @@ func TestLive(t *testing.T) {
 		p("VNCType", testVNCType, cc),
 		p("VNCInjectLoadFile", testVNCInjectLoadFile, cc),
 		p("VNCKill", testVNCKill, inv),
+		p("Sound", testSound, cc),
 		p("Tags", testTags, cc),
 		p("Top", testTop, inv),
 		p("StopStart", testStopStart, cc),
@@ -297,6 +298,7 @@ func testVMConfig(t *testing.T) {
 	check("host-c2", "disks", "ide")
 	check("host-c2", "disks", "writeback")
 	check("host-c5", "usb-use-xhci", "true")
+	check(soundVM, "sound", "hda")
 	check("host-d5", "uuid", d5UUID)
 	for i := 1; i <= 5; i++ {
 		check("host-b"+itoa(i), "mac", "00:1f:53:00:02:1"+itoa(i))

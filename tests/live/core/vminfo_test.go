@@ -23,7 +23,7 @@ var vmInfoColumns = []string{
 	"vlan", "bridge", "tap", "mac", "ip", "ip6", "qos", "qinq", "bond",
 	"memory", "vcpus", "disks", "snapshot", "initrd", "kernel", "cdrom", "save",
 	"append", "serial-ports", "virtio-ports", "vnc_port", "usb-use-xhci", "vga",
-	"tags",
+	"sound", "tags",
 }
 
 // The columns of "vm info summary", in order.

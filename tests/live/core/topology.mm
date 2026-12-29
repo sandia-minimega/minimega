@@ -167,10 +167,13 @@ vm config append live.role=host live.hostname=host-d1
 vm config net lan-d,00:1f:53:00:04:11,virtio-net-pci
 vm launch kvm host-d1
 
+# host-d2: an Intel HD Audio sound device.
+vm config sound hda
 vm config append live.role=host live.hostname=host-d2
 vm config net lan-d,00:1f:53:00:04:12,virtio-net-pci
 vm launch kvm host-d2
 
+clear vm config sound
 vm config append live.role=host live.hostname=host-d3
 vm config net lan-d,00:1f:53:00:04:13,virtio-net-pci
 vm launch kvm host-d3

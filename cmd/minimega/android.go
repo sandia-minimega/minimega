@@ -94,6 +94,9 @@ func NewAndroid(name, namespace string, config VMConfig) (*AndroidVM, error) {
 		return nil, errors.New("unable to create android VM without a configured android-avd")
 	}
 
+	// sound is a KVM option: keep its QEMU arguments from the emulator
+	vm.Sound = ""
+
 	return vm, nil
 }
 

@@ -30,6 +30,7 @@ const (
 	EncodingRaw               int32 = 0
 	EncodingDesktopSize       int32 = -223
 	EncodingQEMUExtendedKey   int32 = -258
+	EncodingQEMUAudio         int32 = -259
 	EncodingExtendedClipboard int32 = -0x3f5e1a32 // 0xc0a1e5ce
 )
 
@@ -237,6 +238,17 @@ func (v *VNC) CutText(text string) error {
 	return err
 }
 
+// EnableAudio sets the sample format of the QEMU audio extension to signed
+// 16-bit samples and asks QEMU to send the sound of the VM. Call SetEncodings
+// with EncodingQEMUAudio first.
+func (v *VNC) EnableAudio(frequency uint32, channels uint8) error {
+	b := []byte{255, 1, 0, 2, 3, channels} // set format: 3 is signed 16-bit
+	b = binary.BigEndian.AppendUint32(b, frequency)
+	b = append(b, 255, 1, 0, 0) // enable
+	_, err := v.rw.Write(b)
+	return err
+}
+
 // TypeText types text with QEMU extended key events, as noVNC does when QEMU
 // supports them, with delay before each event. Without a delay, the keys can
 // overrun the keyboard buffer of the guest. Call SetEncodings with
@@ -270,6 +282,10 @@ type FBUpdate struct {
 	// CutTexts is the number of ServerCutText messages before the update,
 	// extended (negative length) or not.
 	CutTexts int
+
+	// AudioAck is true when the update has the rectangle with which QEMU
+	// acknowledges EncodingQEMUAudio.
+	AudioAck bool
 }
 
 // ReadUpdate reads server messages until a FramebufferUpdate, or until the
@@ -346,6 +362,8 @@ func (m *serverMessages) next() (FBUpdate, bool, error) {
 				}
 			case EncodingDesktopSize, EncodingQEMUExtendedKey:
 				// no data
+			case EncodingQEMUAudio:
+				u.AudioAck = true
 			default:
 				return u, false, fmt.Errorf("rectangle %d has encoding %d, which was not asked for", i, enc)
 			}
@@ -374,6 +392,27 @@ func (m *serverMessages) next() (FBUpdate, bool, error) {
 			return FBUpdate{}, false, fmt.Errorf("server cut text has %d bytes", n)
 		}
 		m.cutTexts++
+		_, err = read(int(n))
+		return FBUpdate{}, false, err
+	case 255: // QEMU audio: end, begin, or data
+		hdr, err := read(3)
+		if err != nil {
+			return FBUpdate{}, false, err
+		}
+		if hdr[0] != 1 {
+			return FBUpdate{}, false, fmt.Errorf("QEMU server message has subtype %d", hdr[0])
+		}
+		if binary.BigEndian.Uint16(hdr[1:]) != 2 {
+			return FBUpdate{}, false, nil
+		}
+		length, err := read(4)
+		if err != nil {
+			return FBUpdate{}, false, err
+		}
+		n := binary.BigEndian.Uint32(length)
+		if n > 1<<20 {
+			return FBUpdate{}, false, fmt.Errorf("audio message has %d bytes", n)
+		}
 		_, err = read(int(n))
 		return FBUpdate{}, false, err
 	default:

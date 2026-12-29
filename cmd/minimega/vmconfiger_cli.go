@@ -991,6 +991,35 @@ Default: false
 		}),
 	},
 	{
+		HelpShort: "configures sound",
+		HelpLong: `Add a sound device to the VM: "hda" (Intel HD Audio, for most guests) or
+"ac97" (Intel AC97, for old guests such as Windows XP). QEMU sends the
+sound to each VNC client that requests it with the QEMU audio extension,
+so the host needs no sound hardware. The guest needs a driver for the
+device. Requires QEMU 4.2+.
+
+Note: this configuration only applies to KVM-based VMs.
+`,
+		Patterns: []string{
+			"vm config sound [value]",
+		},
+
+		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
+			if len(c.StringArgs) == 0 {
+				r.Response = ns.vmConfig.Sound
+				return nil
+			}
+
+			if err := validSound(ns.vmConfig, c.StringArgs["value"]); err != nil {
+				return err
+			}
+
+			ns.vmConfig.Sound = c.StringArgs["value"]
+
+			return nil
+		}),
+	},
+	{
 		HelpShort: "configures qemu-append",
 		HelpLong: `Add additional arguments to be passed to the QEMU instance. For example:
 
@@ -1298,6 +1327,7 @@ Default: empty map
 			"clear vm config <serial-ports,>",
 			"clear vm config <snapshot,>",
 			"clear vm config <sockets,>",
+			"clear vm config <sound,>",
 			"clear vm config <tags,>",
 			"clear vm config <threads,>",
 			"clear vm config <tpm-socket,>",
@@ -1806,6 +1836,9 @@ func (v *KVMConfig) Info(field string) (string, error) {
 	if field == "bidirectional-copy-paste" {
 		return strconv.FormatBool(v.BidirectionalCopyPaste), nil
 	}
+	if field == "sound" {
+		return v.Sound, nil
+	}
 	if field == "qemu-append" {
 		return fmt.Sprintf("%v", v.QemuAppend), nil
 	}
@@ -1877,6 +1910,9 @@ func (v *KVMConfig) Clear(mask string) {
 	if mask == Wildcard || mask == "bidirectional-copy-paste" {
 		v.BidirectionalCopyPaste = false
 	}
+	if mask == Wildcard || mask == "sound" {
+		v.Sound = ""
+	}
 	if mask == Wildcard || mask == "qemu-append" {
 		v.QemuAppend = nil
 	}
@@ -1946,6 +1982,9 @@ func (v *KVMConfig) WriteConfig(w io.Writer) error {
 	if v.BidirectionalCopyPaste != false {
 		fmt.Fprintf(w, "vm config bidirectional-copy-paste %t\n", v.BidirectionalCopyPaste)
 	}
+	if v.Sound != "" {
+		fmt.Fprintf(w, "vm config sound %v\n", v.Sound)
+	}
 	if len(v.QemuAppend) > 0 {
 		fmt.Fprintf(w, "vm config qemu-append %v\n", quoteJoin(v.QemuAppend, " "))
 	}
@@ -2012,6 +2051,8 @@ func (v *KVMConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) error
 			v.TpmSocketPath = config[1]
 		case "bidirectional-copy-paste":
 			v.BidirectionalCopyPaste, _ = strconv.ParseBool(config[1])
+		case "sound":
+			v.Sound = config[1]
 		case "qemu-append":
 			v.QemuAppend = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
 		case "qemu-override":

@@ -45,6 +45,9 @@ const (
 
 	QMP_CONNECT_RETRY = 50
 	QMP_CONNECT_DELAY = 100
+
+	// soundAudiodev is the id of the QEMU audio backend of a VM with sound.
+	soundAudiodev = "sound0"
 )
 
 type KVMConfig struct {
@@ -225,6 +228,15 @@ type KVMConfig struct {
 	// Default: false
 	BidirectionalCopyPaste bool
 
+	// Add a sound device to the VM: "hda" (Intel HD Audio, for most guests) or
+	// "ac97" (Intel AC97, for old guests such as Windows XP). QEMU sends the
+	// sound to each VNC client that requests it with the QEMU audio extension,
+	// so the host needs no sound hardware. The guest needs a driver for the
+	// device. Requires QEMU 4.2+.
+	//
+	// Note: this configuration only applies to KVM-based VMs.
+	Sound string `validate:"validSound"`
+
 	// Add additional arguments to be passed to the QEMU instance. For example:
 	//
 	// 	vm config qemu-append -serial tcp:localhost:4001
@@ -394,8 +406,18 @@ func NewKVM(name, namespace string, config VMConfig) (*KvmVM, error) {
 		if config.TpmSocketPath != "" {
 			return nil, errors.New("bare-metal VMs do not support TPM devices")
 		}
+		if config.Sound != "" {
+			return nil, errors.New("bare-metal VMs do not support sound devices")
+		}
 		if len(config.Networks) != 0 && config.BaremetalNetworkDriver == "" {
 			return nil, errors.New("networked bare-metal VMs require a bare-metal NIC driver")
+		}
+	}
+
+	// recovery reads the instance config file without the "vm config sound" check
+	if config.Sound != "" {
+		if err := validSound(config, config.Sound); err != nil {
+			return nil, err
 		}
 	}
 
@@ -639,6 +661,7 @@ func (vm *KVMConfig) String() string {
 	fmt.Fprintf(w, "VGA:\t%v\n", vm.Vga)
 	fmt.Fprintf(w, "Usb Use XHCI:\t%v\n", vm.UsbUseXHCI)
 	fmt.Fprintf(w, "Bidirectional Copy Paste:\t%v\n", vm.BidirectionalCopyPaste)
+	fmt.Fprintf(w, "Sound:\t%v\n", vm.Sound)
 	fmt.Fprintf(w, "TPM Socket: \t%v\n", vm.TpmSocketPath)
 	w.Flush()
 	fmt.Fprintln(&o)
@@ -1491,8 +1514,13 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 	} else {
 		args = append(args, "-nographic")
 
+		vnc := "unix:" + filepath.Join(vmPath, "vnc")
+		if vm.Sound != "" {
+			vnc += ",audiodev=" + soundAudiodev
+		}
+
 		args = append(args, "-vnc")
-		args = append(args, "unix:"+filepath.Join(vmPath, "vnc"))
+		args = append(args, vnc)
 	}
 
 	args = append(args, "-smp")
@@ -1742,6 +1770,25 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 				args = append(args, fmt.Sprintf("virtserialport,bus=virtio-serial%v.0,chardev=charvserial%v,id=charvserial%v,name=%v", virtioPort, i, i, name))
 			}
 		}
+
+		if vm.Sound != "" {
+			// the "none" backend plays nothing on the host: the VNC server
+			// reads the sound from it
+			args = append(args, "-audiodev", "none,id="+soundAudiodev)
+
+			switch vm.Sound {
+			case "hda":
+				args = append(args, "-device", fmt.Sprintf("ich9-intel-hda,id=sound,bus=pci.%v,addr=0x%x", bus, addr))
+				args = append(args, "-device", "hda-output,bus=sound.0,audiodev="+soundAudiodev)
+			case "ac97":
+				args = append(args, "-device", fmt.Sprintf("AC97,id=sound,bus=pci.%v,addr=0x%x,audiodev=%v", bus, addr, soundAudiodev))
+			}
+
+			addr++
+			if addr == DEV_PER_BUS {
+				addBus()
+			}
+		}
 	}
 
 	// hook for hugepage support
@@ -1834,6 +1881,15 @@ func validCPU(vmConfig VMConfig, cpu string) error {
 
 	if !cpus[cpu] {
 		return fmt.Errorf("invalid QEMU CPU: `%v`, see help", cpu)
+	}
+
+	return nil
+}
+
+// validSound checks a value of "vm config sound".
+func validSound(_ VMConfig, sound string) error {
+	if sound != "hda" && sound != "ac97" {
+		return fmt.Errorf("invalid sound device: `%v`, expected hda or ac97", sound)
 	}
 
 	return nil
