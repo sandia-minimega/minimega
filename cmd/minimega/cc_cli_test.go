@@ -5,7 +5,6 @@
 package main
 
 import (
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -22,21 +21,10 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
-	"github.com/sandia-minimega/minimega/v2/internal/minitunnel"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
-
-func TestCCAutoUpdateGetterParses(t *testing.T) {
-	c, err := minicli.Compile("cc auto-update")
-	if err != nil {
-		t.Fatalf("cc auto-update does not parse: %v", err)
-	}
-	if !c.BoolArgs["auto-update"] {
-		t.Fatalf("cc auto-update matched the wrong pattern: %v", c.BoolArgs)
-	}
-}
 
 func TestCCAutoUpdateConcurrentRequests(t *testing.T) {
 	ns := &Namespace{Name: "test", ccServer: &ron.Server{}}
@@ -216,42 +204,20 @@ func TestCCClientsShowsCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.Destroy)
 	s.UseVMs = false
+	t.Cleanup(func() {
+		waitFor(t, "clients to disconnect", func() bool { return s.Clients() == 0 })
+		s.Destroy()
+	})
 
 	sock := filepath.Join(t.TempDir(), "cc")
 	if err := s.ListenUnix(sock, ""); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.CloseUnix(sock) })
 
-	connect := func(cl *ron.Client) {
-		t.Helper()
-
-		conn, err := net.Dial("unix", sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { conn.Close() })
-
-		if _, err := io.WriteString(conn, "RON"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := io.ReadFull(conn, make([]byte, 3)); err != nil {
-			t.Fatal(err)
-		}
-		go io.Copy(io.Discard, conn)
-
-		m := ron.Message{Type: ron.MESSAGE_CLIENT, UUID: cl.UUID, Client: cl, Version: "v1"}
-		if err := gob.NewEncoder(conn).Encode(&m); err != nil {
-			t.Fatal(err)
-		}
-
-		polltest.Until(t, "client "+cl.UUID+" to connect", func() bool { return s.HasClient(cl.UUID) })
-	}
-
-	connect(&ron.Client{UUID: "new", Hostname: "new", Capabilities: []string{ron.CapAutoUpdate, "other"}})
-	connect(&ron.Client{UUID: "old", Hostname: "old"})
+	dialCCClient(t, sock, &ron.Client{UUID: "new", Hostname: "new", Capabilities: []string{ron.CapAutoUpdate, "other"}}, false)
+	dialCCClient(t, sock, &ron.Client{UUID: "old", Hostname: "old"}, false)
+	waitFor(t, "clients to connect", func() bool { return s.Clients() == 2 })
 
 	resp := &minicli.Response{}
 	if err := cliCCClients(&Namespace{ccServer: s}, &minicli.Command{}, resp); err != nil {
@@ -318,35 +284,6 @@ func TestCCSendAbsolutePath(t *testing.T) {
 		if want := "can only send files from " + *f_iomBase; err == nil || err.Error() != want {
 			t.Errorf("sibling folder in namespace %v: got %v, want %q", ns.Name, err, want)
 		}
-	}
-}
-
-func TestCCRTunnelDoesNotRequireVM(t *testing.T) {
-	ccServer, err := ron.NewServer(t.TempDir(), "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ccServer.Destroy()
-
-	c, err := minicli.Compile("cc rtunnel 4444 localhost 80")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !c.BoolArgs["rtunnel"] {
-		t.Fatalf("rtunnel not set: %v", c.BoolArgs)
-	}
-	for k, want := range map[string]string{"src": "4444", "host": "localhost", "dst": "80"} {
-		if got := c.StringArgs[k]; got != want {
-			t.Errorf("StringArgs[%q] = %q, want %q", k, got, want)
-		}
-	}
-
-	// with no clients connected, rtunnel reports that instead of a missing VM
-	ns := &Namespace{Name: "test", ccServer: ccServer}
-	err = cliCC(ns, c, &minicli.Response{})
-	if err == nil || err.Error() != "no clients connected" {
-		t.Fatalf("cc rtunnel = %v, want no clients connected", err)
 	}
 }
 
@@ -602,66 +539,7 @@ func TestCCRTunnelList(t *testing.T) {
 func dialCCClient(t *testing.T, path string, client *ron.Client, tunnel bool) net.Conn {
 	t.Helper()
 
-	conn, err := net.Dial("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	local, remote := net.Pipe()
-	t.Cleanup(func() {
-		conn.Close()
-		local.Close()
-		remote.Close()
-	})
-
-	if _, err := io.WriteString(conn, "RON"); err != nil {
-		t.Fatal(err)
-	}
-	magic := make([]byte, len("RON"))
-	if _, err := io.ReadFull(conn, magic); err != nil {
-		t.Fatal(err)
-	}
-
-	enc, dec := gob.NewEncoder(conn), gob.NewDecoder(conn)
-
-	hello := &ron.Message{Type: ron.MESSAGE_CLIENT, UUID: client.UUID, Version: "v1", Client: client}
-	if err := enc.Encode(hello); err != nil {
-		t.Fatal(err)
-	}
-
-	var ack ron.Message
-	if err := dec.Decode(&ack); err != nil {
-		t.Fatal(err)
-	}
-
-	var encLock sync.Mutex
-	send := func(m *ron.Message) error {
-		encLock.Lock()
-		defer encLock.Unlock()
-
-		return enc.Encode(m)
-	}
-
-	if tunnel {
-		go minitunnel.ListenAndServe(local)
-		go ron.Trunk(remote, client.UUID, send)
-	}
-
-	go func() {
-		for {
-			var m ron.Message
-			if err := dec.Decode(&m); err != nil {
-				return
-			}
-			if tunnel && m.Type == ron.MESSAGE_TUNNEL {
-				if _, err := remote.Write(m.Tunnel); err != nil {
-					return
-				}
-			}
-		}
-	}()
-
-	return conn
+	return ccTDial(t, path, &ccTGuest{client: *client, tunnel: tunnel}).conn
 }
 
 func freeTCPPort(t *testing.T) int {

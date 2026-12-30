@@ -412,6 +412,10 @@ Unmount before you kill or stop the VM. If an unmount fails, for example because
 the mount is in use, `clear cc mount` returns an error and keeps the mount in the
 list.
 
+A VM can have only one mount. A second `cc mount` of the VM returns an error,
+also while the first one still runs. To mount the VM again, run `clear cc mount`
+first.
+
 ## Prefixes
 
 A prefix names the commands that you issue after it. Use the name in place of

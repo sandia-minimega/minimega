@@ -126,6 +126,8 @@ type Namespace struct {
 	ccAutoUpdate atomic.Int32
 
 	ccMounts map[string]ccMount
+	ccBusy   map[string]int // commands that mount or unmount the VM with the UUID now
+	ccMu     sync.Mutex     // protects ccFilter, ccPrefix, ccMounts, and ccBusy
 
 	// optimizations
 	hugepagesMountPath string
@@ -178,6 +180,7 @@ func NewNamespace(name string) *Namespace {
 		vmConfig:      NewVMConfig(),
 		savedVMConfig: make(map[string]VMConfig),
 		ccMounts:      make(map[string]ccMount),
+		ccBusy:        make(map[string]int),
 	}
 	ns.VMs.stopVNC = ns.stopVMRecordings
 
@@ -933,11 +936,12 @@ func (n *Namespace) waitLaunch(q *QueuedVMs) {
 // NewCommand takes a command, adds the current filter and prefix, and then
 // sends the command to ron.
 func (ns *Namespace) NewCommand(c *ron.Command) int {
-	c.Filter = ns.ccFilter
-	c.Prefix = ns.ccPrefix
+	c.Filter = ns.getCCFilter()
+	c.Prefix = ns.getCCPrefix()
 
+	// the server changes c from now on
 	id := ns.ccServer.NewCommand(c)
-	log.Debug("generated command %v: %v", id, c)
+	log.Debug("generated command %v", id)
 
 	return id
 }
@@ -1418,39 +1422,43 @@ func (ns *Namespace) Start(target string) error {
 func (ns *Namespace) clearCCMount(s string) error {
 	var errs []error
 
-	for uuid, mnt := range ns.ccMounts {
-		if !mnt.matches(uuid, s) {
+	for uuid, mnt := range ns.listCCMounts() {
+		if !mnt.matches(uuid, s) || !ns.startCCUnmount(uuid, mnt) {
 			continue
 		}
 
-		if mnt.Path != "" {
-			err := unmount(mnt.Path, 0)
-			if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOENT) {
-				log.Warn("%s is not mounted: %v", mnt.Path, err)
-			} else if err != nil {
-				err = fmt.Errorf("unable to unmount %s: %w", mnt.Path, err)
-				log.Errorln(err)
-				errs = append(errs, err)
-				continue
-			}
+		if err := ns.unmountCC(uuid, mnt); err != nil {
+			errs = append(errs, err)
 		}
-
-		vm := ns.VMs.FindVM(uuid)
-		if vm == nil {
-			// VM was mounted from remote host
-			delete(ns.ccMounts, uuid)
-			continue
-		}
-
-		// VM is running locally
-		if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
-			log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
-		}
-
-		delete(ns.ccMounts, uuid)
+		ns.endCCMount(uuid)
 	}
 
 	return errors.Join(errs...)
+}
+
+// unmountCC ends mnt, the mount of the VM with the UUID, and removes its record.
+// The record stays when the unmount fails.
+func (ns *Namespace) unmountCC(uuid string, mnt ccMount) error {
+	if mnt.Path != "" {
+		err := unmount(mnt.Path, 0)
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOENT) {
+			log.Warn("%s is not mounted: %v", mnt.Path, err)
+		} else if err != nil {
+			err = fmt.Errorf("unable to unmount %s: %w", mnt.Path, err)
+			log.Errorln(err)
+			return err
+		}
+	}
+
+	// a VM that is not here was mounted from a remote host
+	if ns.VMs.FindVM(uuid) != nil {
+		if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
+			log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
+		}
+	}
+
+	ns.delCCMount(uuid)
+	return nil
 }
 
 // GetNamespace returns the active namespace.
