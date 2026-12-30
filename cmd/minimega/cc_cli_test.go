@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -269,6 +270,54 @@ func TestCCClientsShowsCapabilities(t *testing.T) {
 	want := map[string]string{"new": strings.Join([]string{ron.CapAutoUpdate, "other"}, ","), "old": ""}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("capabilities = %v, want %v", got, want)
+	}
+}
+
+// cc send takes an absolute path below the files folder, and refuses a path in
+// a folder whose name only starts the same.
+func TestCCSendAbsolutePath(t *testing.T) {
+	old := *f_iomBase
+	*f_iomBase = filepath.Join(t.TempDir(), "files")
+	t.Cleanup(func() { *f_iomBase = old })
+	useEmptyMesh(t)
+
+	ccServer, err := ron.NewServer(*f_iomBase, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ccServer.Destroy)
+	ns := &Namespace{Name: DefaultNamespace, ccServer: ccServer}
+
+	sibling := *f_iomBase + "2"
+	// ../files2 from the folder of a namespace
+	inside := filepath.Join(*f_iomBase, filepath.Base(sibling))
+	for _, dir := range []string{*f_iomBase, sibling, inside} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "f"), []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := cliCC(ns, minicli.MustCompile("cc send "+filepath.Join(*f_iomBase, "f")), &minicli.Response{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ccServer.GetCommand(1).FilesSend; !reflect.DeepEqual(got, []string{"f"}) {
+		t.Errorf("FilesSend = %v, want [f]", got)
+	}
+
+	nsServer, err := ron.NewServer(*f_iomBase, "ns1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nsServer.Destroy)
+
+	for _, ns := range []*Namespace{ns, {Name: "ns1", ccServer: nsServer}} {
+		err := cliCC(ns, minicli.MustCompile("cc send "+filepath.Join(sibling, "f")), &minicli.Response{})
+		if want := "can only send files from " + *f_iomBase; err == nil || err.Error() != want {
+			t.Errorf("sibling folder in namespace %v: got %v, want %q", ns.Name, err, want)
+		}
 	}
 }
 
