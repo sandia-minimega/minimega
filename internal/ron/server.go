@@ -1255,14 +1255,13 @@ func (s *Server) clientHandler(c *client) {
 					err = fmt.Errorf("client message from %v without a client", c.uuid)
 					break
 				}
-				if c.mangled {
-					uuid := unmangle(m.Client.UUID)
-					if uuid == "" {
-						err = fmt.Errorf("client message from %v with a bad uuid: %q", c.uuid, m.Client.UUID)
-						break
-					}
-					m.Client.UUID = uuid
+				if c.mangled && unmangle(m.Client.UUID) == "" {
+					err = fmt.Errorf("client message from %v with a bad uuid: %q", c.uuid, m.Client.UUID)
+					break
 				}
+				// the UUID names folders on the host: take the one from
+				// the handshake, not what the guest says now
+				m.Client.UUID = c.uuid
 				s.responses <- m.Client
 			case MESSAGE_COMMAND:
 				// this shouldn't be sent via the client...

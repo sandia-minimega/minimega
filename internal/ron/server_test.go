@@ -966,3 +966,35 @@ func TestSendCommandsNewCommandWithSameIDDuringWrite(t *testing.T) {
 		t.Fatalf("write of the old command counted for the new one: Issued = %v", next.Issued)
 	}
 }
+
+// A guest names itself in every response. It must not choose the folder.
+func TestGuestResponseCannotNameItsFolder(t *testing.T) {
+	outer := t.TempDir()
+	base := filepath.Join(outer, "base")
+	if err := os.Mkdir(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestServer(t, base, "")
+	s.UseVMs = false
+	defer s.Destroy()
+
+	uuid := "c6a2a0f4-5f0e-4b8e-9d5c-2f0b1c9e7a31"
+	conn, enc, _ := dialGuest(t, s, uuid)
+	// runs before Destroy, which waits for the clients to go
+	defer conn.Close()
+
+	c := &Client{UUID: "../../../pwned", Responses: []*Response{{ID: 1, Stdout: "evil"}}}
+	if err := enc.Encode(&Message{Type: MESSAGE_CLIENT, Client: c}); err != nil {
+		t.Fatal(err)
+	}
+
+	own := filepath.Join(s.responsePath(nil), "1", uuid, "stdout")
+	pwned := filepath.Join(outer, "pwned")
+	polltest.Until(t, "the response", func() bool {
+		_, errOwn := os.Stat(own)
+		_, errPwned := os.Stat(pwned)
+		return errOwn == nil || errPwned == nil
+	})
+	mustNotExist(t, pwned)
+}
