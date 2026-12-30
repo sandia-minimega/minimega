@@ -254,7 +254,7 @@ router fw0 fw chain allow-http apply out 0
 
 Most subcommands have a `clear router <vm> ...` counterpart that removes that piece of the description, for example `clear router r0 dhcp 192.168.1.0` or `clear router r0 fw`. [`clear router`](../reference/minimega.md#clear-router) lists all of them.
 
-`clear router r0` clears everything except the gateway, the upstream DNS server, and the log level. To clear the first two, run `clear router r0 gw` and `clear router r0 upstream`. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
+`clear router r0` clears everything except the log level. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
 
 ## A first router
 
