@@ -118,6 +118,31 @@ minimega$ vm qmp web1 '{ "execute": "query-status" }'
 The [QEMU QMP reference](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html)
 documents the available commands.
 
+### QEMU monitor commands
+
+`vm hmp` runs one QEMU human monitor (HMP) command on a KVM VM and returns the
+output. Use it to examine a VM. The
+[QEMU Monitor](https://www.qemu.org/docs/master/system/monitor.html)
+documentation lists the HMP commands. For example, show the state of the VM
+`foo`, and then show its block devices:
+
+```minimega
+minimega$ vm hmp foo "info status"
+VM status: running
+minimega$ vm hmp foo "info block"
+```
+
+Each command is independent of the commands before it. HMP commands and their
+output can change between QEMU versions. For scripts, use `vm qmp`, which sends
+a QMP command and returns the JSON reply.
+
+minimega expands `$name` in a command as an environment variable. To send a `$`
+to QEMU, for example in a register name, put `.preprocess false` first:
+
+```minimega
+.preprocess false vm hmp foo "x/10i $eip"
+```
+
 ### Trusted Platform Module
 
 You can give a KVM VM a virtual TPM through a socket that
@@ -376,6 +401,7 @@ troubleshooting.
 - References:
     - [`vm launch`](../reference/minimega.md#vm-launch)
     - [`vm qmp`](../reference/minimega.md#vm-qmp)
+    - [`vm hmp`](../reference/minimega.md#vm-hmp)
     - [`vm serial`](../reference/minimega.md#vm-serial)
     - [`vm config baremetal`](../reference/minimega.md#vm-config-baremetal)
     - [`vm config tpm-socket`](../reference/minimega.md#vm-config-tpm-socket)
