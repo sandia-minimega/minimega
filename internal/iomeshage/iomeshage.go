@@ -677,7 +677,7 @@ func (iom *IOMeshage) destroyTempTransfer(filename string, err error) {
 	delete(iom.transfers, filename)
 	if err != nil {
 		for w := range iom.waiters {
-			if failedMatches(filename, w.path) {
+			if w.Matches(filename) {
 				w.errs[filename] = err
 			}
 		}
@@ -685,16 +685,15 @@ func (iom *IOMeshage) destroyTempTransfer(filename string, err error) {
 	iom.transferLock.Unlock()
 }
 
-// failedMatches reports whether the failed transfer name is file, or is below
-// file when file is a directory. The directory "." holds every file. Like Get,
-// failedMatches reads file relative to the files folder and expands globs.
-func failedMatches(name, file string) bool {
+// transferMatches reports whether the transfer name is file, matches the glob
+// file (unless literal), or is below a directory that does either.
+func transferMatches(name, file string, literal bool) bool {
 	name = filepath.Clean(name)
 	// the same rooted clean as cleanPath, made relative to match Rel
 	file, _ = filepath.Rel("/", filepath.Join("/", file))
 
 	// a literal name can hold glob characters, so compare it as text too
-	return name == file || strings.HasPrefix(name, file+string(filepath.Separator)) || under(name, file)
+	return name == file || strings.HasPrefix(name, file+string(filepath.Separator)) || !literal && under(name, file)
 }
 
 // under reports whether name, or a directory above it, matches the glob
@@ -720,8 +719,11 @@ func under(name, pattern string) bool {
 type Waiter struct {
 	iom  *IOMeshage
 	path string
-	errs map[string]error // guarded by iom.transferLock
-	once sync.Once
+	// literal is true if path is a local file, for which Get starts no
+	// transfer, so path is not matched as a glob.
+	literal bool
+	errs    map[string]error // guarded by iom.transferLock
+	once    sync.Once
 }
 
 // AddWaiter registers a waiter of file, a file, a directory, or a glob. Until
@@ -729,6 +731,10 @@ type Waiter struct {
 // of the files below it. Call it before Get, so that no failure comes too early.
 func (iom *IOMeshage) AddWaiter(file string) *Waiter {
 	w := &Waiter{iom: iom, path: file, errs: make(map[string]error)}
+	if iom.head == "" {
+		fi, err := os.Stat(iom.cleanPath(file))
+		w.literal = err == nil && !fi.IsDir()
+	}
 
 	iom.transferLock.Lock()
 	defer iom.transferLock.Unlock()
@@ -746,6 +752,11 @@ func (w *Waiter) Release() {
 
 		delete(w.iom.waiters, w)
 	})
+}
+
+// Matches reports whether the waiter waits for the transfer of the file name.
+func (w *Waiter) Matches(name string) bool {
+	return transferMatches(name, w.path, w.literal)
 }
 
 // Err returns the errors of the failed transfers that the waiter collected,

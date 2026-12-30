@@ -258,6 +258,47 @@ func TestWaiterExactName(t *testing.T) {
 	}
 }
 
+// Bug: a waiter of a local file whose name is also a glob got the error of
+// another file, but Get starts no transfer for a local file.
+func TestWaiterLocalFile(t *testing.T) {
+	for _, tt := range []struct {
+		name, head, file string
+		want             bool // the waiter waits for images/vm1.qcow2
+	}{
+		{"local file", "", "images/vm[1].qcow2", false},
+		{"local directory", "", "image[s]", true},
+		{"no local file", "", "images/v[m]1.qcow2", true},
+		{"file of the head node", "head", "images/vm[1].qcow2", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			iom, err := New(t.TempDir(), &meshage.Node{}, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// New starts a hasher for a head node, which outlives the test
+			iom.head, iom.hash = tt.head, tt.head != ""
+			for _, dir := range []string{"images", "image[s]"} {
+				if err := os.Mkdir(filepath.Join(iom.base, dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(iom.base, "images/vm[1].qcow2"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			w := iom.AddWaiter(tt.file)
+			defer w.Release()
+			fail(iom, t, "images/vm1.qcow2", errors.New("vm"))
+			if got := w.Matches("images/vm1.qcow2"); got != tt.want {
+				t.Errorf("waiter of %q matches: %v, want %v", tt.file, got, tt.want)
+			}
+			if got := w.Err() != nil; got != tt.want {
+				t.Errorf("waiter of %q has an error: %v, want %v", tt.file, got, tt.want)
+			}
+		})
+	}
+}
+
 // A waiter does not see a failure from before it was added, so an old failure
 // cannot fail a later wait.
 func TestWaiterIgnoresOldFailure(t *testing.T) {

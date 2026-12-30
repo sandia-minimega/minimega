@@ -44,8 +44,10 @@ const (
 	DEV_PER_VIRTIO = 30 // Max of 30 virtio ports/device (0 and 32 are reserved)
 
 	QMP_CONNECT_RETRY = 50
-	QMP_CONNECT_DELAY = 100
 )
+
+// qmpConnectDelay is the delay between attempts to connect to the QMP socket.
+var qmpConnectDelay = 100 * time.Millisecond
 
 type KVMConfig struct {
 	// Set the QEMU binary to invoke. A name or relative path is relative to the
@@ -316,7 +318,6 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 				continue
 			}
 
-			var ideCount int
 			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
@@ -326,15 +327,11 @@ func (vm *KVMConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VM
 					continue
 				}
 
-				if disk.Interface == "ide" || (disk.Interface == "" && DefaultKVMDiskInterface == "ide") {
-					ideCount += 1
-				}
-
 				// check for disk conflicts in a single VM
 				for _, d := range vm.Disks {
 					if disk.Path == d.Path {
-						log.Warnln(err) // ??
-						continue
+						log.Warn("disk %v appears more than once in the config", disk.Path)
+						break
 					}
 				}
 
@@ -486,10 +483,6 @@ func (vm *KvmVM) Flush() error {
 	return vm.BaseVM.Flush()
 }
 
-func (vm *KvmVM) Config() *BaseConfig {
-	return &vm.BaseConfig
-}
-
 func (vm *KvmVM) Start() (err error) {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -559,8 +552,6 @@ func (vm *KvmVM) Info(field string) (string, error) {
 	switch field {
 	case "vnc_port":
 		return strconv.Itoa(vm.VNCPort), nil
-	case "pid":
-		return strconv.Itoa(vm.Pid), nil
 	case "save":
 		return vm.MigratePath, nil
 	}
@@ -706,7 +697,11 @@ func (vm *KvmVM) Save(filename string) error {
 
 		// wait for drive-backup to finish
 		for {
-			if r, _ := vm.q.QueryBlockJobs(); len(r) == 0 {
+			r, err := vm.q.QueryBlockJobs()
+			if err != nil {
+				return err
+			}
+			if len(r) == 0 {
 				break
 			}
 			time.Sleep(time.Second * 1)
@@ -807,8 +802,6 @@ func (vm *KvmVM) Screenshot(size int) ([]byte, error) {
 }
 
 func (vm *KvmVM) connectQMP() (err error) {
-	delay := QMP_CONNECT_DELAY * time.Millisecond
-
 	for count := 0; count < QMP_CONNECT_RETRY; count++ {
 		vm.q, err = qmp.Dial(vm.path("qmp"))
 		if err == nil {
@@ -816,8 +809,8 @@ func (vm *KvmVM) connectQMP() (err error) {
 			return
 		}
 
-		log.Debug("qmp dial to %v : %v, redialing in %v", vm.ID, err, delay)
-		time.Sleep(delay)
+		log.Debug("qmp dial to %v : %v, redialing in %v", vm.ID, err, qmpConnectDelay)
+		time.Sleep(qmpConnectDelay)
 	}
 
 	// Never connected successfully
@@ -1020,10 +1013,10 @@ func (vm *KvmVM) launch() error {
 	// if using bidirectionalCopyPaste, error out if dependencies aren't met
 	if vmConfig.BidirectionalCopyPaste {
 		if err := checkVersion("qemu", MIN_QEMU_COPY_PASTE, qemuVersion); err != nil {
-			return fmt.Errorf("bidirectional-copy-paste not supported. Please disable: %v", err)
+			return vm.setErrorf("bidirectional-copy-paste not supported. Please disable: %v", err)
 		}
 		if err := checkQemuChardev("qemu-vdagent"); err != nil {
-			return fmt.Errorf("bidirectional-copy-paste not supported. Please disable: %v", err)
+			return vm.setErrorf("bidirectional-copy-paste not supported. Please disable: %v", err)
 		}
 	}
 
@@ -1058,6 +1051,8 @@ func (vm *KvmVM) launch() error {
 		Args:   append([]string{qemu}, args...),
 		Stdout: stdout,
 		Stderr: stderr,
+		// a child of a QEMU wrapper may hold the output open after a kill
+		WaitDelay: time.Second,
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -1073,14 +1068,11 @@ func (vm *KvmVM) launch() error {
 	vm.Pid = cmd.Process.Pid
 	log.Debug("vm %v has pid %v", vm.ID, vm.Pid)
 
-	// Channel to signal when the process has exited
-	var waitChan = make(chan bool)
-
-	vm.waitForExit(cmd.Process, waitChan)
-
 	if err := vm.connectQMP(); err != nil {
-		// Failed to connect to qmp so clean up the process
+		// Failed to connect to qmp so clean up the process. Wait also
+		// finishes copying the output to sErr.
 		cmd.Process.Kill()
+		cmd.Wait()
 		// Qemu stderr likely contains reason
 		return vm.setErrorf("unable to connect to qmp socket: %v. qemu output: %v", err, sErr.String())
 	}
@@ -1090,10 +1082,15 @@ func (vm *KvmVM) launch() error {
 	if err := vm.connectVNC(); err != nil {
 		// Failed to connect to vnc so clean up the process
 		cmd.Process.Kill()
+		cmd.Wait()
 
 		return vm.setErrorf("unable to connect to vnc shim: %v", err)
 	}
 
+	// Channel to signal when the process has exited
+	var waitChan = make(chan bool)
+
+	vm.waitForExit(cmd.Process, waitChan)
 	vm.waitToKill(cmd.Process, waitChan)
 
 	return nil
@@ -1159,6 +1156,9 @@ func (vm *KvmVM) waitForExit(p *os.Process, wait chan bool) {
 }
 
 func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
+	// a relaunch replaces vm.kill
+	kill := vm.kill
+
 	// Create goroutine to wait to kill the VM
 	go func() {
 		defer vm.cond.Signal()
@@ -1166,7 +1166,7 @@ func (vm *KvmVM) waitToKill(p *os.Process, wait chan bool) {
 		select {
 		case <-wait:
 			log.Info("VM %v exited", vm.ID)
-		case <-vm.kill:
+		case <-kill:
 			log.Info("Killing VM %v", vm.ID)
 			p.Kill()
 			<-wait
@@ -1332,7 +1332,7 @@ func (vm *KvmVM) Hotplug(f, version, serial string) error {
 
 	r, err = vm.q.USBDeviceAdd(hid, bus, serial)
 	if err = hmpResult(r, err); err != nil {
-		if _, derr := vm.q.DriveDel(hid); derr != nil {
+		if derr := hmpResult(vm.q.DriveDel(hid)); derr != nil {
 			log.Error("unable to remove drive %v: %v", hid, derr)
 		}
 		return fmt.Errorf("device_add: %v", err)
