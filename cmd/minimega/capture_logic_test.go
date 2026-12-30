@@ -40,6 +40,16 @@ func capTNamespace(t *testing.T, name string) *Namespace {
 	return ns
 }
 
+// capTBase gives the test a base folder, where a failed bridge command writes the
+// bridges file.
+func capTBase(t *testing.T) {
+	t.Helper()
+
+	old := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = old })
+}
+
 // capTCaptures gives ns an empty list of captures.
 func capTCaptures(t *testing.T, ns *Namespace) {
 	t.Helper()
@@ -165,6 +175,7 @@ func TestCaptureBlockedCapture(t *testing.T) {
 
 // Bug: the commands used the capture settings of a namespace with no lock.
 func TestCaptureConfigConcurrent(t *testing.T) {
+	capTBase(t)
 	ns := capTNamespace(t, "capture-config-concurrent")
 	ns.VMs.m = map[int]VM{0: captureTestVM("vm0")}
 	runCmdOK(t, ns, "capture pcap snaplen 100")
@@ -509,6 +520,7 @@ func TestCaptureRowsRunning(t *testing.T) {
 
 func TestCaptureCommandErrors(t *testing.T) {
 	noBridges(t)
+	capTBase(t)
 	ns := capTNamespace(t, "capture-errors")
 	ns.VMs.m = map[int]VM{0: captureTestVM("vm0")}
 	ns.addCapture(&netflowCapture{Bridge: "br", Path: "f"})

@@ -126,6 +126,8 @@ Do not acquire other minimega locks while holding one of these.
 - `captures.mu` protects the list of the captures and the settings for new
   captures. Do not hold it while you stop a capture or make its row, because
   both acquire the locks of the bridge.
+- `tapMu` protects the names of the host taps and of the mirrors. Use them only
+  with `addName`, `delName`, `hasName`, and `listNames`.
 
 Do not acquire other minimega locks while you hold one of them.
 
@@ -155,6 +157,13 @@ netflow writer opens or closes its output, which can take minutes.
 
 Destroying a bridge destroys its netflow object without `netflowLock`. A writer
 that opens its output during that time does not start.
+
+#### `stateMu`
+
+`stateMu` serializes writes of the `vlans`, `taps`, and `bridges` state files.
+Under it, acquire only the bridge and VLAN locks that the file contents need.
+`writeState` may be called with `namespaceLock` or `VM.lock` held, but not
+`tapMu`.
 
 ### Hierarchy of locks
 

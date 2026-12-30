@@ -299,6 +299,8 @@ func TestAddNICBadBridgeLeavesNoNIC(t *testing.T) {
 	// neither needs nor touches host networking
 	t.Setenv("PATH", t.TempDir())
 
+	capTBase(t)
+
 	vm, f := newTestKVM(t, func(map[string]interface{}) interface{} {
 		return ret("")
 	})

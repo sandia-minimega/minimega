@@ -7,7 +7,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,8 +17,6 @@ import (
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
-
-var VLANs = vlans.NewVLANs()
 
 // maxVLANUsers limits how many VLAN users an error message names.
 const maxVLANUsers = 10
@@ -152,6 +149,75 @@ var vlansCLISubHandlers = map[string]wrappedCLIFunc{
 	"blacklist": cliVLANsBlacklist,
 }
 
+// writeVLANState updates the vlans and taps files and the VM configs, which
+// store VLANs by alias, after an alias goes away.
+//
+// LOCK: The caller must not hold namespaceLock, vmLock, or the lock of a VM.
+func writeVLANState() {
+	// write the VM configs first so a crash before the next write loses no VLAN
+	for _, ns := range allNamespaces() {
+		ns.updateVLANAliases()
+	}
+
+	writeVLANFiles()
+}
+
+// writeVLANFiles writes the vlans and taps files. Unlike writeVLANState, it
+// does not wait for a launch.
+func writeVLANFiles() {
+	writeState("vlans", vlanInfo)
+	writeState("taps", hostTapInfo)
+}
+
+// updateVLANAliases updates the aliases of each VM in the namespace and writes
+// the config of each VM that changed.
+func (n *Namespace) updateVLANAliases() {
+	err := n.VMs.Apply(Wildcard, func(vm VM, _ bool) (bool, error) {
+		if !vm.updateVLANAliases() {
+			return false, nil
+		}
+
+		if err := writeVMConfig(vm); err != nil {
+			return true, fmt.Errorf("vm %v: %w", vm.GetID(), err)
+		}
+		return true, nil
+	})
+	if err != nil {
+		log.Warn("unable to update the vm configs in namespace %v: %v", n.Name, err)
+	}
+}
+
+func (vm *BaseVM) updateVLANAliases() bool {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	var changed bool
+	for i := range vm.Networks {
+		nic := &vm.Networks[i]
+		if nic.VLAN == DisconnectedVLAN || nic.Alias == strconv.Itoa(nic.VLAN) {
+			continue
+		}
+
+		if vlan, err := vlans.GetVLAN(vm.Namespace, nic.Alias); err != nil || vlan != nic.VLAN {
+			nic.Alias = vlanAlias(vm.Namespace, nic.VLAN)
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+// deleteVLANs removes the VLAN aliases of the namespace that start with prefix.
+// With no prefix, it also removes the range of the namespace.
+func (n *Namespace) deleteVLANs(prefix string) {
+	vlans.Delete(n.Name, prefix)
+
+	if prefix == "" && n.Name == DefaultNamespace {
+		// this namespace sets the default range, see cliVLANsRange
+		vlans.ResetRange()
+	}
+}
+
 func cliVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// Look for matching subhandler
 	if len(c.BoolArgs) > 0 {
@@ -181,7 +247,7 @@ func cliVLANsAdd(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	err = vlans.AddAlias(ns.Name, alias, vlan)
 	if err == nil {
 		// update file so that we have a copy of the vlans if minimega crashes
-		mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+		writeState("vlans", vlanInfo)
 
 		if c.Source == "" {
 			broadcastVLANAlias(ns.Name, alias, vlan)
@@ -206,7 +272,7 @@ func cliVLANsRange(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		if err != nil || err2 != nil {
 			return errors.New("expected integer values for min/max")
 		} else if max <= min {
-			return errors.New("expected min > max")
+			return errors.New("expected min < max")
 		}
 
 		return vlans.SetRange(name, min, max)
@@ -239,7 +305,13 @@ func cliVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			return errors.New("expected integer VLAN")
 		}
 
-		return vlans.Blacklist(vlan)
+		if err := vlans.Blacklist(vlan); err != nil {
+			return err
+		}
+
+		// the VLAN lost its alias, if it had one
+		writeVLANState()
+		return nil
 	}
 
 	// Must want to display the blacklisted VLANs
@@ -265,12 +337,13 @@ func cliClearVLANs(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 	if prefix == Wildcard {
 		log.Info("resetting VLAN state")
-		vlans.Default = vlans.NewVLANs()
+		vlans.Reset()
+		writeVLANState()
 		return nil
 	}
 
-	vlans.Delete(ns.Name, prefix)
-	mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+	ns.deleteVLANs(prefix)
+	writeVLANState()
 
 	return nil
 }
@@ -283,11 +356,8 @@ func cliClearVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Res
 		return errors.New("invalid VLAN (0 <= vlan < 4096)")
 	}
 
-	// "clear vlans all" can replace vlans.Default while this command runs
-	allocated := vlans.Default
-
 	// While the VLAN is held, commands cannot look it up and start to use it
-	release, err := allocated.HoldBlacklisted(vlan)
+	release, err := vlans.Default.HoldBlacklisted(vlan)
 	if err != nil {
 		return err
 	}
@@ -307,11 +377,11 @@ func cliClearVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Res
 		return fmt.Errorf("VLAN %v is in use by %v", vlan, strings.Join(users, ", "))
 	}
 
-	if err := allocated.Unblacklist(vlan); err != nil {
+	if err := vlans.Default.Unblacklist(vlan); err != nil {
 		return err
 	}
 
-	mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+	writeState("vlans", vlanInfo)
 
 	return nil
 }
@@ -516,11 +586,11 @@ func bondsUseVLAN(bonds []BondConfig, vlan int) bool {
 // current namespace (completes across namespaces if prefix includes
 // vlans.AliasSep).
 func cliVLANSuggest(ns *Namespace, prefix string) []string {
-	if !strings.Contains(prefix, vlans.AliasSep) {
-		prefix = ns.Name + vlans.AliasSep + prefix
+	if strings.Contains(prefix, vlans.AliasSep) {
+		return vlans.GetAliases(prefix)
 	}
 
-	res := vlans.GetAliases(ns.Name)
+	res := vlans.GetAliases(ns.Name + vlans.AliasSep + prefix)
 
 	for i, v := range res {
 		res[i] = strings.TrimPrefix(v, ns.Name+vlans.AliasSep)

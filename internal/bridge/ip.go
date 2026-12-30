@@ -151,6 +151,8 @@ func DestroyTap(name string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
+	delete(keptQos, name)
+
 	return destroyTap(name)
 }
 

@@ -172,6 +172,19 @@ func TestAddBondOneTap(t *testing.T) {
 	if len(b.bonds) != 0 {
 		t.Errorf("bonds after the last tap left: %v", b.bonds)
 	}
+
+	// Bug: ovs-vsctl refused such a name with no quotes
+	for _, name := range []string{"a:b", "a=b", "a[b"} {
+		b, m, _ := bondModel(t)
+		if err := b.AddTap("t"+name, "", 5, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.AddBond(name, "active-backup", "off", false, map[string]int{"t" + name: 5}, 40); err != nil {
+			t.Errorf("bond %v: %v", name, err)
+			continue
+		}
+		checkTags(t, m, map[string]int{name: 40, "t0": 10, "t1": 20, "t2": 30})
+	}
 }
 
 // A DeleteBond that failed after del-port lost the taps, and a retry failed.

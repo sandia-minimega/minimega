@@ -86,6 +86,10 @@ type VM interface {
 
 	UpdateNetworks()
 
+	// updateVLANAliases replaces the alias of each network whose alias no
+	// longer resolves to its VLAN. It returns true if it replaced one.
+	updateVLANAliases() bool
+
 	// NetworkConnect updates the VM's config to reflect that it has been
 	// connected to the specified VLAN and Bridge.
 	NetworkConnect(int, int, string) error
@@ -753,6 +757,12 @@ func (vm *BaseVM) ClearQos(tap uint) error {
 		return fmt.Errorf("invalid tap index specified: %d", tap)
 	}
 	nc := vm.Networks[tap]
+
+	// the next connect restores the QoS of a disconnected interface
+	if nc.VLAN == DisconnectedVLAN && bridges.RemoveKeptQos(nc.Tap) {
+		return nil
+	}
+
 	b, err := getBridge(nc.Bridge)
 	if err != nil {
 		return err
@@ -860,7 +870,7 @@ func (vm *BaseVM) connectTap(dst *bridge.Bridge, nic *NetConfig, vlan int) error
 
 	nic.Alias, nic.Bridge, nic.VLAN = vlanAlias(vm.Namespace, vlan), dst.Name, vlan
 
-	return err
+	return errors.Join(err, dst.RestoreQos(nic.Tap))
 }
 
 // vlanAlias returns the string that lookupVLAN resolves to vlan in the
@@ -1202,7 +1212,10 @@ func (vm *BaseVM) createInstancePathAlias() error {
 func writeVMConfig(vm VM) error {
 	log.Info("writing vm config")
 
-	// cc or the exit of the VM can change the tags at the same time
+	// the alias of a VM's VLAN may be gone by the time it starts
+	vm.updateVLANAliases()
+
+	// cc or the VM's exit may change the tags concurrently
 	vm = vm.Copy()
 
 	name := filepath.Join(vm.GetInstancePath(), "config")

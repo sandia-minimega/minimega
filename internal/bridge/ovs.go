@@ -150,6 +150,17 @@ func ovsPortBridge(port string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// ovsInterfaceType returns the type of an interface, which is empty for a
+// device that Open vSwitch did not create.
+func ovsInterfaceType(name string) (string, error) {
+	out, err := ovsCmdWrapper([]string{"get", "Interface", name, "type"})
+	if err != nil {
+		return "", fmt.Errorf("get interface type failed: %w", err)
+	}
+
+	return strings.Trim(strings.TrimSpace(out), `"`), nil
+}
+
 // ovsDelPort removes a port from an openvswitch bridge.
 func ovsDelPort(bridge, tap string) error {
 	// --if-exists: a port that is already gone is not an error

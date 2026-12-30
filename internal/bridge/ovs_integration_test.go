@@ -387,6 +387,49 @@ func TestOVSBridgeAdopt(t *testing.T) {
 	}
 }
 
+// Bug: after a recovery, a host tap with the name of a trunk or tunnel port took the
+// port off the bridge and reported success.
+func TestOVSHostTapOnOldPort(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl", "ovs-ofctl")
+
+	const name, trunk = "mmtop", "mmtop_trunk"
+	first, br := newOVSBridge(t, name)
+	addLink(t, trunk)
+	if err := br.AddTrunk(trunk); err != nil {
+		t.Fatal(err)
+	}
+	if err := br.AddTunnel(TunnelVXLAN, "192.0.2.1", "7"); err != nil {
+		t.Fatal(err)
+	}
+	tunnel := first.Info()[0].Tunnels[0]
+	host, err := br.CreateHostTap("mmtop_host", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the next minimega has no record of the ports
+	second := NewBridges(name, "mmtop_u%v", "mmtop_c%v")
+	t.Cleanup(func() { second.Destroy() })
+	adopted, err := second.GetExisting(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{trunk, tunnel} {
+		uuid := ovsGet(t, "get", "Port", port, "_uuid")
+		want := "port " + port + " already exists and is not a host tap"
+		if got, err := adopted.CreateHostTap(port, 6); err == nil || err.Error() != want {
+			t.Errorf("CreateHostTap(%v) = %q, %v, want %q", port, got, err, want)
+		}
+		wantColumns(t, map[string]string{"Port " + port + " _uuid": uuid})
+	}
+
+	if _, err := adopted.CreateHostTap(host, 6); err != nil {
+		t.Errorf("CreateHostTap with the name of an old host tap = %v, want nil", err)
+	}
+	wantColumns(t, map[string]string{"Port " + host + " tag": "6", "Interface " + host + " type": "internal"})
+	wantPorts(t, name, trunk, tunnel, host)
+}
+
 func TestOVSPorts(t *testing.T) {
 	testenv.RequirePrivileged(t, "ovs-vsctl", "ovs-ofctl")
 

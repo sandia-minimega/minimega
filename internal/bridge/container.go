@@ -41,6 +41,7 @@ func (b *Bridge) CreateContainerTap(tap, ns, mac string, vlan, index int) (strin
 	err := createVeth(tap, iface, ns)
 	if err == nil {
 		created = true
+		delete(keptQos, tap)
 		err = upInterface(tap, false)
 	}
 	if err == nil {

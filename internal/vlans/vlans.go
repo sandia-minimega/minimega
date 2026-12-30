@@ -40,6 +40,9 @@ type VLANs struct {
 
 	ranges map[string]*Range
 
+	// start is the default range that Reset and ResetRange restore
+	start Range
+
 	// held contains the blacklisted VLANs that are being removed from the
 	// blacklist and the ID of each hold
 	held   map[int]uint64
@@ -49,17 +52,18 @@ type VLANs struct {
 }
 
 func NewVLANs() *VLANs {
+	start := Range{
+		Min:  VLANStart,
+		Max:  VLANEnd,
+		Next: VLANStart,
+	}
+
 	return &VLANs{
 		byVLAN:  make(map[int]Alias),
 		byAlias: make(map[Alias]int),
 		held:    make(map[int]uint64),
-		ranges: map[string]*Range{
-			"": &Range{
-				Min:  VLANStart,
-				Max:  VLANEnd,
-				Next: VLANStart,
-			},
-		},
+		start:   start,
+		ranges:  map[string]*Range{"": &start},
 	}
 }
 
@@ -196,15 +200,16 @@ func (v *VLANs) GetAlias(vlan int) (Alias, error) {
 	return Alias{}, ErrUnallocated
 }
 
-// GetAliases returns a list of aliases with the given prefix.
+// GetAliases returns a list of aliases with the given prefix, including their
+// namespace.
 func (v *VLANs) GetAliases(prefix string) []string {
 	v.Lock()
 	defer v.Unlock()
 
 	res := []string{}
 	for a := range v.byAlias {
-		if strings.HasPrefix(a.String(), prefix) {
-			res = append(res, a.Value)
+		if s := a.String(); strings.HasPrefix(s, prefix) {
+			res = append(res, s)
 		}
 	}
 
@@ -292,6 +297,47 @@ func (v *VLANs) SetRange(namespace string, min, max int) error {
 	}
 
 	return nil
+}
+
+// SetStartRange sets the default range. Reset and ResetRange go back to it.
+func (v *VLANs) SetStartRange(min, max int) error {
+	if err := v.SetRange("", min, max); err != nil {
+		return err
+	}
+
+	v.Lock()
+	defer v.Unlock()
+
+	v.start = Range{Min: min, Max: max, Next: min}
+
+	return nil
+}
+
+// Reset removes the aliases, the blacklist, and the ranges, and restores the
+// default range. It keeps the holds, but an alias can get a held VLAN.
+func (v *VLANs) Reset() {
+	v.Lock()
+	defer v.Unlock()
+
+	clear(v.byVLAN)
+	clear(v.byAlias)
+	clear(v.ranges)
+	v.resetRange()
+}
+
+// ResetRange restores the default range. It does not check the namespace
+// ranges, which the default range skips.
+func (v *VLANs) ResetRange() {
+	v.Lock()
+	defer v.Unlock()
+
+	v.resetRange()
+}
+
+// resetRange should only be invoked if the caller has acquired the lock for v.
+func (v *VLANs) resetRange() {
+	start := v.start
+	v.ranges[""] = &start
 }
 
 // GetRanges returns a copy of the ranges currently in use.
@@ -537,6 +583,15 @@ func Delete(namespace, alias string) {
 }
 func SetRange(prefix string, min, max int) error {
 	return Default.SetRange(prefix, min, max)
+}
+func SetStartRange(min, max int) error {
+	return Default.SetStartRange(min, max)
+}
+func Reset() {
+	Default.Reset()
+}
+func ResetRange() {
+	Default.ResetRange()
 }
 func GetRanges() map[string]Range {
 	return Default.GetRanges()

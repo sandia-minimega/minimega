@@ -309,10 +309,10 @@ func (b Bridges) Info() []BridgeInfo {
 		}
 		sort.Strings(info.Mirrors)
 
-		// Populate VLANs
+		// Populate VLANs, skipping the unknown (negative) VLAN of a recovered tap
 		vlans := map[int]bool{}
 		for _, tap := range br.taps {
-			if !tap.capture && !tap.Defunct {
+			if !tap.capture && !tap.Defunct && tap.VLAN >= 0 {
 				vlans[tap.VLAN] = true
 			}
 		}
@@ -448,13 +448,13 @@ func (b Bridges) FindTap(t string) (Tap, error) {
 }
 
 // FindMirror finds the bridge that has a mirror to the tap with the specified
-// name. The mirror stays on its bridge when the tap is removed.
+// name. A mirror that Open vSwitch failed to remove stays on its bridge.
 func (b Bridges) FindMirror(name string) (*Bridge, bool) {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
 	for _, br := range b.bridges {
-		if br.mirrors[name] {
+		if !br.destroyed() && br.mirrors[name] {
 			return br, true
 		}
 	}

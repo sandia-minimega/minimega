@@ -75,11 +75,12 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 	}
 
 	if len(interfaces) == 1 {
-		// add-bond wants two interfaces or more, and a bond can lose all but one
+		// add-bond needs two or more interfaces, and a bond can be down to one.
+		// ovs-vsctl rejects an unquoted name such as a:b.
 		iface := bond[len(bond)-1]
 		bond = []string{
-			"--", "--id=@i", "create", "interface", "name=" + iface,
-			"--", "--id=@p", "create", "port", "name=" + name, "interfaces=@i",
+			"--", "--id=@i", "create", "interface", fmt.Sprintf("name=%q", iface),
+			"--", "--id=@p", "create", "port", fmt.Sprintf("name=%q", name), "interfaces=@i",
 			"--", "add", "bridge", b.Name, "ports", "@p",
 		}
 	}
@@ -95,9 +96,17 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 	// can't avoid looping over interfaces twice...
 	// at least it won't ever be a big slice
 	for iface := range interfaces {
+		// a mirror does not follow its tap into the bond
+		b.dropTapMirrors(iface)
+
 		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = name
 			b.taps[iface] = tap
+
+			// the bond exists, so only log a tc error
+			if err := tap.applyQos(); err != nil {
+				log.Error("%v", err)
+			}
 		} else {
 			// not really ever expected to happen...
 			log.Error("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)
@@ -162,6 +171,10 @@ func (b *Bridge) deleteBond(name string) error {
 
 		if tap, ok := b.taps[iface]; ok {
 			tap.Bond = ""
+
+			if err := tap.applyQos(); err != nil {
+				log.Error("%v", err)
+			}
 		} else {
 			// not really ever expected to happen...
 			log.Error("well this is awkward... tap %v isn't known on bridge %v", iface, b.Name)

@@ -419,8 +419,8 @@ func TestTapDeleteAfterBridgeDestroy(t *testing.T) {
 	}
 }
 
-// Removing the output tap of a mirror, as "vm net disconnect" does, leaves the
-// mirror on its bridge, so clearing the mirrors must still delete it.
+// Removing the output tap of a mirror also removes the mirror. After an error
+// the mirror stays on its bridge, and clearing the mirrors tries again.
 func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -449,11 +449,10 @@ func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 			}
 			ns.Mirrors[tap] = true
 
+			t.Setenv("FAKE_TOOLS_FAIL", tt.fail)
 			if err := br.RemoveTap(tap); err != nil {
 				t.Fatal(err)
 			}
-
-			t.Setenv("FAKE_TOOLS_FAIL", tt.fail)
 			err = mirrorDelete(ns, Wildcard)
 
 			if want := "get mirror mirror-" + tap + " "; !strings.Contains(calls(), want) {

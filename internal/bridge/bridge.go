@@ -75,6 +75,10 @@ type Bridge struct {
 	// reapTaps retries them.
 	leftMirrors map[string]bool
 
+	// tapMirrors records the source and owner of each tap mirror by its output
+	// tap. An entry is only valid while the output tap is in mirrors.
+	tapMirrors map[string]tapMirror
+
 	// bondChan is a reference to the bondChan from the Bridges struct that
 	// this Bridge was created on.
 	bondChan chan string
@@ -173,6 +177,8 @@ type Tap struct {
 	IP6 string // Snooped IPv6 address
 
 	*qos // Quality-of-service constraints
+
+	qosUnknown bool // Set when the device may have a qdisc not recorded in qos
 
 	stats []tapStat
 }

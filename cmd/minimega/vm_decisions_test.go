@@ -219,16 +219,16 @@ printf 'Network devices:\nname "e1000", bus PCI\nname "virtio-net-pci", bus PCI\
 	want[1].Alias, want[1].VLAN, want[1].Bridge = "", DisconnectedVLAN, ""
 	clone(want)
 
-	// the VLAN of an alias can change after the launch
+	// the VM keeps its VLAN when the alias goes to another one, and so does the clone
 	runCmdOK(t, ns, "clear vlans lan2")
 	if err := vlans.Default.AddAlias(ns.Name, "lan2", 104); err != nil {
 		t.Fatal(err)
 	}
-	want[0].VLAN = 104
+	want[0].Alias = "102"
 	clone(want)
 
 	// the commands of the active configuration work with a disconnected interface
-	text := "[br1,lan2," + mac + " disconnected br0,lan1,virtio-net-pci,qinq other//lan," + mac + ",virtio-net-pci]"
+	text := "[br1,102," + mac + " disconnected br0,lan1,virtio-net-pci,qinq other//lan," + mac + ",virtio-net-pci]"
 	runCmdOK(t, ns, "vm config save s")
 	for _, tc := range []struct{ cmd, want string }{
 		{"vm config restore s", text},
@@ -299,7 +299,7 @@ func TestCloneMACAfterRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			vm.lock.Unlock()
-			recTVM(t, ns, 7, map[string]string{"name": "vm7", "state": "QUIT", "taps": "cft0\ncft1\ncft2"})
+			vm.UUID = recTVM(t, ns, 7, map[string]string{"name": "vm7", "state": "QUIT", "taps": "cft0\ncft1\ncft2"})
 			vm.instancePath = filepath.Join(*f_base, "7")
 			if err := writeVMConfig(vm); err != nil {
 				t.Fatal(err)

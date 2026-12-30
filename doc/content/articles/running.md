@@ -230,16 +230,18 @@ recovery does the following:
   process is gone comes back as `QUIT`.
 - It reattaches the taps and bonds of the VM to their bridges.
 
-Recovery handles only KVM VMs. It skips Android VMs with a warning and does not
-adopt containers.
+Recovery handles only KVM VMs. It skips containers, Android VMs, and any saved
+state that it cannot use, and logs the reason for each. The directory of a
+skipped VM stays in the base directory.
 
 The daemon attempts recovery whenever `-recover` is set, with or without
 `-force`. Both flags remove a stale socket, and `-force -recover` then adopts
 what it finds.
 
 !!! warning
-    Do not enable `MM_RECOVER` permanently in `minimega.conf`. If the saved
-    state is inconsistent, recovery fails the start.
+    Do not enable `MM_RECOVER` permanently in `minimega.conf`. The daemon starts
+    even when recovery skips damaged state, and the processes of the skipped VMs
+    can still run.
 
 ## Shell completion
 

@@ -22,6 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -721,7 +722,30 @@ func TestVMConfigReadErrors(t *testing.T) {
 		}
 	}
 
+	// an unknown alias does not end the read
+	vmTVLANs(t)
 	c := NewVMConfig()
+	err := c.ReadConfig(strings.NewReader(qemu+"vm config networks br,gone1 100 br,gone2,qinq\nvm config bonds 0,2,active-backup\n"+
+		"vm config uuid u-1\nvm config filesystem /rootfs\n"), "vmc-test")
+	if want := `invalid VLAN "gone1": unallocated`; !errors.Is(err, vlans.ErrUnallocated) || err.Error() != want {
+		t.Errorf("unknown aliases: error %v, want %q", err, want)
+	}
+	want := NetConfigs{
+		{Alias: "gone1", VLAN: UnknownVLAN, Bridge: "br", Driver: DefaultKVMDriver},
+		{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: DefaultKVMDriver},
+		{Alias: "gone2", VLAN: UnknownVLAN, Bridge: "br", Driver: DefaultKVMDriver, QinQ: true},
+	}
+	if d := cmp.Diff(want, c.Networks); d != "" {
+		t.Errorf("networks after an unknown alias (-want +got):\n%s", d)
+	}
+	if len(c.Bonds) != 1 || c.Bonds[0].Bridge != "br" || c.Bonds[0].VLAN != UnknownVLAN {
+		t.Errorf("bonds after an unknown alias = %+v, want one on br with VLAN %v", c.Bonds, UnknownVLAN)
+	}
+	if c.UUID != "u-1" || c.FilesystemPath != "/rootfs" {
+		t.Errorf("UUID %q and filesystem %q after an unknown alias, want u-1 and /rootfs", c.UUID, c.FilesystemPath)
+	}
+
+	c = NewVMConfig()
 	if err := c.ReadConfig(vmcTSeeker{strings.NewReader("")}, "vmc-test"); err == nil || err.Error() != "no seek" {
 		t.Errorf("failed seek: error %v", err)
 	}

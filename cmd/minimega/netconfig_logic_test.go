@@ -41,6 +41,12 @@ func TestNetConfigsSavedForm(t *testing.T) {
 		{`vm config networks "a lan`, []string{`"a`, "lan"}, false},
 		{"vm config networks", nil, false},
 	} {
+		// the reader does not allocate a VLAN
+		for _, alias := range tc.aliases {
+			if _, err := lookupVLAN("vmc-test", alias); err != nil {
+				t.Fatal(err)
+			}
+		}
 		c := vmcTRead(t, []byte(qemu+tc.line+"\n"))
 
 		var got []string

@@ -70,6 +70,7 @@ func (b *Bridge) CreateTap(tap, mac string, vlan int) (string, error) {
 	err := createTap(tap)
 	if err == nil {
 		created = true
+		delete(keptQos, tap)
 		err = upInterface(tap, false)
 	}
 	if err == nil {
@@ -171,6 +172,8 @@ func (b *Bridge) RecoverTap(tap, mac string, lan int, host bool) error {
 		VLAN:   lan,
 		MAC:    mac,
 		Host:   host,
+
+		qosUnknown: true,
 	}
 
 	return nil
@@ -198,6 +201,24 @@ func (b *Bridge) addTap(tap, mac string, lan int, host bool) error {
 
 	err := ovsAddPort(b.Name, tap, lan, host)
 	if err == errAlreadyExists {
+		if _, bond := b.bonds[tap]; bond || b.trunks[tap] || b.tunnels[tap] {
+			return fmt.Errorf("%v is a trunk, tunnel, or bond port of bridge %v", tap, b.Name)
+		}
+
+		// a host tap only replaces a port left by an earlier minimega: its host
+		// tap (internal), or a VM tap port that a reboot left with no device
+		if host {
+			typ, err := ovsInterfaceType(tap)
+			if err != nil {
+				return fmt.Errorf("port %v already exists: %w", tap, err)
+			}
+
+			_, err = os.Lstat(filepath.Join("/sys/class/net", tap))
+			if typ != "internal" && (typ != "" || err == nil) {
+				return fmt.Errorf("port %v already exists and is not a host tap", tap)
+			}
+		}
+
 		// Special case -- tap is already on bridge... try to remove it first
 		// and then add it again.
 		log.Info("tap %v is already on bridge, adding again", tap)
@@ -234,13 +255,14 @@ func (b *Bridge) SetTapQinQ(tap string, outer int) error {
 }
 
 // DestroyTap removes a tap from the bridge and marks it as defunct. See
-// `Bridge.ReapTaps` to clean up defunct taps. If the tap is a mirror, it
-// cleans up the mirror too.
+// `Bridge.ReapTaps` to clean up defunct taps. It also removes the tap mirrors
+// from and to the tap.
 func (b *Bridge) DestroyTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
 	mirrorErr := b.dropMirror(tap)
+	b.dropTapMirrors(tap)
 
 	// always destroy the tap, even if removing the mirror failed
 	if err := b.destroyTap(tap); err != nil {
@@ -296,7 +318,8 @@ func (b *Bridge) destroyTap(t string) error {
 }
 
 // RemoveTap removes a tap from the bridge but doesn't remove the underlying
-// device so that it may be added to another bridge. See `Bridge.AddTap`.
+// device so that it may be added to another bridge. See `Bridge.AddTap`. It
+// also removes its tap mirrors. See `Bridge.RestoreQos` to restore its QoS.
 func (b *Bridge) RemoveTap(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -340,6 +363,12 @@ func (b *Bridge) RemoveTap(tap string) error {
 	}
 
 	delete(b.taps, tap)
+	b.dropTapMirrors(tap)
+
+	// a tap with no QoS keeps the entry of an earlier RemoveTap
+	if t.qos != nil {
+		keptQos[tap] = t.qos
+	}
 
 	return nil
 }
