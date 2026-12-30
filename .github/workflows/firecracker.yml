@@ -1,16 +1,14 @@
 name: Firecracker
 on:
+  # Branches other than master run through pull_request only, so a push to an
+  # open pull request starts one run, not two. workflow_dispatch runs a branch
+  # that has no pull request. A push to master has no path filter, because
+  # release.yml needs a run for each commit.
   push:
-    paths:
-      - "cmd/**"
-      - "internal/**"
-      - "pkg/**"
-      - "go.mod"
-      - "go.sum"
-      - "misc/firecracker/**"
-      - "tests/firecracker/**"
-      - ".github/workflows/firecracker.yml"
+    branches: [master]
   pull_request:
+    # closed: only to cancel this PR's runs (see concurrency); jobs skip it
+    types: [opened, synchronize, reopened, closed]
     paths:
       - "cmd/**"
       - "internal/**"
@@ -26,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: firecracker-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -49,6 +47,7 @@ env:
 jobs:
   functional:
     name: Functional tests (${{ matrix.fs }})
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -237,10 +236,11 @@ jobs:
             shift
             "$@" > "${d}/${out}" 2>&1
           }
-          save vm-info.txt sudo bin/minimega -base "$MM_BASE" -e 'vm info'
-          save cc-clients.txt sudo bin/minimega -base "$MM_BASE" -e 'cc clients'
-          save cc-commands.txt sudo bin/minimega -base "$MM_BASE" -e 'cc commands'
+          # first: a minimega that does not answer must not cost the logs
           sudo cp "$MM_LOG" /tmp/mm.stdout "$d/"
+          save vm-info.txt sudo timeout 30 bin/minimega -base "$MM_BASE" -e 'vm info'
+          save cc-clients.txt sudo timeout 30 bin/minimega -base "$MM_BASE" -e 'cc clients'
+          save cc-commands.txt sudo timeout 30 bin/minimega -base "$MM_BASE" -e 'cc commands'
           if sudo test -d "${FC_DIR}/vm"; then
             sudo find "${FC_DIR}/vm" -maxdepth 2 -type f \( -name 'console.log*' -o -name 'firecracker.log*' -o -name jailer.log \) -exec cp --parents -t "$d" {} +
           fi
