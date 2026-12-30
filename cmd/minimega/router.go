@@ -32,7 +32,7 @@ type Router struct {
 	IPs          [][]string     // positional ip address (index 0 is the first listed network in vm config net)
 	Loopbacks    map[int]string //loopback where it takes index number from interface command as key
 	logLevel     string
-	updateIPs    bool // only update IPs if we've made changes
+	updateIPs    bool // the guest must remove its old IPs first
 	dhcp         map[string]*dhcp
 	dns          map[string][]string
 	upstream     string
@@ -47,7 +47,7 @@ type Router struct {
 	fw           *fw
 
 	// ipsCommand is the ID of the cc command that applies the last commit, or
-	// 0 when that commit has no IPs
+	// 0 if that commit does not flush the IPs
 	ipsCommand int
 }
 
@@ -369,19 +369,20 @@ func (r *Router) writeConfig(out io.Writer) error {
 	// log level
 	fmt.Fprintf(w, "log level %v\n", r.logLevel)
 
-	// only writeout ip changes if it's changed from the last commit in
-	// order to avoid upsetting existing connections the device may have
+	// only flush the ips if they changed from the last commit in order to
+	// avoid upsetting existing connections the device may have
 	if r.updateIPs {
-		// ips
 		fmt.Fprintf(w, "ip flush\n") // no need to manage state - just start over
-		for i, j := range r.IPs {
-			for _, k := range j {
-				fmt.Fprintf(w, "ip add %v %v\n", i, k)
-			}
+	}
+	// always write the ips: a rebooted guest runs only the last commit, and a
+	// running guest keeps the ips it already has
+	for i, j := range r.IPs {
+		for _, k := range j {
+			fmt.Fprintf(w, "ip add %v %v\n", i, k)
 		}
-		for _, v := range r.Loopbacks {
-			fmt.Fprintf(w, "ip add lo %v\n", v)
-		}
+	}
+	for _, v := range r.Loopbacks {
+		fmt.Fprintf(w, "ip add lo %v\n", v)
 	}
 
 	// dnsmasq
@@ -533,8 +534,8 @@ func (r *Router) writeConfig(out io.Writer) error {
 	return w.Flush()
 }
 
-// ipsPending reports if the last commit had IPs and nothing shows that the
-// guest ran it. The user can delete its commands, which have the prefix.
+// ipsPending reports if the last commit flushes the IPs and the guest is not
+// known to have run it. The user can delete its cc commands, which have prefix.
 func (r *Router) ipsPending(cc *ron.Server, prefix string) bool {
 	if r.ipsCommand == 0 {
 		return false
@@ -644,7 +645,7 @@ func (r *Router) Commit(ns *Namespace) error {
 
 	prefix := fmt.Sprintf("minirouter-%v", r.vm.GetName())
 
-	// this commit replaces the last one, so it must have the IPs too
+	// this commit replaces the last one, so it must flush the IPs too
 	if r.ipsPending(ns.ccServer, prefix) {
 		r.updateIPs = true
 	}
@@ -1346,13 +1347,16 @@ func (r *Router) RADDel(subnet string) error {
 	return nil
 }
 
-// checkNextHop returns an error for a next hop that the guest drops, or that BIRD
-// refuses together with its whole config.
-func checkNextHop(network, nh string) error {
+// checkStaticRoute returns an error for a network or a next hop that the guest
+// would drop, or that would make BIRD reject its whole config.
+func checkStaticRoute(network, nh string) error {
+	if p, err := netip.ParsePrefix(network); err != nil || p != p.Masked() {
+		return fmt.Errorf("invalid network: %v, want a network address such as 12.0.0.0/24", network)
+	}
 	v6 := strings.Contains(network, ":")
 
 	if nh == "0" || nh == "null" {
-		// the guest puts a reject route only in the config of the IPv4 bird
+		// an older minirouter puts a reject route only in the IPv4 bird config
 		if v6 {
 			return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
 		}
@@ -1373,7 +1377,7 @@ func checkNextHop(network, nh string) error {
 // Adds a static routes for the router
 // These can be standard routes or named routes that can referenced by Bird
 func (r *Router) RouteStaticAdd(network, nh, name string) error {
-	if err := checkNextHop(network, nh); err != nil {
+	if err := checkStaticRoute(network, nh); err != nil {
 		return err
 	}
 

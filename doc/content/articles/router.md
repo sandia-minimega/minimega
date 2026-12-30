@@ -94,7 +94,7 @@ router r0 dhcp 10.0.0.0 range 10.0.0.100 10.0.0.200
 router r0 commit
 ```
 
-Each commit sends the complete description, so a change to a running router is another commit. To see what the router is doing, run `router r0 log level debug` before the next commit. `router r0 rid 10.0.0.1` sets the router ID that OSPF and BGP use.
+Each commit sends the complete description, so a change to a running router is another commit. A router VM that reboots gets its last commit again. A commit that changes any address removes and re-adds all of them, and an interface that uses DHCP gets a new lease. To see what the router is doing, run `router r0 log level debug` before the next commit. `router r0 rid 10.0.0.1` sets the router ID that OSPF and BGP use.
 
 ### Interfaces
 
@@ -360,6 +360,8 @@ After you commit every router, every client can reach every other client. If a r
 Before a commit can reach the router, `vm info` must show `cc_active` true for the router VM. If it does not, the image does not start miniccc or the serial channel is missing (see [Command and Control (cc)](cc.md)).
 
 A router that accepts addresses but does not forward has forwarding turned off: you did not pass the `preinit` to the busybox container, or the init of the KVM image did not set `net.ipv4.ip_forward`.
+
+The log at the end of the `router r0` output shows the errors of the router VM, such as the configuration line that bird or dnsmasq rejects.
 
 If routes never appear, check that `bird` and `bird6` exist in the image, and that no other instance of them or of dnsmasq was already running when minirouter started.
 

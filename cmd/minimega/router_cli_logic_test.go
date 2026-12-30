@@ -200,6 +200,11 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr route static 2001:db8::/64 fe80::1%eth0", "invalid next hop: fe80::1%eth0, want an IP address, or 0 to reject the traffic"},
 		{"router rtr route static 9.0.0.0/8 2001:db8::7", "invalid next hop: 2001:db8::7, want the IP version of 9.0.0.0/8"},
 		{"router rtr route static 2001:db8::/64 10.0.0.7 out", "invalid next hop: 10.0.0.7, want the IP version of 2001:db8::/64"},
+		// Bug: BIRD refused its whole config for a network that is not a prefix.
+		{"router rtr route static 12.0.0.5/24 10.0.0.7", "invalid network: 12.0.0.5/24, want a network address such as 12.0.0.0/24"},
+		{"router rtr route static 12.0.0.0 10.0.0.7 out", "invalid network: 12.0.0.0, want a network address such as 12.0.0.0/24"},
+		{"router rtr route static 2001:db8::1/64 2001:db8::7", "invalid network: 2001:db8::1/64, want a network address such as 12.0.0.0/24"},
+		{"router rtr route static x 0", "invalid network: x, want a network address such as 12.0.0.0/24"},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},
 		{"router rtr fw accept in 0 10.0.0.1:x tcp", "validating fw destination port x: " + notNumber},
