@@ -540,6 +540,49 @@ func TestSendFilesDrive(t *testing.T) {
 	}
 }
 
+// windowsToSlash is filepath.ToSlash on Windows.
+func windowsToSlash(path string) string { return strings.ReplaceAll(path, `\`, "/") }
+
+// Bug: on Windows, "cc recv" of a path with no drive gave one file on the host,
+// with backslashes in its name. On Linux, such a name is correct.
+func TestSendFilesBackslash(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, `Users\x\f`), nil, 0640); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { setEncoder(nil) })
+
+	send := func(want string) {
+		t.Helper()
+		var buf bytes.Buffer
+		setEncoder(gob.NewEncoder(&buf))
+		if err := sendFiles(1, []string{dir + "/U*"}, newSession(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimPrefix(lastSent(t, &buf).File.Name, strings.TrimPrefix(dir, "/")+"/"); got != want {
+			t.Errorf("name of the file = %q, want %q", got, want)
+		}
+	}
+	send(`Users\x\f`)
+	setVar(t, &toSlash, windowsToSlash)
+	send("Users/x/f")
+}
+
+func TestHostName(t *testing.T) {
+	setVar(t, &toSlash, windowsToSlash)
+
+	for _, tc := range []struct{ volume, rel, want string }{
+		{"", `Users\x\f`, "Users/x/f"},
+		{"C:", `Users\x\f`, "C/Users/x/f"},
+		// the host refuses a name that starts with "/"
+		{`\\server\share`, `x\f`, "server/share/x/f"},
+	} {
+		if got := hostName(tc.volume, tc.rel); got != tc.want {
+			t.Errorf("hostName(%q, %q) = %q, want %q", tc.volume, tc.rel, got, tc.want)
+		}
+	}
+}
+
 // Bug: the rest of a file went to the next connection, and the command
 // reported a success for a file that did not arrive.
 func TestSendFilesFailsWhenConnectionLost(t *testing.T) {

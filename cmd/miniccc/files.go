@@ -53,8 +53,22 @@ func sendFiles(ID int, files []string, s *session) error {
 	return errors.Join(errs...)
 }
 
-// volumeName is a variable, because it finds a volume only on Windows.
-var volumeName = filepath.VolumeName
+// Tests replace these: both do nothing except on Windows.
+var (
+	volumeName = filepath.VolumeName
+	toSlash    = filepath.ToSlash
+)
+
+// hostName returns the name sent to the host for the file rel on volume.
+func hostName(volume, rel string) string {
+	if volume != "" {
+		// C:\f and D:\f are different files
+		rel = strings.TrimSuffix(volume, ":") + "/" + rel
+	}
+
+	// a network share starts with "//", which the host rejects
+	return strings.TrimPrefix(toSlash(rel), "//")
+}
 
 func sendFile(ID int, filename string, s *session) error {
 	log.Debug("sendFile: %v for command %v", filename, ID)
@@ -80,10 +94,7 @@ func sendFile(ID int, filename string, s *session) error {
 		if m.Error != "" {
 			failed = fmt.Errorf("file %v: %v", filename, m.Error)
 		}
-		if drive := volumeName(filename); drive != "" {
-			// C:\f and D:\f are different files
-			m.File.Name = strings.TrimSuffix(drive, ":") + "/" + filepath.ToSlash(m.File.Name)
-		}
+		m.File.Name = hostName(volumeName(filename), m.File.Name)
 		return s.send(m)
 	})
 
