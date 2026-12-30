@@ -215,9 +215,15 @@ func (vms *VMs) FindVM(s string) VM {
 	return vms.findVM(s)
 }
 
+// parseVMID parses a VM ID. Only the canonical form is an ID: 007 is a name.
+func parseVMID(s string) (id int, ok bool) {
+	id, err := strconv.Atoi(s)
+	return id, err == nil && strconv.Itoa(id) == s
+}
+
 // findVM assumes vms.mu is held.
 func (vms *VMs) findVM(s string) VM {
-	if id, err := strconv.Atoi(s); err == nil {
+	if id, ok := parseVMID(s); ok {
 		if vm, ok := vms.m[id]; ok {
 			return vm
 		}
@@ -611,9 +617,11 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 	if err != nil {
 		return []error{err}
 	}
+	if len(vals) == 0 {
+		return []error{vmNotFound(target)}
+	}
 	for _, v := range vals {
-		id, err := strconv.Atoi(v)
-		if err == nil {
+		if id, ok := parseVMID(v); ok {
 			ids[id] = true
 		} else {
 			names[v] = true

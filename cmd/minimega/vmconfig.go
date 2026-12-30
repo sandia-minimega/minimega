@@ -87,7 +87,7 @@ type BaseConfig struct {
 	// when launching VMs in a namespace.
 	//
 	// Default: -1
-	Coschedule int64
+	Coschedule int64 `validate:"validCoschedule"`
 
 	// Enable/disable serial command and control layer for this VM.
 	//
@@ -348,9 +348,9 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
-			for _, spec := range specs {
+			for i, spec := range specs {
 				bond, err := ParseBondConfig(spec)
 				if err != nil {
 					log.Warnln(err) // ??
@@ -383,6 +383,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				}
 
 				bond.Raw = spec
+				bond.saved = i
 
 				vm.Bonds = append(vm.Bonds, *bond)
 			}
@@ -424,6 +425,14 @@ func validColocate(vmConfig VMConfig, s string) error {
 	return nil
 }
 
+func validCoschedule(_ VMConfig, n int64) error {
+	if n < -1 {
+		return fmt.Errorf("invalid coschedule limit: %v (must be >= -1)", n)
+	}
+
+	return nil
+}
+
 // parseMapConfig parses a "vm config <field> <key> [value]" line written by a
 // map field's WriteConfig. Key and value are Go-quoted when written. Lines from
 // older versions have an unquoted key; their value is the rest of the line
@@ -439,7 +448,7 @@ func parseMapConfig(line string) (key, value string) {
 		}
 	}
 
-	// WriteConfig uses %q, so only a double-quoted key is the new format;
+	// WriteConfig always quotes, so only a double-quoted key is the new format;
 	// a legacy key can start with ' or ` and must stay literal
 	rest = strings.TrimSpace(rest)
 	if q, err := strconv.QuotedPrefix(rest); err == nil && rest[0] == '"' && (len(q) == len(rest) || unicode.IsSpace(rune(rest[len(q)]))) {

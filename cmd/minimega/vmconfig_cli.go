@@ -7,7 +7,8 @@ package main
 import (
 	"errors"
 	"fmt"
-	"strconv"
+	"maps"
+	"slices"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -39,8 +40,9 @@ To clone the configuration of an existing VM:
 	vm config clone <vm name>
 
 Clone reparses the original network "vm config net". If the cloned VM was
-configured with a static MAC, the VM config will not be launchable. Clone also
-clears the UUID.
+configured with a static MAC, a VM launched with the config has the same MAC.
+minimega then logs a warning only if both VMs are on the same host and the same
+VLAN. Clone also clears the UUID.
 
 Calling clear vm config will clear all VM configuration options, but will not
 remove saved configurations.
@@ -322,7 +324,7 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 
 		// List the save configs
-		for k := range ns.savedVMConfig {
+		for _, k := range slices.Sorted(maps.Keys(ns.savedVMConfig)) {
 			resp.Response += fmt.Sprintln(k)
 		}
 
@@ -330,12 +332,12 @@ func cliVMConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	} else if c.BoolArgs["clone"] {
 		// Clone the config of an existing vm, search across the namespace
 		name := c.StringArgs["vm"]
-		id, err := strconv.Atoi(name)
+		id, isID := parseVMID(name)
 
 		var found VM
 
 		for _, vm := range globalVMs(ns) {
-			if err == nil && id == vm.GetID() {
+			if isID && id == vm.GetID() {
 				found = vm
 			} else if name == vm.GetName() {
 				found = vm

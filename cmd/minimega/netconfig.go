@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -184,7 +185,7 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 			return nil, errors.New("malformed netspec")
 		}
 	case 4:
-		if isQinQ(f[3]) && isMAC(f[1]) {
+		if isQinQ(f[3]) && isMAC(f[1]) && isDriver(f[2]) {
 			// vlan, mac, driver, qinq
 			v, m, d, q = f[0], f[1], f[2], true
 		} else if isQinQ(f[3]) && isMAC(f[2]) {
@@ -289,6 +290,10 @@ type BondConfig struct {
 	// Created is true after the bond is added to its bridge. It is exported so
 	// that the VMs in mesh responses keep it.
 	Created bool `json:"-"`
+
+	// saved is the position in the saved config, counting the bonds that the
+	// reader skipped. Only recovery uses it.
+	saved int
 }
 
 type BondConfigs []BondConfig
@@ -355,7 +360,7 @@ func (b BondConfigs) String() string {
 
 func (b BondConfigs) WriteConfig(w io.Writer) error {
 	if len(b) > 0 {
-		_, err := fmt.Fprintf(w, "vm config bonds %v\n", b)
+		_, err := fmt.Fprintf(w, "vm config bonds %v\n", quoteArgs(b))
 		return err
 	}
 
@@ -445,7 +450,7 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 		}
 	}
 
-	if ifaces == nil {
+	if len(ifaces) == 0 {
 		return nil, errors.New("malformed bondspec")
 	}
 
@@ -463,6 +468,10 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	if len(rest) > 0 {
 		n, rest = rest[0], rest[1:]
+
+		if isNoFallback(n) {
+			return nil, errors.New("no-lacp-fallback must follow the LACP mode in bondspec")
+		}
 	}
 
 	if len(rest) > 0 {
@@ -482,11 +491,19 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 			return nil, fmt.Errorf("invalid interface index %s provided in bondspec", iface)
 		}
 
+		if slices.Contains(indexes[:i], idx) {
+			return nil, fmt.Errorf("interface index %d appears twice in bondspec", idx)
+		}
+
 		indexes[i] = idx
 	}
 
 	if l == "" {
 		l = defaultLACP
+	}
+
+	if b == "balance-tcp" && l == "off" {
+		return nil, errors.New("LACP mode must be set to active or passive for balance-tcp bond mode")
 	}
 
 	return &BondConfig{

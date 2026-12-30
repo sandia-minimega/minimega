@@ -13,6 +13,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -129,15 +131,16 @@ const mapTemplate = `{
 		if c.StringArgs["key"] == "" {
 			var b bytes.Buffer
 
-			for k, v := range ns.vmConfig.{{ .Field }} {
-				fmt.Fprintf(&b, "%v -> %v\n", k, v)
+			for _, k := range slices.Sorted(maps.Keys(ns.vmConfig.{{ .Field }})) {
+				fmt.Fprintf(&b, "%v -> %v\n", k, ns.vmConfig.{{ .Field }}[k])
 			}
 
 			r.Response = b.String()
 			return nil
 		}
 
-		if c.StringArgs["value"] == "" {
+		value, ok := c.StringArgs["value"]
+		if !ok{{ if .Path }} || value == ""{{ end }} {
 			if ns.vmConfig.{{ .Field }} != nil {
 				r.Response = ns.vmConfig.{{ .Field }}[c.StringArgs["key"]]
 			}
@@ -149,17 +152,15 @@ const mapTemplate = `{
 		}
 
 		{{ if .Validate }}
-		if err := {{.Validate}}(ns.vmConfig, c.StringArgs["key"], c.StringArgs["value"]); err != nil {
+		if err := {{.Validate}}(ns.vmConfig, c.StringArgs["key"], value); err != nil {
 			return err
 		}
 		{{ end }}
 
 		{{ if .Path }}
-		v := checkPath(c.StringArgs["value"])
-
-		ns.vmConfig.{{ .Field }}[c.StringArgs["key"]] = v
+		ns.vmConfig.{{ .Field }}[c.StringArgs["key"]] = checkPath(value)
 		{{ else }}
-		ns.vmConfig.{{ .Field }}[c.StringArgs["key"]] = c.StringArgs["value"]
+		ns.vmConfig.{{ .Field }}[c.StringArgs["key"]] = value
 		{{ end }}
 
 		return nil
@@ -297,15 +298,23 @@ func (v *{{ $type }} ) WriteConfig(w io.Writer) error {
 			}
 		{{- else if eq .Type "map" }}
 			for k, v := range v.{{ .Field }} {
-				fmt.Fprintf(w, "vm config {{ .ConfigName }} %q %q\n", k, v)
+				fmt.Fprintf(w, "vm config {{ .ConfigName }} %v %v\n", forceQuoteArg(k), forceQuoteArg(v))
 			}
-		{{- else if eq .Type "string" "int64" "uint64"}}
+		{{- else if eq .Type "string" }}
+			if v.{{ .Field }} != {{ .Default }} {
+				fmt.Fprintf(w, "vm config {{ .ConfigName }} %v\n", quoteArg(v.{{ .Field }}))
+			}
+		{{- else if eq .Type "int64" "uint64" }}
 			if v.{{ .Field }} != {{ .Default }} {
 				fmt.Fprintf(w, "vm config {{ .ConfigName }} %v\n", v.{{ .Field }})
 			}
 		{{- else if eq .Type "slice"}}
 			if len(v.{{ .Field }}) > 0 {
-				fmt.Fprintf(w, "vm config {{ .ConfigName }} %v\n", quoteJoin(v.{{ .Field }}, " "))
+				fmt.Fprint(w, "vm config {{ .ConfigName }}")
+				for _, s := range v.{{ .Field }} {
+					fmt.Fprintf(w, " %v", quoteArg(s))
+				}
+				fmt.Fprintln(w)
 			}
 		{{- else }}
 			if err := v.{{ .Field }}.WriteConfig(w); err != nil {
@@ -327,12 +336,12 @@ func (v *{{ $type }} ) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) er
 			continue
 		}
 
-		config := strings.Fields(line)[2:]
+		config := splitArgs(line)[2:]
 		if len(config) == 0 {
 			continue
 		}
 		if len(config) == 1 {
-			config = append(config, "") // WriteConfig writes an empty value as nothing
+			config = append(config, "") // an older version wrote an empty value as nothing
 		}
 		field := config[0]
 
@@ -354,7 +363,7 @@ func (v *{{ $type }} ) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) er
 			{{- else if eq .Type "uint64" }}
 			v.{{ .Field }}, _ = strconv.ParseUint(config[1], 10, 64)
 			{{- else if eq .Type "slice" }}
-			v.{{ .Field }} = fieldsQuoteEscape("\"", strings.Join(config[1:], " "))
+			v.{{ .Field }} = config[1:]
 			{{- else }}
 			if err := v.ReadFieldConfig(strings.NewReader(line), "{{ .ConfigName }}", ns, vmConfig); err != nil {
 				return err
