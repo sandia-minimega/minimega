@@ -18,6 +18,7 @@ PACKAGES=(
     libpcap-dev        # gopacket
     bash
     cpio
+    dnsmasq-base       # dnsmasq
     e2fsprogs          # mkfs.ext4
     fdisk              # sfdisk
     findutils          # find
@@ -35,8 +36,9 @@ PACKAGES=(
 
 # The commands that the tests look up through the tool gate of internal/testenv.
 COMMANDS=(
-    bash blockdev cpio find gzip ip lsmod mkfs.ext4 modprobe mount ovs-vsctl
-    python3 qemu-img qemu-nbd qemu-system-x86_64 sfdisk ssh-keygen taskset tc zcat
+    bash blockdev cpio dnsmasq find gzip ip lsmod mkfs.ext4 modprobe mount
+    ovs-vsctl python3 qemu-img qemu-nbd qemu-system-x86_64 sfdisk ssh-keygen
+    taskset tc zcat
 )
 
 "${SUDO[@]}" apt-get update
