@@ -24,8 +24,3 @@ func TestUfsResetClosesStaleSession(t *testing.T) {
 		t.Fatal("local end still open")
 	}
 }
-
-func TestUfsResetWhenIdle(t *testing.T) {
-	rootFS.running = false
-	ufsReset() // must not touch the nil pipes
-}

@@ -99,6 +99,11 @@ func (f *File) Write(fpath string) error {
 
 // SendFile sends a file in chunks using the send func.
 func SendFile(dir, fpath string, ID int, chunkSize int64, send func(m *Message) error) error {
+	return SendFileFrom(os.Open, dir, fpath, ID, chunkSize, send)
+}
+
+// SendFileFrom is SendFile with a function that opens the file.
+func SendFileFrom(open func(string) (*os.File, error), dir, fpath string, ID int, chunkSize int64, send func(m *Message) error) error {
 	rel, err := filepath.Rel(dir, fpath)
 	if err != nil {
 		return err
@@ -115,7 +120,7 @@ func SendFile(dir, fpath string, ID int, chunkSize int64, send func(m *Message) 
 		})
 	}
 
-	f, err := os.Open(fpath)
+	f, err := open(fpath)
 	if err != nil {
 		log.Error("cannot open file %v: %v", fpath, err)
 		return sendError(err)

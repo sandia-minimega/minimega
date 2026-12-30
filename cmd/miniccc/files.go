@@ -12,6 +12,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -19,8 +22,9 @@ import (
 )
 
 // sendFiles reads the files and sends them in multiple chunks to the server.
-// It tries every file and returns all errors.
-func sendFiles(ID int, files []string) error {
+// It tries every file and returns all errors. The files fail if s loses its
+// connection: a new one lacks the first chunks.
+func sendFiles(ID int, files []string, s *session) error {
 	var errs []error
 
 	// expand and try to read each of the files
@@ -39,7 +43,7 @@ func sendFiles(ID int, files []string) error {
 		}
 
 		for _, name := range names {
-			if err := sendFile(ID, name); err != nil {
+			if err := sendFile(ID, name, s); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -49,22 +53,91 @@ func sendFiles(ID int, files []string) error {
 	return errors.Join(errs...)
 }
 
-func sendFile(ID int, filename string) error {
+// volumeName is a variable, because it finds a volume only on Windows.
+var volumeName = filepath.VolumeName
+
+func sendFile(ID int, filename string, s *session) error {
 	log.Debug("sendFile: %v for command %v", filename, ID)
+
+	// check before the open, which can already trigger a device
+	if fi, err := os.Stat(filename); err == nil && isEndless(fi) {
+		return fmt.Errorf("file %v: %w", filename, errEndless)
+	}
 
 	// SendFile reports a file that it cannot read to the server and then
 	// returns nil. Keep that error for the response of the command.
 	var failed error
 
+	path, err := absPath(filename)
+	if err != nil {
+		return err
+	}
+	// on Windows, a path with a drive is not below "/"
+	root := volumeName(path) + string(filepath.Separator)
+
 	// TODO: Change PART_SIZE based on memory size?
-	err := ron.SendFile("/", filename, ID, ron.PART_SIZE, func(m *ron.Message) error {
+	err = ron.SendFileFrom(openFile, root, path, ID, ron.PART_SIZE, func(m *ron.Message) error {
 		if m.Error != "" {
 			failed = fmt.Errorf("file %v: %v", filename, m.Error)
 		}
-		return sendMessage(m)
+		if drive := volumeName(filename); drive != "" {
+			// C:\f and D:\f are different files
+			m.File.Name = strings.TrimSuffix(drive, ":") + "/" + filepath.ToSlash(m.File.Name)
+		}
+		return s.send(m)
 	})
 
 	return errors.Join(err, failed)
+}
+
+var errEndless = errors.New("cannot send a named pipe or a character device")
+
+// isEndless reports whether a read of the file may never return: a named pipe
+// waits for a writer, and a device such as /dev/zero has no end.
+func isEndless(fi os.FileInfo) bool {
+	return fi.Mode()&(os.ModeNamedPipe|os.ModeCharDevice) != 0
+}
+
+// leaseLimit is how long openFile waits for a program that holds a lease on the
+// file. Linux breaks a lease after 45 s by default.
+const leaseLimit = time.Minute
+
+// openFile checks the open file, since a guest user can swap it after the Stat
+// in sendFile. O_NONBLOCK keeps the open of a named pipe from waiting for a writer.
+func openFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	for start := time.Now(); errors.Is(err, syscall.EAGAIN) && time.Since(start) < leaseLimit; {
+		time.Sleep(100 * time.Millisecond)
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	fi, err := f.Stat()
+	if err == nil && isEndless(fi) {
+		err = errEndless
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+
+	return f, nil
+}
+
+// absPath is filepath.Abs without the Clean: after a symlink, ".." is the
+// parent of the target.
+func absPath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Abs(path) // handles \dir and C:file
+	}
+
+	dir, err := os.Getwd()
+	return dir + "/" + path, err
 }
 
 // How long to wait for the next chunk of a file before we give up.
