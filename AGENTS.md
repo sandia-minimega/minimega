@@ -111,7 +111,8 @@ Regenerate these files; do not edit them.
 `vmconfiger` reads the `BaseConfig`, `KVMConfig`, `ContainerConfig`, and
 `AndroidConfig` structs. To add a `vm config` field, add a struct field of type
 `string`, `int64`, `uint64`, `bool`, `[]string`, or `map[string]string`. Other
-types need hand-written handlers and `WriteConfig` code. The field's
+types need hand-written handlers and `WriteConfig` code, and a case in
+`cmd/vmconfiger/generator.go`, or `go generate` fails. The field's
 comment becomes the help text, and a last comment line `Default: <value>` sets
 the default. Also add the field to the `String()` method of the struct, or
 `vm config` does not print it. For a slice or map field, also make a deep copy

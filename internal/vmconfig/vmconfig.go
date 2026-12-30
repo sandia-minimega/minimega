@@ -186,7 +186,9 @@ func parse(f io.Reader, path string, chain []source, c *Config) error {
 			return fmt.Errorf("%v malformed config %s, expected string, got %s", s.Pos(), s.TokenText(), scanner.TokenString(tok))
 		}
 
-		v := strings.Trim(s.TokenText(), "\"`")
+		// after a read error, the string can be unterminated
+		v := s.TokenText()
+		v = strings.TrimSuffix(v[1:], v[:1])
 		d := strings.Fields(v)
 
 		if !c.matches(constraints) {

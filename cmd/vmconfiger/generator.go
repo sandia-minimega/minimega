@@ -6,12 +6,15 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
 	"go/token"
+	"go/types"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +58,21 @@ type Generator struct {
 
 	// mapping from type to list of fields
 	fields map[string][]Field
+
+	found []string // types that handleNode found
+	err   error    // errors from the templates and handleNode
+}
+
+func (g *Generator) write(out string) error {
+	if err := g.Run(); err != nil {
+		return err
+	}
+	src, err := g.Format()
+	if err != nil {
+		return err
+	}
+
+	return os.WriteFile(out, src, 0644)
 }
 
 func (g *Generator) Printf(format string, args ...interface{}) {
@@ -63,22 +81,20 @@ func (g *Generator) Printf(format string, args ...interface{}) {
 
 func (g *Generator) Execute(name string, data interface{}) {
 	if err := g.template.ExecuteTemplate(&g.buf, name, data); err != nil {
-		log.Error("executing %v: %v", name, err)
+		g.err = errors.Join(g.err, fmt.Errorf("executing %v: %w", name, err))
 	}
 }
 
 // Format returns the gofmt-ed contents of the Generator's buffer.
-func (g *Generator) Format() []byte {
+func (g *Generator) Format() ([]byte, error) {
 	src, err := format.Source(g.buf.Bytes())
 	if err != nil {
 		// Should never happen, but can arise when developing this code.
-		// The user can compile the output to see the error.
-		log.Error("invalid Go generated: %s", err)
-		log.Error("compile the package to analyze the error")
-		return g.buf.Bytes()
+		log.Debug("generated code:\n%s", g.buf.Bytes())
+		return nil, fmt.Errorf("invalid Go generated (see -level debug): %w", err)
 	}
 
-	return src
+	return src, nil
 }
 
 func (g *Generator) Run() error {
@@ -131,7 +147,13 @@ func (g *Generator) Run() error {
 		}
 	}
 
-	return nil
+	for _, name := range g.types {
+		if !slices.Contains(g.found, name) {
+			g.err = errors.Join(g.err, fmt.Errorf("no type %q", name))
+		}
+	}
+
+	return g.err
 }
 
 func (g *Generator) handleNode(node ast.Node) bool {
@@ -151,18 +173,20 @@ func (g *Generator) handleNode(node ast.Node) bool {
 		}
 		if !match {
 			log.Debug("skipping %v", tspec.Name)
-			return true
+			continue
 		}
+		g.found = append(g.found, tspec.Name.Name)
 
 		strct, ok := tspec.Type.(*ast.StructType)
 		if !ok {
-			log.Fatal("%v is not a struct", tspec.Name)
+			g.err = errors.Join(g.err, fmt.Errorf("%v is not a struct", tspec.Name))
+			continue
 		}
 
 		log.Info("found %v", tspec.Name)
 		strctName := tspec.Name.String()
 
-		for _, field := range strct.Fields.List {
+		for _, field := range g.namedFields(strctName, strct) {
 			log.Info("%#v", field)
 			name := field.Names[0].Name
 			if !ast.IsExported(name) {
@@ -225,6 +249,7 @@ func (g *Generator) handleNode(node ast.Node) bool {
 					log.Error("unhandled type: %v", typ)
 					unhandled = true
 					zero = "nil"
+					g.unsupported(strctName, name, typ)
 				}
 
 				f := Field{
@@ -253,6 +278,7 @@ func (g *Generator) handleNode(node ast.Node) bool {
 				v, ok := typ.Elt.(*ast.Ident)
 				if !ok || v.Name != "string" {
 					log.Error("unhandled type: []%v", typ.Elt)
+					g.unsupported(strctName, name, typ)
 					g.fields[strctName] = append(g.fields[strctName], Field{
 						Field:      name,
 						ConfigName: configName,
@@ -296,6 +322,7 @@ func (g *Generator) handleNode(node ast.Node) bool {
 				v2, ok2 := typ.Value.(*ast.Ident)
 				if !ok || v.Name != "string" || !ok2 || v2.Name != "string" {
 					log.Error("unhandled type: %v", typ)
+					g.unsupported(strctName, name, typ)
 					g.fields[strctName] = append(g.fields[strctName], Field{
 						Field:      name,
 						ConfigName: configName,
@@ -338,6 +365,7 @@ func (g *Generator) handleNode(node ast.Node) bool {
 				g.Execute("map", f)
 			case *ast.StructType:
 				log.Error("unhandled struct type for %v: %v", name, typ)
+				g.unsupported(strctName, name, typ)
 				g.fields[strctName] = append(g.fields[strctName], Field{
 					Field:      name,
 					ConfigName: configName,
@@ -347,6 +375,7 @@ func (g *Generator) handleNode(node ast.Node) bool {
 				})
 			default:
 				log.Error("unhandled type for %v: %v", name, typ)
+				g.unsupported(strctName, name, typ)
 				g.fields[strctName] = append(g.fields[strctName], Field{
 					Field:      name,
 					ConfigName: configName,
@@ -359,6 +388,28 @@ func (g *Generator) handleNode(node ast.Node) bool {
 	}
 
 	return false
+}
+
+// unsupported records an error for a field whose type has no template.
+func (g *Generator) unsupported(strct, field string, typ ast.Expr) {
+	g.err = errors.Join(g.err, fmt.Errorf("%v.%v: the type %v is not supported", strct, field, types.ExprString(typ)))
+}
+
+// namedFields returns the fields of the struct name, one per field name.
+func (g *Generator) namedFields(name string, strct *ast.StructType) []*ast.Field {
+	var fields []*ast.Field
+	for _, field := range strct.Fields.List {
+		if len(field.Names) == 0 {
+			g.err = errors.Join(g.err, fmt.Errorf("%v: embedded fields are not supported", name))
+		}
+		for _, ident := range field.Names { // as in "A, B string"
+			f := *field
+			f.Names = []*ast.Ident{ident}
+			fields = append(fields, &f)
+		}
+	}
+
+	return fields
 }
 
 // getDefault parses out the "Default: X" in s. If no default is found, d is

@@ -15,6 +15,7 @@ import (
 	"testing/iotest"
 
 	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
@@ -72,6 +73,14 @@ packages = "bash"`},
 			name:  "unknown escape in a string",
 			files: map[string]string{"head.conf": `postbuild = "grep \d"`},
 			want:  Config{Postbuilds: []string{`grep \d`}},
+		},
+		{
+			// Bug: the quotes at the ends of a raw string were lost.
+			name: "quotes at the ends of a string",
+			files: map[string]string{
+				"head.conf": "postbuild = `echo \"a b\"`\npostbuild = \"`date`\"\npostbuild = `\"/a b\" c`\npostbuild = ``",
+			},
+			want: Config{Postbuilds: []string{`echo "a b"`, "`date`", `"/a b" c`, ""}},
 		},
 		{
 			name:  "line comment with no line break",
@@ -478,6 +487,7 @@ func TestParseReadErrorBeforeEnd(t *testing.T) {
 	}{
 		{"string", `packages = "a`},
 		{"raw string", "packages = `a"},
+		{"start of a string", `packages = "`},
 		{"comment", "/* a"},
 	}
 
@@ -653,6 +663,26 @@ func FuzzReadConfig(f *testing.F) {
 		}
 		if len(c.Parents) != 0 {
 			t.Errorf("got parents %q, want none", c.Parents)
+		}
+	})
+}
+
+// A command in a raw string stays as it is.
+func TestReadConfigRawString(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "head.conf")
+	rapid.Check(t, func(t *rapid.T) {
+		// the scanner refuses a NUL, and a BOM at the start of the file only
+		want := strings.NewReplacer("`", "'", "\x00", " ").Replace(rapid.String().Draw(t, "command"))
+		if err := os.WriteFile(path, []byte("postbuild = `"+want+"`"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		c, err := ReadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff([]string{want}, c.Postbuilds); diff != "" {
+			t.Errorf("postbuild (-want +got):\n%s", diff)
 		}
 	})
 }
