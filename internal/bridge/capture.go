@@ -237,6 +237,10 @@ func (b *Bridge) Capture(fname string, config ...CaptureConfig) (int, error) {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
+	if b.destroyed() {
+		return 0, fmt.Errorf("bridge %v is destroyed", b.Name)
+	}
+
 	var c CaptureConfig
 	if len(config) > 0 {
 		c = config[0]

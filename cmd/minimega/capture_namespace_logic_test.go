@@ -227,7 +227,7 @@ func TestNSCaptureFullFileError(t *testing.T) {
 	}
 	endTestHead(hc, "ghost")
 
-	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
+	rows := runCmd(t, ns, "capture pcap delete namespace 1")[0].Tabular
 	if state, err := capTState(t, rows); state != nscapture.StateFailed || !strings.Contains(err, "file already closed") {
 		t.Errorf("state %v with error %q, want failed with the error of the close", state, err)
 	}
@@ -283,7 +283,7 @@ func TestNSCaptureFIFO(t *testing.T) {
 	ns := capTNamespace(t, "nscapture-fifo")
 	hc := capTFIFOHead(t, ns)
 
-	runCmdOK(t, ns, "capture pcap delete namespace 1")
+	runCmdErr(t, ns, "capture pcap delete namespace 1")
 	polltest.Within(t, "the end of the capture", func() { <-hc.done })
 	if state, err := capTState(t, hc.rows()); state != nscapture.StateFailed || !strings.Contains(err, "i/o timeout") {
 		t.Errorf("state %v with error %q, want failed with the timeout of the write", state, err)
@@ -314,7 +314,7 @@ func TestNSCaptureFIFOStopError(t *testing.T) {
 	ns := capTNamespace(t, "nscapture-fifo-error")
 
 	capTFIFOHead(t, ns)
-	rows := runCmdOK(t, ns, "capture pcap delete namespace 1")[0].Tabular
+	rows := runCmd(t, ns, "capture pcap delete namespace 1")[0].Tabular
 	if state, err := capTState(t, rows); state != nscapture.StateFailed || !strings.Contains(err, "i/o timeout") {
 		t.Errorf("state %v with error %q after the delete, want failed with the timeout of the write", state, err)
 	}
@@ -378,8 +378,10 @@ func TestClearCaptureNSError(t *testing.T) {
 func TestNSCaptureDestroyLogs(t *testing.T) {
 	const heads = 10
 
-	capTShort(t, 5*time.Second, time.Second)
-	nsCaptureDestroyWait = 200 * time.Millisecond
+	const wait = 200 * time.Millisecond
+
+	// the wait ends before the captures do
+	capTShort(t, 5*time.Second, wait-5*time.Second)
 	logged := cliTLog(t)
 
 	var list []*headCapture
@@ -392,8 +394,8 @@ func TestNSCaptureDestroyLogs(t *testing.T) {
 
 	start := time.Now()
 	nsCaptureDestroy("nscapture-destroy")
-	if d := time.Since(start); d > heads*nsCaptureDestroyWait*3/4 {
-		t.Errorf("the destroy of %d captures took %v, want one wait of %v", heads, d, nsCaptureDestroyWait)
+	if d := time.Since(start); d > heads*wait*3/4 {
+		t.Errorf("the destroy of %d captures took %v, want one wait of %v", heads, d, wait)
 	}
 	if n := logged("did not stop in time"); n != heads {
 		t.Errorf("%d warnings of a timeout, want %d", n, heads)
@@ -463,7 +465,7 @@ func TestNSCaptureAddHostsError(t *testing.T) {
 	ns.setHosts(map[string]bool{})
 	ns.ccServer = &ron.Server{}
 	ns.ccAutoUpdate.Store(ccAutoUpdateTrue)
-	newTestHead(t, ns.Name, 1, nil)
+	hc := newTestHead(t, ns.Name, 1, nil)
 
 	want := fmt.Sprintf("namespace capture 1: start on new hosts: %v: bridge br: mirror limit", hostname)
 	if got := runCmd(t, ns, "ns add-hosts localhost")[0].Error; got != want {
@@ -472,6 +474,92 @@ func TestNSCaptureAddHostsError(t *testing.T) {
 	if !ns.hostSet()[hostname] || !ns.ccServer.AutoUpdate() {
 		t.Errorf("hosts %v with auto-update %v, want this host and its setting", ns.hostSet(), ns.ccServer.AutoUpdate())
 	}
+
+	// Bug: a second add-hosts did not start the capture on the host
+	runCmdOK(t, ns, "ns add-hosts localhost")
+	m := nsMembers.get(memberKey{ns: ns.Name, head: hostname, id: hc.id, token: hc.token})
+	if m == nil || !slices.Equal(hc.getHosts(), []string{hostname}) {
+		t.Fatalf("after a second add-hosts, the capture has the hosts %v and the member %v, want this host", hc.getHosts(), m)
+	}
+	stopTestMember(t, m)
+}
+
+// A host whose member started stays in the capture when another host fails.
+func TestNSCaptureAddHostsPart(t *testing.T) {
+	fail := true
+	cmds := capTRun(t, func(string) minicli.Responses {
+		if fail {
+			return minicli.Responses{{Host: "h1"}, {Host: "h2", Error: "mirror limit"}}
+		}
+		return minicli.Responses{{Host: "h2"}, {Host: "h3"}}
+	})
+	ns := capTNamespace(t, "nscapture-addhosts-part")
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "f"), nil, "h1", "h2", "h3")
+	hosts := []string{"h1", "h2", "h3"}
+	hc.delHosts(hosts)
+	t.Cleanup(func() { hc.delHosts(hosts) }) // the end of the capture does not wait for them
+
+	want := "namespace capture 1: start on new hosts: h2: mirror limit; h3: no response"
+	if err := nsCaptureAddHosts(ns, hosts); err == nil || err.Error() != want {
+		t.Errorf("first add: %v, want %v", err, want)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, []string{"h1"}) {
+		t.Errorf("hosts after the first add: %v, want h1", got)
+	}
+
+	fail = false
+	if err := nsCaptureAddHosts(ns, hosts); err != nil {
+		t.Errorf("second add: %v", err)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, hosts) {
+		t.Errorf("hosts after the second add: %v, want %v", got, hosts)
+	}
+	got := cmds()
+	if len(got) != 2 || !strings.Contains(got[1], `mesh send "h2","h3" `) || !strings.HasSuffix(got[1], " gen=2") {
+		t.Errorf("commands %q, want a second start on h2 and h3 only", got)
+	}
+}
+
+// An error of mesh send has the name of this host, whose member did start.
+func TestNSCaptureAddHostsMeshError(t *testing.T) {
+	capTRun(t, func(cmd string) minicli.Responses {
+		if strings.HasPrefix(cmd, "mesh send") {
+			return minicli.Responses{{Host: hostname, Error: "mesh failed"}}
+		}
+		return minicli.Responses{{Host: hostname}}
+	})
+	ns := capTNamespace(t, "nscapture-addhosts-mesh-error")
+	hc := newTestHead(t, ns.Name, 1, nil)
+	t.Cleanup(func() { hc.delHosts([]string{hostname}) })
+
+	hostErrs := []string{"h1: no response", hostname + ": mesh failed"}
+	slices.Sort(hostErrs)
+	want := "namespace capture 1: start on new hosts: " + strings.Join(hostErrs, "; ")
+	if err := nsCaptureAddHosts(ns, []string{hostname, "h1"}); err == nil || err.Error() != want {
+		t.Errorf("add: %v, want %v", err, want)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, []string{hostname}) {
+		t.Errorf("hosts after the add: %v, want this host", got)
+	}
+}
+
+// A start does not report a host that gives no response, and keeps it in the capture.
+func TestNSCaptureStartSilentHost(t *testing.T) {
+	capTRun(t, func(string) minicli.Responses { return minicli.Responses{{Host: "h1"}} })
+	ns := capTNamespace(t, "nscapture-start-silent")
+	ns.setHosts(map[string]bool{"h1": true, "h2": true})
+
+	runCmdOK(t, ns, "capture pcap namespace "+filepath.Join(t.TempDir(), "f"))
+	hc := nsHeads.list(ns.Name)[0]
+	if state, err := capTState(t, hc.rows()); state != nscapture.StateRunning || err != "" {
+		t.Errorf("state %v with error %q after the start, want running", state, err)
+	}
+	if got := hc.getHosts(); !slices.Equal(got, []string{"h1", "h2"}) {
+		t.Errorf("hosts after the start: %v, want h1 and h2", got)
+	}
+
+	endTestHead(hc, "h1", "h2")
+	capTDeleteAll(t, ns)
 }
 
 // Bug: a member dropped the errors of the capture and the stream that it stopped.
@@ -1133,4 +1221,170 @@ func TestNSCaptureMemberErrors(t *testing.T) {
 	if n := logged("final batch to " + hostname + ": no route"); n != 1 {
 		t.Errorf("%d log lines about the final batch, want 1", n)
 	}
+}
+
+// Bug: "capture pcap delete namespace" succeeded when a capture failed while it
+// stopped or did not stop in time, and the capture left the list.
+func TestNSCaptureDeleteError(t *testing.T) {
+	capTShort(t, 500*time.Millisecond, 5*time.Second)
+	ns := capTNamespace(t, "nscapture-delete-error")
+	del := func(want, state string) {
+		t.Helper()
+		r := runCmd(t, ns, "capture pcap delete namespace 1")[0]
+		if (want == "") != (r.Error == "") || !strings.HasPrefix(r.Error, want) {
+			t.Errorf("delete: %q, want %q", r.Error, want)
+		}
+		if got, _ := capTState(t, r.Tabular); got != state {
+			t.Errorf("state %v after the delete, want %v", got, state)
+		}
+		if listed := len(runCmdOK(t, ns, "capture pcap namespace")[0].Tabular) > 0; listed != (want != "") {
+			t.Errorf("after the error %q, the capture is in the list: %v", r.Error, listed)
+		}
+	}
+
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "closed"), nil)
+	if err := hc.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	del("namespace capture 1 failed while it stopped: ", nscapture.StateFailed)
+	del("", nscapture.StateFailed)
+
+	// the wait ends before the capture does
+	nsCaptureStopGrace = 50*time.Millisecond - nsCaptureStopWait
+	hc = capTHead(t, ns, filepath.Join(t.TempDir(), "silent"), nil, "ghost")
+	del("namespace capture 1 did not stop in time", nscapture.StateStopping)
+	endTestHead(hc, "ghost")
+	polltest.Within(t, "the end of the capture", func() { <-hc.done })
+	del("", nscapture.StateStopped)
+}
+
+// Bug: the destroy of a namespace did not wait for the end of a capture with a
+// host that does not answer, so the file could lose its last records.
+func TestNSCaptureDestroyWaits(t *testing.T) {
+	capTShort(t, 300*time.Millisecond, 5*time.Second)
+	nsCaptureDestroyWait = 10 * time.Millisecond
+	hc := newTestHead(t, "nscapture-destroy-waits", 1, []string{"ghost"})
+
+	nsCaptureDestroy(hc.ns)
+	select {
+	case <-hc.done:
+	default:
+		t.Error("the destroy returned before the end of the capture")
+	}
+}
+
+// Bug: "clear capture" from another node kept the namespace captures of this node.
+func TestClearCaptureMesh(t *testing.T) {
+	capTShort(t, 500*time.Millisecond, 5*time.Second)
+	ns := capTNamespace(t, "nscapture-clear-mesh")
+	clearMesh := func(cmd string) string {
+		return meshageExec(meshageCommand{Command: minicli.Command{Original: cmd, Source: SourceMeshage, Namespace: ns.Name}}).Error
+	}
+
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "good"), nil)
+	if err := clearMesh("clear capture netflow"); err != "" || nsHeads.get(ns.Name, hc.id) != hc {
+		t.Errorf("clear capture netflow stopped a namespace capture, error %q", err)
+	}
+	if err := clearMesh("clear capture"); err != "" || nsHeads.get(ns.Name, hc.id) != nil {
+		t.Errorf("clear capture kept the namespace capture, error %q", err)
+	}
+
+	for _, cmd := range []string{"clear capture", "clear capture pcap"} {
+		hc = capTHead(t, ns, filepath.Join(t.TempDir(), "closed"), nil)
+		if err := hc.file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := clearMesh(cmd); !strings.HasPrefix(err, "namespace capture 1 failed while it stopped: ") {
+			t.Errorf("%v: %q, want the error of the close", cmd, err)
+		}
+	}
+}
+
+// Bug: "ns run clear capture" stopped the namespace captures of the other hosts and
+// kept those of this node.
+func TestClearCaptureNSRun(t *testing.T) {
+	capTShort(t, 500*time.Millisecond, 5*time.Second)
+	ns := capTNamespace(t, "nscapture-clear-run")
+
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "good"), nil)
+	runCmdOK(t, ns, "ns run clear capture netflow")
+	if nsHeads.get(ns.Name, hc.id) != hc {
+		t.Error("ns run clear capture netflow stopped a namespace capture")
+	}
+	runCmdOK(t, ns, "ns run clear capture")
+	if nsHeads.get(ns.Name, hc.id) != nil {
+		t.Error("ns run clear capture kept the namespace capture")
+	}
+
+	// a plain clear also runs its command on this node, which is not a second stop
+	for _, cmd := range []string{"ns run clear capture", "clear capture"} {
+		hc = capTHead(t, ns, filepath.Join(t.TempDir(), "closed"), nil)
+		if err := hc.file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCmdErr(t, ns, cmd); !strings.HasPrefix(got, "namespace capture 1 failed while it stopped: ") {
+			t.Errorf("%v: %q, want the error of the close", cmd, got)
+		}
+		if nsHeads.get(ns.Name, hc.id) != hc {
+			t.Errorf("%v removed the capture that failed while it stopped", cmd)
+		}
+	}
+}
+
+// Bug: after a delete of a capture whose file does not answer, "ns del-hosts" waited
+// for the end of the capture and held the lock of its namespace.
+func TestNSCaptureDelHostsLate(t *testing.T) {
+	capTShort(t, 50*time.Millisecond, 0)
+	ns := capTNamespace(t, "nscapture-delhosts-late")
+
+	// nothing reads the channels, as when the merger waits for its file
+	hc := &headCapture{ns: ns.Name, id: 1, hosts: []string{hostname, "ghost"},
+		stop: make(chan struct{}), done: make(chan struct{}), late: make(chan struct{})}
+	nsHeads.add(hc)
+	t.Cleanup(func() {
+		nsHeads.remove(ns.Name, hc.id)
+		hc.waitSends()
+	})
+	end := sync.OnceFunc(func() { close(hc.done) })
+	t.Cleanup(end)
+
+	for range 2 {
+		if got := runCmdErr(t, ns, "capture pcap delete namespace 1"); got != "namespace capture 1 did not stop in time" {
+			t.Errorf("delete: %q, want the timeout", got)
+		}
+	}
+	var got string
+	polltest.Within(t, "ns del-hosts", func() { got = runCmd(t, ns, "ns del-hosts localhost,ghost")[0].Error })
+	if hosts := hc.getHosts(); got != "" || len(hosts) != 0 {
+		t.Errorf("ns del-hosts: %q, and the capture has the hosts %v, want none", got, hosts)
+	}
+
+	end()
+	runCmdOK(t, ns, "capture pcap delete namespace 1")
+	if nsHeads.get(ns.Name, hc.id) != nil {
+		t.Error("a delete after the end of the capture kept it")
+	}
+}
+
+// Bug: a member that did not get the stop of its capture continued after a delete
+// that failed, because the head still knew the capture.
+func TestNSCaptureLostStop(t *testing.T) {
+	old := nsHeadSender
+	nsHeadSender = &flakySender{} // the stops do not reach the member
+	t.Cleanup(func() { nsHeadSender = old })
+	ns := capTNamespace(t, "nscapture-lost-stop")
+	hc := capTHead(t, ns, filepath.Join(t.TempDir(), "closed"), nil)
+	m := newTestMember(t, hc)
+
+	if err := hc.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCmdErr(t, ns, "capture pcap delete namespace 1")
+	if nsHeads.get(ns.Name, hc.id) != hc {
+		t.Fatal("the delete that failed removed the capture")
+	}
+
+	nsCaptureInbox <- headBatch(hc, 0, 1, time.Now())
+	polltest.Within(t, "the stop of the member after its next batch", func() { <-m.done })
+	m.wait()
 }

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -84,6 +86,9 @@ type netflowCapture struct {
 
 	// Path where netflow is being written (may be host:port)
 	Path string
+
+	// nf is the netflow object that writes to Path
+	nf *gonetflow.Netflow
 }
 
 type captures struct {
@@ -208,6 +213,16 @@ func (c *netflowCapture) Type() string {
 	return "netflow"
 }
 
+// failure returns the writer's first error, if any. A missing writer means the
+// bridge is gone.
+func (c *netflowCapture) failure() error {
+	err := c.nf.WriterError(c.Path)
+	if errors.Is(err, gonetflow.ErrNoWriter) {
+		return fmt.Errorf("bridge %v is gone", c.Bridge)
+	}
+	return err
+}
+
 func (c *netflowCapture) Row(id int) []string {
 	row := make([]string, len(captureHeader))
 
@@ -217,6 +232,10 @@ func (c *netflowCapture) Row(id int) []string {
 	row[4] = strconv.FormatBool(c.Compress)
 	row[5] = strconv.Itoa(id)
 	row[6] = string(bridge.CaptureRunning)
+	if err := c.failure(); err != nil {
+		row[6] = string(bridge.CaptureFailed)
+		row[15] = err.Error()
+	}
 	row[len(row)-1] = c.Path
 
 	return row
@@ -237,6 +256,12 @@ func (c *netflowCapture) Stop() error {
 		return nil
 	} else if err != nil {
 		return err
+	}
+
+	// the bridge was recreated, so the path may belong to another capture
+	if nf != c.nf {
+		log.Debug("netflow capture %v on %v ended with its bridge", c.Path, c.Bridge)
+		return nil
 	}
 
 	err = nf.RemoveWriter(c.Path)
@@ -323,7 +348,7 @@ func (c *captures) CaptureVM(vm VM, iface int, fname string, config bridge.Captu
 		return 0, fmt.Errorf("interface %v of %v is disconnected", iface, vm.GetName())
 	}
 
-	br, err := getBridge(nic.Bridge)
+	br, err := getExistingBridge(nic.Bridge)
 	if err != nil {
 		return 0, err
 	}
@@ -380,21 +405,31 @@ func (c *captures) CaptureBridge(b, fname string, config bridge.CaptureConfig) (
 
 // CaptureNetflowFile starts a new netflow recorder for all the traffic on the
 // specified bridge, writing the netflow records to the specified filename.
-func (c *captures) CaptureNetflowFile(bridge, fname string) error {
-	config := c.newNetflowConfig()
+func (c *captures) CaptureNetflowFile(b, fname string) error {
+	nc := &netflowCapture{netflowConfig: c.newNetflowConfig(), Bridge: b, Path: fname}
 
-	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
-		return nf.NewFileWriter(fname, config.Mode, config.Compress)
+	err := startNetflow(b, func(nf *gonetflow.Netflow) error {
+		nc.nf = nf
+
+		release, err := bridge.ClaimCapturePath(fname)
+		if err != nil {
+			return err
+		}
+
+		err = os.MkdirAll(filepath.Dir(fname), 0755)
+		if err == nil {
+			err = nf.NewFileWriter(fname, nc.Mode, nc.Compress, release)
+		}
+		if err != nil {
+			release()
+		}
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	c.addCapture(&netflowCapture{
-		netflowConfig: config,
-		Bridge:        bridge,
-		Path:          fname,
-	})
+	c.addCapture(nc)
 
 	return nil
 }
@@ -403,20 +438,18 @@ func (c *captures) CaptureNetflowFile(bridge, fname string) error {
 // the specified bridge, writing the netflow record across the network to a
 // remote host.
 func (c *captures) CaptureNetflowSocket(bridge, transport, host string) error {
-	config := c.newNetflowConfig()
+	nc := &netflowCapture{netflowConfig: c.newNetflowConfig(), Bridge: bridge, Path: fmt.Sprintf("%v:%v", transport, host)}
+	nc.Compress = false // only a file is compressed
 
 	err := startNetflow(bridge, func(nf *gonetflow.Netflow) error {
-		return nf.NewSocketWriter(transport, host, config.Mode)
+		nc.nf = nf
+		return nf.NewSocketWriter(transport, host, nc.Mode)
 	})
 	if err != nil {
 		return err
 	}
 
-	c.addCapture(&netflowCapture{
-		netflowConfig: config,
-		Bridge:        bridge,
-		Path:          fmt.Sprintf("%v:%v", transport, host),
-	})
+	c.addCapture(nc)
 
 	return nil
 }
@@ -480,17 +513,18 @@ func (c *captures) StopID(id int) error {
 	})
 }
 
-// StopVM stops captures for a VM (wildcard supported for VM name). If iface
+// StopVM stops captures for a VM by name, ID, UUID, or wildcard. If iface
 // is non-nil, only the capture for that interface index is stopped; otherwise
 // all captures for the VM are stopped. vmExists reports whether a VM name is
 // in the namespace, for the error when nothing matched.
 func (c *captures) StopVM(s string, iface *int, vmExists func(string) bool) error {
 	var found bool
+	id, isID := parseVMID(s)
 
 	err := c.stop(func(v capture) bool {
 		switch v := v.(type) {
 		case *pcapVMCapture:
-			r := v.VM.GetName() == s || s == Wildcard
+			r := s == Wildcard || v.VM.GetName() == s || v.VM.GetUUID() == s || isID && v.VM.GetID() == id
 			if iface != nil {
 				r = r && v.Interface == *iface
 			}

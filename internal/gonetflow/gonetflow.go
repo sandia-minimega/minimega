@@ -67,10 +67,21 @@ type output interface {
 }
 
 type writer struct {
-	c    chan *Packet
-	out  output
-	done chan struct{} // closed when out is closed
-	err  error         // the first error of out; read it after done is closed
+	c       chan *Packet
+	out     output
+	release func()        // runs after out is closed, can be nil
+	done    chan struct{} // closed when out is closed
+
+	mu  sync.Mutex // guards err
+	err error      // first error from out
+}
+
+// failure returns the first write or close error of w, or nil.
+func (w *writer) failure() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.err
 }
 
 type Packet struct {
@@ -131,7 +142,8 @@ func (p Packet) GoString() string {
 	return ret
 }
 
-// NewNetflow returns a netflow object listening on port Netflow.Port
+// NewNetflow returns a netflow object listening on port Netflow.Port. It listens
+// on all host addresses so that exporters on other hosts can send to it.
 func NewNetflow() (*Netflow, int, error) {
 	log.Debugln("NewNetflow")
 	nf := &Netflow{
@@ -220,10 +232,12 @@ func (nf *Netflow) NewSocketWriter(network string, server string, mode Mode) err
 		return err
 	}
 
-	return nf.startWriter(name, conn, mode, false)
+	return nf.startWriter(name, conn, mode, false, nil)
 }
 
-func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) error {
+// NewFileWriter starts a writer to a new file. If release is not nil, it runs
+// after the writer closes the file, but not when NewFileWriter fails.
+func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool, release func()) error {
 	log.Debugln("NewFileWriter")
 	if nf.hasWriter(filename) {
 		return writerExists(filename)
@@ -234,17 +248,17 @@ func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) erro
 		return err
 	}
 
-	return nf.startWriter(filename, f, mode, compress)
+	return nf.startWriter(filename, f, mode, compress, release)
 }
 
 func writerExists(name string) error {
 	return fmt.Errorf("netflow writer %v already exists", name)
 }
 
-// startWriter registers a writer to out and starts it. It closes out when it
-// cannot register the writer.
-func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool) error {
-	w := &writer{c: make(chan *Packet, BUFFER_DEPTH), out: out, done: make(chan struct{})}
+// startWriter registers and starts a writer to out. It closes out if the
+// writer cannot be registered.
+func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool, release func()) error {
+	w := &writer{c: make(chan *Packet, BUFFER_DEPTH), out: out, release: release, done: make(chan struct{})}
 	if err := nf.registerWriter(name, w); err != nil {
 		out.Close()
 		return err
@@ -261,6 +275,9 @@ func (w *writer) run(name string, mode Mode, compress bool) {
 	defer close(w.done)
 
 	keep := func(err error) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+
 		if w.err == nil {
 			w.err = err
 		}
@@ -287,9 +304,12 @@ func (w *writer) run(name string, mode Mode, compress bool) {
 		keep(gz.Close())
 	}
 	keep(w.out.Close())
+	if w.release != nil {
+		w.release()
+	}
 
-	if w.err != nil {
-		log.Error("netflow writer %v: %v", name, w.err)
+	if err := w.failure(); err != nil {
+		log.Error("netflow writer %v: %v", name, err)
 	}
 }
 
@@ -301,7 +321,7 @@ func (w *writer) wait() error {
 	}
 
 	<-w.done
-	return w.err
+	return w.failure()
 }
 
 // RemoveWriter stops the writer for path. For a file, it waits until the file
@@ -320,6 +340,20 @@ func (nf *Netflow) RemoveWriter(path string) error {
 	}
 
 	return w.wait()
+}
+
+// WriterError returns the first error of the writer for path, or nil. It
+// returns ErrNoWriter if path has no writer, such as after Stop.
+func (nf *Netflow) WriterError(path string) error {
+	nf.mu.Lock()
+	w, ok := nf.writers[path]
+	nf.mu.Unlock()
+
+	if !ok {
+		return fmt.Errorf("netflow writer %v %w", path, ErrNoWriter)
+	}
+
+	return w.failure()
 }
 
 // HasWriter returns true if we have any writers

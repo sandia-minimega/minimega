@@ -110,10 +110,13 @@ minimega$ capture netflow bridge mega_bridge udp collector.example.org:2055
 minimega$ .columns bridge,type,interface,mode,compress,path capture
 bridge      | type    | interface | mode  | compress | path
 mega_bridge | netflow |           | ascii | true     | /tmp/minimega/files/flows.nf
-mega_bridge | netflow |           | ascii | true     | udp:collector.example.org:2055
+mega_bridge | netflow |           | ascii | false    | udp:collector.example.org:2055
 ```
 
 When minimega creates a writer, it reads `mode` and `gzip`, and the listing shows them for each writer. `capture netflow timeout <seconds>` sets the active-flow timeout, 10 seconds by default. After this time, a long conversation is emitted as a record and started afresh. Open vSwitch keeps one netflow object for each bridge, so everything on that bridge shares the timeout. `capture netflow delete bridge <bridge>` or `... bridge all` stops the writers, and `clear capture netflow` stops them all.
+
+!!! warning "The netflow port is open to other hosts"
+    The UDP port of a netflow capture listens on every address of the host with no authentication, so any host that reaches it can add records to the capture. Firewall the port if untrusted hosts can reach it. The `targets` column of `ovs-vsctl list NetFlow` shows the port.
 
 Raw files are the compact form. The example above writes gzip-compressed text, which you can read with `zcat flows.nf`. To convert a raw file to text on any machine, use `nfcat`, which ships with minimega. For a raw file that you wrote with `gzip true`, add `-gunzip`:
 

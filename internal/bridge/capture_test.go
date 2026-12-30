@@ -1846,3 +1846,30 @@ func TestOpenSourceDirections(t *testing.T) {
 		t.Error("openSource with a bad filter did not fail")
 	}
 }
+
+// Bug: a bridge capture that started after the destroy of its bridge succeeded,
+// and nothing stopped it.
+func TestCaptureDestroyedBridge(t *testing.T) {
+	cmds := useFakeCommands(t)
+	useFakeSources(t, newFakeSource(), newFakeSource())
+
+	b := testBridge()
+	b.preExist = true // the bridge stays in Open vSwitch
+	b.tapChan = testTapChan()
+	if err := bridgesWith(b).DestroyBridge(b.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "f")
+	for _, c := range []CaptureConfig{{}, {Ports: PortsEdge, Namespace: "exp"}} {
+		if id, err := b.Capture(path, c); err == nil || err.Error() != "bridge test_bridge is destroyed" {
+			t.Errorf("Capture with ports %q = %v, %v, want an error", c.Ports, id, err)
+		}
+	}
+	if cmds.has("add-port") || len(b.captures) != 0 {
+		t.Errorf("the destroyed bridge has %d captures after the commands %q", len(b.captures), cmds.cmds)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused capture made its file: %v", err)
+	}
+}
