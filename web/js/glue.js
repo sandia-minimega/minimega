@@ -302,8 +302,14 @@ function initHostDataTable() {
             { "title": "Mem Commit", "data": "memcommit" },
             { "title": "Net Commit", "data": "netcommit" },
             { "title": "Uptime", "data": "uptime", render: function(data, type, full, meta) {
+                // the host gives a Go duration, such as "8h27m20.39s"
+                var units = { h: 3600, m: 60, s: 1 };
+                var seconds = 0;
+                for (var part of data.matchAll(/([\d.]+)([hms])/g)) {
+                    seconds += part[1] * units[part[2]];
+                }
+
                 // calculate days separately
-                var seconds = parseInt(data);
                 var days = Math.floor(seconds / 86400);
                 seconds -= days * 86400;
                 return days + " days " + new Date(seconds * 1000).toISOString().substr(11, 8);
