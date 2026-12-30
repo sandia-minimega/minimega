@@ -5,12 +5,14 @@
 package iomeshage
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -66,14 +68,18 @@ func (iom *IOMeshage) Rel(info FileInfo) string {
 // List files and directories on the local node. List on a file returns the
 // info for that file only. List on a directory returns the contents of that
 // directory. Supports expanding globs. When recursive is true, reports all
-// files and directories below the specified path(s). A link to a directory acts
-// as a directory if path names it. Below path, it is one entry. When recursive
-// is true, a link that leads back to a parent directory is also one entry.
+// files and directories below the specified path(s). A symlink to a directory
+// is followed only if path names it, and never back to a parent directory when
+// recursive is true.
 func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
-	glob, err := filepath.Glob(iom.cleanPath(path))
+	pattern := iom.cleanPath(path)
+	glob, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, err
 	}
+
+	// the only match is the file that the caller named
+	exact := len(glob) == 1 && glob[0] == pattern
 
 	var res []FileInfo
 
@@ -84,7 +90,10 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 		}
 
 		info, err := os.Stat(f)
-		if err != nil {
+		if !exact && (os.IsNotExist(err) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR)) {
+			log.Info("skipping broken symlink: %v", f)
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 
@@ -117,7 +126,10 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 			root = f
 		}
 		err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) && path != root {
+				// removed during the walk, such as a transfer that finished
+				return nil
+			} else if err != nil {
 				return err
 			}
 
