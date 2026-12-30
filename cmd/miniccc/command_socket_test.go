@@ -9,6 +9,8 @@ import (
 	"encoding/gob"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -86,6 +88,63 @@ func TestCommandSocketErrors(t *testing.T) {
 	if len(client.Tags) != 0 {
 		t.Errorf("tags = %v, want none", client.Tags)
 	}
+}
+
+// Bug: the Windows agent had no command socket, so "miniccc.exe -pipe" always
+// failed.
+func TestOptionalCommandSocket(t *testing.T) {
+	// a socket path must be short
+	dir, err := os.MkdirTemp("", "ccc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	setVar(t, &client.Tags, map[string]string{})
+
+	t.Run("serves", func(t *testing.T) {
+		path := filepath.Join(dir, "miniccc")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		l := optionalCommandSocket(path)
+		if l == nil {
+			t.Fatal("no command socket")
+		}
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			commandSocketServe(l)
+		}()
+		t.Cleanup(func() {
+			l.Close()
+			<-served
+		})
+
+		conn, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Write(gobs(MODE_TAG, "k", "v"))
+		conn.Close()
+		polltest.Until(t, "the tag is set", func() bool {
+			client.Lock()
+			defer client.Unlock()
+			return client.Tags["k"] == "v"
+		})
+	})
+
+	t.Run("no unix sockets", func(t *testing.T) {
+		var logs safeBuffer
+		log.AddLogger("test-optional", &logs, log.WARN, false)
+		defer log.DelLogger("test-optional")
+
+		if l := optionalCommandSocket(filepath.Join(dir, strings.Repeat("a", 108))); l != nil {
+			t.Fatalf("listens on %v", l.Addr())
+		}
+		if got := logs.String(); !strings.Contains(got, "WARN") || !strings.Contains(got, "-pipe does not work: listen unix") {
+			t.Errorf("log = %q, want a warning", got)
+		}
+	})
 }
 
 func FuzzCommandSocket(f *testing.F) {

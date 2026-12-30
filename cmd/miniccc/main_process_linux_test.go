@@ -22,9 +22,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
-// Variables for TestMainHelper. mainEnv makes it run main in place of the
-// tests. mainUUIDEnv is the file with the UUID of the VM. mainUpdateEnv is a
-// binary that the process updates and starts in place of main.
+// Environment variables that TestMainHelper reads.
 const (
 	mainEnv       = "MINICCC_TEST_MAIN"
 	mainUUIDEnv   = "MINICCC_TEST_UUID"
@@ -39,7 +37,7 @@ func TestMainHelper(t *testing.T) {
 	}
 
 	linuxUUIDPaths = []string{os.Getenv(mainUUIDEnv)}
-	Retries, RetryInterval = 1, 0
+	dialLimit = 1
 	os.Args = append(os.Args[:1], os.Args[slices.Index(os.Args, "--")+1:]...)
 	if path := os.Getenv(mainUpdateEnv); path != "" {
 		t.Fatal(restartUpdated(path, updateTempPath(path)))
@@ -101,6 +99,20 @@ func (p *proc) status(t *testing.T) int {
 		}
 	})
 	return p.ProcessState.ExitCode()
+}
+
+// Bug: with the umask 0, each user of the guest could write to the base directory.
+func TestMainFolderMode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "miniccc")
+	p := newProc(t, "-uuid", "a", "-family", "unix", "-parent", "/nosuch", "-path", dir)
+	old := syscall.Umask(0)
+	p.start(t)
+	syscall.Umask(old)
+	p.status(t)
+
+	if fi, err := os.Stat(dir); err != nil || fi.Mode() != os.ModeDir|0755 {
+		t.Errorf("folder = %v, %v, want the mode 0755", fi, err)
+	}
 }
 
 func TestMainOneShot(t *testing.T) {

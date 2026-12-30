@@ -291,6 +291,93 @@ func TestUpdateTimeoutReleasesCommands(t *testing.T) {
 	}
 }
 
+// Bug: an update had no hash, so the client installed a binary that changed on
+// the host during the transfer.
+func TestUpdateHasHashFromBeforeTransfer(t *testing.T) {
+	old := strings.Repeat("old", PART_SIZE) // three chunks
+	staged := writeStaged(t, t.TempDir(), "miniccc", old)
+	s := &Server{}
+	c, dec := testClient(t, s, "client")
+
+	errs := make(chan error, 1)
+	go func() { errs <- s.sendUpdateFile(c, staged) }()
+
+	var data []byte
+	for {
+		var m Message
+		if err := dec.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if len(data) == 0 {
+			// the server reads the third chunk after this
+			f, err := os.OpenFile(staged, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(strings.Repeat("new", PART_SIZE)); err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+		}
+		data = append(data, m.File.Data...)
+		if m.File.EOF {
+			if want := sha256Hex(old); m.File.Hash != want {
+				t.Errorf("hash = %q, want %q", m.File.Hash, want)
+			}
+			break
+		}
+		if m.File.Hash != "" {
+			t.Errorf("chunk at offset %v has the hash %q, want none", m.File.Offset, m.File.Hash)
+		}
+	}
+	if err := <-errs; err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); got == old || len(got) != len(old) {
+		t.Fatalf("the client got %v bytes, want a mix of the two binaries", len(got))
+	}
+}
+
+// A client from before the hash gets the same binary.
+func TestUpdateOfClientWithoutHash(t *testing.T) {
+	staged := writeStaged(t, t.TempDir(), "miniccc", "new binary")
+	s := &Server{}
+	c, dec := testClient(t, s, "client")
+
+	errs := make(chan error, 1)
+	go func() { errs <- s.sendUpdateFile(c, staged) }()
+
+	var data []byte
+	for {
+		// the fields that such a client knows
+		var m struct {
+			Type  Type
+			Error string
+			File  *struct {
+				Name   string
+				Perm   os.FileMode
+				Update bool
+				Data   []byte
+				Offset int64
+				EOF    bool
+			}
+		}
+		if err := dec.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type != MESSAGE_FILE || m.Error != "" || !m.File.Update || m.File.Offset != int64(len(data)) {
+			t.Fatalf("message = %+v, want the next chunk", m)
+		}
+		data = append(data, m.File.Data...)
+		if m.File.EOF {
+			break
+		}
+	}
+	if err := <-errs; err != nil || string(data) != "new binary" {
+		t.Fatalf("update data = %q, %v, want %q", data, err, "new binary")
+	}
+}
+
 func TestUpdateSendErrorReleasesCommands(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "miniccc")
 	s := &Server{commands: map[int]*Command{}, updateTimeout: time.Hour}

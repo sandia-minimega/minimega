@@ -4,12 +4,19 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"net"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"go.uber.org/goleak"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // After a timeout the worker must still be able to finish.
@@ -214,7 +221,7 @@ func TestDialTCPRetries(t *testing.T) {
 	setVar(t, f_parent, "127.0.0.1")
 	setVar(t, f_port, l.Addr().(*net.TCPAddr).Port)
 	setVar(t, &RetryInterval, time.Millisecond)
-	setVar(t, &Retries, 2)
+	setVar(t, &dialLimit, 2)
 	t.Cleanup(func() {
 		setEncoder(nil)
 		client.conn, client.dec = nil, nil
@@ -226,6 +233,112 @@ func TestDialTCPRetries(t *testing.T) {
 	if err := <-served; err != nil {
 		t.Error(err)
 	}
+}
+
+// Bug: an IPv6 address without brackets failed with "too many colons in address".
+func TestDialParentAddress(t *testing.T) {
+	setVar(t, f_family, "tcp")
+	setVar(t, f_port, 9002)
+	setVar(t, &dialLimit, 1)
+
+	for parent, want := range map[string]string{
+		"::1":           "[::1]:9002",
+		"[::1]":         "[::1]:9002",
+		"fe80::1%eth0":  "[fe80::1%eth0]:9002",
+		"10.0.0.1":      "10.0.0.1:9002",
+		"head.example":  "head.example:9002",
+		"head.example:": "head.example::9002", // not an address, the dial fails
+	} {
+		setVar(t, f_parent, parent)
+		var got string
+		setVar(t, &netDial, func(_, addr string) (net.Conn, error) {
+			got = addr
+			return nil, io.EOF
+		})
+		dial()
+		if got != want {
+			t.Errorf("-parent %v dials %q, want %q", parent, got, want)
+		}
+	}
+}
+
+// Bug: the agent ended after 480 tries, and nothing starts it again in many guests.
+// It must go on, at a slower rate, and without a log line for each try.
+func TestDialHasNoLimit(t *testing.T) {
+	setVar(t, f_family, "tcp")
+	setVar(t, f_parent, "h")
+	setVar(t, &Retries, 3)
+	setVar(t, &RetryInterval, time.Microsecond)
+	setVar(t, &longRetryInterval, time.Millisecond)
+	var logs safeBuffer
+	log.AddLogger("test-dial", &logs, log.ERROR, false)
+	defer log.DelLogger("test-dial")
+	t.Cleanup(func() {
+		setEncoder(nil)
+		client.conn, client.dec = nil, nil
+	})
+
+	const failures = 130
+	tries := 0
+	setVar(t, &netDial, func(string, string) (net.Conn, error) {
+		if tries++; tries <= failures {
+			return nil, errors.New("no server")
+		}
+		conn, server := net.Pipe()
+		go func() {
+			io.CopyN(server, server, 3)
+			server.Close()
+		}()
+		return conn, nil
+	})
+
+	start := time.Now()
+	if err := dial(); err != nil {
+		t.Fatalf("dial = %v after %d tries", err, tries)
+	}
+	client.conn.Close()
+	if d, want := time.Since(start), (failures-3)*time.Millisecond; d < want {
+		t.Errorf("%d tries took %v, want the longer wait after 3 tries, at least %v", tries, d, want)
+	}
+
+	var logged []string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if _, try, ok := strings.Cut(line, "no server, try = "); ok {
+			logged = append(logged, try)
+		}
+	}
+	if diff := cmp.Diff([]string{"1", "2", "3", "63", "123"}, logged); diff != "" {
+		t.Errorf("logged tries (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: dial kept the client lock while it waited for a server, so each "-tag" of
+// the guest stayed open until then.
+func TestDialReleasesLockDuringWait(t *testing.T) {
+	setVar(t, f_family, "tcp")
+	setVar(t, f_parent, "h")
+	setVar(t, &Retries, math.MaxInt)
+	setVar(t, &RetryInterval, time.Millisecond)
+	setVar(t, &client.Tags, map[string]string{})
+
+	var stop atomic.Bool
+	setVar(t, &netDial, func(string, string) (net.Conn, error) {
+		if stop.Load() {
+			runtime.Goexit()
+		}
+		return nil, errors.New("no server")
+	})
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		dial()
+	}()
+	t.Cleanup(func() {
+		stop.Store(true)
+		<-ended
+	})
+
+	polltest.Within(t, "the tag", func() { addTag("k", "v") })
 }
 
 func FuzzExchangeMagic(f *testing.F) {

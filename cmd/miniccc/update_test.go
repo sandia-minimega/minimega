@@ -218,6 +218,46 @@ func TestUpdateMissingChunk(t *testing.T) {
 	}
 }
 
+// Bug: an update was installed with no check, also when the binary changed on
+// the host during the transfer. An old server sends no hash.
+func TestUpdateHash(t *testing.T) {
+	sum := func(data string) string {
+		b := sha256.Sum256([]byte(data))
+		return hex.EncodeToString(b[:])
+	}
+
+	for name, tc := range map[string]struct{ hash, err string }{
+		"same binary": {hash: sum("new binary")},
+		"old server":  {},
+		"changed":     {hash: sum("old binary"), err: "update hash " + sum("new binary") + ", want " + sum("old binary")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u, path, calls := newTestUpdater(t, 0755)
+
+			if err := u.handle(&ron.File{Data: []byte("new ")}); err != nil {
+				t.Fatal(err)
+			}
+			err := u.handle(&ron.File{Data: []byte("binary"), Offset: 4, EOF: true, Hash: tc.hash})
+			if tc.err == "" {
+				if err != nil || len(*calls) != 1 {
+					t.Fatalf("error = %v and %d restarts, want one restart", err, len(*calls))
+				}
+				return
+			}
+
+			if err == nil || err.Error() != tc.err {
+				t.Errorf("error = %v, want %v", err, tc.err)
+			}
+			if len(*calls) != 0 {
+				t.Errorf("the client restarted with %q", (*calls)[0].data)
+			}
+			if _, err := os.Stat(updateTempPath(path)); !os.IsNotExist(err) {
+				t.Errorf("staged file after the error: %v", err)
+			}
+		})
+	}
+}
+
 // When the server cannot read the rest of the binary, the client drops the
 // first part.
 func TestUpdateServerErrorMessage(t *testing.T) {

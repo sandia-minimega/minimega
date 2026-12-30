@@ -210,13 +210,22 @@ func (s *Server) endUpdate(c *client, timeout time.Duration) bool {
 	return true
 }
 
-// sendUpdateFile sends the update binary to the client in chunks.
+// sendUpdateFile sends the update binary to the client in chunks. The last
+// chunk has the hash of the binary, taken before the transfer.
 func (s *Server) sendUpdateFile(c *client, fpath string) error {
+	sum, sumErr := s.fileSHA256(fpath)
+
 	// SendFile reports some errors to the client and then returns nil
 	var sendErr string
 	send := func(m *Message) error {
 		if m.File != nil {
 			m.File.Update = true
+			if m.File.EOF {
+				if sumErr != nil {
+					return sumErr
+				}
+				m.File.Hash = sum
+			}
 		}
 		if m.Error != "" {
 			sendErr = m.Error

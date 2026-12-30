@@ -31,6 +31,9 @@ type File struct {
 	// Size and Hash are set in a file request when the client has a copy of
 	// the file. The server replies with one Unchanged message if its file is
 	// the same. Old peers ignore these fields.
+	//
+	// The server sets Hash in the last chunk of an update too, to the hash of
+	// the binary. An old server does not.
 	Size      int64  // size of the client copy
 	Hash      string // sha256 of the client copy, in hex
 	Unchanged bool   // reply: the copy is the same, no data follows

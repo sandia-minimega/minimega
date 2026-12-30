@@ -68,13 +68,14 @@ func main() {
 		return
 	}
 
-	// init client
-	NewClient()
-
+	// -pipe talks to the running miniccc, so it needs no UUID
 	if *f_pipe != "" {
 		pipeHandler(*f_pipe)
 		return
 	}
+
+	// init client
+	NewClient()
 
 	// attempt to set up the base path
 	if err := os.MkdirAll(*f_path, os.FileMode(0777)); err != nil {
@@ -95,6 +96,12 @@ func main() {
 		var err error
 
 		runAsService = true
+
+		// A process can open the serial port only once. Windows restarts a
+		// service that exits, and the new process can open it.
+		if *f_serial != "" {
+			dialLimit = Retries
+		}
 
 		elog, err = eventlog.Open(svcName)
 		if err != nil {
@@ -117,12 +124,21 @@ func main() {
 	}
 
 	// Running interactively, which means business as usual.
-	resetClient()
+	start()
 
 	// wait for SIGTERM
 	sig := make(chan os.Signal, 1024)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
+}
+
+// start connects to the server, and then listens for "miniccc.exe -pipe".
+func start() {
+	resetClient()
+
+	if l := optionalCommandSocket(filepath.Join(*f_path, "miniccc")); l != nil {
+		go commandSocketServe(l)
+	}
 }
 
 var sess *session
@@ -171,7 +187,7 @@ func (this *miniSvc) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 	// kickoff miniccc
 	// Running in a Goroutine so we can still respond to Windows Service
 	// Controller requests if for some reason the reset hangs.
-	go resetClient()
+	go start()
 
 	// manage Windows service manager controller requests and changes
 	for {

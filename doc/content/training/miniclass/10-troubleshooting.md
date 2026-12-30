@@ -182,8 +182,8 @@ of likelihood:
   `vm config virtio-ports` port named `cc` took its place. The `virtio-ports`
   column of `vm info` shows the second case.
 - The agent connected and then lost the daemon, for instance after a restart.
-  The agent retries for up to two hours, and minimega redials the port as long
-  as the VM exists, so give it a minute.
+  The agent retries every 15 seconds (every minute after two hours), and
+  minimega redials the port as long as the VM exists, so give it a minute.
 
 In the stock images, the guest keeps its own record in `/miniccc.log`. Without
 an agent, you cannot `cc recv` it, but you can read it on the console through

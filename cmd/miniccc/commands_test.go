@@ -756,6 +756,26 @@ func TestProcessCommandRunsCommand(t *testing.T) {
 	}
 }
 
+// Bug: a background command that could not start had no exit code.
+func TestProcessCommandBackgroundExitCode(t *testing.T) {
+	newProcessTable(t)
+	setVar(t, f_path, t.TempDir())
+
+	for name, want := range map[string]ron.Response{
+		"nosuch-prog": {ExitCode: -1, RecordExitCode: true},
+		"true":        {},
+	} {
+		resetResponses(t)
+		processCommand(&ron.Command{Command: []string{name}, Background: true}, newSession(nil))
+
+		r := client.Responses[0]
+		if r.ExitCode != want.ExitCode || r.RecordExitCode != want.RecordExitCode || (r.Stderr != "") != want.RecordExitCode {
+			t.Errorf("%v: response = %+v, want the exit code %v, recorded %v", name, *r, want.ExitCode, want.RecordExitCode)
+		}
+	}
+	waitForNoProcesses(t)
+}
+
 // The connection test runs when the files arrived. It does not run, and does
 // not hide the file error, when they did not.
 func TestProcessCommandConnTest(t *testing.T) {

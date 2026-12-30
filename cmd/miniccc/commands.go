@@ -100,8 +100,8 @@ func processCommand(cmd *ron.Command, s *session) {
 	// do not run a command without the files it needs
 	if len(cmd.Command) != 0 && !failed {
 		resp.Stdout, resp.Stderr, resp.ExitCode = runCommand(cmd)
-		// don't record exit code if this is a background command
-		resp.RecordExitCode = !cmd.Background
+		// don't record exit code if this is a background command that started
+		resp.RecordExitCode = !cmd.Background || resp.ExitCode != 0
 	}
 
 	if cmd.ConnTest != nil && !failed {
