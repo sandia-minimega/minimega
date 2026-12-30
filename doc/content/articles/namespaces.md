@@ -123,8 +123,10 @@ launching anything. `ns schedule status` lists every scheduler run so far.
 Queued VMs do not appear in `vm info` until minimega launches them.
 
 Each node gets the VMs of one `vm launch` command in one launch. A node runs up
-to the `-firecracker-launch-parallel` number of launches at the same time. In
-`ns schedule status`, `launched` and `failures` are numbers of VMs.
+to a set number of launches at the same time. This number is the
+`-firecracker-launch-parallel` flag of the node that runs the scheduler, or its
+number of CPUs when the flag is `0`. In `ns schedule status`, `launched` and
+`failures` are numbers of VMs.
 
 ### Load
 
@@ -232,9 +234,10 @@ minimega[foo]$ ns run host
 ### Saving a namespace
 
 `ns save <name>` pauses every VM in the namespace, saves the memory state and
-disk of each KVM and Firecracker VM, and writes a `launch.mm` that relaunches
-the experiment. It records containers and Android VMs as configuration only,
-because `vm save` does not support them. `ns save` with no arguments reports
+disk of each KVM VM and each running or paused Firecracker VM, and writes a
+`launch.mm` that relaunches the experiment. It records other Firecracker VMs as
+configuration only. It does the same for containers and Android VMs, because
+`vm save` does not support them. `ns save` with no arguments reports
 progress. See
 [Saving and restoring experiments](save-restore.md) for the file layout and the
 restore procedure.

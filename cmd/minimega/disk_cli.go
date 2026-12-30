@@ -206,13 +206,13 @@ Examples:
 		HelpLong: `
 Shows the entries of the image cache for Firecracker VMs on this host. The
 cache is in the cache directory of -firecracker-dir. Each entry is a raw copy
-of a disk image that Firecracker VMs use.
+of a disk image, kernel, or initrd that Firecracker VMs use.
 
 The columns are:
 
 	key     - the name of the entry
-	source  - the disk image that minimega copied
-	format  - the format of the source image
+	source  - the disk image, kernel, or initrd that minimega copied
+	format  - the format of the source file
 	size    - the size of the raw copy
 	created - the time that minimega made the entry
 	inuse   - the number of Firecracker VMs on this host that use the entry

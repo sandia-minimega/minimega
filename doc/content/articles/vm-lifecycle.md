@@ -53,8 +53,8 @@ that every type shares (`VM configuration:`) and one block for each type
 Every field is a subcommand: `vm config memory` prints the current value and
 `vm config memory 4096` sets it. minimega ignores fields that do not apply to
 the type that you launch, so a leftover `vm config disks` does no harm to a
-container. A Firecracker launch fails for some leftover KVM fields, such as
-`cdrom` (see
+container, unless a disk has the `ro` option: then the launch fails. A
+Firecracker launch fails for some leftover KVM fields, such as `cdrom` (see
 [Firecracker VMs](firecracker.md#ignored-and-unsupported-settings)).
 
 minimega resolves relative image paths under the files directory (`-filepath`).
@@ -319,8 +319,9 @@ These commands act on VMs after launch:
   Firecracker VM to files. See
   [Saving and restoring experiments](save-restore.md).
 - `vm memory-dump <name> <file>` writes the guest memory of a running or paused
-  KVM or Firecracker VM to an ELF core file for memory analysis tools. The guest
-  stops while minimega writes the file. A relative path is relative to the files
+  KVM or Firecracker VM to an ELF core file for memory analysis tools. A KVM
+  guest stops while QEMU writes the file, and a Firecracker guest pauses only
+  while Firecracker writes its snapshot. A relative path is relative to the files
   directory, and the file must not exist. `vm memory-dump` with no arguments
   shows the progress of the dumps. A Firecracker VM also has a `raw` format (see
   [Memory dumps](firecracker.md#memory-dumps)).

@@ -471,7 +471,8 @@ filename provided. If no filename is provided, the state and disk image will be 
 On success, a call to 'vm save' a VM will return immediately. You can check the
 status of in-flight saves by invoking 'vm save' with no arguments.
 
-Note: This will overwrite any prior saved files.
+Note: This will overwrite any prior saved files. A save of a Firecracker VM
+fails when it would replace a writable disk of that VM.
 
 For a Firecracker VM, the VM must be in the running or paused state. minimega
 pauses the VM, Firecracker writes a full snapshot, and minimega copies the
@@ -572,8 +573,9 @@ Other VM types do not support vm shutdown.`,
 		HelpLong: `
 Build the disks of one or more Firecracker VMs again from their configuration,
 the same way that "vm launch" built them. The VM must be in the quit or error
-state. The next "vm start" boots the new disks. All changes that the guest
-made to its disks are lost. See "vm start" for a full description of allowable
+state. The next "vm start" boots the new disks. After a failed restore, it
+copies the disks of the snapshot again and loads the snapshot. All changes that
+the guest made to its disks are lost. See "vm start" for a full description of allowable
 targets.
 
 If the configuration has "vm config inject" entries, minimega injects the

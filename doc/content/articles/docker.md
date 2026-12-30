@@ -207,8 +207,9 @@ so the OOM killer does not stop them. Set `MM_OOM_SCORE_ADJ=-1000` to also
 protect minimega.
 
 !!! warning
-    The VMs that minimega starts get the `oom_score_adj` value of minimega.
-    With `-1000`, the OOM killer cannot stop the VMs either.
+    The VMs that minimega starts get the `oom_score_adj` value of minimega,
+    except Firecracker VMs, which always get `0`. With `-1000`, the OOM killer
+    cannot stop the other VMs either.
 
 ### Open vSwitch inside the container
 

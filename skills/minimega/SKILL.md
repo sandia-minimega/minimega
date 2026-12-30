@@ -150,6 +150,6 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 | A VM stays in `BUILDING` | That is the state before `vm start`. With queueing on, run `vm launch` with no arguments first. |
 | A VM is in `ERROR` | Read `vm info` and the minimega log. Run `check` for missing external tools. Check the image path and that KVM is available. |
 | An image is not found | A relative path is under `-filepath`. In Docker, the path must exist inside the container. |
-| Peers are not in the mesh | The daemons need the same `-context` and `-port`, one broadcast domain, and at least one daemon with a `-degree` above 0. Otherwise connect them with `mesh dial`. If a log says `peer uses an older mesh protocol`, upgrade minimega on every node. |
+| Peers are not in the mesh | The daemons need the same `-context` and `-port`, one broadcast domain, and at least one daemon with a `-degree` above 0. Otherwise connect them with `mesh dial`. Upgrade minimega on every node if a log says `peer uses an older mesh protocol` (a new node that dials an older one) or `gob: decoding into local type *string` (an older node that dials a new one, which logs nothing). |
 | A phēnix experiment fails in minimega | Run the minimega command through `phenix mm <command>`, then look at the namespace, VM, file, and `cc` state. |
 | A FIREWHEEL experiment fails in minimega | Get the minimega command that FIREWHEEL made, and run it directly. |

@@ -16,7 +16,8 @@ bound | renew)
         set -- $router
         ip route add default via "$1" dev "$interface"
     fi
-    if [ -n "$dns" ]; then
+    # mm.dns= on the kernel command line wins over the lease.
+    if [ -n "$dns" ] && ! grep -q 'mm\.dns=' /proc/cmdline; then
         : > /run/resolv.conf
         for d in $dns; do
             echo "nameserver $d" >> /run/resolv.conf

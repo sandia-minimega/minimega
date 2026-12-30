@@ -59,15 +59,21 @@ uses this path.
 | `mm.hostname=<name>` | Host name of the guest. |
 | `mm.ip=<address/prefix>` | Static address for `eth0`. |
 | `mm.gw=<address>` | Default gateway for `mm.ip`. |
-| `mm.dns=<address>` | Name server in `/run/resolv.conf`. |
+| `mm.dns=<address>` | Name server in `/run/resolv.conf`. A DHCP lease does not replace it. |
 | `mm.cc=<host:port>` | TCP address of the miniccc server. |
+| `mm.uuid=<uuid>` | UUID of the VM for miniccc with `mm.cc`. |
 
 The kernel `ip=` parameter also sets the address of `eth0`. When `eth0` has
 no address from `ip=` or `mm.ip`, `init` starts `udhcpc` in the background.
+With `mm.cc`, `init` first waits for the lease, or for the discovery to fail.
 
-With `mm.cc`, miniccc connects over TCP. Without `mm.cc`, miniccc uses
-`-family vsock -port 9002` when `/dev/vsock` exists. minimega listens on vsock
-port 9002 for each VM with `vm config backchannel true`.
+With `mm.cc`, miniccc connects over TCP. The guest has no DMI UUID, so also set
+`mm.uuid`. Its value must equal the `vm config uuid` of the VM. Each VM needs its
+own UUID, so launch such VMs one at a time.
+
+Without `mm.cc`, miniccc uses `-family vsock -port 9002` when `/dev/vsock`
+exists. minimega listens on vsock port 9002 for each VM with
+`vm config backchannel true`.
 
 ## Build the kernel
 

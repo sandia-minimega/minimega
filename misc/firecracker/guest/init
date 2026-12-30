@@ -7,6 +7,7 @@
 #   mm.gw=<addr>         default gateway for mm.ip
 #   mm.dns=<addr>        name server written to /run/resolv.conf
 #   mm.cc=<host:port>    miniccc TCP server; without it, miniccc uses /dev/vsock
+#   mm.uuid=<uuid>       the vm config uuid of the VM; mm.cc needs it
 
 PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -32,6 +33,7 @@ mm_ip=""
 mm_gw=""
 mm_dns=""
 mm_cc=""
+mm_uuid=""
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
     mm.hostname=*) mm_hostname="${arg#mm.hostname=}" ;;
@@ -39,6 +41,7 @@ for arg in $(cat /proc/cmdline); do
     mm.gw=*) mm_gw="${arg#mm.gw=}" ;;
     mm.dns=*) mm_dns="${arg#mm.dns=}" ;;
     mm.cc=*) mm_cc="${arg#mm.cc=}" ;;
+    mm.uuid=*) mm_uuid="${arg#mm.uuid=}" ;;
     esac
 done
 
@@ -54,7 +57,9 @@ if [ -e /sys/class/net/eth0 ]; then
         ip addr add "$mm_ip" dev eth0
         [ -n "$mm_gw" ] && ip route add default via "$mm_gw"
     else
-        udhcpc -b -S -i eth0 -s /usr/share/udhcpc/default.script
+        set -- udhcpc -b -S -i eth0 -s /usr/share/udhcpc/default.script
+        # Only miniccc over TCP (mm.cc) needs the lease before it starts.
+        if [ -n "$mm_cc" ]; then "$@"; else "$@" & fi
     fi
 fi
 
@@ -70,6 +75,8 @@ trap shutdown INT TERM
 # An explicit mm.cc wins over the vsock device.
 if [ -n "$mm_cc" ]; then
     set -- -family tcp -parent "${mm_cc%:*}" -port "${mm_cc##*:}"
+    # The guest has no DMI UUID for miniccc to claim over TCP.
+    [ -n "$mm_uuid" ] && set -- "$@" -uuid "$mm_uuid"
 elif [ -c /dev/vsock ]; then
     set -- -family vsock -port "$cc_vsock_port"
 else

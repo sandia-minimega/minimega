@@ -230,8 +230,13 @@ of the daemon, so a host process can take part in a pipeline (see
 
 If the base directory is left over from a crash and you want a clean slate,
 start with `-force`. minimega then removes the stale socket and ignores the old
-state, except that each start of minimega kills and removes the Firecracker VMs
-that the previous daemon left. If the previous daemon died but its QEMU
+state, except that each start of minimega does the following:
+
+- It kills and removes the Firecracker VMs that the previous daemon left.
+- It removes the Open vSwitch ports of VM taps that no longer exist.
+- It gives new VMs IDs above the highest numeric entry in the base directory.
+
+If the previous daemon died but its QEMU
 processes still run and you want them back, start with `-recover` instead. After
 the mesh comes up, recovery does the following:
 
@@ -244,8 +249,10 @@ the mesh comes up, recovery does the following:
   process is gone comes back as `QUIT`.
 - It reattaches the taps and bonds of the VM to their bridges.
 
-Recovery handles only KVM VMs. It skips Android and Firecracker VMs with a
-warning and does not adopt containers.
+Recovery handles only KVM VMs. It skips Android VMs with a warning and does not
+adopt containers. The startup cleanup kills and removes Firecracker VMs before
+recovery. When the previous daemon had a different `-firecracker-dir`, recovery
+skips its Firecracker VMs with a warning.
 
 The daemon attempts recovery whenever `-recover` is set, with or without
 `-force`. Both flags remove a stale socket, and `-force -recover` then adopts

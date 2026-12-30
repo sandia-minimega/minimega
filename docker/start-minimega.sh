@@ -275,7 +275,7 @@ else
 fi
 
 echo "[$(date --rfc-3339=seconds)] starting minimega..." | tee -a ${MM_LOGFILE}
-# The VMs that minimega starts inherit its oom_score_adj, so it is opt-in.
+# The VMs that minimega starts, except Firecracker VMs, inherit its oom_score_adj, so it is opt-in.
 if [[ -n "${MM_OOM_SCORE_ADJ}" ]]; then
   echo "${MM_OOM_SCORE_ADJ}" > /proc/self/oom_score_adj 2>/dev/null \
     || log "unable to set the oom_score_adj of minimega to ${MM_OOM_SCORE_ADJ}"

@@ -186,8 +186,9 @@ vm start all
   the OVS bridge. Each VMM runs as the uid base plus its VM ID.
 - The guest memory totals 50 GiB. Each VMM also uses a small quantity of host
   memory.
-- In a cluster, run `ns queueing true` before the script, and run `vm launch`
-  with no arguments after it. The scheduler then puts the VMs on the hosts.
+- In a cluster, run `ns queueing true` before the script. After the script, run
+  `vm launch` with no arguments, so that the scheduler puts the VMs on the
+  hosts. Then run `vm start all` again.
 
 ### A shared read-only root image
 
@@ -353,10 +354,10 @@ for each one that is not at its default value:
 | `vm stop` | The VMM pauses the guest. | paused |
 | `vm start` from paused | The guest continues. | running |
 | The guest reboots | The VMM stops with exit code 0. | quit |
-| The guest kernel panics | The VMM stops. minimega finds `Kernel panic` at the end of the console log. | error |
+| The guest kernel panics | The VMM stops. minimega finds `Kernel panic` at the end of the console output. | error |
 | The VMM stops with an error | minimega records the exit status and the last lines of the Firecracker log. | error |
 | `vm kill` | minimega kills the VMM. | quit |
-| `vm start` from quit or error | minimega builds a new jail and runs a new VMM with the same disk. The guest boots. | running |
+| `vm start` from quit or error | minimega builds a new jail and runs a new VMM with the same disk. The guest boots. After a failed restore, minimega loads the snapshot again with new copies of its disks. | running |
 | `vm flush` | minimega removes the VM and its host objects. | none |
 
 A guest reboot keeps the disk changes of the guest. The next `vm start` boots
@@ -381,7 +382,8 @@ These commands are new for Firecracker VMs:
 - `vm reset-disk <vm target>` builds the disks of a VM in the quit or error
   state again, as `vm launch` did. All disk changes of the guest are lost.
   minimega applies `vm config inject` again, and the scratch disk is empty
-  again. The VM must have `snapshot true`.
+  again. The VM must have `snapshot true`. For a VM whose restore failed, the
+  next `vm start` copies the disks of the snapshot again.
 - `vm export-disk <vm name> <dst> [raw,qcow2]` writes the first disk of a VM to
   an image file. The default format is qcow2. The VM must be in the running,
   paused, or quit state. minimega pauses a running VM only for a fast copy of
@@ -504,8 +506,9 @@ Do these steps to restore a saved VM:
 6. Resume the VM with `vm start`.
 
 The launch compares the configuration and the host with `<filename>.json`, and
-fails when they are different. The VM gets the NIC MACs of the snapshot,
-unless it is a [clone](#clones). After
+fails when they are different. A different disk path, also for a `ro` disk,
+only logs a warning. The VM gets the NIC MACs of the snapshot, unless it is a
+[clone](#clones). After
 a guest reboot, the VM boots its disk with `vm config kernel`. It does not load
 the snapshot again.
 
@@ -529,7 +532,8 @@ Only one save to a `<filename>` can run at a time. A launch that restores
   wrote, and do not change them.
 - Do not change `<filename>.mem`. A restored VM uses that file for all its
   life. A new `vm save` to the same name writes new files, and does not change
-  the files that a running VM uses.
+  the files that a running VM uses. minimega refuses a save that would replace
+  a writable disk of the VM (`snapshot false`).
 - `vm config inject` does not apply to a restore.
 - After a restore, guest TCP sessions with other nodes break. The vsock
   connections reset in the restored VM. The save also resets them in the
@@ -574,17 +578,25 @@ for the cc client, and then at most 120 seconds for the result of the command.
 The time while the VM is paused does not count. After an error, the NICs stay
 disconnected. Correct the guest, then connect the NICs with `vm net connect`.
 Or use `vm kill` and `vm start`: the VM then boots its disk with the
-configured MACs, and minimega connects the NICs. When the VM quits before the
-identity is set, for example after `vm kill`, minimega also connects the NICs.
+configured MACs, and minimega connects the NICs. When the VM quits while
+`clone_identity` is `pending`, for example after `vm kill`, minimega also
+connects the NICs. For a clone that quits before `vm start` or after an
+identity error, the next `vm start` connects them.
 
-`vm save` and `ns save` refuse a clone until its `clone_identity` tag is
-`ok`, or until a `vm kill` and `vm start` of the clone.
+`vm save` and `ns save` refuse a running or paused clone until its
+`clone_identity` tag is `ok`, or until a `vm kill` and `vm start` of the clone.
 
 For example, these commands save `src`, and then start 100 clones of it on
 VLAN `lan`:
 
 ```minimega
 vm save src base
+```
+
+`vm save` returns before minimega writes the files. Wait until `vm save` with no
+arguments shows `completed`, and then run these commands:
+
+```minimega
 vm kill src
 
 clear vm config
@@ -651,18 +663,24 @@ mark guest memory as mergeable.
 
 ## Recovery, nuke, and clusters
 
-- `-recover` does not recover Firecracker VMs after a minimega restart.
-  minimega logs a message and skips each Firecracker VM.
+- `-recover` does not recover Firecracker VMs after a minimega restart. The
+  startup cleanup kills and removes them before recovery. When the earlier
+  process had a different `-firecracker-dir`, recovery skips its Firecracker VMs
+  with a warning.
 - `nuke` kills the VMM and jailer processes of this minimega instance. It
   removes their jails, instance directories, network namespaces,
-  device-mapper targets, loop devices, and cgroups. It keeps the image cache.
+  device-mapper targets, loop devices, and cgroups, and the mounts of an
+  interrupted `vm config inject`. It keeps the image cache.
 - At startup, minimega removes the Firecracker state that an earlier minimega
   process with the same `-base` and `-firecracker-dir` left. It does the
   Firecracker steps of `nuke`, and it also removes the `<base>/<ID>` links to
-  the instance directories. It keeps the image cache and the other entries of
-  the base directory. minimega logs each removal and a summary. It does this
-  before it accepts commands and before `-recover` runs. When the Firecracker
-  directory does not exist, it does nothing.
+  the instance directories, the links to them in `<base>/namespaces`, and the
+  Open vSwitch ports of VM taps that no longer exist. It keeps the image cache
+  and the other entries of the base directory. minimega logs each removal and a
+  summary. It does this before it accepts commands and before `-recover` runs.
+- The cgroups of Firecracker VMs are always directly below `/sys/fs/cgroup`,
+  also with `-cgroup` or in a systemd service. Thus the VMMs can keep running
+  after the service stops, until the next start of minimega removes them.
 - Do not use `-force` while a minimega process with the same `-base` runs. The
   startup cleanup kills the Firecracker VMs of that process.
 - In a cluster, each host that can get a Firecracker VM needs the Firecracker

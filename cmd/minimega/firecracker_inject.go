@@ -203,7 +203,7 @@ func fcInjectPartition(loop string, part int, injects []FCInject) (err error) {
 		return fmt.Errorf("partition %d: %v", part, err)
 	}
 
-	mnt, err := os.MkdirTemp(*f_base, "fc-inject-")
+	mnt, err := os.MkdirTemp(*f_base, fcInjectPrefix)
 	if err != nil {
 		return err
 	}

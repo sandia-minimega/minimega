@@ -152,7 +152,7 @@ if [[ -f /etc/alpine-release && "$(id -u)" -eq 0 ]]; then
 fi
 
 chmod -R a+rX "${in_dir}"
-docker run --rm \
+docker run --rm --platform linux/amd64 \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e SQUASHFS_COMP="${SQUASHFS_COMP}" \
     -v "${in_dir}:/in:ro" \
     -v "${out_dir}:/out" \

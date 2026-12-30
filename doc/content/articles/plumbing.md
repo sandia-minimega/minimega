@@ -47,6 +47,10 @@ You can attach to a pipe from four places:
 - A program started with `cc exec` or `cc background`, by prefixing the
   command with `stdin=`, `stdout=` or `stderr=` pairs.
 
+`miniccc -pipe` and the `stdin=`, `stdout=` and `stderr=` pairs use pipes in
+the namespace of the VM. Their pipe names cannot contain `/` or a control
+character, and have at most 256 bytes.
+
 Start a reader on the host:
 
 ```bash

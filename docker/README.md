@@ -199,8 +199,9 @@ then use these controllers. The script does not change the host root cgroup.
 daemons. Set `MM_OOM_SCORE_ADJ=-1000` to also protect minimega.
 
 > [!CAUTION]
-> The VMs that minimega starts get the `oom_score_adj` value of minimega. With
-> -1000, the OOM killer cannot stop the VMs either.
+> The VMs that minimega starts get the `oom_score_adj` value of minimega, except
+> Firecracker VMs, which always get 0. With -1000, the OOM killer cannot stop
+> the other VMs either.
 
 ## Docker daemon
 
@@ -225,8 +226,8 @@ daemons. Set `MM_OOM_SCORE_ADJ=-1000` to also protect minimega.
 
 ## Host settings
 
-minimega shows a `firecracker host tuning` warning at startup for each of these
-settings that is not correct.
+minimega shows a `firecracker host tuning` warning at startup for each of the
+first three settings that is not correct. It does not check the other settings.
 
 - Mount cgroup v2 with `favordynmods`. Without it, each cgroup change of the
   jailer is slow when many VMs run. Do this again after each boot:

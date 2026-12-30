@@ -80,7 +80,7 @@ then runs minimega with `-nostdin` and flags made from these variables:
   `-headnode=<node>`. It is split on spaces and comes last, so a flag in it
   replaces the same flag from a variable.
 - `MM_OOM_SCORE_ADJ` sets the `oom_score_adj` of minimega, and the VMs that
-  minimega starts inherit the value.
+  minimega starts inherit the value. Firecracker VMs always get 0.
 - `MINIWEB_ROOT`, `MINIWEB_HOST`, and `MINIWEB_PORT` configure miniweb.
   `MINIWEB_APPEND` adds miniweb flags, such as `-passwords=<file>`. miniweb
   also gets `-base` from `MM_BASE`. Images of release 3.4.0 and earlier

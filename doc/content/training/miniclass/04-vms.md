@@ -50,9 +50,10 @@ minimega$ vm config memory
 ```
 
 `vm launch` ignores fields that do not apply to the type that you launch, so a
-leftover `disks` value does no harm to a container. The
-[VM config reference](../../articles/vm-config-reference.md) lists every
-field with its default.
+leftover `disks` value does no harm to a container, unless a disk has the `ro`
+option: then the launch fails. The
+[VM config reference](../../articles/vm-config-reference.md) lists every field
+with its default.
 
 ## Launching by name, count, and range
 

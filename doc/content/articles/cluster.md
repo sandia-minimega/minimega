@@ -45,7 +45,7 @@ Two connected nodes have three TCP connections, called links: a control link, a 
 | Link | What it carries |
 |---|---|
 | Control | The mesh state, commands, and small responses. |
-| Bulk | Files, VM launches, and large responses. |
+| Bulk | Files, VM launches, large responses, and the packets of namespace captures. |
 | Log | The log lines that a node sends with `-headnode` or `log mesh`. |
 
 When the bulk or log link is down, its messages use the control link. A link can send up to 64 messages before it gets their acknowledgments. A link closes when a message has no acknowledgment and the link received nothing for two MSA periods (`-msa`). The default is 20 seconds. When two nodes use different MSA periods, their links use the longer period.

@@ -60,6 +60,9 @@ on the `VMs` type handle locking automatically. Developers should not range over
 the `VMs` map or access a VM by key -- these functionalities should only be
 performed by the exported functions.
 
+`Launch` does not hold `vmLock` while the VMs launch. `Apply` waits for the
+launching VMs that match its target, so do not call `Apply` from a launch.
+
 #### `VM.lock`
 
 `VM.lock` synchronizes all access to a single VM including performing lifecycle

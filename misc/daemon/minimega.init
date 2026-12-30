@@ -17,8 +17,11 @@ if [ "`id -un`" != "root" ]; then # if user running this script is not user 'roo
   exit 1
 fi
 
+set -a # export the MM_* settings: minimega reads some only from its environment
 source /etc/minimega/minimega.conf 2> /dev/null # don't display "no file or directory" error message
-if [ "$?" != "0" ] && [ "$1" != "" ] && [ "$1" != "install" ] && [ "$1" != "uninstall" ]; then # if we weren't able to import the conf file
+rc=$?
+set +a
+if [ "$rc" != "0" ] && [ "$1" != "" ] && [ "$1" != "install" ] && [ "$1" != "uninstall" ]; then # if we weren't able to import the conf file
   echo "Unable to import configuration file. Please 'install' first."
   exit 1
 fi

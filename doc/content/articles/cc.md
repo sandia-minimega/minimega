@@ -220,6 +220,11 @@ minimega closes the connection of a client that does one of these:
 - It does not send all of a message larger than 1 MiB in 30 seconds. minimega
   reads at most two of these messages at the same time, for all clients.
 
+A file over a limit does not close the connection. minimega drops the file, and
+the response of the `cc recv` command has the reason in its `stderr` and exit
+code -1. When a client is over the limit for one hour, a short error replaces
+the output of a response.
+
 minimega refuses a file path from the guest that is absolute or goes out of its
 directory. It drops responses and files for a command that does not exist, for
 example a command that you deleted.
