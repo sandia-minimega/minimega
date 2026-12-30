@@ -27,6 +27,7 @@ PACKAGES=(
     openssh-client     # ssh-keygen
     openvswitch-switch # ovs-vsctl
     python3
+    qemu-system-x86    # qemu-system-x86_64
     qemu-utils         # qemu-img, qemu-nbd
     util-linux         # blockdev, taskset
 )
@@ -34,7 +35,7 @@ PACKAGES=(
 # The commands that the tests look up through the tool gate of internal/testenv.
 COMMANDS=(
     bash blockdev cpio find gzip ip mkfs.ext4 mount ovs-vsctl python3
-    qemu-img qemu-nbd sfdisk ssh-keygen taskset zcat
+    qemu-img qemu-nbd qemu-system-x86_64 sfdisk ssh-keygen taskset zcat
 )
 
 "${SUDO[@]}" apt-get update
