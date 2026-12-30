@@ -115,6 +115,18 @@ func (m *vlansModel) reset() {
 // rangeErr returns true if the range is not valid for the namespace.
 func (m *vlansModel) rangeErr(namespace string, lo, hi int) bool {
 	res := !exists(lo) || !exists(hi-1)
+
+	// the default range needs a VLAN outside of the other ranges
+	if namespace == "" {
+		for n := lo; n < hi; n++ {
+			if !m.reserved(n) {
+				return res
+			}
+		}
+
+		return true
+	}
+
 	for ns, r := range m.ranges {
 		if ns != namespace && ns != "" {
 			res = res || (lo < r[1] && r[0] < hi)

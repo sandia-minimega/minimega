@@ -873,7 +873,7 @@ func TestTapMirrorCommands(t *testing.T) {
 
 	o.fail(t, "add-br other")
 	netTErrors(t, ns, []struct{ cmd, err string }{
-		{"tap mirror vmt0 vmt1 other", "add bridge failed"},
+		{"tap mirror vmt0 vmt1 other", "bridge not found: other"},
 		{"tap mirror vm0 x vm1 0", "invalid interface number: `x`"},
 		{"tap mirror vm0 0 vm1 x", "invalid interface number: `x`"},
 		{"tap mirror vm0 9 vm1 0", "no such interface 9 for vm0"},
@@ -882,7 +882,7 @@ func TestTapMirrorCommands(t *testing.T) {
 		{"tap mirror vm0 0 nosuch 0", "vms are not colocated or invalid vm name: nosuch"},
 		{"tap mirror nosuch 0 gone 0", "vm not found: nosuch"},
 		{"tap mirror vm0 0 vm1 1", "interfaces on different bridges: lo and other"},
-		{"tap mirror vm1 1 vm1 2", "add bridge failed"},
+		{"tap mirror vm1 1 vm1 2", "bridge not found: other"},
 	})
 	o.fail(t, "create mirror")
 	netTErrors(t, ns, []struct{ cmd, err string }{
@@ -979,12 +979,15 @@ func TestBridgeSubcommands(t *testing.T) {
 	run("bridge notunnel lo "+vxlan, "--if-exists del-port lo "+vxlan)
 	run("bridge notunnel lo "+gre, "--if-exists del-port lo "+gre)
 
-	o.fail(t, "add-br other")
+	o.fail(t, "add-br other\nbr-exists other")
 	netTErrors(t, ns, []struct{ cmd, err string }{
 		{"bridge notrunk lo nettrunk", "unknown trunk: nettrunk"},
 		{"bridge notunnel lo " + gre, "unknown tunnel: " + gre},
 		{"bridge config lo x", "expected key=value"},
+		// these commands make the bridge
 		{"bridge trunk other nettrunk", "add bridge failed"},
+		{"bridge config other a=b", "add bridge failed"},
+		{"bridge tunnel vxlan other 10.0.0.1", "add bridge failed"},
 	})
 	if got := list().Tabular[0]; got[3] != "[]" || got[4] != "[]" {
 		t.Errorf("trunks %v and tunnels %v after the delete, want none", got[3], got[4])
@@ -1099,4 +1102,64 @@ func TestTapSuggest(t *testing.T) {
 		check(t, "bridge destroy x")
 		check(t, "bridge trunk lo x")
 	})
+}
+
+// Bug: these commands made the bridge of a wrong name, and "bridge destroy" then
+// reported success.
+func TestBridgeNotFound(t *testing.T) {
+	o, ns := netTBridge(t, 2)
+	ns.VMs.m[2] = vmTKVM(t, 2, "vm1", NetConfig{VLAN: 101, Bridge: "nosuch", Tap: "vmt5"}, NetConfig{VLAN: 101, Bridge: "nosuch", Tap: "vmt6"})
+	o.fail(t, "br-exists nosuch\nbr-exists "+DefaultBridge)
+
+	for cmd, name := range map[string]string{
+		"bridge destroy nosuch":       "nosuch",
+		"bridge notrunk nosuch eth1":  "nosuch",
+		"bridge notunnel nosuch eth1": "nosuch",
+		"tap mirror vmt0 vmt1 nosuch": "nosuch",
+		"tap mirror vmt0 vmt1":        DefaultBridge,
+		"tap mirror vm1 0 vm1 1":      "nosuch",
+	} {
+		// phenix reads this text
+		if got, want := runCmd(t, ns, cmd)[0].Error, "bridge not found: "+name; got != want {
+			t.Errorf("%q: error %q, want %q", cmd, got, want)
+		}
+		if got := o.calls(t); strings.Contains(got, "add-br") {
+			t.Errorf("%q runs %q, want no add-br", cmd, got)
+		}
+	}
+}
+
+// Bug: after a failed destroy of a bridge that Open vSwitch no longer has, the next
+// "bridge destroy" did not find the bridge, and "ns del-bridge" forgot it.
+func TestBridgeDestroyAgain(t *testing.T) {
+	o, ns := netTBridge(t, 0)
+	ns.setHosts(map[string]bool{hostname: true})
+	ns.Bridges = map[string]uint32{"lo": 1}
+
+	// the error of del-br stands for each error of the clean-up
+	o.fail(t, "del-br\nbr-exists lo")
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"bridge destroy lo", "delete bridge failed"},
+		{"bridge destroy lo", "delete bridge failed"},
+		{"bridge notrunk lo eth1", "bridge not found: lo"},
+		{"ns del-bridge lo", "delete bridge failed"},
+	})
+	if _, ok := bridges.Lookup("lo"); !ok || len(ns.Bridges) != 1 {
+		t.Errorf("bridge is managed = %v, bridges of the namespace %v, want lo", ok, ns.Bridges)
+	}
+
+	o.fail(t, "br-exists lo")
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"ns del-bridge lo", ""},
+		{"bridge destroy lo", "bridge not found: lo"},
+	})
+	if len(ns.Bridges) != 0 {
+		t.Errorf("bridges of the namespace after the destroy %v, want none", ns.Bridges)
+	}
+
+	// the clean-up destroys the bridge
+	o.fail(t, "")
+	if _, err := bridges.Get("lo"); err != nil {
+		t.Fatal(err)
+	}
 }

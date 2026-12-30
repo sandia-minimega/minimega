@@ -41,9 +41,11 @@ func capTNamespace(t *testing.T, name string) *Namespace {
 }
 
 // capTBase gives the test a base folder, where a failed bridge command writes the
-// bridges file.
+// bridges file, and an Open vSwitch with no bridge.
 func capTBase(t *testing.T) {
 	t.Helper()
+
+	nsTTool(t, "ovs-vsctl", "exit 2")
 
 	old := *f_base
 	*f_base = t.TempDir()

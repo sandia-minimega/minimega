@@ -20,6 +20,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // netTAliases returns the sorted rows of the VLAN table, with the namespaces.
@@ -570,4 +571,29 @@ func TestClearVLANsBlacklistErrors(t *testing.T) {
 
 	ns.setHosts(map[string]bool{hostname: true})
 	runCmdOK(t, ns, cmd)
+}
+
+// Bug: "vlans add 200 300" succeeded with no warning, but 200 is always VLAN 200.
+func TestVLANsAddNumberAlias(t *testing.T) {
+	setupClearVLANsBlacklist(t)
+	cliTMesh(t)
+	ns := cliTNamespace(t, "number")
+
+	for cmd, want := range map[string]string{
+		"vlans add 200 300":    `VLAN alias "200" is a number, so commands do not read it as an alias for VLAN 300`,
+		"vlans add other//7 8": `VLAN alias "other//7" is a number, so commands do not read it as an alias for VLAN 8`,
+		// Bug: the warning said that commands read it as VLAN 5000, which does not exist
+		"vlans add 5000 301":    `VLAN alias "5000" is a number, so commands do not read it as an alias for VLAN 301`,
+		"vlans add 302 302":     "",
+		"vlans add lan 303":     "",
+		"vlans add other//a1 9": "",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			logs := nsTLog(t, log.WARN)
+			runCmdOK(t, ns, cmd)
+			if got := logs.String(); (got == "") != (want == "") || !strings.Contains(got, want) {
+				t.Errorf("log = %q, want %q", got, want)
+			}
+		})
+	}
 }

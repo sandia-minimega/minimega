@@ -32,11 +32,12 @@ func vmTNewOVS(t *testing.T) *vmTOVS {
 	o := &vmTOVS{log: filepath.Join(dir, "log"), bad: filepath.Join(dir, "bad")}
 	nsTTool(t, "ovs-ofctl", "exit 0")
 	nsTTool(t, "tc", "exit 0")
+	// br-exists exits with 2 for a bridge that does not exist
 	have := filepath.Join(dir, "have")
 	nsTTool(t, "ovs-vsctl", `a="$*"; echo "$a" >> `+o.log+`
 # a bridge that add-br refuses does not exist, unless del-br did not remove it
 if [ "$1" = br-exists ] && [ -s `+o.bad+` ] && echo "add-br $2" | grep -qf `+o.bad+` && ! grep -qsx "$2" `+have+`; then exit 2; fi
-if [ -s `+o.bad+` ] && echo "$a" | grep -qf `+o.bad+`; then echo refused; exit 1; fi
+if [ -s `+o.bad+` ] && echo "$a" | grep -qf `+o.bad+`; then echo refused; [ "$1" = br-exists ] && exit 2; exit 1; fi
 case "$a" in
 *"add-br "*) echo "${a##*add-br }" >> `+have+` ;;
 *"del-br "*) [ ! -e `+have+` ] || sed -i "/^${a##*del-br }\$/d" `+have+` ;;

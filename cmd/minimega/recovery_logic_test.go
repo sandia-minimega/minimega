@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/vishvananda/netlink"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -1469,5 +1470,141 @@ func TestSaveRecoveredBondsError(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "bonds")); err != nil || string(got) != "b0\nb1" {
 		t.Errorf("bonds file = %q, %v; want no change", got, err)
+	}
+}
+
+// netTPorts makes the fake Open vSwitch o list a port for each tap of ports, with a
+// tag as ovs-vsctl prints it, and the bond b0 of bond with the tag 150.
+func netTPorts(t *testing.T, o *vmTOVS, ports map[string]string, bond ...string) {
+	t.Helper()
+
+	var ifaces, rows, members []string
+	for tap, tag := range ports {
+		ifaces = append(ifaces, fmt.Sprintf(`[["uuid","u-%v"],"%v"]`, tap, tap))
+		rows = append(rows, fmt.Sprintf(`[["uuid","u-%v"],%v]`, tap, tag))
+	}
+	for _, tap := range bond {
+		ifaces = append(ifaces, fmt.Sprintf(`[["uuid","u-%v"],"%v"]`, tap, tap))
+		members = append(members, fmt.Sprintf(`["uuid","u-%v"]`, tap))
+	}
+	if len(bond) > 0 {
+		rows = append(rows, fmt.Sprintf(`[["set",[%v]],150]`, strings.Join(members, ",")))
+	}
+
+	nsTTool(t, "ovs-vsctl", `echo "$*" >> `+o.log+`
+case "$*" in
+*"list Interface") echo '{"headings":["_uuid","name"],"data":[`+strings.Join(ifaces, ",")+`]}' ;;
+*"list Port") echo '{"headings":["interfaces","tag"],"data":[`+strings.Join(rows, ",")+`]}' ;;
+esac`)
+}
+
+// Bug: -recover skipped a VM whose alias went away under an older minimega, which
+// did not change the configuration of the VM.
+func TestRecoverVMPortVLAN(t *testing.T) {
+	const none = `["set",[]]`
+	nic := func(alias string, vlan, tap int) NetConfig {
+		return NetConfig{Alias: alias, VLAN: vlan, Bridge: "lo", Tap: fmt.Sprintf("rect%d", tap), Driver: DefaultKVMDriver}
+	}
+
+	for _, tc := range []struct {
+		name, nets string
+		taps       string // two taps when it is empty
+		ports      map[string]string
+		bond       []string
+		want       NetConfigs
+		black      []int
+		err        string // with no recovery of the VM
+	}{
+		{name: "VLAN with no alias", nets: "lo,gone lo,lan", ports: map[string]string{"rect0": "150", "rect1": "101"},
+			want: NetConfigs{nic("150", 150, 0), nic("lan", 101, 1)}, black: []int{150}},
+		{name: "VLAN with a new alias", nets: "lo,gone lo,gone", ports: map[string]string{"rect0": "102", "rect1": "101"},
+			want: NetConfigs{nic("other//lan", 102, 0), nic("lan", 101, 1)}, black: []int{}},
+		{name: "no tag", nets: "lo,gone", ports: map[string]string{"rect0": none}, want: NetConfigs{nic("0", 0, 0)}, black: []int{0}},
+		{name: "bond", nets: "lo,gone lo,lan\nvm config bonds 0,1,active-backup", bond: []string{"rect0", "rect1"},
+			want: NetConfigs{nic("150", 150, 0), nic("lan", 101, 1)}, black: []int{150}},
+		{name: "port is gone", nets: "lo,gone lo,gone", ports: map[string]string{"rect1": "150"}, black: []int{150},
+			err: `invalid VLAN "gone": unallocated: no port "rect0" in Open vSwitch`},
+		{name: "short taps", nets: "lo,gone lo,gone", taps: "rect0", ports: map[string]string{"rect0": "150"}, black: []int{150},
+			err: `invalid VLAN "gone": unallocated: mismatch between tap and interface count`},
+		{name: "other error", nets: "lo,lan other,lan\nvm config bonds 0,1,active-backup", ports: map[string]string{"rect0": "101", "rect1": "101"},
+			err: "unable to read config: interfaces being bonded are not on the same bridge"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := recTNamespace(t)
+			o := vmTNewOVS(t)
+			vmTVLANs(t)
+			netTPorts(t, o, tc.ports, tc.bond...)
+			if err := os.WriteFile(filepath.Join(*f_base, "vlans"), []byte("Alias VLAN\nrec-test//lan 101\nother//lan 102\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{"name": "vm7", "state": "QUIT", "taps": "rect0\nrect1",
+				"config": "vm config qemu no-such-qemu\nvm config networks " + tc.nets + "\n"}
+			if len(tc.bond) > 0 {
+				files["bonds"] = "b0\n"
+			}
+			if tc.taps != "" {
+				files["taps"] = tc.taps
+			}
+			recTVM(t, ns, 7, files)
+
+			logs := nsTLog(t, log.WARN)
+			if err := recoverState(); err != nil {
+				t.Fatal(err)
+			}
+			if got := vlans.GetBlacklist(); !slices.Equal(got, tc.black) {
+				t.Errorf("blacklist = %v, want %v", got, tc.black)
+			}
+			if tc.err != "" {
+				if got := logs.String(); len(vmcTIDs(ns)) != 0 || !strings.Contains(got, tc.err) {
+					t.Errorf("VMs = %v and log %q, want none and %q", vmcTIDs(ns), got, tc.err)
+				}
+				return
+			}
+
+			vm := recTKVM(t, ns, 7)
+			if d := cmp.Diff(tc.want, vm.Networks, cmpopts.IgnoreFields(NetConfig{}, "MAC", "GeneratedMAC")); d != "" {
+				t.Errorf("networks (-want +got):\n%s", d)
+			}
+			if len(tc.bond) > 0 && (len(vm.Bonds) != 1 || vm.Bonds[0].VLAN != 150) {
+				t.Errorf("bonds = %+v, want one on VLAN 150", vm.Bonds)
+			}
+			var tags []string
+			for _, nic := range tc.want {
+				tags = append(tags, fmt.Sprintf("%v of vm7 on lo,%v", nic.Tap, nic.VLAN))
+			}
+			if d := cmp.Diff(tags, recTOwned(ns, o.br)); d != "" {
+				t.Errorf("recorded taps (-want +got):\n%s", d)
+			}
+
+			// a new alias with the old name must not change the VLAN at the next recovery
+			if _, _, err := vlans.Allocate(ns.Name, "gone"); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := readSavedConfig(ns, "7")
+			if err != nil || len(cfg.Networks) != len(tc.want) || cfg.Networks[0].VLAN != tc.want[0].VLAN {
+				t.Errorf("saved networks = %+v, %v, want the VLAN %v", cfg.Networks, err, tc.want[0].VLAN)
+			}
+		})
+	}
+}
+
+// The port of a skipped container shows its VLAN too.
+func TestRecoverSkippedVMPortVLAN(t *testing.T) {
+	ns := recTNamespace(t)
+	o := vmTNewOVS(t)
+	vmTVLANs(t)
+	recTLinks(t, "rect0", "rect1")
+	netTPorts(t, o, map[string]string{"rect0": "150"})
+	recTVM(t, ns, 7, map[string]string{"name": "c1", "state": "RUNNING", "taps": "rect0\nrect1",
+		"config": "vm config filesystem /rootfs\nvm config qemu no-such-qemu\nvm config networks lo,gone lo,gone\n"})
+
+	if err := recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if d := cmp.Diff([]string{"rect0 of c1 on lo,150", "rect1 of c1 on lo,-2"}, recTOwned(ns, o.br)); d != "" {
+		t.Errorf("recorded taps (-want +got):\n%s", d)
+	}
+	if got := vlans.GetBlacklist(); !slices.Equal(got, []int{150}) {
+		t.Errorf("blacklist = %v, want 150", got)
 	}
 }

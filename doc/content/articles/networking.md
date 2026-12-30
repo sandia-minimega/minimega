@@ -148,6 +148,10 @@ min  | max  | next
 1500 | 1600 | 1500
 ```
 
+The global range can overlap the range of a namespace, because minimega skips those tags when it allocates from the global range.
+
+Do not use a number as an alias. minimega always reads a number as a VLAN, so after `vlans add 200 300`, `200` still means VLAN 200.
+
 minimega blacklists any VLAN that you give as a plain integer, and never allocates that tag to an alias. `vlans blacklist <vlan>` does the same by hand.
 
 To remove one VLAN from the blacklist, use the `clear vlans blacklist` API with the VLAN ID:
@@ -288,7 +292,7 @@ The Open vSwitch tools work directly on the same bridge (see the [Open vSwitch d
 
 ```minimega
 qos add client[1-3] 0 loss 5          # drop 5% of packets
-qos add client[1-3] 0 delay 100ms     # add 100 ms of latency (no unit means ms)
+qos add client[1-3] 0 delay 100ms     # add 100 ms of latency (ns, us, ms, or s; no unit means ms)
 qos add wan 1 rate 10 mbit            # cap at 10 Mbit/s; kbit, mbit or gbit
 clear qos wan 1                       # one interface
 clear qos client[1-3] all             # every interface of the VM

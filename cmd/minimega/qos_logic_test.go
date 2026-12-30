@@ -98,6 +98,26 @@ func TestClearQosDisconnected(t *testing.T) {
 	}
 }
 
+// Bug: the QoS commands made a destroyed bridge again.
+func TestQosDestroyedBridge(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, _ := vmTOnBridge(t, o, 1)
+	runCmdOK(t, ns, "bridge destroy lo")
+	// vmTNewOVS destroys the bridge at the end
+	defer bridges.Get("lo")
+	o.fail(t, "br-exists")
+	o.calls(t)
+
+	for _, cmd := range []string{"qos add vm0 0 loss 5", "clear qos vm0 0", "clear qos vm0"} {
+		if got, want := runCmdErr(t, ns, cmd), `bridge "lo" does not exist`; got != want {
+			t.Errorf("%v: got %q, want %q", cmd, got, want)
+		}
+	}
+	if got := o.calls(t); strings.Contains(got, "add-br") {
+		t.Errorf("Open vSwitch commands %q, want no add-br", got)
+	}
+}
+
 func TestParseQos(t *testing.T) {
 	for args, want := range map[string]bridge.QosOption{
 		"rate 1 kbit":  {Type: bridge.Rate, Value: "1kbit"},
@@ -108,6 +128,8 @@ func TestParseQos(t *testing.T) {
 		"delay 7":      {Type: bridge.Delay, Value: "7ms"},
 		"delay 1.5s":   {Type: bridge.Delay, Value: "1.5s"},
 		"delay 100us":  {Type: bridge.Delay, Value: "100us"},
+		"delay 100ns":  {Type: bridge.Delay, Value: "100ns"},
+		"delay 0":      {Type: bridge.Delay, Value: "0"},
 	} {
 		if got, err := cliParseQos(minicli.MustCompile("qos add vm0 0 " + args)); err != nil || got != want {
 			t.Errorf("qos add vm0 0 %v = %+v, %v, want %+v", args, got, err, want)
@@ -121,6 +143,15 @@ func TestParseQos(t *testing.T) {
 		{"qos add vm0 0 loss 100", "invalid loss: `100`"},
 		{"qos add vm0 0 loss -1", "invalid loss: `-1`"},
 		{"qos add vm0 0 loss x", "invalid loss: `x`"},
+		// Bug: tc refused these, and the earlier QoS was lost
+		{"qos add vm0 0 rate 0 mbit", "invalid rate: `0`"},
+		{"qos add vm0 0 loss NaN", "invalid loss: `NaN`"},
+		{"qos add vm0 0 loss +5", "invalid loss: `+5`"},
+		{"qos add vm0 0 loss 1_0", "invalid loss: `1_0`"},
+		{"qos add vm0 0 delay 1m", "invalid duration: `1m`: the unit must be ns, us, ms, or s"},
+		{"qos add vm0 0 delay 1h", "invalid duration: `1h`: the unit"},
+		{"qos add vm0 0 delay 1s500ms", "invalid duration: `1s500ms`: the unit"},
+		{"qos add vm0 0 delay 1µs", "invalid duration: `1µs`: the unit"},
 		{"qos add vm0 0 delay x", "invalid duration: `x`"},
 		{"qos add vm0 0 delay -5ms", "delay cannot be negative"},
 		{"qos add vm0 all loss 5", "wildcard qos not implemented"},
@@ -132,13 +163,45 @@ func TestParseQos(t *testing.T) {
 }
 
 func TestClearAllQos(t *testing.T) {
+	// Bug: with no index, the command failed with "invalid tap index "
+	for _, cmd := range []string{"clear qos vm0 all", "clear qos vm0"} {
+		t.Run(cmd, func(t *testing.T) {
+			o := vmTNewOVS(t)
+			ns, vm := vmTOnBridge(t, o, 2)
+			runCmdOK(t, ns, "qos add vm0 0 loss 5")
+			runCmdOK(t, ns, "qos add vm0 1 rate 1 mbit")
+
+			runCmdOK(t, ns, cmd)
+			if got, err := vm.Info("qos"); got != "[]" || err != nil {
+				t.Errorf("qos column %q, error %v, want none", got, err)
+			}
+		})
+	}
+}
+
+// Bug: a disconnected interface made "clear qos <vm> all" fail, and the QoS
+// commands then made the default bridge.
+func TestQosDisconnectedInterface(t *testing.T) {
 	o := vmTNewOVS(t)
 	ns, vm := vmTOnBridge(t, o, 2)
-	runCmdOK(t, ns, "qos add vm0 0 loss 5")
-	runCmdOK(t, ns, "qos add vm0 1 rate 1 mbit")
+	for _, i := range []string{"0", "1"} {
+		runCmdOK(t, ns, "qos add vm0 "+i+" loss 5")
+	}
+	runCmdOK(t, ns, "vm net disconnect vm0 0")
+	o.calls(t)
 
-	runCmdOK(t, ns, "clear qos vm0 all")
+	netTErrors(t, ns, []struct{ cmd, err string }{
+		{"clear qos vm0 all", ""},
+		{"clear qos vm0 all", ""},
+		{"clear qos vm0 0", "tap vmt0 not found"},
+		{"qos add vm0 0 loss 5", "tap vmt0 not found"},
+	})
+	if got := o.calls(t); got != "" {
+		t.Errorf("Open vSwitch commands %q, want none", got)
+	}
+
+	runCmdOK(t, ns, "vm net connect vm0 0 lan1 lo")
 	if got, err := vm.Info("qos"); got != "[]" || err != nil {
-		t.Errorf("qos column %q, error %v, want none", got, err)
+		t.Errorf("qos column after the connect %q, error %v, want none", got, err)
 	}
 }

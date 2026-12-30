@@ -6,6 +6,7 @@ package bridge
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,5 +218,34 @@ func TestProcessWrapper(t *testing.T) {
 	}
 	if out, err := processWrapper("sh", "-c", "echo one; echo two >&2; exit 3"); err == nil || out != "one\ntwo\n" {
 		t.Errorf("processWrapper = %q, %v, want both outputs and an error", out, err)
+	}
+}
+
+// The JSON has the form of Open vSwitch 3.5: a port with no tag has an empty set.
+func TestPortVLANs(t *testing.T) {
+	fakeOVSDB(t, map[string]string{
+		"Interface": `{"data":[[["uuid","i1"],"t1"],[["uuid","i2"],"t2"],[["uuid","i3"],"t3"],[["uuid","i4"],"t4"]],"headings":["_uuid","name"]}`,
+		"Port":      `{"data":[[["uuid","i1"],101],[["uuid","i2"],["set",[]]],[["set",[["uuid","i3"],["uuid","i4"]]],303],[["uuid","new"],7]],"headings":["interfaces","tag"]}`,
+	}, 0)
+
+	got, err := PortVLANs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int{"t1": 101, "t2": 0, "t3": 303, "t4": 303}; !maps.Equal(got, want) {
+		t.Errorf("PortVLANs() = %v, want %v", got, want)
+	}
+
+	for _, tc := range []struct{ table, out, err string }{
+		{"Interface", "x", "parse ovs-vsctl list Interface"},
+		{"Port", "x", "parse ovs-vsctl list Port"},
+		{"Port", `{"data":[[["uuid","i1"],"x"]],"headings":["interfaces","tag"]}`, "unexpected tag"},
+	} {
+		tables := map[string]string{"Interface": `{"data":[]}`, "Port": `{"data":[]}`}
+		tables[tc.table] = tc.out
+		fakeOVSDB(t, tables, 0)
+		if _, err := PortVLANs(); err == nil || !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("list of %v is %q: error %v, want %q", tc.table, tc.out, err, tc.err)
+		}
 	}
 }
