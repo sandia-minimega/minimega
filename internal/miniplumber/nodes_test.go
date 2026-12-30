@@ -5,6 +5,7 @@
 package miniplumber
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -534,7 +535,7 @@ func TestPipelineOverNodes(t *testing.T) {
 }
 
 // TestSilentNode checks that a node that does not answer costs only the values
-// that need its answer.
+// that go to one reader, which can be on that node.
 func TestSilentNode(t *testing.T) {
 	old := queryTimeout
 	queryTimeout = 50 * time.Millisecond
@@ -555,16 +556,15 @@ func TestSilentNode(t *testing.T) {
 	a.Write("foo", "x")
 	expect(t, []string{"x\n"}, readers...)
 
-	// a via runs for each reader, so it needs the answer in each mode
+	// a via needs the readers of the other nodes, but not for the local ones
 	a.Via("bar", []string{"cat"})
 	d := drain(t, a, "bar")
-	a.Write("bar", "lost")
+	a.Write("bar", "z")
 	polltest.Until(t, "the second timeout", func() bool { return count("timeout") == 2 })
-	idle(t, a, "bar")
 
 	a.Via("bar", nil)
 	a.Write("bar", "y")
-	expect(t, []string{"y\n"}, d)
+	expect(t, []string{"z\n", "y\n"}, d)
 }
 
 // TestModeDuringQuery sets the mode all while a round-robin value waits for the
@@ -605,6 +605,49 @@ func TestModeDuringQuery(t *testing.T) {
 	}
 }
 
+// Bug: when one node gave no ACK, the readers on the sending node did not get the
+// value, but the readers on the other nodes did.
+func TestForwardErrorLocalReaders(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		via  []string
+		send func(t *testing.T, a *Plumber)
+	}{
+		{"pipe", nil, func(_ *testing.T, a *Plumber) { a.Write("foo", "x") }},
+		{"pipe with a via", []string{"cat"}, func(_ *testing.T, a *Plumber) { a.Write("foo", "x") }},
+		// "minimega -pipe" and "miniccc -pipe"
+		{"writer", nil, func(_ *testing.T, a *Plumber) {
+			w := a.NewWriter("foo")
+			w <- "x"
+			close(w)
+		}},
+		{"plumb", nil, func(t *testing.T, a *Plumber) {
+			if err := a.Plumb("echo x", "foo"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			count := logged(t)
+
+			net := meshtest.New()
+			a, b, _ := join(net, "a"), join(net, "b"), join(net, "c")
+			readers := []*drained{drain(t, a, "foo"), drain(t, b, "foo")}
+			a.Via("foo", tt.via)
+			net.SetHook(func(_, to string, body interface{}) (bool, error) {
+				if to == "c" && body.(*Message).Type == MESSAGE_FORWARD {
+					return false, errors.New("no ACK from c")
+				}
+				return true, nil
+			})
+
+			tt.send(t, a)
+			expect(t, []string{"x\n"}, readers...)
+			untilLogged(t, count, "no ACK from c")
+		})
+	}
+}
+
 // TestMeshErrors checks that each message that the mesh cannot send is logged,
 // and that the plumber still works after it.
 func TestMeshErrors(t *testing.T) {
@@ -613,9 +656,6 @@ func TestMeshErrors(t *testing.T) {
 		typ  int
 		send func(t *testing.T, a *Plumber, peer *meshtest.Node)
 	}{
-		{"forward", MESSAGE_FORWARD, func(_ *testing.T, a *Plumber, _ *meshtest.Node) {
-			a.Write("foo", "lost")
-		}},
 		{"query", MESSAGE_QUERY, func(_ *testing.T, a *Plumber, _ *meshtest.Node) {
 			a.Mode("foo", MODE_RR)
 			a.Write("foo", "lost")

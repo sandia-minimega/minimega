@@ -232,7 +232,8 @@ func newPlumber(n mesh) *Plumber {
 
 // forward a value written to a pipe on this host to the plumbers on the other
 // hosts, for recipient r as chosen by schedule. The reader with ID skip, if
-// any, doesn't get it. No lock may be held.
+// any, doesn't get it. A mesh error is only logged, so that the readers on this
+// host still get the value. No lock may be held.
 func (p *Plumber) forward(pipe string, pp *Pipe, data string, r, skip int64) error {
 	if p.node == nil {
 		return nil
@@ -243,7 +244,8 @@ func (p *Plumber) forward(pipe string, pp *Pipe, data string, r, skip int64) err
 		// refresh the reader cache before taking locks (see updateReaderCache)
 		if r == SCHEDULE_ALL && !refreshed && p.hasVia(pipe) {
 			if err := p.updateReaderCache(pipe); err != nil {
-				return err
+				log.Errorln(err)
+				return nil
 			}
 			refreshed = true
 		}
@@ -261,8 +263,10 @@ func (p *Plumber) forward(pipe string, pp *Pipe, data string, r, skip int64) err
 			return nil
 		}
 
-		_, err = p.node.Broadcast(m)
-		return err
+		if _, err := p.node.Broadcast(m); err != nil {
+			log.Errorln(err)
+		}
+		return nil
 	}
 }
 
