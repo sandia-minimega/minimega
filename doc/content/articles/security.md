@@ -62,6 +62,13 @@ each container, minimega opens a TCP listener for the console in the same way,
 on the port in the `console_port` column. A host firewall that admits only the
 management network to those ports mitigates this.
 
+## Android VMs
+
+For each Android VM, minimega starts the emulator with ports for the console,
+ADB, and gRPC, which can be viewed in `vm info`. These ports have no
+authentication or other protections, and enable guest control. Treat the three
+ports as open and firewall as appropriate for your environment.
+
 ## miniweb
 
 miniweb serves HTTP on `:9001` by default, on all addresses. Without
