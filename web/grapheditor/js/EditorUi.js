@@ -225,20 +225,6 @@ EditorUi = function(editor, container, lightbox)
         }
     };
 
-    var cellLabelChanged = graph.cellLabelChanged;
-    graph.cellLabelChanged = function(cell, newValue, autoSize)
-    {
-        if (mxUtils.isNode(cell.value))
-        {
-            // Clones the value for correct undo/redo
-            var elt = cell.value.cloneNode(true);
-            elt.setAttribute('label', newValue);
-            newValue = elt;
-        }
-
-        cellLabelChanged.apply(this, arguments);
-    };
-    
     // Disables graph and forced panning in chromeless mode
     if (this.editor.chromeless && !this.editor.editable)
     {
