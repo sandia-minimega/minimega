@@ -182,6 +182,14 @@ acquire another lock or send a message while holding it.
 `deployLock` protects the flags, stdout, and stderr of `deploy`. Do not acquire
 another lock or send a message while holding it.
 
+#### `logStateLock`
+
+`logStateLock` protects the log level, log file, log ring, and mesh logger node,
+along with their loggers in `minilog`. While holding it, acquire only locks in
+other packages, and do not open a log file or connect to a syslog server. A
+`minilog` writer must never acquire `logStateLock`: `minilog` calls writers
+with the logger lock held.
+
 ### Hierarchy of locks
 
 One way to prevent deadlocks in programs with multiple locks is to ensure that

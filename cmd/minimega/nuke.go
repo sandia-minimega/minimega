@@ -39,6 +39,9 @@ Should be run with caution.`,
 	},
 }
 
+// nukeNetDir has an entry for each network interface of the host.
+var nukeNetDir = "/sys/class/net"
+
 // clean up after an especially bad crash
 // currently this will:
 //
@@ -76,7 +79,7 @@ func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 
 	// remove all live mega_tap names
 	var tapNames []string
-	dirs, err := ioutil.ReadDir("/sys/class/net")
+	dirs, err := ioutil.ReadDir(nukeNetDir)
 	if err != nil {
 		log.Errorln(err)
 	} else {
@@ -120,6 +123,7 @@ func nukeBridgeNames(preExist bool) []string {
 		log.Errorln(err)
 		return nil
 	}
+	defer b.Close()
 
 	scanner := bufio.NewScanner(b)
 	// skip the first line
@@ -133,6 +137,9 @@ func nukeBridgeNames(preExist bool) []string {
 		if (f[1] == "true" && preExist) || f[1] == "false" {
 			ret = append(ret, f[0])
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.Error("unable to read all of the bridges file: %v", err)
 	}
 	log.Debug("nukeBridgeNames got: %v", ret)
 	return ret

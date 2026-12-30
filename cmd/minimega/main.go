@@ -325,7 +325,7 @@ func main() {
 	// wait a bit to let mesh settle
 	time.Sleep(500 * time.Millisecond)
 
-	if err := setupMeshageLogging(*f_headnode); err != nil {
+	if err := startMeshageLogging(*f_headnode); err != nil {
 		log.Fatal("unable to setup mesh logging: %v", err)
 	}
 
@@ -344,10 +344,12 @@ func main() {
 		log.Fatalln(err)
 	}
 
+	// set up signal handling, before a client can see that minimega runs
+	notifyShutdown()
+
 	commandSocketStart()
 
-	// set up signal handling
-	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
 
 	if !*f_nostdin {
 		// start status handler
@@ -358,7 +360,7 @@ func main() {
 
 			for {
 				select {
-				case <-shutdown:
+				case <-done:
 					delStatusMessageChannel("localcli")
 					return
 				case s := <-status:
@@ -377,7 +379,9 @@ func main() {
 		}()
 	}
 
+	// only main receives from shutdown, because a signal is sent only once
 	sig := <-shutdown
+	close(done)
 	if sig != nil {
 		log.Warn("caught Ctrl-C, shutting down")
 
@@ -418,6 +422,17 @@ func setStartVLANs(value string) error {
 	return nil
 }
 
+// notifyShutdown sends SIGINT and SIGTERM to shutdown. After Shutdown, which can
+// run before this, shutdown is closed, and a signal would panic.
+func notifyShutdown() {
+	// Shutdown never unlocks shutdownMu
+	if shutdownMu.TryLock() {
+		defer shutdownMu.Unlock()
+
+		signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	}
+}
+
 func Shutdown(format string, args ...interface{}) {
 	// make sure we only close the shutdown channel once. There's no reason to
 	// unlock since we can only shutdown once.
@@ -455,9 +470,15 @@ func teardown() {
 
 	// clean-up non-namespace things
 	dnsmasqLock.Lock()
-	dnsmasqKillAll()
+	if err := dnsmasqKillAll(); err != nil {
+		log.Error("unable to kill all dnsmasq servers: %v", err)
+	}
 	dnsmasqLock.Unlock()
-	ksmDisable()
+	if ksmEnabled {
+		if err := ksmDisable(); err != nil {
+			log.Error("unable to restore the ksm values: %v", err)
+		}
+	}
 	containerTeardown()
 
 	if err := bridgesDestroy(); err != nil {
