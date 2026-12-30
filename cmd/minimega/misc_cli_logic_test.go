@@ -757,6 +757,59 @@ func TestClearAllFromMesh(t *testing.T) {
 	}
 }
 
+// Bug: with a namespace in front, as in a script, the history had the commands with
+// ".record false" and "clear history".
+func TestHistoryHiddenInNamespace(t *testing.T) {
+	cliTFresh(t)
+	ns := cliTNamespace(t, "hidden")
+	const (
+		before = "echo before"
+		after  = `namespace "hidden" echo after`
+	)
+
+	for _, tc := range []struct {
+		line string
+		want []string // the history after a script with line and "echo after"
+	}{
+		{".record false echo x", []string{before, after}},
+		{".rec false echo x", []string{before, after}},
+		{"namespace hidden .record false echo x", []string{before, after}},
+		{".record", []string{before, after}},
+		{"clear history", []string{after}},
+		{"clear hist", []string{after}},
+		// these stay in the history, as without a namespace
+		{".columns a .record false echo x", []string{before, `namespace "hidden" .columns a .record false echo x`, after}},
+		{"echo .record false", []string{before, `namespace "hidden" echo .record false`, after}},
+	} {
+		check := func(how string) {
+			t.Helper()
+			if diff := cmp.Diff(tc.want, strings.Split(minicli.History(), "\n")); diff != "" {
+				t.Errorf("%s of %q: history (-want +got):\n%s", how, tc.line, diff)
+			}
+		}
+
+		minicli.ClearHistory()
+		runCmdOK(t, ns, before)
+		cliTRead(t, ns, tc.line+"\necho after\n")
+		check("read")
+
+		// "-namespace hidden -e" sends this line
+		minicli.ClearHistory()
+		runCmdOK(t, ns, before)
+		runCmdOK(t, ns, `namespace "hidden" `+tc.line)
+		runCmdOK(t, ns, after)
+		check("a command")
+	}
+
+	// the lines after ".record false" also stay out
+	minicli.ClearHistory()
+	cliTRead(t, ns, "echo a\n.record false\necho b\n.record true\necho c\n")
+	want := `namespace "hidden" echo a` + "\n" + `namespace "hidden" echo c`
+	if got := minicli.History(); got != want {
+		t.Errorf("history = %q, want %q", got, want)
+	}
+}
+
 func TestHistoryCommands(t *testing.T) {
 	ns := cliTNamespace(t, "history")
 	dir := t.TempDir()

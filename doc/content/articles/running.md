@@ -58,7 +58,7 @@ you edit. Use only plain `KEY=value` lines in it.
 | `MM_LOGLEVEL` | `-level` | `error` | log level |
 | `MM_LOGFILE` | `-logfile` | `/var/log/minimega.log` | log file |
 | `MM_CGROUP` | `-cgroup` | `/sys/fs/cgroup` | cgroup mount for containers |
-| `MM_PANIC` | `-panic` | `false` | panic on SIGINT or SIGTERM to dump stack traces |
+| `MM_PANIC` | `-panic` | `false` | panic on SIGINT, SIGTERM, or SIGHUP to dump stack traces |
 | `MM_ABSSNAPSHOT` | `-abssnapshot` | `false` | absolute backing-file paths in snapshots |
 
 Only the legacy init script uses `MINIMEGA_DIR` from the same file.
@@ -143,7 +143,7 @@ run `minimega -e read /path/to/script.mm` (see
 | `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers |
 | `-hashfiles` | `false` | hash files served by the file API |
 | `-abssnapshot` | `false` | write absolute paths to backing images into snapshots |
-| `-panic` | `false` | panic on SIGINT (Ctrl-C) or SIGTERM, for stack traces |
+| `-panic` | `false` | panic on SIGINT (Ctrl-C), SIGTERM, or SIGHUP, for stack traces |
 | `-level` | `error` | log level: `debug`, `info`, `warn`, `error`, `fatal` |
 | `-logfile` | | file to log to. minimega creates the parent directories |
 | `-v`, `-verbose` | `true` | log to stderr |
@@ -298,8 +298,13 @@ expect, set `MM_LOGLEVEL="info"` first.
 
 To stop the daemon, use `quit` at the prompt or `minimega -e quit`. When you are
 attached, enter `quit` twice. `quit 30` stops the daemon after thirty seconds,
-which is useful to tell a whole mesh to exit. Ctrl-C on an interactive instance
-and SIGTERM do the same.
+which is useful to tell a whole mesh to exit. Ctrl-C on an interactive instance,
+SIGTERM, and SIGHUP do the same, so closing the terminal stops a daemon that
+you did not start with `nohup`.
+
+A signal during startup takes effect when startup completes. A second SIGINT or
+SIGTERM during startup ends the daemon at once, and VMs, taps, and bridges can
+stay behind.
 
 Shutdown destroys every namespace: it kills all VMs, stops every dnsmasq
 instance, and removes host taps and the bridges that minimega created. It also

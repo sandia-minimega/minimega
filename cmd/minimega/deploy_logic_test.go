@@ -355,15 +355,73 @@ exec "$@"`)
 func TestDeployLaunchUserFlags(t *testing.T) {
 	dir := meshTDeploy(t)
 	ns := cliTNamespace(t, "deploy-user-flags")
-	runCmdOK(t, ns, `deploy flags -base=/q "-level=debug -x"`)
+	runCmdOK(t, ns, `deploy flags -base=/q "-level=debug -force"`)
 
-	if got, want := runCmdOK(t, ns, "deploy flags")[0].Response, "-base=/q -level=debug -x -nostdin=true"; got != want {
+	if got, want := runCmdOK(t, ns, "deploy flags")[0].Response, "-base=/q -level=debug -force -nostdin=true"; got != want {
 		t.Errorf("deploy flags = %q, want %q", got, want)
 	}
 
 	runCmdOK(t, ns, "deploy launch h1")
-	if diff := cmp.Diff([]string{"-base=/q", "-level=debug", "-x", "-nostdin=true"}, meshTArgs(t, dir)); diff != "" {
+	if diff := cmp.Diff([]string{"-base=/q", "-level=debug", "-force", "-nostdin=true"}, meshTArgs(t, dir)); diff != "" {
 		t.Errorf("arguments of minimega (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: the remote minimega ignored each flag after a stray word, also the
+// -nostdin=true that deploy adds.
+func TestDeployFlagsStrayWord(t *testing.T) {
+	meshTDeploySettings(t)
+	ns := cliTNamespace(t, "deploy-stray")
+
+	for _, tc := range []struct {
+		flags string
+		word  string // "" for flags that are valid
+	}{
+		{flags: `-base /x -port 9001`},
+		{flags: `-base=/x --port=9001 -force`},
+		{flags: `-force=false -base "'/x y'"`},
+		{flags: `"-base='/x y' -force"`},
+		{flags: `"-base=/x\\ y" -force`},
+		{flags: `-base "''" -force`},
+		// only the shell of the remote host knows the words of these
+		{flags: `-logfile=/x/$HOST.log -base $HOME/x -force`},
+		{flags: `-base /x $MORE -force`},
+		{flags: "\"-logfile=/x/$(hostname -s).log\" -force"},
+		{flags: "\"-logfile=/x/`hostname -s`.log\" -force"},
+		{flags: `-force >/x 2>&1`},
+
+		{flags: `-level=debug stray -port=9001`, word: `"stray"`},
+		{flags: `stray`, word: `"stray"`},
+		{flags: `-logfile=/x/$HOST.log stray`, word: `"stray"`},
+		{flags: `-force true`, word: `"true"`},
+		{flags: `-base "/x y"`, word: `"y"`},
+		{flags: `-base /x -- -force`, word: `"--"`},
+		{flags: `-force --`, word: `"--"`},
+		{flags: `-force -`, word: `"-"`},
+		{flags: `"-force '' -port=9001"`, word: `""`},
+		{flags: `-nosuch=1`, word: `-nosuch`},
+		{flags: `-force -base`, word: `-base`},
+	} {
+		deployFlags = nil
+		cmd := "deploy flags " + tc.flags
+		if strings.Contains(tc.flags, "$") {
+			// else minimega expands the variable before the check
+			cmd = ".preprocess false " + cmd
+		}
+		if tc.word == "" {
+			runCmdOK(t, ns, cmd)
+			if deployFlags == nil {
+				t.Errorf("deploy flags %s: no flags stored", tc.flags)
+			}
+			continue
+		}
+
+		if got := runCmd(t, ns, cmd)[0].Error; !strings.Contains(got, tc.word) {
+			t.Errorf("deploy flags %s: error = %q, want one with %s", tc.flags, got, tc.word)
+		}
+		if deployFlags != nil {
+			t.Errorf("deploy flags %s: stored %q after the error", tc.flags, deployFlags)
+		}
 	}
 }
 
@@ -386,12 +444,12 @@ func TestDeploySettingsParallel(t *testing.T) {
 		show("stdout", "/out"),
 		func(int) { runCmdOK(t, ns, "deploy stderr /err") },
 		show("stderr", "/err"),
-		func(int) { runCmdOK(t, ns, "deploy flags -a") },
+		func(int) { runCmdOK(t, ns, "deploy flags -v") },
 		func(int) { runCmdOK(t, ns, "clear deploy flags") },
 		func(int) {
 			got := runCmdOK(t, ns, "deploy flags")[0].Response
-			if got != "-a -nostdin=true" && !strings.HasPrefix(got, "-headnode="+hostname+" ") {
-				t.Errorf("deploy flags = %q, want -a or the default flags", got)
+			if got != "-v -nostdin=true" && !strings.HasPrefix(got, "-headnode="+hostname+" ") {
+				t.Errorf("deploy flags = %q, want -v or the default flags", got)
 			}
 		},
 		func(int) {

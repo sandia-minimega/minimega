@@ -7,6 +7,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +48,9 @@ In order to override the flags passed to remote minimega instances, provide
 flags with 'deploy flags'. For example:
 
 	deploy flags -base=/opt/minimega -level=debug
+
+'deploy flags' rejects unknown flags, but does not check text that has shell
+syntax such as ">" or ";".
 
 To customize stdout and stderr, use 'deploy stdout' and 'deploy stderr':
 
@@ -118,6 +122,10 @@ func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		if flagsList == nil {
 			resp.Response = deployGetFlags(false)
 			return nil
+		}
+
+		if err := deployCheckFlags(flag.CommandLine, strings.Join(flagsList, " ")); err != nil {
+			return err
 		}
 
 		deployLock.Lock()
@@ -309,6 +317,82 @@ func deployGetFlags(quote bool) string {
 	}
 
 	return strings.Join(args, " ")
+}
+
+// deployAnyValue is a flag value that accepts any text. It is true for a
+// boolean flag, which takes no value.
+type deployAnyValue bool
+
+func (v deployAnyValue) String() string   { return "" }
+func (v deployAnyValue) Set(string) error { return nil }
+func (v deployAnyValue) IsBoolFlag() bool { return bool(v) }
+
+// deployCheckFlags returns an error if a minimega with the flags of fs would
+// not parse all of text. It does not check the flag values.
+func deployCheckFlags(fs *flag.FlagSet, text string) error {
+	// only the remote shell knows how it splits a command or a redirect
+	if strings.ContainsAny(text, "`()<>&|;") {
+		return nil
+	}
+
+	check := flag.NewFlagSet("", flag.ContinueOnError)
+	check.SetOutput(io.Discard)
+	fs.VisitAll(func(f *flag.Flag) {
+		b, ok := f.Value.(interface{ IsBoolFlag() bool })
+		check.Var(deployAnyValue(ok && b.IsBoolFlag()), f.Name, "")
+	})
+
+	words := deployWords(text)
+	if err := check.Parse(words); err != nil {
+		return fmt.Errorf("invalid deploy flags: %w", err)
+	}
+
+	rest := check.Args()
+	if i := len(words) - len(rest) - 1; i >= 0 && words[i] == "--" {
+		rest = words[i:]
+	}
+	if len(rest) == 0 || strings.Contains(rest[0], "$") {
+		return nil
+	}
+
+	return fmt.Errorf("invalid deploy flags: %q is not a flag, and flags after it would be ignored", rest[0])
+}
+
+// deployWords splits text into words as a shell does and removes the quotes. It
+// expands nothing.
+func deployWords(text string) []string {
+	var words []string
+	var word strings.Builder
+	var quote rune // the open quote, or 0
+	var escaped, started bool
+
+	for _, r := range text {
+		switch {
+		case escaped:
+			word.WriteRune(r)
+			escaped = false
+		case r == '\\' && quote != '\'':
+			escaped, started = true, true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote, started = r, true
+		case quote == 0 && unicode.IsSpace(r):
+			if started {
+				words = append(words, word.String())
+				word.Reset()
+				started = false
+			}
+		default:
+			word.WriteRune(r)
+			started = true
+		}
+	}
+	if started {
+		words = append(words, word.String())
+	}
+
+	return words
 }
 
 // deployFlagArgs returns the flags of fs as arguments for a remote minimega,

@@ -245,10 +245,11 @@ sudo minimega -namespace lab -e vm start all
 
 If arguments contain spaces or characters that the shell expands, quote them
 for the shell. `-e` joins its arguments with the quoting that minimega
-expects. If minimega ends before it answers, `-e` prints an error and exits with
-status 1. After `quit`, `nuke`, or a command that returns an error, the exit
-status is 0. A command file cannot express loops and branching, so put those in a
-shell script that calls `-e` repeatedly:
+expects. A single argument is a whole command, as in `-e "$line"`. The exit
+status is 0 even when the command returns an error, and 1 when minimega ends
+before it answers, except after `quit` or `nuke`. A command file cannot
+express loops and branching, so put those in a shell script that calls `-e`
+repeatedly:
 
 ```bash
 #!/bin/bash

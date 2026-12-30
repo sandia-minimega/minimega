@@ -53,6 +53,8 @@ var nukeNetDir = "/sys/class/net"
 //		remove everything inside of info.BasePath (careful, that's dangerous)
 //	  exit
 func cliNuke(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	endAllRemoteCCMounts()
+
 	// nuke any state we have
 	if err := DestroyNamespace(Wildcard); err != nil {
 		log.Error("unable to destroy all namespaces: %v", err)

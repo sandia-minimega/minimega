@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -210,20 +211,23 @@ func unescapeString(input []string) string {
 	return strings.TrimSpace(ret)
 }
 
-// quoteJoin joins elements from s with sep, quoting any element containing a
-// space.
-func quoteJoin(s []string, sep string) string {
-	s2 := make([]string, len(s))
+// quoteJoin joins the shell arguments of a command, quoting those that need it.
+// An argument with a quote and no space can be part of a line that the shell
+// split, as in "minimega -e $line", and then quoteJoin quotes no #.
+func quoteJoin(args []string) string {
+	hasSpace := func(arg string) bool { return strings.ContainsFunc(arg, unicode.IsSpace) }
+	split := slices.ContainsFunc(args, func(arg string) bool { return !hasSpace(arg) && strings.ContainsAny(arg, `"'`) })
 
-	for i := range s {
-		if strings.IndexFunc(s[i], unicode.IsSpace) > -1 {
-			s2[i] = strconv.Quote(s[i])
-		} else {
-			s2[i] = s[i]
+	res := make([]string, len(args))
+	for i, arg := range args {
+		comment := arg == minicli.CommentLeader || i == 0 && strings.HasPrefix(arg, minicli.CommentLeader)
+		if arg == "" || hasSpace(arg) || strings.Contains(arg, minicli.CommentLeader) && !split && !comment {
+			arg = quoteArg(arg)
 		}
+		res[i] = arg
 	}
 
-	return strings.Join(s2, sep)
+	return strings.Join(res, " ")
 }
 
 // converts a byte count to a human-readable string in IEC format

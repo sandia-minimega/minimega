@@ -143,7 +143,9 @@ deploy stdout /var/log/minimega.out
 deploy stderr /var/log/minimega.err
 ```
 
-On each node, `sh` reads the text of `deploy flags`, `deploy stdout`, and `deploy stderr`. A variable that only `bash` sets, such as `$HOSTNAME`, can be empty there.
+minimega expands variables in these three values on the head node. To expand one on each node instead, put `.preprocess false` before the command. The nodes run the text with `sh`, where a `bash` variable such as `$HOSTNAME` can be empty.
+
+`deploy flags` rejects a flag that minimega does not have, unless the text contains a shell character such as `>` or `;`.
 
 If you launch with `sudo` and set `deploy stdout` or `deploy stderr`, root opens those files, so the sudo rule on each node must allow `nohup sh`.
 

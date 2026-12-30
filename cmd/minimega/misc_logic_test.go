@@ -21,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unicode"
 
 	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
@@ -223,12 +224,15 @@ func TestQuotingRoundTrip(t *testing.T) {
 		})
 	})
 
+	// Bug: "minimega -e" lost an empty argument, and the text after a #.
 	t.Run("quoteJoin", func(t *testing.T) {
-		// printable ASCII with no quote, backslash, or #
-		words := rapid.StringMatching(`[!$-&(-[\]-~]+([ \t\n]+[!$-&(-[\]-~]+)*`)
+		// minimega reads a quote or a backslash in a word with no space
+		words := rapid.OneOf(rapid.String(), rapid.StringMatching(`[a"'\\# \t\n]*`)).Filter(func(s string) bool {
+			return s != "#" && (strings.ContainsFunc(s, unicode.IsSpace) || !strings.ContainsAny(s, `"'\`))
+		})
 		rapid.Check(t, func(t *rapid.T) {
-			s := rapid.SliceOfN(words, 1, 6).Draw(t, "s")
-			c, err := minicli.Compile("echo " + quoteJoin(s, " "))
+			s := append([]string{"x"}, rapid.SliceOfN(words, 1, 6).Draw(t, "s")...)
+			c, err := minicli.Compile("echo " + quoteJoin(s))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -236,6 +240,24 @@ func TestQuotingRoundTrip(t *testing.T) {
 				t.Fatalf("arguments (-want +got):\n%s", diff)
 			}
 		})
+	})
+
+	// The shell splits the variable of "minimega -e $line" at the spaces.
+	t.Run("quoteJoin of a split line", func(t *testing.T) {
+		for _, line := range []string{
+			`vm config append "a b"`,
+			`shell echo 'x y'`,
+			`vm config append "a #b c" x="1" i\\j \"k`,
+			"vm launch kvm a # first",
+			"# vm launch kvm a",
+			"#vm launch kvm a",
+			`#it's "a" \ comment`,
+			`echo it's`,
+		} {
+			if got := quoteJoin(strings.Fields(line)); got != line {
+				t.Errorf("got %s, want %s", got, line)
+			}
+		}
 	})
 }
 

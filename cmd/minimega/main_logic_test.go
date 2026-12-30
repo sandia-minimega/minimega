@@ -49,6 +49,25 @@ func TestSignalAfterEarlyShutdown(t *testing.T) {
 	polltest.Within(t, "the signal", func() { <-teardownSignals })
 }
 
+// Bug: a closing terminal can send SIGHUP again during the teardown, which
+// ended minimega. Without the fix, the signal ends the test binary.
+func TestHangupDuringTeardown(t *testing.T) {
+	sysTShutdown(t)
+	notifyShutdown()
+
+	go Shutdown("test")
+	<-shutdown
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	polltest.Within(t, "the signal", func() {
+		if sig := <-teardownSignals; sig != syscall.SIGHUP {
+			t.Errorf("signal %v", sig)
+		}
+	})
+}
+
 func TestNotifyShutdown(t *testing.T) {
 	sysTShutdown(t)
 	notifyShutdown()

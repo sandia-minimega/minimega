@@ -1472,8 +1472,12 @@ func ccMountOpts(port int) string {
 // host to end a UFS session, which can take 30 s if the guest does not read.
 var ccMountEndLimit = time.Minute
 
-// ccMountCommand returns the command that makes the host of the VM with the UUID
-// serve the files of the VM.
+// ccMountShutdownLimit is how long "quit" and "nuke" wait for the other hosts
+// to end their UFS sessions, for all mounts together.
+var ccMountShutdownLimit = 5 * time.Second
+
+// ccMountCommand returns the command that starts the UFS session of a VM on
+// its host.
 func ccMountCommand(ns *Namespace, uuid string) *minicli.Command {
 	cmd := minicli.MustCompilef("namespace %v cc mount %v", ns.Name, uuid)
 	cmd.SetSource(ns.Name)
@@ -1898,11 +1902,11 @@ func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts m
 }
 
 // endRemoteCCMounts ends the UFS session of each mount of a VM on another host,
-// so that the unmount in Destroy cannot wait for the guest. A host that does not
-// answer is not an error, because the mount goes away with the namespace.
+// so that the unmount in Destroy cannot block on the guest. limit bounds the
+// wait for the mesh, and for each host.
 //
 // LOCK: The caller must not hold namespaceLock, because this waits for the hosts.
-func (ns *Namespace) endRemoteCCMounts() {
+func (ns *Namespace) endRemoteCCMounts(limit time.Duration) {
 	ns.ccMu.Lock()
 	starts := slices.Collect(maps.Values(ns.ccStarts))
 	ns.ccMu.Unlock()
@@ -1920,7 +1924,7 @@ func (ns *Namespace) endRemoteCCMounts() {
 		cmd.SetSource(ns.Name)
 		cmd.SetRecord(false)
 
-		respChan, err := meshageSendWithin(cmd, host, ccMountEndLimit)
+		respChan, err := meshageSendWithin(cmd, host, limit)
 		if err == nil {
 			err = consume(respChan)
 		}
@@ -1933,15 +1937,41 @@ func (ns *Namespace) endRemoteCCMounts() {
 		}
 	}
 
-	// The end of a start clears its session again. After the host cleared the
-	// namespace, that would make the namespace there again.
-	limit := time.After(ccMountEndLimit)
+	// Wait for the starts: each clears its session again when it ends, which
+	// would recreate the namespace on a host that already cleared it.
+	expired := time.After(limit)
 	for _, start := range starts {
 		select {
 		case <-start.done:
-		case <-limit:
+		case <-expired:
 			return
 		}
+	}
+}
+
+// endAllRemoteCCMounts runs endRemoteCCMounts for each namespace that Destroy
+// does not refuse, and returns within ccMountShutdownLimit.
+func endAllRemoteCCMounts() {
+	end := time.Now().Add(ccMountShutdownLimit)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		for _, ns := range allNamespaces() {
+			left := time.Until(end)
+			if left <= 0 {
+				return
+			}
+			if !ns.schedulerRuns() {
+				ns.endRemoteCCMounts(left)
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(ccMountShutdownLimit):
+		log.Warn("unable to end all remote cc mounts within %v", ccMountShutdownLimit)
 	}
 }
 

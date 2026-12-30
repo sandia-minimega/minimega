@@ -235,6 +235,23 @@ func TestMainDaemon(t *testing.T) {
 	if got, want := p.stdout.String(), host+": a  b\n"; got != want {
 		t.Errorf("-e printed %q, want %q", got, want)
 	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		// Bug: an empty argument, and the text after a #, did not arrive.
+		{[]string{"echo", `a "b`, "", "c#d", "e"}, host + `: a "b  c#d e` + "\n"},
+		// the shell splits the variable of "minimega -e $line"
+		{strings.Fields(`echo "a b" 'c d'`), host + ": a b c d\n"},
+		{strings.Fields("# echo a"), ""},
+		// with no quote in the line, a later word is a value and not a comment
+		{strings.Fields("echo a #b"), host + ": a #b\n"},
+	} {
+		p = sysTRun(t, "", append([]string{"-base", base, "-e"}, tc.args...)...)
+		if got := p.stdout.String(); got != tc.want || p.stderr.String() != "" {
+			t.Errorf("%q: -e printed %q (%q), want %q", tc.args, got, p.stderr.String(), tc.want)
+		}
+	}
 	p = sysTRun(t, "", "-base", base, "-e", "echo one   argument")
 	if got, want := p.stdout.String(), host+": one argument\n"; got != want {
 		t.Errorf("-e printed %q, want %q", got, want)
@@ -441,6 +458,118 @@ func TestMainSignalAtSocket(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(base, "minimega")); !os.IsNotExist(err) {
 		t.Errorf("socket after the end: %v", err)
 	}
+}
+
+// Bug: a signal during the start ended minimega with no teardown.
+func TestMainSignalDuringStart(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		signals []syscall.Signal
+		status  int    // exit status
+		stderr  string // a part of stderr
+	}{
+		{"SIGTERM", []syscall.Signal{syscall.SIGTERM}, 0, "caught Ctrl-C, shutting down"},
+		{"SIGHUP", []syscall.Signal{syscall.SIGHUP}, 0, "caught Ctrl-C, shutting down"},
+		// a terminal that closes can send it two times
+		{"two SIGHUP", []syscall.Signal{syscall.SIGHUP, syscall.SIGHUP}, 0, "caught Ctrl-C, shutting down"},
+		{"a second signal", []syscall.Signal{syscall.SIGHUP, syscall.SIGTERM}, 1, "caught terminated during startup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// recovery waits for the end of this file
+			base := sysTBase(t)
+			vlans := filepath.Join(base, "vlans")
+			if err := syscall.Mkfifo(vlans, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d := sysTProcess(t, sysTDaemon(t, base, "-nostdin", "-recover")...)
+			d.start(t, d.cmd.Start)
+
+			var fifo *os.File
+			polltest.UntilWithin(t, "recovery reads the VLANs", sysTWait, func() bool {
+				var err error
+				fifo, err = os.OpenFile(vlans, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+				return err == nil
+			})
+			defer fifo.Close()
+
+			for i, sig := range tc.signals {
+				if err := d.cmd.Process.Signal(sig); err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 {
+					polltest.Until(t, "the first signal", func() bool {
+						return strings.Contains(d.stderr.String(), "caught "+sig.String()+" during startup")
+					})
+				}
+			}
+			if tc.status == 0 {
+				fifo.Close() // the start goes on
+			}
+
+			if got := d.wait(t); got != tc.status || !strings.Contains(d.stderr.String(), tc.stderr) {
+				t.Errorf("%v, want exit status %d and %q; stderr:\n%s", d.cmd.ProcessState, tc.status, tc.stderr, d.stderr.String())
+			}
+			_, err := os.Stat(filepath.Join(base, "minimega.pid"))
+			if got := os.IsNotExist(err); got != (tc.status == 0) {
+				t.Errorf("teardown = %v, want %v", got, tc.status == 0)
+			}
+		})
+	}
+}
+
+// Bug: a closed terminal ended minimega with no teardown.
+func TestMainHangup(t *testing.T) {
+	for _, nohup := range []bool{false, true} {
+		t.Run("nohup="+strconv.FormatBool(nohup), func(t *testing.T) {
+			base := sysTBase(t)
+			d := sysTProcess(t, sysTDaemon(t, base, "-nostdin")...)
+			if nohup {
+				d.cmd.Args = append([]string{"sh", "-c", `trap "" HUP; exec "$@"`, "sh"}, d.cmd.Args...)
+				d.cmd.Path = "/bin/sh"
+			}
+			d.start(t, d.cmd.Start).up(t, base)
+			if err := d.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+			if nohup {
+				p := sysTRun(t, "", "-base", base, "-e", "echo", "still up")
+				if got := p.stdout.String(); !strings.Contains(got, "still up") {
+					t.Errorf("-e printed %q after SIGHUP, stderr %q", got, p.stderr.String())
+				}
+				if got := sysTIgnored(t, d.cmd.Process.Pid); got&1 == 0 {
+					t.Errorf("ignored signals = %x, want SIGHUP in them", got)
+				}
+				d.cmd.Process.Signal(syscall.SIGTERM)
+			}
+
+			if got, want := d.wait(t), "caught Ctrl-C, shutting down"; got != 0 || !strings.Contains(d.stderr.String(), want) {
+				t.Errorf("%v, want exit status 0 and %q; stderr:\n%s", d.cmd.ProcessState, want, d.stderr.String())
+			}
+			for _, name := range []string{"minimega", "minimega.pid"} {
+				if _, err := os.Stat(filepath.Join(base, name)); !os.IsNotExist(err) {
+					t.Errorf("%v after the end: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+// sysTIgnored returns the mask of the signals that the process ignores.
+func sysTIgnored(t *testing.T, pid int) uint64 {
+	t.Helper()
+
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mask, _ := strings.Cut(string(b), "SigIgn:")
+	mask, _, _ = strings.Cut(mask, "\n")
+	got, err := strconv.ParseUint(strings.TrimSpace(mask), 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return got
 }
 
 // With all programs, the daemon also removes the mirrors of a crashed daemon.

@@ -1610,8 +1610,8 @@ func (ns *Namespace) detachCCMounts() {
 			continue
 		}
 
-		// First, so that the unmount cannot wait for the guest. For a VM on another
-		// host, only cliClearNamespace does this, with endRemoteCCMounts.
+		// disconnect first so the unmount cannot wait for the guest. For a VM on
+		// another host, endRemoteCCMounts does this before Destroy.
 		ns.disconnectCC(uuid, mnt)
 		if mnt.Path != "" {
 			detachCCMount(mnt.Path)

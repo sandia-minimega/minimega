@@ -28,10 +28,12 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // ccTMount replaces the mount system call until the test ends.
@@ -418,6 +420,148 @@ func TestClearNamespaceSilentMountHost(t *testing.T) {
 			slices.Sort(unmounts)
 			if want := []string{"/a", "/b", "/c"}; !slices.Equal(unmounts, want) {
 				t.Errorf("unmounted %v, want %v", unmounts, want)
+			}
+		})
+	}
+}
+
+// ccTShutdowns are the ways to end minimega. Each one returns after the namespaces
+// are gone.
+var ccTShutdowns = map[string]func(){
+	"quit": teardown,
+	"nuke": func() {
+		go cliNuke(nil, nil, nil)
+		<-shutdown
+	},
+}
+
+// ccTShutdown prepares the test for one of ccTShutdowns.
+func ccTShutdown(t *testing.T) *meshtest.Net {
+	t.Helper()
+	sys2TTeardown(t)
+	ctrTNukeSeams(t)
+	sysTShutdown(t)
+
+	dir := nukeNetDir
+	t.Cleanup(func() { nukeNetDir = dir })
+	nukeNetDir = t.TempDir()
+
+	return meshTStart(t)
+}
+
+// Bug: "quit" and "nuke" ended no session on the host of the VM before the
+// unmount, which then waited for a guest that does not answer.
+func TestShutdownEndsRemoteCCMounts(t *testing.T) {
+	for name, shut := range ccTShutdowns {
+		t.Run(name, func(t *testing.T) {
+			mesh := ccTShutdown(t)
+			GetOrCreateNamespace("mountaway").ccMounts = map[string]ccMount{
+				"uuid-b": {Name: "b", Addr: "b:1", Path: "/b"},
+				"uuid-l": {Name: "l", Addr: hostname + ":1", Path: "/l"},
+			}
+			// Destroy refuses this namespace, so its mount stays
+			busy := GetOrCreateNamespace("mountbusy")
+			busy.ccMounts = map[string]ccMount{"uuid-r": {Name: "r", Addr: "b:2", Path: "/r"}}
+			busy.scheduleStats = []*scheduleStat{{state: SchedulerRunning}}
+
+			var mu sync.Mutex
+			var got []string
+			meshTPeer(t, mesh, "b", func(m *meshage.Message) interface{} {
+				mu.Lock()
+				defer mu.Unlock()
+				c := m.Body.(meshageCommand)
+				got = append(got, c.Original)
+				return meshageResponse{TID: c.TID, Response: minicli.Response{Host: "b"}}
+			})
+			nsTUnmount(t, func(path string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				got = append(got, path)
+				return nil
+			})
+
+			polltest.Within(t, name, shut)
+			want := []string{`namespace "mountaway" clear cc mount uuid-b`, "/b", "/l"}
+			slices.Sort(got[min(1, len(got)):])
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("commands to b and unmounts (-want +got):\n%s", diff)
+			}
+			if len(busy.ccMounts) != 1 {
+				t.Errorf("mounts of the namespace with a scheduler that runs = %v, want one", busy.ccMounts)
+			}
+			busy.ccMounts = nil
+		})
+	}
+}
+
+// Each silent host of a namespace has a wait of its own, and a late answer to an
+// older command starts the wait again. "quit" and "nuke" go on after one limit.
+func TestShutdownMountLimit(t *testing.T) {
+	limit := ccMountShutdownLimit
+	ccMountShutdownLimit = time.Second
+	t.Cleanup(func() { ccMountShutdownLimit = limit })
+
+	ns := nsTNew(t, "mountsilent")
+	mesh := meshTStart(t)
+	logs := nsTLog(t, log.ERROR)
+	var asked atomic.Int32
+	returned := make(chan struct{})
+	release := sync.OnceFunc(func() { close(returned) })
+	ns.ccMounts = map[string]ccMount{}
+	for _, host := range []string{"a", "b"} {
+		ns.ccMounts["uuid-"+host] = ccMount{Name: host, Addr: host + ":1", Path: "/" + host}
+		var node *meshtest.Node
+		node = meshTPeer(t, mesh, host, func(m *meshage.Message) interface{} {
+			// the wait for the second host lasts until the function returns
+			for last := asked.Add(1) == 2; last; {
+				select {
+				case <-returned:
+					return nil
+				case <-time.After(10 * time.Millisecond):
+					node.Set([]string{m.Source}, meshageResponse{TID: -1})
+				}
+			}
+			return nil
+		})
+	}
+	t.Cleanup(release)
+
+	polltest.Within(t, "the end of the mounts", endAllRemoteCCMounts)
+	release()
+	polltest.Until(t, "the end of the wait for both hosts", func() bool {
+		return strings.Count(logs.String(), "unable to end the cc mount of ") == 2
+	})
+	ns.ccMounts = nil
+}
+
+// A host that does not answer delays "quit" and "nuke" for one limit, not for one
+// limit for each mount.
+func TestShutdownSilentMountHost(t *testing.T) {
+	limit := ccMountShutdownLimit
+	ccMountShutdownLimit = 200 * time.Millisecond
+	t.Cleanup(func() { ccMountShutdownLimit = limit })
+
+	for name, shut := range ccTShutdowns {
+		t.Run(name, func(t *testing.T) {
+			mesh := ccTShutdown(t)
+			var commands, unmounts atomic.Int32
+			meshTPeer(t, mesh, "silent", func(*meshage.Message) interface{} {
+				commands.Add(1)
+				return nil
+			})
+			nsTUnmount(t, func(string) error {
+				unmounts.Add(1)
+				return nil
+			})
+			for _, ns := range []string{"a", "b", "c"} {
+				GetOrCreateNamespace(ns).ccMounts = map[string]ccMount{
+					"uuid-" + ns: {Name: ns, Addr: "silent:1", Path: "/" + ns},
+				}
+			}
+
+			polltest.Within(t, name, shut)
+			if commands.Load() != 1 || unmounts.Load() != 3 {
+				t.Errorf("%d commands to the host and %d unmounts, want 1 and 3", commands.Load(), unmounts.Load())
 			}
 		})
 	}

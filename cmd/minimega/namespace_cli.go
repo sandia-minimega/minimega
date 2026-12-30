@@ -176,6 +176,9 @@ func cliNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 			// in the logs (well, we would actually see them in reverse order
 			// because the inner command runs first).
 			c.Subcommand.Record = false
+			if staysOutOfHistory(c.Subcommand) {
+				c.Record = false
+			}
 
 			// Run the subcommand and forward the responses.
 			forward(runCommands(c.Subcommand), respChan)
@@ -703,7 +706,7 @@ func cliClearNamespace(c *minicli.Command, respChan chan<- minicli.Responses) {
 		for _, ns := range nss {
 			// Destroy refuses a namespace with a running scheduler: keep its mounts
 			if !ns.schedulerRuns() {
-				ns.endRemoteCCMounts()
+				ns.endRemoteCCMounts(ccMountEndLimit)
 			}
 		}
 	}

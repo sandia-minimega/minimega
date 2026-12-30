@@ -62,7 +62,7 @@ var (
 	f_cli         = flag.Bool(oneShot("cli"), false, "validate and print the minimega cli, in JSON, to stdout and exit")
 	f_completion  = flag.String(oneShot("completion"), "", "print a tab-completion script for the given shell (bash, zsh, fish) to stdout and exit")
 	f_suggest     = flag.String(oneShot("suggest"), "", "print minicli suggestions for a partial command, one per line, and exit (used by the bash completion script)")
-	f_panic       = flag.Bool("panic", false, "panic on SIGINT or SIGTERM, producing stack traces for debugging")
+	f_panic       = flag.Bool("panic", false, "panic on SIGINT, SIGTERM, or SIGHUP, producing stack traces for debugging")
 	f_cgroup      = flag.String("cgroup", "/sys/fs/cgroup", "path to cgroup mount")
 	f_pipe        = flag.String(oneShot("pipe"), "", "read/write to or from a named pipe")
 	f_headnode    = flag.String("headnode", "", "mesh node to send all logs to and get all files from")
@@ -82,8 +82,8 @@ var (
 	shutdown   = make(chan os.Signal, 1)
 	shutdownMu sync.Mutex
 
-	// teardownSignals catches (and drops) SIGINT/SIGTERM once Shutdown has
-	// closed shutdown, so a signal cannot kill minimega mid-teardown
+	// teardownSignals catches (and drops) the signals of shutdownSignals once
+	// Shutdown has closed shutdown, so a signal cannot kill minimega mid-teardown
 	teardownSignals = make(chan os.Signal, 1)
 )
 
@@ -243,7 +243,7 @@ func main() {
 			// one argument is a whole command
 			cmd := flag.Arg(0)
 			if flag.NArg() > 1 {
-				cmd = quoteJoin(flag.Args(), " ")
+				cmd = quoteJoin(flag.Args())
 			}
 			// a blank line or a comment after "namespace x" would select x for all clients
 			text := strings.TrimSpace(cmd)
@@ -268,6 +268,10 @@ func main() {
 
 	fmt.Println(copyright())
 	log.Info("%s", versionString())
+
+	// set up signal handling before startup changes the host
+	notifyShutdown()
+	unwatch := watchStart()
 
 	// check all the external dependencies
 	if err := checkExternal(); err != nil {
@@ -357,8 +361,7 @@ func main() {
 		log.Fatalln(err)
 	}
 
-	// set up signal handling, before a client can see that minimega runs
-	notifyShutdown()
+	unwatch()
 
 	commandSocketStart()
 
@@ -435,14 +438,53 @@ func setStartVLANs(value string) error {
 	return nil
 }
 
-// notifyShutdown sends SIGINT and SIGTERM to shutdown. After Shutdown, which can
-// run before this, shutdown is closed, and a signal would panic.
+// shutdownSignals returns the signals that shut minimega down. It leaves out
+// SIGHUP when it is ignored, as under nohup.
+func shutdownSignals() []os.Signal {
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+
+	return signals
+}
+
+// notifyShutdown sends the signals of shutdownSignals to shutdown. After Shutdown,
+// shutdown is closed, and a signal would panic.
 func notifyShutdown() {
 	// Shutdown never unlocks shutdownMu
 	if shutdownMu.TryLock() {
 		defer shutdownMu.Unlock()
 
-		signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+		signal.Notify(shutdown, shutdownSignals()...)
+	}
+}
+
+// watchStart ends minimega on the second signal, until the caller calls the
+// returned function. The first signal waits in shutdown until startup is done.
+func watchStart() func() {
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, shutdownSignals()...)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		first := true
+		for sig := range signals {
+			if first {
+				first = false
+				log.Warn("caught %v during startup, shutting down once it completes (another SIGINT or SIGTERM exits immediately, without teardown)", sig)
+			} else if sig != syscall.SIGHUP { // a closing terminal can send it twice
+				log.Fatal("caught %v during startup, exiting without teardown", sig)
+			}
+		}
+	}()
+
+	return func() {
+		signal.Stop(signals)
+		close(signals)
+		<-done
 	}
 }
 
@@ -467,7 +509,7 @@ func Shutdown(format string, args ...interface{}) {
 	// from os/signal's non-blocking send. Register teardownSignals before
 	// that: signal.Stop on the last subscriber restores the default action,
 	// which would kill minimega mid-teardown.
-	signal.Notify(teardownSignals, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(teardownSignals, shutdownSignals()...)
 	signal.Stop(shutdown)
 	close(shutdown)
 
@@ -478,6 +520,8 @@ func Shutdown(format string, args ...interface{}) {
 func teardown() {
 	// a command that launches a VM after this point would leave it behind
 	commandSocketClose()
+
+	endAllRemoteCCMounts()
 
 	// destroy all namespaces
 	if err := DestroyNamespace(Wildcard); err != nil {
