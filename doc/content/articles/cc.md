@@ -408,7 +408,9 @@ mount point must already exist, and minimega must run as root.
 
 [Download this example](cc/mounts.mm){ download="mounts.mm" }
 
-Unmount before you kill or stop the VM.
+Unmount before you kill or stop the VM. If an unmount fails, for example because
+the mount is in use, `clear cc mount` returns an error and keeps the mount in the
+list.
 
 ## Prefixes
 

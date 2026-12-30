@@ -118,6 +118,25 @@ func TestAddAffinityBalances(t *testing.T) {
 	}
 }
 
+// The reset used a mask of 64 CPUs, so on a larger host a VM stayed on the
+// first 64.
+func TestClearAffinityArgs(t *testing.T) {
+	args := filepath.Join(t.TempDir(), "args")
+	nsTTaskset(t, `echo "$@" >> `+args)
+
+	if err := clearAffinity(1001); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(b), "-a -c -p 0-8191 1001\n"; got != want {
+		t.Errorf("taskset arguments = %q, want %q", got, want)
+	}
+}
+
 func TestAddAffinityErrors(t *testing.T) {
 	nsTTaskset(t, "echo no such cpu; exit 1")
 

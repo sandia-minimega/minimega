@@ -818,6 +818,7 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		if err == nil && !ns.queueing() {
 			// no error queueing and user has disabled queueing -- launch now!
 			if err := ns.Schedule(false); err != nil && !errors.Is(err, errEmptyQueue) {
+				ns.unqueue(q)
 				return err
 			}
 

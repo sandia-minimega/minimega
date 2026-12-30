@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -508,6 +509,22 @@ func (n *Namespace) hostStats() []*HostStats {
 	return res
 }
 
+// unqueue removes q from queue unless a launch already took it. It waits for a
+// launch that has a copy of queue, so the caller must not hold a lock.
+func (n *Namespace) unqueue(q *QueuedVMs) {
+	n.scheduleMu.Lock()
+	defer n.scheduleMu.Unlock()
+
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	if i := slices.Index(n.queue, q); i >= 0 {
+		n.queue = slices.Delete(slices.Clone(n.queue), i, i+1)
+		// a dry run may have stored an assignment with q
+		n.assignment = nil
+	}
+}
+
 // Schedule runs the scheduler, launching VMs across the cluster. Blocks until
 // all the `vm launch ...` commands are in-flight.
 //
@@ -545,11 +562,11 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	return n.schedule(assignment, queue, unlock)
 }
 
-// dryRun stores an assignment for the VMs in queue. When another command changes
-// queue in the meantime, it makes the assignment again, because a launch removes
-// all the VMs in queue. The caller must hold scheduleMu.
+// dryRun retries if queue or the hosts change in the meantime, because a launch
+// removes all the VMs in queue. The caller must hold scheduleMu.
 func (n *Namespace) dryRun() error {
 	try := func() (stored bool, err error) {
+		hosts := n.hostSet()
 		queue, done := n.queuedLaunching()
 		defer done()
 
@@ -565,7 +582,7 @@ func (n *Namespace) dryRun() error {
 		n.configLock.Lock()
 		defer n.configLock.Unlock()
 
-		if !slices.Equal(n.queue, queue) {
+		if !slices.Equal(n.queue, queue) || !maps.Equal(n.hostSet(), hosts) {
 			return false, nil
 		}
 
@@ -597,7 +614,8 @@ func (n *Namespace) assign(queue []*QueuedVMs) (map[string][]*QueuedVMs, error) 
 	for _, vm := range globalVMs(n) {
 		for _, q := range queued {
 			if q.Colocate == vm.GetName() {
-				q.Schedule = vm.GetHost()
+				// a VM config cannot have both
+				q.Schedule, q.Colocate = vm.GetHost(), ""
 			}
 		}
 	}
@@ -729,6 +747,10 @@ func (n *Namespace) Reschedule(target, dst string) error {
 		return errors.New("must run dry-run first")
 	}
 
+	if dst == Localhost {
+		dst = hostname
+	}
+
 	if !n.hostSet()[dst] {
 		return errors.New("new dst host is not in namespace")
 	}
@@ -736,6 +758,21 @@ func (n *Namespace) Reschedule(target, dst string) error {
 	vals, err := ranges.SplitList(target)
 	if err != nil {
 		return err
+	}
+
+	// find all the VMs before the first move
+	names := map[string]bool{}
+	for _, qs := range n.assignment {
+		for _, q := range qs {
+			for _, name := range q.Names {
+				names[name] = true
+			}
+		}
+	}
+	for _, v := range vals {
+		if !names[v] {
+			return fmt.Errorf("reassign %v: vm not found", v)
+		}
 	}
 
 Outer:
@@ -767,9 +804,6 @@ Outer:
 				}
 			}
 		}
-
-		// didn't find vm -- strange
-		return fmt.Errorf("reassign %v: vm not found", v)
 	}
 
 	return nil
@@ -1082,7 +1116,7 @@ func checkSaveName(name string, vms []VM) error {
 // Android Emulator runtime state, AVD data changes, and guest-side network
 // configuration are not captured. If dir is not an absolute path, it will be a
 // subdirectory of iomBase.
-func (n *Namespace) Save(dir string) error {
+func (n *Namespace) Save(dir string) (err error) {
 	if err := checkSaveName(dir, globalVMs(n)); err != nil {
 		return err
 	}
@@ -1097,9 +1131,23 @@ func (n *Namespace) Save(dir string) error {
 		return errors.New("saved VM with this name already exists")
 	}
 
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	// create the last directory with Mkdir so that two saves cannot share it
+	dir = filepath.Clean(dir)
+	if err := os.MkdirAll(filepath.Dir(dir), 0755); err != nil {
 		return err
 	}
+	if err := os.Mkdir(dir, 0755); errors.Is(err, os.ErrExist) {
+		return errors.New("saved VM with this name already exists")
+	} else if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if err := os.RemoveAll(dir); err != nil {
+				log.Error("unable to remove the failed save %v: %v", dir, err)
+			}
+		}
+	}()
 
 	out, err := createLaunchFile(filepath.Join(dir, "launch.mm"))
 	if err != nil {
@@ -1273,17 +1321,22 @@ func (ns *Namespace) Start(target string) error {
 }
 
 func (ns *Namespace) clearCCMount(s string) error {
+	var errs []error
+
 	for uuid, mnt := range ns.ccMounts {
-		switch s {
-		case "", uuid, mnt.Name, mnt.Path:
-			// match
-		default:
+		if !mnt.matches(uuid, s) {
 			continue
 		}
 
 		if mnt.Path != "" {
-			if err := syscall.Unmount(mnt.Path, 0); err != nil {
-				log.Error("unable to unmount %s: %v", mnt.Path, err)
+			err := unmount(mnt.Path, 0)
+			if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOENT) {
+				log.Warn("%s is not mounted: %v", mnt.Path, err)
+			} else if err != nil {
+				err = fmt.Errorf("unable to unmount %s: %w", mnt.Path, err)
+				log.Errorln(err)
+				errs = append(errs, err)
+				continue
 			}
 		}
 
@@ -1302,7 +1355,7 @@ func (ns *Namespace) clearCCMount(s string) error {
 		delete(ns.ccMounts, uuid)
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // GetNamespace returns the active namespace.
@@ -1333,6 +1386,20 @@ func resolveNamespace(c *minicli.Command) *Namespace {
 	}
 
 	return GetNamespace()
+}
+
+// checkNamespaceName accepts a reserved name if the namespace already exists:
+// recovery can bring back one that an older version created.
+func checkNamespaceName(name string) error {
+	if !validName.MatchString(name) {
+		return validNameErr
+	}
+
+	if (isReserved(name) || name == "." || name == "..") && !slices.Contains(ListNamespaces(), name) {
+		return fmt.Errorf("`%s` is a reserved word -- cannot use for namespace name", name)
+	}
+
+	return nil
 }
 
 // GetOrCreateNamespace returns the specified namespace, creating one if it
@@ -1446,7 +1513,7 @@ func InfoNamespaces() []NamespaceInfo {
 	ensureDefaultNamespace()
 
 	res := []NamespaceInfo{}
-	for n := range namespaces {
+	for _, n := range slices.Sorted(maps.Keys(namespaces)) {
 		info := NamespaceInfo{
 			Name:   n,
 			Active: namespace == n,

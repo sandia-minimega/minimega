@@ -135,7 +135,7 @@ func TestNamespaceSettingsRace(t *testing.T) {
 // "vm launch" read the queueing setting while "ns queueing" set it.
 func TestLaunchQueueingRace(t *testing.T) {
 	ns := nsTNew(t, "launchrace")
-	ns.Hosts = map[string]bool{} // so that no VM launches
+	ns.QueueVMs = true // so that no VM launches
 
 	nsTRace(
 		func(i int) { runCmd(t, ns, fmt.Sprintf("vm launch kvm a%d", i)) },
@@ -144,6 +144,26 @@ func TestLaunchQueueingRace(t *testing.T) {
 
 	if n := len(ns.queued()); n != 200 {
 		t.Errorf("the queue has %d entries, want 200", n)
+	}
+}
+
+// A "vm launch" that fails changes the queue while "ns queue" reads it.
+func TestLaunchFailsUnqueuesRace(t *testing.T) {
+	ns := nsTNew(t, "unqueuerace")
+	ns.setHosts(map[string]bool{}) // so that each launch fails
+
+	nsTRace(
+		func(i int) {
+			want := "namespace must contain at least one host to launch VMs"
+			if r := runCmd(t, ns, fmt.Sprintf("vm launch kvm a%d", i)); len(r) != 1 || r[0].Error != want {
+				t.Errorf("responses = %v, want the error %q", r, want)
+			}
+		},
+		func(int) { runCmdOK(t, ns, "ns queue") },
+	)
+
+	if n := len(ns.queued()); n != 0 {
+		t.Errorf("the queue has %d entries, want 0", n)
 	}
 }
 
@@ -180,6 +200,11 @@ func TestNamespaceHosts(t *testing.T) {
 		{"ns add-hosts all", "", ""}, // the mesh has no peers
 		{"ns add-hosts " + hostname, hostname, ""},
 		{"ns del-hosts all", "", ""},
+		{"ns add-hosts localhost,all", hostname, ""},
+		{"ns del-hosts all", "", ""},
+		{"ns add-hosts all,localhost", hostname, ""},
+		{"ns del-hosts all", "", ""},
+		{"ns add-hosts all,nosuch", "", "unknown host: `nosuch`"},
 	} {
 		if tc.err == "" {
 			runCmdOK(t, ns, tc.cmd)
@@ -189,6 +214,36 @@ func TestNamespaceHosts(t *testing.T) {
 		if got := runCmdOK(t, ns, "ns hosts")[0].Response; got != tc.want {
 			t.Errorf("hosts after %q = %q, want %q", tc.cmd, got, tc.want)
 		}
+	}
+}
+
+func TestAddHostsList(t *testing.T) {
+	setTestHostname()
+	peers := map[string]bool{"p1": true, "p2": true}
+
+	for _, tc := range []struct {
+		names string
+		want  []string
+		err   string
+	}{
+		{"p1", []string{"p1"}, ""},
+		{"localhost", []string{hostname}, ""},
+		{"all", []string{"p1", "p2"}, ""},
+		{"localhost,all", []string{hostname, "p1", "p2"}, ""},
+		{"all,localhost", []string{hostname, "p1", "p2"}, ""},
+		{"all,nosuch", nil, "unknown host: `nosuch`"},
+	} {
+		t.Run(tc.names, func(t *testing.T) {
+			got, err := addHostsList(strings.Split(tc.names, ","), peers)
+			if (err != nil || tc.err != "") && fmt.Sprint(err) != tc.err {
+				t.Errorf("error = %v, want %q", err, tc.err)
+			}
+			slices.Sort(got)
+			slices.Sort(tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("hosts (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -286,9 +341,58 @@ func TestScheduleCommand(t *testing.T) {
 		t.Errorf("schedule after the errors (-want +got):\n%s", diff)
 	}
 
+	ns.setHosts(map[string]bool{hostname: true, "h2": true})
+	runCmdOK(t, ns, "ns schedule mv vm-1 h2")
+	fails("ns schedule mv vm-2,nosuch h2", "reassign nosuch: vm not found")
+	if diff := cmp.Diff(map[string]string{"vm-1": "h2", "vm-2": hostname}, nsTDump(t, ns)); diff != "" {
+		t.Errorf("schedule after an unknown VM (-want +got):\n%s", diff)
+	}
+	runCmdOK(t, ns, "ns schedule mv vm-1 localhost")
+	if diff := cmp.Diff(map[string]string{"vm-1": hostname, "vm-2": hostname}, nsTDump(t, ns)); diff != "" {
+		t.Errorf("schedule after a move to localhost (-want +got):\n%s", diff)
+	}
+
 	// a new queue entry makes the schedule invalid
 	runCmdOK(t, ns, "vm launch kvm vm-3")
 	fails("ns schedule dump", "must run dry-run first")
+}
+
+// "ns flush" and "ns del-hosts" kept the assignment of a dry run, and the next
+// launch used it.
+func TestScheduleClearsAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		cmd    string
+		clears bool
+		queued int
+	}{
+		{"ns flush", true, 0},
+		{"ns del-hosts localhost", true, 1},
+		{"ns del-hosts nosuch", false, 1},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			ns := nsTNew(t, "clears")
+			ns.setHosts(map[string]bool{hostname: true, "h2": true})
+			nsTQueue(ns, "", "aa")
+			runCmdOK(t, ns, "ns schedule dry-run")
+
+			runCmdOK(t, ns, tc.cmd)
+			if n := len(ns.queued()); n != tc.queued {
+				t.Errorf("the queue has %d entries, want %d", n, tc.queued)
+			}
+			if !tc.clears {
+				if got := nsTDump(t, ns); len(got) != 1 {
+					t.Errorf("dump = %v, want aa", got)
+				}
+				return
+			}
+
+			for _, cmd := range []string{"ns schedule dump", "ns schedule mv aa h2"} {
+				if got, want := runCmd(t, ns, cmd)[0].Error, "must run dry-run first"; got != want {
+					t.Errorf("%v: error = %q, want %q", cmd, got, want)
+				}
+			}
+		})
+	}
 }
 
 // nsTMeshSent returns the "mesh send" commands of the history, sorted.
@@ -396,6 +500,39 @@ func TestClearNamespaceBridges(t *testing.T) {
 	runCmdOK(t, nil, "clear namespace clearbr")
 	if slices.Contains(ListNamespaces(), "clearbr") || len(ns.Bridges) != 0 {
 		t.Errorf("namespaces %v, bridges %v, want no clearbr and no bridge", ListNamespaces(), ns.Bridges)
+	}
+
+	// "all" does the same for each namespace
+	twoHosts := map[string]bool{"192.0.2.1": true, "192.0.2.2": true}
+	a, b := GetOrCreateNamespace("clear-a"), GetOrCreateNamespace("clear-b")
+	a.setHosts(map[string]bool{"192.0.2.1": true, "h[": true})
+	b.setHosts(twoHosts)
+	a.Bridges["br-a"], b.Bridges["br-b"] = 1, 2
+
+	if r := runCmd(t, nil, "clear namespace all"); len(r) != 1 || !strings.Contains(r[0].Error, "unterminated '['") {
+		t.Errorf("responses = %v, want the error of del-bridge", r)
+	}
+	if got := ListNamespaces(); !slices.Contains(got, "clear-a") || !slices.Contains(got, "clear-b") {
+		t.Errorf("namespaces after an error = %v, want clear-a and clear-b in it", got)
+	}
+
+	a.setHosts(twoHosts)
+	b.Bridges["br-b"] = 2 // the command with the error can delete it
+	minicli.ClearHistory()
+	t.Cleanup(minicli.ClearHistory)
+
+	runCmdOK(t, nil, "clear namespace all")
+	want := []string{
+		`mesh send "192.0.2.1" bridge destroy "br-a"`,
+		`mesh send "192.0.2.1" bridge destroy "br-b"`,
+		`mesh send "192.0.2.2" bridge destroy "br-a"`,
+		`mesh send "192.0.2.2" bridge destroy "br-b"`,
+	}
+	if diff := cmp.Diff(want, nsTMeshSent()); diff != "" {
+		t.Errorf("commands (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+		t.Errorf("namespaces (-want +got):\n%s", diff)
 	}
 }
 
