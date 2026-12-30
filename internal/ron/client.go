@@ -105,9 +105,6 @@ type client struct {
 	// Namespace for the VM, set during handshake
 	Namespace string
 
-	// policy is the cc policy of the client's VM, set during handshake
-	policy string
-
 	// recvTmps maps the final path of each upload in progress to the base
 	// name of its temporary file. Only clientHandler uses it.
 	recvTmps map[string]string
@@ -116,10 +113,6 @@ type client struct {
 	// command ID, until that command's response arrives. Only clientHandler
 	// uses it.
 	refused map[int][]string
-
-	// reverse tunnel destinations that the operator created for this client
-	reverseLock sync.Mutex
-	reverses    map[string]int
 
 	// pipe readers and writers; pipesClosed is set once the client is
 	// dropped so late pipe messages are ignored

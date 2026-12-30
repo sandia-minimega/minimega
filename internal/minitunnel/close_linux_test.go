@@ -56,6 +56,7 @@ func TestCloseEndsDial(t *testing.T) {
 	ignore := goleak.IgnoreCurrent()
 
 	tun, r := startPolicyTunnel(t, Policy{})
+	r.allow(t, tun, port)
 	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: port})
 	polltest.Until(t, "the mux dials", func() bool {
 		tun.chans.Lock()

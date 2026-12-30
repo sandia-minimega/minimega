@@ -62,16 +62,9 @@ type Tunnel struct {
 	limit  *limitReader
 }
 
-// Policy limits what the remote end of a Tunnel may ask this end to do. The
-// zero Policy allows every request.
+// Policy limits the streams and messages of a Tunnel. The zero Policy has no
+// limits.
 type Policy struct {
-	// AllowConnect, when set, reports whether the remote end may dial
-	// host:port from this end.
-	AllowConnect func(host string, port int) bool
-
-	// DenyForward refuses FORWARD requests, which make this end listen.
-	DenyForward bool
-
 	// MaxStreams caps the number of open streams. Zero means no cap.
 	MaxStreams int
 
@@ -189,7 +182,7 @@ func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 	return DialWithPolicy(transport, Policy{})
 }
 
-// DialWithPolicy is like Dial, but applies p to requests from the remote end.
+// DialWithPolicy is like Dial, but applies the limits in p.
 func DialWithPolicy(transport io.ReadWriteCloser, p Policy) (*Tunnel, error) {
 	t := &Tunnel{
 		transport: transport,

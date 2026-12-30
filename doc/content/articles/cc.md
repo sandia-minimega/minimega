@@ -526,19 +526,9 @@ cc rtunnel 4444 myserver 80
 `cc rtunnel list` shows the reverse tunnels that are open on each client, or
 only on the VM that you name.
 
-### Tunnel requests from the guest
-
-A program in the guest can also ask minimega to open a tunnel, and
-`vm config cc-policy` decides what minimega does with these requests. With
-`legacy`, the default for every VM type except Firecracker, minimega grants
-them. With `strict`, the default for Firecracker VMs, minimega will not listen
-on a host port for the guest, and it only connects out for a reverse tunnel
-that you made with `cc rtunnel`. `cc tunnel` works under both policies. Use
-`strict` for guests that run code you do not trust:
-
-```minimega
-vm config cc-policy strict
-```
+A guest can't open a tunnel by itself. minimega refuses when a guest asks it to
+listen on a host port, and it only connects to destinations that you gave that
+guest with `cc rtunnel`.
 
 ## Plumbing
 
@@ -569,4 +559,3 @@ client that matches the current filter.
     - [`cc mount`](../reference/minimega.md#cc-mount)
     - [`clear cc`](../reference/minimega.md#clear-cc)
     - [`vm config backchannel`](../reference/minimega.md#vm-config-backchannel)
-    - [`vm config cc-policy`](../reference/minimega.md#vm-config-cc-policy)

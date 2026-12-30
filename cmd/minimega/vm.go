@@ -718,20 +718,6 @@ func (vm *BaseVM) SetCCActive(active bool) {
 	vm.ActiveCC = active
 }
 
-// CCPolicy returns the VM's cc policy: the configured cc-policy, or the default
-// for the VM type. The ron server calls it, so it must not take the VM lock.
-func (vm *BaseVM) CCPolicy() string {
-	if vm.BaseConfig.CCPolicy != "" {
-		return vm.BaseConfig.CCPolicy
-	}
-
-	if vm.Type == FIRECRACKER {
-		return ron.CCPolicyStrict
-	}
-
-	return ron.CCPolicyLegacy
-}
-
 // HasCC returns true if a miniccc client is connected. It does not take the VM
 // lock.
 func (vm *BaseVM) HasCC() bool {

@@ -24,7 +24,7 @@ import (
 // a refused pipe name must not close the connection.
 func TestRefusedPipeNameKeepsConnection(t *testing.T) {
 	s := newTestServer(t, nil)
-	vm, path := s.bind(t, uuidA, CCPolicyStrict)
+	vm, path := s.bind(t, uuidA)
 	a := mustDial(t, s, path, "", uuidA)
 
 	for _, name := range []string{"a/b", "other//pipe", "", "a\nb", strings.Repeat("p", maxFieldLen+1)} {
@@ -102,7 +102,7 @@ func TestUploadOverLimit(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newTestServer(t, nil)
-			vm, path := s.bind(t, uuidA, CCPolicyStrict)
+			vm, path := s.bind(t, uuidA)
 
 			tt.window.start = time.Now()
 			s.uploadLock.Lock()
@@ -178,7 +178,7 @@ func TestUnfinishedUploadRemoved(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newTestServer(t, nil)
-			_, path := s.bind(t, uuidA, CCPolicyStrict)
+			_, path := s.bind(t, uuidA)
 			id := s.NewCommand(&Command{FilesRecv: []string{"/x"}})
 			a := mustDial(t, s, path, "", uuidA)
 
@@ -223,7 +223,7 @@ func wantRefused(t *testing.T, s *Server, path string, m Message) {
 
 func TestHandshakeValidatesClient(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 
 	m := clientHello(uuidA)
 	m.Client.Tags = map[string]string{"k": "v\x00"}
@@ -310,7 +310,7 @@ func (c *gateConn) Write(p []byte) (int, error) {
 func TestLargeMessageTakesSharedSlot(t *testing.T) {
 	handled := make(chan struct{}, 1)
 	s := newTestServer(t, func(*Message) { handled <- struct{}{} })
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 
 	conn, err := net.Dial("unix", path)
 	if err != nil {
@@ -357,7 +357,7 @@ func TestLargeMessageTakesSharedSlot(t *testing.T) {
 // response handler is done with it.
 func TestQueuedUpdateCountsBytes(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 	a := mustDial(t, s, path, "", uuidA)
 
 	queued := func() int64 {
@@ -381,7 +381,7 @@ func TestQueuedUpdateCountsBytes(t *testing.T) {
 
 func TestBoundListenerConnLimit(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 
 	var conns []net.Conn
 	for i := 0; i <= MaxBoundConns; i++ {
@@ -418,7 +418,7 @@ func TestDestroyWithStalledPipe(t *testing.T) {
 			data <- struct{}{}
 		}
 	})
-	_, path := s.bind(t, uuidA, CCPolicyLegacy)
+	_, path := s.bind(t, uuidA)
 	a := mustDial(t, s, path, "", uuidA)
 
 	r := s.plumber.NewReader("p")

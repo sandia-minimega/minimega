@@ -28,10 +28,10 @@ The script configures the disk once and launches eleven VMs from it.
 ## Common configuration
 
 Some fields apply to every VM type: `memory`, `vcpus`, `networks`, `bonds`,
-`snapshot`, `uuid`, `backchannel`, `cc-policy`, `tags`, and the scheduler hints
-`schedule`, `colocate`, and `coschedule`. The rest are type specific, and
-minimega ignores fields that do not apply to the type that you launch. A
-Firecracker launch is stricter: it fails if `bonds` or
+`snapshot`, `uuid`, `backchannel`, `tags`, and the scheduler hints `schedule`,
+`colocate`, and `coschedule`. The rest are type specific, and minimega ignores
+fields that do not apply to the type that you launch. A Firecracker launch is
+stricter: it fails if `bonds` or
 [some KVM fields](firecracker.md#ignored-and-unsupported-settings) are set.
 
 | Type | Fields you will usually set | Details |

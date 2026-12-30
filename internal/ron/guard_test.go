@@ -29,9 +29,8 @@ const (
 )
 
 type fakeVM struct {
-	uuid   string
-	name   string
-	policy string
+	uuid string
+	name string
 
 	mu   sync.Mutex
 	tags map[string]string
@@ -53,10 +52,6 @@ func (v *fakeVM) Info(k string) (string, error) {
 		return v.name, nil
 	}
 	return "", nil
-}
-
-func (v *fakeVM) CCPolicy() string {
-	return v.policy
 }
 
 func (v *fakeVM) GetTags() map[string]string {
@@ -83,11 +78,6 @@ func (v *fakeVM) tag(k string) string {
 
 	return v.tags[k]
 }
-
-// plainVM does not implement CCPolicy.
-type plainVM struct{ *fakeVM }
-
-func (v plainVM) CCPolicy() {}
 
 type testServer struct {
 	*Server
@@ -118,10 +108,10 @@ func newTestServer(t *testing.T, onMessage func(*Message)) *testServer {
 }
 
 // bind registers a VM and creates a bound listener for it.
-func (s *testServer) bind(t *testing.T, uuid, policy string) (*fakeVM, string) {
+func (s *testServer) bind(t *testing.T, uuid string) (*fakeVM, string) {
 	t.Helper()
 
-	vm := &fakeVM{uuid: uuid, policy: policy, tags: map[string]string{}}
+	vm := &fakeVM{uuid: uuid, tags: map[string]string{}}
 	s.RegisterVM(vm)
 
 	path := filepath.Join(s.sockDir, uuid[:8]+".sock")
@@ -257,7 +247,7 @@ func (tc *guardClient) setTag(t *testing.T, vm *fakeVM, k, v string) {
 
 func TestBoundListenerBindsEmptyUUID(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -279,7 +269,7 @@ func TestBoundListenerOwner(t *testing.T) {
 	}
 
 	s := newTestServer(t, nil)
-	s.RegisterVM(&fakeVM{uuid: uuidA, policy: CCPolicyStrict, tags: map[string]string{}})
+	s.RegisterVM(&fakeVM{uuid: uuidA, tags: map[string]string{}})
 
 	path := filepath.Join(s.sockDir, "owner.sock")
 	if err := s.ListenUnixBound(path, uuidA, uid); err != nil {
@@ -300,14 +290,14 @@ func TestBoundListenerOwner(t *testing.T) {
 
 func TestBoundListenerAcceptsOwnUUID(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 
 	mustDial(t, s, path, uuidA, uuidA)
 }
 
 func TestBoundListenerRejectsOtherUUID(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 	s.RegisterVM(&fakeVM{uuid: uuidB, tags: map[string]string{}})
 
 	if _, _, err := dialClient(t, path, uuidB); err == nil {
@@ -323,7 +313,7 @@ func TestBoundListenerRejectsOtherUUID(t *testing.T) {
 
 func TestBoundListenerReconnectAndClose(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 
 	tc := mustDial(t, s, path, "", uuidA)
 	tc.conn.Close()
@@ -393,8 +383,8 @@ func TestDialSerialRejectsOtherUUID(t *testing.T) {
 
 func TestClientMessageBoundToConnection(t *testing.T) {
 	s := newTestServer(t, nil)
-	vmA, pathA := s.bind(t, uuidA, CCPolicyStrict)
-	vmB, pathB := s.bind(t, uuidB, CCPolicyLegacy)
+	vmA, pathA := s.bind(t, uuidA)
+	vmB, pathB := s.bind(t, uuidB)
 
 	a := mustDial(t, s, pathA, "", uuidA)
 	mustDial(t, s, pathB, "", uuidB)
@@ -426,8 +416,8 @@ func TestClientMessageBoundToConnection(t *testing.T) {
 
 func TestMalformedMessagesCloseConnection(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, pathA := s.bind(t, uuidA, CCPolicyStrict)
-	vmB, pathB := s.bind(t, uuidB, CCPolicyLegacy)
+	_, pathA := s.bind(t, uuidA)
+	vmB, pathB := s.bind(t, uuidB)
 
 	b := mustDial(t, s, pathB, "", uuidB)
 
@@ -471,8 +461,8 @@ func TestMalformedMessagesCloseConnection(t *testing.T) {
 
 func TestOversizeMessageClosesConnection(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, pathA := s.bind(t, uuidA, CCPolicyStrict)
-	vmB, pathB := s.bind(t, uuidB, CCPolicyLegacy)
+	_, pathA := s.bind(t, uuidA)
+	vmB, pathB := s.bind(t, uuidB)
 
 	a := mustDial(t, s, pathA, "", uuidA)
 	b := mustDial(t, s, pathB, "", uuidB)
@@ -492,8 +482,8 @@ func TestHandlerPanicRecovered(t *testing.T) {
 			panic("boom")
 		}
 	})
-	vmA, pathA := s.bind(t, uuidA, CCPolicyStrict)
-	vmB, pathB := s.bind(t, uuidB, CCPolicyLegacy)
+	vmA, pathA := s.bind(t, uuidA)
+	vmB, pathB := s.bind(t, uuidB)
 
 	a := mustDial(t, s, pathA, "", uuidA)
 	b := mustDial(t, s, pathB, "", uuidB)
@@ -536,7 +526,7 @@ func requestFile(t *testing.T, tc *guardClient, name string) (string, string) {
 
 func TestFileRequestConfined(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, pathA := s.bind(t, uuidA, CCPolicyStrict)
+	_, pathA := s.bind(t, uuidA)
 
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0644); err != nil {
@@ -581,7 +571,7 @@ func TestFileRequestConfined(t *testing.T) {
 
 func TestFileUploadConfinedAndMasked(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, pathA := s.bind(t, uuidA, CCPolicyStrict)
+	_, pathA := s.bind(t, uuidA)
 
 	id := 1
 	dir := filepath.Join(s.responsePath(&id), uuidA)
@@ -644,7 +634,7 @@ func TestFileUploadConfinedAndMasked(t *testing.T) {
 
 func TestPipeLimit(t *testing.T) {
 	s := newTestServer(t, nil)
-	vmA, pathA := s.bind(t, uuidA, CCPolicyStrict)
+	vmA, pathA := s.bind(t, uuidA)
 
 	a := mustDial(t, s, pathA, "", uuidA)
 
@@ -725,67 +715,9 @@ func TestPipeDataShutdown(t *testing.T) {
 	}
 }
 
-func TestTunnelPolicy(t *testing.T) {
-	s := newTestServer(t, nil)
-	_, pathA := s.bind(t, uuidA, CCPolicyStrict)
-	_, pathB := s.bind(t, uuidB, CCPolicyLegacy)
-
-	mustDial(t, s, pathA, "", uuidA)
-	mustDial(t, s, pathB, "", uuidB)
-
-	s.clientLock.Lock()
-	a, b := s.clients[uuidA], s.clients[uuidB]
-	s.clientLock.Unlock()
-
-	if a.policy != CCPolicyStrict || b.policy != CCPolicyLegacy {
-		t.Fatalf("policies = %v, %v", a.policy, b.policy)
-	}
-
-	strict := s.tunnelPolicy(a)
-	if !strict.DenyForward || strict.AllowConnect == nil || strict.MaxStreams != MaxTunnelStreams {
-		t.Fatalf("strict policy = %+v", strict)
-	}
-	if strict.AllowConnect("127.0.0.1", 8080) {
-		t.Fatal("strict policy allowed a connect without a reverse tunnel")
-	}
-
-	a.allowReverse("127.0.0.1", 8080)
-	if !strict.AllowConnect("127.0.0.1", 8080) {
-		t.Fatal("strict policy refused the destination of a reverse tunnel")
-	}
-	if strict.AllowConnect("127.0.0.1", 8081) || strict.AllowConnect("10.0.0.1", 8080) {
-		t.Fatal("strict policy allowed another destination")
-	}
-	a.disallowReverse("127.0.0.1", 8080)
-	if strict.AllowConnect("127.0.0.1", 8080) {
-		t.Fatal("strict policy kept a removed reverse tunnel")
-	}
-
-	legacy := s.tunnelPolicy(b)
-	if legacy.DenyForward || legacy.AllowConnect != nil || legacy.MaxStreams != MaxTunnelStreams {
-		t.Fatalf("legacy policy = %+v", legacy)
-	}
-}
-
-func TestVMPolicy(t *testing.T) {
-	for i, tt := range []struct {
-		vm   VM
-		want string
-	}{
-		{&fakeVM{policy: CCPolicyStrict}, CCPolicyStrict},
-		{&fakeVM{policy: CCPolicyLegacy}, CCPolicyLegacy},
-		{&fakeVM{policy: ""}, CCPolicyLegacy},
-		{plainVM{&fakeVM{policy: CCPolicyStrict}}, CCPolicyLegacy},
-	} {
-		if got := vmPolicy(tt.vm); got != tt.want {
-			t.Errorf("case %d: vmPolicy(%T) = %v, want %v", i, tt.vm, got, tt.want)
-		}
-	}
-}
-
 func TestOversizeHandshakeRefused(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, pathA := s.bind(t, uuidA, CCPolicyStrict)
+	_, pathA := s.bind(t, uuidA)
 
 	conn, err := net.Dial("unix", pathA)
 	if err != nil {
@@ -1035,7 +967,7 @@ func TestResponsesForDeadCommandsDropped(t *testing.T) {
 
 func TestFileUploadNeedsLiveCommand(t *testing.T) {
 	s := newTestServer(t, nil)
-	vmA, pathA := s.bind(t, uuidA, CCPolicyStrict)
+	vmA, pathA := s.bind(t, uuidA)
 
 	id := s.NewCommand(&Command{})
 	dead := id + 1
@@ -1062,8 +994,8 @@ func TestFileUploadNeedsLiveCommand(t *testing.T) {
 
 func TestVMTagLimits(t *testing.T) {
 	s := newTestServer(t, nil)
-	vmA, _ := s.bind(t, uuidA, CCPolicyStrict)
-	vmB, _ := s.bind(t, uuidB, CCPolicyStrict)
+	vmA, _ := s.bind(t, uuidA)
+	vmB, _ := s.bind(t, uuidB)
 
 	s.clientLock.Lock()
 	s.clients[uuidA] = &client{Client: &Client{UUID: uuidA}, uuid: uuidA}

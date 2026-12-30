@@ -240,23 +240,10 @@ func TestFirecrackerConfigDefaults(t *testing.T) {
 			t.Errorf("Info(%q) = %q, want %q", field, got, want)
 		}
 	}
-
-	if got, err := cfg.BaseConfig.Info("cc-policy"); err != nil || got != "" {
-		t.Errorf("Info(%q) = %q, %v, want empty", "cc-policy", got, err)
-	}
 }
 
 func TestFirecrackerConfigValidation(t *testing.T) {
 	cfg := NewVMConfig()
-
-	for _, v := range []string{"", "strict", "legacy"} {
-		if err := validCCPolicy(cfg, v); err != nil {
-			t.Errorf("validCCPolicy(%q): %v", v, err)
-		}
-	}
-	if err := validCCPolicy(cfg, "loose"); err == nil {
-		t.Error("validCCPolicy(loose): want error")
-	}
 
 	for _, v := range []uint64{MinVsockCID, MaxVsockCID} {
 		if err := validVsockCID(cfg, v); err != nil {

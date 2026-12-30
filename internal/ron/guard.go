@@ -9,12 +9,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +22,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// Limits on what a cc client can send. They apply to every client, under
-// either cc policy. Sizes are in bytes.
+// Limits on what a cc client can send. Sizes are in bytes.
 const (
 	// MaxMessageSize is the largest encoded message.
 	MaxMessageSize = 16 << 20
@@ -88,12 +85,6 @@ const (
 	MaxResponses = 4096
 )
 
-// cc policies, returned by the optional CCPolicy method of a VM.
-const (
-	CCPolicyStrict = "strict"
-	CCPolicyLegacy = "legacy"
-)
-
 const (
 	maxNameLen     = 4096
 	maxFieldLen    = 256
@@ -110,11 +101,6 @@ const (
 
 	refuseLogInterval = time.Minute
 )
-
-// VMs that don't implement ccPolicyVM get the legacy policy.
-type ccPolicyVM interface {
-	CCPolicy() string
-}
 
 var (
 	errInvalidMessage  = errors.New("invalid client message")
@@ -414,14 +400,6 @@ func uuidMatches(claimed, expected string) bool {
 	return uuidRE.MatchString(claimed) && strings.EqualFold(unmangle(claimed), expected)
 }
 
-func vmPolicy(vm VM) string {
-	if pv, ok := vm.(ccPolicyVM); ok && pv.CCPolicy() == CCPolicyStrict {
-		return CCPolicyStrict
-	}
-
-	return CCPolicyLegacy
-}
-
 type uploadWindow struct {
 	start   time.Time
 	bytes   int64
@@ -470,54 +448,12 @@ func (s *Server) chargeEntries(uuid string, n int64) bool {
 	return true
 }
 
-func reverseKey(host string, port int) string {
-	return net.JoinHostPort(host, strconv.Itoa(port))
-}
-
-func (c *client) allowReverse(host string, port int) {
-	c.reverseLock.Lock()
-	defer c.reverseLock.Unlock()
-
-	if c.reverses == nil {
-		c.reverses = make(map[string]int)
-	}
-	c.reverses[reverseKey(host, port)]++
-}
-
-func (c *client) disallowReverse(host string, port int) {
-	c.reverseLock.Lock()
-	defer c.reverseLock.Unlock()
-
-	k := reverseKey(host, port)
-	if c.reverses[k] <= 1 {
-		delete(c.reverses, k)
-	} else {
-		c.reverses[k]--
-	}
-}
-
-func (c *client) reverseAllowed(host string, port int) bool {
-	c.reverseLock.Lock()
-	defer c.reverseLock.Unlock()
-
-	return c.reverses[reverseKey(host, port)] > 0
-}
-
-func (s *Server) tunnelPolicy(c *client) minitunnel.Policy {
-	uuid := c.uuid
-
-	p := minitunnel.Policy{
+func tunnelPolicy(uuid string) minitunnel.Policy {
+	return minitunnel.Policy{
 		MaxStreams: MaxTunnelStreams,
 		MaxMessage: MaxMessageSize,
 		OnRefuse: func(reason string) {
 			warnLimited(uuid+":tunnel", "cc client %v: %v", uuid, reason)
 		},
 	}
-
-	if c.policy == CCPolicyStrict {
-		p.DenyForward = true
-		p.AllowConnect = c.reverseAllowed
-	}
-
-	return p
 }

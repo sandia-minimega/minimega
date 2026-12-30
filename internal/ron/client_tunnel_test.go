@@ -9,7 +9,6 @@ import (
 	"encoding/gob"
 	"fmt"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -113,10 +112,10 @@ func (g *rawGuest) send(t *testing.T, msgs ...tunnelMessage) {
 	g.buf.Reset()
 }
 
-// The server must apply the policy of the VM to the tunnel of its client.
-func TestStrictClientTunnelRefused(t *testing.T) {
+// The server must refuse a tunnel that the guest asks for.
+func TestGuestTunnelRefused(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 	g := newRawGuest(t, mustDial(t, s, path, "", uuidA))
 
 	port := freePort(t)
@@ -125,17 +124,17 @@ func TestStrictClientTunnelRefused(t *testing.T) {
 		{Type: minitunnel.CONNECT, TID: 2, Host: "127.0.0.1", Port: port},
 	} {
 		g.send(t, m)
-		if r := g.next(t); r.TID != m.TID || !strings.Contains(r.Error, "refused by policy") {
-			t.Errorf("reply to %+v = %+v, want a refusal by policy", m, r)
+		if r := g.next(t); r.TID != m.TID || r.Error != "refused" {
+			t.Errorf("reply to %+v = %+v, want a refusal", m, r)
 		}
 	}
 }
 
-// The strict policy must accept the connections of a reverse tunnel that the
-// operator created.
-func TestReverseStrictClient(t *testing.T) {
+// The server must accept the connections of a reverse tunnel that the operator
+// created.
+func TestReverseBoundClient(t *testing.T) {
 	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA, CCPolicyStrict)
+	_, path := s.bind(t, uuidA)
 	tc := mustDial(t, s, path, "", uuidA)
 
 	if err := minitunnel.ListenAndServe(&guestTunnel{guardClient: tc}); err != nil {
@@ -154,6 +153,41 @@ func TestReverseStrictClient(t *testing.T) {
 	checkReverse(t, src, served)
 }
 
+// A guest must not open more than MaxTunnelStreams streams.
+func TestGuestTunnelStreamLimit(t *testing.T) {
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+	g := newRawGuest(t, mustDial(t, s, path, "", uuidA))
+	polltest.Until(t, "the tunnel is up", func() bool {
+		_, err := s.ListForwards(uuidA)
+		return err == nil
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	errs := make(chan error, 1)
+	go func() { errs <- s.Reverse(nil, 1000, "127.0.0.1", port) }()
+	g.send(t, tunnelMessage{Type: minitunnel.DATA, TID: g.next(t).TID, Ack: true})
+	if err := <-errs; err != nil {
+		t.Fatalf("Reverse: %v", err)
+	}
+
+	connects := make([]tunnelMessage, MaxTunnelStreams+1)
+	for i := range connects {
+		connects[i] = tunnelMessage{Type: minitunnel.CONNECT, TID: i + 1, Host: "127.0.0.1", Port: port}
+	}
+	g.send(t, connects...)
+
+	if r := g.next(t); r.TID != len(connects) || r.Type != minitunnel.CLOSED || r.Error == "" {
+		t.Fatalf("reply = %+v, want a refusal of stream %d", r, len(connects))
+	}
+}
+
 // A handler that waits for a tunnel consumer that does not read must not hold
 // Destroy, and Destroy must end the goroutines of the tunnel.
 func TestDestroyWithStalledTunnel(t *testing.T) {
@@ -165,7 +199,7 @@ func TestDestroyWithStalledTunnel(t *testing.T) {
 			handled <- struct{}{}
 		}
 	})
-	_, path := s.bind(t, uuidA, CCPolicyLegacy)
+	_, path := s.bind(t, uuidA)
 	tc := mustDial(t, s, path, "", uuidA)
 	g := newRawGuest(t, tc)
 
@@ -218,7 +252,7 @@ func TestUnreadTunnelRepliesDropClient(t *testing.T) {
 	const addr = "cc"
 
 	s := newTestServer(t, nil)
-	s.RegisterVM(&fakeVM{uuid: uuidA, policy: CCPolicyStrict, tags: map[string]string{}})
+	s.RegisterVM(&fakeVM{uuid: uuidA, tags: map[string]string{}})
 
 	// a write to a net.Pipe blocks until the other end reads
 	clientConn, serverConn := net.Pipe()

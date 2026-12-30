@@ -1456,33 +1456,6 @@ Default: true
 		}),
 	},
 	{
-		HelpShort: "configures cc-policy",
-		HelpLong: `Set how minimega handles tunnel requests that come from the guest
-itself. "strict" refuses them, and "legacy" allows them as in earlier
-releases. Tunnels that you create with "cc tunnel" and "cc rtunnel" work
-with both. If not set, Firecracker-based VMs use strict and all other
-VMs use legacy.
-`,
-		Patterns: []string{
-			"vm config cc-policy [value]",
-		},
-
-		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
-			if len(c.StringArgs) == 0 {
-				r.Response = ns.vmConfig.CCPolicy
-				return nil
-			}
-
-			if err := validCCPolicy(ns.vmConfig, c.StringArgs["value"]); err != nil {
-				return err
-			}
-
-			ns.vmConfig.CCPolicy = c.StringArgs["value"]
-
-			return nil
-		}),
-	},
-	{
 		HelpShort: "configures tags",
 		HelpLong: `Set tags in the same manner as "vm tag". These tags will apply to all
 newly launched VMs.
@@ -1535,7 +1508,6 @@ Default: empty map
 			"clear vm config <baremetal-network-driver,>",
 			"clear vm config <bidirectional-copy-paste,>",
 			"clear vm config <bonds,>",
-			"clear vm config <cc-policy,>",
 			"clear vm config <cpu,>",
 			"clear vm config <cdrom,>",
 			"clear vm config <colocate,>",
@@ -1775,9 +1747,6 @@ func (v *BaseConfig) Info(field string) (string, error) {
 	if field == "backchannel" {
 		return strconv.FormatBool(v.Backchannel), nil
 	}
-	if field == "cc-policy" {
-		return v.CCPolicy, nil
-	}
 	if field == "networks" {
 		return fmt.Sprintf("%v", v.Networks), nil
 	}
@@ -1816,9 +1785,6 @@ func (v *BaseConfig) Clear(mask string) {
 	if mask == Wildcard || mask == "backchannel" {
 		v.Backchannel = true
 	}
-	if mask == Wildcard || mask == "cc-policy" {
-		v.CCPolicy = ""
-	}
 	if mask == Wildcard || mask == "networks" {
 		v.Networks = NetConfigs{}
 	}
@@ -1854,9 +1820,6 @@ func (v *BaseConfig) WriteConfig(w io.Writer) error {
 	}
 	if v.Backchannel != true {
 		fmt.Fprintf(w, "vm config backchannel %t\n", v.Backchannel)
-	}
-	if v.CCPolicy != "" {
-		fmt.Fprintf(w, "vm config cc-policy %v\n", v.CCPolicy)
 	}
 	if err := v.Networks.WriteConfig(w); err != nil {
 		return err
@@ -1901,8 +1864,6 @@ func (v *BaseConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfig) erro
 			v.Coschedule, _ = strconv.ParseInt(config[1], 10, 64)
 		case "backchannel":
 			v.Backchannel, _ = strconv.ParseBool(config[1])
-		case "cc-policy":
-			v.CCPolicy = config[1]
 		case "networks":
 			if err := v.ReadFieldConfig(strings.NewReader(line), "networks", ns, vmConfig); err != nil {
 				return err

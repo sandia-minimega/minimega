@@ -1214,7 +1214,6 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 		pipeReaders:     make(map[string]*miniplumber.Reader),
 		pipeWriters:     make(map[string]chan<- string),
 		cancelHeartbeat: make(chan struct{}),
-		policy:          CCPolicyLegacy,
 	}
 
 	// get the first client struct as a handshake
@@ -1338,7 +1337,6 @@ func (s *Server) addClient(c *client, m *Message, update string) (*Client, error
 		}
 
 		namespace = vm.GetNamespace()
-		c.policy = vmPolicy(vm)
 	}
 
 	c.Namespace = namespace
@@ -1424,7 +1422,7 @@ func (s *Server) clientHandler(c *client) {
 	go Trunk(remote, c.uuid, c.sendMessage)
 
 	go func() {
-		tunnel, err := minitunnel.DialWithPolicy(local, s.tunnelPolicy(c))
+		tunnel, err := minitunnel.DialWithPolicy(local, tunnelPolicy(c.uuid))
 		if err != nil {
 			log.Error("dial: %v", err)
 			return

@@ -42,7 +42,6 @@ generated [command reference](../reference/minimega.md) is authoritative.
 | `snapshot` | boolean | `true` | Run from a temporary overlay and discard writes, so that many VMs can share one image or filesystem. | [`vm config snapshot`](../reference/minimega.md#vm-config-snapshot) |
 | `uuid` | string | random at launch | System UUID. When set, only one VM can be launched from the template. | [`vm config uuid`](../reference/minimega.md#vm-config-uuid) |
 | `backchannel` | boolean | `true` | Enable the miniccc command-and-control channel. | [`vm config backchannel`](../reference/minimega.md#vm-config-backchannel) |
-| `cc-policy` | string | empty | What minimega does with [tunnel requests from the guest](cc.md#tunnel-requests-from-the-guest): `strict` or `legacy`. Empty means `strict` for Firecracker VMs and `legacy` for the other types. | [`vm config cc-policy`](../reference/minimega.md#vm-config-cc-policy) |
 | `tags <key> [value]` | map | empty | Tags applied to every VM launched from the template. `clear vm config tag <key>` removes one. | [`vm config tags`](../reference/minimega.md#vm-config-tags) |
 | `schedule` | hostname | none | Host the scheduler must place the VM on. Cannot be combined with `colocate`. | [`vm config schedule`](../reference/minimega.md#vm-config-schedule) |
 | `colocate` | VM name | none | Place the VM on the same host as another launched or queued VM. Cannot be combined with `schedule`. | [`vm config colocate`](../reference/minimega.md#vm-config-colocate) |

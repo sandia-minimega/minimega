@@ -307,14 +307,6 @@ connection, and miniccc reconnects by itself after a reboot, a restore, a
 memory dump, or a save. `vm config vsock-cid` sets the CID of the guest, but
 each VM has its own vsock device, so all VMs can use the same CID.
 
-Firecracker VMs get the `strict` cc policy by default, and the other VM types
-get `legacy`. With `strict`, minimega refuses tunnel requests from the guest,
-except for a reverse tunnel that you made for that VM with `cc rtunnel`. The
-tunnels that you make with `cc tunnel` still work. `vm config cc-policy` sets
-the policy (see
-[Tunnel requests from the guest](cc.md#tunnel-requests-from-the-guest)). The
-[client limits](cc.md#client-limits) of cc also apply.
-
 ## Memory dumps
 
 `vm memory-dump <vm name> <file> [elf,raw]` writes the guest memory of a

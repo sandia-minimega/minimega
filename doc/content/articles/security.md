@@ -138,10 +138,7 @@ receives. minimega limits what each client can send (see
 
 `cc tunnel` opens a listener on the minimega host that reaches whatever the
 tunneling guest can reach. A working reverse tunnel can give guests a path to
-whatever the host can reach. A guest can also ask minimega for such a tunnel
-itself, unless the VM has `vm config cc-policy strict`, which is the default
-only for Firecracker VMs (see
-[Tunnel requests from the guest](cc.md#tunnel-requests-from-the-guest)).
+whatever the host can reach. A guest can't open either kind by itself.
 
 Treat the host as part of the experiment boundary, and keep it isolated.
 

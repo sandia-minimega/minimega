@@ -92,6 +92,25 @@ func (r *fakeRemote) recv(t *testing.T) *tunnelMessage {
 	return nil
 }
 
+// allow makes a reverse tunnel to port, so that the remote end may connect to
+// it.
+func (r *fakeRemote) allow(t *testing.T, tun *Tunnel, port int) {
+	t.Helper()
+
+	errs := make(chan error, 1)
+	go func() { errs <- tun.Reverse(1000, "127.0.0.1", port) }()
+
+	m := r.recv(t)
+	if m.Type != FORWARD {
+		t.Fatalf("message = %+v, want FORWARD", m)
+	}
+	r.send(t, &tunnelMessage{Type: DATA, TID: m.TID, Ack: true})
+
+	if err := <-errs; err != nil {
+		t.Fatalf("Reverse: %v", err)
+	}
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 
@@ -130,80 +149,49 @@ func accepted(t *testing.T, ln net.Listener, d time.Duration) bool {
 	return true
 }
 
-func TestPolicyDenyForward(t *testing.T) {
-	var refused int32
-	_, r := startPolicyTunnel(t, Policy{
-		DenyForward: true,
-		OnRefuse:    func(string) { atomic.AddInt32(&refused, 1) },
-	})
-
-	port := freePort(t)
-	r.send(t, &tunnelMessage{Type: FORWARD, TID: 7, Source: port, Host: "127.0.0.1", Port: 1})
-
-	m := r.recv(t)
-	if m.TID != 7 || !m.Ack || !strings.Contains(m.Error, "refused") {
-		t.Fatalf("unexpected reply: %+v", m)
-	}
-	if atomic.LoadInt32(&refused) != 1 {
-		t.Fatalf("OnRefuse calls = %d, want 1", refused)
-	}
-
-	if conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err == nil {
-		conn.Close()
-		t.Fatal("refused forward is listening")
-	}
-}
-
-func TestPolicyZeroAllowsForward(t *testing.T) {
-	_, r := startPolicyTunnel(t, Policy{})
-
-	port := freePort(t)
-	r.send(t, &tunnelMessage{Type: FORWARD, TID: 8, Source: port, Host: "127.0.0.1", Port: 1})
-
-	if m := r.recv(t); m.TID != 8 || m.Error != "" {
-		t.Fatalf("unexpected reply: %+v", m)
-	}
-
-	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		t.Fatalf("forward is not listening: %v", err)
-	}
-	conn.Close()
-}
-
-func TestPolicyAllowConnect(t *testing.T) {
+// The remote end may only connect to the destination of a reverse tunnel, and
+// it may not make this end listen.
+func TestRemoteRequestsRefused(t *testing.T) {
 	allowed, allowedPort := listen(t)
 	other, otherPort := listen(t)
 
-	var refused int32
-	_, r := startPolicyTunnel(t, Policy{
-		AllowConnect: func(host string, port int) bool {
-			return host == "127.0.0.1" && port == allowedPort
-		},
-		OnRefuse: func(string) { atomic.AddInt32(&refused, 1) },
-	})
+	var refused atomic.Int32
+	tun, r := startPolicyTunnel(t, Policy{OnRefuse: func(string) { refused.Add(1) }})
+	r.allow(t, tun, allowedPort)
 
 	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: allowedPort})
 	if !accepted(t, allowed, 5*time.Second) {
-		t.Fatal("allowed connect did not dial")
+		t.Fatal("connect to the reverse tunnel's destination did not dial")
 	}
 
 	r.send(t, &tunnelMessage{Type: CONNECT, TID: 2, Host: "127.0.0.1", Port: otherPort})
-	if m := r.recv(t); m.Type != CLOSED || m.TID != 2 || !strings.Contains(m.Error, "refused") {
+	if m := r.recv(t); m.Type != CLOSED || m.TID != 2 || m.Error != "refused" {
 		t.Fatalf("unexpected reply: %+v", m)
 	}
 	if accepted(t, other, 200*time.Millisecond) {
 		t.Fatal("refused connect dialed")
 	}
-	if atomic.LoadInt32(&refused) != 1 {
-		t.Fatalf("OnRefuse calls = %d, want 1", refused)
+
+	port := freePort(t)
+	r.send(t, &tunnelMessage{Type: FORWARD, TID: 3, Source: port, Host: "127.0.0.1", Port: allowedPort})
+	if m := r.recv(t); m.TID != 3 || !m.Ack || m.Error != "refused" {
+		t.Fatalf("unexpected reply: %+v", m)
+	}
+	if conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err == nil {
+		conn.Close()
+		t.Fatal("refused forward is listening")
+	}
+
+	if n := refused.Load(); n != 2 {
+		t.Fatalf("OnRefuse calls = %d, want 2", n)
 	}
 }
 
 func TestPolicyMaxStreams(t *testing.T) {
 	ln, port := listen(t)
 
-	_, r := startPolicyTunnel(t, Policy{MaxStreams: 2})
+	tun, r := startPolicyTunnel(t, Policy{MaxStreams: 2})
+	r.allow(t, tun, port)
 
 	for tid := 1; tid <= 2; tid++ {
 		r.send(t, &tunnelMessage{Type: CONNECT, TID: tid, Host: "127.0.0.1", Port: port})
@@ -221,7 +209,8 @@ func TestPolicyMaxStreams(t *testing.T) {
 func TestDuplicateTIDRefused(t *testing.T) {
 	ln, port := listen(t)
 
-	_, r := startPolicyTunnel(t, Policy{})
+	tun, r := startPolicyTunnel(t, Policy{})
+	r.allow(t, tun, port)
 
 	r.send(t, &tunnelMessage{Type: CONNECT, TID: 5, Host: "127.0.0.1", Port: port})
 	if !accepted(t, ln, 5*time.Second) {
@@ -250,7 +239,8 @@ func TestMaxMessageEndsTunnel(t *testing.T) {
 func TestMaxMessageAllowsManyMessages(t *testing.T) {
 	ln, port := listen(t)
 
-	_, r := startPolicyTunnel(t, Policy{MaxMessage: 1024})
+	tun, r := startPolicyTunnel(t, Policy{MaxMessage: 1024})
+	r.allow(t, tun, port)
 
 	for i := 0; i < 8; i++ {
 		r.send(t, &tunnelMessage{Type: DATA, TID: 99, Data: make([]byte, 512)})
@@ -265,9 +255,12 @@ func TestMaxMessageAllowsManyMessages(t *testing.T) {
 func TestPolicyFailedConnectFreesStream(t *testing.T) {
 	ln, port := listen(t)
 
-	_, r := startPolicyTunnel(t, Policy{MaxStreams: 1})
+	tun, r := startPolicyTunnel(t, Policy{MaxStreams: 1})
+	closed := freePort(t)
+	r.allow(t, tun, port)
+	r.allow(t, tun, closed)
 
-	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: freePort(t)})
+	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: closed})
 	if m := r.recv(t); m.Type != CLOSED || m.TID != 1 || m.Error == "" {
 		t.Fatalf("reply to a CONNECT that fails = %+v", m)
 	}
@@ -318,7 +311,7 @@ func TestPolicyMaxStreamsForward(t *testing.T) {
 // process.
 func TestDispatchPanicEndsTunnel(t *testing.T) {
 	tun, r := startPolicyTunnel(t, Policy{
-		AllowConnect: func(string, int) bool { panic("boom") },
+		OnRefuse: func(string) { panic("boom") },
 	})
 
 	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: 80})
@@ -347,6 +340,7 @@ func TestCloseEndsStalledStream(t *testing.T) {
 			tid := 1
 			if name == "connect" {
 				ln, port := listen(t)
+				r.allow(t, tun, port)
 				r.send(t, &tunnelMessage{Type: CONNECT, TID: tid, Host: "127.0.0.1", Port: port})
 
 				var err error

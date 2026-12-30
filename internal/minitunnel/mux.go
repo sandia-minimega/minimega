@@ -183,27 +183,20 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) error {
 	port := m.Port
 	TID := m.TID
 
-	var err error
-
-	if t.policy.AllowConnect != nil && !t.policy.AllowConnect(host, port) {
-		err = fmt.Errorf("connect to %v:%v refused by policy", host, port)
-		t.refused(err.Error())
-	} else {
-		var in chan *tunnelMessage
-		if in, err = t.chans.add(TID); err == nil {
-			// attempt to connect to the host/port
-			var conn net.Conn
-			conn, err = new(net.Dialer).DialContext(t.chans.ctx, "tcp", fmt.Sprintf("%v:%v", host, port))
-			if err == nil {
-				go t.transfer(in, conn, TID)
-				return nil
-			}
-
-			t.chans.remove(TID)
-			log.Errorln(err)
-		} else {
-			t.refused(fmt.Sprintf("connect to %v:%v: %v", host, port, err))
+	in, err := t.chans.add(TID)
+	if err == nil {
+		// attempt to connect to the host/port
+		var conn net.Conn
+		conn, err = new(net.Dialer).DialContext(t.chans.ctx, "tcp", fmt.Sprintf("%v:%v", host, port))
+		if err == nil {
+			go t.transfer(in, conn, TID)
+			return nil
 		}
+
+		t.chans.remove(TID)
+		log.Errorln(err)
+	} else {
+		t.refused(fmt.Sprintf("connect to %v:%v: %v", host, port, err))
 	}
 
 	return t.sendMessage(&tunnelMessage{
@@ -241,11 +234,7 @@ func (t *Tunnel) handleReverse(m *tunnelMessage) error {
 		TID:  m.TID,
 		Ack:  true,
 	}
-
-	if t.policy.DenyForward {
-		resp.Error = fmt.Sprintf("forward of port %v to %v:%v refused by policy", m.Source, m.Host, m.Port)
-		t.refused(resp.Error)
-	} else if err := t.Forward(m.Source, m.Host, m.Port); err != nil {
+	if err := t.Forward(m.Source, m.Host, m.Port); err != nil {
 		resp.Error = err.Error()
 	}
 
