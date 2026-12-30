@@ -9,6 +9,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -766,12 +767,15 @@ func TestRegister(t *testing.T) {
 func freePort(t *testing.T) int {
 	t.Helper()
 
-	for i := 0; i < 20; i++ {
-		l, err := net.Listen("tcp", ":0")
+	for i := 0; i < 100; i++ {
+		// Stay below the ephemeral ports: another process could take one of
+		// those before the node listens on it, and the node then exits.
+		port := 10000 + rand.IntN(20000)
+
+		l, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(port)))
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		port := l.Addr().(*net.TCPAddr).Port
 
 		u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port})
 		l.Close()
