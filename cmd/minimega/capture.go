@@ -97,8 +97,16 @@ type captures struct {
 // vSwitch, this has to be shared across namespaces.
 var captureNFTimeout = 10
 
+// bridgeCaptures is the part of a bridge that a capture uses.
+type bridgeCaptures interface {
+	CaptureInfo(int) (bridge.CaptureInfo, bool)
+	StopCapture(int) error
+	GetNetflow() (*gonetflow.Netflow, error)
+	DestroyNetflow() error
+}
+
 // lookupBridge for tests
-var lookupBridge = func(name string) (*bridge.Bridge, bool) {
+var lookupBridge = func(name string) (bridgeCaptures, bool) {
 	return bridges.Lookup(name)
 }
 
@@ -114,11 +122,13 @@ func (c *pcapCapture) Stop() error {
 		return nil
 	}
 
-	if err := br.StopCapture(c.ID); err != nil {
-		log.Debug("capture %v on %v already ended: %v", c.ID, c.Bridge, err)
+	err := br.StopCapture(c.ID)
+	if errors.Is(err, bridge.ErrUnknownCapture) {
+		log.Debug("capture %v on %v already ended", c.ID, c.Bridge)
+		return nil
 	}
 
-	return nil
+	return err
 }
 
 // info returns the state of the capture from its bridge.
