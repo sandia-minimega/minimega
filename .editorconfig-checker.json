@@ -4,7 +4,6 @@
   },
   "Exclude": [
     "^LICENSE$",
-    "^LICENSES/",
-    "^tests/.*\\.want$"
+    "^LICENSES/"
   ]
 }

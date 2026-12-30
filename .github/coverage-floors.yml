@@ -18,7 +18,6 @@ exclude:
     - ^misc/
     - ^cmd/minifuzzer/
     - ^cmd/vncdrone/
-    - ^cmd/minitest/
     # Tier 2: daemons, in coverage-floors-tier2.yml
     - ^cmd/minimega/
     - ^cmd/miniccc/
