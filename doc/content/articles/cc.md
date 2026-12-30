@@ -308,8 +308,10 @@ cc background session=user cmd /c start notepad
 ### Testing connectivity
 
 `cc test-conn` asks the guest to connect to a TCP or UDP endpoint. miniccc
-writes `<host>:<port> | pass` or `| fail` to the stdout of the command. A UDP
-test needs a base64-encoded probe packet that provokes a reply, or it fails.
+writes `<host>:<port> | pass` or `| fail` to the stdout of the command. A TCP
+test tries again until it connects or the wait time ends. A UDP test makes one
+attempt and waits 500 ms for a reply. It needs a base64-encoded probe packet
+that provokes a reply, or it fails.
 
 ```minimega
 cc test-conn tcp 10.0.0.68 443 wait 10s
@@ -348,8 +350,8 @@ clear cc responses
 ### Sending files
 
 Files that you send with `cc send` must be under the `-filepath` directory of
-minimega, `/tmp/minimega/files` by default. You can use globs. Put a script
-`setup.bash` there:
+minimega, `/tmp/minimega/files` by default. You can use globs, but directories
+are not sent. Put a script `setup.bash` there:
 
 ```bash
 #!/bin/bash
@@ -378,8 +380,9 @@ transfers:
 ### Receiving files
 
 `cc recv` copies a path or a glob from the guest into the response directory of
-the command, under the full guest path. This script, `collect.bash`, writes a
-file that we then fetch:
+the command, under the full guest path. The path must be absolute, and a
+directory is not received. This script, `collect.bash`, writes a file that we
+then fetch:
 
 ```bash
 #!/bin/bash
@@ -420,6 +423,7 @@ an id with `cc responses` and `cc delete`.
 
 `cc filter` sets `key=value` pairs that a client must match for the commands
 that you issue afterwards. Commands that are already queued keep their filter.
+A new `cc filter` command replaces the previous filter.
 
 ```minimega title="filter.mm"
 --8<-- "articles/cc/filter.mm"
