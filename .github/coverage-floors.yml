@@ -38,7 +38,7 @@ override:
   - path: ^internal/miniplumber$
     threshold: 95
   - path: ^internal/minitunnel$
-    threshold: 91
+    threshold: 94
   - path: ^internal/nbd$
     threshold: 97
   - path: ^internal/nscapture$
@@ -58,7 +58,7 @@ override:
   - path: ^internal/vlans$
     threshold: 98
   - path: ^internal/vmconfig$
-    threshold: 96
+    threshold: 98
   - path: ^internal/vnc$
     threshold: 95
   - path: ^pkg/minicli$
@@ -73,26 +73,26 @@ override:
     threshold: 96
   # Tier 3: tools (goal 60%)
   - path: ^cmd/apigen$
-    threshold: 14
+    threshold: 99
   - path: ^cmd/nfcat$
-    threshold: 46
+    threshold: 99
   - path: ^cmd/passwordify$
-    threshold: 45
+    threshold: 86
   - path: ^cmd/powerbot$
-    threshold: 8
+    threshold: 94
   - path: ^cmd/protonuke$
-    threshold: 16
+    threshold: 96
   - path: ^cmd/pyapigen$
-    threshold: 0
+    threshold: 90
   - path: ^cmd/rfbplay$
-    threshold: 51
-  - path: ^cmd/vmbetter$
-    threshold: 1
-  - path: ^cmd/vmconfiger$
-    threshold: 0
-  - path: ^internal/gonetflow$
-    threshold: 88
-  - path: ^internal/pcapfile$
     threshold: 95
+  - path: ^cmd/vmbetter$
+    threshold: 94
+  - path: ^cmd/vmconfiger$
+    threshold: 98
+  - path: ^internal/gonetflow$
+    threshold: 95
+  - path: ^internal/pcapfile$
+    threshold: 98
   - path: ^tests/live/harness$
-    threshold: 52
+    threshold: 85

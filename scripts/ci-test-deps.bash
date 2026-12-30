@@ -40,9 +40,10 @@ PACKAGES=(
 
 # The commands that the tests look up through the tool gate of internal/testenv.
 COMMANDS=(
-    bash bird bird6 blockdev cpio dhclient dnsmasq find gzip ip iptables lsmod
-    mkfs.ext4 modprobe mount nsenter ovs-vsctl python3 qemu-img qemu-nbd
-    qemu-system-x86_64 route sfdisk sleep ssh-keygen taskset tc unshare zcat
+    bash bird bird6 blockdev cp cpio dhclient dnsmasq find gzip ip iptables ls
+    lsmod mkfs.ext4 modprobe mount nsenter ovs-vsctl python3 qemu-img qemu-nbd
+    qemu-system-x86_64 route sfdisk sh sleep ssh-keygen taskset tc umount unshare
+    zcat
 )
 
 "${SUDO[@]}" apt-get update
