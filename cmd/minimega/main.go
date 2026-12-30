@@ -301,8 +301,10 @@ func main() {
 		log.Fatal("mkdir base path: %v", err)
 	}
 
-	pid := strconv.Itoa(os.Getpid())
-	mustWrite(filepath.Join(*f_base, "minimega.pid"), pid)
+	pidFile := filepath.Join(*f_base, "minimega.pid")
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0664); err != nil {
+		log.Fatal("write %v failed: %v", pidFile, err)
+	}
 
 	// fan out to the number of cpus on the system if GOMAXPROCS env variable
 	// is not set.

@@ -19,13 +19,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
 
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // quoteArg wrote escapes such as \u00a0, which minicli does not compile.
@@ -481,4 +484,113 @@ func TestWgetErrors(t *testing.T) {
 	if diff := cmp.Diff([]string{"file"}, cliTDir(t, dir)); diff != "" {
 		t.Errorf("files (-want +got):\n%s", diff)
 	}
+}
+
+func TestSaveFile(t *testing.T) {
+	dir := t.TempDir()
+	logs := nsTLog(t, log.WARN)
+
+	path := filepath.Join(dir, "state")
+	saveFile(path, "first")
+	// WriteFile gives the mode that the umask permits
+	ref := filepath.Join(t.TempDir(), "ref")
+	if err := os.WriteFile(ref, nil, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, mode := range []os.FileMode{want.Mode(), 0o600, 0o666} {
+		if i > 0 {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		text := strings.Repeat("x", 3-i)
+		saveFile(path, text)
+
+		if b, err := os.ReadFile(path); err != nil || string(b) != text {
+			t.Errorf("file = %q, %v; want %q", b, err, text)
+		}
+		if fi, err := os.Stat(path); err != nil || fi.Mode() != mode {
+			t.Errorf("file = %v, %v; want the mode %v", fi, err, mode)
+		}
+	}
+
+	// VMs and commands write the same file at the same time
+	nsTRace(func(int) { saveFile(path, "a") }, func(int) { saveFile(path, "b") })
+	if b, err := os.ReadFile(path); err != nil || string(b) != "a" && string(b) != "b" {
+		t.Errorf("file = %q, %v; want a or b", b, err)
+	}
+	if diff := cmp.Diff([]string{"state"}, cliTDir(t, dir)); diff != "" {
+		t.Errorf("files (-want +got):\n%s", diff)
+	}
+	if got := logs.String(); got != "" {
+		t.Errorf("log = %q, want nothing", got)
+	}
+}
+
+// Bug: a write that failed, such as on a full disk, ended minimega and left an
+// empty file.
+func TestSaveFileFails(t *testing.T) {
+	check := func(t *testing.T, path, data, cause string) {
+		t.Helper()
+
+		logs := nsTLog(t, log.ERROR)
+		saveFile(path, data)
+		if got := logs.String(); !strings.Contains(got, "write "+path+" failed: ") || !strings.Contains(got, cause) {
+			t.Errorf("log = %q, want an error for %v with %q", got, path, cause)
+		}
+	}
+
+	t.Run("no folder", func(t *testing.T) {
+		dir := t.TempDir()
+		check(t, filepath.Join(dir, "gone", "state"), "new", "no such file or directory")
+		if diff := cmp.Diff([]string(nil), cliTDir(t, dir)); diff != "" {
+			t.Errorf("files (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("folder", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "state")
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cliTWrite(t, path, "file", "old")
+
+		check(t, path, "new", "file exists")
+		if b, err := os.ReadFile(filepath.Join(path, "file")); err != nil || string(b) != "old" {
+			t.Errorf("file in the folder = %q, %v; want %q", b, err, "old")
+		}
+		if diff := cmp.Diff([]string{"state"}, cliTDir(t, dir)); diff != "" {
+			t.Errorf("files (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("full disk", func(t *testing.T) {
+		testenv.RequirePrivileged(t)
+
+		const size = 1 << 20
+		dir := t.TempDir()
+		if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, fmt.Sprintf("size=%d", size)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := syscall.Unmount(dir, 0); err != nil {
+				t.Error(err)
+			}
+		})
+		path := cliTWrite(t, dir, "state", "old")
+
+		check(t, path, strings.Repeat("x", 2*size), "no space left on device")
+		if b, err := os.ReadFile(path); err != nil || string(b) != "old" {
+			t.Errorf("file has %d bytes, error %v; want %q", len(b), err, "old")
+		}
+		if diff := cmp.Diff([]string{"state"}, cliTDir(t, dir)); diff != "" {
+			t.Errorf("files (-want +got):\n%s", diff)
+		}
+	})
 }
