@@ -408,13 +408,10 @@ mount point must already exist, and minimega must run as root.
 
 [Download this example](cc/mounts.mm){ download="mounts.mm" }
 
-Unmount before you kill or stop the VM. If an unmount fails, for example because
-the mount is in use, `clear cc mount` returns an error and keeps the mount in the
-list.
-
-A VM can have only one mount. A second `cc mount` of the VM returns an error,
-also while the first one still runs. To mount the VM again, run `clear cc mount`
-first.
+Unmount before you kill or stop the VM. `clear cc mount` fails on a mount that
+is in use and keeps it, but `clear namespace <name>` removes it anyway. A VM can
+have one mount at a time. `clear cc mount` also ends a `cc mount` that hangs,
+for example because the guest does not answer.
 
 ## Prefixes
 

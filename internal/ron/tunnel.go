@@ -19,6 +19,10 @@ import (
 // filter.
 var ErrNoClients = errors.New("no clients")
 
+// ErrNoTunnel is the error that ListForwards wraps for a client that has not
+// opened its tunnel, such as one that is too old or has only just connected.
+var ErrNoTunnel = errors.New("tunnel has not been initialized")
+
 // errReversePending is the error for a client whose previous reverse request
 // has not finished.
 var errReversePending = errors.New("a reverse request is already pending")
@@ -55,7 +59,7 @@ func (s *Server) ListForwards(uuid string) (map[int]string, error) {
 	}
 
 	if c.tunnel == nil {
-		return nil, fmt.Errorf("tunnel has not been initialized for %v", uuid)
+		return nil, fmt.Errorf("%w for %v", ErrNoTunnel, uuid)
 	}
 
 	return c.tunnel.ListForwards(), nil
@@ -114,7 +118,7 @@ func (s *Server) Reverse(filter *Filter, source int, host string, dest int) erro
 
 	s.clientLock.Lock()
 	for uuid, c := range s.clients {
-		if s.UseVMs && !s.loadVMTags(uuid, c, []*Filter{filter}) {
+		if s.UseVMs && !s.loadVMTags(uuid, c, filter) {
 			continue
 		}
 

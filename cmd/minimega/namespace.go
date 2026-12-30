@@ -126,8 +126,9 @@ type Namespace struct {
 	ccAutoUpdate atomic.Int32
 
 	ccMounts map[string]ccMount
-	ccBusy   map[string]int // commands that mount or unmount the VM with the UUID now
-	ccMu     sync.Mutex     // protects ccFilter, ccPrefix, ccMounts, and ccBusy
+	ccStarts map[string]*ccStart // "cc mount" commands in progress, by UUID
+	ccBusy   map[string]int      // commands mounting or unmounting the VM, by UUID
+	ccMu     sync.Mutex          // protects ccFilter, ccPrefix, ccMounts, ccStarts, and ccBusy
 
 	// optimizations
 	hugepagesMountPath string
@@ -180,6 +181,7 @@ func NewNamespace(name string) *Namespace {
 		vmConfig:      NewVMConfig(),
 		savedVMConfig: make(map[string]VMConfig),
 		ccMounts:      make(map[string]ccMount),
+		ccStarts:      make(map[string]*ccStart),
 		ccBusy:        make(map[string]int),
 	}
 	ns.VMs.stopVNC = ns.stopVMRecordings
@@ -242,17 +244,16 @@ func (n *Namespace) String() string {
 func (n *Namespace) Destroy() error {
 	log.Info("destroying namespace: %v", n.Name)
 
-	for _, stats := range n.scheduleStatus() {
-		// TODO: We could kill the scheduler -- that wouldn't be too hard to do
-		// (add a kill channel and close it here). Easier to make the user
-		// wait, for now.
-		if stats.state != SchedulerCompleted {
-			return errors.New("scheduler still running for namespace")
-		}
+	// TODO: We could kill the scheduler -- that wouldn't be too hard to do
+	// (add a kill channel and close it here). Easier to make the user
+	// wait, for now.
+	if n.schedulerRuns() {
+		return errors.New("scheduler still running for namespace")
 	}
 
 	// unmount
-	n.clearCCMount("")
+	n.stopCCStarts("")
+	n.detachCCMounts()
 
 	// Stop all captures: namespace captures first, with OpStop only
 	nsCaptureDestroy(n.Name)
@@ -784,6 +785,10 @@ func (n *Namespace) scheduleStatus() []scheduleStat {
 	}
 
 	return res
+}
+
+func (n *Namespace) schedulerRuns() bool {
+	return slices.ContainsFunc(n.scheduleStatus(), func(s scheduleStat) bool { return s.state != SchedulerCompleted })
 }
 
 // Reschedule
@@ -1419,7 +1424,10 @@ func (ns *Namespace) Start(target string) error {
 	})
 }
 
+// clearCCMount ends each mount that s selects, even one that is still starting.
 func (ns *Namespace) clearCCMount(s string) error {
+	ns.stopCCStarts(s)
+
 	var errs []error
 
 	for uuid, mnt := range ns.listCCMounts() {
@@ -1436,8 +1444,18 @@ func (ns *Namespace) clearCCMount(s string) error {
 	return errors.Join(errs...)
 }
 
-// unmountCC ends mnt, the mount of the VM with the UUID, and removes its record.
-// The record stays when the unmount fails.
+// stopCCStarts ends each "cc mount" in progress that s selects. The guest of
+// such a mount may never answer.
+func (ns *Namespace) stopCCStarts(s string) {
+	for uuid, start := range ns.markCCStarts(s) {
+		ns.endUFS(uuid)
+		<-start.done // short, because the mount has no server now
+		ns.endCCMount(uuid)
+	}
+}
+
+// unmountCC ends mnt, the mount of the VM with the UUID, and removes its record
+// unless the unmount fails.
 func (ns *Namespace) unmountCC(uuid string, mnt ccMount) error {
 	if mnt.Path != "" {
 		err := unmount(mnt.Path, 0)
@@ -1450,15 +1468,81 @@ func (ns *Namespace) unmountCC(uuid string, mnt ccMount) error {
 		}
 	}
 
-	// a VM that is not here was mounted from a remote host
-	if ns.VMs.FindVM(uuid) != nil {
-		if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
-			log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
-		}
-	}
-
+	ns.disconnectCC(uuid, mnt)
 	ns.delCCMount(uuid)
 	return nil
+}
+
+// disconnectCC ends the UFS session of mnt, the mount of the VM with the UUID.
+func (ns *Namespace) disconnectCC(uuid string, mnt ccMount) {
+	// a VM that is not here was mounted from a remote host
+	if ns.VMs.FindVM(uuid) == nil {
+		return
+	}
+
+	if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
+		log.Error("unable to disconnect UFS for %s mount: %v", mnt.Name, err)
+	}
+}
+
+// detachCCMounts ends all mounts when the namespace goes away, even a mount in
+// use: nothing serves its files after that.
+func (ns *Namespace) detachCCMounts() {
+	for uuid, mnt := range ns.listCCMounts() {
+		if !ns.startCCUnmount(uuid, mnt) {
+			continue
+		}
+
+		// First, so that the unmount cannot wait for the guest. For a VM on another
+		// host, only cliClearNamespace does this, with endRemoteCCMounts.
+		ns.disconnectCC(uuid, mnt)
+		if mnt.Path != "" {
+			detachCCMount(mnt.Path)
+		}
+
+		ns.delCCMount(uuid)
+		ns.endCCMount(uuid)
+	}
+}
+
+// detachCCMount removes the mount at path, even if it is in use.
+func detachCCMount(path string) {
+	flags := syscall.MNT_DETACH
+	if !ccMounted(path) {
+		// the path may be a different mount now: do not detach it while in use
+		flags = 0
+	}
+	if err := unmount(path, flags); err != nil {
+		log.Error("unable to unmount %s: %v", path, err)
+	}
+}
+
+// ccMountEscape escapes a path as the kernel does in its list of mounts.
+var ccMountEscape = strings.NewReplacer(" ", `\040`, "\t", `\011`, "\n", `\012`, `\`, `\134`)
+
+// ccMounted reports if the kernel has a 9p mount at path.
+func ccMounted(path string) bool {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	// resolve only the parent: a lookup of the mount can wait for the guest
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	path = ccMountEscape.Replace(filepath.Join(dir, filepath.Base(path)))
+
+	mounts, err := os.ReadFile(containerMounts)
+	if err != nil {
+		log.Errorln(err)
+		return false
+	}
+
+	return slices.ContainsFunc(strings.Split(string(mounts), "\n"), func(l string) bool {
+		f := strings.Fields(l)
+		return len(f) > 2 && f[1] == path && f[2] == "9p"
+	})
 }
 
 // GetNamespace returns the active namespace.

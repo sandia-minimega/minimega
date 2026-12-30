@@ -212,6 +212,16 @@ func meshageSnooper(m *meshage.Message) {
 // responses will be sent to. This is non-blocking -- the channel is created
 // and then returned after a couple of sanity checks.
 func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, error) {
+	return meshageSendWithin(c, hosts, 0)
+}
+
+// errMeshageBusy is the error of meshageSendWithin when another command waits for
+// its responses for longer than the limit.
+var errMeshageBusy = errors.New("mesh is busy with another command")
+
+// meshageSendWithin is meshageSend with a limit on the wait for other commands
+// and for each response, even with no mesh timeout. 0 is no limit.
+func meshageSendWithin(c *minicli.Command, hosts string, limit time.Duration) (<-chan minicli.Responses, error) {
 	recipients, err := ranges.SplitList(hosts)
 	if err != nil {
 		return nil, err
@@ -236,7 +246,15 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 		return twice
 	})
 
-	meshageCommandLock.Lock()
+	if limit == 0 {
+		meshageCommandLock.Lock()
+	} else {
+		for end := time.Now().Add(limit); !meshageCommandLock.TryLock(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				return nil, errMeshageBusy
+			}
+		}
+	}
 	out := make(chan minicli.Responses)
 
 	// Build a mesh command from the command, assigning a random ID
@@ -262,15 +280,15 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 		poll := time.NewTicker(meshageAwayPoll)
 		defer poll.Stop()
 
-		// only a response starts the timeout again, not a look at the mesh
-		expired := meshageExpired()
+		// only a response restarts the timeout, not a poll of the mesh
+		expired := meshageExpiredWithin(limit)
 
 		// wait on a response from each recipient
 	recvLoop:
 		for len(resps) < len(recipients) {
 			select {
 			case resp := <-meshageResponseChan:
-				expired = meshageExpired()
+				expired = meshageExpiredWithin(limit)
 
 				body := resp.Body.(meshageResponse)
 				if body.TID != meshageID {
@@ -284,7 +302,7 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 					if resps[host] == nil && away.left(host, mesh) {
 						resps[host] = &minicli.Response{
 							Host:  host,
-							Error: "left the mesh before it answered",
+							Error: meshageLeft,
 						}
 					}
 				}
@@ -302,7 +320,7 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 			} else if host != hostname {
 				resp = append(resp, &minicli.Response{
 					Host:  host,
-					Error: "timed out",
+					Error: meshageTimedOut,
 				})
 			}
 		}
@@ -313,8 +331,20 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 	return out, nil
 }
 
-// A command looks at the mesh every meshageAwayPoll. It waits for a host that is
-// away for meshageAwayMin or longer. Tests make them shorter.
+// The errors of meshageSend for a host that did not answer. The host may still
+// run the command.
+const (
+	meshageTimedOut = "timed out"
+	meshageLeft     = "left the mesh before it answered"
+)
+
+// meshageNoAnswer returns true for the errors above.
+func meshageNoAnswer(err string) bool {
+	return err == meshageTimedOut || err == meshageLeft
+}
+
+// A command polls the mesh every meshageAwayPoll, and waits at least
+// meshageAwayMin for a host that is away. Tests make them shorter.
 var (
 	meshageAwayPoll = 10 * time.Second
 	meshageAwayMin  = time.Minute
@@ -406,7 +436,7 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 				return
 			case <-poll.C:
 				if away.left(host, meshageNode.Mesh()) {
-					out <- errResp(fmt.Errorf("%v left the mesh before it answered", host))
+					out <- errResp(fmt.Errorf("%v %v", host, meshageLeft))
 					return
 				}
 			case <-expired:
@@ -468,4 +498,14 @@ func meshageExpired() <-chan time.Time {
 	}
 
 	return nil
+}
+
+// meshageExpiredWithin is meshageExpired, capped at limit. A limit of 0 is no
+// limit.
+func meshageExpiredWithin(limit time.Duration) <-chan time.Time {
+	if d := time.Duration(meshageTimeout.Load()); limit != 0 && (d == 0 || limit < d) {
+		return time.After(limit)
+	}
+
+	return meshageExpired()
 }

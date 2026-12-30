@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -336,6 +337,55 @@ func TestCCPostCommands(t *testing.T) {
 	}
 }
 
+// Bug: "cc test-conn" of an IPv6 address had an endpoint that the client cannot
+// use.
+func TestCCTestConnIPv6(t *testing.T) {
+	ns := nsTNew(t, "ccconn6")
+	for i, tc := range []struct{ host, want string }{
+		{"::1", "tcp://[::1]:80"},
+		{"[::1]", "tcp://[::1]:80"},
+		{"10.0.0.1", "tcp://10.0.0.1:80"},
+	} {
+		runCmdOK(t, ns, "cc test-conn tcp "+tc.host+" 80 wait 1s")
+		got := ns.ccServer.GetCommand(i + 1).ConnTest.Endpoint
+		if got != tc.want {
+			t.Errorf("endpoint of %v = %q, want %q", tc.host, got, tc.want)
+		}
+		if u, err := url.Parse(got); err != nil || u.Host != strings.TrimPrefix(tc.want, "tcp://") {
+			t.Errorf("host of %v = %v, %v", got, u, err)
+		}
+	}
+}
+
+// Bug: in a namespace with no hosts, a cc command that posts a command, and "cc
+// rtunnel", succeeded and did nothing.
+func TestCCPostNoHosts(t *testing.T) {
+	ns := nsTNew(t, "ccnohosts")
+	ns.setHosts(map[string]bool{})
+
+	for _, cmd := range []string{
+		"cc send f", "cc recv f", "cc exec a", "cc exec-once a", "cc background a", "cc background-once a", "cc process kill 1",
+		"cc process killall a", "cc log level info", "cc test-conn tcp h 1 wait 1s", "cc rtunnel 1 h 2",
+	} {
+		if diff := cmp.Diff([]string{"|namespace has no hosts"}, cliTFlat(runCmd(t, ns, cmd))); diff != "" {
+			t.Errorf("%v (-want +got):\n%s", cmd, diff)
+		}
+	}
+	for _, cmd := range []string{"cc", "cc commands", "cc clients", "cc process list all", "cc filter a=b", "cc responses all"} {
+		if got := cliTFlat(runCmd(t, ns, cmd)); got != nil {
+			t.Errorf("%v = %q, want no responses", cmd, got)
+		}
+	}
+
+	// a host that gets the command from another host posts it
+	c := minicli.MustCompile("cc exec a")
+	c.SetNamespace(ns.Name)
+	c.SetSource(ns.Name)
+	if err := consume(runCommands(c)); err != nil || len(ns.ccServer.GetCommands()) != 1 {
+		t.Errorf("cc exec from another host: %v, commands %v", err, ns.ccServer.GetCommands())
+	}
+}
+
 func TestCCCommandErrors(t *testing.T) {
 	ns := nsTNew(t, "ccerr")
 	vm := ccTVM(t, ns, 1, "vm", nil)
@@ -355,11 +405,13 @@ func TestCCCommandErrors(t *testing.T) {
 		"cc responses 9":                  "no responses for 9",
 		"cc exitcode x vm":                "invalid command ID provided",
 		"cc exitcode 1 vm":                "unable to get exit code: no client " + vm.UUID,
-		"cc exitcode 1 nosuch":            "unable to get exit code: no client nosuch",
+		"cc exitcode 1 nosuch":            "vm not found: nosuch",
 		"cc delete command 9":             "command 9 not found",
 		"cc delete command nosuch":        "no such prefix: `nosuch`",
 		"cc delete response nosuch":       "no such prefix: `nosuch`",
 		"cc filter name":                  "malformed id=value pair: name",
+		"cc filter vlan=DMZ tag=vlan":     "filter has tag=vlan and also a value for vlan",
+		"cc filter tag=vlan vlan=DMZ":     "filter has tag=vlan and also a value for vlan",
 		"cc listen x":                     `strconv.Atoi: parsing "x": invalid syntax`,
 		"cc tunnel nosuch 1 h 2":          "vm not found: nosuch",
 		"cc tunnel vm x h 2":              `non-integer src: x : strconv.Atoi: parsing "x": invalid syntax`,
@@ -373,6 +425,10 @@ func TestCCCommandErrors(t *testing.T) {
 		"cc rtunnel x h 2":                `non-integer src: x : strconv.Atoi: parsing "x": invalid syntax`,
 		"cc rtunnel 1 h x":                `non-integer dst: x : strconv.Atoi: parsing "x": invalid syntax`,
 		"cc rtunnel 1 h 2":                "no clients connected",
+
+		// Bug: these were posted, and the result was always fail
+		"cc test-conn udp h 80 wait 5s":    "a udp test needs a base64 udp packet",
+		`cc test-conn udp h 80 wait 5s ""`: "a udp test needs a base64 udp packet",
 	} {
 		if got := runCmdErr(t, ns, cmd); got != want {
 			t.Errorf("%v: error = %q, want %q", cmd, got, want)
@@ -444,6 +500,7 @@ func TestCCResponseFlow(t *testing.T) {
 	}{
 		{"cc responses 1", text(1, "a"), data(1, "a")},
 		{"cc responses 1 raw", "err\nout a\n", data(1, "a")},
+		{"cc responses a", text(1, "a") + "\n" + text(2, "a") + "\n", slices.Concat(data(1, "a"), data(2, "a"))},
 		{"cc responses b", text(3, "b") + "\n", data(3, "b")},
 		{"cc responses all", text(1, "a") + text(2, "a") + text(3, "b"), slices.Concat(data(1, "a"), data(2, "a"), data(3, "b"))},
 	} {
@@ -454,10 +511,6 @@ func TestCCResponseFlow(t *testing.T) {
 		if diff := cmp.Diff(tc.data, r.Data); diff != "" {
 			t.Errorf("Data of %v (-want +got):\n%s", tc.cmd, diff)
 		}
-	}
-	// the text of a prefix with two commands has no fixed order
-	if diff := cmp.Diff(slices.Concat(data(1, "a"), data(2, "a")), runCmdOK(t, ns, "cc responses a")[0].Data); diff != "" {
-		t.Errorf("Data of cc responses a (-want +got):\n%s", diff)
 	}
 
 	for _, vm := range []string{"vm1", vm1.UUID} {
@@ -494,6 +547,43 @@ func TestCCResponseFlow(t *testing.T) {
 		if got := folders(); !slices.Equal(got, tc.folders) {
 			t.Errorf("responses after %v = %v, want %v", tc.cmd, got, tc.folders)
 		}
+	}
+}
+
+// Bug: "cc responses <prefix>" failed when one command had no response yet, and
+// the responses had no fixed order.
+func TestCCResponsesPrefix(t *testing.T) {
+	ns := nsTNew(t, "ccprefix")
+	runCmdOK(t, ns, "cc prefix none")
+	runCmdOK(t, ns, "cc exec true")
+	runCmdOK(t, ns, "cc exec true")
+	runCmdOK(t, ns, "cc prefix p")
+	for range 10 {
+		runCmdOK(t, ns, "cc exec true")
+	}
+
+	var text string
+	var data []ron.ClientResponse
+	for _, id := range []int{3, 5, 10, 11} {
+		dir := filepath.Join(*f_iomBase, ns.Name, ron.RESPONSE_PATH, strconv.Itoa(id), "u")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cliTWrite(t, dir, "stdout", "x")
+		text += fmt.Sprintf("%d/u/stdout:\nx\n\n", id)
+		data = append(data, ron.ClientResponse{ID: id, UUID: "u", Stdout: "x"})
+	}
+
+	r := runCmdOK(t, ns, "cc responses p")[0]
+	if diff := cmp.Diff(text, r.Response); diff != "" {
+		t.Errorf("cc responses p (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(data, r.Data); diff != "" {
+		t.Errorf("Data of cc responses p (-want +got):\n%s", diff)
+	}
+
+	if got, want := runCmdErr(t, ns, "cc responses none"), "no responses for 1"; got != want {
+		t.Errorf("prefix with no response: error = %q, want %q", got, want)
 	}
 }
 
@@ -542,6 +632,9 @@ func TestCCFilterCommand(t *testing.T) {
 		{"UUID=x OS=y", []string{"x", "", "", "y", "", "", "{}"}},
 		{"tag=k:v name=vm a=b=c", []string{"", "", "", "", "", "", `{"a":"b=c","k":"v","name":"vm"}`}},
 		{"tag=k=v:w", []string{"", "", "", "", "", "", `{"k":"v:w"}`}},
+		// Bug: the key a:b became a, with the value b
+		{"a:b=c tag=d:e=f", []string{"", "", "", "", "", "", `{"a:b":"c","d:e":"f"}`}},
+		{"tag=k tag=l= tag=m: n=", []string{"", "", "", "", "", "", `{"k":"","l":"","m":"","n":""}`}},
 	} {
 		runCmdOK(t, ns, "cc filter "+tc.args)
 		if diff := cmp.Diff([][]string{tc.want}, ccTTable(t, ns, "cc filter")); diff != "" {
@@ -553,6 +646,87 @@ func TestCCFilterCommand(t *testing.T) {
 	runCmdErr(t, ns, "cc filter os=x bad")
 	if got := ccTTable(t, ns, "cc filter"); got == nil || got[0][3] != "" {
 		t.Errorf("filter after a bad pair = %v, want the old one", got)
+	}
+}
+
+// Bug: "cc filter tag=<key>" matched the clients that do not have the tag.
+func TestCCFilterTagKey(t *testing.T) {
+	ns := nsTNew(t, "ccfiltertag")
+	guests := map[string]*ccTGuest{"a": {}, "b": {}, "none": {}}
+	for i, name := range slices.Sorted(maps.Keys(guests)) {
+		ccTVM(t, ns, i+1, name, guests[name])
+	}
+	runCmdOK(t, ns, "vm tag a k v")
+	runCmdOK(t, ns, "vm tag b k w")
+	runCmdOK(t, ns, "vm tag b state x")
+
+	reached := func(id int) (got []string) {
+		for _, name := range slices.Sorted(maps.Keys(guests)) {
+			if slices.ContainsFunc(guests[name].got(), func(c *ron.Command) bool { return c.ID == id }) {
+				got = append(got, name)
+			}
+		}
+		return got
+	}
+	tests := []struct {
+		args, filter string // filter is the column of cc commands
+		want         []string
+	}{
+		{"tag=k", "tag=k", []string{"a", "b"}},
+		{"tag=k name=b", "", []string{"b"}},
+		// a field of vm info is not a tag
+		{"tag=name", "tag=name", nil},
+		{"tag=state", "tag=state", []string{"b"}},
+		{"state=PAUSED", "state=PAUSED", []string{"a", "b", "none"}},
+		{"tag=k=v", "k=v", []string{"a"}},
+		{"tag=k=v tag=k:w", "k=w", []string{"b"}},
+		{"tag=k tag=k", "tag=k", []string{"a", "b"}},
+		// an empty value is not a key with no value
+		{"tag=k=", "k=", []string{"none"}},
+		{"k=", "k=", []string{"none"}},
+	}
+	for i, tc := range tests {
+		runCmdOK(t, ns, "cc filter "+tc.args)
+		runCmdOK(t, ns, "cc exec true")
+		row := ccTTable(t, ns, "cc commands")[i]
+		if got := row[len(row)-1]; tc.filter != "" && got != tc.filter {
+			t.Errorf("cc filter %v: filter of the command = %q, want %q", tc.args, got, tc.filter)
+		}
+		polltest.Until(t, fmt.Sprintf("cc filter %v reaches only %v", tc.args, tc.want), func() bool {
+			issued := ccTTable(t, ns, "cc commands")[i][4]
+			return slices.Equal(reached(i+1), tc.want) && issued == strconv.Itoa(len(tc.want))
+		})
+	}
+
+	// each guest has a later command now, so no command can come late
+	runCmdOK(t, ns, "clear cc filter")
+	runCmdOK(t, ns, "cc exec true")
+	polltest.Until(t, "each guest has the last command", func() bool { return len(reached(len(tests)+1)) == len(guests) })
+	for i, tc := range tests {
+		if got := reached(i + 1); !slices.Equal(got, tc.want) {
+			t.Errorf("cc filter %v reached %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+// Bug: a filter with an IP that is not valid was accepted, and matched no client.
+func TestCCFilterInvalidIP(t *testing.T) {
+	ns := nsTNew(t, "ccfilterip")
+	for _, ip := range []string{"10.0.0.1", "10.0.0.0/8", "fd00::1", "fd00::/8", ""} {
+		runCmdOK(t, ns, "cc filter ip="+ip)
+		if got := ccTTable(t, ns, "cc filter")[0][4]; got != ip {
+			t.Errorf("IP of the filter = %q, want %q", got, ip)
+		}
+	}
+
+	runCmdOK(t, ns, "cc filter os=x")
+	for _, ip := range []string{"nonsense", "10.0.0", "10.0.0.0/33", "10.0.0.1/", "fe80::1%eth0", "[fd00::1]"} {
+		if got, want := runCmdErr(t, ns, "cc filter ip="+ip), "invalid IP or CIDR: `"+ip+"`"; got != want {
+			t.Errorf("cc filter ip=%v: error = %q, want %q", ip, got, want)
+		}
+		if got := ccTTable(t, ns, "cc filter")[0]; got[3] != "x" || got[4] != "" {
+			t.Errorf("filter after the error = %v, want the old one", got)
+		}
 	}
 }
 
@@ -584,7 +758,7 @@ func TestCCProcessList(t *testing.T) {
 
 func TestCCTunnelCommands(t *testing.T) {
 	ns := nsTNew(t, "cctunnel")
-	ccTVM(t, ns, 1, "vm", &ccTGuest{tunnel: true})
+	vm := ccTVM(t, ns, 1, "vm", &ccTGuest{tunnel: true})
 
 	dest, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -606,7 +780,8 @@ func TestCCTunnelCommands(t *testing.T) {
 	runCmdOK(t, ns, "cc tunnel vm "+first+" 127.0.0.1 "+port)
 	runCmdOK(t, ns, "cc tunnel vm "+second+" localhost 81")
 	want := [][]string{{"vm", "1", first, "127.0.0.1", port}, {"vm", "2", second, "localhost", "81"}}
-	for _, cmd := range []string{"cc tunnel list vm", "cc tunnel list all"} {
+	// Bug: with a UUID, the column vm had the UUID and not the name
+	for _, cmd := range []string{"cc tunnel list vm", "cc tunnel list " + vm.UUID, "cc tunnel list all"} {
 		polltest.Until(t, cmd+" shows the tunnels", func() bool { return cmp.Equal(want, ccTTable(t, ns, cmd)) })
 	}
 
@@ -632,6 +807,101 @@ func TestCCTunnelCommands(t *testing.T) {
 		t.Errorf("close of an unknown tunnel: error = %q, want %q", got, want)
 	}
 	runCmdOK(t, ns, "cc tunnel close vm 2")
+}
+
+// Bug: "cc tunnel list all" failed when one client had not opened its tunnel.
+func TestCCTunnelListClientWithoutTunnel(t *testing.T) {
+	ns := nsTNew(t, "cctunnelold")
+	ccTVM(t, ns, 1, "new", &ccTGuest{tunnel: true})
+	old := ccTVM(t, ns, 2, "old", &ccTGuest{})
+	port := strconv.Itoa(freeTCPPort(t))
+	runCmdOK(t, ns, "cc tunnel new "+port+" h 80")
+
+	want := [][]string{{"new", "1", port, "h", "80"}}
+	polltest.Until(t, "cc tunnel list all shows the tunnel", func() bool { return cmp.Equal(want, ccTTable(t, ns, "cc tunnel list all")) })
+	if got, want := runCmdErr(t, ns, "cc tunnel list old"), "tunnel has not been initialized for "+old.UUID; got != want {
+		t.Errorf("cc tunnel list old: error = %q, want %q", got, want)
+	}
+}
+
+// Bug: "cc tunnel list" split an IPv6 destination at its first colon.
+func TestCCTunnelListIPv6(t *testing.T) {
+	ns := nsTNew(t, "cctunnel6")
+	ccTVM(t, ns, 1, "vm", &ccTGuest{tunnel: true})
+	port := strconv.Itoa(freeTCPPort(t))
+	runCmdOK(t, ns, "cc tunnel vm "+port+" [fd00::1] 80")
+
+	want := [][]string{{"vm", "1", port, "[fd00::1]", "80"}}
+	polltest.Until(t, "the tunnel is there", func() bool { return len(ccTTable(t, ns, "cc tunnel list vm")) == 1 })
+	if diff := cmp.Diff(want, ccTTable(t, ns, "cc tunnel list vm")); diff != "" {
+		t.Errorf("cc tunnel list (-want +got):\n%s", diff)
+	}
+}
+
+// Bug: a cc command for one VM also had an error from each other host.
+func TestCCVMCommandsOnTwoHosts(t *testing.T) {
+	ns := nsTNew(t, "cctwohosts")
+	responses := filepath.Join(*f_iomBase, ns.Name, ron.RESPONSE_PATH)
+	net := meshTStart(t)
+	ns.setHosts(map[string]bool{hostname: true, "b": true})
+	// b runs the commands in a namespace that does not have the VM
+	remote := meshTRemote("b")
+	meshTPeer(t, net, "b", func(m *meshage.Message) interface{} {
+		c := m.Body.(meshageCommand)
+		c.Original = strings.Replace(c.Original, ns.Name, "onb", 1)
+		m.Body = c
+		return remote(m)
+	})
+
+	g := &ccTGuest{tunnel: true, answer: func(*ron.Command) *ron.Response { return &ron.Response{RecordExitCode: true, ExitCode: 7} }}
+	g.client.Hostname = "guest"
+	vm := ccTVM(t, ns, 1, "vm", g)
+	ns.ccServer.NewCommand(&ron.Command{Command: []string{"true"}})
+	polltest.Until(t, "the response is there", func() bool { return len(ns.ccServer.GetCommand(1).CheckedIn) == 1 })
+
+	port := strconv.Itoa(freeTCPPort(t))
+	ok := []string{hostname + "||"}
+	exit := []string{hostname + "|7|"}
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"cc tunnel vm " + port + " h 80", ok},
+		{"cc tunnel list vm", ok},
+		{"cc rtunnel list vm", ok},
+		{"cc process list vm", ok},
+		{"cc exitcode 1 vm", exit},
+		{"cc exitcode 1 " + vm.UUID, exit},
+		{"cc exitcode 1 guest", exit},
+		{"cc tunnel list all", []string{"b||", hostname + "||"}},
+
+		// an error of the host of the VM, and a VM that no host has
+		{"cc exitcode 2 vm", []string{hostname + "||unable to get exit code: stat " + filepath.Join(responses, "2", vm.UUID, "exitcode") + ": no such file or directory"}},
+		{"cc tunnel close vm 9", []string{hostname + "||forwarder with ID 9 not found"}},
+		{"cc exitcode 1 nosuch", []string{hostname + "||vm not found: nosuch"}},
+		{"cc process list nosuch", []string{hostname + "||vm not found: nosuch"}},
+	} {
+		if diff := cmp.Diff(tc.want, meshTRows(runCmd(t, ns, tc.cmd))); diff != "" {
+			t.Errorf("%v (-want +got):\n%s", tc.cmd, diff)
+		}
+	}
+	polltest.Until(t, "the tunnel is there", func() bool { return len(ccTTable(t, ns, "cc tunnel list vm")) == 1 })
+	if diff := cmp.Diff(ok, meshTRows(runCmd(t, ns, "cc tunnel close vm 1"))); diff != "" {
+		t.Errorf("cc tunnel close (-want +got):\n%s", diff)
+	}
+
+	// a host that does not answer can have the VM, so its error stays
+	net.Join("silent", nil)
+	ns.setHosts(map[string]bool{hostname: true, "b": true, "silent": true})
+	meshTTimeout(t, 500*time.Millisecond)
+	for cmd, want := range map[string][]string{
+		"cc exitcode 1 vm":     {"silent||timed out", hostname + "|7|"},
+		"cc exitcode 1 nosuch": {"silent||timed out"},
+	} {
+		if diff := cmp.Diff(want, meshTRows(runCmd(t, ns, cmd))); diff != "" {
+			t.Errorf("%v with a silent host (-want +got):\n%s", cmd, diff)
+		}
+	}
 }
 
 func TestCCListenCommand(t *testing.T) {

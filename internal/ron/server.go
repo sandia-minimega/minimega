@@ -34,6 +34,14 @@ var errClientTooOld = fmt.Errorf("miniccc client too old -- please update")
 
 var errSerialReplaced = errors.New("replaced by a newer serial connection")
 
+// ErrNoResponses is the error that GetResponse and GetClientResponses wrap for
+// a command that no client responded to.
+var ErrNoResponses = errors.New("no responses")
+
+// ErrUnknownClient is the error that GetExitCode wraps for a client that is not
+// connected.
+var ErrUnknownClient = errors.New("no client")
+
 type Server struct {
 	// UseVMs controls whether ron uses VM callbacks or not (see ron.VM)
 	UseVMs bool
@@ -64,6 +72,10 @@ type Server struct {
 	commandSerial uint64
 	// commandLock synchronizes access to commands and commandCounter
 	commandLock sync.Mutex
+
+	// newCommandLock serializes NewCommand. Lock order: newCommandLock before
+	// commandLock.
+	newCommandLock sync.Mutex
 	// routeLock keeps the command messages to one client in order, because
 	// sendCommands writes them after it releases commandLock. Lock order:
 	// routeLock before commandLock.
@@ -520,10 +532,23 @@ func (s *Server) CloseUnix(path string) error {
 	return nil
 }
 
+// removeAll is a variable so that tests can replace it.
+var removeAll = os.RemoveAll
+
 // NewCommand posts a new command to the active command list. The command ID is
-// returned.
+// returned. It deletes the responses to an older command with the same ID.
 func (s *Server) NewCommand(c *Command) int {
 	log.Debug("NewCommand: %v", c)
+
+	s.newCommandLock.Lock()
+	defer s.newCommandLock.Unlock()
+
+	// A guest can leave many files for the next ID. Delete them without the
+	// lock first, so that other commands and clients do not wait.
+	s.commandLock.Lock()
+	next := s.commandCounter + 1
+	s.commandLock.Unlock()
+	removeAll(s.responsePath(&next))
 
 	s.commandLock.Lock()
 	defer s.commandLock.Unlock()
@@ -532,6 +557,11 @@ func (s *Server) NewCommand(c *Command) int {
 	c.ID = s.commandCounter
 	s.commandSerial++
 	c.Serial = s.commandSerial
+
+	// before a client gets the command, so that no new response is deleted
+	if err := removeAll(s.responsePath(&c.ID)); err != nil {
+		log.Error("unable to delete the old responses to command %v: %v", c.ID, err)
+	}
 
 	s.commands[c.ID] = c
 
@@ -606,7 +636,7 @@ func (s *Server) GetExitCode(id int, client string) (int, error) {
 	s.clientLock.Unlock()
 
 	if cid == "" {
-		return 0, fmt.Errorf("no client %s", client)
+		return 0, fmt.Errorf("%w %s", ErrUnknownClient, client)
 	}
 
 	path := filepath.Join(s.responsePath(&id), cid, "exitcode")
@@ -633,7 +663,7 @@ func (s *Server) GetResponse(id int, raw bool) (string, error) {
 	res, err := s.getResponses(base, raw)
 
 	if os.IsNotExist(err) {
-		return res, fmt.Errorf("no responses for %v", id)
+		return res, fmt.Errorf("%w for %v", ErrNoResponses, id)
 	}
 
 	return res, err
@@ -680,7 +710,7 @@ func (s *Server) GetClientResponses(id *int) ([]ClientResponse, error) {
 
 		entries, err := os.ReadDir(base)
 		if os.IsNotExist(err) && id != nil {
-			return nil, fmt.Errorf("no responses for %v", v)
+			return nil, fmt.Errorf("%w for %v", ErrNoResponses, v)
 		} else if err != nil {
 			return nil, err
 		}
@@ -1602,17 +1632,10 @@ func (s *Server) route(m *Message) func() {
 		}
 
 		if m.Type == MESSAGE_COMMAND {
-			if s.UseVMs {
-				filters := make([]*Filter, 0, len(m.Commands))
-				for _, cmd := range m.Commands {
-					filters = append(filters, cmd.Filter)
-				}
-
-				if !s.loadVMTags(uuid, c, filters) {
-					// odd, someone must have unregistered the client...
-					log.Error("unregistered client %v", uuid)
-					return nil
-				}
+			if _, ok := s.vms[uuid]; s.UseVMs && !ok {
+				// odd, someone must have unregistered the client...
+				log.Error("unregistered client %v", uuid)
+				return nil
 			}
 
 			// create a copy of the Message
@@ -1621,7 +1644,13 @@ func (s *Server) route(m *Message) func() {
 
 			// filter the commands to relevant ones
 			for i, cmd := range m.Commands {
-				if c.Matches(cmd.Filter) && i > c.maxCommandID && !(cmd.Once && s.commands[i].sentTo[uuid]) {
+				if i <= c.maxCommandID {
+					continue
+				}
+				if s.UseVMs {
+					s.loadVMTags(uuid, c, cmd.Filter)
+				}
+				if c.Matches(cmd.Filter) && !(cmd.Once && s.commands[i].sentTo[uuid]) {
 					m2.Commands[i] = cmd
 				}
 			}
@@ -1706,10 +1735,10 @@ func (s *Server) route(m *Message) func() {
 }
 
 // loadVMTags sets c.Tags from the tags of the VM registered for uuid, then
-// overrides each key in the Tags of filters with the non-empty VM info field of
-// the same name, so that c.Matches can match on them. It returns false when no
-// VM is registered for uuid. The caller must hold clientLock.
-func (s *Server) loadVMTags(uuid string, c *client, filters []*Filter) bool {
+// overrides each key of f.Tags that is not in f.HasTags with the non-empty VM
+// info field of that name. c.Tags is then valid only for f. It returns false
+// when no VM is registered for uuid. The caller must hold clientLock.
+func (s *Server) loadVMTags(uuid string, c *client, f *Filter) bool {
 	vm, ok := s.vms[uuid]
 	if !ok {
 		return false
@@ -1717,15 +1746,17 @@ func (s *Server) loadVMTags(uuid string, c *client, filters []*Filter) bool {
 
 	c.Tags = vm.GetTags()
 
-	for _, f := range filters {
-		if f == nil || f.Tags == nil {
+	if f == nil {
+		return true
+	}
+
+	for k := range f.Tags {
+		if f.HasTags[k] {
 			continue
 		}
 
-		for k := range f.Tags {
-			if v, _ := vm.Info(k); v != "" {
-				c.Tags[k] = v
-			}
+		if v, _ := vm.Info(k); v != "" {
+			c.Tags[k] = v
 		}
 	}
 
@@ -1906,7 +1937,14 @@ func (s *Server) getResponses(base string, raw bool) (string, error) {
 		}
 
 		if !info.IsDir() {
-			if strings.HasSuffix(path, "exitcode") {
+			relPath, err := filepath.Rel(s.responsePath(nil), path)
+			if err != nil {
+				return err
+			}
+
+			// Hide <id>/<uuid>/exitcode, which writeResponse writes. A received
+			// /exitcode has the same path, so it is hidden too.
+			if ok, _ := filepath.Match("*/*/exitcode", relPath); ok {
 				return nil
 			}
 
@@ -1918,10 +1956,6 @@ func (s *Server) getResponses(base string, raw bool) (string, error) {
 			}
 
 			if !raw {
-				relPath, err := filepath.Rel(s.responsePath(nil), path)
-				if err != nil {
-					return err
-				}
 				res += fmt.Sprintf("%v:\n", relPath)
 			}
 

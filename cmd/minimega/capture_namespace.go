@@ -868,12 +868,8 @@ func (c *headCapture) rows() [][]string {
 	return res
 }
 
-// nsNoResponse has the errors of mesh send for a host that did not answer.
-var nsNoResponse = []string{"timed out", "left the mesh before it answered"}
-
-// nsCaptureAsk runs command(to), a mesh send to peers. to has all the peers, in the
-// form of mesh send. It returns the error of each peer that answered, which is empty
-// for a success. The log has the reason for each other peer that has a route.
+// nsCaptureAsk runs command(to), a mesh send to all peers, and returns the
+// error of each peer that answered, empty on success.
 func nsCaptureAsk(to string, peers []string, command func(to string) *minicli.Command) map[string]string {
 	answers := map[string]string{}
 
@@ -884,7 +880,7 @@ func nsCaptureAsk(to string, peers []string, command func(to string) *minicli.Co
 				if resp.Host == hostname {
 					log.Warn("namespace capture: mesh send to %v: %v", to, strings.TrimSpace(resp.Error))
 					ok = false
-				} else if slices.Contains(nsNoResponse, resp.Error) {
+				} else if meshageNoAnswer(resp.Error) {
 					log.Warn("namespace capture: no response from %v: %v", resp.Host, resp.Error)
 				} else {
 					answers[resp.Host] = resp.Error

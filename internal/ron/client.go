@@ -166,7 +166,8 @@ func (c *Client) Matches(f *Filter) bool {
 		return true
 	}
 
-	if f.UUID != "" && f.UUID != c.UUID {
+	// "cc filter" lowercases the UUID, and a VM can have upper case
+	if f.UUID != "" && !strings.EqualFold(f.UUID, c.UUID) {
 		log.Debug("failed match on UUID: %v != %v", f.UUID, c.UUID)
 		return false
 	}
@@ -184,8 +185,9 @@ func (c *Client) Matches(f *Filter) bool {
 	}
 
 	for k, v := range f.Tags {
-		if c.Tags[k] != v {
-			log.Debug("failed match on tag %v, %v != %v", k, v, c.Tags[k])
+		got, ok := c.Tags[k]
+		if f.HasTags[k] && !ok || !f.HasTags[k] && got != v {
+			log.Debug("failed match on tag %v, %v != %v", k, v, got)
 			return false
 		}
 	}

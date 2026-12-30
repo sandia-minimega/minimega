@@ -108,8 +108,8 @@ func TestGetClientResponsesMissing(t *testing.T) {
 	}
 
 	id := 5
-	if _, err := s.GetClientResponses(&id); err == nil {
-		t.Fatal("expected error for missing id")
+	if _, err := s.GetClientResponses(&id); !errors.Is(err, ErrNoResponses) {
+		t.Fatalf("missing id: error = %v, want %v", err, ErrNoResponses)
 	}
 
 	t.Run("response folder is a file", func(t *testing.T) {
