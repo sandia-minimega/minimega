@@ -473,6 +473,44 @@ func TestHandshakeUnregisteredVM(t *testing.T) {
 	})
 }
 
+// The server unmangles a UUID that no VM has, so a guest picks what it parses.
+func TestHandshakeShortUUID(t *testing.T) {
+	s := newCCTestServer()
+
+	_, _, err := handshakePipe(t, s, "", clientHello("x"), "")
+	if err == nil || !strings.Contains(err.Error(), "unregistered client") {
+		t.Fatalf("handshake error = %v, want unregistered client", err)
+	}
+}
+
+// Every later message of a mangled client is unmangled too. A UUID that cannot
+// be ends the session before the response is recorded.
+func TestMangledClientSendsBadUUID(t *testing.T) {
+	for _, bad := range []string{"x", "", "../../escaped"} {
+		t.Run(bad, func(t *testing.T) {
+			s := newSessionServer(t, newSessionVM(unmangle(sessionUUID)))
+			s.commands[1] = &Command{ID: 1}
+
+			c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			done := startSession(t, s, c)
+
+			client := &Client{UUID: bad, Responses: []*Response{{ID: 1, Stdout: "x"}}}
+			p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: bad, Client: client})
+			waitHandler(t, done)
+
+			if got := s.GetCommand(1).CheckedIn; len(got) != 0 {
+				t.Errorf("check-ins = %q, want none", got)
+			}
+			if _, err := os.Stat(s.responsePath(nil)); !os.IsNotExist(err) {
+				t.Errorf("a response was recorded: %v", err)
+			}
+		})
+	}
+}
+
 func TestHandshakeSetsNamespace(t *testing.T) {
 	vm := newSessionVM(sessionUUID)
 	vm.namespace = "exp1"

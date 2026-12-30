@@ -60,6 +60,14 @@ func (c *chans) remove(ID int) {
 	}
 }
 
+func (c *chans) has(ID int) bool {
+	c.Lock()
+	defer c.Unlock()
+
+	_, ok := c.chans[ID]
+	return ok
+}
+
 // send routes m to ID's channel, giving up if ID is removed while the
 // channel is full. Returns false if ID is not registered.
 func (c *chans) send(ID int, m *tunnelMessage) bool {
@@ -142,6 +150,12 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 	host := m.Host
 	port := m.Port
 	TID := m.TID
+
+	// the peer picks TID, and add is fatal on one that is in use
+	if t.chans.has(TID) {
+		log.Error("tunnel ID %v is already in use", TID)
+		return
+	}
 
 	// attempt to connect to the host/port
 	conn, err := net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
