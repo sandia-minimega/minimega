@@ -564,6 +564,47 @@ func TestVMsProcStats(t *testing.T) {
 	}
 }
 
+// seamTSampledVM is a VM that calls sample when ProcStats reads its process.
+type seamTSampledVM struct {
+	*KvmVM
+	sample func()
+}
+
+func (v *seamTSampledVM) ProcStats() (map[int]*ProcStats, error) {
+	v.sample()
+	return map[int]*ProcStats{}, nil
+}
+
+// Bug: vm top wrote the rates of a VM while the launch of a VM of a different
+// type read its interfaces, which was a data race.
+func TestVMsProcStatsDuringLaunch(t *testing.T) {
+	k, c := testVM(KVM, VM_RUNNING).(*KvmVM), testVM(CONTAINER, VM_BUILDING).(*ContainerVM)
+	k.ID, k.Name, k.UUID = 1, "k1", "u-k"
+	k.Networks = NetConfigs{{MAC: "02:00:00:00:00:01"}}
+	c.ID, c.Name, c.UUID = 2, "c1", "u-c"
+	c.Networks = NetConfigs{{MAC: "02:00:00:00:00:02"}}
+
+	vms := &VMs{m: map[int]VM{}}
+	var wg sync.WaitGroup
+	vms.m[1] = &seamTSampledVM{k, func() {
+		// Launch does this for each VM that exists
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			vms.mu.Lock()
+			defer vms.mu.Unlock()
+			if err := k.Conflicts(c); err != nil {
+				t.Error(err)
+			}
+		}()
+	}}
+
+	if got := vms.ProcStats(0); len(got) != 1 {
+		t.Errorf("%v results, want 1", len(got))
+	}
+	wg.Wait()
+}
+
 func TestQueuedVMsGetFiles(t *testing.T) {
 	ns := vmcTNamespace(t)
 	in := func(name string) string { return filepath.Join(*f_iomBase, name) }

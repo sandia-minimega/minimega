@@ -234,6 +234,11 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 func (c NetConfig) String() string {
 	parts := []string{}
 
+	if c.VLAN == DisconnectedVLAN {
+		// a disconnected interface has no bridge or alias
+		c.Bridge, c.Alias = "", ""
+	}
+
 	if c.Bridge != "" && c.Bridge != DefaultBridge {
 		parts = append(parts, c.Bridge)
 	}
@@ -305,6 +310,29 @@ func (old BondConfig) Copy() BondConfig {
 	// deep copy slices
 	cfg.Interfaces = make([]int, len(old.Interfaces))
 	copy(cfg.Interfaces, old.Interfaces)
+
+	return cfg
+}
+
+// config returns the bond as configured, without the state that a launch or
+// "vm net bond" sets, so that another VM can create the same bond.
+func (old BondConfig) config() BondConfig {
+	cfg := old.Copy()
+
+	// a generated name is mega_bond and a number
+	if n, ok := strings.CutPrefix(cfg.Name, "mega_bond"); ok {
+		if _, err := strconv.ParseUint(n, 10, 64); err == nil {
+			cfg.Name = ""
+		}
+	}
+
+	// QinQ may come from an interface, so take it from the raw spec
+	if raw, err := ParseBondConfig(old.Raw); err == nil {
+		cfg.QinQ = raw.QinQ
+	}
+
+	cfg.Bridge, cfg.VLAN, cfg.Created, cfg.saved = "", 0, false, 0
+	cfg.Raw = cfg.String()
 
 	return cfg
 }

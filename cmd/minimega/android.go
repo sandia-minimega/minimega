@@ -331,16 +331,17 @@ func (vm *AndroidVM) Disconnect(cc *ron.Server) error {
 }
 
 func (vm *AndroidVM) ProcStats() (map[int]*ProcStats, error) {
-	if vm.Pid <= 0 {
+	pid := vm.GetPID()
+	if pid <= 0 {
 		return nil, errors.New("android VM has no PID")
 	}
 
-	p, err := GetProcStats(vm.Pid)
+	p, err := GetProcStats(pid)
 	if err != nil {
 		return nil, err
 	}
 
-	return map[int]*ProcStats{vm.Pid: p}, nil
+	return map[int]*ProcStats{pid: p}, nil
 }
 
 func (vm *AndroidVM) WriteConfig(w io.Writer) error {

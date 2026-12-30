@@ -1451,12 +1451,14 @@ func (vm *KvmVM) ejectCD(force bool) error {
 }
 
 func (vm *KvmVM) ProcStats() (map[int]*ProcStats, error) {
-	p, err := GetProcStats(vm.Pid)
+	pid := vm.GetPID()
+
+	p, err := GetProcStats(pid)
 	if err != nil {
 		return nil, err
 	}
 
-	return map[int]*ProcStats{vm.Pid: p}, nil
+	return map[int]*ProcStats{pid: p}, nil
 }
 
 func (vm *KvmVM) WriteConfig(w io.Writer) error {
