@@ -5,11 +5,14 @@
 package main
 
 import (
+	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -29,8 +32,8 @@ func TestClearRouterRemovesAll(t *testing.T) {
 		"fw default accept",
 	}
 	got := slices.DeleteFunc(rtrTLines(t, r), func(l string) bool {
-		// a router always has these two
-		return strings.HasPrefix(l, "log level ") || strings.HasPrefix(l, "bird routerid ")
+		// a router always has a log level
+		return strings.HasPrefix(l, "log level ")
 	})
 	if d := cmp.Diff(want, got); d != "" {
 		t.Errorf("config (-want +got):\n%s", d)
@@ -165,7 +168,7 @@ func TestRouterErrors(t *testing.T) {
 		runCmdOK(t, ns, "router rtr "+args)
 	}
 	r := ns.FindRouter(vm)
-	before := rtrTSorted(rtrTLines(t, r))
+	before, summary := rtrTSorted(rtrTLines(t, r)), r.String()
 
 	const notNumber = `strconv.Atoi: parsing "x": invalid syntax`
 	for _, tc := range []struct{ cmd, want string }{
@@ -179,6 +182,13 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr interface 0 11.0.0.1 lo", "invalid IP: 11.0.0.1"},
 		{"router rtr interface 8 11.0.0.1/32 lo", "IP 11.0.0.1/32 already exists"},
 		{"router rtr rid x", "invalid routerid: x"},
+		// Bug: BIRD refused its whole config for an ID that is not IPv4.
+		{"router rtr rid 2001:db8::1", "invalid routerid: 2001:db8::1"},
+		{"router rtr rid ::ffff:1.1.1.1", "invalid routerid: ::ffff:1.1.1.1"},
+		// Bug: an OSPF interface that the VM does not have gave no error.
+		{"router rtr route ospf 0 3", "no such network index: 3"},
+		{"router rtr route ospf 1 -1 cost 10", "no such network index: -1"},
+		{"router rtr route ospf 0 x", "invalid network: x : " + notNumber},
 		{"router rtr dhcp x netmask 255.0.0.0", "invalid listen address: x: netmask needs an IPv4 address"},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},
@@ -190,6 +200,11 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr fw chain web action accept 10.0.0.1:1:2 tcp", "malformed fw destination 10.0.0.1:1:2"},
 		{"router rtr fw chain web action accept 10.0.0.1:x 10.0.0.2 tcp", "validating fw source port x: " + notNumber},
 		{"router rtr fw chain web action accept 10.0.0.1:1:2 10.0.0.2 tcp", "malformed fw source 10.0.0.1:1:2"},
+		// Bug: a port that the guest refuses gave no error.
+		{"router rtr fw accept in 0 10.0.0.1:65536 tcp", "validating fw destination port 65536: must be from 0 to 65535"},
+		{"router rtr fw accept in 0 10.0.0.1:-1 10.0.0.2 tcp", "validating fw source port -1: must be from 0 to 65535"},
+		{"router rtr fw chain web action accept 10.0.0.1:-1 tcp", "validating fw destination port -1: must be from 0 to 65535"},
+		{"router rtr fw chain web action accept 10.0.0.1:65536 10.0.0.2 tcp", "validating fw source port 65536: must be from 0 to 65535"},
 		{"router rtr fw chain web apply in x", "converting fw chain interface index: " + notNumber},
 		{"router rtr fw chain web apply in 3", "no such network index: 3"},
 		{"router rtr fw chain none apply in 0", "unknown chain none"},
@@ -197,6 +212,12 @@ func TestRouterErrors(t *testing.T) {
 		{"clear router rtr interface 0 x", "invalid IP: x"},
 		{"clear router rtr interface 0 10.0.0.2/24", "no such network: 10.0.0.2/24"},
 		{"clear router rtr interface 3 all", "no such network index: 3"},
+		// Bug: the index -1 removed each address of the router.
+		{"clear router rtr interface -1", "no such network index: -1"},
+		{"clear router rtr interface -1 10.0.0.1/24", "no such network index: -1"},
+		// Bug: a wrong address removed the loopback address of the index.
+		{"clear router rtr interface 7 11.0.0.2/32 lo", "no such network: 11.0.0.2/32"},
+		{"clear router rtr interface 8 11.0.0.1/32 lo", "no such network: 11.0.0.1/32"},
 		{"clear router rtr dhcp 10.0.0.2", "no such address: 10.0.0.2"},
 		{"clear router rtr dhcp 10.0.0.1 static 00:11:22:33:44:55", "no such mac: 00:11:22:33:44:55"},
 		{"clear router rtr dns 10.0.0.5", "no such ip: 10.0.0.5"},
@@ -223,6 +244,10 @@ func TestRouterErrors(t *testing.T) {
 	if d := cmp.Diff(before, rtrTSorted(rtrTLines(t, r))); d != "" {
 		t.Errorf("the refused commands changed the config (-before +after):\n%s", d)
 	}
+	// the config does not show an OSPF area with no interface
+	if d := cmp.Diff(summary, r.String()); d != "" {
+		t.Errorf("the refused commands changed the summary (-before +after):\n%s", d)
+	}
 }
 
 // Each value of a command with a list of values gets to the config.
@@ -236,6 +261,8 @@ func TestRouterChoices(t *testing.T) {
 		{"log level debug", "log level debug"},
 		{"fw default drop", "fw default drop"},
 		{"fw default accept", "fw default accept"},
+		{"fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp", "fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp"},
+		{"route ospf 0 lo", "bird ospf 0 lo"},
 	} {
 		runCmdOK(t, ns, "router rtr "+tc.args)
 		if got := rtrTLines(t, ns.FindRouter(vm)); !slices.Contains(got, tc.want) {
@@ -244,6 +271,7 @@ func TestRouterChoices(t *testing.T) {
 	}
 }
 
+// Bug: the named routes and the firewall chains had a random order.
 func TestRouterSummary(t *testing.T) {
 	const want = `IPs:
 Network: 0: [10.0.0.1/24]
@@ -315,36 +343,150 @@ Firewall Rules:
   (iface 2) outgoing: <any> --> <any> via <any> -> web
   Default Action: drop
 Firewall Chains:
+  Default Action (low): reject
+  Default Action (mid): drop
   web: <any> --> 10.0.0.5:443 via tcp -> accept
   web: 10.0.0.9:1 --> 10.0.0.5:2 via tcp -> drop
   web: <any> --> 10.0.0.9 via tcp -> reject
   Default Action (web): accept
-  Default Action (low): reject
-  Default Action (mid): drop
 Log:
 	one
 	two
 `
 
-	// the named routes and the chains have a random order, so sort the lines
-	// of each paragraph
-	paragraphs := func(s string) [][]string {
-		var res [][]string
-		for _, p := range strings.Split(s, "\n\n") {
-			lines := strings.Split(p, "\n")
-			for i, l := range lines {
-				lines[i] = strings.TrimRight(l, " ")
-			}
-			slices.Sort(lines)
-			res = append(res, lines)
-		}
-		return res
-	}
+	trailing := regexp.MustCompile(` +\n`)
 
 	ns, r := rtrTFull(t)
 	r.vm.SetTag("minirouter_log", "one\ntwo")
-	got := runCmdOK(t, ns, "router rtr")[0].Response
-	if d := cmp.Diff(paragraphs(want), paragraphs(got)); d != "" {
-		t.Errorf("summary (-want +got):\n%s", d)
+	// a random order can be the sorted one by chance
+	for range 200 {
+		got := trailing.ReplaceAllString(runCmdOK(t, ns, "router rtr")[0].Response, "\n")
+		if d := cmp.Diff(want, got); d != "" {
+			t.Fatalf("summary (-want +got):\n%s", d)
+		}
+	}
+}
+
+// rtrTDnsmasqValues has values that go to the dnsmasq config of the guest. conf
+// is the line of the guest for the value. It is empty for the names and for each
+// server that is not an IP: dnsmasq would ask a DNS server about them, so the
+// result would depend on the network of the test. An empty want is no error.
+var rtrTDnsmasqValues = []struct{ args, conf, want string }{
+	{"ra 2001:db8::", "dhcp-range=2001:db8::,ra-names", ""},
+	{"ra 2001:db8::,slaac", "dhcp-range=2001:db8::,slaac,ra-names", ""},
+	{"ra 10.0.0.0", "dhcp-range=10.0.0.0,ra-names", "invalid subnet: 10.0.0.0, want an IPv6 subnet without a prefix length"},
+	{"ra 2001:db8::%lo", "dhcp-range=2001:db8::%lo,ra-names", "invalid subnet: 2001:db8::%lo, want an IPv6 subnet without a prefix length"},
+	{"ra 2001:db8::/64", "dhcp-range=2001:db8::/64,ra-names", "invalid subnet: 2001:db8::/64, want an IPv6 subnet without a prefix length"},
+	{"dhcp 10.0.0.1 router 10.0.0.1,10.0.0.2/24", "dhcp-option=option:router,10.0.0.1,10.0.0.2/24", ""},
+	{"dhcp 10.0.0.1 router 10.0.0.1/x", "dhcp-option=option:router,10.0.0.1/x", "invalid router address: 10.0.0.1/x, want IPv4"},
+	{"dhcp 10.0.0.1 router 2001:db8::1", "dhcp-option=option:router,2001:db8::1", "invalid router address: 2001:db8::1, want IPv4"},
+	{"dhcp 10.0.0.1 router ::ffff:10.0.0.1", "dhcp-option=option:router,::ffff:10.0.0.1", "invalid router address: ::ffff:10.0.0.1, want IPv4"},
+	{"dhcp 10.0.0.1 dns 10.0.0.3,10.0.0.4", "dhcp-option=option:dns-server,10.0.0.3,10.0.0.4", ""},
+	{"dhcp 10.0.0.1 dns 10.0.0.3,2001:db8::1", "dhcp-option=option:dns-server,10.0.0.3,2001:db8::1", "invalid DNS server address: 10.0.0.3,2001:db8::1, want IPv4"},
+	{"dhcp 10.0.0.1 range 10.0.0.2 10.0.0.9,1h", "dhcp-range=10.0.0.2,10.0.0.9,1h", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.2 static", "dhcp-range=10.0.0.2,static", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.2 proxy", "dhcp-range=10.0.0.2,proxy", ""},
+	{"dhcp 10.0.0.1 range tag:red,10.0.0.2 10.0.0.9", "dhcp-range=set:10.0.0.1,tag:red,10.0.0.2,10.0.0.9", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.999 10.0.0.254", "dhcp-range=10.0.0.999,10.0.0.254", "invalid DHCP range: 10.0.0.999 is not an address"},
+	{"dhcp 10.0.0.1 range 10.0.0.2, 10.0.0.9", "dhcp-range=10.0.0.2,,10.0.0.9", "invalid DHCP range:  is not an address"},
+	{"dhcp 10.0.0.1 range 10.0.0.2 10.0.0.256,1h", "dhcp-range=10.0.0.2,10.0.0.256,1h", "invalid DHCP range: 10.0.0.256 is not an address or a dnsmasq mode"},
+	{"dhcp 10.0.0.1 range 10.0.0.2 1h", "dhcp-range=10.0.0.2,1h", "invalid DHCP range: 1h is not an address or a dnsmasq mode"},
+	{"dhcp 2001:db8::1 range fe80::2%lo fe80::9", "dhcp-range=fe80::2%lo,fe80::9", "invalid DHCP range: fe80::2%lo is not an address"},
+	{"dhcp 2001:db8::1 range fe80::2 fe80::9%lo", "dhcp-range=fe80::2,fe80::9%lo", "invalid DHCP range: fe80::9%lo is not an address or a dnsmasq mode"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 slaac", "dhcp-range=2001:db8::2,slaac", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 64", "dhcp-range=2001:db8::2,64", ""},
+	{"dhcp 2001:db8::1 range ::2 constructor:lo", "dhcp-range=::2,constructor:lo", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 1h", "dhcp-range=2001:db8::2,1h", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 ra-stateless,64", "dhcp-range=2001:db8::2,ra-stateless,64", ""},
+	{"dhcp 2001:db8::1 range 2001:db8::2 constructor:lo", "dhcp-range=2001:db8::2,constructor:lo", "invalid DHCP range: constructor:lo is not an address or a dnsmasq mode"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 proxy", "dhcp-range=2001:db8::2,proxy", "invalid DHCP range: proxy is not an address or a dnsmasq mode"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 10.0.0.999", "dhcp-range=2001:db8::2,10.0.0.999", "invalid DHCP range: 10.0.0.999 is not an address or a dnsmasq mode"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 ,64", "dhcp-range=2001:db8::2,,64", "invalid DHCP range:  is not an address or a dnsmasq mode"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 2001:db8::x", "dhcp-range=2001:db8::2,2001:db8::x", "invalid DHCP range: 2001:db8::x is not an address or a dnsmasq mode"},
+	{"dhcp 2001:db8::1 range 2001:db8::2 2001:db8::9", "dhcp-range=2001:db8::2,2001:db8::9", ""},
+	{"dhcp 10.0.0.1 range 10.0.0.2 2001:db8::9,1h", "dhcp-range=10.0.0.2,2001:db8::9,1h", "DHCP range 10.0.0.2 to 2001:db8::9,1h must be all IPv4 or all IPv6"},
+	{"upstream 2001:db8::1", "server=2001:db8::1", ""},
+	{"upstream 8.8.8.8@lo", "server=8.8.8.8@lo", ""},
+	{"upstream /x.example/10.0.0.6", "server=/x.example/10.0.0.6", ""},
+	{"upstream /x.example/", "server=/x.example/", ""},
+	{"upstream 10.1", "server=10.1", ""},
+	{"upstream 10.16777215", "server=10.16777215", ""},
+	{"upstream foo", "", ""},
+	{"upstream NS_1.x-y.example@lo", "", ""},
+	{"upstream /x.example/foo", "", ""},
+	{"upstream 10.0.0.0/24", "", "invalid upstream server: 10.0.0.0/24"},
+	{"upstream 10.0.0.6:53", "", "invalid upstream server: 10.0.0.6:53"},
+	{"upstream /x.example/10.0.0.6:53", "", "invalid upstream server: /x.example/10.0.0.6:53"},
+	{"upstream /x.example/@lo", "", "invalid upstream server: /x.example/@lo"},
+	{"upstream 10.0.0.6,10.0.0.7", "", "invalid upstream server: 10.0.0.6,10.0.0.7"},
+	{"upstream @/", "", "invalid upstream server: @/"},
+	{"upstream 10.0.0.256", "", "invalid upstream server: 10.0.0.256"},
+	{"upstream 10.0.0.", "", "invalid upstream server: 10.0.0."},
+	{"upstream 10.0.0.1.2", "", "invalid upstream server: 10.0.0.1.2"},
+	{"upstream 08.0.0.1", "", "invalid upstream server: 08.0.0.1"},
+	{"upstream 10.16777216", "", "invalid upstream server: 10.16777216"},
+	{"upstream /x.example/10.0.0.256", "", "invalid upstream server: /x.example/10.0.0.256"},
+	{"upstream /x.example", "", "invalid upstream server: /x.example"},
+}
+
+// Bug: dnsmasq refused its whole config for a wrong value, such as an address of the
+// wrong family, so the router gave no DHCP and no DNS.
+func TestRouterDnsmasqValues(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	for _, tc := range rtrTDnsmasqValues {
+		runCmdOK(t, ns, "clear router")
+		if got := runCmd(t, ns, "router rtr "+tc.args)[0].Error; got != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.args, got, tc.want)
+		}
+		r := ns.FindRouter(vm)
+		if tc.want != "" && len(r.rad)+len(r.dhcp)+len(r.upstream) != 0 {
+			t.Errorf("%v: the refused command changed the router:\n%v", tc.args, r)
+		}
+		if tc.want == "" && strings.HasPrefix(tc.args, "upstream ") && !slices.Contains(rtrTLines(t, r), "dnsmasq "+tc.args) {
+			t.Errorf("%v: the config does not have the server:\n%v", tc.args, r)
+		}
+	}
+}
+
+// dnsmasq accepts the values that the router commands accept, and no others.
+func TestRouterDnsmasqValuesOnDnsmasq(t *testing.T) {
+	testenv.RequireCommands(t, "dnsmasq")
+
+	for _, tc := range rtrTDnsmasqValues {
+		if tc.conf == "" {
+			continue
+		}
+		file := cliTWrite(t, t.TempDir(), "test.conf", tc.conf+"\n")
+		if out, err := exec.Command("dnsmasq", "--test", "-C", file).CombinedOutput(); (err == nil) != (tc.want == "") {
+			t.Errorf("dnsmasq --test with %q: %v: %s", tc.conf, err, out)
+		}
+	}
+}
+
+// Bug: some examples in the help were not commands.
+func TestRouterHelpExamples(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+
+	n := 0
+	for _, h := range slices.Concat(routerCLIHandlers, dnsmasqCLIHandlers) {
+		for _, l := range strings.Split(h.HelpLong, "\n") {
+			cmd, ok := strings.CutPrefix(l, "\t")
+			if !ok || !strings.HasPrefix(cmd, "router ") && !strings.HasPrefix(cmd, "dnsmasq ") {
+				continue
+			}
+			n++
+
+			if _, err := minicli.Compile(cmd); err != nil {
+				t.Errorf("%q: %v", cmd, err)
+			} else if args := strings.Fields(cmd); args[0] == "router" {
+				vm.Name = args[1]
+				if got := runCmd(t, ns, cmd)[0].Error; got != "" {
+					t.Errorf("%q: %v", cmd, got)
+				}
+			}
+		}
+	}
+	if n == 0 {
+		t.Error("the help has no examples")
 	}
 }

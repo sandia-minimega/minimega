@@ -609,3 +609,216 @@ func TestRouterCommitKeepsIPs(t *testing.T) {
 		t.Errorf("the commit after one with no addresses has addresses:\n%s", got)
 	}
 }
+
+// Bug: the router did not know an interface that "vm net add" gave to its VM.
+func TestRouterNewInterface(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+	runCmdOK(t, ns, "router rtr fw drop in 0 10.0.0.5 tcp")
+
+	vm.Networks = append(vm.Networks, NetConfig{})
+	if got := runCmdOK(t, ns, "router rtr")[0].Response; !strings.Contains(got, "\nNetwork: 3: []\n") {
+		t.Errorf("the summary does not have the new interface:\n%s", got)
+	}
+
+	vm.Networks = append(vm.Networks, NetConfig{})
+	for _, args := range []string{"interface 4 10.0.4.1/24", "fw accept out 4 10.0.4.5 tcp"} {
+		runCmdOK(t, ns, "router rtr "+args)
+	}
+	got := rtrTLines(t, ns.FindRouter(vm))
+	for _, l := range []string{
+		"ip add 0 10.0.0.1/24", "fw drop in 0 10.0.0.5 tcp",
+		"ip add 4 10.0.4.1/24", "fw accept out 4 10.0.4.5 tcp",
+	} {
+		if !slices.Contains(got, l) {
+			t.Errorf("no line %q in %q", l, got)
+		}
+	}
+
+	runCmdOK(t, ns, "clear router rtr interface 4")
+	if got, want := runCmdErr(t, ns, "router rtr interface 5 10.0.5.1/24"), "no such network index: 5"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// Bug: the first commit after "clear router" left the old addresses in the guest.
+func TestRouterCommitAfterClear(t *testing.T) {
+	ns, _ := rtrTNamespace(t)
+	runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+	runCmdOK(t, ns, "router rtr commit")
+
+	runCmdOK(t, ns, "clear router")
+	runCmdOK(t, ns, "router rtr gw 10.0.0.254")
+	runCmdOK(t, ns, "router rtr commit")
+
+	got := readFile(t, filepath.Join(*f_iomBase, ns.Name, "minirouter-rtr"))
+	if !strings.Contains(got, "\nip flush\n") || strings.Contains(got, "\nip add ") {
+		t.Errorf("the commit does not only remove the addresses:\n%s", got)
+	}
+}
+
+// Bug: the guest split a value at a space, cut it at a #, and skipped a line with
+// a quote or an empty value.
+func TestRouterArgsUnquoted(t *testing.T) {
+	ns, _ := rtrTNamespace(t)
+	for _, l := range strings.Split(rtrTAll, "\n") {
+		for k, v := range minicli.MustCompile("router rtr " + l).StringArgs {
+			if k == "vm" || k == "option" || k == "value" {
+				continue
+			}
+
+			for _, bad := range []string{"", v + " x", v + "#x", v + `\nx`} {
+				c := minicli.MustCompile("router rtr " + l)
+				c.StringArgs[k] = bad
+
+				want := fmt.Sprintf("%v must not have a space, a quote, or a #: %q", k, bad)
+				if bad == "" {
+					want = k + " must not be empty"
+				} else if strings.Contains(bad, `\`) {
+					want = fmt.Sprintf("%v must not have a backslash: %q", k, bad)
+				}
+				if got := fmt.Sprint(cliRouter(ns, c, &minicli.Response{})); got != want {
+					t.Errorf("%v: %q in %v: got %q, want %q", l, bad, k, got, want)
+				}
+			}
+		}
+	}
+
+	// the check accepts a value only when the guest reads it as it is
+	t.Run("guest", func(t *testing.T) {
+		guest := rtrTGuest(t)
+		rapid.Check(t, func(t *rapid.T) {
+			v := rapid.OneOf(rapid.String(), rapid.StringOf(rapid.SampledFrom([]rune("a.#'\"\\ \t\u00a0")))).Draw(t, "value")
+			reply := guest("dnsmasq dns " + v + " h")
+			reads := reply.Err == "" && reply.Args["ip"] == v && reply.Args["host"] == "h"
+			if err := checkUnquoted(map[string]string{"ip": v}); (err == nil) != reads {
+				t.Fatalf("%q: check %v, but the guest gives %+v", v, err, reply)
+			}
+		})
+	})
+}
+
+// Bug: a router with no IPv4 address sent the ID 0.0.0.0, which bird6 refuses.
+func TestRouterNoIPv4ID(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	runCmdOK(t, ns, "router rtr interface 0 2001:db8::1/64")
+	runCmdOK(t, ns, "router rtr interface 1 dhcp")
+
+	for _, tc := range []struct{ args, want string }{
+		{"rid 0.0.0.0", ""}, // the default
+		{"rid 0.0.0.1", "bird routerid 0.0.0.1"},
+		{"rid 0.0.0.0", ""},
+		{"interface 1 10.0.0.1/24", "bird routerid 10.0.0.1"},
+	} {
+		runCmdOK(t, ns, "router rtr "+tc.args)
+
+		got := ""
+		for _, l := range rtrTLines(t, ns.FindRouter(vm)) {
+			if strings.HasPrefix(l, "bird routerid") {
+				got = l
+			}
+		}
+		if got != tc.want {
+			t.Errorf("after %q: got the line %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+// Bug: the guest dropped a route with the next hop 0 and no name.
+func TestRouterRejectRoute(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	for _, args := range []string{
+		"route static 12.0.0.0/24 0",
+		"route static 13.0.0.0/24 0 out",
+		"route static 14.0.0.0/24 10.0.0.7",
+		"route static 2001:db8::/64 2001:db8:1::7",
+	} {
+		runCmdOK(t, ns, "router rtr "+args)
+	}
+	// a reject route for IPv6 breaks the config of the IPv4 bird in the guest
+	for _, args := range []string{"2001:db8:2::/64 0", "2001:db8:2::/64 0 out", "2001:db8:2::/64 null out"} {
+		if got, want := runCmdErr(t, ns, "router rtr route static "+args), "an IPv6 route needs a next hop: 2001:db8:2::/64"; got != want {
+			t.Errorf("route static %v: got %q, want %q", args, got, want)
+		}
+	}
+
+	var got []string
+	for _, l := range rtrTLines(t, ns.FindRouter(vm)) {
+		if strings.HasPrefix(l, "bird static ") {
+			got = append(got, l)
+		}
+	}
+	slices.Sort(got)
+	want := []string{
+		"bird static 12.0.0.0/24 null null",
+		"bird static 13.0.0.0/24 null out",
+		"bird static 14.0.0.0/24 10.0.0.7 null",
+		"bird static 2001:db8::/64 2001:db8:1::7 null",
+	}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Errorf("static routes (-want +got):\n%s", d)
+	}
+
+	if got := runCmdOK(t, ns, "router rtr")[0].Response; !strings.Contains(got, "\n12.0.0.0/24\t0\n") {
+		t.Errorf("the summary does not have the next hop 0:\n%s", got)
+	}
+}
+
+// Bug: BIRD refused the whole config for a BGP address that is not IPv4.
+func TestRouterBGPAddress(t *testing.T) {
+	ns, vm := rtrTNamespace(t)
+	for _, side := range []string{"local", "neighbor"} {
+		for _, ip := range []string{"2001:db8::1", "foo", "10.0.0.1/24", "::ffff:10.0.0.1"} {
+			got := runCmdErr(t, ns, "router rtr route bgp b "+side+" "+ip+" 100")
+			if want := "invalid BGP address: " + ip + ", want IPv4"; got != want {
+				t.Errorf("%v %v: got %q, want %q", side, ip, got, want)
+			}
+		}
+	}
+	if r := ns.FindRouter(vm); len(r.bgpRoutes) != 0 {
+		t.Errorf("the refused commands made a BGP process:\n%v", r)
+	}
+}
+
+// Bug: a commit with a BGP process that has only one side succeeded, but BIRD
+// refuses the whole config.
+func TestRouterCommitBGPOneSide(t *testing.T) {
+	ns, _ := rtrTNamespace(t)
+	const local, neighbor = "route bgp b local 10.0.0.1 100", "route bgp b neighbor 20.0.0.1 200"
+	runCmdOK(t, ns, "router rtr route bgp c local 10.0.0.1 100")
+	runCmdOK(t, ns, "router rtr route bgp c neighbor 20.0.0.1 200")
+	runCmdOK(t, ns, "router rtr commit")
+
+	// state returns the IDs of the cc commands and the config file
+	state := func() string {
+		file := readFile(t, filepath.Join(*f_iomBase, ns.Name, "minirouter-rtr"))
+		return fmt.Sprintf("%v\n%v", slices.Sorted(maps.Keys(ns.ccServer.GetCommands())), file)
+	}
+
+	for _, tc := range []struct{ cmds, want string }{
+		{"router rtr route bgp b export all x", "bgp process b has no local address"},
+		{"router rtr " + local, "bgp process b has no neighbor address"},
+		{"clear router rtr route bgp b\nrouter rtr " + neighbor, "bgp process b has no local address"},
+		{"router rtr " + local, ""},
+		{"clear router rtr route bgp b neighbor", "bgp process b has no neighbor address"},
+	} {
+		for _, cmd := range strings.Split(tc.cmds, "\n") {
+			runCmdOK(t, ns, cmd)
+		}
+		before := state()
+		if got := runCmd(t, ns, "router rtr commit")[0].Error; got != tc.want {
+			t.Errorf("commit after %q: got %q, want %q", tc.cmds, got, tc.want)
+		}
+		if d := cmp.Diff(before, state()); tc.want != "" && d != "" {
+			t.Errorf("the failed commit after %q changed the cc commands or the file (-before +after):\n%s", tc.cmds, d)
+		}
+	}
+
+	// the error names the first process. A random order can be the sorted one by chance
+	runCmdOK(t, ns, "router rtr route bgp a local 10.0.0.1 100")
+	for range 20 {
+		if got, want := runCmdErr(t, ns, "router rtr commit"), "bgp process a has no neighbor address"; got != want {
+			t.Fatalf("commit with two incomplete processes: got %q, want %q", got, want)
+		}
+	}
+}
