@@ -38,7 +38,7 @@ type Chain struct {
 func (c *Chain) Build(s []string) {
 	for _, a := range s {
 		p := make(Prefix, c.prefixLen)
-		for _, b := range strings.Split(a, " ") {
+		for _, b := range strings.Fields(a) {
 			key := p.String()
 			c.chain[key] = append(c.chain[key], b)
 			p.Shift(b)
@@ -46,16 +46,26 @@ func (c *Chain) Build(s []string) {
 	}
 }
 
-// Generate returns a string of at most n words generated from Chain.
+// maxMessage is the longest message in bytes. goircd disconnects a client that
+// sends a line of 1500 bytes.
+const maxMessage = 1400
+
+// Generate returns a string of at most maxMessage bytes generated from Chain.
+// A chain can be a cycle, which has no end.
 func (c *Chain) Generate() string {
 	p := make(Prefix, c.prefixLen)
 	var words []string
+	size := 0
 	for {
 		choices := c.chain[p.String()]
 		if len(choices) == 0 {
 			break
 		}
 		next := choices[rand.Intn(len(choices))]
+		size += len(next) + 1
+		if size > maxMessage {
+			break
+		}
 		words = append(words, next)
 		p.Shift(next)
 	}

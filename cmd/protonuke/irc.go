@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"io/ioutil"
 	"math/rand"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
@@ -25,6 +27,10 @@ const (
 	convoWaitTimeMin = 5
 	convoWaitTimeMax = 30
 )
+
+// ircWait is the delay before the next connection try. Once the client has
+// connected, a failed try waits 60 times as long.
+var ircWait = time.Second
 
 var (
 	channels []string
@@ -46,10 +52,10 @@ type Conversation struct {
 }
 
 func updateIRCHitCount() {
-	ircReportChan <- 1
+	ircReportHits.Add(1)
 }
 
-func ircClient() {
+func ircClient(ctx context.Context, _ string) {
 	t := NewEventTicker(*f_mean, *f_stddev, *f_min, *f_max)
 	log.Debugln("ircClient")
 	rand.Seed(time.Now().UnixNano())
@@ -60,7 +66,7 @@ func ircClient() {
 	if *f_messages != "" {
 		data, err := ioutil.ReadFile(*f_messages)
 		if err != nil {
-			log.Fatal("Unable to read file %v", *f_messages)
+			log.Fatal("Unable to read file %v: %v", *f_messages, err)
 		}
 		messages = strings.Split(strings.Replace(string(data), "\r", "", -1), "\n")
 	}
@@ -73,6 +79,7 @@ func ircClient() {
 	nick := randomNick()
 	client := irc.IRC(nick, nick)
 	client.HitCallback(updateIRCHitCount)
+	client.Server = net.JoinHostPort(host, port)
 
 	// generate list of channels to join
 	n := 1
@@ -109,14 +116,45 @@ func ircClient() {
 		return randomFromSlice(joinedChannels), true
 	}
 
+	// link is done when the connection to the server ends. The connect loop
+	// below sets it while no library goroutine runs.
+	var link context.Context
+	var unlink context.CancelFunc
+	var talks sync.WaitGroup
+
+	// on is AddCallback, but drops an event with fewer than args arguments
+	on := func(code string, args int, callback func(*irc.Event)) {
+		client.AddCallback(code, func(event *irc.Event) {
+			if len(event.Arguments) < args {
+				log.Debug("[nick %v] invalid line from the server: %v", client.GetNick(), event.Raw)
+				return
+			}
+			callback(event)
+		})
+	}
+
 	// create callbacks
+
+	// ERROR ends the connection. The connect loop below disconnects, in place
+	// of the library's callback.
+	client.ClearCallback("ERROR")
+	client.AddCallback("ERROR", func(event *irc.Event) {
+		log.Debug("[nick %v] error from the server: %v", client.GetNick(), event.Message())
+		unlink()
+	})
+
 	// 001: RPL_WELCOME "Welcome to the Internet Relay Network <nick>!<user>@<host>"
 	client.AddCallback("001", func(event *irc.Event) {
 		// do irc communication on a separate thread (not main thread)
-		go func(event *irc.Event) {
+		talks.Add(1)
+		go func(link context.Context) {
+			defer talks.Done()
+
 			// join channels
 			for i := 0; i < len(userChannels); i++ {
-				t.Tick()
+				if !t.Tick(link) {
+					return
+				}
 				log.Debug("[nick %v] joining channel %v on host %v", client.GetNick(), userChannels[i], host)
 				client.Join(userChannels[i])
 			}
@@ -124,8 +162,7 @@ func ircClient() {
 			// have some nice conversations
 			if *f_markov {
 				// use markov chain
-				for {
-					t.Tick()
+				for t.Tick(link) {
 					channel, ok := randomJoinedChannel()
 					if !ok {
 						// wait until nick is in a channel
@@ -153,7 +190,9 @@ func ircClient() {
 						// idle for a bit before starting a new conversation
 						wait := rand.Intn(convoWaitTimeMax-convoWaitTimeMin) + convoWaitTimeMin
 						for i := 0; i < wait; i++ {
-							t.Tick()
+							if !t.Tick(link) {
+								return
+							}
 						}
 
 						// get random channel and user
@@ -182,8 +221,7 @@ func ircClient() {
 				}
 			} else {
 				// random
-				for {
-					t.Tick()
+				for t.Tick(link) {
 					to, ok := randomJoinedChannel()
 					if !ok {
 						// wait until nick is in a channel
@@ -195,28 +233,26 @@ func ircClient() {
 					client.Privmsg(to, message)
 				}
 			}
-		}(event)
+		}(link)
 	})
 
 	// 353: RPL_NAMREPLY "= <channel> :<names>"
-	client.AddCallback("353", func(event *irc.Event) {
+	on("353", 4, func(event *irc.Event) {
 		// add users to channel mapping
-		go func(event *irc.Event) {
-			usersLock.Lock()
-			defer usersLock.Unlock()
+		usersLock.Lock()
+		defer usersLock.Unlock()
 
-			nicks := strings.Split(event.Message(), " ")
-			channel := event.Arguments[2]
+		nicks := strings.Fields(event.Message())
+		channel := event.Arguments[2]
 
-			me := client.GetNick()
-			for i, n := range nicks {
-				if n == me {
-					nicks = append(nicks[:i], nicks[i+1:]...)
-					break
-				}
+		me := client.GetNick()
+		for i, n := range nicks {
+			if n == me {
+				nicks = append(nicks[:i], nicks[i+1:]...)
+				break
 			}
-			channelUsers[channel] = strings.Join(nicks, " ")
-		}(event)
+		}
+		channelUsers[channel] = strings.Join(nicks, " ")
 	})
 
 	// 433: ERR_NICKNAMEINUSE "<nick> :Nickname is already in use"
@@ -231,7 +267,7 @@ func ircClient() {
 	})
 
 	// JOIN occurs after you successfully join a channel
-	client.AddCallback("JOIN", func(event *irc.Event) {
+	on("JOIN", 1, func(event *irc.Event) {
 		if event.Nick == client.GetNick() {
 			// if self, add channel to list of joined channels
 			channelLock.Lock()
@@ -251,14 +287,14 @@ func ircClient() {
 			nick := event.Nick
 			channel := event.Arguments[0]
 
-			nicks := strings.Split(channelUsers[channel], " ")
+			nicks := strings.Fields(channelUsers[channel])
 			nicks = append(nicks, nick)
 			channelUsers[channel] = strings.Join(nicks, " ")
 		}
 	})
 
 	// PRIVMSG handles both private and channel messages
-	client.AddCallback("PRIVMSG", func(event *irc.Event) {
+	on("PRIVMSG", 2, func(event *irc.Event) {
 		if strings.HasPrefix(event.Arguments[0], "#") {
 			// channel message
 			pairLock.Lock()
@@ -275,7 +311,9 @@ func ircClient() {
 						pair.isPaired = true
 						pair.isWaiting = false
 						pair.counter = 0
-						t.Tick()
+						if !t.Tick(link) {
+							return
+						}
 
 						if *f_markov {
 							message = chain.Generate()
@@ -292,7 +330,9 @@ func ircClient() {
 					pair.isPaired = true
 					pair.isWaiting = false
 					pair.counter = 0
-					t.Tick()
+					if !t.Tick(link) {
+						return
+					}
 
 					if *f_markov {
 						message = chain.Generate()
@@ -309,7 +349,9 @@ func ircClient() {
 				pair.isPaired = true
 				pair.isWaiting = false
 				pair.counter = 0
-				t.Tick()
+				if !t.Tick(link) {
+					return
+				}
 
 				log.Debug("[nick %v] Sending PRIVMSG to %v: %v", client.GetNick(), channel, greeting)
 				client.Privmsg(channel, greeting)
@@ -339,64 +381,103 @@ func ircClient() {
 	})
 
 	// PART occurs when someone leaves the channel
-	client.AddCallback("PART", func(event *irc.Event) {
+	on("PART", 1, func(event *irc.Event) {
 		// remove the user from channel
-		go func(event *irc.Event) {
-			usersLock.Lock()
-			defer usersLock.Unlock()
+		usersLock.Lock()
+		defer usersLock.Unlock()
 
-			nick := event.Nick
-			channel := event.Arguments[0]
-			nicks := strings.Split(channelUsers[channel], " ")
-			for i, n := range nicks {
-				if n == nick {
-					nicks := append(nicks[:i], nicks[i+1:]...)
-					channelUsers[channel] = strings.Join(nicks, " ")
-					break
-				}
+		nick := event.Nick
+		channel := event.Arguments[0]
+		nicks := strings.Split(channelUsers[channel], " ")
+		for i, n := range nicks {
+			if n == nick {
+				nicks := append(nicks[:i], nicks[i+1:]...)
+				channelUsers[channel] = strings.Join(nicks, " ")
+				break
 			}
-		}(event)
+		}
 	})
 
 	// QUIT occurs when someone leaves the server
 	client.AddCallback("QUIT", func(event *irc.Event) {
 		// remove the user from all channels
-		go func(event *irc.Event) {
-			usersLock.Lock()
-			defer usersLock.Unlock()
+		usersLock.Lock()
+		defer usersLock.Unlock()
 
-			nick := event.Nick
-			for channel, v := range channelUsers {
-				nicks := strings.Split(v, " ")
-				for i, n := range nicks {
-					if n == nick {
-						nicks = append(nicks[:i], nicks[i+1:]...)
-						channelUsers[channel] = strings.Join(nicks, " ")
-						break
-					}
+		nick := event.Nick
+		for channel, v := range channelUsers {
+			nicks := strings.Split(v, " ")
+			for i, n := range nicks {
+				if n == nick {
+					nicks = append(nicks[:i], nicks[i+1:]...)
+					channelUsers[channel] = strings.Join(nicks, " ")
+					break
 				}
 			}
-		}(event)
+		}
 	})
 
 	// connect
 	log.Debug("[nick %v] connecting to irc host %v from %v", client.GetNick(), host, original)
+	wait := ircWait
 	for {
-		err := client.Connect(net.JoinHostPort(host, port))
-		if err == nil {
-			break
+		link, unlink = context.WithCancel(ctx)
+
+		if err := client.Reconnect(); err != nil {
+			unlink()
+			log.Error("%v", err)
+			if !sleep(ctx, wait) {
+				return
+			}
+			continue
 		}
-		log.Error("%v", err)
-		time.Sleep(time.Second)
+		wait = 60 * ircWait
+
+		select {
+		case err := <-client.ErrorChan():
+			log.Debug("[nick %v] disconnected: %v", client.GetNick(), err)
+		case <-link.Done():
+		}
+
+		unlink()
+		ircDisconnect(client)
+		talks.Wait()
+
+		pairLock.Lock()
+		pair = Conversation{}
+		pairLock.Unlock()
+
+		if !sleep(ctx, ircWait) {
+			return
+		}
 	}
-	client.Loop()
 }
 
-func ircServer() {
-	port := *f_ircport
-	settings := goircd.Settings{Hostname: "localhost", Bind: ":" + port, Motd: "", Logdir: "", Statedir: "", Passwords: "", TlsBind: "", TlsPEM: "", Verbose: false}
+// ircDisconnect closes the connection and waits for the library goroutines,
+// which can block on the error channel.
+func ircDisconnect(client *irc.Connection) {
+	errs := client.ErrorChan()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.Disconnect()
+		client.Wait()
+	}()
+
+	for {
+		select {
+		case <-errs:
+		case <-done:
+			return
+		}
+	}
+}
+
+// ircDaemon starts goircd, which cannot be stopped and keeps its rooms and
+// clients in globals: it starts once and runs until the process exits.
+var ircDaemon = sync.OnceValue(func() chan goircd.ClientEvent {
 	goircd.HitCallback(updateIRCHitCount)
-	goircd.SetSettings(settings)
+	goircd.SetSettings(goircd.Settings{Hostname: "localhost"})
 
 	events := make(chan goircd.ClientEvent)
 
@@ -412,26 +493,25 @@ func ircServer() {
 		}
 	}()
 
+	go goircd.Processor(events, make(chan struct{}))
+
+	return events
+})
+
+func ircServer(ctx context.Context, _ string) {
+	events := ircDaemon()
+
 	// setup listener
-	listener, err := net.Listen("tcp", settings.Bind)
+	bind := ":" + *f_ircport
+	listener, err := listen("tcp", bind)
 	if err != nil {
-		log.Fatal("Cannot listen on %s: %v", settings.Bind, err)
+		log.Fatal("Cannot listen on %s: %v", bind, err)
 	}
-	log.Debug("Server listening on %v", settings.Bind)
+	log.Debug("Server listening on %v", bind)
 
-	go func(sock net.Listener, events chan goircd.ClientEvent) {
-		for {
-			conn, err := sock.Accept()
-			if err != nil {
-				log.Fatal("Error during accepting connection %v", err)
-				continue
-			}
-			client := goircd.NewClient(conn)
-			go client.Processor(events)
-		}
-	}(listener, events)
-
-	goircd.Processor(events, make(chan struct{}))
+	serveConns(ctx, listener, func(conn net.Conn) {
+		goircd.NewClient(conn).Processor(events)
+	})
 }
 
 func randomFromSlice(slice []string) string {
@@ -452,9 +532,20 @@ func randomChannel() string {
 	return channels[rand.Intn(len(channels))]
 }
 
+// randomMessage returns one of the messages, cut to maxMessage bytes.
 func randomMessage() string {
 	if len(messages) < 1 {
 		return ""
 	}
-	return messages[rand.Intn(len(messages))]
+	message := messages[rand.Intn(len(messages))]
+	if len(message) <= maxMessage {
+		return message
+	}
+
+	// do not cut inside a UTF-8 character
+	end := maxMessage
+	for end > maxMessage-utf8.UTFMax && !utf8.RuneStart(message[end]) {
+		end--
+	}
+	return message[:end]
 }
