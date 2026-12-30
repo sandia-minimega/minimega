@@ -597,6 +597,13 @@ func TestVMConfigQemuOverride(t *testing.T) {
 		t.Errorf("after the clear: table %q and args %q", table, after)
 	}
 
+	// a result that does not split shows the error
+	runCmdOK(t, ns, `vm config qemu-override -nographic "\""`)
+	if _, before, after := show(); before != plain || after != "unable to apply qemu-override: a double quote has no end" {
+		t.Errorf("open quote: args %q, then %q", before, after)
+	}
+	runCmdOK(t, ns, "clear vm config qemu-override")
+
 	// the snapshot setting changes only a cache mode that is not given
 	runCmdOK(t, ns, "vm config disks /a,virtio /b,writethrough /c,virtio,none")
 	for snapshot, cache := range map[string]string{"true": "unsafe", "false": "writeback"} {

@@ -114,52 +114,44 @@ a use while calling `Wait`.
 
 #### `Namespace.configLock`
 
-`Namespace.configLock` protects the VM configuration, the saved VM
-configurations, the VM queue, the launching VMs, the scheduler assignment, the
-bridges, and the settings for queueing and load of a namespace. Hold it to
-read these fields from a different goroutine. `clear vlans blacklist` holds it
-to read the VM configurations and the queues of all namespaces. It is one of the
-other locks: acquire it after `VM.lock`. Do not acquire other minimega locks,
-apart from `hostsMu`, or send commands while you hold it. `ns add-hosts` and
-`ns del-hosts` are the exception: they hold it while they acquire the locks of
-the namespace captures and send commands to the hosts.
+`Namespace.configLock` protects the VM configurations, the VM queue, the
+launches in flight, the scheduler assignment, the bridges, and the
+`ns queueing` and `ns load` settings of a namespace. Hold it to read these
+fields from a different goroutine. `clear vlans blacklist` holds it to read the
+VM configurations and the queues of all namespaces. It is one of the other
+locks: acquire it after `VM.lock`. Do not acquire other minimega locks, except
+`hostsMu`, or send commands while you hold it. Only `ns add-hosts` and
+`ns del-hosts` break this rule: they hold it while they acquire the capture
+locks of the namespace and send commands to the hosts.
 
 #### Other `Namespace` locks
 
 Do not acquire other minimega locks while holding one of these.
 
 - `hostsMu` protects the hosts. Read them with `hostSet` and replace them with
-  `setHosts`. A map of hosts does not change after `setHosts` stores it. You can
-  acquire this lock while you hold `configLock`.
-- `statsMu` protects the status of the scheduler. The removal of a namespace
-  acquires it while it holds `namespaceLock`.
-- `affinityMu` protects the settings and the CPU sets of `optimize affinity`.
-- `captures.mu` protects the list of the captures and the settings for new
-  captures. Do not hold it while you stop a capture or make its row, because
-  both acquire the locks of the bridge.
-- `tapMu` protects the names of the host taps and of the mirrors. Use them only
-  with `addName`, `delName`, `hasName`, and `listNames`.
-- `ccMu` protects the `cc` filter, the `cc` prefix, the list of `cc` mounts, the
-  `cc mount` commands that still run, and the VMs that a command mounts or
-  unmounts. Do not hold it during a mount, an unmount, or a message to a client.
+  `setHosts`: a stored map never changes. It may be acquired while holding
+  `configLock`.
+- `statsMu` protects the scheduler status. Removing a namespace acquires it
+  while holding `namespaceLock`.
+- `affinityMu` protects the settings and CPU sets of `optimize affinity`. A VM
+  that exits acquires it while holding `VM.lock`.
+- `captures.mu` protects the list of captures and the settings for new
+  captures. Do not hold it while stopping a capture or building its row: both
+  acquire the bridge locks.
+- `tapMu` protects the names of the host taps and mirrors. Access them only
+  through `addName`, `delName`, `hasName`, and `listNames`.
+- `ccMu` protects the `cc` filter, prefix, and mount state. Do not hold it
+  during a mount, an unmount, or a message to a client.
 
-Do not acquire other minimega locks while you hold one of them.
+`scheduleMu` is not one of these. `Schedule` holds it from when it copies the VM
+queue until the VMs leave the queue, so that two launches never launch the same
+VMs. Meanwhile it runs `host` and `vm info` on the hosts of the namespace, which
+acquire `namespaceLock`, `vmLock`, and other locks. Do not hold any lock when
+calling `Schedule`, and do not call it from a command that it runs.
 
-`scheduleMu` is not a small lock. `Schedule` holds it from the copy of the VM
-queue until the VMs leave the queue, so that two launches do not launch the same
-VMs. A dry run holds it until it stores the assignment. When the queue or the
-hosts change before that, the dry run makes a new assignment. A `vm launch` that
-fails holds it while it removes its VMs from the queue. The launch of the VMs
-runs without it. While `Schedule` holds it, `host` and `vm info` run on the
-hosts of the namespace. These commands acquire other locks, such as
-`namespaceLock` and `vmLock`. Do not hold a lock when you call `Schedule`, and
-do not call `Schedule` from a command that it runs.
-
-`launchEnded` is a condition variable of `configLock`, not a lock of its own. A
-different launch can take the VMs of a `vm launch` command from the queue. The
-command then calls `waitLaunch`, which waits on `launchEnded` until that launch
-ends. Do not hold a lock when you call `waitLaunch`, and do not call it from a
-launch.
+`launchEnded` is a condition variable on `configLock`. `waitLaunch` waits on it
+for the launch that took a command's VMs from the queue. Do not hold any lock
+when calling `waitLaunch`, and do not call it from a launch.
 
 #### `netflowLock`
 

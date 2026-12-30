@@ -499,7 +499,7 @@ func (p *Plumber) Plumb(production ...string) error {
 			if i != len(production)-1 {
 				return fmt.Errorf("file terminal must be the final pipeline element: %v", element)
 			}
-		} else if f, err := fieldsQuoteEscape("\"", element); err != nil {
+		} else if f, err := Fields(element); err != nil {
 			return fmt.Errorf("invalid pipeline element: %q: %w", element, err)
 		} else if len(f) == 0 {
 			return fmt.Errorf("invalid pipeline element: %q", element)
@@ -1207,7 +1207,7 @@ func (p *Plumber) startPipeline(pl *pipeline) error {
 
 		// start a process if it looks like a process, otherwise create
 		// a pipe
-		f, _ := fieldsQuoteEscape("\"", e) // Plumb rejected an error
+		f, _ := Fields(e) // Plumb already rejected errors
 		process, err := exec.LookPath(f[0])
 		if err == nil {
 			f[0] = process
@@ -1727,6 +1727,12 @@ func (p *Pipe) write(value string, r, skip int64) {
 
 	// tally the messages
 	p.numMessages += 1
+}
+
+// Fields splits a pipeline element into the name of a program or pipe and the
+// arguments of the program.
+func Fields(element string) ([]string, error) {
+	return fieldsQuoteEscape("\"", element)
 }
 
 // Return a slice of strings, split on whitespace, not unlike strings.Fields(),

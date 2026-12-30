@@ -7,6 +7,8 @@ package main
 import (
 	"fmt"
 	"math/rand"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -31,7 +33,7 @@ func nsTTwoHosts() []*HostStats {
 func nsTPlacement(t *rapid.T) {
 	var hosts []*HostStats
 	before, android := map[string]int{}, map[string]int{}
-	numHosts := rapid.IntRange(2, 5).Draw(t, "hosts")
+	numHosts := rapid.IntRange(1, 5).Draw(t, "hosts")
 	for i := range numHosts {
 		h := androidSchedulerHost(
 			fmt.Sprintf("h%d", i),
@@ -127,7 +129,15 @@ func TestSchedulePlacementRules(t *testing.T) { rapid.Check(t, nsTPlacement) }
 
 func FuzzSchedulePlacement(f *testing.F) { f.Fuzz(rapid.MakeFuzz(nsTPlacement)) }
 
+// Bug: with one host, the scheduler did not look at the placement settings.
 func TestScheduleErrors(t *testing.T) {
+	oneHost := nsTTwoHosts()[:1]
+	fullHost := func() []*HostStats {
+		h := androidSchedulerHost("h1", 0, 0)
+		h.VMs, h.Limit = 1, 1
+		return []*HostStats{h}
+	}
+
 	for _, tc := range []struct {
 		name  string
 		hosts []*HostStats
@@ -138,6 +148,12 @@ func TestScheduleErrors(t *testing.T) {
 		{"unknown pin", nsTTwoHosts(), []*QueuedVMs{nsTQueued("h9", "", -1, "a")}, "VM scheduled on unknown host: `h9`"},
 		{"colocated with each other", nsTTwoHosts(), []*QueuedVMs{nsTQueued("", "b", -1, "a"), nsTQueued("", "a", -1, "b")}, "nonexistent colocate VMs: [a, b]"},
 		{"colocated with no VM", nsTTwoHosts(), []*QueuedVMs{nsTQueued("", "", -1, "a"), nsTQueued("", "foo", -1, "b")}, "nonexistent colocate VMs: [foo]"},
+		{"one host, unknown pin", oneHost, []*QueuedVMs{nsTQueued("h9", "", -1, "a")}, "VM scheduled on unknown host: `h9`"},
+		{"one host, colocated with no VM", oneHost, []*QueuedVMs{nsTQueued("", "", -1, "a"), nsTQueued("", "foo", -1, "b")}, "nonexistent colocate VMs: [foo]"},
+		{"one host, limit of a new VM", oneHost, []*QueuedVMs{nsTQueued("", "", -1, "a"), nsTQueued("h1", "", 0, "b")}, "too many VMs scheduled on h1 for coschedule requirement of 1"},
+		{"one host, limit of a launched VM", fullHost(), []*QueuedVMs{nsTQueued("", "", -1, "a")}, "too many VMs scheduled on h1 for coschedule requirement of 1"},
+		{"one host, limit for Android VMs", []*HostStats{androidSchedulerHost("h1", 0, MaxAndroidVMsPerHost)}, []*QueuedVMs{{Names: []string{"a"}, VMType: ANDROID, VMConfig: NewVMConfig()}},
+			fmt.Sprintf("cannot schedule %d Android VMs on host h1; each host supports at most %d concurrent Android VMs", MaxAndroidVMsPerHost+1, MaxAndroidVMsPerHost)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := schedule(tc.queue, tc.hosts, cpuCommit)
@@ -161,6 +177,48 @@ func TestSchedulePinLocalhost(t *testing.T) {
 	if !scheduledVMNames(res[hostname])["a"] || len(res) != 1 {
 		t.Errorf("schedule = %v, want a on %v only", res, hostname)
 	}
+}
+
+// With one host, the queue does not change: its order gives the IDs of the VMs,
+// and minimega launches the VMs of one entry at the same time.
+func TestScheduleOneHostKeepsQueue(t *testing.T) {
+	setTestHostname()
+
+	rapid.Check(t, func(t *rapid.T) {
+		settings := rapid.Bool().Draw(t, "settings")
+
+		var queue, before []*QueuedVMs
+		for i := range rapid.IntRange(1, 8).Draw(t, "entries") {
+			q := nsTQueued("", "", -1)
+			for j := range rapid.IntRange(1, 5).Draw(t, "names") {
+				q.Names = append(q.Names, fmt.Sprintf("v%d-%d", i, j))
+			}
+			if settings {
+				switch rapid.IntRange(0, 2).Draw(t, "place") {
+				case 1:
+					q.Schedule = rapid.SampledFrom([]string{Localhost, hostname}).Draw(t, "pin")
+				case 2:
+					if i > 0 {
+						q.Colocate = fmt.Sprintf("v%d-0", i-1)
+					}
+				}
+				q.Coschedule = int64(rapid.SampledFrom([]int{-1, 100, 200}).Draw(t, "coschedule"))
+			}
+			q2 := *q
+			queue, before = append(queue, q), append(before, &q2)
+		}
+
+		res, err := schedule(slices.Clone(queue), []*HostStats{androidSchedulerHost(hostname, 0, 0)}, cpuCommit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res) != 1 || !slices.Equal(res[hostname], queue) {
+			t.Fatalf("schedule = %v, want the queue %v on %v", res, queue, hostname)
+		}
+		if !reflect.DeepEqual(queue, before) {
+			t.Fatalf("the queue changed from %v to %v", before, queue)
+		}
+	})
 }
 
 // The lowest coschedule value of the VMs on a host is the limit of the host.

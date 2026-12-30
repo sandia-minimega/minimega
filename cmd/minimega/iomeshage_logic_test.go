@@ -380,8 +380,9 @@ func TestIOMHelperOutsideBackingImage(t *testing.T) {
 	remote := meshTFilePeer(t, net, "kn1")
 	dir := t.TempDir()
 	outside, missing := cliTWrite(t, dir, "b.img", "outside"), filepath.Join(dir, "none.img")
-	meshTQemuImg(t, map[string]string{"a.img": outside, "bad.img": missing})
-	for _, name := range []string{"a.img", "bad.img"} {
+	sibling := *f_iomBase + "2/none.img" // it starts with the text of the files folder
+	meshTQemuImg(t, map[string]string{"a.img": outside, "bad.img": missing, "bad2.img": sibling})
+	for _, name := range []string{"a.img", "bad.img", "bad2.img"} {
 		cliTWrite(t, remote, name, "data")
 	}
 
@@ -391,9 +392,43 @@ func TestIOMHelperOutsideBackingImage(t *testing.T) {
 	}
 
 	// a backing image that this node does not have is still an error
-	const wantErr = "failed to fetch backing image "
-	if got, err := iomHelper("bad.img", ""); err == nil || !strings.HasPrefix(err.Error(), wantErr) {
-		t.Errorf("iomHelper = %q, %v; want the error %q", got, err, wantErr)
+	for name, backing := range map[string]string{"bad.img": missing, "bad2.img": sibling} {
+		wantErr := "failed to fetch backing image " + strings.TrimPrefix(backing, "/") + ": "
+		if got, err := iomHelper(name, ""); err == nil || !strings.HasPrefix(err.Error(), wantErr) {
+			t.Errorf("iomHelper = %q, %v; want the error %q", got, err, wantErr)
+		}
+	}
+
+	if got, err := fetchTarball(sibling, ""); err != nil || got != sibling {
+		t.Errorf("fetchTarball = %q, %v; want %q with no fetch", got, err, sibling)
+	}
+}
+
+// Bug: a backing image in a folder such as "files2" gave no warning.
+func TestDiskBackingOutsideFiles(t *testing.T) {
+	cliTFiles(t)
+	dir := t.TempDir()
+	*f_iomBase = filepath.Join(dir, "files")
+	nsTTool(t, "qemu-img", `echo '{"filename": "x", "format": "qcow2", "virtual-size": 1, "actual-size": 1}'`)
+	logged := cliTLog(t)
+
+	// one warning for each of the two commands
+	for folder, want := range map[string]int{"files": 0, "files2": 2} {
+		if err := os.Mkdir(filepath.Join(dir, folder), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		backing := cliTWrite(t, dir, folder+"/b.img", "")
+
+		before := logged("minimega expects backing images")
+		if err := diskSnapshot(backing, filepath.Join(dir, "a.img")); err != nil {
+			t.Fatal(err)
+		}
+		if err := diskRebase(filepath.Join(dir, "a.img"), backing, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := logged("minimega expects backing images") - before; got != want {
+			t.Errorf("%d warnings for an image in %v, want %d", got, folder, want)
+		}
 	}
 }
 

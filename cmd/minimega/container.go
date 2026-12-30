@@ -667,6 +667,16 @@ func (old ContainerConfig) Copy() ContainerConfig {
 	return res
 }
 
+// checkContainerHostname returns an error for a name that sethostname rejects.
+func checkContainerHostname(name string) error {
+	const max = 64 // Linux __NEW_UTS_LEN
+	if len(name) > max {
+		return fmt.Errorf("invalid hostname `%v`: length is %v, max %v for a container", name, len(name), max)
+	}
+
+	return nil
+}
+
 func NewContainer(name, namespace string, config VMConfig) (*ContainerVM, error) {
 	vm := new(ContainerVM)
 
@@ -858,25 +868,28 @@ func (vm *ContainerConfig) String() string {
 func (vm *ContainerVM) launch() error {
 	log.Info("launching vm: %v", vm.ID)
 
-	// a new folder also needs the FS and the alias
-	if made, err := vm.makeInstancePath(); err != nil {
+	made, err := vm.makeInstancePath()
+	if err != nil {
 		return err
-	} else if made {
-		if vm.Snapshot {
-			if err := vm.overlayMount(); err != nil {
-				return vm.setErrorf("overlayMount: %v", err)
-			}
-		} else {
-			vm.effectivePath = vm.FilesystemPath
-		}
+	}
 
+	// a failed flush may have unmounted the overlay of an old directory
+	if vm.Snapshot && (made || !vm.overlay) {
+		if err := vm.overlayMount(); err != nil {
+			return vm.setErrorf("overlayMount: %v", err)
+		}
+	} else if !vm.Snapshot {
+		vm.effectivePath = vm.FilesystemPath
+	}
+
+	if made {
 		if err := vm.createInstancePathAlias(); err != nil {
 			return vm.setErrorf("createInstancePathAlias: %v", err)
 		}
 	}
 
 	// after the VM has its directory and alias, so that vm flush can remove it
-	err := containerInit()
+	err = containerInit()
 	if err != nil || !containerInitSuccess {
 		if vm.Snapshot {
 			vm.overlayUnmount()
@@ -1574,8 +1587,51 @@ func (vm *ContainerVM) overlayUnmount() error {
 // container, which a stalled console client blocks.
 var containerDrainTimeout = 5 * time.Second
 
+// containerClientTimeout is how long container output waits for a stalled
+// console client.
+var containerClientTimeout = 10 * time.Second
+
+// consoleClient is a console connection. Write closes it if the client reads
+// nothing for timeout.
+type consoleClient struct {
+	net.Conn
+	timeout time.Duration
+
+	// writeMu keeps the scrollback and the live output from interleaving. Close
+	// does not take it, so Close unblocks a Write.
+	writeMu sync.Mutex
+}
+
+func (c *consoleClient) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	n, last := 0, time.Now()
+	for {
+		// the kernel is slow to report a little free space, so poll for it
+		c.SetWriteDeadline(time.Now().Add(c.timeout / 10))
+		m, err := c.Conn.Write(p[n:])
+		n += m
+		if err == nil {
+			return n, nil
+		}
+		if m > 0 {
+			last = time.Now()
+		}
+
+		stalled := errors.Is(err, os.ErrDeadlineExceeded)
+		if stalled && time.Since(last) < c.timeout {
+			continue
+		} else if stalled {
+			log.Warn("console client %v of %v does not read, closing connection", c.RemoteAddr(), c.LocalAddr())
+		}
+		c.Close()
+		return n, err
+	}
+}
+
 func (vm *ContainerVM) console(pseudotty *os.File) {
-	drainTimeout := containerDrainTimeout
+	drainTimeout, clientTimeout := containerDrainTimeout, containerClientTimeout
 
 	// initialize scrollback
 	scrollBack := NewByteFifo(1920) // 80x24 is 1920 characters, but we want a little history for e.g. vim
@@ -1617,16 +1673,17 @@ func (vm *ContainerVM) console(pseudotty *os.File) {
 				stop := context.AfterFunc(ctx, func() { conn.Close() })
 				defer stop()
 
-				// register conn into the mutable-multiwriter
-				writers.AddWriter(conn)
+				// register the client into the mutable-multiwriter
+				client := &consoleClient{Conn: conn, timeout: clientTimeout}
+				writers.AddWriter(client)
 
-				// Copy scrollback to conn
-				conn.Write(scrollBack.Get())
+				// Copy scrollback to the client
+				client.Write(scrollBack.Get())
 
 				// copy from the connection to the pty (user input)
 				io.Copy(pseudotty, conn)
 				log.Info("disconnection: %v -> %v for %v", conn.RemoteAddr(), l.Addr(), vm.ID)
-				writers.DelWriter(conn)
+				writers.DelWriter(client)
 				conn.Close()
 			}()
 		}

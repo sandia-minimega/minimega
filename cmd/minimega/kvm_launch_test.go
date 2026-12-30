@@ -346,6 +346,8 @@ func TestKVMLaunchErrors(t *testing.T) {
 			"unable to create bond 0: interface 0 not found"},
 		{"bonds file", func(c *VMConfig) { c.Bonds = BondConfigs{{Name: "b0", Created: true}} }, mkdir("bonds"),
 			"unable to write bonds"},
+		{"override", func(c *VMConfig) { c.QemuOverride = QemuOverrides{{"-usb", `-usb "`}} }, nil,
+			"unable to apply qemu-override: a double quote has no end"},
 		{"QEMU not on PATH", func(c *VMConfig) { c.QemuPath = "no-such-qemu" }, nil,
 			`unable to launch VM: exec: "no-such-qemu"`},
 		{"QEMU is a folder", func(c *VMConfig) { c.QemuPath = "/" }, nil, "unable to start qemu"},

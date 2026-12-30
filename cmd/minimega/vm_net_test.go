@@ -7,8 +7,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -184,7 +186,130 @@ func TestFlushAfterFailedBridgeDestroy(t *testing.T) {
 		t.Errorf("error %q and bonds %v, want one about the bridge and the bond b0", got, vm.Bonds)
 	}
 	wantErr(t, vm.Flush(), "bridge lo is not destroyed yet")
+	if vm.Networks[0].Tap != "vmt0" || !vm.Bonds[0].Created {
+		t.Errorf("after the error: tap %q, bond %+v, want the old ones, which are on the bridge", vm.Networks[0].Tap, vm.Bonds[0])
+	}
 	wantErr(t, droid.Flush(), "unable to clean android tap vmtdroid: bridge lookup failed")
+}
+
+// Bug: a VM that stayed after a failed "vm flush" kept its destroyed taps and bonds in
+// its record, so its next start made none of them.
+func TestStartAfterFailedFlush(t *testing.T) {
+	type netVM interface {
+		VM
+		createTaps() error
+		createBonds() error
+	}
+	kvm := func(vm *KvmVM) netVM { return vm }
+	android := func(vm *KvmVM) netVM { return &AndroidVM{BaseVM: vm.BaseVM} }
+
+	for _, tc := range []struct {
+		name string
+		vm   func(vm *KvmVM) netVM
+		last NetConfig // of the interface before the last one
+		err  string
+	}{
+		{"KVM", kvm, NetConfig{Tap: "vmtgone", VLAN: 101, Bridge: "vmtgone"}, "directory not empty"},
+		{"KVM and a tap that is gone", kvm, NetConfig{Tap: "vmtgone", VLAN: 101, Bridge: "lo"}, "directory not empty"},
+		{"KVM and a bridge that stays", kvm, NetConfig{Tap: "vmt0", VLAN: 101, Bridge: "vmtbr1"}, "bridge vmtbr1 is not destroyed yet"},
+		{"Android", android, NetConfig{Tap: "vmtgone", VLAN: 101, Bridge: "vmtgone"}, "directory not empty"},
+		{"Android and a bridge that stays", android, NetConfig{Tap: "vmt0", VLAN: 101, Bridge: "vmtbr1"}, "unable to clean android tap vmt0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "flushed")
+			o := vmTNewOVS(t)
+			b := vmTKVM(t, 1, "vm0", NetConfig{VLAN: 101, Bridge: "lo"}, NetConfig{VLAN: 101, Bridge: "lo"}, NetConfig{VLAN: DisconnectedVLAN}, tc.last, NetConfig{VLAN: 101, Bridge: "lo"})
+			b.Namespace, b.UUID = ns.Name, "u"
+			b.Bonds = []BondConfig{
+				{Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 4}},
+				{Name: "named", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{1}},
+			}
+			vm := tc.vm(b)
+			ns.VMs.m[1] = vm
+			start := func() {
+				t.Helper()
+				if err := errors.Join(vm.createTaps(), vm.createBonds()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start()
+			nets, bonds := vm.GetNetworks(), vm.GetBonds()
+			b.State = VM_QUIT
+
+			// the flush cannot remove an alias that is a folder with a file
+			alias := filepath.Join(*f_base, "namespaces", ns.Name, b.UUID)
+			if err := os.MkdirAll(filepath.Join(alias, "x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stays := tc.last.Bridge == "vmtbr1"
+			if stays {
+				vmTOtherBridge(t)
+				o.fail(t, "del-br")
+				if err := bridges.DestroyBridge("vmtbr1"); err == nil {
+					t.Fatal("the destroy of the bridge succeeded")
+				}
+				t.Cleanup(func() {
+					// the clean-up of the other bridge destroys it
+					if _, err := bridges.Get("vmtbr1"); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			if got := runCmdErr(t, ns, "vm flush"); !strings.Contains(got, tc.err) {
+				t.Fatalf("flush: error %q, want %q", got, tc.err)
+			}
+			o.fail(t, "")
+
+			// the flush did not look at a tap of a bridge that stays
+			if got := vm.GetNetworks()[3].Tap; (got != "") != stays {
+				t.Errorf("tap of interface 3 after the flush = %q, want one = %v", got, stays)
+			}
+			b.Networks[3] = NetConfig{VLAN: DisconnectedVLAN}
+
+			start()
+			for i, nic := range vm.GetNetworks() {
+				if _, err := net.InterfaceByName(nic.Tap); err != nil || nic.Tap == nets[i].Tap {
+					t.Errorf("tap of interface %d = %q, %v, want a new one after %q", i, nic.Tap, err, nets[i].Tap)
+				}
+			}
+			for i, bond := range vm.GetBonds() {
+				if !vmTHasBond("lo", bond.Name) || (bond.Name == bonds[i].Name) != (i == 1) {
+					t.Errorf("bond %q, want one on the bridge, and a new name after a generated one, %q", bond.Name, bonds[i].Name)
+				}
+			}
+
+			if err := os.RemoveAll(alias); err != nil {
+				t.Fatal(err)
+			}
+			runCmdOK(t, ns, "vm flush")
+		})
+	}
+}
+
+// Bug: for a VM with no tap, the mirror commands used the empty tap name, which
+// means all taps or all mirrors, and "vm net bond" made a bond of it.
+func TestCommandsWithNoTap(t *testing.T) {
+	o, ns := netTBridge(t, 4)
+	runCmdOK(t, ns, "tap mirror vm0 1 vm0 2")
+	ns.VMs.m[1].(*KvmVM).Networks[0].Tap = ""
+
+	for _, tc := range []struct{ cmd, err string }{
+		{"tap mirror vm0 0 vm0 3", "source tap is not on bridge"},
+		{"tap mirror vm0 3 vm0 0", "destination tap is not on bridge"},
+		{"clear tap mirror vm0 0", "not a valid mirror"},
+		{"vm net bond vm0 0 active-backup active", "an interface of the bond has no tap, start vm vm0 first"},
+	} {
+		o.calls(t)
+		if got := runCmd(t, ns, tc.cmd)[0].Error; got != tc.err {
+			t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+		}
+		if got := o.calls(t); strings.Contains(got, "mirror") || strings.Contains(got, "bond") {
+			t.Errorf("%q runs\n%v\nwant no mirror or bond command", tc.cmd, got)
+		}
+	}
+	if !ns.hasName(ns.Mirrors, "vmt2") {
+		t.Error("the mirror of the other interfaces is gone")
+	}
 }
 
 // Bug: after a failed "vm net connect", the interface was on no bridge, and each
@@ -276,6 +401,45 @@ func TestNetConnectBondErrors(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("error %q, want one with %q", got, want)
 		}
+	}
+}
+
+// Bug: after a failed bond, each later start of the VM tried the same generated name,
+// which Open vSwitch can have already.
+func TestBondNameAfterFailure(t *testing.T) {
+	for _, tc := range []struct{ name, fail, err string }{
+		{"", "add-bond", "add bond failed"},
+		{"", "vlan_mode", "as QinQ"},
+		{"b0", "add-bond", "add bond failed"},
+	} {
+		t.Run(tc.name+" "+tc.fail, func(t *testing.T) {
+			o := vmTNewOVS(t)
+			_, vm := vmTOnBridge(t, o, 2)
+			vm.Bonds = BondConfigs{{Name: tc.name, Mode: "active-backup", LACP: "active", Fallback: true, QinQ: true, Interfaces: []int{0, 1}}}
+			tried := func() string {
+				t.Helper()
+				m := regexp.MustCompile(`add-bond lo (\S+)`).FindStringSubmatch(o.calls(t))
+				if m == nil {
+					t.Fatal("no add-bond command")
+				}
+				return m[1]
+			}
+
+			o.fail(t, tc.fail)
+			wantErr(t, vm.createBonds(), tc.err)
+			failed := tried()
+			if got := vm.Bonds[0]; got.Name != tc.name || got.Created {
+				t.Errorf("bond after the error: name %q, created %v, want the name %q", got.Name, got.Created, tc.name)
+			}
+
+			o.fail(t, "")
+			if err := vm.createBonds(); err != nil {
+				t.Fatal(err)
+			}
+			if got := tried(); got != vm.Bonds[0].Name || (got == failed) != (tc.name != "") || !vm.Bonds[0].Created {
+				t.Errorf("second try: name %q, bond %+v, name of the first try %q", got, vm.Bonds[0], failed)
+			}
+		})
 	}
 }
 

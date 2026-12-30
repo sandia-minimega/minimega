@@ -148,6 +148,10 @@ Three `vm config` fields pin VMs to hosts or to each other:
 - `vm config colocate <vm>` puts the VM on the same host as a VM that is
   already launched or queued.
 
+If the scheduler cannot satisfy a hint, `vm launch` fails and launches no VM,
+even in a namespace with one host. A VM counts against the `coschedule` limit
+until you flush it.
+
 For example, these commands launch `solo` on `ccc50` and keep every other VM
 off that host:
 

@@ -236,7 +236,7 @@ func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 			}
 		}
 
-		if !strings.HasPrefix(file, *f_iomBase) {
+		if !inFiles(file) {
 			file = filepath.Join(filepath.Dir(dst), file)
 		}
 
@@ -255,14 +255,15 @@ func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 	return dst, nil
 }
 
+// inFiles returns true for f_iomBase and each path below it.
+func inFiles(path string) bool {
+	rel, err := filepath.Rel(*f_iomBase, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
 // outsideFiles returns true for an absolute path that is not below f_iomBase.
 func outsideFiles(path string) bool {
-	if !filepath.IsAbs(path) {
-		return false
-	}
-
-	rel, err := filepath.Rel(*f_iomBase, path)
-	return err != nil || !filepath.IsLocal(rel)
+	return filepath.IsAbs(path) && !inFiles(path)
 }
 
 // iomRel returns file relative to f_iomBase, with no leading slash, the form
@@ -273,7 +274,7 @@ func iomRel(file string) (string, error) {
 
 	// IOMeshage assumes relative paths so trim off the f_iomBase path prefix
 	// if it exists.
-	if strings.HasPrefix(file, *f_iomBase) {
+	if inFiles(file) {
 		rel, err := filepath.Rel(*f_iomBase, file)
 		if err != nil {
 			return "", err

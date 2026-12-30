@@ -352,6 +352,11 @@ func cliTapMirrorVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return err
 	}
 
+	// CreateMirror treats an empty name as the whole bridge
+	if n1.Tap == "" {
+		return errors.New("source tap is not on bridge")
+	}
+
 	if err := br.CreateMirror(n1.Tap, n2.Tap, ns.Name); err != nil {
 		return err
 	}

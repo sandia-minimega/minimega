@@ -421,6 +421,35 @@ func TestVMSaveOfEndedVM(t *testing.T) {
 	}
 }
 
+// Bug: a vm save that QEMU refused gave a running VM the state PAUSED.
+func TestVMSaveRefused(t *testing.T) {
+	for _, state := range []VMState{VM_BUILDING, VM_RUNNING, VM_PAUSED} {
+		t.Run(state.String(), func(t *testing.T) {
+			ns := nsTNew(t, "save-refused")
+			refuse := true
+			vm, rec := nsTKVM(t, ns, 1, "vm0", state, func(cmd map[string]interface{}) interface{} {
+				if refuse && cmd["execute"] == "migrate" {
+					return map[string]interface{}{"error": map[string]interface{}{"desc": "not now"}}
+				}
+				return ret(map[string]interface{}{})
+			})
+
+			if got, want := runCmdErr(t, ns, "vm save vm0"), "migrate"; got != want {
+				t.Errorf("error %q, want %q", got, want)
+			}
+			if got := vm.GetState(); got != state {
+				t.Errorf("state after the refused save: %v, want %v", got, state)
+			}
+
+			refuse = false
+			runCmdOK(t, ns, "vm save vm0")
+			if got, n := vm.GetState(), len(rec.executed("migrate")); got != VM_PAUSED || n != 2 {
+				t.Errorf("state after the second save: %v after %v migrate commands, want %v after 2", got, n, VM_PAUSED)
+			}
+		})
+	}
+}
+
 // Bug: a start that the new QEMU refused saved no configuration, so recovery
 // skipped the VM, and its QEMU had no owner.
 func TestStartRefusedSavesConfig(t *testing.T) {

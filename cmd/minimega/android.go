@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -187,8 +188,13 @@ func (vm *AndroidVM) Stop() error {
 func (vm *AndroidVM) Flush() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
+	defer vm.forgetBonds() // even if a tap fails
 
-	for _, net := range vm.Networks {
+	// keep going after a failure so no bond is left with only some of its taps
+	var failed error
+	for i := range vm.Networks {
+		net := &vm.Networks[i]
+
 		// Android VMs can enter ERROR before taps are created. Nothing to clean
 		// up in that case.
 		if net.Tap == "" {
@@ -200,28 +206,25 @@ func (vm *AndroidVM) Flush() error {
 			if err := bridge.DestroyTap(net.Tap); err != nil {
 				log.Error("leaked android tap %v: %v", net.Tap, err)
 			}
-
-			continue
-		}
-
-		br, err := tapBridge(net.Bridge)
-		if err != nil {
+		} else if br, err := tapBridge(net.Bridge); err != nil {
 			// Be defensive during cleanup. If bridge lookup fails, still try to
 			// destroy the tap directly.
 			log.Warn("unable to get bridge %v while flushing android tap %v: %v", net.Bridge, net.Tap, err)
 
 			if err2 := bridge.DestroyTap(net.Tap); err2 != nil {
-				return fmt.Errorf("unable to clean android tap %v: bridge lookup failed: %v; direct destroy failed: %v", net.Tap, err, err2)
+				failed = cmp.Or(failed, fmt.Errorf("unable to clean android tap %v: bridge lookup failed: %v; direct destroy failed: %v", net.Tap, err, err2))
+				continue
 			}
-
-			continue
-		} else if br == nil {
-			continue
+		} else if br != nil {
+			if err := br.DestroyTap(net.Tap); err != nil {
+				log.Error("leaked android tap %v: %v", net.Tap, err)
+			}
 		}
 
-		if err := br.DestroyTap(net.Tap); err != nil {
-			log.Error("leaked android tap %v: %v", net.Tap, err)
-		}
+		net.Tap = ""
+	}
+	if failed != nil {
+		return failed
 	}
 
 	return vm.BaseVM.Flush()
@@ -424,15 +427,20 @@ func (vm *AndroidVM) launch() error {
 	vm.GRPCPort = grpcPort
 
 	logFilePath := vm.path("android-emulator.log")
+	args, err := vm.emulatorArgs(logFilePath)
+	if err != nil {
+		releaseAndroidGRPCPort(grpcPort)
+		releaseAndroidPortPair(console)
+		return vm.setErrorf("%v", err)
+	}
+	log.Debug("android emulator args for vm %v: %#v", vm.ID, args)
+
 	logFile, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		releaseAndroidGRPCPort(grpcPort)
 		releaseAndroidPortPair(console)
 		return vm.setErrorf("unable to open android emulator log: %v", err)
 	}
-
-	args := vm.emulatorArgs(logFilePath)
-	log.Debug("android emulator args for vm %v: %#v", vm.ID, args)
 
 	cmd := &exec.Cmd{
 		Path:   emulator,
@@ -470,7 +478,7 @@ func (vm *AndroidVM) launch() error {
 	return nil
 }
 
-func (vm *AndroidVM) emulatorArgs(logFilePath string) []string {
+func (vm *AndroidVM) emulatorArgs(logFilePath string) ([]string, error) {
 	args := []string{
 		"-avd", vm.AVDName,
 		"-port", strconv.Itoa(vm.ConsolePort),
@@ -491,16 +499,19 @@ func (vm *AndroidVM) emulatorArgs(logFilePath string) []string {
 
 	args = append(args, vm.ExtraArgs...)
 
-	qemuArgs := vm.androidQEMUArgs()
+	qemuArgs, err := vm.androidQEMUArgs()
+	if err != nil {
+		return nil, err
+	}
 	if len(qemuArgs) > 0 {
 		args = append(args, "-qemu")
 		args = append(args, qemuArgs...)
 	}
 
-	return args
+	return args, nil
 }
 
-func (vm *AndroidVM) androidQEMUArgs() []string {
+func (vm *AndroidVM) androidQEMUArgs() ([]string, error) {
 	vmConfig := VMConfig{
 		BaseConfig:    vm.BaseConfig,
 		KVMConfig:     vm.KVMConfig,
@@ -508,7 +519,10 @@ func (vm *AndroidVM) androidQEMUArgs() []string {
 	}
 
 	args := vmConfig.qemuArgs(vm.ID, vm.instancePath)
-	args = vmConfig.applyQemuOverrides(args)
+	args, err := vmConfig.applyQemuOverrides(args)
+	if err != nil {
+		return nil, err
+	}
 
 	log.Debug("android backend qemu args before filter for vm %v: %#v", vm.ID, args)
 
@@ -516,7 +530,7 @@ func (vm *AndroidVM) androidQEMUArgs() []string {
 
 	log.Debug("android backend qemu args after filter for vm %v: %#v", vm.ID, args)
 
-	return args
+	return args, nil
 }
 
 // filterAndroidQEMUArgs implements important argument filtering.

@@ -5,15 +5,20 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -182,6 +187,262 @@ func TestContainerConsole(t *testing.T) {
 			return errors.Is(err, os.ErrClosed)
 		})
 	}
+}
+
+// Bug: a console client that did not read blocked the output of the container and
+// the console of all other clients.
+func TestContainerConsoleClientTimeout(t *testing.T) {
+	original := containerClientTimeout
+	t.Cleanup(func() { containerClientTimeout = original })
+	containerClientTimeout = 200 * time.Millisecond
+
+	for _, network := range []string{"unix", "tcp"} {
+		t.Run(network, func(t *testing.T) {
+			var logs syncBuffer
+			log.AddLogger("ctr-test", &logs, log.INFO, false)
+			t.Cleanup(func() { log.DelLogger("ctr-test") })
+			ended := func() int { return strings.Count(logs.String(), "disconnection: ") }
+
+			vm := ctrTContainer(t, VM_RUNNING)
+			master, tty, err := pty.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			vm.console(master)
+			t.Cleanup(func() {
+				vm.launchCleanup(nil)
+				tty.Close()
+				polltest.Until(t, "the close of the terminal", func() bool {
+					_, err := master.Stat()
+					return errors.Is(err, os.ErrClosed)
+				})
+			})
+			fmt.Fprintln(tty, "before")
+			dial := func(network, addr string) net.Conn {
+				t.Helper()
+				c, err := net.Dial(network, addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Close() })
+				ctrTRead(t, c, "before")
+				return c
+			}
+			reads := dial("unix", vm.path("console"))
+			addr := vm.path("console")
+			if network == "tcp" {
+				addr = fmt.Sprintf("127.0.0.1:%d", vm.ConsolePort)
+			}
+			stalled := dial(network, addr)
+
+			var last syncBuffer
+			done := make(chan struct{})
+			reads.SetReadDeadline(time.Time{})
+			go func() {
+				defer close(done)
+				io.Copy(&last, reads)
+			}()
+
+			// write until the client that does not read is gone
+			output := []byte(strings.Repeat("x", 4096))
+			for ended() == 0 {
+				if err := tty.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tty.Write(output); err != nil {
+					t.Fatalf("output of the container: %v", err)
+				}
+			}
+			stalled.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.Copy(io.Discard, stalled); errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Error("the client that does not read is still connected")
+			}
+			if n := strings.Count(logs.String(), "does not read"); n != 1 {
+				t.Errorf("%d warnings, want 1: %v", n, logs.String())
+			}
+
+			fmt.Fprintln(tty, "after")
+			polltest.Until(t, "the other client reads the output", func() bool { return strings.Contains(last.String(), "after") })
+			reads.Close()
+			<-done
+			polltest.Until(t, "the end of the other client", func() bool { return ended() == 2 })
+		})
+	}
+}
+
+// A console client that reads slowly stays connected, also when one write takes
+// longer than the limit.
+func TestConsoleClientSlowReader(t *testing.T) {
+	l, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	reader, err := net.Dial("unix", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.(*net.UnixConn).SetWriteBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+
+	const size = 64 << 10
+	client := &consoleClient{Conn: conn, timeout: 500 * time.Millisecond}
+	start, done := time.Now(), make(chan error, 1)
+	go func() {
+		n, err := client.Write(make([]byte, size))
+		if err == nil && time.Since(start) < client.timeout {
+			err = errors.New("the write did not take longer than the limit")
+		} else if n != size {
+			err = fmt.Errorf("wrote %d bytes: %w", n, err)
+		}
+		done <- err
+	}()
+
+	buf := make([]byte, 1024)
+	for got := 0; got < size; {
+		time.Sleep(10 * time.Millisecond) // a slow client, not an order of events
+		n, err := reader.Read(buf)
+		if err != nil {
+			t.Fatalf("read after %d bytes: %v", got, err)
+		}
+		got += n
+	}
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
+// ctrTConn is a connection that hands each Write to write.
+type ctrTConn struct {
+	net.Conn
+	write  func(p []byte) (int, error)
+	closed atomic.Bool
+}
+
+func (c *ctrTConn) Write(p []byte) (int, error)      { return c.write(p) }
+func (c *ctrTConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *ctrTConn) Close() error                     { c.closed.Store(true); return nil }
+func (c *ctrTConn) RemoteAddr() net.Addr             { return &net.UnixAddr{} }
+func (c *ctrTConn) LocalAddr() net.Addr              { return &net.UnixAddr{} }
+
+// Bug: the scrollback of a new console client could go into the middle of the output
+// when the client read slowly.
+func TestConsoleClientTwoWriters(t *testing.T) {
+	t.Run("short writes", func(t *testing.T) {
+		var mu sync.Mutex
+		var got []byte
+		client := &consoleClient{timeout: time.Minute, Conn: &ctrTConn{write: func(p []byte) (int, error) {
+			defer runtime.Gosched() // the other writer is next, if it can write
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, p[0])
+			if len(p) > 1 {
+				return 1, os.ErrDeadlineExceeded
+			}
+			return 1, nil
+		}}}
+
+		var ready, done sync.WaitGroup
+		for _, c := range []byte("ab") {
+			ready.Add(1)
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				ready.Done()
+				ready.Wait()
+				if n, err := client.Write(bytes.Repeat([]byte{c}, 4096)); n != 4096 || err != nil {
+					t.Errorf("write of %c = %d, %v, want 4096 bytes", c, n, err)
+				}
+			}()
+		}
+		done.Wait()
+		if len(got) != 8192 || len(slices.Compact(got)) != 2 {
+			t.Errorf("the client got %d bytes, and the writes are mixed: %.40q", len(got), got)
+		}
+	})
+
+	// the wait for the first writer does not count for the limit of the second
+	t.Run("long first write", func(t *testing.T) {
+		const limit = 500 * time.Millisecond
+		var calls atomic.Int32
+		first := make(chan struct{})
+		conn := &ctrTConn{write: func(p []byte) (int, error) {
+			switch calls.Add(1) {
+			case 1:
+				close(first)
+				time.Sleep(limit * 6 / 5) // a slow client, not an order of events
+			case 2:
+				return 0, os.ErrDeadlineExceeded
+			}
+			return len(p), nil
+		}}
+		client := &consoleClient{timeout: limit, Conn: conn}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.Write([]byte("output"))
+			done <- err
+		}()
+		<-first
+		_, err := client.Write([]byte("scrollback"))
+		if err := errors.Join(<-done, err); err != nil || conn.closed.Load() {
+			t.Errorf("writes: %v, closed = %v, want both writes and an open connection", err, conn.closed.Load())
+		}
+	})
+
+	// a client that does not read costs one limit, not one for each writer
+	t.Run("client that does not read", func(t *testing.T) {
+		conn, reader := net.Pipe()
+		defer reader.Close()
+		client := &consoleClient{timeout: 100 * time.Millisecond, Conn: conn}
+
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := client.Write([]byte("output"))
+				errs <- err
+			}()
+		}
+		polltest.Within(t, "the writes", func() {
+			err := errors.Join(<-errs, <-errs)
+			if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("writes: %v, want one timeout and one closed connection", err)
+			}
+		})
+	})
+
+	// the end of the container closes the connection of each client
+	t.Run("close", func(t *testing.T) {
+		conn, reader := net.Pipe()
+		defer reader.Close()
+		client := &consoleClient{timeout: time.Hour, Conn: conn}
+
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := client.Write([]byte("output"))
+				errs <- err
+			}()
+		}
+		if _, err := reader.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		polltest.Within(t, "the writes", func() {
+			client.Close()
+			for range 2 {
+				if err := <-errs; !errors.Is(err, io.ErrClosedPipe) {
+					t.Errorf("write: %v, want %v", err, io.ErrClosedPipe)
+				}
+			}
+		})
+	})
 }
 
 // Bug: a console client that did not read kept the terminal and all other
@@ -529,6 +790,33 @@ func TestContainerOverlayUnmountRetries(t *testing.T) {
 				t.Errorf("instance folder after the flush: %v", err)
 			}
 		})
+	}
+}
+
+// Bug: a container that stayed after a failed "vm flush" had no overlay any more, and
+// its next start did not mount it again.
+func TestContainerStartAfterFailedFlush(t *testing.T) {
+	unmount := containerUnmount
+	t.Cleanup(func() { containerUnmount = unmount })
+	containerUnmount = func(string, int) error { return nil }
+	mounts := filepath.Join(t.TempDir(), "mounts")
+	nsTTool(t, "mount", "echo mount >> "+mounts)
+
+	vm := ctrTContainer(t, VM_QUIT)
+	vm.Tags = map[string]string{}
+	vm.Snapshot, vm.overlay, vm.effectivePath = true, true, vm.path("fs")
+	// the flush cannot remove an alias that is a folder with a file
+	ctrTWrite(t, filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID, "x"), "")
+	wantErr(t, vm.Flush(), "directory not empty")
+
+	// each start stops after the overlay, and the second one has an overlay
+	setContainerInit(t, nil)
+	ctrTWrite(t, vm.path("uuid/file"), "")
+	for range 2 {
+		wantErr(t, vm.Start(), "uuid: open")
+		if got, err := os.ReadFile(mounts); string(got) != "mount\n" || !vm.overlay {
+			t.Errorf("mounts %q, %v, and overlay = %v, want one mount", got, err, vm.overlay)
+		}
 	}
 }
 

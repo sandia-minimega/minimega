@@ -613,8 +613,7 @@ func FuzzReadVMConfig(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, s string) {
 		// networks allocates VLANs and can start QEMU, disks can download a
-		// URL, and a written bond has no name that starts with mega_bond. A write
-		// changes text that is not valid UTF-8.
+		// URL, and a write drops a generated bond name and changes invalid UTF-8
 		if strings.Contains(s, "networks") || strings.Contains(s, "disks") || strings.Contains(s, "mega_bond") || !utf8.ValidString(s) {
 			t.Skip()
 		}

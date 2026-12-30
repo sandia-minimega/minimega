@@ -98,7 +98,7 @@ func tarSource(dir string) string {
 // fetchTarball returns a tarball's local path, fetching it via iomeshage if it
 // is relative or in the iomeshage directory.
 func fetchTarball(path, updatee string) (string, error) {
-	if !filepath.IsAbs(path) || strings.HasPrefix(path, *f_iomBase) {
+	if !filepath.IsAbs(path) || inFiles(path) {
 		return iomHelper(path, updatee)
 	}
 

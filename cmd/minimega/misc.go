@@ -26,6 +26,7 @@ import (
 	"text/tabwriter"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -117,41 +118,47 @@ func randomMac() (string, error) {
 	return "", fmt.Errorf("no usable MAC generated in %v attempts", randomMACAttempts)
 }
 
+var errOpenQuote = errors.New("a double quote has no end")
+
 // Return a slice of strings, split on whitespace, not unlike strings.Fields(),
 // except that quoted fields are grouped.
 //
-//	Example: a b "c d"
-//	will return: ["a", "b", "c d"]
-func fieldsQuoteEscape(c string, input string) []string {
-	log.Debug("fieldsQuoteEscape splitting on %v: %v", c, input)
-	f := strings.Fields(input)
+//	Example: a b "c d" e="f g"
+//	will return: ["a", "b", "c d", "e=f g"]
+func fieldsQuoteEscape(input string) ([]string, error) {
+	log.Debug("fieldsQuoteEscape splitting: %q", input)
 	var ret []string
-	trace := false
-	temp := ""
+	var field strings.Builder
+	var inField, open bool
 
-	for _, v := range f {
-		if trace {
-			if strings.Contains(v, c) {
-				trace = false
-				temp += " " + trimQuote(c, v)
-				ret = append(ret, temp)
-			} else {
-				temp += " " + v
-			}
-		} else if strings.Contains(v, c) {
-			temp = trimQuote(c, v)
-			if strings.HasSuffix(v, c) {
-				// special case, single word like 'foo'
-				ret = append(ret, temp)
-			} else {
-				trace = true
-			}
-		} else {
-			ret = append(ret, v)
+	flush := func() {
+		if inField {
+			ret = append(ret, field.String())
+			field.Reset()
+			inField = false
 		}
 	}
+
+	for len(input) > 0 {
+		r, n := utf8.DecodeRuneInString(input)
+		if !open && unicode.IsSpace(r) {
+			flush()
+		} else {
+			inField = true
+			if r == '"' {
+				open = !open
+			} else {
+				field.WriteString(input[:n])
+			}
+		}
+		input = input[n:]
+	}
+	if open {
+		return nil, errOpenQuote
+	}
+	flush()
 	log.Debug("generated: %#v", ret)
-	return ret
+	return ret, nil
 }
 
 // splitArgs splits a line of arguments that quoteArg wrote. It unquotes an
@@ -181,20 +188,6 @@ func splitArgs(line string) []string {
 	}
 
 	return res
-}
-
-func trimQuote(c string, input string) string {
-	if c == "" {
-		log.Errorln("cannot trim empty space")
-		return ""
-	}
-	var ret string
-	for _, v := range input {
-		if v != rune(c[0]) {
-			ret += string(v)
-		}
-	}
-	return ret
 }
 
 func unescapeString(input []string) string {

@@ -5,12 +5,14 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
 )
@@ -144,9 +146,17 @@ func TestBondConfigForms(t *testing.T) {
 		t.Errorf("String() = %q, want %q", got, want)
 	}
 
-	short := BondConfig{Mode: "active-backup", LACP: defaultLACP, Fallback: true, Interfaces: []int{0, 1}}
-	if got, want := short.String(), "0,1,active-backup"; got != want {
-		t.Errorf("String() = %q, want %q", got, want)
+	// the text has the default LACP mode only for a name that looks like one
+	for name, want := range map[string]string{
+		"":     "0,1,active-backup",
+		"b0":   "0,1,active-backup,b0",
+		"qinq": "0,1,active-backup,qinq,qinq",
+		"OFF":  "0,1,active-backup,active,OFF",
+	} {
+		short := BondConfig{Name: name, Mode: "active-backup", LACP: defaultLACP, Fallback: true, QinQ: name == "qinq", Interfaces: []int{0, 1}}
+		if got := short.String(); got != want {
+			t.Errorf("String() = %q, want %q", got, want)
+		}
 	}
 
 	for _, tc := range []struct{ spec, want string }{
@@ -167,6 +177,58 @@ func TestBondConfigForms(t *testing.T) {
 			wantErr(t, err, tc.want)
 		})
 	}
+}
+
+// Bug: the saved form of a bond lost a name such as off or mega_bond_wan, and a
+// name such as off changed the LACP mode.
+func TestBondConfigsSavedForm(t *testing.T) {
+	nets := make(NetConfigs, 4)
+	for i := range nets {
+		nets[i] = NetConfig{Alias: "lan", VLAN: 100, Bridge: "br"}
+	}
+
+	options := slices.Concat(bondModes, lacpModes, []string{"", "OFF", "Active", "qinq", "QinQ", "no-lacp-fallback", "off,b0",
+		"mega_bond", "mega_bond_wan", "mega_bond3", "mega_bond3a", "0", "b0"})
+	name := rapid.OneOf(rapid.SampledFrom(options), rapid.StringMatching(`[a-zA-Z0-9_.:= "'#-]{0,15}`))
+
+	rapid.Check(t, func(rt *rapid.T) {
+		var bonds, want BondConfigs
+		for i := range rapid.IntRange(1, 3).Draw(rt, "bonds") {
+			b := BondConfig{
+				Name:       name.Draw(rt, fmt.Sprint("name", i)),
+				Mode:       rapid.SampledFrom(bondModes).Draw(rt, fmt.Sprint("mode", i)),
+				LACP:       rapid.SampledFrom(lacpModes).Draw(rt, fmt.Sprint("lacp", i)),
+				Fallback:   rapid.Bool().Draw(rt, fmt.Sprint("fallback", i)),
+				QinQ:       rapid.Bool().Draw(rt, fmt.Sprint("qinq", i)),
+				Interfaces: rapid.SliceOfNDistinct(rapid.IntRange(0, len(nets)-1), 1, len(nets), rapid.ID).Draw(rt, fmt.Sprint("ifaces", i)),
+				Bridge:     "br",
+				VLAN:       100,
+			}
+			// minimega refuses these bonds
+			if checkBondName(b.Name) != nil || b.Mode == "balance-tcp" && b.LACP == "off" {
+				continue
+			}
+			bonds = append(bonds, b)
+
+			// a new launch generates the name again
+			if b.Name == "mega_bond3" {
+				b.Name = ""
+			}
+			want = append(want, b)
+		}
+
+		var text strings.Builder
+		if err := bonds.WriteConfig(&text); err != nil {
+			rt.Fatal(err)
+		}
+		got := BaseConfig{Networks: nets}
+		if err := got.ReadFieldConfig(strings.NewReader(text.String()), "bonds", "", nil); err != nil {
+			rt.Fatalf("%q: %v", text.String(), err)
+		}
+		if d := cmp.Diff(want, got.Bonds, cmpopts.IgnoreUnexported(BondConfig{}), cmpopts.IgnoreFields(BondConfig{}, "Raw"), cmpopts.EquateEmpty()); d != "" {
+			rt.Fatalf("%q (-want +got):\n%s", text.String(), d)
+		}
+	})
 }
 
 func FuzzParseNetConfig(f *testing.F) {
@@ -213,6 +275,8 @@ func FuzzParseBondConfig(f *testing.F) {
 		"0,1,active-backup,",
 		"active-backup,active,qinq",
 		"0,1,balance-tcp,OFF,off",
+		"0,1,active-backup,active,OFF",
+		"0,1,balance-tcp,mega_bond_wan",
 		"1,active-backup,no-lacp-fallback",
 		"-1,0,active-backup",
 	} {
@@ -235,9 +299,8 @@ func FuzzParseBondConfig(f *testing.F) {
 			t.Fatalf("%q has no interfaces", s)
 		}
 
-		// String loses the name when it looks like an option or a generated name
-		name := strings.ToLower(c.Name)
-		if slices.Contains(lacpModes, name) || strings.HasPrefix(name, "mega_bond") {
+		// String has no generated name
+		if isGeneratedBond(c.Name) {
 			return
 		}
 

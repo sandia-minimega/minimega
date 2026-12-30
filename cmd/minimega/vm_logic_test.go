@@ -56,6 +56,7 @@ func TestCloneBondRecord(t *testing.T) {
 		{"qinq of the bond", BondConfig{Mode: "active-backup", LACP: "active", Fallback: true, QinQ: true, Interfaces: []int{0, 1}, Raw: "0,1,active-backup,qinq"}, "0,1,active-backup,qinq"},
 		{"qinq of vm net bond", BondConfig{Mode: "active-backup", LACP: "active", Fallback: true, QinQ: true, Interfaces: []int{0, 1}}, "0,1,active-backup,qinq"},
 		{"name like a generated one", BondConfig{Name: "mega_bond_wan", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}, "0,1,active-backup,mega_bond_wan"},
+		{"name like an option", BondConfig{Name: "off", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}, "0,1,active-backup,active,off"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vm := vmTKVM(t, 1, "vm0", NetConfig{Alias: "100", VLAN: 100}, NetConfig{Alias: "100", VLAN: 100})
@@ -67,7 +68,7 @@ func TestCloneBondRecord(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want.Raw = strings.TrimSuffix(tc.want, ",mega_bond_wan") // the text of a bond never has such a name
+			want.Raw = tc.want
 			if d := cmp.Diff(BondConfigs{*want}, ns.vmConfig.Bonds, vmcTConfigOpts); d != "" {
 				t.Errorf("bonds of the clone (-want +got):\n%s", d)
 			}
@@ -369,6 +370,9 @@ func TestVMNetworkErrors(t *testing.T) {
 		{"vm net bond vm0 0,1 active-backup active", "interfaces being bonded are not on the same bridge"},
 		{"vm net bond vm0 0,9 active-backup active", "interface 9 not found for vm vm0"},
 		{"vm net bond vm0 0 active-backup active", "no switch"},
+		{"vm net bond vm0 0,1 active-backup active name QinQ", "invalid bond name: QinQ"},
+		{"vm net bond vm0 0,1 active-backup active no-lacp-fallback name no-lacp-fallback", "invalid bond name: no-lacp-fallback"},
+		{"vm net bond vm0 0,1 active-backup active name a,b", "invalid bond name: a,b"},
 		{"clear vm net bond vm0 nosuch", "bond nosuch doesn't exist on VM vm0"},
 		{"clear vm net bond vm0", ""},
 		{"qos add vm0 3 loss 5", "invalid tap index specified: 3"},
@@ -524,18 +528,16 @@ type vmTStuckVM struct{ *vmcTVM }
 
 func (v *vmTStuckVM) Disconnect(*ron.Server) error { return errors.New("stuck") }
 
-// Flush keeps a VM that cannot leave cc. FlushAll deletes it.
+// A flush keeps a VM that cannot leave cc.
 func TestFlushDisconnectError(t *testing.T) {
-	rec := &vmcTCalls{}
-	k := vmTKVM(t, 1, "vm0")
-	k.State = VM_QUIT
-	ns := vmcTNamespace(t, &vmTStuckVM{&vmcTVM{KvmVM: k, rec: rec}})
+	for _, cmd := range []string{"vm flush vm0", "vm flush all", "vm flush"} {
+		rec := &vmcTCalls{}
+		k := vmTKVM(t, 1, "vm0")
+		k.State = VM_QUIT
+		ns := vmcTNamespace(t, &vmTStuckVM{&vmcTVM{KvmVM: k, rec: rec}})
 
-	if got := runCmdErr(t, ns, "vm flush vm0"); got != "stuck" || len(rec.calls) != 0 || len(vmcTIDs(ns)) != 1 {
-		t.Errorf("flush of one VM: error %q, calls %q, VMs %v", got, rec.calls, vmcTIDs(ns))
-	}
-	runCmdOK(t, ns, "vm flush")
-	if len(rec.calls) != 1 || len(vmcTIDs(ns)) != 0 {
-		t.Errorf("flush of all VMs: calls %q, VMs %v", rec.calls, vmcTIDs(ns))
+		if got := runCmdErr(t, ns, cmd); got != "stuck" || len(rec.calls) != 0 || len(vmcTIDs(ns)) != 1 {
+			t.Errorf("%v: error %q, calls %q, VMs %v", cmd, got, rec.calls, vmcTIDs(ns))
+		}
 	}
 }

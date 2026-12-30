@@ -259,7 +259,10 @@ func TestSaveNameLoads(t *testing.T) {
 				runCmdOK(t, ns, "vm config disks "+quoteArg(disks[0]))
 				t.Cleanup(func() { ns.vmConfig = NewVMConfig() })
 
-				args := ns.vmConfig.applyQemuOverrides(ns.vmConfig.qemuArgs(1, "/i"))
+				args, err := ns.vmConfig.applyQemuOverrides(ns.vmConfig.qemuArgs(1, "/i"))
+				if err != nil {
+					t.Fatal(err)
+				}
 				incoming := args[slices.Index(args, "-incoming")+1]
 				if got, want := nsTShellPath(t, incoming, "exec:cat "), dir+"/x.state"; got != want {
 					t.Errorf("%q reads from %q, want %q", incoming, got, want)
@@ -1030,6 +1033,58 @@ func TestDestroyAllNamespacesErrors(t *testing.T) {
 	}
 }
 
+// nsTNoDisconnect is a VM that cannot leave cc.
+type nsTNoDisconnect struct{ VM }
+
+func (nsTNoDisconnect) Disconnect(*ron.Server) error { return errors.New("stuck") }
+
+// A VM that minimega cannot flush does not keep its namespace. A VM that cannot
+// leave cc also loses its files.
+func TestClearNamespaceFlushError(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		disconnect bool // the disconnect fails, and not the flush
+		want       string
+	}{
+		{"flush", false, "clogged vm 1: "},
+		{"disconnect", true, "unable to disconnect to cc for vm 1: stuck"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "a")
+			vm := testFlushableKVM(t, 1, "vm0", ns.Name, VM_QUIT)
+			alias := filepath.Join(*f_base, "namespaces", ns.Name, vm.UUID)
+			ns.VMs.m[1] = vm
+			if tc.disconnect {
+				ns.VMs.m[1] = nsTNoDisconnect{vm}
+			} else {
+				// the flush cannot remove an alias that is a folder with a file
+				if err := os.Remove(alias); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(alias, "x"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			logs := nsTLog(t, log.ERROR)
+
+			runCmdOK(t, nil, "clear namespace a")
+			if got := ListNamespaces(); slices.Contains(got, "a") {
+				t.Errorf("namespaces = %v, want no a", got)
+			}
+			if got := logs.String(); !strings.Contains(got, tc.want) {
+				t.Errorf("errors in the log: %q, want %q", got, tc.want)
+			}
+			if tc.disconnect {
+				for _, path := range []string{vm.instancePath, alias} {
+					if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("%v after the end of the namespace: %v, want it gone", path, err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestDestroyUnknownNamespace(t *testing.T) {
 	nsTRegistry(t)
 
@@ -1165,6 +1220,26 @@ func TestScheduleNames(t *testing.T) {
 	}
 }
 
+// The IDs of the VMs have the order of the launch commands, also for a large
+// entry after a small one.
+func TestScheduleIDs(t *testing.T) {
+	ns := nsTNew(t, "ids")
+	ns.vmConfig.QemuPath = "/no/such/qemu"
+
+	// the VMs stay in the namespace, in the error state
+	for _, cmd := range []string{"ns queueing true", "vm launch kvm c", "vm launch kvm b[1-3]", "vm launch kvm a[1-2]", "vm launch"} {
+		runCmdOK(t, ns, cmd)
+	}
+
+	var got []string
+	for _, id := range slices.Sorted(maps.Keys(ns.VMs.m)) {
+		got = append(got, ns.VMs.m[id].GetName())
+	}
+	if diff := cmp.Diff([]string{"c", "b1", "b2", "b3", "a1", "a2"}, got); diff != "" {
+		t.Errorf("VMs in the order of their IDs (-want +got):\n%s", diff)
+	}
+}
+
 // A VM that is colocated with a launched VM goes to its host, and the queue
 // does not change.
 func TestScheduleColocateLaunched(t *testing.T) {
@@ -1219,6 +1294,19 @@ func TestScheduleOnHosts(t *testing.T) {
 			"vm config schedule kn1", "vm launch kvm 2",
 			"vm config schedule kn2", "vm launch kvm 2",
 		}, map[string][]string{"this": nil, "kn1": {"vm-0", "vm-1"}, "kn2": {"vm-2", "vm-3"}}},
+		// Bug: a VM with no name got the name of a VM on a different host.
+		{"generated names and a launched VM", []string{
+			"vm config schedule kn1", "vm launch kvm vm-0,VM-2",
+			"vm config schedule kn2", "vm launch kvm 3",
+		}, map[string][]string{"this": nil, "kn1": {"VM-2", "vm-0"}, "kn2": {"vm-1", "vm-3", "vm-4"}}},
+		{"generated names and a queued VM", []string{
+			"vm config schedule kn1", "vm launch kvm vm-0", "ns queueing true", "vm launch kvm vm-2",
+			"vm config schedule kn2", "vm launch kvm 2", "ns schedule dry-run", "ns schedule",
+		}, map[string][]string{"this": nil, "kn1": {"vm-0", "vm-2"}, "kn2": {"vm-1", "vm-3"}}},
+		{"generated names and a host that is new after the dry run", []string{
+			"vm config schedule kn1", "vm launch kvm vm-0", "ns del-hosts kn1", "ns queueing true",
+			"vm config schedule kn2", "vm launch kvm 1", "ns schedule dry-run", "ns add-hosts kn1", "ns schedule",
+		}, map[string][]string{"this": nil, "kn1": {"vm-0"}, "kn2": {"vm-1"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns := nsTNew(t, "schedulehosts")
@@ -1244,6 +1332,93 @@ func TestScheduleOnHosts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Bug: a VM with no name got the name of a VM of a different launch that still
+// waited for its files.
+func TestScheduleNamesInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cmds   []string // the last one waits for the file slow
+		during []string // while it waits
+		want   map[string][]string
+	}{
+		{"name of an earlier launch", []string{
+			"vm config schedule localhost", "vm config kernel slow", "vm launch kvm vm-0",
+		}, []string{
+			// the end of a launch with the same name does not free the name
+			"vm config schedule kn1", "vm config kernel bad", "vm launch kvm VM-0",
+			"clear vm config kernel", "vm launch kvm 1",
+		}, map[string][]string{"this": {"vm-0"}, "kn1": {"vm-1"}}},
+		{"name of a later launch", []string{
+			"ns queueing true", "vm config schedule localhost", "vm config kernel slow", "vm launch kvm a",
+			"clear vm config kernel", "vm launch kvm 1", "ns queueing false", "vm launch",
+		}, []string{
+			"vm config schedule kn1", "vm launch kvm vm-0",
+		}, map[string][]string{"this": {"a", "vm-1"}, "kn1": {"vm-0"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "inflight")
+			net := meshTStart(t)
+			hosts := map[string]*Namespace{"this": ns, "kn1": meshTHost(t, net, ns, "kn1")}
+
+			waits, arrived := make(chan struct{}), make(chan struct{})
+			old := getFile
+			t.Cleanup(func() { getFile = old })
+			getFile = func(file, _ string) (string, error) {
+				if filepath.Base(file) == "bad" {
+					return "", errors.New("no such file")
+				}
+				close(waits)
+				<-arrived
+				return "", nil
+			}
+
+			// the VMs stay in the namespace, in the error state
+			ns.vmConfig.QemuPath = "/no/such/qemu"
+			last := len(tc.cmds) - 1
+			for _, cmd := range tc.cmds[:last] {
+				runCmdOK(t, ns, cmd)
+			}
+			launched := make(chan struct{})
+			go func() {
+				defer close(launched)
+				runCmd(t, ns, tc.cmds[last])
+			}()
+			<-waits
+			for _, cmd := range tc.during {
+				runCmdOK(t, ns, cmd)
+			}
+			close(arrived)
+			<-launched
+
+			got := map[string][]string{}
+			for host, ns := range hosts {
+				for _, vm := range ns.VMs.m {
+					got[host] = append(got[host], vm.GetName())
+				}
+				slices.Sort(got[host])
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("VMs of each host (-want +got):\n%s", diff)
+			}
+			if len(ns.launchNames) != 0 {
+				t.Errorf("%d launches still have names", len(ns.launchNames))
+			}
+		})
+	}
+}
+
+// The counter of a namespace that ends gives only 0.
+func TestNextVMNameStopped(t *testing.T) {
+	ns := nsTNew(t, "stopped")
+	ns.vmID.Stop()
+
+	polltest.Within(t, "a name", func() {
+		if got := ns.nextVMName(map[string]bool{"vm-0": true}); got != "vm-0" {
+			t.Errorf("name = %q, want vm-0", got)
+		}
+	})
 }
 
 // Two launches at the same time launched each queued VM two times.

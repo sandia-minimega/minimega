@@ -301,7 +301,10 @@ func TestAndroidEmulatorArgs(t *testing.T) {
 
 	vm.ConsolePort = 5554
 
-	args := vm.emulatorArgs("/tmp/android-emulator.log")
+	args, err := vm.emulatorArgs("/tmp/android-emulator.log")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	wantPrefix := []string{
 		"-avd", "Pixel_9a",
@@ -350,7 +353,10 @@ func TestAndroidEmulatorArgsAddsGRPCWhenPortSet(t *testing.T) {
 	vm.ConsolePort = 5554
 	vm.GRPCPort = 8554
 
-	args := vm.emulatorArgs("/tmp/android-emulator.log")
+	args, err := vm.emulatorArgs("/tmp/android-emulator.log")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if !containsArgPair(args, "-grpc", "8554") {
 		t.Fatalf("expected -grpc 8554 in args: %#v", args)
@@ -368,7 +374,10 @@ func TestAndroidEmulatorArgsNoGRPCWhenPortZero(t *testing.T) {
 
 	vm.ConsolePort = 5554
 
-	args := vm.emulatorArgs("/tmp/android-emulator.log")
+	args, err := vm.emulatorArgs("/tmp/android-emulator.log")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if containsArg(args, "-grpc") {
 		t.Fatalf("did not expect -grpc in args before launch: %#v", args)
@@ -735,7 +744,11 @@ fi
 	if vm.Disks[0].SnapshotPath == "" {
 		t.Fatal("relaunch skipped the disk snapshot")
 	}
-	for _, a := range vm.androidQEMUArgs() {
+	args, err := vm.androidQEMUArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range args {
 		if strings.Contains(a, base) {
 			t.Fatalf("qemu args reference base image %q: %v", base, a)
 		}

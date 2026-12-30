@@ -42,6 +42,8 @@ To enable/disable CPU affinity support for VMs in the namespace:
 
 	optimize affinity [true,false]
 
+If affinity cannot be set for a VM, it is cleared for all VMs and disabled.
+
 To set a CPU set filter for the affinity scheduler, for example (to use only
 CPUs 1, 2-20):
 

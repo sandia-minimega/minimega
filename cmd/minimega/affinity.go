@@ -50,32 +50,55 @@ func (ns *Namespace) setAffinityFilter(cpus []string) {
 }
 
 // enableAffinity applies affinity to all VMs in the namespace. If affinity was
-// already assigned to some VMs, they will be reassigned.
+// already assigned to some VMs, they will be reassigned. On error, affinity is
+// disabled.
 func (ns *Namespace) enableAffinity() error {
 	// clear previous affinity
 	ns.initAffinity()
 
 	err := ns.Apply(Wildcard, func(vm VM, _ bool) (bool, error) {
-		return true, ns.addAffinity(vm)
+		return true, ns.pinVM(vm)
 	})
 
-	if err == nil {
-		ns.affinityMu.Lock()
-		ns.affinityEnabled = true
-		ns.affinityMu.Unlock()
+	ns.affinityMu.Lock()
+	ns.affinityEnabled = true
+	ns.affinityMu.Unlock()
+
+	if err != nil {
+		// affinity stays enabled if a VM fails to reset, so a retry can reset it
+		return errors.Join(err, ns.disableAffinity())
 	}
 
-	return err
+	return nil
+}
+
+// pinVM adds affinity to a VM that has a process. An exited VM keeps its PID,
+// which the kernel may have reused.
+func (ns *Namespace) pinVM(vm VM) error {
+	pid := vm.GetPID()
+	if pid == 0 || vm.GetState()&VM_KILLABLE == 0 {
+		return nil
+	}
+
+	err := ns.addAffinity(vm)
+	if err != nil && syscall.Kill(pid, 0) == syscall.ESRCH {
+		log.Warn("unable to set affinity for exited %v: %v", pid, err)
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("unable to set affinity of vm %v: %w", vm.GetName(), err)
+	}
+
+	return nil
 }
 
 // addAffinity adds affinity to a single VM. A VM that has a CPU keeps it.
 func (ns *Namespace) addAffinity(vm VM) error {
+	pid := vm.GetPID() // takes the VM lock, so call before affinityMu
+
 	ns.affinityMu.Lock()
 	defer ns.affinityMu.Unlock()
 
-	pid := vm.GetPID()
-
-	// a VM whose start was refused stays in BUILDING, and its next start comes here
+	// a VM whose start failed stays BUILDING, and its next start comes here
 	for cpu, pids := range ns.affinityCPUSets {
 		if slices.Contains(pids, pid) {
 			return setAffinity(cpu, pid)
@@ -99,11 +122,25 @@ func (ns *Namespace) addAffinity(vm VM) error {
 	}
 
 	if err := setAffinity(cpu, pid); err != nil {
+		// taskset may have pinned some threads before failing
+		if err := clearAffinity(pid); err != nil {
+			log.Warn("unable to clear affinity for %v: %v", pid, err)
+		}
 		return err
 	}
 
 	ns.affinityCPUSets[cpu] = append(ns.affinityCPUSets[cpu], pid)
 	return nil
+}
+
+// dropAffinity removes the PID of an exited VM from the CPU sets.
+func (ns *Namespace) dropAffinity(pid int) {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
+	for cpu, pids := range ns.affinityCPUSets {
+		ns.affinityCPUSets[cpu] = slices.DeleteFunc(pids, func(p int) bool { return p == pid })
+	}
 }
 
 func (ns *Namespace) disableAffinity() error {

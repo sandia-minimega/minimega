@@ -202,7 +202,7 @@ func diskCreate(format, dst, size string) error {
 
 // diskSnapshot creates a new image, dst, using src as the backing image.
 func diskSnapshot(src, dst string) error {
-	if !strings.HasPrefix(src, *f_iomBase) {
+	if !inFiles(src) {
 		log.Warn("minimega expects backing images to be in the files directory")
 	}
 
@@ -243,7 +243,7 @@ func diskRebase(image, backing string, unsafe bool) error {
 	args := []string{"qemu-img", "rebase"}
 
 	if backing != "" {
-		if !strings.HasPrefix(backing, *f_iomBase) {
+		if !inFiles(backing) {
 			log.Warn("minimega expects backing images to be in the files directory")
 		}
 

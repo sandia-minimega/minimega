@@ -80,7 +80,7 @@ generated [command reference](../reference/minimega.md) is authoritative.
 | `filesystem` | path | none (required) | Root filesystem directory to run in. | [`vm config filesystem`](../reference/minimega.md#vm-config-filesystem) |
 | `init` | program and arguments | `/init` | Program to exec as PID 1, relative to the filesystem root. | [`vm config init`](../reference/minimega.md#vm-config-init) |
 | `preinit` | program | none | Program run as root before isolation (cgroups, capabilities, chroot) is applied. It must exit before the VM can start. | [`vm config preinit`](../reference/minimega.md#vm-config-preinit) |
-| `hostname` | string | VM name | Hostname set before `init` runs. | [`vm config hostname`](../reference/minimega.md#vm-config-hostname) |
+| `hostname` | string | VM name | Hostname set before `init` runs, at most 64 characters. | [`vm config hostname`](../reference/minimega.md#vm-config-hostname) |
 | `fifos` | integer | `0` | Named pipes shared with the host: `fifo<n>` in the instance directory, `/dev/fifos/fifo<n>` in the container. | [`vm config fifos`](../reference/minimega.md#vm-config-fifos) |
 | `volume <target> <source>` | map | empty | Host directory to bind-mount at `<target>` inside the container. A repeated target replaces the earlier mapping. | [`vm config volume`](../reference/minimega.md#vm-config-volume) |
 

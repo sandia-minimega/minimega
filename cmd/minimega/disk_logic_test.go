@@ -538,6 +538,12 @@ func TestDiskInjectExtractCommands(t *testing.T) {
 			tree:  []string{"b", "old"},
 		},
 		{
+			name:  "inject with a quote inside an option",
+			cmd:   `disk inject img:none options "-o context=\"a,b\",ro -v" files DIR/src/f:b`,
+			calls: []string{connect, "mount -o context=a,b,ro -v DIR/dev/nbd0 MNT", "blockdev --flushbufs DIR/dev/nbd0", "unmount", "disconnect"},
+			tree:  []string{"b", "old"},
+		},
+		{
 			name: "inject below a link loop",
 			cmd:  "disk inject img files DIR/src/f:/loop/x",
 			setup: func(t *testing.T, h *diskTHost) {
@@ -597,6 +603,9 @@ func TestDiskInjectExtractCommands(t *testing.T) {
 		},
 		{name: "inject bad pair", cmd: "disk inject img files a", wantErr: "expected src:dst pairs", tree: []string{"old"}},
 		{name: "extract bad pair", cmd: "disk extract img files a", wantErr: "expected src:dst pairs", tree: []string{"old"}},
+		// Bug: the mount options after a quote with no end were lost.
+		{name: "inject open quote", cmd: `disk inject img options "-t fat -o \"ro" files DIR/src/f:b`, wantErr: "invalid mount options: a double quote has no end", tree: []string{"old"}},
+		{name: "extract open quote", cmd: `disk extract img options "-t fat -o \"ro" files old:DIR/x`, wantErr: "invalid mount options: a double quote has no end", tree: []string{"old"}},
 		{name: "inject too many colons", cmd: "disk inject img:1:2 files a:b", wantErr: "too many ':'s", tree: []string{"old"}},
 		{name: "extract too many colons", cmd: "disk extract img:1:2 files a:b", wantErr: "too many ':'s", tree: []string{"old"}},
 		{

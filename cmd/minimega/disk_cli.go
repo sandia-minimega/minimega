@@ -228,15 +228,18 @@ func splitImagePartition(image string) (string, string, error) {
 
 // diskFileArgs returns the mount options and the files argument of disk inject
 // and disk extract. With options, disk inject gets files as a string, not a list.
-func diskFileArgs(c *minicli.Command) ([]string, interface{}) {
-	options := fieldsQuoteEscape("\"", c.StringArgs["options"])
+func diskFileArgs(c *minicli.Command) ([]string, interface{}, error) {
+	options, err := fieldsQuoteEscape(c.StringArgs["options"])
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid mount options: %w", err)
+	}
 	log.Debug("got options: %v", options)
 
 	if files, ok := c.ListArgs["files"]; ok {
-		return options, files
+		return options, files, nil
 	}
 
-	return options, c.StringArgs["files"]
+	return options, c.StringArgs["files"], nil
 }
 
 func cliDiskInject(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -247,7 +250,10 @@ func cliDiskInject(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 	delete := c.BoolArgs["delete"]
 
-	options, files := diskFileArgs(c)
+	options, files, err := diskFileArgs(c)
+	if err != nil {
+		return err
+	}
 
 	pairs, paths, err := parseFiles(files, delete)
 	if err != nil {
@@ -266,7 +272,10 @@ func cliDiskExtract(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return err
 	}
 
-	options, files := diskFileArgs(c)
+	options, files, err := diskFileArgs(c)
+	if err != nil {
+		return err
+	}
 
 	pairs, _, err := parseFiles(files, false)
 	if err != nil {

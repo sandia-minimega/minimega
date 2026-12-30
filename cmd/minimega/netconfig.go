@@ -386,11 +386,8 @@ func (old BondConfig) Copy() BondConfig {
 func (old BondConfig) config() BondConfig {
 	cfg := old.Copy()
 
-	// a generated name is mega_bond and a number
-	if n, ok := strings.CutPrefix(cfg.Name, "mega_bond"); ok {
-		if _, err := strconv.ParseUint(n, 10, 64); err == nil {
-			cfg.Name = ""
-		}
+	if isGeneratedBond(cfg.Name) {
+		cfg.Name = ""
 	}
 
 	// QinQ may come from an interface, so take it from the raw spec
@@ -402,6 +399,28 @@ func (old BondConfig) config() BondConfig {
 	cfg.Raw = cfg.String()
 
 	return cfg
+}
+
+// isGeneratedBond returns true if name has the form of a generated name:
+// mega_bond and a number.
+func isGeneratedBond(name string) bool {
+	n, ok := strings.CutPrefix(name, "mega_bond")
+	if !ok {
+		return false
+	}
+
+	_, err := strconv.ParseUint(n, 10, 64)
+	return err == nil
+}
+
+// checkBondName returns an error for a name that does not survive a round trip
+// through String and ParseBondConfig.
+func checkBondName(name string) error {
+	if strings.EqualFold(name, "qinq") || strings.EqualFold(name, "no-lacp-fallback") || strings.Contains(name, ",") {
+		return fmt.Errorf("invalid bond name: %v", name)
+	}
+
+	return nil
 }
 
 func (c BondConfig) Contains(index int) bool {
@@ -427,8 +446,9 @@ func (b BondConfig) String() string {
 
 	if !b.Fallback {
 		parts = append(parts, b.LACP, "no-lacp-fallback")
-	} else if b.LACP != defaultLACP || len(b.Interfaces) == 1 {
-		// ParseBondConfig wants three fields, also for one interface
+	} else if b.LACP != defaultLACP || len(b.Interfaces) == 1 || isLACPMode(b.Name) {
+		// ParseBondConfig needs three fields even for one interface, and reads
+		// a name such as "off" after the mode as the LACP mode
 		parts = append(parts, b.LACP)
 	}
 
@@ -436,7 +456,7 @@ func (b BondConfig) String() string {
 		parts = append(parts, "qinq")
 	}
 
-	if b.Name != "" && !strings.HasPrefix(b.Name, "mega_bond") {
+	if b.Name != "" && !isGeneratedBond(b.Name) {
 		parts = append(parts, b.Name)
 	}
 
@@ -469,6 +489,10 @@ var (
 	defaultLACP = "active"
 )
 
+func isLACPMode(s string) bool {
+	return slices.ContainsFunc(lacpModes, func(mode string) bool { return strings.EqualFold(s, mode) })
+}
+
 // ParseBondConfig processes the input specifying the interface indexes, bond
 // mode, and LACP mode for interface bonds. This takes a bit of parsing, because
 // the entry can be in a few forms:
@@ -495,16 +519,6 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	isBondMode := func(m string) bool {
 		for _, mode := range bondModes {
-			if strings.EqualFold(m, mode) {
-				return true
-			}
-		}
-
-		return false
-	}
-
-	isLACPMode := func(m string) bool {
-		for _, mode := range lacpModes {
 			if strings.EqualFold(m, mode) {
 				return true
 			}

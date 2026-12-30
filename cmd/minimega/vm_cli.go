@@ -137,6 +137,8 @@ underscores and dots. For another name that is not a valid host name, minimega
 launches the VM with a warning. minimega 4.0.0 will reject these names.
 Namespace names are not host names, so this rule does not apply to them.
 
+A container with a name longer than 64 characters needs "vm config hostname".
+
 Host names are not case-sensitive (RFC 4343). Thus, minimega warns about a new
 VM name that differs only in letter case from another VM name in the
 namespace, such as "WEB1" and "web1". minimega 4.0.0 will reject such a name.
@@ -228,10 +230,6 @@ Flush one or more virtual machines. Discard information about VMs that
 have either quit or encountered an error. This will remove VMs with a state of
 "quit" or "error" from vm info. Names of VMs that have been flushed may be
 reused.
-
-A VM in the "quit" or "error" state has no running process. When a command fails
-on a running VM, the command returns an error and the state of the VM does not
-change. The exception is "vm save", which can leave the VM paused.
 
 Note running without arguments results in the same behavior as using the "all"
 target. See "vm start" for a full description of allowable targets.`,
@@ -350,8 +348,10 @@ will also be configured in "dot1q-tunnel" mode if at least one of the bonded
 interfaces was configured in "dot1q-tunnel" mode, even without the "qinq"
 option.
 
-'vm net connect' and 'vm net disconnect' take an interface out of its bond. A
-bond with no interface left is deleted.`,
+A bond name cannot be "qinq" or "no-lacp-fallback", or contain a comma.
+
+'vm net connect' and 'vm net disconnect' remove the interface from its bond,
+and delete a bond left with no interfaces.`,
 		Patterns: []string{
 			"vm net <add,> <vm target> [netspec]...",
 			"vm net <connect,> <vm target> <tap position> <vlan> [bridge]",
@@ -1260,6 +1260,10 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			}
 
 			ifaces = append(ifaces, idx)
+		}
+
+		if err := checkBondName(name); err != nil {
+			return err
 		}
 
 		fn = func(vm VM, _ bool) (bool, error) {

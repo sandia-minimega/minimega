@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -657,6 +658,8 @@ func TestKVMQemuArgsOptions(t *testing.T) {
 			"-device ahci,id=ahci -device ide-hd,drive=ahci-drive-0,bus=ahci.0 -drive id=ahci-drive-0,file=/b,media=disk,if=none,cache=unsafe " +
 			"-drive file=/c,media=disk,if=virtio,cache=unsafe " +
 			"-device ide-hd,drive=ahci-drive-1,bus=ahci.1 -drive id=ahci-drive-1,file=/d,media=disk,if=none,cache=none"}, ""},
+		{"kernel arguments with spaces and quotes", func(c *VMConfig) { c.Append = []string{"root=/dev/sda ro", `x="1 2"`, "y"} },
+			[]string{`-append root=/dev/sda ro x="1 2" y -device`}, ""},
 		{"nics", func(c *VMConfig) {
 			c.Networks = NetConfigs{{Tap: "t0", Driver: "e1000", MAC: "00:00:00:00:00:0a"}, {Tap: "t1", Driver: "virtio-net-pci", MAC: "00:00:00:00:00:0b"}}
 		}, []string{"-netdev tap,id=t0,script=no,ifname=t0 -device driver=e1000,netdev=t0,mac=00:00:00:00:00:0a,bus=pci.1,addr=0x1 " +
@@ -685,6 +688,55 @@ func TestKVMQemuArgsOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Bug: each launch joined and split the arguments of QEMU, also with no override,
+// so an argument lost its double quotes and repeated spaces, or the rest was lost.
+func TestApplyQemuOverrides(t *testing.T) {
+	in := []string{"-vnc", "unix:/vm/3/vnc", "-append", `x="1  2" y`, "-device", `{"driver":"a"}`, "", "-fw", `one"`}
+
+	for _, tt := range []struct {
+		name      string
+		overrides QemuOverrides
+		args      []string
+		want      []string
+	}{
+		{"none", nil, in, in},
+		{"no match", QemuOverrides{{"-foo", "-bar"}}, in, in},
+		{"phenix", QemuOverrides{{"-vnc unix:", "-vnc lossy=on,vnc=unix:"}}, in, append([]string{"-vnc", "lossy=on,vnc=unix:/vm/3/vnc"}, in[2:]...)},
+		{"in an argument with quotes", QemuOverrides{{" y", "  z y"}}, in[2:4], []string{"-append", `x="1  2"  z y`}},
+		{"match of a quote in an argument", QemuOverrides{{`"driver":"a"`, "b"}}, in[2:6], []string{"-append", `x="1  2" y`, "-device", "{b}"}},
+		{"match of the quotes around an argument", QemuOverrides{{`-append "a b"`, "-append c"}}, []string{"-append", "a b"}, []string{"-append", "c"}},
+		{"more arguments", QemuOverrides{{"-S", `-S  -append "a  b" id="c d",e ""`}}, []string{"-S", "x"}, []string{"-S", "-append", "a  b", "id=c d,e", "", "x"}},
+		{"fewer arguments", QemuOverrides{{"-net none ", ""}}, []string{"-net", "none", "-S"}, []string{"-S"}},
+		{"override of a replacement", QemuOverrides{{"a", "b b"}, {"b b", "c"}}, []string{"a"}, []string{"c"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := VMConfig{KVMConfig: KVMConfig{QemuOverride: tt.overrides}}.applyQemuOverrides(tt.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("arguments (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("other arguments", func(t *testing.T) {
+		rapid.Check(t, func(t *rapid.T) {
+			words := rapid.SliceOfN(rapid.StringMatching(`[a" \t]*`), 0, 3)
+			first, last := words.Draw(t, "first"), words.Draw(t, "last")
+
+			vm := VMConfig{KVMConfig: KVMConfig{QemuOverride: QemuOverrides{{"-x", `-y "z  z"`}}}}
+			got, err := vm.applyQemuOverrides(slices.Concat(first, []string{"-x"}, last))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(slices.Concat(first, []string{"-y", "z  z"}, last), got); diff != "" {
+				t.Fatalf("arguments (-want +got):\n%s", diff)
+			}
+		})
+	})
 }
 
 // Each PCI device has a slot of its own on a bridge that comes before it, and

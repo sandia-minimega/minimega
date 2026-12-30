@@ -147,11 +147,11 @@ func fqnsPipeline(ns *Namespace, args []string) []string {
 		// format AND doesn't exist in the path, then it must be a pipe
 		// in this namespace.
 		if fqnsPipe(ns, e) != e {
-			f := fieldsQuoteEscape("\"", e)
-			if len(f) == 0 {
+			f, err := miniplumber.Fields(e)
+			if err != nil || len(f) == 0 {
 				continue // Plumb rejects it
 			}
-			_, err := exec.LookPath(f[0])
+			_, err = exec.LookPath(f[0])
 			if err != nil {
 				args[i] = fqnsPipe(ns, e)
 			}

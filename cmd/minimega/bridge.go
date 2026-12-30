@@ -582,5 +582,10 @@ func mirrorDeleteVM(ns *Namespace, svm, si string) error {
 		return err
 	}
 
+	// mirrorDelete treats an empty name as all mirrors
+	if nic.Tap == "" {
+		return errors.New("not a valid mirror")
+	}
+
 	return mirrorDelete(ns, nic.Tap)
 }

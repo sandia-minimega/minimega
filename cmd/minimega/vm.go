@@ -144,6 +144,10 @@ type BaseVM struct {
 
 	kill chan bool // channel to signal the vm to shut down
 
+	// onEnd, if set, is called with the PID of the VM when its process exits.
+	// The VM lock is held.
+	onEnd func(pid int)
+
 	instancePath string
 }
 
@@ -439,25 +443,29 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 	if err != nil {
 		return err
 	}
+	if _, ok := ifaceMap[""]; ok {
+		return fmt.Errorf("an interface of the bond has no tap, start vm %s first", vm.Name)
+	}
 
 	br, err := getExistingBridge(bond.Bridge)
 	if err != nil {
 		return err
 	}
 
-	bond.Name, err = br.AddBond(bond.Name, bond.Mode, bond.LACP, bond.Fallback, ifaceMap, bond.VLAN)
+	// keep the generated name only on success, so each retry gets a new one
+	name, err := br.AddBond(bond.Name, bond.Mode, bond.LACP, bond.Fallback, ifaceMap, bond.VLAN)
 	if err != nil {
 		return err
 	}
 
 	if bond.QinQ {
-		if err := br.SetTapQinQ(bond.Name, bond.VLAN); err != nil {
+		if err := br.SetTapQinQ(name, bond.VLAN); err != nil {
 			// "vm net bond" does not record this bond, so nothing else would delete it
-			if err := br.DeleteBond(bond.Name); err != nil {
-				log.Error("unable to delete bond %v: %v", bond.Name, err)
+			if err := br.DeleteBond(name); err != nil {
+				log.Error("unable to delete bond %v: %v", name, err)
 			} else {
 				for _, err := range vm.restoreQinQ(br, *bond) {
-					log.Error("unable to restore QinQ after the delete of bond %v: %v", bond.Name, err)
+					log.Error("unable to restore QinQ after deleting bond %v: %v", name, err)
 				}
 			}
 
@@ -465,9 +473,22 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 		}
 	}
 
-	bond.Created = true
+	bond.Name, bond.Created = name, true
 
 	return nil
+}
+
+// forgetBonds resets each bond whose taps a flush destroyed, so that the next
+// start creates it again. It assumes that the VM lock is held.
+func (vm *BaseVM) forgetBonds() {
+	for i, bond := range vm.Bonds {
+		if !slices.ContainsFunc(bond.Interfaces, func(idx int) bool {
+			nic, err := vm.getNetwork(idx)
+			return err == nil && nic.Tap != ""
+		}) {
+			vm.Bonds[i] = bond.config()
+		}
+	}
 }
 
 // restoreQinQ sets QinQ again on the taps of a bond that DeleteBond removed,
@@ -1095,7 +1116,12 @@ func (vm *BaseVM) Info(field string) (string, error) {
 // caller has locked the vm.
 func (vm *BaseVM) setState(s VMState) {
 	log.Debug("updating vm %v state: %v -> %v", vm.ID, vm.State, s)
+	ended := vm.State&VM_KILLABLE != 0 && s&VM_KILLABLE == 0
 	vm.State = s
+
+	if ended && vm.onEnd != nil {
+		vm.onEnd(vm.Pid)
+	}
 
 	saveFile(vm.path("state"), s.String())
 }

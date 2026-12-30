@@ -58,12 +58,26 @@ func (s *Scheduler) Schedule() (map[string][]*QueuedVMs, error) {
 			)
 		}
 
-		res := map[string][]*QueuedVMs{
-			host.Name: s.queue,
+		// run place on a copy, since it changes the queue: the queue order sets
+		// the VM IDs, and the VMs of one entry launch together
+		queue := s.queue
+		s.queue = make([]*QueuedVMs, len(queue))
+		for i, q := range queue {
+			q2 := *q
+			s.queue[i] = &q2
 		}
-		return res, nil
+		if _, err := s.place(); err != nil {
+			return nil, err
+		}
+
+		return map[string][]*QueuedVMs{host.Name: queue}, nil
 	}
 
+	return s.place()
+}
+
+// place assigns each queued VM to a host. It sorts and modifies the queue.
+func (s *Scheduler) place() (map[string][]*QueuedVMs, error) {
 	s.res = map[string][]*QueuedVMs{}
 	s.colocated = map[string][]*QueuedVMs{}
 

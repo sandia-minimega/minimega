@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -458,9 +459,14 @@ func (vm *KvmVM) Recover(id string, pid int) error {
 func (vm *KvmVM) Flush() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
+	defer vm.forgetBonds() // even if a tap fails
 
-	for _, net := range vm.Networks {
-		// a launch that failed did not make this tap
+	// keep going after a failure so no bond is left with only some of its taps
+	var failed error
+	for i := range vm.Networks {
+		net := &vm.Networks[i]
+
+		// a failed launch never created this tap
 		if net.Tap == "" {
 			continue
 		}
@@ -471,20 +477,19 @@ func (vm *KvmVM) Flush() error {
 			if err := bridge.DestroyTap(net.Tap); err != nil {
 				log.Error("leaked tap %v: %v", net.Tap, err)
 			}
-
+		} else if br, err := tapBridge(net.Bridge); err != nil {
+			failed = cmp.Or(failed, err)
 			continue
+		} else if br != nil {
+			if err := br.DestroyTap(net.Tap); err != nil {
+				log.Error("leaked tap %v: %v", net.Tap, err)
+			}
 		}
 
-		br, err := tapBridge(net.Bridge)
-		if err != nil {
-			return err
-		} else if br == nil {
-			continue
-		}
-
-		if err := br.DestroyTap(net.Tap); err != nil {
-			log.Error("leaked tap %v: %v", net.Tap, err)
-		}
+		net.Tap = ""
+	}
+	if failed != nil {
+		return failed
 	}
 
 	return vm.BaseVM.Flush()
@@ -815,8 +820,8 @@ func (vm *KvmVM) Migrate(filename string) error {
 	}
 
 	err := vm.q.MigrateDisk(filename)
-	// migrating the VM will pause it, unless QEMU did not get the command
-	if !errors.Is(err, qmp.ErrBusy) {
+	// migrating the VM will pause it, even if QEMU migrates after a timeout
+	if err == nil || errors.Is(err, qmp.ErrTimeout) {
 		vm.setState(VM_PAUSED)
 	}
 
@@ -1141,7 +1146,10 @@ func (vm *KvmVM) launch() error {
 	}
 
 	args := vmConfig.qemuArgs(vm.ID, vm.instancePath)
-	args = vmConfig.applyQemuOverrides(args)
+	args, err := vmConfig.applyQemuOverrides(args)
+	if err != nil {
+		return vm.setErrorf("%v", err)
+	}
 	log.Debug("final qemu args: %#v", args)
 
 	// if the QemuPath is not absolute, try a lookup based on $PATH
@@ -1795,7 +1803,7 @@ func (vm VMConfig) qemuArgs(id int, vmPath string) []string {
 	}
 	if len(vm.Append) > 0 {
 		args = append(args, "-append")
-		args = append(args, unescapeString(vm.Append))
+		args = append(args, strings.Join(vm.Append, " "))
 	}
 
 	// net
@@ -1924,7 +1932,12 @@ func (vm VMConfig) qemuOverrideString() string {
 
 	args := vm.qemuArgs(0, "") // ID and path don't matter -- just testing
 	preArgs := unescapeString(args)
-	postArgs := unescapeString(vm.applyQemuOverrides(args))
+	var postArgs string
+	if args, err := vm.applyQemuOverrides(args); err != nil {
+		postArgs = err.Error()
+	} else {
+		postArgs = unescapeString(args)
+	}
 
 	r := o.String()
 	r += fmt.Sprintf("\nBefore overrides:\n%v\n", preArgs)
@@ -1933,12 +1946,48 @@ func (vm VMConfig) qemuOverrideString() string {
 	return r
 }
 
-func (vm VMConfig) applyQemuOverrides(args []string) []string {
-	ret := unescapeString(args)
-	for _, v := range vm.QemuOverride {
-		ret = strings.Replace(ret, v.Match, v.Repl, -1)
+// applyQemuOverrides applies the overrides to args joined into one string, in
+// which an argument with a space is double-quoted, and splits the result.
+func (vm VMConfig) applyQemuOverrides(args []string) ([]string, error) {
+	if len(vm.QemuOverride) == 0 {
+		return args, nil
 	}
-	return fieldsQuoteEscape("\"", ret)
+
+	// NUL, which no argument contains, stands in for a quote inside an argument
+	const quote, inner = "\"", "\x00"
+
+	words := make([]string, len(args))
+	for i, arg := range args {
+		words[i] = strings.ReplaceAll(arg, quote, inner)
+		if arg == "" {
+			words[i] = quote + quote
+		}
+	}
+	text := unescapeString(words)
+
+	for _, v := range vm.QemuOverride {
+		// match with real quotes, but keep the NULs in the text around a match
+		var res strings.Builder
+		for i, part := range strings.Split(strings.ReplaceAll(text, inner, quote), v.Match) {
+			if i > 0 {
+				res.WriteString(v.Repl)
+				text = text[len(v.Match):]
+			}
+			res.WriteString(text[:len(part)])
+			text = text[len(part):]
+		}
+		text = res.String()
+	}
+
+	res, err := fieldsQuoteEscape(text)
+	if err != nil {
+		return nil, fmt.Errorf("unable to apply qemu-override: %w", err)
+	}
+	for i := range res {
+		res[i] = strings.ReplaceAll(res[i], inner, quote)
+	}
+
+	return res, nil
 }
 
 func (c QemuOverrides) WriteConfig(w io.Writer) error {

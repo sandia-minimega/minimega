@@ -11,9 +11,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // "optimize affinity" read the CPU sets while "optimize affinity true" made them.
@@ -149,6 +153,203 @@ func TestStartRetryKeepsAffinity(t *testing.T) {
 	}
 }
 
+// Bug: the PID of a VM that ended stayed on its CPU, so a new process with the PID
+// counted as the VM.
+func TestAffinityDropsPIDOfEndedVM(t *testing.T) {
+	const pid, other = 1001, 1002
+
+	end := func(vm *BaseVM) { vm.setState(VM_QUIT) }
+	for _, tc := range []struct {
+		name  string
+		vm    func(*BaseVM) VM
+		state VMState // before the change
+		to    func(*BaseVM)
+		want  []int
+	}{
+		{"KVM", func(b *BaseVM) VM { return &KvmVM{BaseVM: b} }, VM_RUNNING, end, []int{other}},
+		{"container", func(b *BaseVM) VM { return &ContainerVM{BaseVM: b} }, VM_RUNNING, end, []int{other}},
+		{"Android", func(b *BaseVM) VM { return &AndroidVM{BaseVM: b} }, VM_PAUSED, end, []int{other}},
+		{"error", func(b *BaseVM) VM { return &KvmVM{BaseVM: b} }, VM_BUILDING, func(vm *BaseVM) { vm.setErrorf("no luck") }, []int{other}},
+		{"pause", func(b *BaseVM) VM { return &KvmVM{BaseVM: b} }, VM_RUNNING, func(vm *BaseVM) { vm.setState(VM_PAUSED) }, []int{pid, other}},
+		// a different VM can have the old PID now
+		{"failed relaunch", func(b *BaseVM) VM { return &KvmVM{BaseVM: b} }, VM_QUIT, func(vm *BaseVM) { vm.setErrorf("no luck") }, []int{pid, other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "ended")
+			b := vmTKVM(t, 1, "vm0").BaseVM
+			b.Pid, b.State, b.Tags = pid, tc.state, map[string]string{}
+			ns.VMs.hookExit(tc.vm(b))
+			ns.affinityCPUSets = map[string][]int{"0": {pid, other}, "1": {}}
+
+			b.lock.Lock()
+			tc.to(b)
+			b.lock.Unlock()
+
+			if d := cmp.Diff(map[string][]int{"0": tc.want, "1": {}}, ns.affinityCPUSets); d != "" {
+				t.Errorf("CPU sets (-want +got):\n%s", d)
+			}
+		})
+	}
+}
+
+// Bug: a VM that started again had no CPU while affinity was on.
+func TestAffinityOfRelaunch(t *testing.T) {
+	vm := kvmTNew(t, "exec sleep 60", nil)
+	var refuse atomic.Bool
+	kvmTServeQMP(t, vm.path("qmp"), func(cmd map[string]interface{}) interface{} {
+		if refuse.Load() && cmd["execute"] == "cont" {
+			return map[string]interface{}{"error": map[string]interface{}{"desc": "not now"}}
+		}
+		return ret(map[string]interface{}{})
+	})
+
+	ns := GetOrCreateNamespace(vm.Namespace)
+	ns.VMs.hookExit(vm)
+	ns.VMs.m[vm.ID] = vm
+	if err := vm.Launch(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ns.VMs.Kill("vm0") })
+
+	args := filepath.Join(t.TempDir(), "args")
+	pin := `echo "$@" >> ` + args
+	nsTTaskset(t, pin)
+	runCmdOK(t, ns, "optimize affinity filter [0]")
+
+	check := func(when string, pids string) {
+		t.Helper()
+		if got, want := runCmdOK(t, ns, "optimize affinity")[0].Tabular, [][]string{{"0", pids}}; !cmp.Equal(got, want) {
+			t.Errorf("optimize affinity after %v = %q, want %q", when, got, want)
+		}
+	}
+	pinned := func(when string) {
+		t.Helper()
+		check(when, fmt.Sprintf("[%v]", vm.GetPID()))
+		if b, err := os.ReadFile(args); err != nil || !strings.HasSuffix(string(b), fmt.Sprintf("-a -c -p 0 %v\n", vm.GetPID())) {
+			t.Errorf("taskset after %v: %q, %v, want the PID %v on CPU 0", when, b, err, vm.GetPID())
+		}
+	}
+
+	runCmdOK(t, ns, "vm start vm0")
+	pinned("the first start")
+	runCmdOK(t, ns, "vm kill vm0")
+	check("the kill", "[]")
+	runCmdOK(t, ns, "vm start vm0")
+	pinned("the second start")
+
+	// the new process runs also when the VM refuses the start
+	runCmdOK(t, ns, "vm kill vm0")
+	refuse.Store(true)
+	if got, want := runCmdErr(t, ns, "vm start vm0"), "unable to start: could not start VM: not now"; got != want {
+		t.Errorf("refused start: error %q, want %q", got, want)
+	}
+	pinned("a refused start")
+
+	runCmdOK(t, ns, "vm kill vm0")
+	nsTTaskset(t, "echo bad mask; exit 1")
+	both := runCmdErr(t, ns, "vm start vm0")
+	for _, want := range []string{"unable to start: could not start VM: not now", "unable to set affinity of vm vm0: exit status 1: bad mask"} {
+		if !strings.Contains(both, want) {
+			t.Errorf("refused start with no CPU: error %q, want one with %q", both, want)
+		}
+	}
+	refuse.Store(false)
+
+	runCmdOK(t, ns, "vm kill vm0")
+	if got, want := runCmdErr(t, ns, "vm start vm0"), "unable to set affinity of vm vm0: exit status 1: bad mask"; strings.TrimSpace(got) != want {
+		t.Errorf("start with no CPU: error %q, want %q", got, want)
+	}
+	check("a start with no CPU", "[]")
+	if got := vm.GetState(); got != VM_RUNNING {
+		t.Errorf("state = %v, want %v", got, VM_RUNNING)
+	}
+
+	// a relaunch sets no affinity when affinity is off
+	nsTTaskset(t, pin)
+	runCmdOK(t, ns, "optimize affinity false")
+	runCmdOK(t, ns, "vm kill vm0")
+	runCmdOK(t, ns, "vm start vm0")
+	if got := runCmdOK(t, ns, "optimize affinity")[0].Tabular; len(got) != 0 {
+		t.Errorf("optimize affinity after it is off = %q, want no CPUs", got)
+	}
+}
+
+// asksPIDVM closes asked before it returns the PID.
+type asksPIDVM struct {
+	*KvmVM
+	asked chan struct{}
+}
+
+func (v asksPIDVM) GetPID() int {
+	close(v.asked)
+	return v.KvmVM.GetPID()
+}
+
+// The end of a VM waits for the CPU sets with the lock of the VM, so nothing waits
+// for the lock of a VM with the CPU sets.
+func TestAffinityLockOrder(t *testing.T) {
+	nsTTaskset(t, "exit 0")
+	ns := &Namespace{affinityCPUSets: map[string][]int{"0": {1002}}}
+	vm := asksPIDVM{vmTKVM(t, 1, "vm0"), make(chan struct{})}
+	vm.Pid = 1001
+
+	vm.lock.Lock()
+	unlock := sync.OnceFunc(vm.lock.Unlock)
+	defer unlock()
+	added := make(chan error, 1)
+	go func() { added <- ns.addAffinity(vm) }()
+	<-vm.asked
+	polltest.Within(t, "the end of a VM", func() { ns.dropAffinity(1002) })
+	unlock()
+
+	if err := <-added; err != nil {
+		t.Fatal(err)
+	}
+	if got := ns.affinityCPUSets["0"]; !slices.Equal(got, []int{1001}) {
+		t.Errorf("CPU 0 has the PIDs %v, want only 1001", got)
+	}
+}
+
+// The end of a VM uses the CPU sets while it holds the lock of the VM.
+func TestAffinityWhileVMEnds(t *testing.T) {
+	ns := nsTNew(t, "ends")
+	nsTTaskset(t, "exit 0")
+	vm := vmTKVM(t, 1, "vm0")
+	vm.Pid = os.Getpid()
+	ns.VMs.hookExit(vm)
+	ns.VMs.m[1] = vm
+
+	setState := func(state VMState) {
+		vm.lock.Lock()
+		defer vm.lock.Unlock()
+		vm.setState(state)
+	}
+	var done atomic.Bool
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for !done.Load() {
+			setState(VM_QUIT)
+			setState(VM_RUNNING)
+		}
+	}()
+
+	polltest.Within(t, "the commands", func() {
+		for range 20 {
+			runCmdOK(t, ns, "optimize affinity true")
+		}
+	})
+	done.Store(true)
+	<-ended
+
+	setState(VM_QUIT)
+	for cpu, pids := range ns.affinityCPUSets {
+		if len(pids) != 0 {
+			t.Errorf("CPU %v has the PIDs %v, want none", cpu, pids)
+		}
+	}
+}
+
 // The reset used a mask of 64 CPUs, so on a larger host a VM stayed on the
 // first 64.
 func TestClearAffinityArgs(t *testing.T) {
@@ -181,10 +382,99 @@ func TestAddAffinityErrors(t *testing.T) {
 	}
 }
 
+// Bug: "optimize affinity true" failed when a VM of the namespace had ended.
+func TestEnableAffinitySkipsVMsWithNoProcess(t *testing.T) {
+	const ended = 1 << 30 // no process has this PID
+
+	ns := nsTNew(t, "skip")
+	nsTTaskset(t, fmt.Sprintf(`[ "$5" = %v ] || { echo no such process; exit 1; }`, os.Getpid()))
+
+	for i, tc := range []struct {
+		state VMState
+		pid   int
+	}{
+		{VM_RUNNING, os.Getpid()},
+		{VM_QUIT, os.Getppid()}, // a new process can have the PID
+		{VM_ERROR, os.Getppid()},
+		{VM_BUILDING, 0},
+		{VM_RUNNING, ended}, // the state changes after the end of the process
+	} {
+		vm := nsTVM(i, ns.Name, fmt.Sprintf("vm-%v", i))
+		vm.State = tc.state
+		ns.VMs.m[i] = pidVM{VM: vm, pid: tc.pid}
+	}
+
+	runCmdOK(t, ns, "optimize affinity filter [0]")
+	if got, want := runCmdOK(t, ns, "optimize affinity")[0].Tabular, [][]string{{"0", fmt.Sprintf("[%v]", os.Getpid())}}; !cmp.Equal(got, want) {
+		t.Errorf("optimize affinity = %q, want %q", got, want)
+	}
+}
+
+// Bug: a failed "optimize affinity true" left VMs on one CPU, and no command reset them.
+func TestEnableAffinityError(t *testing.T) {
+	const reset = "-a -c -p 0-8191 "
+
+	for _, tc := range []struct {
+		name   string
+		before bool   // affinity was on
+		script string // the reply of taskset for a CPU of a VM, with $A and $B
+		on     bool
+		resets string // the VMs that taskset reset
+	}{
+		{"first", false, `[ "$4$5" != 0$B ]`, false, "AB"},
+		{"again", true, `[ "$4$5" != 0$B ]`, false, "AB"},
+		{"reset fails", false, `[ "$4$5" != 0$B ] && [ "$4$5" != 0-8191$A ]`, true, "B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "failed")
+			a, b := sleeper(t), sleeper(t)
+			ns.VMs.m[1] = pidVM{VM: nsTVM(1, ns.Name, "a"), pid: a}
+			ns.VMs.m[2] = pidVM{VM: nsTVM(2, ns.Name, "b"), pid: b}
+
+			if tc.before {
+				nsTTaskset(t, "exit 0")
+				runCmdOK(t, ns, "optimize affinity true")
+			}
+
+			log := filepath.Join(t.TempDir(), "log")
+			nsTTaskset(t, fmt.Sprintf("A=%v B=%v\nif %v; then echo \"$@\" >> %v; else echo refused; exit 1; fi", a, b, tc.script, log))
+			if got, want := runCmdErr(t, ns, "optimize affinity filter [0]"), "unable to set affinity of vm b: exit status 1: refused"; !strings.HasPrefix(got, want) {
+				t.Errorf("error = %q, want %q", got, want)
+			}
+
+			done, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var resets string
+			for name, pid := range map[string]int{"A": a, "B": b} {
+				if strings.Contains(string(done), fmt.Sprintf("%v%v\n", reset, pid)) {
+					resets += name
+				}
+			}
+			if tc.resets != strings.Join(slices.Sorted(strings.SplitSeq(resets, "")), "") {
+				t.Errorf("taskset reset the VMs %q, want %q", resets, tc.resets)
+			}
+
+			if got := ns.affinityOn(); got != tc.on {
+				t.Errorf("affinity on = %v, want %v", got, tc.on)
+			}
+			if tc.on {
+				// a second try resets the VM
+				nsTTaskset(t, "exit 0")
+				runCmdOK(t, ns, "optimize affinity false")
+			}
+			if got := runCmdOK(t, ns, "optimize affinity")[0].Tabular; len(got) != 0 {
+				t.Errorf("optimize affinity = %q, want no CPUs", got)
+			}
+		})
+	}
+}
+
 func TestOptimizeAffinityCommand(t *testing.T) {
 	ns := nsTNew(t, "optimize")
 	nsTTaskset(t, "exit 0")
-	ns.VMs.m[1] = pidVM{VM: nsTVM(1, ns.Name, "a"), pid: 1001}
+	ns.VMs.m[1] = pidVM{VM: nsTVM(1, ns.Name, "a"), pid: os.Getpid()}
 
 	check := func(want string, rows [][]string) {
 		t.Helper()
@@ -201,7 +491,7 @@ func TestOptimizeAffinityCommand(t *testing.T) {
 	}
 
 	runCmdOK(t, ns, "optimize affinity filter [0]")
-	check("enabled", [][]string{{"0", "[1001]"}})
+	check("enabled", [][]string{{"0", fmt.Sprintf("[%v]", os.Getpid())}})
 
 	runCmdOK(t, ns, "optimize affinity false")
 	check("disabled", nil)

@@ -213,7 +213,11 @@ func TestQuotingRoundTrip(t *testing.T) {
 		words := rapid.StringMatching(`[^\s\v"\x{85}\p{Z}]+( [^\s\v"\x{85}\p{Z}]+)*`)
 		rapid.Check(t, func(t *rapid.T) {
 			s := rapid.SliceOfN(words, 1, 6).Draw(t, "s")
-			if diff := cmp.Diff(s, fieldsQuoteEscape(`"`, unescapeString(s))); diff != "" {
+			got, err := fieldsQuoteEscape(unescapeString(s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(s, got); diff != "" {
 				t.Fatalf("fields (-want +got):\n%s", diff)
 			}
 		})
@@ -235,20 +239,36 @@ func TestQuotingRoundTrip(t *testing.T) {
 	})
 }
 
+// Bug: a quote with no end, and a word with text after its last quote, lost the
+// rest of the line.
 func TestFieldsQuoteEscape(t *testing.T) {
+	const noEnd = "a double quote has no end"
+
 	for _, tc := range []struct {
 		in   string
 		want []string
+		err  string
 	}{
-		{"", nil},
-		{`a b "c d"`, []string{"a", "b", "c d"}},
-		{`"a b c" d`, []string{"a b c", "d"}},
-		{`"a"  b`, []string{"a", "b"}},
-		{`""`, []string{""}},
-		{`x"y z"w`, []string{"xy zw"}},
+		{"", nil, ""},
+		{" \t", nil, ""},
+		{`a b "c d"`, []string{"a", "b", "c d"}, ""},
+		{`"a b c" d`, []string{"a b c", "d"}, ""},
+		{`"a"  b`, []string{"a", "b"}, ""},
+		{`""`, []string{""}, ""},
+		{`x"y z"w`, []string{"xy zw"}, ""},
+		{`x="y",z w`, []string{"x=y,z", "w"}, ""},
+		{"\" a  \tb \" c", []string{" a  \tb ", "c"}, ""},
+		{"\"\xff b\" \xff", []string{"\xff b", "\xff"}, ""},
+		{`"`, nil, noEnd},
+		{`a "b c`, nil, noEnd},
+		{`"a b" c" d`, nil, noEnd},
 	} {
-		if diff := cmp.Diff(tc.want, fieldsQuoteEscape(`"`, tc.in)); diff != "" {
+		got, err := fieldsQuoteEscape(tc.in)
+		if diff := cmp.Diff(tc.want, got); diff != "" {
 			t.Errorf("%s: fields (-want +got):\n%s", tc.in, diff)
+		}
+		if err == nil && tc.err != "" || err != nil && err.Error() != tc.err {
+			t.Errorf("%s: error %v, want %q", tc.in, err, tc.err)
 		}
 	}
 }

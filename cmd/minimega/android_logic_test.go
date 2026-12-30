@@ -515,6 +515,7 @@ func TestAndroidLaunchErrors(t *testing.T) {
 		{"console ports", nil, reserve(MinAndroidConsolePort, MaxAndroidConsolePort+1), "at most 64 concurrent"},
 		{"gRPC ports", nil, reserve(MinAndroidGRPCPort, MaxAndroidGRPCPort), "unable to reserve android gRPC port"},
 		{"log", nil, folder("android-emulator.log"), "unable to open android emulator log"},
+		{"override", func(c *VMConfig) { c.QemuOverride = QemuOverrides{{"-usb", `-usb "`}} }, nil, "unable to apply qemu-override: a double quote has no end"},
 		{"emulator", func(c *VMConfig) { c.EmulatorPath = "/etc/passwd" }, nil, "unable to start android emulator"},
 		{"QMP", nil, nil, "unable to connect to android QMP socket: android qmp timeout"},
 	} {

@@ -259,6 +259,9 @@ replacement string. Overrides are applied in the order that they are defined
 and do not replace earlier overrides -- if more than override share the same
 "match" will later overrides will be applied to the overridden launch string.
 
+The overridden launch string is split on spaces, with double quotes grouping
+words.
+
 Note: this configuration only applies to KVM-based VMs.`,
 		Patterns: []string{
 			"vm config qemu-override",

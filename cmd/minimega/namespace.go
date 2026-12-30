@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -48,6 +49,12 @@ type scheduleStat struct {
 	launched, failures, total, hosts int
 }
 
+// launchNames holds the VM names, as vmNameKeys, of one launch in flight.
+type launchNames struct {
+	given map[string]bool // names that the user gave its VMs
+	taken map[string]bool // names that the launch must not generate
+}
+
 type Namespace struct {
 	Name string
 
@@ -66,6 +73,13 @@ type Namespace struct {
 	// Assignment created by dry-run that the user can tinker with. Used on the
 	// next call to Schedule() unless invalidated.
 	assignment map[string][]*QueuedVMs
+
+	// takenNames holds the vmNameKey of each VM on the namespace's hosts and of
+	// each given name of a launch in flight, as of the last findTakenNames.
+	takenNames map[string]bool
+
+	// launchNames has the launches in flight. Their VMs can be absent from VMs.
+	launchNames map[*launchNames]bool
 
 	// Status of launching things
 	scheduleStats []*scheduleStat
@@ -95,9 +109,9 @@ type Namespace struct {
 	savedVMConfig map[string]VMConfig
 
 	// configLock protects vmConfig, savedVMConfig, queue, launching, assignment,
-	// Bridges, HostSortBy, and QueueVMs. Hold it to read them from a different
-	// goroutine. "ns add-hosts" and "ns del-hosts" also hold it, so that two
-	// changes of Hosts do not mix.
+	// takenNames, launchNames and its maps, Bridges, HostSortBy, and QueueVMs. Hold
+	// it to read them from a different goroutine. "ns add-hosts" and "ns del-hosts"
+	// also hold it to serialize their changes of Hosts.
 	configLock sync.Mutex
 
 	// launching counts the queued VMs that are launching. These VMs can be
@@ -185,6 +199,7 @@ func NewNamespace(name string) *Namespace {
 		ccBusy:        make(map[string]int),
 	}
 	ns.VMs.stopVNC = ns.stopVMRecordings
+	ns.VMs.dropPID = ns.dropAffinity
 
 	if name == DefaultNamespace {
 		// default only contains this node by default
@@ -284,7 +299,8 @@ func (n *Namespace) Destroy() error {
 	n.vmID.Stop()
 	n.counter.Stop()
 
-	n.flushAll(n.ccServer)
+	// a VM that cannot be flushed does not block the destroy; flush logs it
+	n.flush(Wildcard, n.ccServer, true)
 
 	// Stop ron server
 	n.ccServer.Destroy()
@@ -409,6 +425,15 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) (*Queued
 
 	if takenUUID[vmConfig.UUID] && vmConfig.UUID != "" {
 		return nil, nil, fmt.Errorf("vm already queued with UUID `%s`", vmConfig.UUID)
+	}
+
+	if vmType == CONTAINER {
+		for _, name := range names {
+			// NewContainer uses the name when there is no hostname
+			if err := checkContainerHostname(cmp.Or(vmConfig.Hostname, name)); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	q := &QueuedVMs{
@@ -607,6 +632,9 @@ func (n *Namespace) Schedule(dryRun bool) error {
 		if assignment, err = n.assign(queue); err != nil {
 			return err
 		}
+	} else {
+		// the hosts and their VMs may have changed since the dry run
+		n.findTakenNames()
 	}
 
 	return n.schedule(assignment, queue, unlock)
@@ -661,7 +689,7 @@ func (n *Namespace) assign(queue []*QueuedVMs) (map[string][]*QueuedVMs, error) 
 	hostSorter := n.hostSortFn()
 
 	// resolve any "colocated" VMs for VMs that are already launched
-	for _, vm := range globalVMs(n) {
+	for _, vm := range n.findTakenNames() {
 		for _, q := range queued {
 			if q.Colocate == vm.GetName() {
 				// a VM config cannot have both
@@ -674,7 +702,84 @@ func (n *Namespace) assign(queue []*QueuedVMs) (map[string][]*QueuedVMs, error) 
 	return schedule(queued, hostStats, hostSorter)
 }
 
-// swapAssignment sets the assignment and returns the old one.
+// findTakenNames sets takenNames. The caller must hold scheduleMu so that no
+// launch starts before it uses takenNames.
+func (n *Namespace) findTakenNames() []VM {
+	taken := map[string]bool{}
+
+	// read first: globalVMs has the VMs of a launch that ends in the meantime
+	n.configLock.Lock()
+	for launch := range n.launchNames {
+		maps.Copy(taken, launch.given)
+	}
+	n.configLock.Unlock()
+
+	vms := globalVMs(n)
+	for _, vm := range vms {
+		taken[vmNameKey(vm.GetName())] = true
+	}
+
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	n.takenNames = taken
+	return vms
+}
+
+// startNames records the given names of the VMs in qs until endNames, so that
+// no launch in flight generates one of them.
+func (n *Namespace) startNames(qs []*QueuedVMs) *launchNames {
+	names := &launchNames{given: map[string]bool{}, taken: map[string]bool{}}
+	for _, q := range qs {
+		for _, name := range q.Names {
+			if name != "" {
+				names.given[vmNameKey(name)] = true
+			}
+		}
+	}
+
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	if n.launchNames == nil {
+		n.launchNames = map[*launchNames]bool{}
+	}
+	n.launchNames[names] = true
+
+	maps.Copy(names.taken, n.takenNames)
+	for launch := range n.launchNames {
+		maps.Copy(launch.taken, names.given)
+	}
+
+	return names
+}
+
+func (n *Namespace) endNames(names *launchNames) {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	delete(n.launchNames, names)
+}
+
+// nextVMName generates a name for an unnamed VM, skipping names whose
+// vmNameKey is in taken. configLock protects taken.
+func (n *Namespace) nextVMName(taken map[string]bool) string {
+	for last := -1; ; {
+		id := n.vmID.Next()
+		name := fmt.Sprintf("vm-%v", id)
+
+		n.configLock.Lock()
+		used := taken[name]
+		n.configLock.Unlock()
+
+		// a stopped counter returns only 0
+		if !used || id == last {
+			return name
+		}
+		last = id
+	}
+}
+
 func (n *Namespace) swapAssignment(assignment map[string][]*QueuedVMs) map[string][]*QueuedVMs {
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
@@ -700,6 +805,9 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 
 	n.startLaunch(launching, queue)
 	defer n.endLaunch(launching)
+
+	names := n.startNames(launching)
+	defer n.endNames(names)
 	dequeued()
 
 	stats := &scheduleStat{
@@ -729,7 +837,7 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 				// get names that are unique across the namespace
 				for i, name := range q.Names {
 					if name == "" {
-						q.Names[i] = fmt.Sprintf("vm-%v", n.vmID.Next())
+						q.Names[i] = n.nextVMName(names.taken)
 					}
 				}
 
@@ -1187,8 +1295,8 @@ func checkSaveName(name string, vms []VM) error {
 		return nil
 	}
 
-	// a disk spec splits at a comma, the preprocessor expands variables, and
-	// applyQemuOverrides drops double quotes and changes white space
+	// a disk spec splits at a comma, the preprocessor expands variables, and an
+	// older minimega drops double quotes and changes white space
 	path := "/" + name + "/"
 	ok := !strings.Contains(name, `"`) && os.ExpandEnv(path) == path && strings.Join(strings.Fields(path), " ") == path
 	if disk && strings.Contains(name, ",") {
@@ -1376,6 +1484,8 @@ func (n *Namespace) Save(dir string, warn func(string)) (err error) {
 func (ns *Namespace) Start(target string) error {
 	// For each VM, start it if it's in a startable state.
 	return ns.VMs.Apply(target, func(vm VM, wild bool) (bool, error) {
+		var relaunch bool
+
 		switch vm.GetState() {
 		case VM_BUILDING:
 			// first launch, set affinity
@@ -1391,6 +1501,7 @@ func (ns *Namespace) Start(target string) error {
 			if wild {
 				return false, nil
 			}
+			relaunch = true
 		case VM_RUNNING:
 			// shouldn't start an already running vm
 			if !wild {
@@ -1412,15 +1523,21 @@ func (ns *Namespace) Start(target string) error {
 			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 		}
 
+		// the new process has no affinity yet. The VM runs even if this fails.
+		var affinityErr error
+		if relaunch && ns.affinityOn() {
+			affinityErr = ns.pinVM(vm)
+		}
+
 		if startErr != nil {
-			return true, startErr
+			return true, errors.Join(startErr, affinityErr)
 		}
 
 		if err := vm.Connect(ns.ccServer); err != nil {
 			log.Warn("unable to connect to cc for vm %v: %v", vm.GetID(), err)
 		}
 
-		return true, nil
+		return true, affinityErr
 	})
 }
 

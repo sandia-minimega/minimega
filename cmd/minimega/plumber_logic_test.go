@@ -63,6 +63,14 @@ func TestPlumbCommands(t *testing.T) {
 		runCmdOK(t, ns, "clear plumb "+name)
 		check("after the clear of "+name, second)
 	}
+	// Plumb accepts these quotes, so the pipe must get the namespace.
+	runCmdOK(t, ns, `plumb 'a"b c"d"e' mesh-b`)
+	check("after a pipe with three quotes", `mesh-plumb//a"b c"d"e mesh-plumb//mesh-b`, second)
+	runCmdOK(t, ns, `clear plumb 'a"b c"d"e' mesh-b`)
+	check("after the clear of the pipe with three quotes", second)
+	if got := fqnsPipeline(ns, []string{`"tr" "a b"c"`}); got[0] != `"tr" "a b"c"` {
+		t.Errorf("program with five quotes = %s, want no namespace", got[0])
+	}
 	if got, want := runCmdErr(t, ns, "clear plumb mesh-a mesh-b"), "no such pipeline: [mesh-a mesh-b]"; got != want {
 		t.Errorf("clear of a pipeline of another namespace: error %q, want %q", got, want)
 	}

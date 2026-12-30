@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
 
 	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
@@ -352,16 +353,10 @@ func TestExpandLaunchNamesLarge(t *testing.T) {
 	}
 }
 
-// Bug: "vm flush" reported no error when it could not flush a VM.
+// Bug: "vm flush" reported no error when it could not flush a VM, and dropped the VM.
 func TestVMFlushReportsError(t *testing.T) {
-	for _, tc := range []struct {
-		cmd  string
-		want []int // the VMs that stay
-	}{
-		{"vm flush", nil},
-		{"vm flush all", []int{1}},
-	} {
-		t.Run(tc.cmd, func(t *testing.T) {
+	for _, cmd := range []string{"vm flush", "vm flush all"} {
+		t.Run(cmd, func(t *testing.T) {
 			ns := vmcTNamespace(t)
 			for i, name := range []string{"good", "bad"} {
 				ns.VMs.m[i] = testFlushableKVM(t, i, name, ns.Name, VM_QUIT)
@@ -377,14 +372,23 @@ func TestVMFlushReportsError(t *testing.T) {
 			}
 
 			got := ""
-			for _, r := range runCmd(t, ns, tc.cmd) {
+			for _, r := range runCmd(t, ns, cmd) {
 				got += r.Error
 			}
 			if !strings.Contains(got, "directory not empty") {
 				t.Errorf("error %q, want %q", got, "directory not empty")
 			}
-			if ids := vmcTIDs(ns); !slices.Equal(ids, tc.want) {
-				t.Errorf("VMs that stay = %v, want %v", ids, tc.want)
+			if ids := vmcTIDs(ns); !slices.Equal(ids, []int{1}) {
+				t.Errorf("VMs that stay = %v, want only 1", ids)
+			}
+
+			// a second flush works after the cause is gone
+			if err := os.RemoveAll(alias); err != nil {
+				t.Fatal(err)
+			}
+			runCmdOK(t, ns, cmd)
+			if ids := vmcTIDs(ns); len(ids) != 0 {
+				t.Errorf("VMs after the second flush = %v, want none", ids)
 			}
 		})
 	}
@@ -427,6 +431,7 @@ func TestExpandLaunchNamesRules(t *testing.T) {
 	})
 }
 
+// Bug: a list with an empty part, such as "a,,b", gave a VM with no name.
 func TestExpandLaunchNamesForms(t *testing.T) {
 	for _, tc := range []struct {
 		arg  string
@@ -440,6 +445,14 @@ func TestExpandLaunchNamesForms(t *testing.T) {
 		{"-1", nil, "invalid number of vms (must be > 0)"},
 		{"", nil, "no VMs to launch"},
 		{"foo[", nil, "unterminated '['"},
+		{"a,,b", nil, "invalid list of vm names `a,,b`: a name is empty"},
+		{",a", nil, "invalid list of vm names `,a`: a name is empty"},
+		{"a,", []string{"a"}, ""},
+		{"a,,", nil, "invalid list of vm names `a,,`: a name is empty"},
+		{",", nil, "invalid list of vm names `,`: a name is empty"},
+		{"a[1-2],,b", nil, "invalid list of vm names `a[1-2],,b`: a name is empty"},
+		{"3,,", nil, "invalid list of vm names `3,,`: a name is empty"},
+		{"a[1,,2]", nil, `strconv.Atoi: parsing "": invalid syntax`},
 		{"all", nil, "invalid vm name, `all` is a reserved word"},
 		{"a,all", nil, "invalid vm name, `all` is a reserved word"},
 		{"[5]", nil, "invalid vm name, `5` is an integer"},
@@ -489,6 +502,9 @@ func FuzzExpandLaunchNames(f *testing.F) {
 
 		seen := map[string]bool{}
 		for _, name := range names {
+			if name == "" && strings.ContainsFunc(s, unicode.IsLetter) {
+				t.Fatalf("%q gives a VM with no name", s)
+			}
 			if name != "" && seen[name] {
 				t.Fatalf("the name %q is there twice", name)
 			}
@@ -498,6 +514,37 @@ func FuzzExpandLaunchNames(f *testing.F) {
 			seen[name] = true
 		}
 	})
+}
+
+// Bug: a container with a host name above 64 characters failed at its start with
+// only "container shim exited during setup".
+func TestVMLaunchContainerHostname(t *testing.T) {
+	name64 := strings.Repeat("a", 31) + "." + strings.Repeat("b", 32)
+	name65 := name64 + "b"
+	tooLong := "invalid hostname `" + name65 + "`: length is 65, max 64 for a container"
+
+	for _, tc := range []struct {
+		name, hostname, launch, want string
+	}{
+		{"name with 64 characters", "", "container " + name64, ""},
+		{"name with 65 characters", "", "container web," + name65, tooLong},
+		{"short hostname", "web", "container " + name65, ""},
+		{"hostname with 65 characters", name65, "container 2", tooLong},
+		{"KVM", name65, "kvm " + name65, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := vmcTNamespace(t)
+			ns.QueueVMs = true
+			ns.vmConfig.Hostname = tc.hostname
+
+			if got := runCmd(t, ns, "vm launch "+tc.launch)[0].Error; got != tc.want {
+				t.Errorf("error %q, want %q", got, tc.want)
+			}
+			if got := len(ns.queued()); (got == 0) != (tc.want != "") {
+				t.Errorf("%d entries in the queue after the error %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestVMLaunchQueue(t *testing.T) {
@@ -731,7 +778,8 @@ func TestQueuedVMsGetFiles(t *testing.T) {
 	q := &QueuedVMs{Names: []string{"a"}, VMType: KVM, VMConfig: NewVMConfig()}
 	q.KernelPath, q.InitrdPath, q.CdromPath = in("kernel"), "/other/initrd", in("cdrom")
 	q.MigratePath, q.Preinit = in("state"), in("preinit")
-	q.Disks = DiskConfigs{{Path: in("disk")}, {Path: "/other/disk"}}
+	// Bug: a launch also fetched the files of a folder such as "files2".
+	q.Disks = DiskConfigs{{Path: in("disk")}, {Path: "/other/disk"}, {Path: *f_iomBase + "2/disk"}}
 
 	if err := q.GetFiles("node"); err != nil {
 		t.Fatal(err)

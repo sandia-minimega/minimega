@@ -167,7 +167,8 @@ If minimega does not answer, each of these routes answers 502.
 For a KVM VM, the connect page loads noVNC. A container gets an xterm.js
 terminal on its console port. minimega keeps a small scrollback buffer for each
 container console. Several viewers can share the buffer, so a newly opened
-terminal shows recent output instead of a blank screen.
+terminal shows recent output instead of a blank screen. A viewer that does not
+read for 10 seconds blocks the others, so minimega disconnects it.
 
 An Android VM gets a console that streams emulator frames over
 `/vm/<name>/android/display/ws`. The console also drives input, GPS, and
