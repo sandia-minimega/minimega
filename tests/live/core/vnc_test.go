@@ -21,6 +21,9 @@ import (
 // check the effect with cc. No other phase uses vncVM.
 const vncVM = "host-d3"
 
+// soundVM has "vm config sound hda".
+const soundVM = "host-d2"
+
 // vncRows returns the "vnc" rows (recordings and playbacks) of vm.
 func vncRows(t *testing.T, vm string) []harness.Row {
 	t.Helper()
@@ -328,4 +331,56 @@ func testVNCKill(t *testing.T) {
 	}
 	killVNCVM(t, vm)
 	harness.MustRun(t, "vm flush "+vm)
+}
+
+// testSound checks the sound device of soundVM in QEMU and in the guest, and
+// asks for the QEMU audio extension through miniweb and the VNC shim, as a
+// console that plays sound does. The guest plays no sound, so the phase reads
+// no audio data.
+func testSound(t *testing.T) {
+	out := harness.MustText(t, `vm qmp `+soundVM+` '{ "execute": "query-audiodevs" }'`)
+	if !strings.Contains(out, "sound0") || !strings.Contains(out, "none") {
+		t.Errorf("query-audiodevs has no \"none\" backend with the id sound0: %s", out)
+	}
+
+	// class 0x0403 is an HD Audio controller
+	if out := harness.CCOK(t, soundVM, "cat /sys/bus/pci/devices/*/class"); !strings.Contains(out, "0x040300") {
+		t.Errorf("%v has no HD Audio device on the PCI bus: %q", soundVM, out)
+	}
+	if out := harness.CCOK(t, "host-d1", "cat /sys/bus/pci/devices/*/class"); strings.Contains(out, "0x0403") {
+		t.Errorf("host-d1 has a sound device without vm config sound: %q", out)
+	}
+
+	v, err := harness.DialVNC(soundVM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	// QEMU acknowledges the encoding with no update request
+	if err := v.SetEncodings(harness.EncodingRaw, harness.EncodingQEMUAudio); err != nil {
+		t.Fatal(err)
+	}
+	u, err := v.ReadUpdate(30 * time.Second)
+	if err != nil {
+		t.Fatalf("read the acknowledgment: %v", err)
+	}
+	if !u.AudioAck {
+		t.Fatalf("QEMU did not acknowledge the audio encoding: %+v", u)
+	}
+
+	// the console still gives a frame after the audio messages
+	if err := v.EnableAudio(48000, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.RequestUpdate(false); err != nil {
+		t.Fatal(err)
+	}
+	for pixels := 0; pixels == 0; {
+		u, err := v.ReadUpdate(30 * time.Second)
+		if err != nil {
+			t.Fatalf("read update after the audio messages: %v", err)
+		}
+		pixels += u.Pixels
+	}
 }

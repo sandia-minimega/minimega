@@ -76,6 +76,45 @@ func TestVNCClient(t *testing.T) {
 	}
 }
 
+// rwBuffer is a buffer that a VNC can write its client messages to.
+type rwBuffer struct{ bytes.Buffer }
+
+func (*rwBuffer) Close() error { return nil }
+
+func TestVNCAudio(t *testing.T) {
+	var sent rwBuffer
+	v := &VNC{rw: &sent}
+	if err := v.EnableAudio(48000, 2); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{255, 1, 0, 2, 3, 2, 0, 0, 0xbb, 0x80, 255, 1, 0, 0}
+	if !bytes.Equal(sent.Bytes(), want) {
+		t.Errorf("EnableAudio sent % x, want % x", sent.Bytes(), want)
+	}
+
+	// audio begin, 4 bytes of audio data, audio end, then the acknowledgment
+	stream := []byte{255, 1, 0, 1}
+	stream = append(stream, 255, 1, 0, 2, 0, 0, 0, 4, 1, 2, 3, 4)
+	stream = append(stream, 255, 1, 0, 0)
+	stream = append(stream, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xfe, 0xfd) // -259
+	m := newServerMessages(bytes.NewReader(stream))
+	for i := 0; i < 3; i++ {
+		if u, isUpdate, err := m.next(); err != nil || isUpdate || u.AudioAck {
+			t.Fatalf("audio message %d = %+v, update %v, error %v", i, u, isUpdate, err)
+		}
+	}
+	u, isUpdate, err := m.next()
+	if err != nil || !isUpdate || !u.AudioAck || u.Rects != 1 || u.Pixels != 0 {
+		t.Errorf("acknowledgment = %+v, update %v, error %v", u, isUpdate, err)
+	}
+
+	// audio data that is cut off
+	m = newServerMessages(bytes.NewReader([]byte{255, 1, 0, 2, 0, 0, 0, 4, 1}))
+	if _, _, err := m.next(); err != io.ErrUnexpectedEOF {
+		t.Errorf("cut audio data gave %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
 // writeFB writes a recording of data split into chunks of size n. With cut,
 // the gzip stream ends before its trailer.
 func writeFB(t *testing.T, data []byte, n int, cut bool) string {

@@ -158,6 +158,7 @@ nothing set, it shows the defaults:
     VGA:                       std
     Usb Use XHCI:              true
     Bidirectional Copy Paste:  false
+    Sound:
     TPM Socket:
 
     Container configuration:

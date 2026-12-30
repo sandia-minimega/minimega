@@ -276,6 +276,18 @@ uses this text:
 - `true`: minimega sends the clipboard text to QEMU. The QEMU `qemu-vdagent`
   device and `spice-vdagent` in the guest copy UTF-8 text in both directions.
 
+## Sound
+
+A VM with [`vm config sound`](vmtypes.md#sound) sends its sound to each VNC
+client that requests it with the QEMU audio extension of the RFB protocol
+(pseudo-encoding -259). The sound is PCM without compression, and the client
+selects the sample format. A client that does not request the extension gets
+no sound messages, and the VNC shim of minimega passes the messages of a
+client that does.
+
+The browser console of miniweb does not request sound. Recordings from
+`vnc record` hold no sound.
+
 ## Keyboard layout
 
 minimega does not give QEMU a keyboard layout (the `-k` option). Clients

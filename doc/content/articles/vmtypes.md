@@ -161,6 +161,30 @@ This needs:
 
 See also [VNC](vnc.md).
 
+### Sound
+
+By default, a KVM VM has no sound device. With
+
+```minimega
+vm config sound hda
+```
+
+the VM gets an Intel HD Audio device. Use `ac97` for an old guest that has no
+driver for Intel HD Audio, such as Windows XP. This needs:
+
+- QEMU 4.2 or newer.
+- A driver for the device inside the VM. Linux, and Windows Vista and newer,
+  include a driver for `hda`.
+- A VNC client that supports the QEMU audio extension. The browser console of
+  miniweb does not play sound.
+
+QEMU does not play the sound on the host, so the host needs no sound hardware.
+QEMU sends the sound to each VNC client that requests it. See [VNC](vnc.md#sound).
+
+Keep the setting the same when you restore a saved VM state: a sound device
+changes the hardware of the VM. Bare-metal VMs do not support
+`vm config sound`.
+
 ### Bare-metal firmware
 
 `vm config baremetal true` turns a KVM VM into a minimal QEMU machine for
@@ -172,7 +196,7 @@ loading, serial sockets, and tap networking remain available.
 A bare-metal VM must set `vm config kernel` and `vm config backchannel false`,
 and it must request any serial ports explicitly. At launch, minimega rejects a
 configuration that uses disks, a CD-ROM, saved state, a TPM socket,
-virtio-serial ports, or bidirectional copy and paste.
+virtio-serial ports, bidirectional copy and paste, or a sound device.
 
 A networked bare-metal VM must name the NIC model of the board with
 `vm config baremetal-network-driver` before the model appears in the netspec.
