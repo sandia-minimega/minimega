@@ -222,9 +222,8 @@ func TestDecodeServerCutTextLimit(t *testing.T) {
 // w x h.
 func bytesConn(b []byte, w, h uint16) *Conn {
 	return &Conn{
-		r:  bufio.NewReader(bytes.NewReader(b)),
-		s:  Server{Width: w, Height: h},
-		pf: clientFormat,
+		r: bufio.NewReader(bytes.NewReader(b)),
+		s: Server{Width: w, Height: h},
 	}
 }
 
