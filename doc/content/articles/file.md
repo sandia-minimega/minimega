@@ -73,7 +73,8 @@ for the file, such as `vm launch`, report the error.
 `file stream` returns the contents of a file in parts as successive responses,
 without writing anything to disk, and blocks until the last part. It is meant
 for programs that talk to minimega over the command socket or the Python
-bindings, not for interactive use.
+bindings, not for interactive use. A stream that fails ends with an error
+response.
 
 ```minimega
 file delete *.iso

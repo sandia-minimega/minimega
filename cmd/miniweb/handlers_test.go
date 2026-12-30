@@ -213,12 +213,12 @@ func failure(s string) []miniclient.Response {
 
 // fakeVM is a runTabularFunc for a minimega that has one VM, with the name that the
 // command looks for.
-func fakeVM(row map[string]string) func(*Command) []map[string]string {
-	return func(cmd *Command) []map[string]string {
+func fakeVM(row map[string]string) func(*Command) ([]map[string]string, error) {
+	return func(cmd *Command) ([]map[string]string, error) {
 		name := strings.TrimSuffix(strings.TrimPrefix(cmd.Filters[0], `name="`), `"`)
 		res := map[string]string{"name": name}
 		maps.Copy(res, row)
-		return []map[string]string{res}
+		return []map[string]string{res}, nil
 	}
 }
 

@@ -205,11 +205,15 @@ func tree(t *testing.T, dir string) map[string]string {
 	return got
 }
 
-// readStream returns the content that comes out of a stream.
-func readStream(c chan []byte) string {
+// readStream returns the content that comes out of a stream, and then the error of
+// the stream.
+func readStream(c chan StreamPart) string {
 	var got []byte
-	for data := range c {
-		got = append(got, data...)
+	for part := range c {
+		got = append(got, part.Data...)
+		if part.Err != nil {
+			got = fmt.Appendf(got, "[%v]", part.Err)
+		}
 	}
 
 	return string(got)
@@ -862,7 +866,7 @@ func TestLinkedDirectory(t *testing.T) {
 				// a link to a parent has no data
 				want := "data"
 				if tt.wantErr != "" {
-					want = ""
+					want = "[stream " + tt.get + ": received NACK from xfer node]"
 				}
 				if got := readStream(c); got != want {
 					t.Errorf("streamed %q, want %q", got, want)
@@ -1017,14 +1021,14 @@ func TestSilentPeer(t *testing.T) {
 		t.Errorf("transfer: got %v, want a timeout", err)
 	}
 
-	var c chan []byte
+	var c chan StreamPart
 	polltest.Until(t, "a stream starts", func() bool {
 		var err error
 		c, err = a.Stream("f")
 		return err == nil
 	})
-	if got := readStream(c); got != "" {
-		t.Errorf("streamed %q", got)
+	if got := readStream(c); got != "[stream f: timeout]" {
+		t.Errorf("streamed %q, want only a timeout", got)
 	}
 }
 

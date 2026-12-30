@@ -224,6 +224,44 @@ func TestMeshSendFileArgument(t *testing.T) {
 	}
 }
 
+// Bug: when the transfer from another host failed, "file stream" ended with no
+// error, so a client took the parts that it had for the complete file.
+func TestFileStreamError(t *testing.T) {
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-stream-error")
+	cliTWrite(t, meshTFilePeer(t, net, "kn1"), "f", strings.Repeat("a", iomeshage.PART_SIZE+1))
+
+	const first = "10485760 bytes"
+	for _, tc := range []struct {
+		part int64 // the part that fails
+		want []string
+	}{
+		{0, []string{"stream f: part 0 is lost\n"}},
+		{1, []string{first, "stream f: part 1 is lost\n"}},
+		{2, []string{first, "1 bytes"}},
+	} {
+		net.SetHook(func(_, _ string, body interface{}) (bool, error) {
+			if m, ok := body.(*iomeshage.Message); ok && m.Type == iomeshage.TYPE_XFER && m.Part == tc.part {
+				return false, fmt.Errorf("part %v is lost", m.Part)
+			}
+			return true, nil
+		})
+
+		var got []string
+		for _, r := range runCmd(t, ns, "file stream f") {
+			if r.Error != "" {
+				got = append(got, r.Error)
+				continue
+			}
+			b, _ := r.Data.([]byte)
+			got = append(got, fmt.Sprintf("%v bytes", len(b)))
+		}
+		if diff := cmp.Diff(tc.want, got); diff != "" {
+			t.Errorf("responses when part %v fails (-want +got):\n%v", tc.part, diff)
+		}
+	}
+}
+
 // TestMeshageSnooper checks that a node keeps a part of its transfer that goes
 // through it to another node.
 func TestMeshageSnooper(t *testing.T) {

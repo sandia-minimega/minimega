@@ -66,10 +66,12 @@ func TestConsoleWsHandlerRemoteClose(t *testing.T) {
 
 	ptyMu.Lock()
 	ptys[cmd.Process.Pid] = tty
+	ptyReapers[cmd.Process.Pid] = time.AfterFunc(time.Hour, func() {})
 	ptyMu.Unlock()
 	defer func() {
 		ptyMu.Lock()
 		delete(ptys, cmd.Process.Pid)
+		delete(ptyReapers, cmd.Process.Pid)
 		ptyMu.Unlock()
 	}()
 
@@ -238,7 +240,7 @@ func TestConnectNotReady(t *testing.T) {
 		{{"name": "a1", "type": "container", "host": "h", "console_port": ""}},
 	} {
 		old := runTabularFunc
-		runTabularFunc = func(*Command) []map[string]string { return rows }
+		runTabularFunc = func(*Command) ([]map[string]string, error) { return rows, nil }
 
 		w := httptest.NewRecorder()
 		vmHandler(w, httptest.NewRequest("GET", "/vm/a1/connect/", nil))

@@ -30,7 +30,10 @@ func TestTabular(t *testing.T) {
 		{nil, []map[string]string{{"host": "h2", "id": "1", "name": "a", "type": "kvm"}, {"host": "h3", "id": "2"}}},
 		{[]string{"host", "type"}, []map[string]string{{"host": "h2", "type": "kvm"}, {"host": "h3"}}},
 	} {
-		got := runTabular(&Command{Command: "vm info", Columns: tc.columns})
+		got, err := tabular(&Command{Command: "vm info", Columns: tc.columns})
+		if err != nil {
+			t.Errorf("columns %q: %v", tc.columns, err)
+		}
 		if diff := cmp.Diff(tc.want, got); diff != "" {
 			t.Errorf("columns %q (-want +got):\n%v", tc.columns, diff)
 		}

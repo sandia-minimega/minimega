@@ -348,8 +348,8 @@ func TestAndroidHandlerInvalidVM(t *testing.T) {
 	oldRunTabularFunc := runTabularFunc
 	defer func() { runTabularFunc = oldRunTabularFunc }()
 
-	runTabularFunc = func(cmd *Command) []map[string]string {
-		return []map[string]string{}
+	runTabularFunc = func(cmd *Command) ([]map[string]string, error) {
+		return []map[string]string{}, nil
 	}
 
 	req := httptest.NewRequest("GET", "/vm/invalid/android/api/v1/emulator/status", nil)
@@ -672,9 +672,9 @@ func TestResolveAndroidGRPC(t *testing.T) {
 		{row("android", "h", "x"), `invalid android_grpc_port "x" for VM a1`},
 	} {
 		var filters []string
-		runTabularFunc = func(cmd *Command) []map[string]string {
+		runTabularFunc = func(cmd *Command) ([]map[string]string, error) {
 			filters = cmd.Filters
-			return tc.rows
+			return tc.rows, nil
 		}
 
 		host, port, err := resolveAndroidGRPCDefault(httptest.NewRequest("GET", "/", nil), "a1")
@@ -707,6 +707,9 @@ func TestScreenshot(t *testing.T) {
 		{"not running", "kvm", "", failure("vm not running: a1"), 404, "404 page not found\n"},
 		{"error", "kvm", "", failure("boom"), 500, "unknown error\n"},
 		{"no data", "kvm", "", text("ok"), 404, "404 page not found\n"},
+		{"outage", "kvm", "", nil, 502, "no response from minimega\n"},
+		{"outage after a host with no image", "kvm", "", []miniclient.Response{{Resp: failure("vm not running: a1")[0].Resp, More: true}}, 502, "no response from minimega\n"},
+		{"outage after the image", "kvm", "", []miniclient.Response{part([]byte(png), true)}, 502, "no response from minimega\n"},
 		{"container", "container", "", nil, 404, "404 page not found\n"},
 		{"no such VM", "", "", nil, 404, "404 page not found\n"},
 		{"android", "android", "?size=100", nil, 200, png},
@@ -714,11 +717,11 @@ func TestScreenshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setupFakeGRPC(t)
 			fakeMinimega(t, func(string) []miniclient.Response { return tc.resp })
-			runTabularFunc = func(*Command) []map[string]string {
+			runTabularFunc = func(*Command) ([]map[string]string, error) {
 				if tc.vmType == "" {
-					return nil
+					return nil, nil
 				}
-				return []map[string]string{{"name": "a1", "type": tc.vmType}}
+				return []map[string]string{{"name": "a1", "type": tc.vmType}}, nil
 			}
 
 			w := httptest.NewRecorder()
@@ -728,6 +731,17 @@ func TestScreenshot(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("android, outage", func(t *testing.T) {
+		setupFakeGRPC(t)
+		resolveAndroidGRPC = func(*http.Request, string) (string, int, error) { return "", 0, errNoResponse }
+
+		w := httptest.NewRecorder()
+		vmHandler(w, httptest.NewRequest("GET", "/vm/a1/screenshot.png", nil))
+		if w.Code != http.StatusBadGateway {
+			t.Errorf("screenshot = %v, want 502", w.Code)
+		}
+	})
 
 	for name, set := range map[string]func(*fakeEmulatorServer){
 		"android error":    func(s *fakeEmulatorServer) { s.err = errors.New("boom") },

@@ -76,7 +76,8 @@ You can also supply globs (wildcards) with the * operator. For example:
 
 The stream command allows users to stream files through the Response. Each part
 of the file is returned as a separate response which can then be combined to
-form the original file. This command blocks until the stream is complete.`,
+form the original file. This command blocks until the stream is complete. If the
+stream fails, the last response is an error.`,
 		Patterns: []string{
 			"file <list,>",
 			"file <list,> <path> [recursive,]",
@@ -149,10 +150,15 @@ func cliFile(c *minicli.Command, respChan chan<- minicli.Responses) {
 			return
 		}
 
-		for v := range stream {
+		for part := range stream {
+			if part.Err != nil {
+				respChan <- errResp(part.Err)
+				continue
+			}
+
 			resp := &minicli.Response{
 				Host: hostname,
-				Data: v,
+				Data: part.Data,
 			}
 
 			respChan <- minicli.Responses{resp}

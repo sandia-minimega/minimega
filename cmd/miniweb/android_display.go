@@ -35,8 +35,13 @@ func resolveAndroidGRPCDefault(r *http.Request, name string) (host string, port 
 	cmd.Columns = []string{"name", "host", "type", "android_grpc_port"}
 	cmd.Filters = []string{"name=" + quote(name)}
 
-	for _, vm := range runTabularFunc(cmd) {
-		// the filter ignores letter case
+	vms, err := runTabularFunc(cmd)
+	if err != nil {
+		return "", 0, err
+	}
+
+	for _, vm := range vms {
+		// the filter is case-insensitive
 		if vm["name"] != name {
 			continue
 		}

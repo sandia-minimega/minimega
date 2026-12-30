@@ -281,6 +281,12 @@ func TestRoutesNoMinimega(t *testing.T) {
 			{"GET", "/hosts.json", "", none},
 			{"GET", "/files.json", "", none},
 			{"GET", "/files/a", "", none},
+			// Bug: an outage was "not found" for a VM
+			{"GET", "/vm/vm1/connect/", "", none},
+			{"GET", "/vm/vm1/connect/ws", "", none},
+			{"GET", "/vm/vm1/screenshot.png", "", none},
+			{"GET", "/vm/vm1/android/api/v1/emulator/status", "", none},
+			{"GET", "/vm/vm1/android/display/ws", "", none},
 			{"GET", "/vms/new", "", none},
 			{"POST", "/vms/new", "name=a&kind=kvm&config=c", none},
 			{"POST", "/vm/vm1/kill", "", none},
@@ -306,6 +312,95 @@ func TestRoutesNoMinimega(t *testing.T) {
 		})
 		check(t)
 	})
+}
+
+// Bug: an error of minimega gave 200 with an empty table or an empty list.
+func TestRoutesError(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+
+	const both = "Error (h1): boom\nError (h2): bang\n"
+	rows := &minicli.Response{Host: "h3", Header: []string{"name"}, Tabular: [][]string{{"a"}}}
+	for _, tc := range []struct {
+		name   string
+		more   *minicli.Response // the answer of h3
+		status int
+		body   string // of the tables
+	}{
+		{"two errors", nil, http.StatusBadGateway, both},
+		{"a host with no rows", &minicli.Response{Host: "h3", Header: []string{"name"}}, http.StatusBadGateway, both},
+		{"a host with rows", rows, http.StatusOK, `[{"host":"h3","name":"a"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// the hosts answer in any order
+			resps := minicli.Responses{{Host: "h2", Error: "bang"}, {Host: "h1", Error: "boom"}}
+			if tc.more != nil {
+				resps = append(resps, tc.more)
+			}
+			fakeMinimega(t, func(string) []miniclient.Response { return []miniclient.Response{{Resp: resps}} })
+
+			for _, target := range []string{"/vms/info.json", "/vms/top.json", "/hosts.json", "/vlans.json", "/namespaces.json", "/files.json?path=x"} {
+				if w := do("GET", target, ""); w.Code != tc.status || w.Body.String() != tc.body {
+					t.Errorf("GET %v = %v %q, want %v %q", target, w.Code, w.Body.String(), tc.status, tc.body)
+				}
+			}
+			// the page shows the error of its table
+			if w := do("GET", "/files/x", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "files-dataTable") {
+				t.Errorf("GET /files/x = %v, want the page", w.Code)
+			}
+		})
+	}
+
+	fakeMinimega(t, func(string) []miniclient.Response { return failure("boom") })
+	for _, target := range []string{"/vms/new", "/vm/a/connect/", "/vm/a/screenshot.png", "/vm/a/android/display/ws"} {
+		if w := do("GET", target, ""); w.Code != http.StatusBadGateway || w.Body.String() != "Error (h): boom\n" {
+			t.Errorf("GET %v = %v %q, want 502 with the error", target, w.Code, w.Body.String())
+		}
+	}
+
+	// no rows and no error is an empty table
+	fakeMinimega(t, func(string) []miniclient.Response { return table([]string{"name"}) })
+	if w := do("GET", "/vms/info.json", ""); w.Code != http.StatusOK || w.Body.String() != "[]" {
+		t.Errorf("GET an empty table = %v %q, want 200 []", w.Code, w.Body.String())
+	}
+}
+
+// TestNewVMConfigs checks the form for a new VM when a host gives an error for the
+// list of the saved configurations.
+func TestNewVMConfigs(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+
+	none := &minicli.Response{Host: "h1", Error: "no vm configs saved"}
+	boom := &minicli.Response{Host: "h2", Error: "boom"}
+	saved := &minicli.Response{Host: "h3", Response: "one\ntwo\n"}
+	for _, tc := range []struct {
+		name    string
+		resps   minicli.Responses
+		status  int
+		options int
+		body    string // of an error
+	}{
+		// the normal state of a new namespace
+		{"nothing saved", minicli.Responses{none}, http.StatusOK, 0, ""},
+		{"nothing saved, and an error", minicli.Responses{none, boom}, http.StatusBadGateway, 0, "Error (h2): boom\n"},
+		{"an error, and a host with configurations", minicli.Responses{boom, saved}, http.StatusOK, 2, ""},
+		{"nothing saved, and a host with configurations", minicli.Responses{none, saved}, http.StatusOK, 2, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeMinimega(t, func(string) []miniclient.Response { return []miniclient.Response{{Resp: tc.resps}} })
+
+			w := do("GET", "/vms/new", "")
+			body := w.Body.String()
+			if w.Code != tc.status || tc.body != "" && body != tc.body {
+				t.Fatalf("GET /vms/new = %v %.200q, want %v %q", w.Code, body, tc.status, tc.body)
+			}
+			// the form has two kinds of VMs
+			if tc.status == http.StatusOK && strings.Count(body, "<option ") != 2+tc.options {
+				t.Errorf("the form has %v options, want %v", strings.Count(body, "<option "), 2+tc.options)
+			}
+		})
+	}
 }
 
 // An error from minimega for "vm launch" is an error of the request.
@@ -348,8 +443,8 @@ func TestVMNameCase(t *testing.T) {
 
 	r := httptest.NewRequest("GET", "/", nil)
 	for name, want := range map[string]string{"Web": "android", "web": "container", "WEB": ""} {
-		if typ, ok := vmTypeForName(r, name); typ != want || ok != (want != "") {
-			t.Errorf("type of %v = %q, %v, want %q", name, typ, ok, want)
+		if typ, ok, err := vmTypeForName(r, name); typ != want || ok != (want != "") || err != nil {
+			t.Errorf("type of %v = %q, %v, %v, want %q", name, typ, ok, err, want)
 		}
 	}
 	if _, port, err := resolveAndroidGRPCDefault(r, "Web"); port != 1 || err != nil {
@@ -434,6 +529,25 @@ func TestMinibuilderSave(t *testing.T) {
 		}
 		if got := w.Header().Get("Content-Disposition"); got != tc.disposition {
 			t.Errorf("%v: Content-Disposition = %v, want %v", tc.body, got, tc.disposition)
+		}
+	}
+}
+
+// Bug: the routes of the minibuilder that miniweb does not have gave 200 and an
+// empty file.
+func TestMinibuilderMissing(t *testing.T) {
+	setFlag(t, f_namespace, "")
+	newRoutes(t)
+
+	for target, want := range map[string]int{
+		"/minibuilder/export":  http.StatusNotImplemented,
+		"/minibuilder/open":    http.StatusNotImplemented,
+		"/minibuilder/":        http.StatusNotFound,
+		"/minibuilder/nosuch":  http.StatusNotFound,
+		"/minibuilder/save/no": http.StatusNotFound,
+	} {
+		if w := do("POST", target, "filename=a.png&xml=a", form...); w.Code != want || w.Body.Len() == 0 {
+			t.Errorf("POST %v = %v %q, want %v with a text", target, w.Code, w.Body.String(), want)
 		}
 	}
 }

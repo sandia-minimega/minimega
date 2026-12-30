@@ -19,6 +19,8 @@ var COLOR_CLASSES = {
 // Data
 var lastImages = {};    // Cache of screenshots
 
+var alertedError = null;    // Last error shown in an alert, until a request succeeds
+
 // DataTables
 var vmDataTable;
 var hostDataTable;
@@ -33,6 +35,15 @@ if ($.fn.dataTable) {
     $.fn.dataTable.ext.errMode = function(settings, techNote, message) {
         console.warn(message);
     };
+
+    // json is null after an error
+    $(document).on("xhr.dt", function(e, settings, json, xhr) {
+        if (json) {
+            alertedError = null;
+        } else {
+            alertRequestError(xhr);
+        }
+    });
 }
 
 
@@ -622,13 +633,25 @@ function renderText (data, type) {
 }
 
 
+// Alert the server's error for a failed refresh, but only once until a refresh succeeds
+function alertRequestError (xhr) {
+    if (xhr.status < 500 || xhr.responseText === alertedError) {
+        return;
+    }
+    alertedError = xhr.responseText;
+    alert("Cannot get the data for this page:\n" + xhr.responseText);
+}
+
+
 // Get latest JSON from URL and pass it to a callback
 function updateJSON (url, callback) {
     $.getJSON(url)
+        .done(function() { alertedError = null; })
         .done(callback)
         .fail(function( jqxhr, textStatus, error) {
             var err = textStatus + ", " + error;
             console.warn( "Request Failed: " + err );
+            alertRequestError(jqxhr);
     });
 }
 

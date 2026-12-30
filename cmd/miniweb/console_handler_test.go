@@ -90,6 +90,74 @@ func TestConsole(t *testing.T) {
 	waitConsoleEnd(t, pid)
 }
 
+// Bug: a second websocket shared the terminal of the first one, and the end of one
+// ended both.
+func TestConsoleSecondBrowser(t *testing.T) {
+	consoleRoutes(t, `echo ready; while read line; do echo "got $line"; done`)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	pid := consolePid.FindStringSubmatch(do("GET", "/console", "").Body.String())[1]
+	path := "/console/" + pid + "/ws"
+	dial := func() (*websocket.Conn, error) {
+		return websocket.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+path, "", srv.URL)
+	}
+
+	status := func(want int) {
+		t.Helper()
+		resp, err := srv.Client().Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %v with no websocket = %v, want %v", path, resp.StatusCode, want)
+		}
+	}
+
+	// a request that is not a websocket does not take the console
+	status(http.StatusBadRequest)
+
+	ws, err := dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	ws.SetDeadline(time.Now().Add(20 * time.Second))
+	lines := bufio.NewScanner(ws)
+	waitLine := func(want string) {
+		t.Helper()
+		for lines.Scan() {
+			if strings.TrimSpace(lines.Text()) == want {
+				return
+			}
+		}
+		t.Fatalf("the console did not print %q: %v", want, lines.Err())
+	}
+	waitLine("ready")
+
+	if ws2, err := dial(); err == nil {
+		ws2.Close()
+		t.Error("the console has a second websocket")
+	}
+	status(http.StatusConflict)
+
+	// two requests can pass the check of the route at the same time
+	n, _ := strconv.Atoi(pid)
+	ptyMu.Lock()
+	tty := ptys[n]
+	ptyMu.Unlock()
+	readUntilClose(t, websocket.Handler(consoleWsHandler(tty, n)), "")
+
+	if _, err := ws.Write([]byte("still here\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitLine("got still here")
+
+	ws.Close()
+	waitConsoleEnd(t, n)
+}
+
 func TestConsoleErrors(t *testing.T) {
 	consoleRoutes(t, "exit 0")
 

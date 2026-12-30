@@ -319,8 +319,8 @@ func (iom *IOMeshage) deleteHashes(path string) {
 
 // stream reads a file from the local node's filesystem and returns the parts
 // via a channel.
-func stream(fname string) (chan []byte, error) {
-	out := make(chan []byte)
+func stream(fname string) (chan StreamPart, error) {
+	out := make(chan StreamPart)
 
 	f, err := os.Open(fname)
 	if err != nil {
@@ -340,10 +340,11 @@ func stream(fname string) (chan []byte, error) {
 				return
 			} else if err != nil {
 				log.Error("streaming %v failed: %v", fname, err)
+				out <- StreamPart{Err: err}
 				return
 			}
 
-			out <- buf[:n]
+			out <- StreamPart{Data: buf[:n]}
 		}
 	}()
 

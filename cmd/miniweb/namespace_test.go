@@ -25,9 +25,9 @@ func stubNamespaces(t *testing.T, names ...string) *[]string {
 	oldTabular, oldList := runTabularFunc, listNamespacesFunc
 	t.Cleanup(func() { runTabularFunc, listNamespacesFunc = oldTabular, oldList })
 
-	runTabularFunc = func(cmd *Command) []map[string]string {
+	runTabularFunc = func(cmd *Command) ([]map[string]string, error) {
 		ran = append(ran, cmd.String())
-		return nil
+		return nil, nil
 	}
 
 	listNamespacesFunc = func() ([]string, error) {

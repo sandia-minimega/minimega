@@ -574,6 +574,12 @@ function getVMInfo () {
         // error is the XMLHttpRequest when the request fails
         if (error && leaveUnknownNamespace(error)) return;
 
+        if (error) {
+            alertRequestError(error);
+        } else {
+            alertedError = null;
+        }
+
         if ((info != grapher.jsonString) && (cursor.node == null)) {
             if (error) return console.warn(error);
 

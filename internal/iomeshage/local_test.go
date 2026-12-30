@@ -332,7 +332,7 @@ func TestRelOutsideBase(t *testing.T) {
 	}
 }
 
-// A local file that cannot be read gives an error, or a log message when the
+// A local file that cannot be read gives an error, which is the last part when the
 // stream is open.
 func TestStreamReadError(t *testing.T) {
 	logs := logRing(t, log.ERROR)
@@ -347,8 +347,8 @@ func TestStreamReadError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := readStream(c); got != "" {
-		t.Errorf("streamed %q from a directory", got)
+	if got := readStream(c); got != "[read "+dir+": is a directory]" {
+		t.Errorf("streamed %q from a directory, want only the error", got)
 	}
 	if got := logs(); !strings.Contains(got, "streaming "+dir+" failed") {
 		t.Errorf("log: %q", got)

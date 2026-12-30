@@ -441,10 +441,16 @@ func (iom *IOMeshage) get(file string, listed bool, silent map[string]bool) erro
 	return missing
 }
 
+// StreamPart is a part of a file that Stream reads.
+type StreamPart struct {
+	Data []byte
+	Err  error // set only in the last part of a failed stream
+}
+
 // Stream requests each part of the file in order, returning a channel to read
 // the parts from. This does not store the file locally to avoid filling up the
 // local disk.
-func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
+func (iom *IOMeshage) Stream(file string) (chan StreamPart, error) {
 	var exists bool
 
 	// If this is a file, and it currently exists locally on disk, and we're not
@@ -475,7 +481,7 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 		return stream(filepath.Join(iom.base, file))
 	}
 
-	out := make(chan []byte)
+	out := make(chan StreamPart)
 
 	go func() {
 		defer close(out)
@@ -497,10 +503,11 @@ func (iom *IOMeshage) Stream(file string) (chan []byte, error) {
 			}
 			if err != nil {
 				log.Error("stream failed: %v", err)
+				out <- StreamPart{Err: fmt.Errorf("stream %v: %w", file, err)}
 				return
 			}
 
-			out <- data
+			out <- StreamPart{Data: data}
 		}
 	}()
 

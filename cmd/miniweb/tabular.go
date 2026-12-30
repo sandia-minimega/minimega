@@ -5,15 +5,19 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // runTabularFunc provides a test seam for Android gateway resolver tests.
 // Tests can override this to mock VM info responses.
-var runTabularFunc = runTabular
+var runTabularFunc = tabular
 
 type tabularToMapper func(*minicli.Response, []string) map[string]string
 
@@ -54,18 +58,28 @@ func tabularToMapCols(columns []string) tabularToMapper {
 	}
 }
 
-// runTabular returns the rows of the command, and logs its errors.
-func runTabular(cmd *Command) []map[string]string {
-	res, err := tabular(cmd)
-	if err != nil {
-		log.Error("%v: %v", cmd.Command, err)
+// responseError joins the errors in the responses. It sorts them: hosts answer
+// in any order, and a page compares the text with the previous one.
+func responseError(all []*miniclient.Response) error {
+	var errs []string
+	for _, resps := range all {
+		for _, resp := range resps.Resp {
+			if resp.Error != "" {
+				errs = append(errs, fmt.Sprintf("Error (%v): %v", resp.Host, resp.Error))
+			}
+		}
 	}
 
-	return res
+	if len(errs) == 0 {
+		return nil
+	}
+
+	slices.Sort(errs)
+	return errors.New(strings.Join(errs, "\n"))
 }
 
-// tabular returns the rows of the command. It logs the errors in the responses,
-// and returns an error when minimega did not answer.
+// tabular returns the rows of the command. It returns the errors in the
+// responses only when no host has rows.
 func tabular(cmd *Command) ([]map[string]string, error) {
 	// copy all fields in header order
 	mapper := tabularToMap
@@ -89,6 +103,10 @@ func tabular(cmd *Command) ([]map[string]string, error) {
 				res = append(res, mapper(resp, row))
 			}
 		}
+	}
+
+	if err == nil && len(res) == 0 {
+		err = responseError(all)
 	}
 
 	return res, err

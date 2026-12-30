@@ -107,7 +107,7 @@ func main() {
 
 	if *f_bootstrap {
 		if *f_passwords == "" {
-			log.Fatalln("must specify -password for bootstrap")
+			log.Fatalln("must specify -passwords for bootstrap")
 		}
 
 		if err := bootstrap(*f_passwords); err != nil {

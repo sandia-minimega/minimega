@@ -140,7 +140,8 @@ func TestMainErrors(t *testing.T) {
 		want   string
 	}{
 		{[]string{"-h"}, 0, "limit miniweb to a namespace"},
-		{[]string{"-bootstrap"}, 1, "must specify -password for bootstrap"},
+		// Bug: the text named a flag that does not exist
+		{[]string{"-bootstrap"}, 1, "must specify -passwords for bootstrap"},
 		{[]string{"-passwords", bad}, 1, "unexpected EOF"},
 		{[]string{"-passwords", bad + "-missing"}, 1, "no such file or directory"},
 		{[]string{"-root", bad + "-missing"}, 1, "no such file or directory"},

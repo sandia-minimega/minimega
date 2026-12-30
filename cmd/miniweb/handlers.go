@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +41,7 @@ var ptyMu sync.Mutex
 var consoleAttachTimeout = 30 * time.Second
 
 // ptyReapers holds the pending reap timer for each pty with no websocket yet.
+// A pty that is only in ptys has its websocket, and gets no second one.
 var ptyReapers = map[int]*time.Timer{}
 
 func respondJSON(w http.ResponseWriter, data interface{}) {
@@ -191,7 +194,8 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 	cmd := NewCommand(r)
 	cmd.Command = "ns run file list " + quote(subdir)
 	data, err := tabular(cmd)
-	if err != nil {
+	// the page's table shows any other error
+	if errors.Is(err, errNoResponse) {
 		log.Error("list %v: %v", subdir, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -219,10 +223,8 @@ func filesHandler(w http.ResponseWriter, r *http.Request) {
 	renderTemplate(w, r, "files.tmpl", nil)
 }
 
-// downloadFile sends a file from minimega. A failure that minimega reports before
-// the first part is an error response. A later one closes the connection, so that
-// an HTTP/1.1 client does not take the part that it has for the complete file.
-// minimega does not report a failed transfer from another host.
+// downloadFile sends a file from minimega. A failure after the first part
+// aborts the connection, or a client would take a partial file for the whole.
 func downloadFile(w http.ResponseWriter, r *http.Request, name string) {
 	cmd := NewCommand(r)
 	cmd.Command = "file stream " + quote(name)
@@ -298,7 +300,12 @@ func screenshotHandler(w http.ResponseWriter, r *http.Request, name string) {
 		sizeInt, _ = strconv.Atoi(size)
 	}
 
-	vmType, ok := vmTypeForName(r, name)
+	vmType, ok, err := vmTypeForName(r, name)
+	if err != nil {
+		log.Error("screenshot of %q: %v", name, err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -311,6 +318,10 @@ func screenshotHandler(w http.ResponseWriter, r *http.Request, name string) {
 		data, err := androidScreenshotGRPC(r, name, sizeInt)
 		if err != nil {
 			log.Error("android screenshot: %v", err)
+			if errors.Is(err, errNoResponse) {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
@@ -330,7 +341,10 @@ func screenshotHandler(w http.ResponseWriter, r *http.Request, name string) {
 		ch := run(cmd)
 		defer drain(ch)
 
+		done := false
 		for resps := range ch {
+			done = !resps.Status && !resps.More
+
 			for _, resp := range resps.Resp {
 				if resp.Error != "" {
 					if strings.HasPrefix(resp.Error, "vm not running:") {
@@ -353,6 +367,12 @@ func screenshotHandler(w http.ResponseWriter, r *http.Request, name string) {
 					log.Error("received more than one response for vm screenshot")
 				}
 			}
+		}
+
+		if !done {
+			log.Error("screenshot of %q: %v", name, errNoResponse)
+			http.Error(w, errNoResponse.Error(), http.StatusBadGateway)
+			return
 		}
 	}
 
@@ -386,8 +406,15 @@ func connectHandler(w http.ResponseWriter, r *http.Request, name string) {
 	cmd.Columns = []string{"name", "host", "type", "vnc_port", "console_port"}
 	cmd.Filters = []string{"name=" + quote(name)}
 
-	for _, vm := range runTabularFunc(cmd) {
-		// the filter ignores letter case
+	vms, err := runTabularFunc(cmd)
+	if err != nil {
+		log.Error("connect to %q: %v", name, err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	for _, vm := range vms {
+		// the filter is case-insensitive
 		if vm["name"] != name {
 			continue
 		}
@@ -514,6 +541,10 @@ func vmHandler(w http.ResponseWriter, r *http.Request) {
 	return
 }
 
+// noConfigsSaved is the error of "vm config restore" in a namespace with no
+// saved configs, which is normal for a new namespace.
+const noConfigsSaved = "no vm configs saved"
+
 // vmsHandler handles the following URLs:
 //
 //	/vms/info.json
@@ -554,6 +585,10 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 
 			var names []string
 			for _, resps := range all {
+				resps.Resp = slices.DeleteFunc(resps.Resp, func(resp *minicli.Response) bool {
+					return resp.Error == noConfigsSaved
+				})
+
 				for _, resp := range resps.Resp {
 					for _, name := range strings.Split(resp.Response, "\n") {
 						if name != "" {
@@ -561,6 +596,12 @@ func vmsHandler(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
+			}
+
+			if err := responseError(all); err != nil && len(names) == 0 {
+				log.Error("list saved configs: %v", err)
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
 			}
 
 			renderTemplate(w, r, "newvm.tmpl", names)
@@ -710,6 +751,7 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 
 	ptyMu.Lock()
 	tty, ok := ptys[pid]
+	_, waiting := ptyReapers[pid]
 	ptyMu.Unlock()
 	if !ok {
 		http.Error(w, "pty not found", http.StatusNotFound)
@@ -749,6 +791,11 @@ func consoleHandler(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(tty, "\n")
 		return
 	case "ws":
+		if !waiting {
+			http.Error(w, "console is already attached", http.StatusConflict)
+			return
+		}
+
 		// run this in a separate goroutine so that we unlock ptyMu
 		websocket.Handler(consoleWsHandler(tty, pid)).ServeHTTP(w, r)
 
@@ -814,7 +861,13 @@ func commandHandler(w http.ResponseWriter, r *http.Request) {
 func androidHandler(w http.ResponseWriter, r *http.Request, name string, fields []string) {
 	log.Debug("android handler: %v", r.URL.Path)
 
-	if !isAndroidVM(r, name) {
+	vmType, _, err := vmTypeForName(r, name)
+	if err != nil {
+		log.Error("android request for %q: %v", name, err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if vmType != "android" {
 		http.NotFound(w, r)
 		return
 	}
@@ -875,27 +928,27 @@ func androidHandler(w http.ResponseWriter, r *http.Request, name string, fields 
 	}
 }
 
-// vmTypeForName returns the VM type for a given VM name
-func vmTypeForName(r *http.Request, name string) (string, bool) {
+// vmTypeForName returns the VM type for a given VM name, false if there is no
+// such VM, and an error if the query fails.
+func vmTypeForName(r *http.Request, name string) (string, bool, error) {
 	cmd := NewCommand(r)
 	cmd.Command = "vm info"
 	cmd.Columns = []string{"name", "type"}
 	cmd.Filters = []string{"name=" + quote(name)}
 
-	for _, vm := range runTabularFunc(cmd) {
-		// the filter ignores letter case
+	vms, err := runTabularFunc(cmd)
+	if err != nil {
+		return "", false, err
+	}
+
+	for _, vm := range vms {
+		// the filter is case-insensitive
 		if vm["name"] == name {
-			return vm["type"], true
+			return vm["type"], true, nil
 		}
 	}
 
-	return "", false
-}
-
-// isAndroidVM checks if a VM is of type "android"
-func isAndroidVM(r *http.Request, name string) bool {
-	vmType, ok := vmTypeForName(r, name)
-	return ok && vmType == "android"
+	return "", false, nil
 }
 
 // dispositionEscaper escapes the quoted file name in a Content-Disposition header.
@@ -906,7 +959,8 @@ func minibuilderHandler(w http.ResponseWriter, r *http.Request) {
 	lp := parts[len(parts)-1]
 
 	switch lp {
-	case "export":
+	case "export", "open":
+		http.Error(w, "miniweb cannot "+lp+" a drawing", http.StatusNotImplemented)
 	case "save":
 		// target filename
 		fname := r.FormValue("filename")
@@ -943,7 +997,8 @@ func minibuilderHandler(w http.ResponseWriter, r *http.Request) {
 
 		fmt.Fprint(w, data)
 
-	case "open":
+	default:
+		http.NotFound(w, r)
 	}
 }
 
