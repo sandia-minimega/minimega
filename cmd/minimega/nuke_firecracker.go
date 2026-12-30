@@ -439,19 +439,23 @@ func fcNukeWait(root string, pids []int, d time.Duration) {
 	}
 }
 
-// fcProcGone is true when the process does not exist or is a zombie.
+// fcProcGone is true when the process does not exist, or when it is a zombie
+// with no other threads. The main thread of a killed process can be a zombie
+// while other threads still exit and hold the files of the process open.
 func fcProcGone(root string, pid int) bool {
 	data, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "stat"))
 	if err != nil {
 		return true
 	}
 
+	// The fields after the name: the state is the first, num_threads the 18th.
 	s := string(data)
-	if i := strings.LastIndexByte(s, ')'); i >= 0 && i+2 < len(s) {
-		return s[i+2] == 'Z' || s[i+2] == 'X'
+	f := strings.Fields(s[strings.LastIndexByte(s, ')')+1:])
+	if len(f) < 18 || (f[0] != "Z" && f[0] != "X") {
+		return false
 	}
 
-	return false
+	return f[17] == "0" || f[17] == "1"
 }
 
 // fcNukeUnmount unmounts the mounts below each directory, deepest first. It
@@ -540,7 +544,8 @@ func fcNukeDM(prefix string) int {
 	n := 0
 	for _, name := range fcNukeDMNames(out, prefix) {
 		log.Info("removing device-mapper target: %v", name)
-		if out, err := nukeRunCmd("dmsetup", "remove", name); err != nil {
+		// udev can open a target for a moment after its last user closes it.
+		if out, err := nukeRunCmd("dmsetup", "remove", "--retry", name); err != nil {
 			log.Error("dmsetup remove %v: %v: %v", name, err, strings.TrimSpace(out))
 			continue
 		}

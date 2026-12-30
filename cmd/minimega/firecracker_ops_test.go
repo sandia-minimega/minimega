@@ -612,7 +612,7 @@ func TestFCExportDiskDM(t *testing.T) {
 		{"losetup", "--find", "--show", xcow},
 		{"dmsetup", "create", name, "--table", fcDMSnapshotTable(8192, "/dev/loop1", "/dev/loop9")},
 		{"dmsetup", "mknodes", name},
-		{"dmsetup", "remove", name},
+		{"dmsetup", "remove", "--retry", name},
 		{"losetup", "-d", "/dev/loop9"},
 	}
 	if got := cmds.get(); !reflect.DeepEqual(got, want) {

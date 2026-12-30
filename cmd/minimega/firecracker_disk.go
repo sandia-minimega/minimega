@@ -993,7 +993,7 @@ func fcReleaseDisk(d *fcDisk) error {
 
 	if d.dmName != "" {
 		// The target uses the loop devices and the cache entry.
-		if !run("dmsetup", "remove", d.dmName) {
+		if !run("dmsetup", "remove", "--retry", d.dmName) {
 			return errors.Join(errs...)
 		}
 		d.dmName = ""

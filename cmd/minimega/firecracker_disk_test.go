@@ -701,9 +701,9 @@ func TestFCPrepareDisk(t *testing.T) {
 		}
 
 		want = [][]string{
-			fcCmd("dmsetup", "remove", "mm-fc-a1b2c3-7-0"),
+			fcCmd("dmsetup", "remove", "--retry", "mm-fc-a1b2c3-7-0"),
 			fcCmd("losetup", "-d", "/dev/loop4"),
-			fcCmd("dmsetup", "remove", "mm-fc-a1b2c3-8-1"),
+			fcCmd("dmsetup", "remove", "--retry", "mm-fc-a1b2c3-8-1"),
 			fcCmd("losetup", "-d", "/dev/loop4"),
 			fcCmd("losetup", "-d", "/dev/loop3"),
 		}
@@ -738,7 +738,7 @@ func TestFCPrepareDisk(t *testing.T) {
 		calls := cmds.get()
 		want := [][]string{
 			fcCmd("dmsetup", "mknodes", "mm-fc-a1b2c3-7-0"),
-			fcCmd("dmsetup", "remove", "mm-fc-a1b2c3-7-0"),
+			fcCmd("dmsetup", "remove", "--retry", "mm-fc-a1b2c3-7-0"),
 			fcCmd("losetup", "-d", "/dev/loop4"),
 			fcCmd("losetup", "-d", "/dev/loop3"),
 		}
@@ -1291,7 +1291,7 @@ func TestCLIDiskCache(t *testing.T) {
 // only the steps that are left, and that it does not drop the references of
 // other VMs to the shared base loop device.
 func TestFCReleaseDiskRetry(t *testing.T) {
-	dm := []string{"dmsetup", "remove", "mm-fc-a1b2c3-7-0"}
+	dm := []string{"dmsetup", "remove", "--retry", "mm-fc-a1b2c3-7-0"}
 	cow := []string{"losetup", "-d", "/dev/loop2"}
 	base := []string{"losetup", "-d", "/dev/loop1"}
 	acl := []string{"setfacl", "-x", "u:200007", "/img/a.raw"}

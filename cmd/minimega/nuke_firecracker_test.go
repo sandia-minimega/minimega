@@ -6,6 +6,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -59,13 +60,19 @@ func fakePID(n int) string {
 	return strconv.Itoa(4100000 + n)
 }
 
+// procStat returns a line of /proc/<pid>/stat for a process with a main thread
+// in the given state.
+func procStat(pid int, state string, threads int) string {
+	return fmt.Sprintf("%d (fc) vm 1) %v 1 1 1 0 -1 4194560 100 0 0 0 5 5 0 0 20 0 %d 0 12345 0 0\n", pid, state, threads)
+}
+
 // nukeProc writes a fake proc directory for fakePID(n).
 func nukeProc(t *testing.T, root string, n int, cgroup string, args ...string) {
 	t.Helper()
 
 	pid := 4100000 + n
 	dir := filepath.Join(root, strconv.Itoa(pid))
-	nukeWrite(t, filepath.Join(dir, "stat"), strconv.Itoa(pid)+" (x) S 1 1 1 0\n")
+	nukeWrite(t, filepath.Join(dir, "stat"), procStat(pid, "S", 1))
 	nukeWrite(t, filepath.Join(dir, "cgroup"), cgroup+"\n")
 	if len(args) > 0 {
 		nukeWrite(t, filepath.Join(dir, "cmdline"), strings.Join(args, "\x00")+"\x00")
@@ -230,23 +237,25 @@ func TestFCNuke(t *testing.T) {
 	setNukeSeams(t, root, ops, dmls, busy)
 
 	// A killed process exits after a time, and keeps its mounts and devices
-	// busy until then.
+	// busy until then. Its main thread is a zombie before the other threads exit.
 	var killed []int
 	var exits sync.WaitGroup
 	t.Cleanup(exits.Wait)
 	nukeKill = func(pid int) error {
 		ops.add("kill " + strconv.Itoa(pid))
 		killed = append(killed, pid)
+		dir := filepath.Join(nukeProcRoot, strconv.Itoa(pid))
+		nukeWrite(t, filepath.Join(dir, "stat"), procStat(pid, "Z", 3))
 		exits.Add(1)
 		time.AfterFunc(20*time.Millisecond, func() {
 			defer exits.Done()
-			os.RemoveAll(filepath.Join(nukeProcRoot, strconv.Itoa(pid)))
+			os.RemoveAll(dir)
 		})
 		return nil
 	}
 	checkExited := func(op string) {
 		for _, pid := range killed {
-			if !fcProcGone(nukeProcRoot, pid) {
+			if _, err := os.Stat(filepath.Join(nukeProcRoot, strconv.Itoa(pid))); err == nil {
 				t.Errorf("%v ran before the killed process %v exited", op, pid)
 			}
 		}
@@ -276,8 +285,8 @@ func TestFCNuke(t *testing.T) {
 		"run losetup -d /dev/loop4",
 		"run losetup -d /dev/loop5",
 		"run dmsetup ls",
-		"run dmsetup remove mm-fc-a1b2c3-3-0",
-		"run dmsetup remove mm-fc-a1b2c3-3-x1",
+		"run dmsetup remove --retry mm-fc-a1b2c3-3-0",
+		"run dmsetup remove --retry mm-fc-a1b2c3-3-x1",
 		"run losetup -d /dev/loop0",
 		"run losetup -d /dev/loop1",
 		"netns mm-fc-a1b2c3-10",
@@ -312,6 +321,34 @@ func TestFCNuke(t *testing.T) {
 		if _, err := os.Lstat(p); err != nil {
 			t.Errorf("%v is missing after nuke: %v", p, err)
 		}
+	}
+}
+
+// TestFCProcGone checks that a process counts as gone only when none of its
+// threads can hold a file open.
+func TestFCProcGone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stat string
+		want bool
+	}{
+		{"no process", "", true},
+		{"running", procStat(5, "S", 3), false},
+		{"zombie main thread with other threads", procStat(5, "Z", 2), false},
+		{"dead main thread with other threads", procStat(5, "X", 2), false},
+		{"zombie", procStat(5, "Z", 1), true},
+		{"dead", procStat(5, "X", 0), true},
+		{"short line", "5 (x) Z 1\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tc.stat != "" {
+				nukeWrite(t, filepath.Join(root, "5", "stat"), tc.stat)
+			}
+			if got := fcProcGone(root, 5); got != tc.want {
+				t.Errorf("fcProcGone() = %v for %q, want %v", got, tc.stat, tc.want)
+			}
+		})
 	}
 }
 
@@ -583,7 +620,7 @@ func TestFCStartupClean(t *testing.T) {
 			"kill " + fakePID(1),
 			"umount " + filepath.Join(vmRoot, "disk0"),
 			"run dmsetup ls",
-			"run dmsetup remove mm-fc-a1b2c3-1-0",
+			"run dmsetup remove --retry mm-fc-a1b2c3-1-0",
 			"run losetup -d /dev/loop0",
 			"netns mm-fc-a1b2c3-1",
 			"del-ports mega_tap0 mega_tap1 mega_tap2",

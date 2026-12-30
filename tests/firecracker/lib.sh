@@ -146,11 +146,12 @@ check_clean() {
     echo "no netns, device-mapper targets, instance directories, jails, loop devices, cgroups, or OVS ports are left"
 }
 
-# proc_gone returns 0 when process $1 does not exist or is a zombie.
+# proc_gone returns 0 when process $1 does not exist or is a zombie with no
+# other threads, which can still hold files open.
 proc_gone() {
     local s
-    s="$(awk '/^State:/ {print $2}' "/proc/$1/status" 2>/dev/null || true)"
-    [[ -z "$s" || "$s" == Z ]]
+    s="$(awk '/^State:/ {s = $2} /^Threads:/ {n = $2} END {if (s != "Z" || n > 1) print s}' "/proc/$1/status" 2>/dev/null || true)"
+    [[ -z "$s" ]]
 }
 
 mm_answers() {

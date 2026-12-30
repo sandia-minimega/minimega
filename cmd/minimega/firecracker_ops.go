@@ -258,7 +258,7 @@ func (f fcFrozenDisk) release() error {
 	}
 
 	if f.dmName != "" {
-		run("dmsetup", "remove", f.dmName)
+		run("dmsetup", "remove", "--retry", f.dmName)
 	}
 	if f.cowLoop != "" {
 		run("losetup", "-d", f.cowLoop)
