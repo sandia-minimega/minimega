@@ -87,9 +87,14 @@ func tabTable(rows ...string) string {
 }
 
 func TestFilter(t *testing.T) {
-	isolate(t, responseHandlers()...)
+	isolate(t, append(responseHandlers(), canned("one", func() []Responses {
+		return []Responses{{{Host: "h1", Header: []string{"tag"}, Tabular: [][]string{{"a=b"}, {"a~b"}, {"a!=b"}, {"x"}}}}}
+	}))...)
 
 	invalid := []batch{{1, "", "Error (local): invalid filter, see help"}}
+	one := func(tags ...string) []batch {
+		return []batch{{1, "host | tag\nh1   | " + strings.Join(tags, "\nh1   | "), ""}}
+	}
 
 	for _, tc := range []struct {
 		line string
@@ -115,7 +120,19 @@ func TestFilter(t *testing.T) {
 		{".filter ho=h1 tab", []batch{{1, "", "Error (local): no such column `ho`"}}},
 		{".filter n=a tab", []batch{{1, "", "Error (local): ambiguous column `n`"}}},
 		{".filter id tab", invalid},
-		{".filter a=b=c tab", invalid},
+		{".filter =a one", invalid},
+		{".filter !=a one", invalid},
+		{".filter ~a one", invalid},
+		{".filter !~a one", invalid},
+		{".filter tag=a=b one", one("a=b")},
+		{".filter tag=a~b one", one("a~b")},
+		{".filter tag=a!=b one", one("a!=b")},
+		{".filter tag~=b one", one("a!=b", "a=b")},
+		{".filter tag~a~ one", one("a~b")},
+		{".filter tag!=a=b one", one("a!=b", "a~b", "x")},
+		{".filter tag!~a!= one", one("a=b", "a~b", "x")},
+		{".filter tag= one", []batch{{1, "", ""}}},
+		{".filter a=b=c one", []batch{{1, "", "Error (local): no such column `a`"}}},
 	} {
 		t.Run(tc.line, func(t *testing.T) {
 			if diff := cmp.Diff(tc.want, runBatches(t, tc.line)); diff != "" {
@@ -133,7 +150,18 @@ func TestFilter(t *testing.T) {
 }
 
 func TestColumns(t *testing.T) {
-	isolate(t, responseHandlers()...)
+	// Two batches, and the first one is from two hosts
+	isolate(t, append(responseHandlers(), canned("upper", func() []Responses {
+		id := func(host string) *Response {
+			return &Response{Host: host, Header: []string{"ID", "Name"}, Tabular: [][]string{{host + "-id", "x"}}}
+		}
+
+		return []Responses{{id("h1"), id("h2")}, {id("h3")}}
+	}), canned("nn", func() []Responses {
+		return []Responses{{{Host: "h1", Header: []string{"name", "names"}, Tabular: [][]string{{"a", "b"}}}}}
+	}))...)
+
+	upper := []batch{{2, "host | ID\nh1   | h1-id\nh2   | h2-id", ""}, {1, "host | ID\nh3   | h3-id", ""}}
 
 	for _, tc := range []struct {
 		line string
@@ -145,6 +173,14 @@ func TestColumns(t *testing.T) {
 		{".columns na half", []batch{{2, "host | name\nh1   | a", ""}}},
 		{".columns name .filter id=10 tab", []batch{{2, "host | name\nh2   | b", ""}}},
 		{".filter id=10 .columns name tab", []batch{{1, "", "Error (local): no such column `id`"}}},
+		{".columns NAME,Id tab", []batch{{2, "host | name | id\nh1   | c    | 1\nh2   | a    | 9\nh2   | b    | 10", ""}}},
+		{".columns NA tab", []batch{{2, "host | name\nh1   | c\nh2   | a\nh2   | b", ""}}},
+		{".columns NAME nn", []batch{{1, "host | name\nh1   | a", ""}}},
+		{".columns N tab", []batch{{1, "", "Error (local): ambiguous column `N`"}}},
+		{".columns Bogus tab", []batch{{1, "", "Error (local): no such column `Bogus`"}}},
+		{".columns id upper", upper},
+		{".columns ID upper", upper},
+		{".columns i upper", upper},
 		{".columns bogus tab", []batch{{1, "", "Error (local): no such column `bogus`"}}},
 		{".columns n tab", []batch{{1, "", "Error (local): ambiguous column `n`"}}},
 		{".columns id ok", []batch{{1, "h1: ok", ""}}},
@@ -375,11 +411,13 @@ func TestAliasBuiltin(t *testing.T) {
 	list([]string{"x", "tab"}, []string{"y", "a=b"})
 
 	for in, want := range map[string]string{
-		"x":      "tab",
-		"x -a b": "tab -a b",
-		"y x":    "a=b x",
-		"xy":     "xy",
-		"":       "",
+		"x":       "tab",
+		"x -a b":  "tab -a b",
+		"y x":     "a=b x",
+		" \tx b ": "tab b",
+		"xy":      "xy",
+		" xy ":    " xy ",
+		"":        "",
 	} {
 		if got := ExpandAliases(in); got != want {
 			t.Errorf("ExpandAliases(%q) = %q, want %q", in, got, want)
@@ -389,6 +427,67 @@ func TestAliasBuiltin(t *testing.T) {
 	change(".unalias x", "")
 	change(".unalias nosuch", "")
 	list([]string{"y", "a=b"})
+}
+
+// An alias lost the quotes, so its expansion had other arguments than the text of the user.
+func TestAliasKeepsRawText(t *testing.T) {
+	for line, want := range map[string]string{
+		`.alias x=echo "a  b"`:               `echo "a  b"`,
+		`.alias x=echo 'a  b'  c`:            `echo 'a  b'  c`,
+		`.alias x=echo "" \\ a=b`:            `echo "" \\ a=b`,
+		` .al  x=echo "#a" # c "="`:          `echo "#a"`,
+		`.alias x=echo "a  b"#c`:             `echo "a  b"`,
+		"\t.alias x=echo é\u00a0\"\u00a0\" ": "echo é\u00a0\"\u00a0\"",
+		"\t.alias x=echo \xff \"a  b\" # c":  "echo \xff \"a  b\"",
+		`.record false .alias x=echo "a  b"`: `echo "a  b"`,
+		`.alias "x"=echo "a  b"`:             `echo "a  b"`,
+		`.alias x=.filter "note=u v" tab`:    `.filter "note=u v" tab`,
+
+		// one pair of quotes around the whole alias, as in minimega -e .alias "x=echo a"
+		`.alias "x=echo a"`: "echo a",
+		`.alias 'x=echo a'`: "echo a",
+
+		// one pair of quotes around the whole expansion, as in bash
+		`.alias x="echo a"`:               "echo a",
+		`.alias x='echo a' # c`:           "echo a",
+		`.alias x="echo \"a  b\""`:        `echo "a  b"`,
+		`.record false .alias x="echo a"`: "echo a",
+		`.alias x="echo" "a  b"`:          `"echo" "a  b"`,
+		".alias x=echo a\t# note":         "echo a",
+	} {
+		isolate(t, responseHandlers()...)
+
+		if got := runLine(t, line)[0].Error(); got != "" {
+			t.Errorf("%s: %s", line, got)
+		}
+
+		if got := ExpandAliases("x"); got != want {
+			t.Errorf("after %q, x expands to %q, want %q", line, got, want)
+		}
+
+		if diff := cmp.Diff([][]string{{"x", want}}, runLine(t, ".alias")[0][0].Tabular); diff != "" {
+			t.Errorf("the list after %q (-want +got):\n%s", line, diff)
+		}
+	}
+
+	isolate(t, responseHandlers()...)
+	runLine(t, `.alias x=.filter "note=u v" tab`)
+
+	if diff := cmp.Diff([]batch{{2, tabTable(tabRow9), ""}}, runBatches(t, ExpandAliases(" x "))); diff != "" {
+		t.Errorf("batches of the alias (-want +got):\n%s", diff)
+	}
+}
+
+// An alias expands one time, also when its expansion starts with an alias.
+func TestAliasExpandsOnce(t *testing.T) {
+	isolate(t)
+
+	runLine(t, ".alias x=y a")
+	runLine(t, ".alias y=x b")
+
+	if got, want := ExpandAliases("x c"), "y a c"; got != want {
+		t.Errorf("x c expands to %q, want %q", got, want)
+	}
 }
 
 // A row that is shorter than the header made .filter and .columns panic.
@@ -455,6 +554,38 @@ func TestColumnsKeepsResolvedName(t *testing.T) {
 	}
 }
 
+// A name that the first batch resolves is not in the next batch, so the text of the user decides.
+func TestColumnsResolvesEachBatch(t *testing.T) {
+	isolate(t, canned("two", func() []Responses {
+		return []Responses{
+			{{Host: "h1", Header: []string{"names"}, Tabular: [][]string{{"a"}}}},
+			{{Host: "h2", Header: []string{"name"}, Tabular: [][]string{{"b"}}}},
+			{{Host: "h3", Header: []string{"id"}, Tabular: [][]string{{"c"}}}},
+		}
+	}))
+
+	want := []batch{{1, "host | names\nh1   | a", ""}, {1, "host | name\nh2   | b", ""}, {1, "", "Error (local): no such column `na`"}}
+	if diff := cmp.Diff(want, runBatches(t, ".columns na two")); diff != "" {
+		t.Errorf("batches (-want +got):\n%s", diff)
+	}
+}
+
+// Hosts of one batch share a header, so a host without the resolved column is an error.
+func TestColumnsOneBatch(t *testing.T) {
+	isolate(t, canned("mixed", func() []Responses {
+		return []Responses{{
+			{Host: "h0", Response: "ok"},
+			{Host: "h1", Header: []string{"id"}, Tabular: [][]string{{"7"}}},
+			{Host: "h2", Header: []string{"ip"}, Tabular: [][]string{{"8"}}},
+		}}
+	}))
+
+	want := []batch{{1, "", "Error (local): no such column `id`"}}
+	if diff := cmp.Diff(want, runBatches(t, ".columns i mixed")); diff != "" {
+		t.Errorf("batches (-want +got):\n%s", diff)
+	}
+}
+
 // A builtin held the lock of the flags or the aliases until the caller read its response.
 func TestNoLockWhileSending(t *testing.T) {
 	for _, tc := range []struct {
@@ -497,7 +628,7 @@ func TestNoLockWhileSending(t *testing.T) {
 }
 
 func FuzzParseFilter(f *testing.F) {
-	for _, s := range []string{"state=running", "state!=running", "State~Run", "state!~run", "a=b=c", "", "=", "a=b~c", "é=É"} {
+	for _, s := range []string{"state=running", "state!=running", "State~Run", "state!~run", "a=b=c", "", "=", "a=b~c", "a~b!=c", "!=a", "é=É"} {
 		f.Add(s, "[x running]")
 	}
 
@@ -521,6 +652,10 @@ func FuzzParseFilter(f *testing.F) {
 
 		inverse := flt
 		inverse.Negate = !flt.Negate
+
+		if flt.Col == "" || strings.ContainsAny(flt.Col, "=~") {
+			t.Fatalf("parseFilter(%q) has the column %q", s, flt.Col)
+		}
 
 		if flt.Match(cell) == inverse.Match(cell) {
 			t.Fatalf("%+v and its inverse agree on %q", flt, cell)

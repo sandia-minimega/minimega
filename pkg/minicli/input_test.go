@@ -5,6 +5,7 @@
 package minicli
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"unicode"
@@ -78,6 +79,30 @@ func TestInputRoundTrip(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The lexer copied the word for each character, so a long word took quadratic time.
+func TestLexLongWord(t *testing.T) {
+	word := strings.Repeat("0123456789abcdef", 1<<12)
+	line := word + ` "` + word + `"`
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	in, err := lexInput(line)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// a copy for each character allocates more than 30000 times the length
+	if got, limit := after.TotalAlloc-before.TotalAlloc, uint64(100*len(line)); got > limit {
+		t.Errorf("lexInput of %d bytes allocates %d bytes, want at most %d", len(line), got, limit)
+	}
+
+	// The words are too long to print
+	if len(in.items) != 2 || in.items[0].Value != word || in.items[1].Value != word {
+		t.Errorf("lexInput of a word of %d bytes, bare and quoted, gives other items", len(word))
+	}
 }
 
 func FuzzLexInput(f *testing.F) {

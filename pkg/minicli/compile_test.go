@@ -19,7 +19,7 @@ import (
 
 func TestCompileAmbiguous(t *testing.T) {
 	var hs []*Handler
-	for _, p := range []string{"x foo", "x <a>", "y foo", "y fob", "z foo", "z fool", "w <foo,x>", "w food"} {
+	for _, p := range []string{"x foo", "x <a>", "y foo", "y fob", "z foo", "z fool", "w <foo,x>", "w food", "v <on,off>", "sa pq ab", "sa pq ac", "sb pr ad", "sb pr ae", "t ab <x>...", "t ac <x>..."} {
 		hs = append(hs, canned(p, func() []Responses { return []Responses{{{Response: p}}} }))
 	}
 
@@ -36,11 +36,22 @@ func TestCompileAmbiguous(t *testing.T) {
 	}
 
 	for line, want := range map[string]string{
-		"x foo":            "invalid command: `x foo`",
-		"y fo":             "invalid command: `y fo`",
-		"z fo":             "invalid command: `z fo`",
-		"w fo":             "invalid command: `w fo`",
+		// both patterns match all the words in full
+		"x foo": "invalid command: `x foo` is ambiguous: `x <a>`, `x foo`",
+		"y fo":  "invalid command: `y fo` is ambiguous: `y fob`, `y foo`",
+		"z fo":  "invalid command: `z fo` is ambiguous: `z foo`, `z fool`",
+		"w fo":  "invalid command: `w fo` is ambiguous: `w <foo,x>`, `w food`",
+		// two choices of one pattern
+		"v o": "invalid command: `v o` is ambiguous: `v <on,off>`",
+		// each branch is ambiguous below its first word
+		"s p a":            "invalid command: `s p a` is ambiguous: `sa pq ab`, `sa pq ac`, `sb pr ad`, `sb pr ae`",
+		"t a v":            "invalid command: `t a v` is ambiguous: `t ab <x>...`, `t ac <x>...`",
+		".csv true y fo":   "invalid command: `.csv true y fo` is ambiguous: `y fob`, `y foo`",
+		".c true y foo":    "invalid command: `.c true y foo` is ambiguous: `.columns <columns as csv> (command)`, `.compress <true,false> (command)`, `.csv <true,false> (command)`",
+		".c":               "invalid command: `.c` is ambiguous: `.compress [true,false]`, `.csv [true,false]`",
 		".csv true nosuch": "invalid command: `.csv true nosuch`",
+		".c true nosuch":   "invalid command: `.c true nosuch`",
+		"nosuch":           "invalid command: `nosuch`",
 		"x 'foo":           "missing terminal '",
 	} {
 		if c, err := Compile(line); c != nil || err == nil || err.Error() != want {
@@ -69,6 +80,61 @@ func TestCompileChoicePrefix(t *testing.T) {
 		if diff := cmp.Diff(want, c.BoolArgs); diff != "" {
 			t.Errorf("Compile(%q).BoolArgs (-want +got):\n%s", line, diff)
 		}
+	}
+}
+
+// An empty argument matched each literal and each choice as a prefix.
+func TestEmptyArgument(t *testing.T) {
+	isolate(t,
+		canned("lone", nil),
+		canned("vm info", nil),
+		canned("pick <only,>", nil),
+		canned("maybe [only,]", nil),
+		canned("exec <command>...", nil),
+		canned("name <name>", nil),
+		canned("wrap (command)", nil),
+	)
+
+	for _, line := range []string{`""`, `''`, `"" info`, `vm ""`, `pick ""`, `maybe ""`, `wrap ""`, `wrap vm ""`} {
+		if c, err := Compile(line); c != nil || err == nil || err.Error() != "invalid command: `"+line+"`" {
+			t.Errorf("Compile(%q) = %v, %v, want an invalid command", line, c, err)
+		}
+	}
+
+	for _, line := range []string{`""`, `vm ""`, `pick ""`} {
+		if got, want := Help(line), "no help entry for `"+line+"`"; got != want {
+			t.Errorf("Help(%q) = %q, want %q", line, got, want)
+		}
+	}
+
+	if got := MustCompile(`name ""`).StringArgs; !cmp.Equal(got, map[string]string{"name": ""}) {
+		t.Errorf("the arguments of an empty name are %q", got)
+	}
+
+	if got := MustCompile(`exec "" a ""`).ListArgs; !cmp.Equal(got, map[string][]string{"command": {"", "a", ""}}) {
+		t.Errorf("the arguments of a list with empty items are %q", got)
+	}
+
+	for line, want := range map[string][]string{
+		"vm ":   {"info"},
+		`vm ""`: {"info"},
+		"pick ": {"only"},
+
+		// the empty word is complete, so no line that starts with it compiles
+		`"" in`:      {},
+		`"" `:        {},
+		`wrap "" in`: {},
+		`pick "" `:   {},
+		`name "" `:   {},
+		`wrap vm ""`: {"info"},
+	} {
+		if got := Suggest(line); !slices.Equal(got, want) {
+			t.Errorf("Suggest(%q) = %q, want %q", line, got, want)
+		}
+	}
+
+	if got, want := len(Suggest("")), len(builtinCLIHandlers)+7; got != want {
+		t.Errorf("Suggest of an empty line gives %d words, want %d", got, want)
 	}
 }
 
@@ -152,6 +218,11 @@ func TestHelp(t *testing.T) {
 		&Handler{Patterns: []string{"one b"}, HelpShort: "one with b"},
 		&Handler{Patterns: []string{"two a"}, HelpShort: "two with a"},
 		&Handler{Patterns: []string{"two b"}, HelpShort: "two with b"},
+		&Handler{Patterns: []string{"pick [red,blue]"}, HelpShort: "a pick"},
+		&Handler{Patterns: []string{"need <a>..."}, HelpShort: "a need"},
+		&Handler{Patterns: []string{"run"}, HelpShort: "a run"},
+		&Handler{Patterns: []string{"run <a>..."}, HelpShort: "a run with arguments"},
+		&Handler{Patterns: []string{"wrap <x> (command)"}, HelpShort: "a wrap"},
 	)
 
 	all := map[string]string{}
@@ -185,15 +256,34 @@ func TestHelp(t *testing.T) {
 		"leaf v e": "Usage:\n\tleaf <x> end\n\nAll about leaves.",
 		"list a":   "Usage:\n\tlist [a]...\n\na list",
 		"nosuch":   "no help entry for `nosuch`",
-		"'":        "unable to parse `'`: missing terminal '",
+
+		"pick red":       "Usage:\n\tpick [red,blue]\n\na pick",
+		"pick b":         "Usage:\n\tpick [red,blue]\n\na pick",
+		"pick green":     "no help entry for `pick green`",
+		"pick red x":     "no help entry for `pick red x`",
+		"need":           "Usage:\n\tneed <a>...\n\na need",
+		"need b c":       "Usage:\n\tneed <a>...\n\na need",
+		"run b":          "Usage:\n\trun <a>...\n\na run with arguments",
+		"wrap v":         "Usage:\n\twrap <x> (command)\n\na wrap",
+		"wrap v two a":   "Usage:\n\twrap <x> (command)\n\na wrap",
+		"wrap v wrap v ": "Usage:\n\twrap <x> (command)\n\na wrap",
+
+		"'": "unable to parse `'`: missing terminal '",
 	} {
 		if got := Help(line); got != want {
 			t.Errorf("Help(%q) = %q, want %q", line, got, want)
 		}
 	}
 
-	if got, want := Help(".csv true"), "Usage:\n\t.csv [true,false]\n\t.csv <true,false> (command)\n"; !strings.HasPrefix(got, want) {
-		t.Errorf("Help(%q) = %q, want it to start with %q", ".csv true", got, want)
+	for line, want := range map[string]string{
+		".csv true":          "Usage:\n\t.csv [true,false]\n\t.csv <true,false> (command)\n",
+		".csv true two a":    "Usage:\n\t.csv [true,false]\n\t.csv <true,false> (command)\n",
+		".filter x=y two a":  "Usage:\n\t.filter <filter> (command)\n",
+		".columns x .csv t ": "Usage:\n\t.columns <columns as csv> (command)\n",
+	} {
+		if got := Help(line); !strings.HasPrefix(got, want) {
+			t.Errorf("Help(%q) = %q, want it to start with %q", line, got, want)
+		}
 	}
 }
 

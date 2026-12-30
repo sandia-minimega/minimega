@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type filter struct {
@@ -154,7 +155,11 @@ If the column value is a list or an object (i.e. "[...]", "{...}"), then
 Substring matching can be specified explicitly:
 
 	.filter state~run vm info
-	.filter state!~run vm info`,
+	.filter state!~run vm info
+
+The first operator ends the column name, so the value can contain "=" and "~":
+
+	.filter filter~os=linux cc commands`,
 		Patterns: []string{
 			".filter <filter> (command)",
 		},
@@ -230,8 +235,10 @@ only to the beginning of a command. For example:
 
  .alias vmr=.filter state=running vm info
 
-The alias is interpreted as the text up to the first "=". Running .alias without
-any argument will list the existing aliases.
+The alias is interpreted as the text up to the first "=". The rest is the
+expansion, which keeps its quotes and spaces, except that quotes around all of
+it are removed.
+Running .alias without any argument will list the existing aliases.
 
 This alias allows the user to type "vmr" rather than the using a filter to list
 the running VMs.
@@ -302,39 +309,39 @@ func hasPrefixSuffix(s, prefix, suffix string) bool {
 	return strings.HasPrefix(s, prefix) && strings.HasSuffix(s, suffix)
 }
 
+// parseFilter splits s at its first operator: =, !=, ~, or !~.
 func parseFilter(s string) (filter, error) {
-	filters := []struct {
-		Sep    string
-		Filter filter
-	}{
-		// Important that negate versions come first for proper Split
-		{"!~", filter{Fuzzy: true, Negate: true}},
-		{"~", filter{Fuzzy: true}},
-		{"!=", filter{Negate: true}},
-		{"=", filter{}},
+	i := strings.IndexAny(s, "=~")
+	if i < 0 {
+		return filter{}, errors.New("invalid filter, see help")
 	}
 
-	for _, f := range filters {
-		parts := strings.Split(s, f.Sep)
-		if len(parts) == 2 {
-			f.Filter.Col = strings.ToLower(parts[0])
-			f.Filter.Val = strings.ToLower(parts[1])
-			return f.Filter, nil
-		}
+	col, negate := strings.CutSuffix(s[:i], "!")
+	if col == "" {
+		return filter{}, errors.New("invalid filter, see help")
 	}
 
-	return filter{}, errors.New("invalid filter, see help")
+	return filter{
+		Col:    strings.ToLower(col),
+		Val:    strings.ToLower(s[i+1:]),
+		Negate: negate,
+		Fuzzy:  s[i] == '~',
+	}, nil
 }
 
+// findColumn returns the index of the header that equals column, or of the
+// only header with the prefix column, ignoring case.
 func findColumn(headers []string, column string) (int, error) {
+	lower := strings.ToLower(column)
+
 	foundI := -1
 	for i, header := range headers {
 		// if it's an exact match, don't check any further for collisions
-		if strings.ToLower(header) == column {
+		if strings.ToLower(header) == lower {
 			return i, nil
 		}
 
-		if !strings.HasPrefix(strings.ToLower(header), column) {
+		if !strings.HasPrefix(strings.ToLower(header), lower) {
 			continue
 		}
 
@@ -438,7 +445,8 @@ outer:
 }
 
 func cliColumns(c *Command, out chan<- Responses) {
-	columns := strings.Split(c.StringArgs["columns"], ",")
+	requested := strings.Split(c.StringArgs["columns"], ",")
+	columns := requested
 
 	c.Subcommand.SetRecord(false)
 
@@ -446,6 +454,7 @@ outer:
 	for resps := range ProcessCommand(c.Subcommand) {
 		// The reader can still hold the header of the last batch, so do not write to it
 		columns = append([]string(nil), columns...)
+		resolved := false // a response of this batch has set columns
 
 		for _, r := range resps {
 			if r.Header == nil {
@@ -459,6 +468,11 @@ outer:
 
 			tabular := make([][]string, len(r.Tabular))
 			for i, col := range columns {
+				// Prefer the column of the last response, so that a prefix keeps its meaning
+				if _, err := findColumn(r.Header, col); err != nil && !resolved {
+					col = requested[i]
+				}
+
 				foundJ, err := findRespColumn(r, col)
 
 				if err != nil {
@@ -480,6 +494,7 @@ outer:
 
 			r.Tabular = tabular
 			r.Header = columns
+			resolved = true
 		}
 
 		out <- resps
@@ -611,13 +626,46 @@ func cliWidth(c *Command, out chan<- Responses) {
 	}
 }
 
+// rawExpansion returns the text of an .alias line after the first "=", with
+// its quotes and without a comment. Returns false if the "=" is inside quotes
+// or quotes surround the whole expansion.
+func rawExpansion(line string) (string, bool) {
+	in, err := lexInput(line)
+	if err != nil {
+		return "", false
+	}
+
+	head, expansion, ok := strings.Cut(line[:in.end], "=")
+	if !ok {
+		return "", false
+	}
+
+	if _, err := lexInput(head); err != nil {
+		return "", false
+	}
+
+	expansion = strings.TrimRightFunc(expansion, unicode.IsSpace)
+
+	if strings.IndexAny(strings.TrimSpace(expansion), `"'`) == 0 {
+		if in, err := lexInput(expansion); err == nil && len(in.items) == 1 {
+			return "", false
+		}
+	}
+
+	return expansion, true
+}
+
 func cliAlias(c *Command, out chan<- Responses) {
-	aliasesLock.Lock()
+	alias := strings.Join(c.ListArgs["alias"], " ")
+	name, expansion, ok := strings.Cut(alias, "=")
+
+	if raw, isRaw := rawExpansion(c.Original); isRaw {
+		expansion = raw
+	}
 
 	resp := &Response{Host: hostname}
 
-	alias := strings.Join(c.ListArgs["alias"], " ")
-	parts := strings.SplitN(alias, "=", 2)
+	aliasesLock.Lock()
 
 	if alias == "" {
 		resp.Header = []string{"alias", "expansion"}
@@ -625,10 +673,10 @@ func cliAlias(c *Command, out chan<- Responses) {
 		for k, v := range aliases {
 			resp.Tabular = append(resp.Tabular, []string{k, v})
 		}
-	} else if len(parts) != 2 {
+	} else if !ok {
 		resp.Error = "expected alias of format `alias=expansion`"
 	} else {
-		aliases[parts[0]] = parts[1]
+		aliases[name] = expansion
 	}
 	aliasesLock.Unlock()
 

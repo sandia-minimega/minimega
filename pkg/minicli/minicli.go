@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -245,8 +247,13 @@ func Compile(input string) (*Command, error) {
 		return &Command{Original: input, Nop: true, Record: defaultFlags.Record}, nil
 	}
 
-	cmd := trie.compile(in.items, map[int]*Command{})
-	if cmd == nil {
+	state := &compileState{nested: map[int]*Command{}, ambiguous: map[string]bool{}}
+
+	cmd := trie.compile(in.items, state)
+	if cmd == nil && len(state.ambiguous) > 0 {
+		patterns := slices.Sorted(maps.Keys(state.ambiguous))
+		return nil, fmt.Errorf("invalid command: `%s` is ambiguous: `%s`", input, strings.Join(patterns, "`, `"))
+	} else if cmd == nil {
 		return nil, fmt.Errorf("invalid command: `%s`", input)
 	}
 
@@ -268,10 +275,9 @@ func ExpandAliases(input string) string {
 	defer aliasesLock.Unlock()
 
 	// find the first word in the input
-	i := strings.IndexFunc(input, unicode.IsSpace)
-	car, cdr := input, ""
-	if i > 0 {
-		car, cdr = input[:i], input[i:]
+	car, cdr := strings.TrimSpace(input), ""
+	if i := strings.IndexFunc(car, unicode.IsSpace); i > 0 {
+		car, cdr = car[:i], car[i:]
 	}
 
 	for k, v := range aliases {
