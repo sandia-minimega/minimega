@@ -1256,7 +1256,12 @@ func (s *Server) clientHandler(c *client) {
 					break
 				}
 				if c.mangled {
-					m.Client.UUID = unmangle(m.Client.UUID)
+					uuid := unmangle(m.Client.UUID)
+					if uuid == "" {
+						err = fmt.Errorf("client message from %v with a bad uuid: %q", c.uuid, m.Client.UUID)
+						break
+					}
+					m.Client.UUID = uuid
 				}
 				s.responses <- m.Client
 			case MESSAGE_COMMAND:
