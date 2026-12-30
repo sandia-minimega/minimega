@@ -645,8 +645,8 @@ function initCowbell () {
 // Get the screenshot for the requested row,
 // or restore it from the cache of screenshots if available
 function loadOrRestoreImage (row, data, displayIndex) {
-    // Skip if it is a container-type VM
-    if (data.vm.type === "container") {
+    // Skip if it is a container-type or firecracker-type VM
+    if (data.vm.type === "container" || data.vm.type === "firecracker") {
         return;
     }
 
@@ -680,7 +680,7 @@ function renderDisksColumn(data, type, full, meta) {
     var keys = [];
     if (data.type === "container") {
         var keys = ['filesystem', 'preinit', 'init'];
-    } else if (data.type === "kvm") {
+    } else if (data.type === "kvm" || data.type === "firecracker") {
         var keys = ['initrd', 'kernel', 'disks'];
     }
 

@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -29,11 +30,15 @@ type VMs struct {
 	// named VM. A KVM VM calls it when QEMU exits.
 	stopVNC func(name string)
 
-	// pending holds the VMs that Launch has reserved and is launching, keyed
-	// by ID. Each one moves to m when its Launch returns.
-	pending     map[int]VM
-	pendingNICs int
-	launched    *sync.Cond // broadcast when a VM leaves pending
+	// pending holds a copy of each VM that Launch has reserved and is
+	// launching, keyed by ID. The launch holds the lock of the VM and changes
+	// its fields, so other code reads the copy. The VM moves to m when its
+	// Launch returns.
+	pending  map[int]VM
+	launched *sync.Cond // broadcast when a VM leaves pending
+
+	// closed makes later launches fail, see refuseLaunches
+	closed bool
 }
 
 // newVM creates the VMs that Launch launches. Tests replace it.
@@ -126,6 +131,18 @@ func (q *QueuedVMs) files() []string {
 		if size, _ := fcParseSize(q.FirecrackerConfig.FirecrackerScratch); size > 0 {
 			files = append(files, p+fcSaveSuffix(0, true))
 		}
+	} else if q.VMType == FIRECRACKER {
+		for _, i := range q.FirecrackerConfig.Injects {
+			src := i.Src
+			if !filepath.IsAbs(src) {
+				src = filepath.Join(*f_iomBase, src)
+			}
+
+			// a directory that is on this host does not need the mesh
+			if !i.Delete && !isDir(src) {
+				files = append(files, src)
+			}
+		}
 	}
 
 	return files
@@ -145,16 +162,9 @@ func (vms *VMs) CountTypeState(t VMType, mask VMState) int {
 
 	var count int
 
-	for _, vm := range vms.m {
-		if vm.GetType() == t && vm.GetState()&mask != 0 {
-			count++
-		}
-	}
-
-	// A launching VM holds its lock, so do not call GetState on it.
-	if mask&VM_BUILDING != 0 {
-		for _, vm := range vms.pending {
-			if vm.GetType() == t {
+	for _, m := range []map[int]VM{vms.m, vms.pending} {
+		for _, vm := range m {
+			if vm.GetType() == t && vm.GetState()&mask != 0 {
 				count++
 			}
 		}
@@ -171,20 +181,15 @@ func (vms *VMs) Limit() int {
 	// assume unlimited
 	limit := -1
 
-	update := func(vm VM) {
-		// update if limit is unlimited or we're not unlimited and we're less
-		// than the previous limit
-		v := vm.GetCoschedule()
-		if limit == -1 || (v != -1 && v < limit) {
-			limit = v
+	for _, m := range []map[int]VM{vms.m, vms.pending} {
+		for _, vm := range m {
+			// update if limit is unlimited or we're not unlimited and we're less
+			// than the previous limit
+			v := vm.GetCoschedule()
+			if limit == -1 || (v != -1 && v < limit) {
+				limit = v
+			}
 		}
-	}
-
-	for _, vm := range vms.m {
-		update(vm)
-	}
-	for _, vm := range vms.pending {
-		update(vm)
 	}
 
 	return limit
@@ -197,17 +202,14 @@ func (vms *VMs) Commit() (uint64, uint64, int) {
 
 	cpu := uint64(0)
 	mem := uint64(0)
-	net := vms.pendingNICs
+	net := 0
 
-	for _, vm := range vms.m {
-		cpu += vm.GetCPUs()
-		mem += vm.GetMem()
-		net += len(vm.GetNetworks())
-	}
-
-	for _, vm := range vms.pending {
-		cpu += vm.GetCPUs()
-		mem += vm.GetMem()
+	for _, m := range []map[int]VM{vms.m, vms.pending} {
+		for _, vm := range m {
+			cpu += vm.GetCPUs()
+			mem += vm.GetMem()
+			net += len(vm.GetNetworks())
+		}
 	}
 
 	return cpu, mem, net
@@ -337,6 +339,23 @@ func (vms *VMs) FindKvmVMs() []*KvmVM {
 	return res
 }
 
+// heldVLANs returns the VLANs that Firecracker clones get after their identity
+// is set.
+func (vms *VMs) heldVLANs() []int {
+	vms.mu.Lock()
+	defer vms.mu.Unlock()
+
+	var res []int
+
+	for _, vm := range vms.m {
+		if vm, ok := vm.(*FirecrackerVM); ok {
+			res = append(res, vm.heldVLANs()...)
+		}
+	}
+
+	return res
+}
+
 // Launch takes QueuedVMs and launches them after performing a few sanity
 // checks. Launch returns any errors that occur via a channel since it launches
 // VMs asynchronously.
@@ -355,14 +374,18 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 		log.Info("launching %v %v vms", len(q.Names), q.VMType)
 		start := time.Now()
 
-		nics := len(q.Networks)
-
 		// Hold vms.mu only to create the VMs and to reserve their names and
 		// IDs. The launches run without it.
 		var reserved []VM
 		var failed []error
 
 		vms.mu.Lock()
+		if vms.closed {
+			vms.mu.Unlock()
+			errs <- launchBatchError{fmt.Errorf("namespace %v was destroyed during the launch", namespace)}
+			return
+		}
+
 		for _, name := range q.Names {
 			// Create new VM and test it for conflicts against other VMs.
 			vm, err := newVM(name, namespace, q.VMType, q.VMConfig)
@@ -379,8 +402,7 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 			if vms.pending == nil {
 				vms.pending = map[int]VM{}
 			}
-			vms.pending[vm.GetID()] = vm
-			vms.pendingNICs += nics
+			vms.pending[vm.GetID()] = vm.copyNoLock()
 			vms.hookExit(vm)
 
 			reserved = append(reserved, vm)
@@ -398,7 +420,7 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 			wg.Add(1)
 			go func(vm VM) {
 				defer wg.Done()
-				defer vms.finishLaunch(vm, nics)
+				defer vms.finishLaunch(vm)
 
 				if err := vm.Launch(); err != nil {
 					errs <- err
@@ -432,17 +454,11 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 // conflicts tests vm for conflicts against the launched and the launching
 // VMs. Assumes vms.mu is held.
 func (vms *VMs) conflicts(vm VM) error {
-	for _, vm2 := range vms.m {
-		if err := vm2.Conflicts(vm); err != nil {
-			return err
-		}
-	}
-
-	// The launch of a pending VM holds its lock, and the launch does not
-	// change the fields that the conflict test reads.
-	for _, vm2 := range vms.pending {
-		if err := vm2.conflictsNoLock(vm); err != nil {
-			return err
+	for _, m := range []map[int]VM{vms.m, vms.pending} {
+		for _, vm2 := range m {
+			if err := vm2.Conflicts(vm); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -451,12 +467,11 @@ func (vms *VMs) conflicts(vm VM) error {
 
 // finishLaunch moves vm from pending to the launched VMs, whether or not its
 // Launch succeeded.
-func (vms *VMs) finishLaunch(vm VM, nics int) {
+func (vms *VMs) finishLaunch(vm VM) {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
 
 	delete(vms.pending, vm.GetID())
-	vms.pendingNICs -= nics
 	vms.m[vm.GetID()] = vm
 
 	vms.launchedCond().Broadcast()
@@ -472,19 +487,31 @@ func (vms *VMs) launchedCond() *sync.Cond {
 	return vms.launched
 }
 
-// waitLaunches waits until no VM is launching. Assumes vms.mu is held.
-func (vms *VMs) waitLaunches() {
-	for len(vms.pending) > 0 {
+// waitLaunches waits until no VM that match accepts is launching. Assumes
+// vms.mu is held, and releases it during the wait.
+func (vms *VMs) waitLaunches(match func(VM) bool) {
+	launching := func() bool {
+		for _, vm := range vms.pending {
+			if match(vm) {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	for launching() {
 		vms.launchedCond().Wait()
 	}
 }
 
-// WaitLaunches waits until the VMs that are launching are in the VMs map.
-func (vms *VMs) WaitLaunches() {
+// refuseLaunches makes each launch that has not reserved its VMs fail, for
+// example a launch that still fetches files.
+func (vms *VMs) refuseLaunches() {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
 
-	vms.waitLaunches()
+	vms.closed = true
 }
 
 // Stop VMs matching target.
@@ -601,7 +628,7 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
 
-	vms.waitLaunches()
+	vms.waitLaunches(func(VM) bool { return true })
 
 	var wg sync.WaitGroup
 	var mapLock sync.Mutex
@@ -692,7 +719,7 @@ func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 }
 
 // Apply fn to VMs, wrapping apply, with proper locking. Collapses error slice
-// into single error.
+// into single error. Do not call Apply from a launch: it waits for launches.
 func (vms *VMs) Apply(target string, fn vmApplyFunc) error {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
@@ -704,9 +731,12 @@ func (vms *VMs) Apply(target string, fn vmApplyFunc) error {
 // specified by target. Specifically, it:
 //
 //  1. Expands target to a list of VM names and IDs (or wild)
-//  2. Invokes fn on all the matching VMs
-//  3. Collects all the errors from the invoked fns
-//  4. Records in the log a list of VMs that were not found
+//  2. Waits until no matching VM is launching
+//  3. Invokes fn on all the matching VMs
+//  4. Collects all the errors from the invoked fns
+//  5. Records in the log a list of VMs that were not found
+//
+// Assumes vms.mu is held, and releases it during the wait.
 //
 // The fn that is passed in takes two arguments: the VM struct and a boolean
 // specifying whether the invocation was wild or not. The fn returns a boolean
@@ -738,6 +768,12 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 	wild := hasWildcard(names)
 	delete(names, Wildcard)
 
+	match := func(vm VM) bool {
+		return wild || names[vm.GetName()] || ids[vm.GetID()]
+	}
+
+	vms.waitLaunches(match)
+
 	// wg determine when it's okay to close errChan
 	var wg sync.WaitGroup
 	errChan := make(chan error)
@@ -761,7 +797,7 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 	}
 
 	for _, vm := range vms.m {
-		if wild || names[vm.GetName()] || ids[vm.GetID()] {
+		if match(vm) {
 			delete(names, vm.GetName())
 			delete(ids, vm.GetID())
 			wg.Add(1)
@@ -815,24 +851,30 @@ func meshageVMLauncher() {
 
 			ns := GetOrCreateNamespace(cmd.Namespace)
 
-			launchErrs := ns.Launch(cmd.From, cmd.QueuedVMs)
-
-			errs := []string{}
-			for _, err := range launchErrs {
-				errs = append(errs, err.Error())
-			}
+			errs := ns.Launch(cmd.From, cmd.QueuedVMs)
 
 			to := []string{m.Source}
-			msg := meshageVMResponse{
-				Errors:   errs,
-				Launched: launchedCount(len(cmd.QueuedVMs.Names), launchErrs),
-				TID:      cmd.TID,
-			}
+			msg := newMeshageVMResponse(cmd, errs)
 
 			if _, err := meshageNode.Set(to, msg); err != nil {
 				log.Errorln(err)
 			}
 		}(m)
+	}
+}
+
+// newMeshageVMResponse returns the response to cmd, from the errors of the
+// launch.
+func newMeshageVMResponse(cmd meshageVMLaunch, launchErrs []error) meshageVMResponse {
+	errs := []string{}
+	for _, err := range launchErrs {
+		errs = append(errs, err.Error())
+	}
+
+	return meshageVMResponse{
+		Errors:   errs,
+		Launched: launchedCount(len(cmd.QueuedVMs.Names), launchErrs),
+		TID:      cmd.TID,
 	}
 }
 

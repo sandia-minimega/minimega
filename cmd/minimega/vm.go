@@ -79,10 +79,6 @@ type VM interface {
 	// when we create a VM but before adding it to the list of VMs.
 	Conflicts(VM) error
 
-	// conflictsNoLock is Conflicts without the lock of the VM. Use it only for
-	// a VM that is launching: the launch holds the lock.
-	conflictsNoLock(VM) error
-
 	SetCCActive(bool)
 	HasCC() bool
 	Connect(*ron.Server) error
@@ -111,6 +107,10 @@ type VM interface {
 
 	// Make a deep copy that shouldn't be used for anything but reads
 	Copy() VM
+
+	// copyNoLock is Copy without the lock of the VM. Use it only for a new VM,
+	// which is locked until its launch ends.
+	copyNoLock() VM
 }
 
 // BaseVM provides the bare-bones for base VM functionality. It implements

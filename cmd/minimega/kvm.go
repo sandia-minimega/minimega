@@ -420,6 +420,10 @@ func (vm *KvmVM) Copy() VM {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	return vm.copyNoLock()
+}
+
+func (vm *KvmVM) copyNoLock() VM {
 	vm2 := new(KvmVM)
 
 	// Make shallow copies of all fields

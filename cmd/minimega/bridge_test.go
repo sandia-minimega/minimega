@@ -267,3 +267,48 @@ func TestBridgeFileWriter(t *testing.T) {
 		t.Errorf("writes after reset and a use = %d, want 6", n)
 	}
 }
+
+// TestBridgesFile checks that a use of a bridge writes the bridges file, and
+// that bridgesDestroy also cancels a write that waits.
+func TestBridgesFile(t *testing.T) {
+	fakeHostTaps(t)
+
+	name := filepath.Join(*f_base, "bridges")
+	check := func(when string, want bool) {
+		t.Helper()
+
+		data, err := os.ReadFile(name)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(data), DefaultBridge); got != want {
+			t.Errorf("%v: bridges file %q names the bridge %v, want %v", when, data, got, want)
+		}
+	}
+
+	if _, err := getBridge(DefaultBridge); err != nil {
+		t.Fatal(err)
+	}
+	check("after getBridge", true)
+
+	if err := bridgesFile.reset(func() error { return os.Remove(name) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := getExistingBridge(DefaultBridge); err != nil {
+		t.Fatal(err)
+	}
+	check("after getExistingBridge", true)
+
+	// the second use waits for the delay, and flush is what runs after it
+	if _, err := getBridge(DefaultBridge); err != nil {
+		t.Fatal(err)
+	}
+	if err := bridgesDestroy(); err != nil {
+		t.Fatal(err)
+	}
+	bridgesFile.flush()
+
+	if _, err := os.Stat(name); !os.IsNotExist(err) {
+		t.Errorf("bridges file after bridgesDestroy: %v, want no file", err)
+	}
+}

@@ -126,9 +126,9 @@ want a completely clean slate.
 
 To remove one VLAN from the blacklist on this node, use "clear vlans blacklist"
 with the VLAN ID. The command fails if the VLAN is not blacklisted or in use.
-The command checks the VMs on this node and on the hosts in each namespace. It
-checks VM configurations, saved VM configurations, queued and launching VMs,
-and host taps on this node only. The command also fails if a host in a
+The command checks the VMs and the launching VMs on this node and on the hosts
+in each namespace. It checks VM configurations, saved VM configurations, queued
+VMs, and host taps on this node only. The command also fails if a host in a
 namespace does not return its VMs. If a host left the mesh, remove it from
 each namespace with "ns del-hosts". While the command runs, other commands on
 this node cannot use the VLAN. The command cannot stop commands on other hosts.
@@ -335,6 +335,17 @@ func findVLANUsers(vlan int) ([]string, error) {
 	}
 
 	for _, ns := range nss {
+		// Check the launching VMs before the VMs for the same reason
+		peers, cmds := ns.hostCommands("host")
+		if len(peers) > 0 {
+			users, err := peerLaunchUsers(ns.Name, vlan, runCommands(cmds...))
+			if err != nil {
+				return nil, fmt.Errorf("namespace %v: %w", ns.Name, err)
+			}
+
+			res = append(res, users...)
+		}
+
 		vms, err := namespaceVMs(ns)
 		if err != nil {
 			return nil, fmt.Errorf("namespace %v: %w", ns.Name, err)
@@ -357,7 +368,7 @@ func namespaceVMs(ns *Namespace) ([]VM, error) {
 	ns.VMs.Info(nil, resp)
 	vms, _ := resp.Data.([]VM)
 
-	peers, cmds := ns.vmInfoCommands()
+	peers, cmds := ns.hostCommands("vm info")
 
 	peerVMs, err := collectPeerVMs(runCommands(cmds...), peers)
 	if err != nil {
@@ -367,10 +378,36 @@ func namespaceVMs(ns *Namespace) ([]VM, error) {
 	return append(vms, peerVMs...), nil
 }
 
-// vmInfoCommands returns the hosts in the namespace other than this node and the
-// commands that run `vm info` on all the hosts in the namespace.
-func (n *Namespace) vmInfoCommands() ([]string, []*minicli.Command) {
-	cmd := minicli.MustCompile("vm info")
+// peerLaunchUsers reads all the `host` responses from out and returns a
+// description of each host other than this node that is launching VMs in the
+// namespace that use the VLAN, or has clones that wait for it. `vm info` does
+// not report these VLANs. Returns an error for each error response. A host that does not respond is an error in
+// namespaceVMs.
+func peerLaunchUsers(namespace string, vlan int, out <-chan minicli.Responses) ([]string, error) {
+	var res []string
+	var errs []error
+
+	for resps := range out {
+		for _, resp := range resps {
+			if resp.Error != "" {
+				errs = append(errs, fmt.Errorf("%v: %v", resp.Host, resp.Error))
+				continue
+			}
+
+			stats, ok := resp.Data.(*HostStats)
+			if ok && resp.Host != hostname && slices.Contains(stats.LaunchingVLANs[namespace], vlan) {
+				res = append(res, fmt.Sprintf("launching VMs or waiting clones on %v in namespace %v", resp.Host, namespace))
+			}
+		}
+	}
+
+	return res, errors.Join(errs...)
+}
+
+// hostCommands returns the hosts in the namespace other than this node and the
+// commands that run command on all the hosts in the namespace.
+func (n *Namespace) hostCommands(command string) ([]string, []*minicli.Command) {
+	cmd := minicli.MustCompile(command)
 
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
@@ -475,7 +512,11 @@ func (n *Namespace) vlanVMUsers(vlan int, vms []VM) []string {
 	var res []string
 
 	for _, vm := range vms {
-		if usesVLAN(vm.GetNetworks(), vlan) || bondsUseVLAN(vm.GetBonds(), vlan) {
+		// A clone that waits for its identity has its NICs on DisconnectedVLAN
+		fc, ok := vm.(*FirecrackerVM)
+		held := ok && slices.Contains(fc.heldVLANs(), vlan)
+
+		if held || usesVLAN(vm.GetNetworks(), vlan) || bondsUseVLAN(vm.GetBonds(), vlan) {
 			res = append(res, fmt.Sprintf("VM %v on %v in namespace %v", vm.GetName(), vm.GetHost(), n.Name))
 		}
 	}

@@ -699,6 +699,10 @@ func (vm *ContainerVM) Copy() VM {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	return vm.copyNoLock()
+}
+
+func (vm *ContainerVM) copyNoLock() VM {
 	vm2 := new(ContainerVM)
 
 	// Make shallow copies of all fields

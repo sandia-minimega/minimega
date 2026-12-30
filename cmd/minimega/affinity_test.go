@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"golang.org/x/sys/unix"
 )
@@ -110,5 +111,85 @@ func TestDisableAffinityKeepsLiveFailures(t *testing.T) {
 	}
 	if got := ns.affinityCPUSets["0"]; len(got) != 1 || got[0] != pid {
 		t.Errorf("tracked PIDs = %v, want [%v]", got, pid)
+	}
+}
+
+// A clear resets all the threads of the PID, because a set pins all of them.
+func TestClearAffinityAllThreads(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\necho \"$*\" >> " + calls + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "taskset"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	if err := clearAffinity(42); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "-a -p 0xffffffffffffffff 42"; strings.TrimSpace(string(got)) != want {
+		t.Errorf("taskset arguments = %q, want %q", got, want)
+	}
+}
+
+// restartVM is a VM that quit. Its start makes a new process.
+type restartVM struct {
+	VM
+	pid, newPID int
+}
+
+func (v *restartVM) GetID() int                { return 1 }
+func (v *restartVM) GetName() string           { return "vm1" }
+func (v *restartVM) GetPID() int               { return v.pid }
+func (v *restartVM) GetState() VMState         { return VM_QUIT }
+func (v *restartVM) Connect(*ron.Server) error { return nil }
+
+func (v *restartVM) Start() error {
+	v.pid = v.newPID
+	return nil
+}
+
+// A VM that starts again has a new process: it gets the affinity, and the PID
+// of the process that exited is forgotten.
+func TestStartAgainSetsAffinity(t *testing.T) {
+	var set unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &set); err != nil {
+		t.Fatal(err)
+	}
+	var cpu string
+	for i := 0; i < 1024 && cpu == ""; i++ { // 1024 = CPU_SETSIZE
+		if set.IsSet(i) {
+			cpu = strconv.Itoa(i)
+		}
+	}
+
+	const exited = 1 << 30
+
+	for _, enabled := range []bool{true, false} {
+		pid := sleeper(t)
+		before := pidCPUs(t, pid)
+
+		ns := &Namespace{affinityEnabled: enabled, affinityCPUSets: map[string][]int{cpu: {exited}}}
+		ns.VMs.m = map[int]VM{1: &restartVM{pid: exited, newPID: pid}}
+
+		if err := ns.Start("vm1"); err != nil {
+			t.Fatal(err)
+		}
+
+		wantCPUs, wantPID := before, exited
+		if enabled {
+			wantCPUs, wantPID = cpu, pid
+		}
+		if got := pidCPUs(t, pid); got != wantCPUs {
+			t.Errorf("affinity %v: new process is on CPUs %q, want %q", enabled, got, wantCPUs)
+		}
+		if got := ns.affinityCPUSets[cpu]; len(got) != 1 || got[0] != wantPID {
+			t.Errorf("affinity %v: tracked PIDs = %v, want [%v]", enabled, got, wantPID)
+		}
 	}
 }

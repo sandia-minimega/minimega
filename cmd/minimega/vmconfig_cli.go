@@ -446,6 +446,9 @@ func cloneVMConfig(cfg *VMConfig, vm VM) error {
 		cfg.KVMConfig = vm.KVMConfig.Copy()
 		cfg.FirecrackerConfig = vm.FirecrackerConfig.Copy()
 
+		// the identity state is of vm, not of a new VM
+		delete(cfg.Tags, fcCloneTag)
+
 		for i := range cfg.KVMConfig.Disks {
 			cfg.KVMConfig.Disks[i].SnapshotPath = ""
 		}

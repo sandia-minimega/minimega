@@ -321,6 +321,10 @@ func (vm *FirecrackerVM) Copy() VM {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	return vm.copyNoLock()
+}
+
+func (vm *FirecrackerVM) copyNoLock() VM {
 	vm2 := new(FirecrackerVM)
 
 	// Make shallow copies of all fields.
@@ -1474,11 +1478,6 @@ func (vm *FirecrackerVM) conflictsDisks(disks DiskConfigs, snapshot bool) error 
 	}
 
 	return nil
-}
-
-// conflictsNoLock is the same as Conflicts, which does not take the lock.
-func (vm *FirecrackerVM) conflictsNoLock(vm2 VM) error {
-	return vm.Conflicts(vm2)
 }
 
 func (vm *FirecrackerVM) Screenshot(size int) ([]byte, error) {

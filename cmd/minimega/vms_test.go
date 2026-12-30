@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -49,6 +51,9 @@ func TestVMsCountTypeState(t *testing.T) {
 			6: testVM(KVM, VM_RUNNING),
 			7: testVM(CONTAINER, VM_RUNNING),
 		},
+		pending: map[int]VM{
+			8: testVM(ANDROID, VM_BUILDING),
+		},
 	}
 
 	tests := []struct {
@@ -61,7 +66,7 @@ func TestVMsCountTypeState(t *testing.T) {
 			name:   "active android vms",
 			vmType: ANDROID,
 			mask:   VM_KILLABLE,
-			want:   3,
+			want:   4,
 		},
 		{
 			name:   "quit or error android vms",
@@ -73,7 +78,7 @@ func TestVMsCountTypeState(t *testing.T) {
 			name:   "all android vms",
 			vmType: ANDROID,
 			mask:   VM_ANY_STATE,
-			want:   5,
+			want:   6,
 		},
 		{
 			name:   "running kvm vms",
@@ -199,18 +204,73 @@ func flushableVMs(t *testing.T, n int) *VMs {
 func TestQueuedVMsFirecrackerSnapshotFiles(t *testing.T) {
 	q := QueuedVMs{VMConfig: NewVMConfig()}
 	q.FirecrackerSnapshotPath = "/snaps/web"
+	// a restore does not apply the injects
+	q.Injects = FCInjects{{Partition: 1, Src: "/snaps/motd", Dst: "/etc/motd"}}
 
-	for _, vmType := range []VMType{KVM, CONTAINER, FIRECRACKER} {
-		q.VMType = vmType
+	for _, tt := range []struct {
+		vmType  VMType
+		scratch string
+		want    []string
+	}{
+		{KVM, "1G", nil},
+		{CONTAINER, "1G", nil},
+		{FIRECRACKER, "", []string{"/snaps/web.json", "/snaps/web.state", "/snaps/web.mem"}},
+		{FIRECRACKER, "1G", []string{"/snaps/web.json", "/snaps/web.state", "/snaps/web.mem", "/snaps/web" + fcSaveSuffix(0, true)}},
+	} {
+		q.VMType, q.FirecrackerScratch = tt.vmType, tt.scratch
 
-		var found bool
+		var got []string
 		for _, f := range q.files() {
-			if f == "/snaps/web.mem" {
-				found = true
+			if strings.HasPrefix(f, "/snaps/") {
+				got = append(got, f)
 			}
 		}
-		if found != (vmType == FIRECRACKER) {
-			t.Errorf("type %v: snapshot files listed = %v", vmType, found)
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("type %v, scratch %q: snapshot files = %q, want %q", tt.vmType, tt.scratch, got, tt.want)
+		}
+	}
+}
+
+// TestGetFilesFirecrackerInjects checks that a host fetches the source files of
+// "vm config inject" that it can get from the mesh.
+func TestGetFilesFirecrackerInjects(t *testing.T) {
+	oldFiles, oldGet := *f_iomBase, getFile
+	t.Cleanup(func() { *f_iomBase, getFile = oldFiles, oldGet })
+	*f_iomBase = t.TempDir()
+
+	if err := os.Mkdir(filepath.Join(*f_iomBase, "dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	getFile = func(file, _ string) (string, error) {
+		got = append(got, file)
+		return file, nil
+	}
+
+	q := QueuedVMs{VMConfig: NewVMConfig()}
+	q.Injects = FCInjects{
+		{Partition: 1, Src: "miniccc", Dst: "/usr/local/bin/miniccc"},
+		{Partition: 1, Src: filepath.Join(*f_iomBase, "abs"), Dst: "/abs"},
+		{Partition: 1, Src: "/etc/hosts", Dst: "/etc/hosts"},
+		{Partition: 1, Src: "dir", Dst: "/dir"},
+		{Partition: 1, Dst: "/etc/motd", Delete: true},
+	}
+
+	for _, vmType := range []VMType{KVM, FIRECRACKER} {
+		q.VMType = vmType
+		got = nil
+
+		if err := q.GetFiles(""); err != nil {
+			t.Fatal(err)
+		}
+
+		var want []string
+		if vmType == FIRECRACKER {
+			want = []string{filepath.Join(*f_iomBase, "miniccc"), filepath.Join(*f_iomBase, "abs")}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("type %v: fetched %q, want %q", vmType, got, want)
 		}
 	}
 }

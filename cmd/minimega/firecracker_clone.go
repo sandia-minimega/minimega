@@ -121,6 +121,21 @@ func (vm *FirecrackerVM) holdClone(from []string) {
 	vm.clone = c
 }
 
+// heldVLANs returns the VLANs that the NICs of a clone get after its identity
+// is set.
+func (vm *FirecrackerVM) heldVLANs() []int {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	if vm.clone == nil {
+		return nil
+	}
+
+	return slices.DeleteFunc(slices.Clone(vm.clone.vlans), func(vlan int) bool {
+		return vlan == DisconnectedVLAN
+	})
+}
+
 // startCloneIdentity starts the identity of a clone that vm start resumed.
 //
 // LOCK: Assumes vm.lock is held.

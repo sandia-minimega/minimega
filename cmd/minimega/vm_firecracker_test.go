@@ -56,6 +56,8 @@ func cmdArgs(s map[string]string, b ...string) *minicli.Command {
 
 func TestCloneVMConfigFirecracker(t *testing.T) {
 	vm := newTestFCVM(t, cmdTestFCConfig())
+	vm.Tags["role"] = "web"
+	vm.Tags[fcCloneTag] = "ok"
 
 	cfg := NewVMConfig()
 	if err := cloneVMConfig(&cfg, vm); err != nil {
@@ -65,6 +67,8 @@ func TestCloneVMConfigFirecracker(t *testing.T) {
 	// Copy gives the same empty slices that the VM and the clone have.
 	src := cmdTestFCConfig()
 	src.Disks[0].SnapshotPath = ""
+	// the clone_identity tag is the state of the VM, and not configuration
+	src.Tags = map[string]string{"role": "web"}
 	want := VMConfig{
 		BaseConfig:        src.BaseConfig.Copy(),
 		KVMConfig:         src.KVMConfig.Copy(),
@@ -80,11 +84,12 @@ func TestCloneVMConfigFirecracker(t *testing.T) {
 
 	base := cfg.BaseConfig
 	base.UUID = ""
-	if len(base.Tags) == 0 && len(want.BaseConfig.Tags) == 0 {
-		base.Tags = want.BaseConfig.Tags
-	}
 	if !reflect.DeepEqual(base, want.BaseConfig) {
 		t.Errorf("BaseConfig = %+v, want %+v", base, want.BaseConfig)
+	}
+
+	if got := vm.Tag(fcCloneTag); got != "ok" {
+		t.Errorf("%v tag of the VM after the clone = %q, want ok", fcCloneTag, got)
 	}
 
 	// The clone does not share slices with the VM.

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -133,6 +134,9 @@ func TestWriteELFCore(t *testing.T) {
 	p := f.Progs[len(f.Progs)-1]
 	if end := p.Off + p.Filesz; uint64(fi.Size()) != end {
 		t.Errorf("file size = %d, want %d", fi.Size(), end)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Blocks*512 >= fi.Size() {
+		t.Errorf("file with an all-zero block has no hole: size %d, stat %+v", fi.Size(), st)
 	}
 
 	short := filepath.Join(dir, "short")

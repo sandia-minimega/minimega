@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -79,6 +80,16 @@ func (ns *Namespace) addAffinity(vm VM) error {
 	return nil
 }
 
+// dropAffinity forgets the PID of a VM that exited.
+func (ns *Namespace) dropAffinity(pid int) {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
+	for cpu, pids := range ns.affinityCPUSets {
+		ns.affinityCPUSets[cpu] = slices.DeleteFunc(pids, func(p int) bool { return p == pid })
+	}
+}
+
 func (ns *Namespace) disableAffinity() error {
 	if !ns.affinityEnabled {
 		return errors.New("affinity is not enabled for this namespace")
@@ -134,11 +145,11 @@ func setAffinity(cpu string, pid int) error {
 	return nil
 }
 
-// clearAffinity removes the affinity for a PID.
+// clearAffinity removes the affinity of all the threads of a PID.
 func clearAffinity(pid int) error {
 	log.Debug("clear affinity for %v", pid)
 
-	out, err := processWrapper("taskset", "-p", "0xffffffffffffffff", strconv.Itoa(pid))
+	out, err := processWrapper("taskset", "-a", "-p", "0xffffffffffffffff", strconv.Itoa(pid))
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, out)
 	}

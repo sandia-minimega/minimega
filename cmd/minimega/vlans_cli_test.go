@@ -394,6 +394,48 @@ func TestCollectPeerVMs(t *testing.T) {
 	}
 }
 
+// TestPeerLaunchUsers checks that a VLAN of a VM that another host is launching
+// is in use. `vm info` of that host does not report the VM.
+func TestPeerLaunchUsers(t *testing.T) {
+	ns := &Namespace{Name: "test", Hosts: map[string]bool{hostname: true}}
+	setupClearVLANsBlacklist(t, ns)
+	ns.addLaunching([]*QueuedVMs{vlan100VMs("a")})
+
+	resps := runCmdOK(t, ns, "host")
+	if len(resps) != 1 {
+		t.Fatalf("got %v responses to host, want 1", len(resps))
+	}
+
+	peer := func(err string) <-chan minicli.Responses {
+		out := make(chan minicli.Responses, 1)
+		out <- minicli.Responses{resps[0], {Host: hostname + "-peer1", Data: resps[0].Data, Error: err}}
+		close(out)
+		return out
+	}
+
+	// this node reports its launching VMs from the namespace itself
+	want := fmt.Sprintf("launching VMs or waiting clones on %v-peer1 in namespace test", hostname)
+
+	for _, tt := range []struct {
+		namespace string
+		vlan      int
+		want      string
+	}{
+		{"test", 100, want},
+		{"test", 101, ""},
+		{"other", 100, ""},
+	} {
+		got, err := peerLaunchUsers(tt.namespace, tt.vlan, peer(""))
+		if err != nil || strings.Join(got, ",") != tt.want {
+			t.Errorf("users of VLAN %v in %v = %q, %v, want %q", tt.vlan, tt.namespace, got, err, tt.want)
+		}
+	}
+
+	if _, err := peerLaunchUsers("test", 100, peer("timed out")); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("got error %v for a host that timed out, want timed out", err)
+	}
+}
+
 // TestCollectPeerVMsMissingHost checks that a namespace host without a
 // response is an error. Mesh routing skips hosts that have no route.
 func TestCollectPeerVMsMissingHost(t *testing.T) {
@@ -1235,7 +1277,7 @@ func TestVLANUseTrackerWait(t *testing.T) {
 func TestNamespaceVMInfoCommands(t *testing.T) {
 	ns := &Namespace{Name: "test", Hosts: map[string]bool{hostname: true, "peer1": true, "peer2": true}}
 
-	peers, cmds := ns.vmInfoCommands()
+	peers, cmds := ns.hostCommands("vm info")
 	slices.Sort(peers)
 
 	if strings.Join(peers, ",") != "peer1,peer2" {
@@ -1248,7 +1290,7 @@ func TestNamespaceVMInfoCommands(t *testing.T) {
 
 	ns.Hosts = map[string]bool{}
 
-	if peers, cmds := ns.vmInfoCommands(); len(peers) != 0 || len(cmds) != 0 {
+	if peers, cmds := ns.hostCommands("vm info"); len(peers) != 0 || len(cmds) != 0 {
 		t.Errorf("got peers %q and %v commands for no hosts, want none", peers, len(cmds))
 	}
 }

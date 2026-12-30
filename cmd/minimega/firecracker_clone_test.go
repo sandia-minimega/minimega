@@ -18,6 +18,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 const (
@@ -732,6 +733,37 @@ func TestFCCloneKeepsAlias(t *testing.T) {
 		t.Errorf("NIC after the identity = VLAN %v, alias %q, want 101 and 101", nic.VLAN, nic.Alias)
 	}
 	checkFCCloneConfig(t, x.vm)
+}
+
+// TestFCCloneHeldVLAN checks that the VLAN of a clone that waits for its
+// identity counts as used, on this node and in the host data for the peers.
+func TestFCCloneHeldVLAN(t *testing.T) {
+	x := setupFCClone(t, true)
+
+	ns := &Namespace{Name: "held", VMs: VMs{m: map[int]VM{x.vm.ID: x.vm}}}
+	resp := &minicli.Response{}
+	ns.VMs.Info(nil, resp)
+	vms, _ := resp.Data.([]VM)
+
+	if got := ns.vlanVMUsers(101, vms); len(got) != 1 {
+		t.Errorf("users of VLAN 101 = %q, want the waiting clone", got)
+	}
+	if got := ns.vlanVMUsers(102, vms); len(got) != 0 {
+		t.Errorf("users of VLAN 102 = %q, want none", got)
+	}
+	if got := ns.launchingVLANs(); !slices.Equal(got, []int{101}) {
+		t.Errorf("VLANs in the host data = %v, want [101]", got)
+	}
+
+	x.cc.setRespond(func(*ron.Command) (int, string, bool) { return 0, "", true })
+	x.cc.setClient(true)
+	x.start(t)
+	if v := waitFCCloneTag(t, x.vm); v != "ok" {
+		t.Fatalf("%v tag = %q, want ok", fcCloneTag, v)
+	}
+	if got := ns.launchingVLANs(); len(got) != 0 {
+		t.Errorf("VLANs in the host data after the identity = %v, want none", got)
+	}
 }
 
 // TestFCCloneUserNetwork changes the network of a clone that waits for its

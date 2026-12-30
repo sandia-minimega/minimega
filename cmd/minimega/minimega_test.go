@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -350,6 +351,17 @@ func TestVMLaunchResponseWarnings(t *testing.T) {
 	if resp.Response != "" {
 		t.Errorf("response = %q, want none", resp.Response)
 	}
+
+	// the launch of the queue gives the warning for the VM in the namespace
+	stubScheduleLaunch(t, nil)
+
+	resp = &minicli.Response{}
+	if err := cliVMLaunch(ns, minicli.MustCompile("vm launch"), resp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(resp.Response, "\n") || !strings.Contains(resp.Response, "existing vm `web1`") {
+		t.Errorf("response = %q, want one warning for the existing VM web1", resp.Response)
+	}
 }
 
 // TestScheduleWarnings checks that, with queueing, the queue launch gives the
@@ -377,6 +389,27 @@ func TestScheduleWarnings(t *testing.T) {
 	again, err := ns.scheduleResponse(true, warnings)
 	if err != nil || len(again) != 1 {
 		t.Errorf("warnings = %q, %v, want the same one warning", again, err)
+	}
+
+	// a launch gives the same warning
+	stubScheduleLaunch(t, nil)
+	ns.assignment = nil
+
+	launched, err := ns.scheduleResponse(false, nil)
+	if err != nil || !slices.Equal(launched, warnings) {
+		t.Errorf("warnings of a launch = %q, %v, want %q", launched, err, warnings)
+	}
+
+	if _, err := ns.Queue("WEB1", KVM, VMConfig{}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := &minicli.Response{}
+	if err := cliNamespaceSchedule(ns, minicli.MustCompile("ns schedule"), resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Response != strings.Join(warnings, "\n") {
+		t.Errorf("response of ns schedule = %q, want %q", resp.Response, warnings)
 	}
 }
 
