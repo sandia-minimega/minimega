@@ -75,9 +75,25 @@ func (p *virtioPort) Close() error {
 	return p.f.Close()
 }
 
+// Write writes in pieces, because the virtio serial driver refuses a write of
+// 1 MB.
 func (p *virtioPort) Write(buf []byte) (int, error) {
 	p.wl.Lock()
 	defer p.wl.Unlock()
+
+	var sent int
+	for sent < len(buf) {
+		n, err := p.write(buf[sent:min(len(buf), sent+writePiece)])
+		sent += n
+		if err != nil {
+			return sent, err
+		}
+	}
+
+	return sent, nil
+}
+
+func (p *virtioPort) write(buf []byte) (int, error) {
 	if err := resetEvent(p.wo.HEvent); err != nil {
 		return 0, err
 	}
