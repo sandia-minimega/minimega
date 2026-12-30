@@ -6,7 +6,6 @@ package main
 
 import (
 	"encoding/gob"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -382,7 +381,12 @@ the QMP socket of a VM via minimega. vm qmp takes two arguments, a VM name,
 and a JSON string, and returns the JSON encoded response. For example:
 
 	vm qmp 0 '{ "execute": "query-status" }'
-	{"return":{"running":false,"singlestep":false,"status":"prelaunch"}}`,
+	{"return":{"running":false,"singlestep":false,"status":"prelaunch"}}
+
+The command times out after 1 minute for a query, system_powerdown, or
+system_reset, and after 10 minutes otherwise, but QEMU may still run it. Memory
+dumps (dump-guest-memory, memsave, pmemsave) and human-monitor-command have no
+timeout, and other commands for the VM wait until QEMU answers.`,
 		Patterns: []string{
 			"vm qmp <vm name> <qmp command>",
 		},
@@ -848,11 +852,6 @@ func cliVMQmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	vm, err := ns.FindKvmVM(c.StringArgs["vm"])
 	if err != nil {
 		return err
-	}
-
-	var m map[string]interface{}
-	if err := json.Unmarshal([]byte(c.StringArgs["qmp"]), &m); err != nil {
-		return fmt.Errorf("invalid JSON: %v", err)
 	}
 
 	out, err := vm.QMPRaw(c.StringArgs["qmp"])

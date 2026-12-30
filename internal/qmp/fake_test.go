@@ -26,7 +26,7 @@ type fakeT interface {
 // and answers each command with {"return":{}}.
 type fakeConfig struct {
 	greeting  string // first line; default defaultGreeting
-	capsReply string // reply to qmp_capabilities; default `{"return":{}}`
+	capsReply string // reply to qmp_capabilities; default `{"return":{}}`; one that is not an object ends the conn
 	closeRead bool   // shut down the read side of the peer before the greeting
 	// handle returns the lines to write for a command (each gets "\n"), and
 	// whether to close the conn after them. Default: `{"return":{}}`, false.
@@ -131,7 +131,17 @@ func (f *fake) serve() {
 		f.mu.Unlock()
 
 		if first {
-			f.send(f.cfg.capsReply)
+			// as in QEMU, the reply has the id of the command
+			var reply map[string]interface{}
+			if json.Unmarshal([]byte(f.cfg.capsReply), &reply) != nil || reply == nil {
+				f.send(f.cfg.capsReply)
+				return
+			}
+			if id, ok := cmd["id"]; ok {
+				reply["id"] = id
+			}
+			line, _ := json.Marshal(reply)
+			f.send(string(line))
 			continue
 		}
 

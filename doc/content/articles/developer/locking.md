@@ -73,6 +73,10 @@ A VM in the `QUIT` or `ERROR` state has no process. Only call `setErrorf` once
 the process has exited, or hold `VM.lock` until it does. For other errors, use
 `setRecoverableErrorf`, which leaves the state unchanged.
 
+QMP commands hold `VM.lock`, and often `vmLock`, until QEMU answers. Send them
+only through `request` or `Raw` in the `qmp` package, which time out. Memory
+dumps and HMP commands sent through `Raw` have no timeout.
+
 #### `meshageCommandLock`
 
 `meshageCommandLock` ensures that only one `meshageSend` operation can occur at

@@ -98,6 +98,20 @@ taps. Then it starts QEMU and connects to its QMP socket. If the connection
 fails, the VM enters `ERROR` with the output of QEMU in the `error` tag.
 Otherwise, the VM stays in `BUILDING` until you `vm start` it.
 
+### When QEMU does not answer
+
+minimega waits up to 1 minute for QEMU to answer most commands, and up to 10
+minutes for a start, a stop, a save, and most `vm qmp` commands. Then the
+command fails with `QEMU did not answer`, and a start or a stop leaves the state
+of the VM unchanged.
+
+QEMU can still run the command later. Until it answers, other commands that
+need QEMU fail with `QEMU is busy`. Once it answers, repeat the start or the
+stop to correct the state. `vm kill` ends a VM that does not answer.
+
+A launch, a memory dump, and an HMP command through `vm qmp` have no limit, and
+`vm kill` waits for them.
+
 ### QMP access
 
 `vm qmp <name> '<json>'` sends any QMP command to a VM's monitor and returns the

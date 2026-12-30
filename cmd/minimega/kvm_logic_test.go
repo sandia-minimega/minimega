@@ -308,7 +308,7 @@ func TestQMPAddNICRefused(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			vm, rec := newTestHotplugKVM(t, tt.fail)
 			// the error is the first one of QEMU, not the one of the delete
-			if err := vm.qmpAddNIC(NetConfig{Tap: "t0", Driver: "e1000"}); err == nil || !strings.HasPrefix(err.Error(), "no ") {
+			if _, err := vm.qmpAddNIC(NetConfig{Tap: "t0", Driver: "e1000"}); err == nil || !strings.HasPrefix(err.Error(), "no ") {
 				t.Errorf("error %v, want the reply to the add", err)
 			}
 			if d := cmp.Diff(tt.want, kvmTVerbs(rec)); d != "" {
@@ -317,7 +317,7 @@ func TestQMPAddNICRefused(t *testing.T) {
 		})
 	}
 
-	if err := (&KvmVM{}).qmpAddNIC(NetConfig{}); !errors.Is(err, qmp.ERR_READY) {
+	if _, err := (&KvmVM{}).qmpAddNIC(NetConfig{}); !errors.Is(err, qmp.ERR_READY) {
 		t.Errorf("VM with no QEMU: error %v, want %v", err, qmp.ERR_READY)
 	}
 }
@@ -512,9 +512,11 @@ func TestKVMScreenshotErrors(t *testing.T) {
 		{"bad file", ok, "P6 x", "could not read image width"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			var dir string
 			vm, _ := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
+				name := cmd["arguments"].(map[string]interface{})["filename"].(string)
+				dir = filepath.Dir(name)
 				if tt.file != "" {
-					name := cmd["arguments"].(map[string]interface{})["filename"].(string)
 					if err := os.WriteFile(name, []byte(tt.file), 0o600); err != nil {
 						t.Error(err)
 					}
@@ -535,7 +537,11 @@ func TestKVMScreenshotErrors(t *testing.T) {
 					t.Errorf("image %v, error %v, want a size of 2x1", p, err)
 				}
 			}
-			if files, _ := filepath.Glob(os.TempDir() + "/minimega_screenshot_*"); len(files) != 0 {
+			// after a timeout, QEMU writes the file late, and the flush of the VM removes it
+			if dir != vm.instancePath {
+				t.Errorf("folder of the file = %q, want %q", dir, vm.instancePath)
+			}
+			if files, _ := filepath.Glob(vm.path("screenshot_*")); len(files) != 0 {
 				t.Errorf("files left: %v", files)
 			}
 		})

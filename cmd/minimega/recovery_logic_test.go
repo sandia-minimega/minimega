@@ -141,7 +141,9 @@ func recTQMP(t *testing.T, path string, handler func(map[string]interface{}) int
 			}
 
 			reply := ret(map[string]interface{}{})
-			if cmd["execute"] != "qmp_capabilities" {
+			if cmd["execute"] == "qmp_capabilities" {
+				reply = qmpTCaps(cmd)
+			} else {
 				f.mu.Lock()
 				f.cmds = append(f.cmds, cmd)
 				f.mu.Unlock()
@@ -287,7 +289,7 @@ func TestRecoverVMThatExits(t *testing.T) {
 		b, err := os.ReadFile(stat)
 		return err != nil || strings.Contains(string(b), ") Z ")
 	})
-	if _, err := io.WriteString(c, `{"return":{}}`+"\n"); err != nil {
+	if err := json.NewEncoder(c).Encode(qmpTCaps(capabilities)); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-recovered; err != nil {

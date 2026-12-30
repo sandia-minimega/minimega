@@ -198,7 +198,7 @@ func kvmTServeQMP(t *testing.T, path string, handler func(map[string]interface{}
 				return
 			}
 			if cmd["execute"] == "qmp_capabilities" {
-				enc.Encode(ret(map[string]interface{}{}))
+				enc.Encode(qmpTCaps(cmd))
 				continue
 			}
 			f.mu.Lock()

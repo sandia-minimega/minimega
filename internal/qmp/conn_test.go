@@ -161,8 +161,8 @@ func TestDial(t *testing.T) {
 			cfg:  fakeConfig{capsReply: "null"},
 			check: func(t *testing.T, _ *fake, err error) {
 				t.Helper()
-				if got := errText(err); got != "failed success" {
-					t.Errorf("Dial() = %q, want %q", got, "failed success")
+				if !errors.Is(err, io.EOF) {
+					t.Errorf("Dial() = %v, want %v", err, io.EOF)
 				}
 			},
 		},
@@ -172,8 +172,10 @@ func TestDial(t *testing.T) {
 		f := newFake(t, fakeConfig{})
 		f.dial(t)
 
+		got := f.commands()
+		delete(got[0], "id") // TestDialOldReply covers the id
 		want := []map[string]interface{}{{"execute": "qmp_capabilities"}}
-		if diff := cmp.Diff(want, f.commands()); diff != "" {
+		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("commands (-want +got):\n%s", diff)
 		}
 	})
@@ -210,6 +212,7 @@ func TestDialDeadline(t *testing.T) {
 	}{
 		{"no greeting", ""},
 		{"no capabilities reply", defaultGreeting + "\n"},
+		{"only an old reply", defaultGreeting + "\n" + okReply + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, err := net.Listen("unix", filepath.Join(t.TempDir(), "qmp"))
@@ -530,13 +533,28 @@ func TestPeerClosed(t *testing.T) {
 	}
 }
 
-func TestRawPeerRejectsInput(t *testing.T) {
-	f := newFake(t, fakeConfig{})
+// Bug: QEMU does not answer null, so the command never ended.
+func TestRawRefusesInput(t *testing.T) {
+	n := 0
+	f := newFake(t, fakeConfig{handle: func(map[string]interface{}) ([]string, bool) {
+		n++
+		return []string{`{"return":{"status":"running"}}`}, false
+	}})
 	q := f.dial(t)
 
-	got, err := q.Raw("not json")
-	if got != "" || errText(err) != "received nil status" {
-		t.Errorf(`Raw("not json") = %q, %v; want "", received nil status`, got, err)
+	for _, input := range []string{
+		"", " ", "not json", "null", "5", "[]", "{", `{"execute":"stop"`, `{"execute":"stop}`, `{'execute':'stop'}`,
+		`{"execute":"stop"} {"execute":"cont"}`, `{"execute":"stop"}x`, `{"execute":stop}`, `{\`,
+	} {
+		var got string
+		var err error
+		polltest.Within(t, "Raw", func() { got, err = q.Raw(input) })
+		if got != "" || !strings.HasPrefix(errText(err), "the QMP command must be one JSON object") {
+			t.Errorf("Raw(%q) = %q, %v; want an error about the input", input, got, err)
+		}
+	}
+	if v, err := q.Status(); err != nil || v["status"] != "running" || n != 1 {
+		t.Errorf("Status() = %v, %v after %d commands; want its own answer after 1", v, err, n)
 	}
 }
 

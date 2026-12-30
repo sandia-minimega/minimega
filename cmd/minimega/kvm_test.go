@@ -47,7 +47,7 @@ func fakeQMP(t *testing.T, reply string) qmp.Conn {
 				return
 			}
 			if req["execute"] == "qmp_capabilities" {
-				fmt.Fprintln(conn, `{"return":{}}`)
+				json.NewEncoder(conn).Encode(qmpTCaps(req))
 				continue
 			}
 			fmt.Fprintln(conn, reply)
