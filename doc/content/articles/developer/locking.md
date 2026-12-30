@@ -123,6 +123,9 @@ Do not acquire other minimega locks while holding one of these.
 - `statsMu` protects the status of the scheduler. The removal of a namespace
   acquires it while it holds `namespaceLock`.
 - `affinityMu` protects the settings and the CPU sets of `optimize affinity`.
+- `captures.mu` protects the list of the captures and the settings for new
+  captures. Do not hold it while you stop a capture or make its row, because
+  both acquire the locks of the bridge.
 
 Do not acquire other minimega locks while you hold one of them.
 
@@ -141,6 +144,17 @@ different launch can take the VMs of a `vm launch` command from the queue. The
 command then calls `waitLaunch`, which waits on `launchEnded` until that launch
 ends. Do not hold a lock when you call `waitLaunch`, and do not call it from a
 launch.
+
+#### `netflowLock`
+
+`netflowLock` protects the netflow timeout and serializes the captures that
+create or destroy netflow objects. Acquire it before the locks of the `bridge`
+and `gonetflow` packages. Never acquire `namespaceLock` while holding it:
+removing a namespace acquires them in the other order. Do not hold it while a
+netflow writer opens or closes its output, which can take minutes.
+
+Destroying a bridge destroys its netflow object without `netflowLock`. A writer
+that opens its output during that time does not start.
 
 ### Hierarchy of locks
 

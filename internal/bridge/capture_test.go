@@ -1549,6 +1549,38 @@ func TestCaptureDrainLimit(t *testing.T) {
 	})
 }
 
+// Bug: after its reader left a FIFO, a capture to the FIFO blocked in a write, and
+// the stop never returned.
+func TestStopCaptureFIFO(t *testing.T) {
+	oldLimit := drainLimit
+	t.Cleanup(func() { drainLimit = oldLimit })
+	drainLimit = 50 * time.Millisecond
+	src := newFakeSource()
+	useFakeSources(t, src)
+
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := testBridge()
+	id, err := b.CaptureTap("tap0", path, CaptureConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// more than the FIFO and the buffer of the writer hold
+	const frames = 1000
+	for range frames {
+		src.ch <- make([]byte, 1500)
+	}
+	polltest.Until(t, "the capture writes", func() bool { return len(src.ch) < frames-40 })
+
+	polltest.Within(t, "the stop of a capture to a FIFO that nobody reads", func() { err = b.StopCapture(id) })
+	if err == nil || !strings.Contains(err.Error(), "i/o timeout") {
+		t.Errorf("StopCapture = %v, want the timeout of the write", err)
+	}
+}
+
 func TestCreateFileSinkErrors(t *testing.T) {
 	names := []pcapfile.Name{{Addr: "10.0.0.7", Names: []string{"web01"}}}
 

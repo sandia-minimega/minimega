@@ -490,6 +490,10 @@ func (e *engine) fail(err string) {
 func (e *engine) signal() {
 	e.stopOnce.Do(func() {
 		e.stopAt = time.Now()
+		// unblock a write to an unread FIFO; no-op on a regular file
+		if f, ok := e.sink.f.(*os.File); ok {
+			f.SetWriteDeadline(e.stopAt.Add(2 * drainLimit))
+		}
 		close(e.stop)
 	})
 }

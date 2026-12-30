@@ -362,7 +362,7 @@ func (b Bridges) Destroy() error {
 }
 
 // DestroyBridge destroys a bridge by name, removing all of the taps, etc.
-// associated with it.
+// associated with it, even if it returns a netflow file error.
 func (b Bridges) DestroyBridge(name string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -372,12 +372,12 @@ func (b Bridges) DestroyBridge(name string) error {
 		return fmt.Errorf("bridge not found: %v", name)
 	}
 
-	if err := br.destroy(); err != nil {
-		return err
+	err := br.destroy()
+	if err == nil {
+		delete(b.bridges, name)
 	}
 
-	delete(b.bridges, name)
-	return nil
+	return errors.Join(err, br.netflowErr)
 }
 
 // ReapTaps calls `Bridge.ReapTaps` on each bridge, returning the joined errors.

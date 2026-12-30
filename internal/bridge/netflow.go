@@ -67,7 +67,8 @@ func (b *Bridge) GetNetflow() (*gonetflow.Netflow, error) {
 	return b.nf, nil
 }
 
-// DestroyNetflow destroys the active netflow.
+// DestroyNetflow destroys the active netflow. It waits until the netflow files
+// are closed and returns their errors.
 func (b *Bridge) DestroyNetflow() error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -75,6 +76,7 @@ func (b *Bridge) DestroyNetflow() error {
 	return b.destroyNetflow()
 }
 
+// destroyNetflow keeps b.nf only when Open vSwitch fails.
 func (b *Bridge) destroyNetflow() error {
 	log.Info("destroying netflow on %v", b.Name)
 
@@ -94,10 +96,10 @@ func (b *Bridge) destroyNetflow() error {
 		return fmt.Errorf("destroy netflow failed: %v", err)
 	}
 
-	b.nf.Stop()
+	err := b.nf.Stop()
 	b.nf = nil
 
-	return nil
+	return err
 }
 
 // SetNetflowTimeout updates the timeout on the active netflow.

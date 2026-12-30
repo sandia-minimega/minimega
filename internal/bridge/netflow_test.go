@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -109,6 +110,47 @@ func TestDestroyStopsNetflow(t *testing.T) {
 	}
 
 	goleak.VerifyNone(t, opt)
+}
+
+// Bug: the destroy of a bridge lost the errors of its netflow files.
+func TestDestroyNetflowFileError(t *testing.T) {
+	var fail bool
+	failOVS(t, &fail, "ovs down")
+	newBridge := func(name string, preExist bool) *Bridge {
+		b := newTestBridge(&fakeReaper{})
+		b.Name, b.preExist = name, preExist
+		nf, err := b.NewNetflow(10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// the close of the file writes the gzip header
+		if err := nf.NewFileWriter("/dev/full", gonetflow.RAW, true); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	for _, tc := range []struct{ preExist, ovsFails bool }{
+		{true, false},
+		{false, false},
+		{false, true}, // del-br removes the netflow
+	} {
+		bs := bridgesWith(newBridge("br", tc.preExist))
+		fail = tc.ovsFails
+		if err := bs.DestroyBridge("br"); !errors.Is(err, syscall.ENOSPC) {
+			t.Errorf("%+v: DestroyBridge = %v, want the error of the netflow file", tc, err)
+		}
+		if len(bs.bridges) != 0 {
+			t.Errorf("%+v: DestroyBridge did not remove the bridge", tc)
+		}
+		fail = false
+	}
+
+	// the error does not keep the other bridges
+	bs := bridgesWith(newBridge("br0", true), newBridge("br1", true))
+	if err := bs.Destroy(); err != nil || len(bs.bridges) != 0 {
+		t.Errorf("Destroy = %v with %d bridges left, want none", err, len(bs.bridges))
+	}
 }
 
 func TestNetflowErrors(t *testing.T) {
