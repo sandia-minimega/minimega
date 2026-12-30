@@ -152,7 +152,6 @@ type Tap struct {
 	VLAN      int    // VLAN ID for the tap
 	MAC       string // MAC address
 	Host      bool   // Set when created as a host tap (and, thus, promiscuous)
-	Container bool   // Set when created via CreateContainerTap
 	Bond      string // Bond that the tap belongs to
 	Defunct   bool   // Set when Tap should be reaped
 	Namespace string // Namespace that owns the tap, if known

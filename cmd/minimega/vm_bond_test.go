@@ -354,6 +354,57 @@ func TestStoppedContainerLeavesBond(t *testing.T) {
 	}
 }
 
+// Bug: vm net bond of a container that does not run used the bridge, which has
+// no taps of the container.
+func TestStoppedContainerAddsBond(t *testing.T) {
+	nsTTool(t, "ovs-vsctl", "echo no switch; exit 1")
+
+	for _, state := range []VMState{VM_QUIT, VM_ERROR} {
+		t.Run(state.String(), func(t *testing.T) {
+			vm := &ContainerVM{BaseVM: vmTKVM(t, 1, "ct0",
+				NetConfig{Alias: "lan1", VLAN: 101, Bridge: "br1", Tap: "t0"},
+				NetConfig{Alias: "lan1", VLAN: 101, Bridge: "br1", Tap: "t1", QinQ: true},
+				NetConfig{Alias: "lan1", VLAN: 101, Bridge: "br2", Tap: "t2"},
+				NetConfig{Alias: "lan1", VLAN: 101, Bridge: "br2", Tap: "t3"},
+				NetConfig{VLAN: DisconnectedVLAN, Tap: "t4"},
+			).BaseVM}
+			vm.Type, vm.State = CONTAINER, state
+			ns := vmcTNamespace(t, vm)
+
+			const b0 = "0,1,active-backup,qinq,b0"
+			for _, tc := range []struct{ cmd, err, saved, names string }{
+				{"vm net bond ct0 0,1 active-backup active name b0", "", b0, "b0"},
+				{"vm net bond ct0 2,3 active-backup active name b0", "bond b0 already exists on VM ct0", b0, "b0"},
+				{"vm net bond ct0 1,2 active-backup active name b1", "not on the same bridge", b0, "b0"},
+				{"vm net bond ct0 2,5 active-backup active name b1", "interface 5 not found for vm ct0", b0, "b0"},
+				{"vm net bond ct0 4,2 active-backup active name b1", "interface 4 is not connected", b0, "b0"},
+				{"vm net bond ct0 1 active-backup active name b1", "interface 1 is in bond b0", b0, "b0"},
+				{"vm net bond ct0 2 active-backup active", "", b0 + " 2,active-backup,active", "b0\n"},
+				{"vm net bond ct0 3 active-backup active", "", b0 + " 2,active-backup,active 3,active-backup,active", "b0\n\n"},
+				{"clear vm net bond ct0", "", "", ""},
+			} {
+				if got := runCmd(t, ns, tc.cmd)[0].Error; (got == "") != (tc.err == "") || !strings.Contains(got, tc.err) {
+					t.Errorf("%q: error %q, want %q", tc.cmd, got, tc.err)
+				}
+				if _, saved := savedBonds(t, vm.instancePath); saved != tc.saved {
+					t.Errorf("%q: saved bonds %q, want %q", tc.cmd, saved, tc.saved)
+				}
+				if names, err := os.ReadFile(vm.path("bonds")); err != nil || string(names) != tc.names {
+					t.Errorf("%q: bonds file %q, error %v, want %q", tc.cmd, names, err, tc.names)
+				}
+			}
+
+			blockBondsFile(t, vm.instancePath)
+			if got := runCmdErr(t, ns, "vm net bond ct0 0,1 active-backup active"); !strings.Contains(got, "unable to write bonds") {
+				t.Errorf("error %q, want one about the bonds file", got)
+			}
+			if len(vm.Bonds) != 0 || vm.State != state {
+				t.Errorf("bonds %v and state %v after the error, want none and %v", vm.Bonds, vm.State, state)
+			}
+		})
+	}
+}
+
 // savedBonds returns the saved configuration of the VM with the instance path
 // dir, and the bonds in it.
 func savedBonds(t *testing.T, dir string) (config, bonds string) {

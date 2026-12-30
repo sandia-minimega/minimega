@@ -268,10 +268,10 @@ func TestNegativeInterfaceIndex(t *testing.T) {
 		})
 	}
 
-	// a container that did not start has checks of its own
+	// a container that does not run has checks of its own
 	for _, cmd := range []string{"vm net connect ct0 -1 100", "vm net disconnect ct0 -1"} {
 		t.Run(cmd, func(t *testing.T) {
-			vm := testVM(CONTAINER, VM_BUILDING).(*ContainerVM)
+			vm := testVM(CONTAINER, VM_QUIT).(*ContainerVM)
 			vm.Name = "ct0"
 			vm.instancePath = t.TempDir()
 			vm.Networks = NetConfigs{{VLAN: 100, Bridge: "b"}}
