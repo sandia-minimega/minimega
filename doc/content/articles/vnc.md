@@ -340,7 +340,9 @@ rfbplay recording.fb recording.mp4
 ```
 
 `rfbplay` feeds the recording to `ffmpeg` at its original rate, so an hour of
-recording takes an hour to transcode.
+recording takes an hour to transcode. If the recording is damaged or
+incomplete, for example because it still runs, the video has the part before the
+error, and `rfbplay` exits with status 1.
 
 ## Scripting cookbook
 

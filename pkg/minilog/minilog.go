@@ -145,9 +145,12 @@ func GetLevel(name string) (Level, error) {
 }
 
 // Log all input from an io.Reader, splitting on lines, until EOF. LogAll
-// starts a goroutine and returns immediately.
-func LogAll(i io.Reader, level Level, name string) {
+// starts a goroutine and returns immediately. The returned channel is closed
+// after the last line is logged.
+func LogAll(i io.Reader, level Level, name string) <-chan struct{} {
+	done := make(chan struct{})
 	go func(i io.Reader, level Level, name string) {
+		defer close(done)
 		r := bufio.NewReader(i)
 		for {
 			d, err := r.ReadString('\n')
@@ -162,6 +165,7 @@ func LogAll(i io.Reader, level Level, name string) {
 			}
 		}
 	}(i, level, name)
+	return done
 }
 
 // Setup log according to flags and OS.

@@ -165,10 +165,10 @@ func TestLogAll(t *testing.T) {
 	AddLogger("sinkAll", out, DEBUG, false)
 	defer DelLogger("sinkAll")
 
-	LogAll(source, DEBUG, "test")
+	done := LogAll(source, DEBUG, "test")
 
 	// wait for the LogAll goroutine to log all three lines
-	polltest.Until(t, "three lines in the sink", func() bool { return strings.Count(out.String(), "\n") >= 3 })
+	polltest.Within(t, "the end of LogAll", func() { <-done })
 
 	sink := bytes.NewBufferString(out.String())
 
