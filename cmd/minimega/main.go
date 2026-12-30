@@ -12,7 +12,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -330,7 +329,7 @@ func main() {
 	}
 
 	if *f_recover { // has to happen after meshageNode is created
-		if err := recover(); err != nil {
+		if err := recoverState(); err != nil {
 			log.Fatal("recovery failed: %v", err)
 		}
 	}
@@ -459,8 +458,5 @@ func teardown() {
 		log.Errorln(err)
 	}
 
-	if cpuProfileOut != nil {
-		pprof.StopCPUProfile()
-		cpuProfileOut.Close()
-	}
+	stopCPUProfileAtExit()
 }

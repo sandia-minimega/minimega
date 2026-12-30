@@ -80,7 +80,7 @@ func TestRecoverReservesVMIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := recover(); err != nil {
+	if err := recoverState(); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 
