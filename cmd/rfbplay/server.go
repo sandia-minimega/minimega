@@ -63,6 +63,14 @@ func serveFile(w http.ResponseWriter, r *http.Request, fs http.FileSystem, name 
 	}
 
 	if d.IsDir() {
+		// the links in the listing are relative to the directory
+		if !strings.HasSuffix(r.URL.Path, "/") {
+			u := url.URL{Path: path.Base(r.URL.Path) + "/", RawQuery: r.URL.RawQuery}
+			w.Header().Set("Location", u.String())
+			w.WriteHeader(http.StatusMovedPermanently)
+			return nil
+		}
+
 		// Directory, list the contents
 		dirList(w, f)
 		return nil
@@ -134,6 +142,7 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 
 	m := multipart.NewWriter(w)
 	defer m.Close()
+	flusher := http.NewResponseController(w)
 
 	h := w.Header()
 	boundary := m.Boundary()
@@ -189,6 +198,8 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 			log.Error("unable to write multipart: %v", err)
 			return nil
 		}
+		// flush, so a small image does not sit in a buffer until the next one
+		flusher.Flush()
 	}
 
 	select {

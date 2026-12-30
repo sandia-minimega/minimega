@@ -94,13 +94,13 @@ func main() {
 	flag.Parse()
 
 	if flag.NArg() < 1 {
-		fmt.Printf("USAGE: %v [OPTIONS] FILE...\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "USAGE: %v [OPTIONS] FILE...\n", os.Args[0])
 		os.Exit(1)
 	}
 
 	for _, v := range flag.Args() {
 		if err := cat(v); err != nil {
-			fmt.Printf("unable to read %v: %v\n", v, err)
+			fmt.Fprintf(os.Stderr, "unable to read %v: %v\n", v, err)
 			os.Exit(1)
 		}
 	}

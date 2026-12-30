@@ -155,6 +155,13 @@ other VM as root. If you do not want this, pass `-passwordless=false`:
 passwordify -keys ~/.ssh/id_ed25519.pub -passwordless=false in.initrd out.initrd
 ```
 
+!!! warning "Local users can read the image"
+    The new image contains the hash of the root password and, by default, the
+    private SSH key, and its mode is usually 0644. Run `umask 077` before
+    `passwordify`, or `chmod 600` an output file that already exists. If a
+    boot server that does not run as root must read the image, give the image
+    to the group of the server with `chgrp` and use `chmod 640` instead.
+
 ## See also
 
 - [Running minimega](running.md) for the systemd unit and base directory.

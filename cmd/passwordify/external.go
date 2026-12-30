@@ -14,6 +14,7 @@ import (
 
 var externalProcesses = map[string]string{
 	"bash":       "bash",
+	"cat":        "cat",
 	"chroot":     "chroot",
 	"find":       "find",
 	"cpio":       "cpio",

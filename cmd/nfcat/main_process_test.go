@@ -32,8 +32,9 @@ func TestMainHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-// runMain runs nfcat with args and stdout to its end and returns the exit status.
-func runMain(t *testing.T, stdout io.Writer, args ...string) int {
+// runMain runs nfcat with args and stdout to its end and returns the exit status and
+// stderr.
+func runMain(t *testing.T, stdout io.Writer, args ...string) (int, string) {
 	t.Helper()
 
 	cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestMainHelper$", "--"}, args...)...)
@@ -42,7 +43,8 @@ func runMain(t *testing.T, stdout io.Writer, args ...string) int {
 	if dir := flag.Lookup("test.gocoverdir").Value.String(); dir != "" {
 		cmd.Env = append(cmd.Env, "GOCOVERDIR="+dir)
 	}
-	cmd.Stdout = stdout
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = stdout, &stderr
 
 	err := cmd.Run()
 	var exit *exec.ExitError
@@ -50,7 +52,7 @@ func runMain(t *testing.T, stdout io.Writer, args ...string) int {
 		t.Fatal(err)
 	}
 
-	return cmd.ProcessState.ExitCode()
+	return cmd.ProcessState.ExitCode(), stderr.String()
 }
 
 const capture = "testdata/ch12-run43276593818.nf.gz"
@@ -63,11 +65,13 @@ func TestMainFullDisk(t *testing.T) {
 	}
 	defer full.Close()
 
-	if status := runMain(t, full, "-gunzip", capture); status != 1 {
+	if status, _ := runMain(t, full, "-gunzip", capture); status != 1 {
 		t.Errorf("exit status %d, want 1", status)
 	}
 }
 
+// Bug: the errors and the usage were a part of the output, so "nfcat x > out" put them
+// in the file.
 func TestMainFiles(t *testing.T) {
 	// a file that ends inside the gzip trailer still has all of its records
 	b, err := os.ReadFile(capture)
@@ -86,19 +90,26 @@ func TestMainFiles(t *testing.T) {
 		args   []string
 		status int
 		stdout string // the start of stdout
+		stderr string // the start of stderr
 	}{
-		"one file":       {[]string{"-gunzip", capture}, 0, records},
-		"a missing file": {[]string{"-gunzip", capture, "/nosuch"}, 1, records},
-		"a cut file":     {[]string{"-gunzip", cut}, 1, records},
-		"no -gunzip":     {[]string{capture}, 1, "unable to read " + capture + ": not a netflow v5 packet: "},
-		"not compressed": {[]string{"-gunzip", os.Args[0]}, 1, "unable to read " + os.Args[0] + ": gzip: invalid header\n"},
-		"no file":        {nil, 1, "USAGE: nfcat [OPTIONS] FILE...\n"},
+		"one file":       {[]string{"-gunzip", capture}, 0, records, ""},
+		"a missing file": {[]string{"-gunzip", capture, "/nosuch"}, 1, records, "unable to read /nosuch: "},
+		"a cut file":     {[]string{"-gunzip", cut}, 1, records, "unable to read " + cut + ": unexpected EOF\n"},
+		"no -gunzip":     {[]string{capture}, 1, "", "unable to read " + capture + ": not a netflow v5 packet: "},
+		"not compressed": {[]string{"-gunzip", os.Args[0]}, 1, "", "unable to read " + os.Args[0] + ": gzip: invalid header\n"},
+		"no file":        {nil, 1, "", "USAGE: nfcat [OPTIONS] FILE...\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var stdout bytes.Buffer
-			status := runMain(t, &stdout, tc.args...)
-			if got := stdout.String(); status != tc.status || !strings.HasPrefix(got, tc.stdout) {
+			status, stderr := runMain(t, &stdout, tc.args...)
+			if got := stdout.String(); status != tc.status || !strings.HasPrefix(got, tc.stdout) || tc.stdout == "" && got != "" {
 				t.Errorf("exit status %d, stdout %q, want %d and %q", status, got, tc.status, tc.stdout)
+			}
+			if !strings.HasPrefix(stderr, tc.stderr) || tc.stderr == "" && stderr != "" {
+				t.Errorf("stderr %q, want %q", stderr, tc.stderr)
+			}
+			if strings.Contains(stdout.String(), "unable to read") {
+				t.Error("the output contains the error")
 			}
 		})
 	}
