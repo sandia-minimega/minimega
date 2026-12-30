@@ -52,9 +52,14 @@ type meshageVMResponse struct {
 	TID    int32    // unique ID for command/response pair
 }
 
+// Responses with more table cells or bytes than this go over the bulk link.
+const (
+	meshageBulkCells = 10000
+	meshageBulkBytes = 64 << 10
+)
+
 var (
-	meshageNode     *meshage.Node
-	meshageMessages chan *meshage.Message
+	meshageNode *meshage.Node
 
 	meshageCommandChan    = make(chan *meshage.Message, 1024)
 	meshageResponseChan   = make(chan *meshage.Message, 1024)
@@ -83,22 +88,51 @@ func meshageStart(host, namespace string, degree, msaTimeout uint, broadcastIP s
 		return fmt.Errorf("invalid broadcast IP %s for meshage", broadcastIP)
 	}
 
-	meshageNode, meshageMessages = meshage.NewNode(host, namespace, degree, bip, port, version.Revision)
+	meshageNode = meshage.NewNode(host, namespace, degree, msaTimeout, bip, port, version.Revision)
 
-	meshageNode.Snoop = meshageSnooper
-
-	meshageNode.SetMSATimeout(msaTimeout)
-
-	go meshageMux()
+	meshageWire(meshageNode, meshageNode.Messages)
 	go meshageHandler()
 	go meshageVMLauncher()
 
 	return iomeshageStart(meshageNode)
 }
 
-func meshageMux() {
-	for {
-		m := <-meshageMessages
+// meshageWire sets the callbacks on node and starts the muxes. Tests pass
+// their own messages func.
+func meshageWire(node *meshage.Node, messages func(meshage.Class) <-chan *meshage.Message) {
+	node.Snoop = meshageSnooper
+	node.Classify = meshageClassify
+
+	// one mux per class, so a full channel in one class doesn't block the
+	// others
+	for _, class := range []meshage.Class{meshage.Control, meshage.Bulk, meshage.Log} {
+		go meshageMux(messages(class))
+	}
+}
+
+func meshageClassify(body interface{}) meshage.Class {
+	switch body := body.(type) {
+	case meshageLogMessage:
+		return meshage.Log
+	case iomeshage.Message, meshageVMLaunch, nscapture.Batch:
+		return meshage.Bulk
+	case meshageResponse:
+		cells := 0
+		for _, row := range body.Tabular {
+			cells += len(row)
+		}
+		// e.g. the image from vm screenshot
+		data, _ := body.Data.([]byte)
+		if cells > meshageBulkCells || len(body.Response.Response)+len(body.Error)+len(data) > meshageBulkBytes {
+			return meshage.Bulk
+		}
+	}
+
+	return meshage.Control
+}
+
+func meshageMux(messages <-chan *meshage.Message) {
+	for m := range messages {
 		switch m.Body.(type) {
 		case meshageCommand:
 			meshageCommandChan <- m

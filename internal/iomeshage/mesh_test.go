@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -48,7 +49,7 @@ func newMeshIOM(t *testing.T, answer func(Message) Message) *IOMeshage {
 	gob.Register(Message{})
 
 	port := freePort(t)
-	node, received := meshage.NewNode("self", t.Name(), 0, net.IPv4(127, 0, 0, 1), port, "test")
+	node := meshage.NewNode("self", t.Name(), 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4(127, 0, 0, 1), port, "test")
 
 	iom, err := New(t.TempDir(), node, "", false)
 	if err != nil {
@@ -75,7 +76,7 @@ func newMeshIOM(t *testing.T, answer func(Message) Message) *IOMeshage {
 		defer wg.Done()
 		for {
 			select {
-			case m := <-received:
+			case m := <-node.Messages(meshage.Control):
 				iom.Messages <- m
 			case <-done:
 				return
@@ -85,22 +86,33 @@ func newMeshIOM(t *testing.T, answer func(Message) Message) *IOMeshage {
 
 	enc, dec := gob.NewEncoder(conn), gob.NewDecoder(conn)
 
-	var name, version string
-	var solicited bool
-	for _, v := range []any{&name, &solicited, &version} {
-		if err := dec.Decode(v); err != nil {
-			t.Fatalf("handshake: %v", err)
-		}
+	// gob matches the fields of the meshage handshake by name. A node with no
+	// Classify function sends every message on the control link.
+	var hello struct {
+		Protocol int
+		Name     string
+		Version  string
+		MSA      time.Duration
+		Class    meshage.Class
+		Session  uint64
+		Instance uint64
+	}
+	if err := dec.Decode(&hello); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	hello.Name, hello.Class, hello.Session, hello.Instance = "peer", meshage.Control, 1, 1
+	if err := enc.Encode(hello); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	var accept struct{ Reject string }
+	if err := dec.Decode(&accept); err != nil || accept.Reject != "" {
+		t.Fatalf("handshake: %v, rejected: %q", err, accept.Reject)
 	}
 
 	send := func(m meshage.Message) error {
 		m.Source, m.Instance, m.CurrentRoute = "peer", 1, []string{"peer"}
 		return enc.Encode(m)
-	}
-	for _, v := range []any{"peer", version} {
-		if err := enc.Encode(v); err != nil {
-			t.Fatalf("handshake: %v", err)
-		}
 	}
 	if err := send(meshage.Message{Command: meshage.MSA, ID: 1, Body: []string{"self"}}); err != nil {
 		t.Fatalf("announcing the peer: %v", err)
@@ -117,7 +129,7 @@ func newMeshIOM(t *testing.T, answer func(Message) Message) *IOMeshage {
 			if m.Command == meshage.ACK {
 				continue
 			}
-			if enc.Encode(meshage.Message{Command: meshage.ACK, ID: m.ID}) != nil {
+			if enc.Encode(meshage.Message{Command: meshage.ACK, Seq: m.Seq}) != nil {
 				return
 			}
 			if m.Command != meshage.MESSAGE {

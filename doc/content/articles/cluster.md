@@ -38,6 +38,20 @@ flowchart LR
     n4 -.- sw
 ```
 
+### Links between two nodes
+
+Two connected nodes hold three TCP connections, called links, so a file transfer or a burst of log lines does not hold up commands:
+
+| Link | What it carries |
+|---|---|
+| Control | Mesh state, commands, and small responses. |
+| Bulk | Files, VM launches, large responses, and the packets of namespace captures. |
+| Log | Log lines sent with `-headnode` or `log mesh`. |
+
+If the bulk or log link is down, its messages go over the control link instead. A link closes when it hears nothing from the peer for two MSA periods (the longer one, if the nodes differ), which is 20 seconds with the default `-msa`.
+
+All nodes in a mesh must use the same version of the mesh handshake. A node that runs an older minimega, from before the three links, cannot connect at all, so upgrade every host together.
+
 ## Preparing the hosts
 
 On every host, install the same version of minimega with the same external tools (QEMU, Open vSwitch, dnsmasq). A difference in versions shows up as unknown commands or missing fields.
