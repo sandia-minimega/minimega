@@ -314,6 +314,11 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 		}
 	}
 
+	// the code below treats an empty value as absent
+	if err := checkNotEmpty(c.StringArgs); err != nil {
+		return err
+	}
+
 	if c.BoolArgs["ip"] {
 		mac := c.StringArgs["mac"]
 		ip := c.StringArgs["ip"]
@@ -403,6 +408,11 @@ func cliDnsmasqConfigure(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 func cliDnsmasq(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	dnsmasqLock.Lock()
 	defer dnsmasqLock.Unlock()
+
+	// the code below treats an empty value as absent
+	if err := checkNotEmpty(c.StringArgs); err != nil {
+		return err
+	}
 
 	if c.StringArgs["id"] == Wildcard {
 		// Must be "kill all"

@@ -412,6 +412,20 @@ func TestDnsmasqErrors(t *testing.T) {
 		{"dnsmasq kill 99999", "invalid id"},
 		{"dnsmasq configure x ip", "invalid dnsmasq ID"},
 		{"dnsmasq configure 99999 ip", "invalid dnsmasq ID"},
+		{`dnsmasq configure "" ip`, "invalid dnsmasq ID"},
+		// Bug: with an empty argument, the command listed the servers or their settings.
+		{`dnsmasq start ""`, "config must not be empty"},
+		{`dnsmasq start "" 10.0.0.2 10.0.0.9`, "listen must not be empty"},
+		{`dnsmasq kill ""`, "id must not be empty"},
+		{`dnsmasq configure all ip "" 10.0.0.5`, "mac must not be empty"},
+		{`dnsmasq configure all ip 00:11:22:33:44:55 ""`, "ip must not be empty"},
+		{`dnsmasq configure all dns "" h`, "ip must not be empty"},
+		{`dnsmasq configure all dns 10.0.0.5 ""`, "hostname must not be empty"},
+		{`dnsmasq configure all dns upstream server ""`, "ip must not be empty"},
+		{`dnsmasq configure all options ""`, "optionstring must not be empty"},
+		// Bug: the server started without the part of an empty argument.
+		{`dnsmasq start "" 10.0.0.2 10.0.0.9 /c`, "listen must not be empty"},
+		{`dnsmasq start 10.0.0.1 10.0.0.2 10.0.0.9 ""`, "config must not be empty"},
 	} {
 		if got := runCmdErr(t, nil, tc.cmd); got != tc.want {
 			t.Errorf("%v: got %q, want %q", tc.cmd, got, tc.want)

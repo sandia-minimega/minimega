@@ -110,7 +110,7 @@ router r0 interface 1 192.168.1.1/24
 router r0 interface 1 2001:db8:1::1/64
 ```
 
-The `lo` keyword puts the address on the loopback interface instead, and the index is then only a label:
+The `lo` keyword puts the address on the loopback interface instead, and the index is then only a label. Give each loopback address its own index:
 
 ```minimega
 router r0 interface 2 10.255.0.1/32 lo
@@ -262,7 +262,7 @@ router fw0 fw chain allow-http apply out 0
 
 Most subcommands have a `clear router <vm> ...` counterpart that removes that piece of the description, for example `clear router r0 dhcp 192.168.1.0` or `clear router r0 fw`. [`clear router`](../reference/minimega.md#clear-router) lists all of them.
 
-`clear router r0` clears everything except the log level. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
+`clear router r0` clears everything and resets the log level to `error`. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
 
 ## A first router
 

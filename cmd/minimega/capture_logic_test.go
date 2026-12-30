@@ -521,6 +521,80 @@ func TestClearCapture(t *testing.T) {
 	}
 }
 
+// Bug: on a node that is not a host of the namespace, the list, the delete, and the
+// clear of captures skipped the captures of the node.
+func TestCaptureHeadNotHost(t *testing.T) {
+	noBridges(t)
+
+	for _, isHost := range []bool{true, false} {
+		t.Run(fmt.Sprintf("host=%v", isHost), func(t *testing.T) {
+			ns := nsTNew(t, "capture-head")
+			net := meshTStart(t)
+			other := meshTHost(t, net, ns, "kn1")
+			near, far := captureTestVM("near"), captureTestVM("far")
+			ns.VMs.m[1], other.VMs.m[1] = near, far
+			ns.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: near})
+			ns.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}})
+			ns.addCapture(&netflowCapture{Bridge: "br", Path: "f", nf: &gonetflow.Netflow{}})
+			other.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: far})
+			if !isHost {
+				runCmdOK(t, ns, "ns del-hosts "+hostname)
+			}
+
+			run := func(cmd string, want ...string) {
+				t.Helper()
+
+				if diff := cmp.Diff(want, meshTRows(runCmd(t, ns, cmd))); diff != "" {
+					t.Errorf("%v: responses (-want +got):\n%v", cmd, diff)
+				}
+			}
+			list := func(want ...string) {
+				t.Helper()
+
+				var got []string
+				for _, r := range runCmdOK(t, ns, "capture") {
+					for _, row := range r.Tabular {
+						got = append(got, r.Host+" "+row[1]+" "+row[2])
+					}
+				}
+				slices.Sort(got)
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("captures (-want +got):\n%v", diff)
+				}
+			}
+			me := hostname
+
+			list("kn1 pcap far:0", me+" netflow ", me+" pcap ", me+" pcap near:0")
+			run("capture pcap delete vm none", me+"||vm not found: none")
+			run("capture pcap delete vm near 0", me+"||")
+			run("capture pcap delete vm near", me+"||no capture for VM near")
+			run("capture pcap delete vm far", "kn1||")
+			list(me+" netflow ", me+" pcap ")
+			run("clear capture pcap", "kn1||", me+"||")
+			list(me + " netflow ")
+			run("clear capture", "kn1||", me+"||")
+			list()
+			if isHost {
+				return
+			}
+
+			// only the hosts answer when this node has no captures
+			run("capture", "kn1||")
+			run("clear capture", "kn1||")
+			run("capture pcap delete vm near", me+"||vm not found: near")
+
+			// a start is only for the VMs of the hosts
+			ns.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: near})
+			run("capture pcap vm near 0 f", me+"||vm not found: near")
+
+			ns.setHosts(nil)
+			list(me + " pcap near:0")
+			run("capture pcap delete vm near", me+"||")
+			run("capture pcap delete vm near", me+"||namespace has no hosts")
+		})
+	}
+}
+
 func TestCaptureRowsRunning(t *testing.T) {
 	capTUseBridge(t, capTBridge{info: bridge.CaptureInfo{
 		Path: "/f.pcapng", Format: "pcapng", State: bridge.CaptureRunning, Start: time.Unix(1, 0),

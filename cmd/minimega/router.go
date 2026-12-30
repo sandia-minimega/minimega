@@ -27,6 +27,9 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// routerLogLevel is the default log level of a router.
+const routerLogLevel = "error"
+
 type Router struct {
 	vm           VM
 	IPs          [][]string     // positional ip address (index 0 is the first listed network in vm config net)
@@ -129,7 +132,7 @@ func NewRouter(i int) *Router {
 	r := &Router{
 		IPs:          make([][]string, i),
 		Loopbacks:    make(map[int]string),
-		logLevel:     "error",
+		logLevel:     routerLogLevel,
 		updateIPs:    true, // the guest can have addresses from before "clear router"
 		dhcp:         make(map[string]*dhcp),
 		dns:          make(map[string][]string),
@@ -715,6 +718,9 @@ func (r *Router) InterfaceAdd(n int, i string, loopback bool) error {
 		}
 		if r.routerIPExistance(n, i, loopback) {
 			return fmt.Errorf("IP %v already exists", i)
+		}
+		if ip, ok := r.Loopbacks[n]; ok {
+			return fmt.Errorf("loopback index %v already has address %v", n, ip)
 		}
 		log.Debug("adding Loopback ip %v", i)
 		r.Loopbacks[n] = i

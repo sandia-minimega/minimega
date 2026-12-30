@@ -322,6 +322,13 @@ func startNetflow(b string, add func(*gonetflow.Netflow) error) error {
 	return nil
 }
 
+func (c *captures) hasAny() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return len(c.m) > 0
+}
+
 // Rows returns the listing rows of all captures, sorted by ID.
 func (c *captures) Rows() [][]string {
 	c.mu.Lock()

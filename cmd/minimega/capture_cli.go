@@ -22,7 +22,7 @@ var captureCLIHandlers = []minicli.Handler{
 		Patterns: []string{
 			"capture",
 		},
-		Call: wrapBroadcastCLI(cliCaptureList),
+		Call: wrapCaptureHead(wrapBroadcastCLI(cliCaptureList)),
 	},
 	{ // capture config
 		HelpShort: "configure captures",
@@ -41,7 +41,7 @@ var captureCLIHandlers = []minicli.Handler{
 			"capture <pcap,> vm <vm name> <interface index> <filename> [option]...",
 			"capture <pcap,> <delete,> vm <vm name> [interface index]",
 		},
-		Call:    wrapVMTargetCLI(cliCaptureVM),
+		Call:    wrapCaptureHead(wrapVMTargetCLI(cliCaptureVM)),
 		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
 	},
 	{ // capture
@@ -179,6 +179,9 @@ minimega instance:
 	capture <pcap,> bridge <bridge> <filename> [option]...
 	capture <pcap,> <delete,> bridge <name>
 	capture <pcap,> <delete,> id <id>
+
+If the local host is not in the namespace, "capture", "clear capture", and
+"capture pcap delete vm" also act on its captures for the namespace.
 `,
 		Patterns: []string{
 			"capture <netflow,> <bridge,> <bridge> <filename>",
@@ -286,7 +289,7 @@ information.`,
 		Patterns: []string{
 			"clear capture [netflow,pcap]",
 		},
-		Call: wrapClearCapture(wrapBroadcastCLI(cliCaptureClear)),
+		Call: wrapClearCapture(wrapCaptureHead(wrapBroadcastCLI(cliCaptureClear))),
 	},
 }
 
@@ -430,6 +433,42 @@ func cliCaptureVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 
 	_, err = captureVM(&ns.captures, vm, num, capturePath(fname), config)
 	return err
+}
+
+// wrapCaptureHead also runs a fan-out handler, except for a start, on this node
+// when it is not a host of the namespace but has captures for it: bridge
+// captures, or captures from before "ns del-hosts".
+func wrapCaptureHead(fn minicli.CLIFunc) minicli.CLIFunc {
+	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+		ns := resolveNamespace(c)
+		hosts := ns.hostSlice()
+		_, start := c.StringArgs["filename"]
+
+		if c.Source != "" || start || slices.Contains(hosts, hostname) || !ns.captures.hasAny() {
+			fn(c, respChan)
+			return
+		}
+
+		res := minicli.Responses{}
+		var notFound string
+
+		for resps := range runCommands(namespaceHostCommands(ns, append(hosts, hostname), c)...) {
+			for _, resp := range resps {
+				// see wrapVMTargetCLI
+				if isVMNotFound(resp.Error) {
+					notFound = resp.Error
+				} else {
+					res = append(res, resp)
+				}
+			}
+		}
+
+		if len(res) == 0 {
+			res = errResp(errors.New(notFound))
+		}
+
+		respChan <- res
+	}
 }
 
 // wrapClearCapture stops the namespace captures that this node is the head

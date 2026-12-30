@@ -46,6 +46,8 @@ router takes a number of subcommands:
 	router foo interface 1 10.0.0.1/24
 	router foo interface 2 11.0.0.1/32 lo
 
+  Each loopback IP needs its own index.
+
 - 'dhcp': Configure one or more DHCP servers on the router. The API allows you
   to set several options including static IP assignments and the default route
   and DNS server. For example, to serve a range of IPs, with 2 static IPs
@@ -249,6 +251,17 @@ router takes a number of subcommands:
 		Call:    wrapVMTargetCLI(cliClearRouter),
 		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
 	},
+}
+
+// checkNotEmpty returns an error for the first argument, by name, that is empty.
+func checkNotEmpty(args map[string]string) error {
+	for _, k := range slices.Sorted(maps.Keys(args)) {
+		if args[k] == "" {
+			return fmt.Errorf("%v must not be empty", k)
+		}
+	}
+
+	return nil
 }
 
 // checkUnquoted returns an error for an argument that writeConfig would have to
@@ -575,11 +588,9 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 
 	vmName := c.StringArgs["vm"]
 
-	// the code below reads an empty value as a value that is not there, and clears more
-	for _, k := range slices.Sorted(maps.Keys(c.StringArgs)) {
-		if c.StringArgs[k] == "" {
-			return fmt.Errorf("%v must not be empty", k)
-		}
+	// the code below treats an empty value as absent, and would clear more
+	if err := checkNotEmpty(c.StringArgs); err != nil {
+		return err
 	}
 
 	// clear all routers
@@ -590,7 +601,7 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 
 	vm := ns.FindVM(vmName)
 	if vm == nil {
-		return fmt.Errorf("no such vm %v", vmName)
+		return vmNotFound(vmName)
 	}
 	rtr := ns.FindRouter(vm)
 	if rtr == nil {
@@ -731,6 +742,7 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		rtr.RouteBGPDel("", false, true)
 		rtr.routerID = "0.0.0.0"
 		rtr.FirewallFlush()
+		rtr.LogLevel(routerLogLevel)
 	}
 	return nil
 }

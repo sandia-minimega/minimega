@@ -16,12 +16,14 @@ import (
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
-// Bug: "clear router <vm>" left the default gateway and the upstream DNS server.
+// Bug: "clear router <vm>" left the default gateway, the upstream DNS server, and
+// the log level.
 func TestClearRouterRemovesAll(t *testing.T) {
 	ns, r := rtrTFull(t)
 	runCmdOK(t, ns, "clear router rtr")
 
 	want := []string{
+		"log level error",
 		"ip flush",
 		"dnsmasq flush",
 		"route del default",
@@ -31,11 +33,7 @@ func TestClearRouterRemovesAll(t *testing.T) {
 		"fw flush",
 		"fw default accept",
 	}
-	got := slices.DeleteFunc(rtrTLines(t, r), func(l string) bool {
-		// a router always has a log level
-		return strings.HasPrefix(l, "log level ")
-	})
-	if d := cmp.Diff(want, got); d != "" {
+	if d := cmp.Diff(want, rtrTLines(t, r)); d != "" {
 		t.Errorf("config (-want +got):\n%s", d)
 	}
 
@@ -184,6 +182,9 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr interface 0 dhcp lo", "Cannot put dhcp on loopback"},
 		{"router rtr interface 0 11.0.0.1 lo", "invalid IP: 11.0.0.1"},
 		{"router rtr interface 8 11.0.0.1/32 lo", "IP 11.0.0.1/32 already exists"},
+		{"router rtr interface 7 11.0.0.1/32 lo", "IP 11.0.0.1/32 already exists"},
+		// Bug: a second loopback address at one index replaced the first.
+		{"router rtr interface 7 11.0.0.2/32 lo", "loopback index 7 already has address 11.0.0.1/32"},
 		// Bug: the guest refused the route to a gateway that needs its interface.
 		{"router rtr gw fe80::1", "invalid gateway: fe80::1, IPv6 link-local addresses are not supported"},
 		{"router rtr gw fe80::1%eth0", "invalid gateway: fe80::1%eth0, IPv6 link-local addresses are not supported"},
@@ -260,6 +261,8 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr fw chain REJECT action accept 10.0.0.1 10.0.0.2 tcp", "fw chain name REJECT is reserved: iptables has an action with this name"},
 		{"router rtr fw chain RETURN apply in 0", "fw chain name RETURN is reserved: iptables has an action with this name"},
 		{"router rtr fw chain QUEUE default action drop", "fw chain name QUEUE is reserved: iptables has an action with this name"},
+		// Bug: the error of a host without the VM was not the one that a cluster ignores.
+		{"clear router none", "vm not found: none"},
 		{"clear router rtr interface x", notNumber},
 		{"clear router rtr interface 0 x", "invalid IP: x"},
 		{"clear router rtr interface 0 10.0.0.2/24", "no such network: 10.0.0.2/24"},
@@ -307,9 +310,6 @@ func TestRouterErrors(t *testing.T) {
 			t.Errorf("%v: got %q, want %q", tc.cmd, got, tc.want)
 		}
 	}
-	if got := runCmdErr(t, ns, "clear router none"); !strings.HasSuffix(got, " none") {
-		t.Errorf("clear of a missing VM: got %q, want its name", got)
-	}
 
 	if d := cmp.Diff(before, rtrTSorted(rtrTLines(t, r))); d != "" {
 		t.Errorf("the refused commands changed the config (-before +after):\n%s", d)
@@ -317,6 +317,33 @@ func TestRouterErrors(t *testing.T) {
 	// the config does not show an OSPF area with no interface
 	if d := cmp.Diff(summary, r.String()); d != "" {
 		t.Errorf("the refused commands changed the summary (-before +after):\n%s", d)
+	}
+}
+
+// Bug: "clear router <vm>" gave an error for each host that does not have the VM.
+func TestClearRouterCluster(t *testing.T) {
+	ns := nsTNew(t, "clear-router-cluster")
+	net := meshTStart(t)
+	ns.VMs.m[1] = vmTKVM(t, 1, "rtr", NetConfig{})
+	meshTHost(t, net, ns, "kn1").VMs.m[1] = vmTKVM(t, 1, "far", NetConfig{})
+
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"router rtr gw 10.0.0.254", []string{hostname + "||"}},
+		{"router far gw 10.0.0.254", []string{"kn1||"}},
+		{"clear router rtr gw", []string{hostname + "||"}},
+		{"clear router rtr", []string{hostname + "||"}},
+		{"clear router far", []string{"kn1||"}},
+		{"clear router none", []string{hostname + "||vm not found: none"}},
+		{"clear router", []string{"kn1||", hostname + "||"}},
+		// a host with the VM and no router
+		{"clear router rtr", []string{hostname + "||no such router rtr"}},
+	} {
+		if diff := cmp.Diff(tc.want, meshTRows(runCmd(t, ns, tc.cmd))); diff != "" {
+			t.Errorf("%v: responses (-want +got):\n%s", tc.cmd, diff)
+		}
 	}
 }
 
