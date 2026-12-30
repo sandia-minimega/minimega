@@ -17,6 +17,9 @@ func TestTick(t *testing.T) {
 	}{
 		{0, 0, 0, time.Hour, 0},
 		{2 * time.Millisecond, 0, 0, time.Hour, 2 * time.Millisecond},
+		// Bug: a mean below 1 ms was full speed, and a longer one lost its part of a ms.
+		{500 * time.Microsecond, 0, 0, time.Hour, 500 * time.Microsecond},
+		{2*time.Millisecond + 7, 0, 0, time.Hour, 2*time.Millisecond + 7},
 		{0, 0, 3 * time.Millisecond, time.Hour, 3 * time.Millisecond},
 		{time.Hour, time.Minute, 0, 3 * time.Millisecond, 3 * time.Millisecond},
 	} {
@@ -36,14 +39,6 @@ func TestTick(t *testing.T) {
 	for _, mean := range []time.Duration{0, time.Hour} {
 		if NewEventTicker(mean, 0, 0, time.Hour).Tick(ctx) {
 			t.Errorf("mean %v: Tick reports no stop", mean)
-		}
-	}
-}
-
-func TestMilliseconds(t *testing.T) {
-	for d, want := range map[time.Duration]float64{0: 0, time.Second: 1000, 1500 * time.Microsecond: 1.5, 250: 0.00025} {
-		if got := Milliseconds(d); got < want-1e-9 || got > want+1e-9 {
-			t.Errorf("Milliseconds(%v) = %v, want %v", d, got, want)
 		}
 	}
 }

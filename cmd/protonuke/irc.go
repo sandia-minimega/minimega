@@ -476,7 +476,7 @@ func ircDisconnect(client *irc.Connection) {
 // ircDaemon starts goircd, which cannot be stopped and keeps its rooms and
 // clients in globals: it starts once and runs until the process exits.
 var ircDaemon = sync.OnceValue(func() chan goircd.ClientEvent {
-	goircd.HitCallback(updateIRCHitCount)
+	goircd.HitCallback(func() {}) // ircConn counts the lines
 	goircd.SetSettings(goircd.Settings{Hostname: "localhost"})
 
 	events := make(chan goircd.ClientEvent)
@@ -498,6 +498,24 @@ var ircDaemon = sync.OnceValue(func() chan goircd.ClientEvent {
 	return events
 })
 
+// ircConn is a server connection that counts the lines of its client.
+type ircConn struct {
+	net.Conn
+	cr bool // the last byte was a carriage return
+}
+
+func (c *ircConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	for _, b := range p[:n] {
+		if c.cr && b == '\n' {
+			updateIRCHitCount()
+		}
+		c.cr = b == '\r'
+	}
+
+	return n, err
+}
+
 func ircServer(ctx context.Context, _ string) {
 	events := ircDaemon()
 
@@ -510,7 +528,7 @@ func ircServer(ctx context.Context, _ string) {
 	log.Debug("Server listening on %v", bind)
 
 	serveConns(ctx, listener, func(conn net.Conn) {
-		goircd.NewClient(conn).Processor(events)
+		goircd.NewClient(&ircConn{Conn: conn}).Processor(events)
 	})
 }
 

@@ -132,3 +132,16 @@ func TestReportRows(t *testing.T) {
 		}
 	}
 }
+
+// Bug: with -dnsv4 or -dnsv6 and no -dns, the report had no dns row.
+func TestReportDNSFlags(t *testing.T) {
+	for name, f := range map[string]*bool{"dns": f_dns, "dnsv4": f_dnsv4, "dnsv6": f_dnsv6} {
+		t.Run(name, func(t *testing.T) {
+			set(t, f, true)
+			out := startReport(t, time.Millisecond)
+			if out.Scan(); !strings.HasPrefix(out.Text(), "dns\t") {
+				t.Errorf("the report starts with %q, want the dns row", out.Text())
+			}
+		})
+	}
+}

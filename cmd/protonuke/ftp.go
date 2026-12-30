@@ -147,22 +147,10 @@ func (s *ftpSession) step() (err error) {
 
 	// TLS Auth
 	if s.useTLS && !s.tlsAuth {
-		var version uint16
-		if *f_tlsVersion != "" {
-			switch *f_tlsVersion {
-			case "tls1.0":
-				version = tls.VersionTLS10
-			case "tls1.1":
-				version = tls.VersionTLS11
-			case "tls1.2":
-				version = tls.VersionTLS12
-			}
-		}
-
 		tlsConfig := &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionSSL30,
-			MaxVersion:         version,
+			MaxVersion:         tlsVersions[*f_tlsVersion],
 		}
 
 		if err := s.ftp.AuthTLS(tlsConfig); err != nil {
@@ -284,7 +272,7 @@ func ftpServe(ctx context.Context, useTLS bool) {
 		}
 	})()
 	if err := srv.ListenAndServe(); err != nil {
-		log.Error("Error starting server: %v", err)
+		log.Fatal("Error starting server: %v", err)
 	}
 }
 

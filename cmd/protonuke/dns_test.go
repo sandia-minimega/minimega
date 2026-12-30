@@ -182,6 +182,16 @@ func TestDNSClientTypes(t *testing.T) {
 	}
 }
 
+// Bug: each built-in name ended with a slash, so the client asked for names such
+// as "facebook.com/.", which no DNS server has.
+func TestDomainNames(t *testing.T) {
+	for _, name := range domains {
+		if !isValidDNS(name) {
+			t.Errorf("%q is not the name of a host", name)
+		}
+	}
+}
+
 func TestRandomAddrs(t *testing.T) {
 	for range 1000 {
 		if ip := randomIPv4Addr(); !isIPv4(ip) {

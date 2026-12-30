@@ -87,7 +87,6 @@ func httpClient(ctx context.Context, protocol string) {
 		h, o := randomHost()
 		log.Debug("http host %v from %v", h, o)
 		httpClientRequest(ctx, h, client)
-		httpReportHits.Add(1)
 	}
 }
 
@@ -107,17 +106,8 @@ func httpTLSClient(ctx context.Context, protocol string) {
 	}
 
 	if *f_tlsVersion != "" {
-		var version uint16
-		switch *f_tlsVersion {
-		case "tls1.0":
-			version = tls.VersionTLS10
-		case "tls1.1":
-			version = tls.VersionTLS11
-		case "tls1.2":
-			version = tls.VersionTLS12
-		}
 		transport.TLSClientConfig.MinVersion = tls.VersionSSL30
-		transport.TLSClientConfig.MaxVersion = version
+		transport.TLSClientConfig.MaxVersion = tlsVersions[*f_tlsVersion]
 	}
 
 	defer transport.CloseIdleConnections()
@@ -135,7 +125,6 @@ func httpTLSClient(ctx context.Context, protocol string) {
 		h, o := randomHost()
 		log.Debug("https host %v from %v", h, o)
 		httpTLSClientRequest(ctx, h, client)
-		httpTLSReportHits.Add(1)
 	}
 }
 
@@ -193,11 +182,12 @@ func httpClientRequest(ctx context.Context, h string, client *http.Client) (elap
 	stop := time.Now().UnixNano()
 	elapsed = uint64(stop - start)
 	log.Info("http %v %v %vns", h, url, elapsed)
+	httpReportHits.Add(1)
 
 	// make sure to grab any images, javascript, css
 	for _, v := range pageFiles(resp.Request.URL, string(body)) {
 		log.Debugln("grabbing extra file: ", v)
-		httpGet(ctx, v, false, client)
+		httpGet(ctx, h, v, false, client)
 	}
 
 	links := pageLinks("http", resp.Request.URL, string(body))
@@ -263,12 +253,13 @@ func httpTLSClientRequest(ctx context.Context, h string, client *http.Client) (e
 
 	stop := time.Now().UnixNano()
 	elapsed = uint64(stop - start)
-	log.Info("https %v %v %vns", client, url, elapsed)
+	log.Info("https %v %v %vns", h, url, elapsed)
+	httpTLSReportHits.Add(1)
 
 	// make sure to grab any images, javascript, css
 	for _, v := range pageFiles(resp.Request.URL, string(body)) {
 		log.Debugln("grabbing extra file: ", v)
-		httpGet(ctx, v, true, client)
+		httpGet(ctx, h, v, true, client)
 	}
 
 	links := pageLinks("https", resp.Request.URL, string(body))
@@ -282,7 +273,7 @@ func httpTLSClientRequest(ctx context.Context, h string, client *http.Client) (e
 	return
 }
 
-func httpGet(ctx context.Context, file string, useTLS bool, client *http.Client) {
+func httpGet(ctx context.Context, h, file string, useTLS bool, client *http.Client) {
 	if useTLS {
 		start := time.Now().UnixNano()
 		resp, err := httpDo(ctx, file, client)
@@ -297,7 +288,7 @@ func httpGet(ctx context.Context, file string, useTLS bool, client *http.Client)
 			}
 			resp.Body.Close()
 			stop := time.Now().UnixNano()
-			log.Info("https %v %v %vns", client, file, stop-start)
+			log.Info("https %v %v %vns", h, file, stop-start)
 		}
 	} else {
 		start := time.Now().UnixNano()
@@ -313,16 +304,20 @@ func httpGet(ctx context.Context, file string, useTLS bool, client *http.Client)
 			}
 			resp.Body.Close()
 			stop := time.Now().UnixNano()
-			log.Info("http %v %v %vns", client, file, stop-start)
+			log.Info("http %v %v %vns", h, file, stop-start)
 		}
 	}
 }
 
-// httpDo is client.Get with a context.
+// httpDo is client.Get with a context and the -http-user-agent header.
 func httpDo(ctx context.Context, url string, client *http.Client) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
+	}
+
+	if *f_httpUserAgent != "" {
+		req.Header.Set("User-Agent", *f_httpUserAgent)
 	}
 
 	return client.Do(req)

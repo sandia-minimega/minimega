@@ -29,18 +29,12 @@ func NewEventTicker(mean, stddev, min, max time.Duration) *EventTicker {
 	}
 }
 
-func Milliseconds(t time.Duration) float64 {
-	msec := t.Nanoseconds() / int64(time.Millisecond)
-	nsec := t.Nanoseconds() % int64(time.Millisecond)
-	return float64(msec) + float64(nsec)*(1e-9*1000)
-}
-
-// Tick waits for a random time or until ctx is done, and reports whether ctx is
-// not done.
+// Tick waits for a random time or until ctx is done, and returns false if ctx
+// is done.
 func (e *EventTicker) Tick(ctx context.Context) bool {
 	s := rand.NewSource(time.Now().UnixNano())
 	r := rand.New(s)
-	t := time.Duration(int64(r.NormFloat64()*Milliseconds(e.stddev)+Milliseconds(e.mean)) * int64(time.Millisecond))
+	t := time.Duration(r.NormFloat64()*float64(e.stddev) + float64(e.mean))
 
 	// truncate to min and max
 	if t < e.min {

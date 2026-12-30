@@ -492,18 +492,10 @@ func TestPASVIP(t *testing.T) {
 	}
 }
 
-// The FTP server fails with a line in the log, and the other servers go on.
-func TestFTPServerNoListener(t *testing.T) {
-	set(t, &ftpHost, "192.0.2.1") // not an address of this host
-	out := logOutput(t)
-	ftpServer(context.Background(), "tcp")
-	waitLog(t, out, "Error starting server: listen tcp 192.0.2.1:21: ")
-}
-
 // The client offers the TLS version of the user.
 func TestFTPClientTLSVersion(t *testing.T) {
 	startFTPServer(t, ftpsServer)
-	for version, want := range map[string]bool{"tls1.0": false, "tls1.1": false, "tls1.2": true} {
+	for version, want := range map[string]bool{"tls1.0": false, "tls1.1": false, "tls1.2": true, "tls1.3": true} {
 		set(t, f_tlsVersion, version)
 		session := ftpLogin(t, true)
 		// the library has no TLS below 1.2 by default

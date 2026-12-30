@@ -31,20 +31,20 @@ var (
 // reportWait, until ctx is done.
 func report(ctx context.Context, reportWait time.Duration) {
 	rows := []struct {
-		enabled *bool
+		enabled bool
 		name    string
 		unit    string
 		total   *atomic.Uint64
 		last    uint64
 	}{
-		{enabled: f_dns, name: "dns", unit: "hits", total: &dnsReportHits},
-		{enabled: f_ftp, name: "ftp", unit: "hits", total: &ftpReportHits},
-		{enabled: f_ftps, name: "ftps", unit: "hits", total: &ftpTLSReportHits},
-		{enabled: f_http, name: "http", unit: "hits", total: &httpReportHits},
-		{enabled: f_https, name: "https", unit: "hits", total: &httpTLSReportHits},
-		{enabled: f_ssh, name: "ssh", unit: "bytes", total: &sshReportBytes},
-		{enabled: f_smtp, name: "smtp", unit: "mails", total: &smtpReportMail},
-		{enabled: f_irc, name: "irc", unit: "hits", total: &ircReportHits},
+		{enabled: *f_dns || *f_dnsv4 || *f_dnsv6, name: "dns", unit: "hits", total: &dnsReportHits},
+		{enabled: *f_ftp, name: "ftp", unit: "hits", total: &ftpReportHits},
+		{enabled: *f_ftps, name: "ftps", unit: "hits", total: &ftpTLSReportHits},
+		{enabled: *f_http, name: "http", unit: "hits", total: &httpReportHits},
+		{enabled: *f_https, name: "https", unit: "hits", total: &httpTLSReportHits},
+		{enabled: *f_ssh, name: "ssh", unit: "bytes", total: &sshReportBytes},
+		{enabled: *f_smtp, name: "smtp", unit: "mails", total: &smtpReportMail},
+		{enabled: *f_irc, name: "irc", unit: "hits", total: &ircReportHits},
 	}
 	for i := range rows {
 		rows[i].last = rows[i].total.Load()
@@ -65,7 +65,7 @@ func report(ctx context.Context, reportWait time.Duration) {
 		for i := range rows {
 			r := &rows[i]
 			total := r.total.Load()
-			if *r.enabled {
+			if r.enabled {
 				fmt.Fprintf(w, "%v\t%v\t%.01f %v/min\n", r.name, total, float64(total-r.last)/elapsedTime.Minutes(), r.unit)
 			}
 			r.last = total

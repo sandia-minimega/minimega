@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -443,6 +445,39 @@ func TestIRCClientRandomLines(t *testing.T) {
 		s.send("PING :%v", n)
 		s.wait(fmt.Sprintf(`^PONG :%v$`, n))
 	})
+}
+
+// Bug: the server counted each event of its library, also a timer that has no
+// client, and not only the lines of its clients.
+func TestIRCServerHits(t *testing.T) {
+	port, stop := startServer(t, ircServer)
+	before := ircReportHits.Load()
+
+	conn, err := net.Dial("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, "NICK bob\r\nUSER bob 0 * :bob\r\nPING :x\r\nno end")
+	conn.(*net.TCPConn).CloseWrite()
+	io.Copy(io.Discard, conn) // the server ends the connection
+	stop()
+
+	if got := ircReportHits.Load() - before; got != 3 {
+		t.Errorf("%v hits for 3 lines", got)
+	}
+}
+
+// The two bytes at the end of a line can come in two reads.
+func TestIRCConnRead(t *testing.T) {
+	const input = "a\r\nb\nc\r\r\n\r\nd\r"
+	for name, r := range map[string]io.Reader{"whole": strings.NewReader(input), "bytes": iotest.OneByteReader(strings.NewReader(input))} {
+		before := ircReportHits.Load()
+		got, err := io.ReadAll(&ircConn{Conn: &scriptConn{in: r}})
+		if hits := ircReportHits.Load() - before; string(got) != input || err != nil || hits != 3 {
+			t.Errorf("%v: %q, %v, and %v hits, want 3 hits", name, got, err, hits)
+		}
+	}
 }
 
 func TestRandomNone(t *testing.T) {

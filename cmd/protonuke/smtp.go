@@ -128,13 +128,13 @@ func smtpClient(ctx context.Context, protocol string) {
 		m := email[r.Intn(len(email))]
 
 		if m.To == "" && *f_smtpUser != "" {
-			m.To = *f_smtpUser + "@" + h
+			m.To = *f_smtpUser + "@" + mailDomain(h)
 		} else if m.To == "" {
 			toLen := r.Intn(10) + 1
 			for i := 0; i < toLen; i++ {
 				m.To += string(alphanum[r.Intn(len(alphanum))])
 			}
-			m.To += "@" + h
+			m.To += "@" + mailDomain(h)
 		}
 
 		if m.From == "" {
@@ -261,7 +261,8 @@ func smtpSendMail(ctx context.Context, server string, m mail, protocol string) e
 	boundary := "PROTONUKE-MIME-BOUNDARY"
 
 	// header
-	header := fmt.Sprintf("Subject: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=%s\r\n--%s", m.Subject, boundary, boundary)
+	header := fmt.Sprintf("From: %s\r\nTo: %s\r\nDate: %s\r\n", m.From, m.To, time.Now().Format(time.RFC1123Z))
+	header += fmt.Sprintf("Subject: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=%s\r\n\r\n--%s", m.Subject, boundary, boundary)
 
 	// body
 	body := fmt.Sprintf("\r\nContent-Type: text/html\r\nContent-Transfer-Encoding:8bit\r\n\r\n%s\r\n--%s", m.Msg, boundary)
@@ -281,17 +282,39 @@ func smtpSendMail(ctx context.Context, server string, m mail, protocol string) e
 		}
 		buf.Write(filedata[nbrLines*maxLineLen:])
 
-		file := fmt.Sprintf("\r\nContent-Type: application/csv; name=\"file.csv\"\r\nContent-Transfer-Encoding:base64\r\nContent-Disposition: attachment; filename=\"%s\"\r\n\r\n%s\r\n--%s--", filename, buf.String(), boundary)
+		file := fmt.Sprintf("\r\nContent-Type: application/csv; name=\"file.csv\"\r\nContent-Transfer-Encoding:base64\r\nContent-Disposition: attachment; filename=\"%s\"\r\n\r\n%s\r\n--%s", filename, buf.String(), boundary)
 
 		message += file
 	}
+	message += "--" // the last boundary
 
 	if _, err := wc.Write([]byte(message)); err != nil {
 		return err
 	}
 
-	// the server accepts or refuses the message now
-	return wc.Close()
+	// the server accepts or rejects the message now
+	if err := wc.Close(); err != nil {
+		return err
+	}
+
+	// the server has the mail, so an error here does not matter
+	if err := c.Quit(); err != nil {
+		log.Debug("smtp quit: %v", err)
+	}
+
+	return nil
+}
+
+// mailDomain returns host as the domain of a mail address: an IP address goes
+// in brackets.
+func mailDomain(host string) string {
+	if isIPv4(host) {
+		return "[" + host + "]"
+	} else if isIPv6(host) {
+		return "[IPv6:" + host + "]"
+	}
+
+	return host
 }
 
 func NewSMTPClientSession(c net.Conn) *SMTPClientSession {
@@ -317,8 +340,6 @@ func smtpServer(ctx context.Context, p string) {
 	}
 
 	serveConns(ctx, listener, func(conn net.Conn) {
-		smtpReportMail.Add(1)
-
 		NewSMTPClientSession(conn).Handler()
 	})
 }
@@ -379,9 +400,11 @@ func (s *SMTPClientSession) Handler() {
 				s.addResponse("500 unrecognized command")
 			}
 		case DATA:
-			input, err := s.readSmtp()
+			input, err := s.readData()
 			if err != nil {
 				log.Debugln(err)
+			} else {
+				smtpReportMail.Add(1)
 			}
 			s.data = input
 			log.Debugln("Got email message:")
@@ -422,11 +445,6 @@ func (s *SMTPClientSession) addResponse(r string) {
 // Slight modification to be a method on SMTPClientSession
 func (s *SMTPClientSession) readSmtp() (input string, err error) {
 	var reply string
-	// Command state terminator by default
-	suffix := "\r\n"
-	if s.state == DATA {
-		suffix = "\r\n.\r\n"
-	}
 	for err == nil {
 		s.conn.SetDeadline(time.Now().Add(timeout * time.Second))
 		reply, err = s.bufin.ReadString('\n')
@@ -440,10 +458,39 @@ func (s *SMTPClientSession) readSmtp() (input string, err error) {
 		if err != nil {
 			break
 		}
-		// an empty message has only the last line
-		if strings.HasSuffix(input, suffix) || s.state == DATA && input == ".\r\n" {
+		if strings.HasSuffix(input, "\r\n") {
 			break
 		}
 	}
 	return input, err
+}
+
+// readData reads a message up to its final line, and returns at most the
+// first max_size bytes.
+func (s *SMTPClientSession) readData() (string, error) {
+	var data []byte
+	tooLong := false
+	tail := [5]byte{3: '\r', 4: '\n'} // an empty message has only its last line
+	for string(tail[:]) != "\r\n.\r\n" {
+		if s.bufin.Buffered() == 0 {
+			s.conn.SetDeadline(time.Now().Add(timeout * time.Second))
+		}
+		b, err := s.bufin.ReadByte()
+		if err != nil {
+			return string(data), err
+		}
+
+		if len(data) < max_size {
+			data = append(data, b)
+		} else {
+			tooLong = true
+		}
+		copy(tail[:], tail[1:])
+		tail[4] = b
+	}
+	if tooLong {
+		log.Debug("Maximum DATA size exceeded (%v)", max_size)
+	}
+
+	return string(data), nil
 }

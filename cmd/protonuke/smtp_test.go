@@ -14,7 +14,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
+	"mime/multipart"
 	"net"
+	netmail "net/mail"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -25,6 +28,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
@@ -150,7 +154,7 @@ func startSMTPScript(t *testing.T, replies map[string]string) *smtpScript {
 	t.Helper()
 
 	s := &smtpScript{replies: map[string]string{
-		"greeting": "220 hello", "EHLO": "250 hello", "MAIL": "250 ok", "RCPT": "250 ok", "DATA": "354 go on", ".": "250 ok", "STARTTLS": "502 no",
+		"greeting": "220 hello", "EHLO": "250 hello", "MAIL": "250 ok", "RCPT": "250 ok", "DATA": "354 go on", ".": "250 ok", "STARTTLS": "502 no", "QUIT": "221 bye",
 	}}
 	for command, reply := range replies {
 		s.replies[command] = reply
@@ -206,39 +210,99 @@ func TestSMTPSendMailRefused(t *testing.T) {
 	}
 }
 
-// The client sends the mail also to a server with no TLS, and logs the reason.
+// Bug: a mail had no From, To, and Date, no empty line after its header, no final
+// boundary when it had no file, and no QUIT after it.
 func TestSMTPSendMail(t *testing.T) {
-	s := startSMTPScript(t, nil)
-	out := logOutput(t)
 	file := filepath.Join(t.TempDir(), "data.bin")
 	content := bytes.Repeat([]byte("0123456789"), 100)
 	if err := os.WriteFile(file, content, 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	err := smtpSendMail(context.Background(), "127.0.0.1", mail{To: "a@b", From: "c@d", Subject: "about", Msg: "hi", File: file}, "tcp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "could not start tls: 502 ") { // Go 1.25 quotes the text
-		t.Errorf("the log has no reason:\n%v", out)
-	}
-
-	text := s.text()
-	for _, want := range []string{
-		"\nMAIL FROM:<c@d>\nRCPT TO:<a@b>\nDATA\nSubject: about\nMIME-Version: 1.0\n",
-		"\nContent-Type: text/html\nContent-Transfer-Encoding:8bit\n\nhi\n--PROTONUKE-MIME-BOUNDARY\n",
-		"attachment; filename=\"data.bin\"\n\n",
-		"\n--PROTONUKE-MIME-BOUNDARY--\n.\n",
+	type part struct{ Type, Name, Content string }
+	for name, want := range map[string][]part{
+		"":   {{"text/html", "", "hi"}},
+		file: {{"text/html", "", "hi"}, {"application/csv; name=\"file.csv\"", "data.bin", string(content)}},
 	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("the client does not send %q:\n%v", want, text)
+		s := startSMTPScript(t, nil)
+		out := logOutput(t)
+		before := time.Now().Truncate(time.Second)
+		if err := smtpSendMail(context.Background(), "127.0.0.1", mail{To: "a@b", From: "c@d", Subject: "about", Msg: "hi", File: name}, "tcp"); err != nil {
+			t.Fatal(err)
+		}
+		// the client also uses a server with no TLS, and logs the reason
+		if !strings.Contains(out.String(), "could not start tls: 502 ") { // Go 1.25 quotes the text
+			t.Errorf("the log has no reason:\n%v", out)
+		}
+
+		envelope, rest, _ := strings.Cut(s.text(), "\nDATA\n")
+		data, end, _ := strings.Cut(rest, "\n.\n")
+		if !strings.HasSuffix(envelope, "\nMAIL FROM:<c@d>\nRCPT TO:<a@b>") || end != "QUIT\n" {
+			t.Errorf("the client sends %q before the message and %q after it", envelope, end)
+		}
+		m, err := netmail.ReadMessage(strings.NewReader(data))
+		if err != nil {
+			t.Errorf("%v:\n%v", err, data)
+			continue
+		}
+		for key, want := range map[string]string{"From": "c@d", "To": "a@b", "Subject": "about", "Mime-Version": "1.0"} {
+			if got := m.Header.Get(key); got != want {
+				t.Errorf("%v: %q, want %q", key, got, want)
+			}
+		}
+		if date, err := m.Header.Date(); err != nil || date.Before(before) || date.After(time.Now()) {
+			t.Errorf("Date: %v, %v", date, err)
+		}
+
+		_, params, err := mime.ParseMediaType(m.Header.Get("Content-Type"))
+		if err != nil {
+			t.Error(err)
+		}
+		var got []part
+		for r := multipart.NewReader(m.Body, params["boundary"]); ; {
+			p, err := r.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("part %v: %v:\n%v", len(got)+1, err, data)
+				break
+			}
+			var body io.Reader = p
+			if p.Header.Get("Content-Transfer-Encoding") == "base64" {
+				body = base64.NewDecoder(base64.StdEncoding, p)
+			}
+			b, err := io.ReadAll(body)
+			if err != nil {
+				t.Error(err)
+			}
+			got = append(got, part{p.Header.Get("Content-Type"), p.FileName(), string(b)})
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("parts (-want +got):\n%s", diff)
 		}
 	}
-	_, rest, _ := strings.Cut(text, "data.bin\"\n\n")
-	encoded, _, _ := strings.Cut(rest, "\n--")
-	if got, err := base64.StdEncoding.DecodeString(encoded); err != nil || !bytes.Equal(got, content) {
-		t.Errorf("the attachment has %v bytes, %v, want the file with %v", len(got), err, len(content))
+}
+
+// A server that refuses QUIT has the mail. An older protonuke answers 500 there
+// after a mail above 128 KB.
+func TestSMTPSendMailNoQuit(t *testing.T) {
+	for _, reply := range []string{"500 unrecognized command", ""} {
+		startSMTPScript(t, map[string]string{"QUIT": reply})
+		if err := smtpSendMail(context.Background(), "127.0.0.1", mail{To: "a@b", From: "c@d", Msg: "hi"}, "tcp"); err != nil {
+			t.Errorf("reply %q: %v", reply, err)
+		}
+	}
+}
+
+// Bug: the domain of a user at an IP address had no brackets.
+func TestMailDomain(t *testing.T) {
+	for host, want := range map[string]string{
+		"10.0.0.1": "[10.0.0.1]", "fd00::1": "[IPv6:fd00::1]", "mail.example.com": "mail.example.com",
+	} {
+		if got := mailDomain(host); got != want {
+			t.Errorf("mailDomain(%v) = %v, want %v", host, got, want)
+		}
 	}
 }
 
@@ -253,10 +317,10 @@ func TestSMTPClientUser(t *testing.T) {
 		file, user string
 		want       string
 	}{
-		{"", "bob", `MAIL FROM:<[a-z0-9]{1,10}@protonuke\.org>\nRCPT TO:<bob@127\.0\.0\.1>\n`},
-		{"", "", `MAIL FROM:<[a-z0-9]{1,10}@protonuke\.org>\nRCPT TO:<[a-z0-9]{1,10}@127\.0\.0\.1>\n`},
+		{"", "bob", `MAIL FROM:<[a-z0-9]{1,10}@protonuke\.org>\nRCPT TO:<bob@\[127\.0\.0\.1\]>\n`},
+		{"", "", `MAIL FROM:<[a-z0-9]{1,10}@protonuke\.org>\nRCPT TO:<[a-z0-9]{1,10}@\[127\.0\.0\.1\]>\n`},
 		{file, "bob", `MAIL FROM:<[a-z0-9]{1,10}@protonuke\.org>\nRCPT TO:<to@mail>\n`},
-		{file, "bob", `MAIL FROM:<from@mail>\nRCPT TO:<bob@127\.0\.0\.1>\n`},
+		{file, "bob", `MAIL FROM:<from@mail>\nRCPT TO:<bob@\[127\.0\.0\.1\]>\n`},
 	} {
 		s := startSMTPScript(t, nil)
 		set(t, f_smtpUser, tt.user)
@@ -314,12 +378,71 @@ func TestSMTPSession(t *testing.T) {
 	}
 }
 
-// A message that is longer than max_size does not end the server.
+// Bug: the server answered a message that is longer than max_size after its first
+// max_size bytes, and then answered 500 to each other line of it.
 func TestSMTPSessionLongMessage(t *testing.T) {
-	set(t, &max_size, 100)
+	set(t, &max_size, 10000)
 	out := logOutput(t)
-	smtpCodes("DATA\r\n" + strings.Repeat("x", 200) + "\r\n.\r\nQUIT\r\n")
-	waitLog(t, out, "Maximum DATA size exceeded (100)")
+	line := strings.Repeat("x", 4998) + "\r\n"
+	input := "DATA\r\n" + strings.Repeat(line, 4) + ".\r\nNOOP\r\nQUIT\r\n"
+
+	if diff := cmp.Diff([]string{"220 ", "354 ", "250 ", "250 ", "221 "}, smtpCodes(input)); diff != "" {
+		t.Errorf("replies (-want +got):\n%s", diff)
+	}
+	waitLog(t, out, "Maximum DATA size exceeded (10000)")
+}
+
+// Bug: the server counted each connection as a mail.
+func TestSMTPSessionCount(t *testing.T) {
+	set(t, &max_size, 10)
+	port, stop := startServer(t, smtpServer)
+	before := smtpReportMail.Load()
+
+	for _, input := range []string{
+		"",
+		"NOOP\r\nQUIT\r\n",
+		"DATA\r\nno end\r\n",
+		"DATA\r\none\r\n.\r\nDATA\r\ntwo\r\n.\r\n",
+		"DATA\r\nlonger than max_size\r\n.\r\nQUIT\r\n",
+	} {
+		conn, err := net.Dial("tcp", "127.0.0.1:"+port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprint(conn, input)
+		conn.(*net.TCPConn).CloseWrite()
+		io.Copy(io.Discard, conn) // the session ends
+		conn.Close()
+	}
+	stop()
+
+	if got := smtpReportMail.Load() - before; got != 3 {
+		t.Errorf("the server counts %v mails, want 3", got)
+	}
+}
+
+// A message ends at its first line with only a dot, at each length.
+func TestSMTPReadData(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		part := rapid.SampledFrom([]string{"\r", "\n", "\r\n", ".", "x", "\r\n.\r\n", strings.Repeat("y", 4093)})
+		input := strings.Join(rapid.SliceOf(part).Draw(t, "input"), "")
+		limit := rapid.IntRange(0, 5000).Draw(t, "limit")
+
+		want, rest, ended := strings.Cut("\r\n"+input, "\r\n.\r\n")
+		if ended {
+			want += "\r\n.\r\n"
+		}
+		want = want[2:]
+
+		old := max_size
+		defer func() { max_size = old }()
+		max_size = limit
+		s := NewSMTPClientSession(&scriptConn{in: strings.NewReader(input)})
+		got, err := s.readData()
+		if left, _ := io.ReadAll(s.bufin); got != want[:min(len(want), limit)] || (err == nil) != ended || string(left) != rest {
+			t.Errorf("readData() = %q, %v, and leaves %q", got, err, left)
+		}
+	})
 }
 
 // A client that starts TLS and sends no TLS gets no reply, and does not end the

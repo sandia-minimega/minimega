@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"os"
@@ -50,7 +51,7 @@ var (
 	f_report        = flag.Duration("report", time.Duration(10*time.Second), "time between reports, set to 0 to disable")
 	f_httpTLSCert   = flag.String("httptlscert", "", "file containing public certificate for TLS")
 	f_httpTLSKey    = flag.String("httptlskey", "", "file containing private key for TLS")
-	f_tlsVersion    = flag.String("tlsversion", "", "Select a TLS version for the client: tls1.0, tls1.1, tls1.2")
+	f_tlsVersion    = flag.String("tlsversion", "", "Select a TLS version for the client: tls1.0, tls1.1, tls1.2, tls1.3")
 
 	// See main for registering with flag
 	f_httpImageSize = DefaultFileSize
@@ -60,8 +61,17 @@ var (
 	keys  []string
 )
 
-// stopWait limits the time that main gives the services to stop. A DNS query can
-// take 2 seconds.
+// tlsVersions maps the values of -tlsversion. 0 means no limit.
+var tlsVersions = map[string]uint16{
+	"":       0,
+	"tls1.0": tls.VersionTLS10,
+	"tls1.1": tls.VersionTLS11,
+	"tls1.2": tls.VersionTLS12,
+	"tls1.3": tls.VersionTLS13,
+}
+
+// stopWait is how long main gives the services to stop. A DNS query can take
+// 2 seconds.
 var stopWait = 3 * time.Second
 
 func usage() {
@@ -85,7 +95,7 @@ func main() {
 	flag.Parse()
 
 	sig := make(chan os.Signal, 1024)
-	signal.Notify(sig, syscall.SIGINT)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
 	log.Init()
 
@@ -106,6 +116,10 @@ func main() {
 	// make sure we have both a cert & a key if the specified one
 	if (*f_httpTLSCert != "" && *f_httpTLSKey == "") || (*f_httpTLSCert == "" && *f_httpTLSKey != "") {
 		log.Fatalln("must provide both TLS cert & private key")
+	}
+
+	if _, ok := tlsVersions[*f_tlsVersion]; !ok {
+		log.Fatal("unknown TLS version %v", *f_tlsVersion)
 	}
 
 	// make sure mean and variance are > 0

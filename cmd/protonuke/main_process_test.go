@@ -197,6 +197,18 @@ func TestMainServers(t *testing.T) {
 	}
 }
 
+// Bug: SIGTERM ended protonuke without the stop of its services.
+func TestMainTerminate(t *testing.T) {
+	p := startMain(t, "1", nil, "-serve", "-http")
+	p.waitOutput(t, `(?m)^listen tcp :http \d+$`)
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if status := p.wait(t); status != 0 || p.stderr.String() != "" {
+		t.Errorf("%v, stderr %q, want status 0", p.cmd.ProcessState, p.stderr.String())
+	}
+}
+
 // With -ftp and -ftps, two servers used the same port, and one of them failed.
 func TestMainFTPAndFTPS(t *testing.T) {
 	for _, flags := range [][]string{{"-ftp"}, {"-ftp", "-ftps"}} {
@@ -301,12 +313,16 @@ func TestMainErrors(t *testing.T) {
 		{[]string{"-http", "-ipv4=false", "-ipv6=false", "127.0.0.1"}, "at least one of IPv4 or IPv6"},
 		{[]string{"-serve", "-https", "-httptlscert", dir + "/none", "-httptlskey", dir + "/none"}, "no such file"},
 		{[]string{"-serve", "-smtp", "-httptlscert", dir + "/none", "-httptlskey", dir + "/none"}, "no such file"},
+		{[]string{"-serve", "-ftps", "-httptlscert", dir + "/none", "-httptlskey", dir + "/none"}, "no such file"},
 		// this printed reports with no pause
 		{[]string{"-http", "-report", "-1s", "127.0.0.1"}, "time between reports must be >= 0"},
 		// the log did not have the reason
 		{[]string{"-irc", "-messages", dir, "127.0.0.1"}, "is a directory"},
 		{[]string{"-smtp", "-smtpmail", dir + "/none", "127.0.0.1"}, "no such file"},
 		{[]string{"-smtp", "-smtpmail", dir + "/invalid", "127.0.0.1"}, "invalid: unexpected EOF"},
+		// Bug: an unknown TLS version set no limit.
+		{[]string{"-https", "-tlsversion", "tls12", "127.0.0.1"}, "unknown TLS version tls12"},
+		{[]string{"-serve", "-ftps", "-tlsversion", "1.2"}, "unknown TLS version 1.2"},
 		// this was a panic at the first mail
 		{[]string{"-smtp", "-smtpmail", dir + "/empty", "127.0.0.1"}, "no email in " + dir},
 	} {
@@ -332,6 +348,15 @@ func TestMainNoListener(t *testing.T) {
 			t.Errorf("%v: exit status %v, want 1, stderr %q", flag, status, p.stderr.String())
 		}
 	}
+
+	// Bug: the FTP server only logged the error, and protonuke went on.
+	port, _ := silentServer(t)
+	for _, flag := range []string{"-ftp", "-ftps"} {
+		p := startMain(t, port, nil, "-serve", flag)
+		if status := p.wait(t); status != 1 || !strings.Contains(p.stderr.String(), "Error starting server: listen tcp 127.0.0.1:"+port+": ") {
+			t.Errorf("%v: exit status %v, want 1, stderr %q", flag, status, p.stderr.String())
+		}
+	}
 }
 
 func TestMainProtocol(t *testing.T) {
@@ -341,6 +366,22 @@ func TestMainProtocol(t *testing.T) {
 
 			p := startMain(t, "1", nil, "-serve", "-http", flag)
 			p.waitOutput(t, `(?m)^listen `+want+` :http \d+$`)
+			p.interrupt(t)
+			if status := p.wait(t); status != 0 {
+				t.Errorf("exit status %v", status)
+			}
+		})
+	}
+}
+
+// protonuke starts with each TLS version of the help text.
+func TestMainTLSVersion(t *testing.T) {
+	for _, version := range []string{"tls1.0", "tls1.1", "tls1.2", "tls1.3"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+
+			p := startMain(t, "1", nil, "-serve", "-http", "-tlsversion", version)
+			p.waitOutput(t, `(?m)^listen tcp :http \d+$`)
 			p.interrupt(t)
 			if status := p.wait(t); status != 0 {
 				t.Errorf("exit status %v", status)

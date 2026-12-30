@@ -328,6 +328,60 @@ func TestHTTPClientShortPage(t *testing.T) {
 	}
 }
 
+// Bug: the info lines of the HTTPS client, and of all files, had the memory of the
+// client in place of the host.
+func TestHTTPClientLog(t *testing.T) {
+	for name, request := range map[string]func(context.Context, string, *http.Client) uint64{
+		"http": httpClientRequest, "https": httpTLSClientRequest,
+	} {
+		t.Run(name, func(t *testing.T) {
+			startPages(t, name == "https", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "<img src=x>") })
+			client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, DisableKeepAlives: true}}
+			out := logOutput(t)
+			request(context.Background(), keys[0], client)
+
+			url := name + "://" + keys[0]
+			for _, want := range []string{url, url + "/x"} {
+				if want = fmt.Sprintf(": %v %v %v ", name, keys[0], want); !strings.Contains(out.String(), want) {
+					t.Errorf("the log does not have %q:\n%v", want, out)
+				}
+			}
+		})
+	}
+}
+
+// Bug: a request that failed counted as a hit.
+func TestHTTPClientHits(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		client service
+		total  *atomic.Uint64
+	}{
+		{"http", httpClient, &httpReportHits},
+		{"https", httpTLSClient, &httpTLSReportHits},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var n atomic.Int32
+			startPages(t, tt.name == "https", func(w http.ResponseWriter, r *http.Request) {
+				if n.Add(1)%2 == 1 {
+					w.Header().Set("Content-Length", "100")
+				}
+				fmt.Fprint(w, "page")
+			})
+			out := logOutput(t)
+			before := tt.total.Load()
+			stop := start(t, tt.client)
+			polltest.UntilWithin(t, "the client sends 6 requests", polltestLong, func() bool { return n.Load() >= 6 })
+			stop()
+
+			pages := uint64(strings.Count(out.String(), "INFO http.go"))
+			if got := tt.total.Load() - before; got != pages || pages == 0 {
+				t.Errorf("%v hits for %v pages and %v requests", got, pages, n.Load())
+			}
+		})
+	}
+}
+
 // serveHTTP gives a request to the handler of the servers.
 func serveHTTP(r *http.Request) *httptest.ResponseRecorder {
 	httpSetup()
@@ -470,6 +524,7 @@ func TestHTTPClient(t *testing.T) {
 		{"https", "tls1.0", httpTLSClient, tls.VersionTLS10},
 		{"https", "tls1.1", httpTLSClient, tls.VersionTLS11},
 		{"https", "tls1.2", httpTLSClient, tls.VersionTLS12},
+		{"https", "tls1.3", httpTLSClient, tls.VersionTLS13},
 	} {
 		t.Run(tt.name+tt.version, func(t *testing.T) {
 			set(t, f_tlsVersion, tt.version)
@@ -493,8 +548,12 @@ func TestHTTPClient(t *testing.T) {
 			} else if r.TLS != nil && r.TLS.Version != tt.want {
 				t.Errorf("TLS version %x, want %x", r.TLS.Version, tt.want)
 			}
-			waitRequest(t, requests, "/x")
-			waitRequest(t, requests, "/y")
+			// Bug: the requests for the files of a page did not have the user agent.
+			for _, file := range []string{"/x", "/y"} {
+				if r := waitRequest(t, requests, file); r.UserAgent() != "tester" {
+					t.Errorf("%v: user agent %q", file, r.UserAgent())
+				}
+			}
 			if c, err := waitRequest(t, requests, "/").Cookie("id"); err != nil || c.Value != "7" {
 				t.Errorf("cookie = %v, %v", c, err)
 			}
