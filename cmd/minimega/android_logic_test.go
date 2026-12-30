@@ -616,7 +616,7 @@ func TestAndroidFlushErrors(t *testing.T) {
 	}{
 		{"no tap", false, NetConfig{Bridge: "br"}, "", ""},
 		{"disconnected tap that is gone", false, NetConfig{Tap: "recgone", VLAN: DisconnectedVLAN}, "leaked android tap recgone", ""},
-		{"no bridge", false, NetConfig{Tap: "recgone", Bridge: "br"}, "", "unable to clean android tap recgone: bridge lookup failed"},
+		{"bridge that is gone", false, NetConfig{Tap: "recgone", Bridge: "br"}, "", ""},
 		{"tap that is not on the bridge", true, NetConfig{Tap: "recgone", Bridge: "lo"}, "leaked android tap recgone", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

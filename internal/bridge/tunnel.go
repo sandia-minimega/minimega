@@ -6,6 +6,7 @@ package bridge
 
 import (
 	"fmt"
+	"strconv"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -31,6 +32,11 @@ func (t TunnelType) String() string {
 
 // AddTunnel adds a new vxlan or GRE tunnel to a bridge.
 func (b *Bridge) AddTunnel(typ TunnelType, remoteIP, key string) error {
+	// Open vSwitch accepts a larger key, then drops the tunnel's packets
+	if n, err := strconv.ParseUint(key, 0, 64); typ == TunnelVXLAN && err == nil && n >= 1<<24 {
+		return fmt.Errorf("vxlan key %v is too large, max is %v", key, 1<<24-1)
+	}
+
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 

@@ -348,13 +348,13 @@ func TestVMTypes(t *testing.T) {
 	wantErr(t, err, "no usable MAC prefixes")
 }
 
-// A VM keeps its record when the interface or its bridge is not usable.
+// A VM keeps the record of its interfaces when an interface or its bridge is not
+// usable. The bond is only a record, because minimega has no bridge br1.
 func TestVMNetworkErrors(t *testing.T) {
 	nets := NetConfigs{{VLAN: 1, Bridge: "br1", Tap: "t0"}, {VLAN: 1, Bridge: "br2", Tap: "t1"}, {VLAN: DisconnectedVLAN, Tap: "t2"}}
-	bonds := BondConfigs{{Name: "b0", Bridge: "br1", Interfaces: []int{0}}}
 
 	vm := vmTKVM(t, 1, "vm0", nets...)
-	vm.Bonds = slices.Clone(bonds)
+	vm.Bonds = BondConfigs{{Name: "b0", Bridge: "br1", Interfaces: []int{0}}}
 	ns := vmcTNamespace(t, vm)
 	nsTTool(t, "ovs-vsctl", "echo no switch; exit 1")
 
@@ -370,7 +370,7 @@ func TestVMNetworkErrors(t *testing.T) {
 		{"vm net bond vm0 0,9 active-backup active", "interface 9 not found for vm vm0"},
 		{"vm net bond vm0 0 active-backup active", "no switch"},
 		{"clear vm net bond vm0 nosuch", "bond nosuch doesn't exist on VM vm0"},
-		{"clear vm net bond vm0", "no switch"},
+		{"clear vm net bond vm0", ""},
 		{"qos add vm0 3 loss 5", "invalid tap index specified: 3"},
 		{"qos add vm0 0 loss 5", "no switch"},
 		{"clear qos vm0 3", "invalid tap index specified: 3"},
@@ -385,8 +385,8 @@ func TestVMNetworkErrors(t *testing.T) {
 	if d := cmp.Diff(nets, vm.Networks); d != "" {
 		t.Errorf("networks (-want +got):\n%s", d)
 	}
-	if d := cmp.Diff(bonds, vm.Bonds, vmcTConfigOpts); d != "" {
-		t.Errorf("bonds (-want +got):\n%s", d)
+	if len(vm.Bonds) != 0 {
+		t.Errorf("bonds after the clear: %v, want none", vm.Bonds)
 	}
 }
 

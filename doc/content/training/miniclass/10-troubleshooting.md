@@ -214,7 +214,8 @@ the next start means that the socket is there. Start with one of these flags:
 
 - `-recover` removes the socket, adopts the VMs that are still running, and
   reattaches their taps.
-- `-force` removes the socket and starts clean. It ignores the old state.
+- `-force` removes the socket and the leftovers of dead containers, and starts
+  clean. It ignores the rest of the old state.
 
 Under systemd, set `MM_RECOVER=true` in `/etc/minimega/minimega.conf` for one
 restart. Then turn it off again. The packaged file also sets `MM_FORCE=true`,

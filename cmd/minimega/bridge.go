@@ -187,8 +187,23 @@ func getExistingBridge(b string) (*bridge.Bridge, error) {
 	return br, nil
 }
 
-// findBridge is getExistingBridge with the error of "bridge destroy" for a bridge
-// that does not exist. phenix reads this error.
+// tapBridge returns bridge b for tap cleanup, or nil if minimega destroyed the
+// bridge and its taps with it.
+func tapBridge(b string) (*bridge.Bridge, error) {
+	if _, ok := bridges.Lookup(b); !ok {
+		return nil, nil
+	}
+
+	br, err := getExistingBridge(b)
+	if errors.Is(err, bridge.ErrNotExist) {
+		return nil, nil
+	}
+
+	return br, err
+}
+
+// findBridge is getExistingBridge, but returns "bridge not found: <name>" for a
+// missing bridge. phenix matches this error.
 func findBridge(b string) (*bridge.Bridge, error) {
 	br, err := getExistingBridge(b)
 	if errors.Is(err, bridge.ErrNotExist) {

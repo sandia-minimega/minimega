@@ -440,7 +440,7 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 		return err
 	}
 
-	br, err := getBridge(bond.Bridge)
+	br, err := getExistingBridge(bond.Bridge)
 	if err != nil {
 		return err
 	}
@@ -540,8 +540,8 @@ func (vm *BaseVM) bondBridge(bond BondConfig) (*bridge.Bridge, error) {
 		return nil, nil // a launch sets the bridge
 	}
 
-	br, err := getBridge(bond.Bridge)
-	if err != nil {
+	br, err := tapBridge(bond.Bridge)
+	if br == nil {
 		return nil, err
 	}
 
@@ -833,6 +833,12 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 
 	log.Info("moving network connection: %v %v %v:%v -> %v:%v", vm.ID, pos, nic.Bridge, nic.VLAN, bridge, vlan)
 
+	// Do this before getBridge, which would recreate a bridge that is gone.
+	src, err := nicBridge(nic)
+	if err != nil {
+		return err
+	}
+
 	// Do this before disconnecting from the old bridge in case the new one was
 	// mistyped or invalid.
 	dst, err := getBridge(bridge)
@@ -843,12 +849,7 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 	var bondErr error
 
 	// Disconnect from the old bridge, if we were connected
-	if nic.VLAN != DisconnectedVLAN {
-		src, err := getBridge(nic.Bridge)
-		if err != nil {
-			return err
-		}
-
+	if src != nil {
 		if err := src.RemoveTap(nic.Tap); err != nil {
 			return err
 		}
@@ -859,8 +860,18 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 	return errors.Join(vm.connectTap(dst, nic, vlan), bondErr)
 }
 
-// connectTap puts the tap of nic, which is on no bridge, on dst and records that
-// in nic. It assumes that the VM lock is held.
+// nicBridge returns the bridge that has the tap of nic, or nil if the interface
+// is disconnected.
+func nicBridge(nic *NetConfig) (*bridge.Bridge, error) {
+	if nic.VLAN == DisconnectedVLAN {
+		return nil, nil
+	}
+
+	return getExistingBridge(nic.Bridge)
+}
+
+// connectTap adds the tap of nic, which must not be on a bridge, to dst and
+// records that in nic. It assumes that the VM lock is held.
 func (vm *BaseVM) connectTap(dst *bridge.Bridge, nic *NetConfig, vlan int) error {
 	// after an error, a retry must not remove the tap from its old bridge
 	nic.Alias, nic.Bridge, nic.VLAN = "", "", DisconnectedVLAN
@@ -961,7 +972,7 @@ func (vm *BaseVM) networkDisconnect(pos int) error {
 
 	log.Debug("disconnect network connection: %v %v %v", vm.ID, pos, nic)
 
-	br, err := getBridge(nic.Bridge)
+	br, err := getExistingBridge(nic.Bridge)
 	if err != nil {
 		return err
 	}

@@ -305,6 +305,15 @@ func main() {
 		log.Fatal("mkdir base path: %v", err)
 	}
 
+	// recovery still reads the container directories
+	clean := func() {}
+	if *f_force && !*f_recover {
+		clean = containerCleanDead
+	}
+	if err := lockBase(clean); err != nil {
+		log.Warn("unable to lock the base directory %v: %v", *f_base, err)
+	}
+
 	pidFile := filepath.Join(*f_base, "minimega.pid")
 	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0664); err != nil {
 		log.Fatal("write %v failed: %v", pidFile, err)

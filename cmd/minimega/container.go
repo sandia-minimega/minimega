@@ -1186,10 +1186,10 @@ func (vm *ContainerVM) launchCleanup(nics []NetConfig) {
 			continue
 		}
 
-		br, err := getBridge(net.Bridge)
+		br, err := tapBridge(net.Bridge)
 		if err != nil {
 			log.Error("get bridge: %v", err)
-		} else {
+		} else if br != nil {
 			br.DestroyTap(net.Tap)
 		}
 	}

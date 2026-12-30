@@ -228,10 +228,10 @@ func TestKVMFlushBridges(t *testing.T) {
 
 	vm, _ = nsTKVM(t, ns, 2, "vm1", VM_QUIT, nil)
 	vm.Networks = NetConfigs{{VLAN: 1, Bridge: "kvmtbr", Tap: "kvmtnone"}}
-	if err := vm.Flush(); err == nil {
-		t.Error("flush with no bridge succeeded")
+	if err := vm.Flush(); err != nil {
+		t.Errorf("flush with a bridge that is gone: %v", err)
 	}
-	if _, err := os.Stat(vm.instancePath); err != nil {
-		t.Errorf("instance folder after the failed flush: %v", err)
+	if _, err := os.Stat(vm.instancePath); !os.IsNotExist(err) {
+		t.Errorf("instance folder after the flush: %v, want none", err)
 	}
 }

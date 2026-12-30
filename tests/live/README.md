@@ -388,12 +388,10 @@ are below the cgroup of the Docker container or the systemd service. It
 launches three containers that run `sleep` from a small filesystem copied from
 the host and pauses one of them.
 
-After each stop, the script starts minimega again (`docker start`,
-`systemctl start`) with the same base directory. The new minimega must have no
-VM and must launch the three containers again. After `SIGKILL`, the script runs
-`nuke` before the launch, as [Stopping](../../doc/content/articles/running.md#stopping)
-says. A killed minimega leaves the folders, the overlays, and the network
-namespace links of its containers, and `nuke` removes them.
+After each stop, the script starts minimega again with the same base
+directory. The new minimega must have no VMs and must launch the three
+containers again: the start with `-force` removes the directories, overlays,
+and network namespace links that a killed minimega leaves behind.
 
 The `containers` job runs the script after the group with the image under test,
 with a private cgroup namespace and with `--cgroupns host`; the DEB Build

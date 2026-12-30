@@ -475,9 +475,11 @@ func (vm *KvmVM) Flush() error {
 			continue
 		}
 
-		br, err := getBridge(net.Bridge)
+		br, err := tapBridge(net.Bridge)
 		if err != nil {
 			return err
+		} else if br == nil {
+			continue
 		}
 
 		if err := br.DestroyTap(net.Tap); err != nil {

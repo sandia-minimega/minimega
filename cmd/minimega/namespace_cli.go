@@ -516,8 +516,9 @@ func cliNamespaceBridge(ns *Namespace, c *minicli.Command, resp *minicli.Respons
 
 	cmds := []*minicli.Command{}
 
-	// create a random key for these tunnels
-	key := rand.Uint32()
+	// create a random key for these tunnels. VXLAN carries only 24 bits, and
+	// Open vSwitch drops the packets of a longer key
+	key := uint32(rand.Int31n(1<<24-1)) + 1
 
 	quoted := forceQuoteArg(b)
 

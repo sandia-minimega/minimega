@@ -204,7 +204,7 @@ func (vm *AndroidVM) Flush() error {
 			continue
 		}
 
-		br, err := getBridge(net.Bridge)
+		br, err := tapBridge(net.Bridge)
 		if err != nil {
 			// Be defensive during cleanup. If bridge lookup fails, still try to
 			// destroy the tap directly.
@@ -214,6 +214,8 @@ func (vm *AndroidVM) Flush() error {
 				return fmt.Errorf("unable to clean android tap %v: bridge lookup failed: %v; direct destroy failed: %v", net.Tap, err, err2)
 			}
 
+			continue
+		} else if br == nil {
 			continue
 		}
 

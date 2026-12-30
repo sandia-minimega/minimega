@@ -16,22 +16,20 @@
 # Each mode launches three containers, pauses one of them, and checks that
 # their cgroups are below the cgroup of the Docker container or of the service.
 # It then stops minimega (docker stop, systemctl stop) and checks that no
-# process of a container is left and that the cgroup is gone. Then it starts
-# minimega again (docker start, systemctl start) with the base directory as it
-# is, and checks that minimega has no VM and launches the three containers again.
-# It does the same once more with SIGKILL to minimega. A killed minimega leaves
-# the folders, overlays, and network namespace links of its containers, so the
-# check then runs the nuke command, as the documentation says, before it launches
-# the containers again. The containers run sleep from a small filesystem copied
-# from the host.
+# process of a container is left and that the cgroup is gone. Then it restarts
+# minimega (docker start, systemctl start) on the same base directory, and
+# checks that minimega has no VM and launches the three containers again. It
+# does the same once more with SIGKILL to minimega, which leaves the
+# directories, overlays, and network namespace links of its containers for the
+# restart with -force to remove. The containers run sleep from a small
+# filesystem copied from the host.
 #
 # Requirements: Linux with cgroup v2, root, and Docker (docker modes, which also
 # need the openvswitch kernel module), or systemd and the installed package
 # (systemd mode). The systemd mode starts and stops minimega.service with a
-# drop-in that sets its base directory and a stop time of 5 seconds, and leaves
-# it stopped. Do not start VMs with another minimega while the check runs: the
-# cleanup and nuke kill every container of minimega on the host, and nuke removes
-# every tap of minimega.
+# drop-in that sets its base directory and a stop timeout of 5 seconds, and
+# leaves it stopped. Do not start containers with another minimega while the
+# check runs: the cleanup kills every container of minimega on the host.
 #
 # Environment:
 #   LIVE_IMAGE        image for the docker modes (default: the argument after
@@ -47,7 +45,6 @@ CONTAINER=minimega-stop
 UNIT=minimega.service
 WORK=/tmp/minimega-stop
 MM_BASE="${WORK}/base"
-# not in MM_BASE, which nuke deletes
 ROOTFS="${WORK}/rootfs"
 CGROUP=/sys/fs/cgroup
 
@@ -352,13 +349,8 @@ run() {
     log "${MODE}: restarting minimega after ${how}"
     start_minimega || die "minimega did not restart after ${how}"
     check "minimega has no VM after ${how}" test -z "$(mm .headers false vm info)"
-    if [[ "${how}" == "kill" ]]; then
-        # nuke also ends minimega
-        mm nuke
-        start_minimega || die "minimega did not start again after nuke"
-        # in Docker, the mounts end with the container of minimega
-        [[ "${MODE}" != "systemd" ]] || check "no overlay of a container is left after nuke" no_overlay
-    fi
+    # in Docker, the mounts go away with minimega's container
+    [[ "${MODE}" != "systemd" ]] || check "no overlay of a container is left after ${how}" no_overlay
     launch "after-${how}"
 
     if [[ "${MODE}" == "systemd" ]]; then

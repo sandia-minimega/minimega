@@ -216,8 +216,11 @@ of the daemon, so a host process can take part in a pipeline (see
 ## Recovering from a previous instance
 
 If the base directory is left over from a crash and you want a clean slate,
-start with `-force`. minimega then removes the stale socket and ignores the old
-state. If the previous daemon died but its QEMU processes still run and you
+start with `-force`. minimega then removes the stale socket and the leftovers
+of dead containers, and ignores the rest of the old state. Containers and QEMU
+processes that are still running stay, and
+[`nuke`](../reference/minimega.md#nuke) ends them (see [Stopping](#stopping)).
+If the previous daemon died but its QEMU processes still run and you
 want them back, start with `-recover` instead. After the mesh comes up,
 recovery does the following:
 

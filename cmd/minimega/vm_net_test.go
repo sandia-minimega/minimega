@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // vmTOVS is a fake Open vSwitch. Its one bridge is the loopback interface.
@@ -106,6 +108,85 @@ func vmTOnBridge(t *testing.T, o *vmTOVS, n int) (*Namespace, *KvmVM) {
 	return ns, vm
 }
 
+// Bug: "clear namespace" destroys the bridges of "ns bridge" before it flushes the
+// VMs, and the flush made each bridge again. The network commands did the same.
+func TestBridgeDestroyedBeforeVM(t *testing.T) {
+	for name, gone := range map[string]string{
+		"bridge of minimega":           "br-exists lo",
+		"bridge that is older than it": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := vmTNewOVS(t)
+			ns, vm := vmTOnBridge(t, o, 2)
+			runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")
+			other := vmTOtherBridge(t)
+			ct := ctrTContainer(t, VM_QUIT)
+			ct.Networks = NetConfigs{{VLAN: 101, Bridge: "lo", Tap: "vmtct"}}
+			droid := &AndroidVM{BaseVM: &BaseVM{instancePath: t.TempDir(), Namespace: ns.Name, BaseConfig: BaseConfig{Networks: ct.Networks}}}
+
+			if err := bridges.DestroyBridge("lo"); err != nil {
+				t.Fatal(err)
+			}
+			o.fail(t, gone)
+			o.calls(t)
+			logs := vmcTLog(t, log.ERROR)
+
+			if gone != "" {
+				for _, cmd := range []string{
+					"vm net disconnect vm0 0",
+					"vm net connect vm0 0 lan2 " + other.Name,
+					"vm net connect vm0 0 lan2",
+					"vm net connect vm0 0 lan2 lo",
+					"vm net bond vm0 0,1 active-backup active name b1",
+				} {
+					if got := runCmdErr(t, ns, cmd); !strings.Contains(got, `bridge "lo" does not exist`) {
+						t.Errorf("%q: error %q, want one about the bridge", cmd, got)
+					}
+				}
+			}
+			runCmdOK(t, ns, "clear vm net bond vm0 b0")
+			if err := errors.Join(vm.Flush(), droid.Flush()); err != nil {
+				t.Errorf("flush: %v", err)
+			}
+			ct.launchCleanup(ct.Networks)
+
+			if got := o.calls(t); strings.Contains(got, "add-br lo") {
+				t.Errorf("minimega runs\n%v\nwant no add-br lo", got)
+			}
+			if _, ok := bridges.Lookup("lo"); ok {
+				t.Error("minimega manages the bridge again")
+			}
+			if got := logs.Dump(); len(got) != 0 {
+				t.Errorf("errors in the log: %q", got)
+			}
+
+			// the clean-up of the test destroys the bridge
+			o.fail(t, "")
+			if _, err := bridges.Get("lo"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A bridge that Open vSwitch does not delete stays, with the taps of the VMs.
+func TestFlushAfterFailedBridgeDestroy(t *testing.T) {
+	o := vmTNewOVS(t)
+	ns, vm := vmTOnBridge(t, o, 2)
+	runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")
+	droid := &AndroidVM{BaseVM: &BaseVM{instancePath: t.TempDir(), BaseConfig: BaseConfig{Networks: NetConfigs{{VLAN: 101, Bridge: "lo", Tap: "vmtdroid"}}}}}
+
+	o.fail(t, "del-br")
+	if err := bridges.DestroyBridge("lo"); err == nil {
+		t.Fatal("the destroy of the bridge succeeded")
+	}
+	if got := runCmdErr(t, ns, "clear vm net bond vm0 b0"); !strings.Contains(got, "bridge lo is not destroyed yet") || len(vm.Bonds) != 1 {
+		t.Errorf("error %q and bonds %v, want one about the bridge and the bond b0", got, vm.Bonds)
+	}
+	wantErr(t, vm.Flush(), "bridge lo is not destroyed yet")
+	wantErr(t, droid.Flush(), "unable to clean android tap vmtdroid: bridge lookup failed")
+}
+
 // Bug: after a failed "vm net connect", the interface was on no bridge, and each
 // later connect and disconnect failed with "unknown tap".
 func TestNetConnectAfterFailure(t *testing.T) {
@@ -122,7 +203,7 @@ func TestNetConnectAfterFailure(t *testing.T) {
 		{"vm net connect vm0 0 other//lan", "", "", "lo,other//lan"},
 		{"vm net connect vm0 0 123", "", "", "lo,123"},
 		{"vm net disconnect vm0 0", "", "", `""`},
-		{"vm net connect vm0 1 lan2 lo", "add-br", "refused", `"" nosuch,lan1`},
+		{"vm net connect vm0 1 lan2 lo", "add-br", `bridge "nosuch" does not exist`, `"" nosuch,lan1`},
 	} {
 		o.fail(t, tc.fail)
 		if got := runCmd(t, ns, tc.cmd)[0].Error; (got == "") != (tc.err == "") || !strings.Contains(got, tc.err) {

@@ -468,6 +468,19 @@ func TestNamespaceBridge(t *testing.T) {
 		})
 	}
 
+	t.Run("key", func(t *testing.T) {
+		ns.setHosts(twoHosts())
+		t.Cleanup(minicli.ClearHistory)
+
+		// VXLAN sends 24 bits of the key
+		for range 20 {
+			runCmdOK(t, ns, "ns bridge br-vxlan vxlan")
+			if key := ns.Bridges["br-vxlan"]; key < 1 || key >= 1<<24 {
+				t.Fatalf("key = %#x, want 1 to 0xffffff", key)
+			}
+		}
+	})
+
 	t.Run("one host", func(t *testing.T) {
 		ns.setHosts(map[string]bool{"192.0.2.1": true})
 		minicli.ClearHistory()

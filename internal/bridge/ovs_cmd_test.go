@@ -136,8 +136,9 @@ func TestTunnel(t *testing.T) {
 		port string
 		want string
 	}{
-		{TunnelVXLAN, "100", "mega_tap42", "type=vxlan options:remote_ip=10.0.0.1 options:key=100"},
+		{TunnelVXLAN, "0xffffff", "mega_tap42", "type=vxlan options:remote_ip=10.0.0.1 options:key=0xffffff"},
 		{TunnelGRE, "", "mega_tap43", "type=gre options:remote_ip=10.0.0.1"},
+		{TunnelGRE, "16777216", "mega_tap44", "options:key=16777216"},
 	} {
 		if err := b.AddTunnel(tc.typ, "10.0.0.1", tc.key); err != nil {
 			t.Fatal(err)
@@ -150,8 +151,15 @@ func TestTunnel(t *testing.T) {
 		}
 	}
 
+	// Bug: Open vSwitch took a VXLAN key of more than 24 bits and dropped each packet
+	for _, key := range []string{"16777216", "0x1000000"} {
+		if err := b.AddTunnel(TunnelVXLAN, "10.0.0.1", key); err == nil || len(b.tunnels) != 3 {
+			t.Fatalf("AddTunnel with the key %v = %v with tunnels %v, want an error and no new tunnel", key, err, b.tunnels)
+		}
+	}
+
 	m.fail = func(cmd []string) bool { return cmd[0] == "add-port" || cmd[0] == "del-port" }
-	if err := b.AddTunnel(TunnelType(9), "10.0.0.1", ""); err == nil || len(b.tunnels) != 2 {
+	if err := b.AddTunnel(TunnelType(9), "10.0.0.1", ""); err == nil || len(b.tunnels) != 3 {
 		t.Errorf("AddTunnel = %v with tunnels %v, want an error and no new tunnel", err, b.tunnels)
 	}
 	if !m.cmds.has("type=invalid") {
@@ -165,7 +173,7 @@ func TestTunnel(t *testing.T) {
 	if err := b.RemoveTunnel("mega_tap42"); err != nil {
 		t.Fatal(err)
 	}
-	checkTags(t, m, map[string]int{"mega_tap43": 0})
+	checkTags(t, m, map[string]int{"mega_tap43": 0, "mega_tap44": 0})
 	if err := b.RemoveTunnel("mega_tap42"); err == nil {
 		t.Error("RemoveTunnel of an unknown tunnel did not fail")
 	}
