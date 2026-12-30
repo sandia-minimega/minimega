@@ -367,6 +367,7 @@ func umountDisk(path string) error {
 // extlinuxMBR installs the specified master boot record in the partition table
 // for the provided device.
 func extlinuxMBR(dev, mbr string) error {
-	args := []string{"if=" + mbr, "conv=notrunc", "bs=440", "count=1", "of=" + dev}
+	// without fsync, the kernel drops the data of dd when qemu-nbd disconnects
+	args := []string{"if=" + mbr, "conv=notrunc,fsync", "bs=440", "count=1", "of=" + dev}
 	return job{program: "dd", args: args, out: log.INFO, err: log.INFO}.run()
 }

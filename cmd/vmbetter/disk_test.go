@@ -136,7 +136,7 @@ func TestBuildDisk(t *testing.T) {
 		"cp -a -v BUILD/. MNT",
 		"extlinux --install MNT/boot",
 		"umount MNT",
-		"dd if=/usr/lib/syslinux/mbr/mbr.bin conv=notrunc bs=440 count=1 of=DEV",
+		"dd if=/usr/lib/syslinux/mbr/mbr.bin conv=notrunc,fsync bs=440 count=1 of=DEV",
 		"qemu-nbd -d DEV",
 	}
 	if diff := cmp.Diff(want, d.programs(t)); diff != "" {
@@ -172,7 +172,7 @@ func TestBuildDiskCleanup(t *testing.T) {
 		{"cp *", []string{"cp -a -v BUILD/. MNT", "umount MNT", "qemu-nbd -d DEV"}},
 		{"extlinux *", []string{"extlinux --install MNT/boot", "umount MNT", "qemu-nbd -d DEV"}},
 		{"umount [!-]*", []string{"umount MNT", "umount -l MNT", "qemu-nbd -d DEV"}},
-		{"dd *", []string{"dd if=/usr/lib/syslinux/mbr/mbr.bin conv=notrunc bs=440 count=1 of=DEV", "qemu-nbd -d DEV"}},
+		{"dd *", []string{"dd if=/usr/lib/syslinux/mbr/mbr.bin conv=notrunc,fsync bs=440 count=1 of=DEV", "qemu-nbd -d DEV"}},
 		{"qemu-nbd -d *", []string{"qemu-nbd -d DEV"}},
 	}
 

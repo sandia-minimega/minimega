@@ -5,7 +5,9 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/sandia-minimega/minimega/v2/internal/nbd"
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
@@ -107,5 +111,42 @@ func TestMainStages(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(dir, "vm.kernel")); got != "kernel\n" {
 		t.Errorf("kernel = %q, want %q", got, "kernel\n")
+	}
+}
+
+// Bug: the kernel dropped the master boot record when qemu-nbd disconnected the
+// device, because dd left it in the page cache. The disk image did not boot.
+func TestExtlinuxMBR(t *testing.T) {
+	testenv.RequirePrivileged(t, "dd", "lsmod", "modprobe", "qemu-img", "qemu-nbd")
+
+	dir := t.TempDir()
+	image, raw, mbr := filepath.Join(dir, "vm.qcow2"), filepath.Join(dir, "vm.raw"), filepath.Join(dir, "mbr.bin")
+	code := bytes.Repeat([]byte("boot"), 110)
+	writeFile(t, mbr, string(code), 0o644)
+	if err := createDisk(image, "16M", "qcow2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := nbd.Modprobe(); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := nbd.ConnectImage(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polltest.Until(t, dev+" has the size of the image", func() bool {
+		size, err := os.ReadFile(filepath.Join("/sys/block", filepath.Base(dev), "size"))
+		return err == nil && string(size) == "32768\n"
+	})
+	err = extlinuxMBR(dev, mbr)
+	if e := nbd.DisconnectDevice(dev); err != nil || e != nil {
+		t.Fatalf("extlinuxMBR = %v, DisconnectDevice = %v", err, e)
+	}
+
+	if out, err := exec.Command("qemu-img", "convert", "-O", "raw", image, raw).CombinedOutput(); err != nil {
+		t.Fatalf("qemu-img convert: %v: %s", err, out)
+	}
+	if got := readFile(t, raw); !strings.HasPrefix(got, string(code)) {
+		t.Errorf("the image starts with %q, want the master boot record", got[:16])
 	}
 }
