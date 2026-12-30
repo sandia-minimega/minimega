@@ -7,6 +7,7 @@
 package bridge
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -266,21 +267,27 @@ func setupNetnsHost(tap string) (int, error) {
 }
 
 // setupNetnsTap creates tap fc<index> in ns, sets it and vm<index> up with
-// mtu, and redirects traffic both ways between them.
+// mtu, and redirects traffic both ways between them. It replaces a tap
+// fc<index> that a failed launch left in ns.
 func setupNetnsTap(ns *Netns, index, uid, mtu int) error {
 	veth := fmt.Sprintf("vm%d", index)
 	tap := fmt.Sprintf("fc%d", index)
 
 	return ns.Do(func() error {
-		if err := createTunTap(tap, uid); err != nil {
-			return err
-		}
-
 		c, err := nlDial()
 		if err != nil {
 			return err
 		}
 		defer c.Close()
+
+		// The tap is persistent, and its old qdisc makes the qdisc add fail.
+		if err := c.linkDel(tap); err != nil && !errors.Is(err, unix.ENODEV) {
+			return err
+		}
+
+		if err := createTunTap(tap, uid); err != nil {
+			return err
+		}
 
 		var idx [2]int32
 		for i, name := range []string{veth, tap} {
@@ -308,7 +315,8 @@ func setupNetnsTap(ns *Netns, index, uid, mtu int) error {
 }
 
 // addNetnsTapBatched adds the host end to the bridge through the OVS batcher.
-// It holds bridgeLock only to reap taps and to update the tap table.
+// It holds bridgeLock only to reap taps and to update the tap table. When the
+// bridge is destroyed during the add, it removes the port again.
 func (b *Bridge) addNetnsTapBatched(tap, mac string, vlan int) error {
 	log.Info("adding tap on bridge: %v %v %v %v %v", b.Name, tap, mac, vlan, false)
 
@@ -333,13 +341,19 @@ func (b *Bridge) addNetnsTapBatched(tap, mac string, vlan int) error {
 	}
 
 	bridgeLock.Lock()
-	defer bridgeLock.Unlock()
+	destroyed := b.destroyed()
+	if !destroyed {
+		b.taps[tap] = &Tap{
+			Name:   tap,
+			Bridge: b.Name,
+			VLAN:   vlan,
+			MAC:    mac,
+		}
+	}
+	bridgeLock.Unlock()
 
-	b.taps[tap] = &Tap{
-		Name:   tap,
-		Bridge: b.Name,
-		VLAN:   vlan,
-		MAC:    mac,
+	if destroyed {
+		return errors.Join(fmt.Errorf("bridge %v was destroyed", b.Name), ovsDelPort(b.Name, tap))
 	}
 
 	return nil

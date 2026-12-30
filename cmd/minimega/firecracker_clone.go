@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -24,6 +25,10 @@ const (
 	// fcCloneDHCPMarker is the line that the identity script prints when
 	// udhcpc runs in the guest.
 	fcCloneDHCPMarker = "minimega-clone-dhcp"
+
+	// fcCloneOutputMax is the limit of the guest output, in bytes, in the
+	// error of a clone.
+	fcCloneOutputMax = 512
 
 	// fcCloneHostnameMax is the size limit of the guest host name, the limit
 	// of a DNS label.
@@ -86,7 +91,8 @@ func (c *fcClone) copy() *fcClone {
 
 // holdClone records the VLAN of each NIC and puts the NICs on
 // DisconnectedVLAN, so that the taps of a clone get no bridge port before its
-// identity is set. from holds the NIC MACs of the snapshot.
+// identity is set. Each NIC keeps its VLAN alias, which the saved
+// configuration of the VM has. from holds the NIC MACs of the snapshot.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) holdClone(from []string) {
@@ -110,7 +116,6 @@ func (vm *FirecrackerVM) holdClone(from []string) {
 		}
 		c.vlans = append(c.vlans, nic.VLAN)
 		nic.VLAN = DisconnectedVLAN
-		nic.Alias = ""
 	}
 
 	vm.clone = c
@@ -268,8 +273,8 @@ func fcCloneRun(s fcCloneCC, uuid, script string, alive func() (bool, error)) (s
 				}
 
 				msg := fmt.Sprintf("cc command exited with status %d", code)
-				if out != "" {
-					msg += ": " + strings.Join(strings.Fields(out), " ")
+				if text := fcGuestText(out, fcCloneOutputMax); text != "" {
+					msg += ": " + text
 				}
 				return out, errors.New(msg)
 			}
@@ -284,6 +289,23 @@ func fcCloneRun(s fcCloneCC, uuid, script string, alive func() (bool, error)) (s
 		}
 		time.Sleep(fcClonePoll)
 	}
+}
+
+// fcGuestText returns the first limit bytes of guest output s on one line, for
+// an error message. It replaces each character that is not printable, because
+// the guest can send control sequences for the terminal of the operator.
+func fcGuestText(s string, limit int) string {
+	more := ""
+	if len(s) > limit {
+		s, more = s[:limit], "..."
+	}
+
+	return strings.Map(func(r rune) rune {
+		if r == utf8.RuneError || !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, strings.Join(strings.Fields(s), " ")) + more
 }
 
 // finishClone ends the identity of the clone of launch gen. When err is nil,
@@ -334,12 +356,49 @@ func (vm *FirecrackerVM) connectClone(c *fcClone) error {
 		if vlan == DisconnectedVLAN || i >= len(vm.Networks) || vm.Networks[i].VLAN != DisconnectedVLAN {
 			continue
 		}
-		if err := fcCloneConnect(vm, i, vlan, vm.Networks[i].Bridge); err != nil {
+		if err := vm.connectCloneNIC(i, vlan); err != nil {
 			errs = append(errs, fmt.Sprintf("connect NIC %d: %v", i, err))
 		}
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
+	}
+
+	return nil
+}
+
+// connectCloneNIC connects NIC i to vlan. The NIC keeps its configured alias,
+// because a VLAN that has only a number gets no usable alias from
+// networkConnect.
+//
+// LOCK: Assumes vm.lock is held.
+func (vm *FirecrackerVM) connectCloneNIC(i, vlan int) error {
+	nic := &vm.Networks[i]
+	alias := nic.Alias
+
+	if err := fcCloneConnect(vm, i, vlan, nic.Bridge); err != nil {
+		return err
+	}
+	if alias != "" {
+		nic.Alias = alias
+	}
+
+	return nil
+}
+
+// NetworkDisconnect disconnects NIC pos. A NIC of a clone that waits for its
+// identity then also stays disconnected after the identity.
+func (vm *FirecrackerVM) NetworkDisconnect(pos int) error {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	if err := vm.networkDisconnect(pos); err != nil {
+		return err
+	}
+
+	if c := vm.clone; c != nil && pos < len(c.vlans) {
+		c.vlans[pos] = DisconnectedVLAN
+		vm.Networks[pos].Alias, vm.Networks[pos].Bridge = "", ""
 	}
 
 	return nil
@@ -361,7 +420,7 @@ func (vm *FirecrackerVM) releaseClone(c *fcClone) {
 			nic.VLAN = vlan
 			continue
 		}
-		if err := fcCloneConnect(vm, i, vlan, nic.Bridge); err != nil {
+		if err := vm.connectCloneNIC(i, vlan); err != nil {
 			log.Error("vm %v: connect NIC %d of the clone: %v", vm.ID, i, err)
 		}
 	}

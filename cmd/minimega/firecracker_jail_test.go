@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,12 +22,12 @@ func setFCJailGlobals(t *testing.T, dir string) {
 	oldDir, oldBase := *f_firecrackerDir, *f_firecrackerUIDBase
 	oldInstance, oldVersion := fcInstance, hostCgroupVersion
 	oldRoot, oldMounts, oldChown := fcCgroupRoot, fcMountinfoPath, fcChown
-	oldMount, oldUnmount := fcMount, fcUnmount
+	oldMount, oldUnmount, oldRmdir := fcMount, fcUnmount, fcRmdir
 	t.Cleanup(func() {
 		*f_firecrackerDir, *f_firecrackerUIDBase = oldDir, oldBase
 		fcInstance, hostCgroupVersion = oldInstance, oldVersion
 		fcCgroupRoot, fcMountinfoPath, fcChown = oldRoot, oldMounts, oldChown
-		fcMount, fcUnmount = oldMount, oldUnmount
+		fcMount, fcUnmount, fcRmdir = oldMount, oldUnmount, oldRmdir
 	})
 
 	*f_firecrackerDir = dir
@@ -596,5 +597,38 @@ func TestFCEnsureParentCgroupRetry(t *testing.T) {
 	}
 	if err := fcEnsureParentCgroup(); err != nil {
 		t.Fatalf("after the fix: %v", err)
+	}
+}
+
+// TestFCJailDestroyBusyCgroup checks that Destroy tries again when the cgroup
+// of a VMM that just exited is still busy.
+func TestFCJailDestroyBusyCgroup(t *testing.T) {
+	setFCJailGlobals(t, t.TempDir())
+	hostCgroupVersion = 2
+	fcCgroupRoot = t.TempDir()
+
+	j := newFCJail(7, "firecracker")
+	cgroup := filepath.Join(fcCgroupRoot, fcParentCgroup(), "vm7")
+	if err := os.MkdirAll(cgroup, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls []string
+	fcRmdir = func(path string) error {
+		calls = append(calls, path)
+		if len(calls) == 1 {
+			return unix.EBUSY
+		}
+		return unix.Rmdir(path)
+	}
+
+	if err := j.Destroy(); err != nil {
+		t.Fatalf("Destroy() = %v", err)
+	}
+	if want := []string{cgroup, cgroup}; !reflect.DeepEqual(calls, want) {
+		t.Errorf("rmdir calls = %q, want %q", calls, want)
+	}
+	if _, err := os.Stat(cgroup); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%v exists after Destroy(): %v", cgroup, err)
 	}
 }

@@ -25,12 +25,13 @@ func TestFCInstanceStartLimit(t *testing.T) {
 		*f_firecrackerStartParallel = oldParallel
 		*f_firecrackerLaunchParallel = oldLaunch
 		fcStartTimeout = oldTimeout
-		fcStartSem = fcSemaphore{size: fcStartParallel}
+		fcStartSem = fcSemaphore{size: fcStartSem.size}
 	})
 	*f_firecrackerStartParallel = 2
 	// the launch limit does not apply to starts
 	*f_firecrackerLaunchParallel = 5
-	fcStartSem = fcSemaphore{size: fcStartParallel}
+	// keep the limit of the production semaphore
+	fcStartSem = fcSemaphore{size: fcStartSem.size}
 
 	const (
 		starts  = 10
@@ -102,9 +103,9 @@ func TestFCInstanceStartTimeout(t *testing.T) {
 	oldTimeout := fcStartTimeout
 	t.Cleanup(func() {
 		fcStartTimeout = oldTimeout
-		fcStartSem = fcSemaphore{size: fcStartParallel}
+		fcStartSem = fcSemaphore{size: fcStartSem.size}
 	})
-	fcStartSem = fcSemaphore{size: fcStartParallel}
+	fcStartSem = fcSemaphore{size: fcStartSem.size}
 
 	const work = 300 * time.Millisecond
 

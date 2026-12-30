@@ -221,6 +221,67 @@ func TestFCInjectInto(t *testing.T) {
 		t.Errorf("inject followed the symlink at the destination: %v", err)
 	}
 
+	// A symlink to a directory of the guest names that directory. An absolute
+	// target starts at the top of the guest filesystem, not of the host.
+	fcWriteFile(t, filepath.Join(mnt, "usr", "sbin", "init"), []byte("init"))
+	if err := os.Mkdir(filepath.Join(mnt, "srv"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"sbin":      "usr/sbin",
+		"abssbin":   "/usr/sbin",
+		"chain":     "/usr/./lib/../../abssbin",
+		"usr/lib":   "sbin",
+		"escape":    "../../../srv",
+		"absescape": "/../../srv",
+	} {
+		if err := os.Symlink(target, filepath.Join(mnt, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, dir := range map[string]string{
+		"sbin":      "usr/sbin",
+		"abssbin":   "usr/sbin",
+		"chain":     "usr/sbin",
+		"escape":    "srv",
+		"absescape": "srv",
+	} {
+		copied := filepath.Join(mnt, dir, "f")
+		if err := fcInjectInto(mnt, []FCInject{{Src: "f", Dst: "/" + link + "/"}}); err != nil {
+			t.Errorf("inject to %v: %v", link, err)
+			continue
+		}
+		if data, err := os.ReadFile(copied); err != nil || string(data) != "file" {
+			t.Errorf("inject to %v: %v = %q, %v, want file", link, copied, data, err)
+		}
+		if fi, err := os.Lstat(filepath.Join(mnt, link)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("inject to %v replaced the symlink: %v, %v", link, fi, err)
+		}
+		if err := os.Remove(copied); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(mnt, "sbin", "init")); err != nil || string(data) != "init" {
+		t.Errorf("sbin/init = %q, %v, want init", data, err)
+	}
+
+	// abs links to a directory of the host, which the guest does not have.
+	// loop has no target. Both are replaced.
+	if err := os.Symlink("loop", filepath.Join(mnt, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range []string{"abs", "loop"} {
+		if err := fcInjectInto(mnt, []FCInject{{Src: "f", Dst: "/" + link}}); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Lstat(filepath.Join(mnt, link)); err != nil || !fi.Mode().IsRegular() {
+			t.Errorf("%v = %v, %v, want a regular file", link, fi, err)
+		}
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 1 {
+		t.Errorf("inject to a link wrote outside the filesystem: %v", entries)
+	}
+
 	// A FIFO at the destination is refused, not opened.
 	if err := unix.Mkfifo(filepath.Join(mnt, "fifo"), 0600); err != nil {
 		t.Fatal(err)

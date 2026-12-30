@@ -527,6 +527,146 @@ func TestFCDriverErrors(t *testing.T) {
 	})
 }
 
+// flushFCVM flushes a VM that has no VMM when the test ends.
+func flushFCVM(t *testing.T, vm *FirecrackerVM) {
+	t.Cleanup(func() {
+		if err := vm.Flush(); err != nil {
+			t.Errorf("Flush() = %v", err)
+		}
+	})
+}
+
+// TestFCDriverInstancePath launches a VM whose instance path exists.
+func TestFCDriverInstancePath(t *testing.T) {
+	checkLink := func(t *testing.T, vm *FirecrackerVM) {
+		t.Helper()
+		if target, err := os.Readlink(vm.instancePath); err != nil || target != fcInstanceDir(vm.ID) {
+			t.Errorf("instance path links to %q, %v, want %v", target, err, fcInstanceDir(vm.ID))
+		}
+	}
+
+	setup := func(t *testing.T) (*fcDriverFakes, *FirecrackerVM) {
+		t.Helper()
+		f := setupFCDriver(t)
+		setFCStartVMM(t, func(*FirecrackerVM, VMConfig, string, string) error { return nil })
+		vm := f.newVM(t, f.config(t))
+		flushFCVM(t, vm)
+		if err := os.MkdirAll(filepath.Dir(vm.instancePath), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return f, vm
+	}
+
+	t.Run("link without a target", func(t *testing.T) {
+		f, vm := setup(t)
+		if err := os.Symlink(filepath.Join(f.dir, "gone", "7"), vm.instancePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.Launch(); err != nil {
+			t.Fatalf("Launch() = %v", err)
+		}
+		checkLink(t, vm)
+	})
+
+	t.Run("link to the instance directory", func(t *testing.T) {
+		_, vm := setup(t)
+		if err := os.Symlink(fcInstanceDir(vm.ID), vm.instancePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(fcInstanceDir(vm.ID), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.Launch(); err != nil {
+			t.Fatalf("Launch() = %v", err)
+		}
+		checkLink(t, vm)
+	})
+
+	// The directory of a VM from an earlier run stays, also after a retry.
+	t.Run("directory of another VM", func(t *testing.T) {
+		_, vm := setup(t)
+		pid := fcWriteFile(t, filepath.Join(vm.instancePath, "qemu.pid"), []byte("1"))
+
+		for _, launch := range []func() error{vm.Launch, vm.Start} {
+			if err := launch(); err == nil || !strings.Contains(err.Error(), "file exists") {
+				t.Errorf("launch = %v, want a file exists error", err)
+			}
+			if _, err := os.Stat(pid); err != nil {
+				t.Errorf("the launch removed the file of the other VM: %v", err)
+			}
+		}
+	})
+
+	// A launch that fails before it makes the link can run again.
+	t.Run("retry", func(t *testing.T) {
+		f, vm := setup(t)
+
+		dir := *f_firecrackerDir
+		*f_firecrackerDir = fcWriteFile(t, filepath.Join(f.dir, "file"), nil)
+		if err := vm.Launch(); err == nil || !strings.Contains(err.Error(), "unable to create VM dir") {
+			t.Fatalf("Launch() = %v, want an instance directory error", err)
+		}
+		if got := vm.GetState(); got != VM_ERROR {
+			t.Errorf("state = %v, want %v", got, VM_ERROR)
+		}
+		// vm tag writes the config also for a VM in the ERROR state.
+		if err := writeVMConfig(vm); err != nil {
+			t.Fatal(err)
+		}
+
+		*f_firecrackerDir = dir
+		vm.lock.Lock()
+		err := vm.launch(false)
+		vm.lock.Unlock()
+		if err != nil {
+			t.Fatalf("second launch = %v", err)
+		}
+		checkLink(t, vm)
+		alias := filepath.Join(*f_base, "namespaces", DefaultNamespace, vm.UUID)
+		if target, err := os.Readlink(alias); err != nil || target != vm.instancePath {
+			t.Errorf("alias links to %q, %v, want %v", target, err, vm.instancePath)
+		}
+	})
+}
+
+// TestFCDriverTapOwner checks that a launch records the owner of each tap that
+// is on a bridge, so that a capture of the namespace includes it.
+func TestFCDriverTapOwner(t *testing.T) {
+	f := setupFCDriver(t)
+	fakeHostTaps(t)
+	setFCStartVMM(t, func(*FirecrackerVM, VMConfig, string, string) error { return nil })
+
+	oldBatch := bridge.OVSBatching
+	t.Cleanup(func() { bridge.OVSBatching = oldBatch })
+	bridge.OVSBatching = false
+
+	br, err := getBridge(DefaultBridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fcCreateTap = func(nic NetConfig, ns *bridge.Netns, index, uid int) (string, int, error) {
+		tap := fmt.Sprintf("mmtest_tap%d", index)
+		fcStartTapAdd(br, tap, nic)
+		return tap, 1500, nil
+	}
+
+	cfg := f.config(t)
+	cfg.Networks = NetConfigs{{VLAN: 101, Bridge: DefaultBridge}, {VLAN: 102, Bridge: DefaultBridge}}
+	vm := f.newVM(t, cfg)
+	flushFCVM(t, vm)
+	if err := vm.Launch(); err != nil {
+		t.Fatalf("Launch() = %v", err)
+	}
+
+	var got []string
+	for _, tap := range br.EdgeTaps(bridge.EdgeSelector{Namespace: DefaultNamespace, VMs: []string{"fc1"}}) {
+		got = append(got, fmt.Sprintf("%v %v", tap.Name, tap.VLAN))
+	}
+	if want := []string{"mmtest_tap0 101", "mmtest_tap1 102"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("edge taps of the VM = %q, want %q", got, want)
+	}
+}
+
 func TestFCDriverReadOnlyScratch(t *testing.T) {
 	f := setupFCDriver(t)
 

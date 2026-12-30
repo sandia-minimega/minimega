@@ -51,6 +51,12 @@ var fcRunVersion = func(path string) (string, error) {
 // it.
 var fcPermStat = os.Stat
 
+// The account files that firecrackerHostInit reads. Tests replace these.
+var (
+	fcPasswdPath = "/etc/passwd"
+	fcGroupPath  = "/etc/group"
+)
+
 var (
 	fcBinaryCache sync.Map // resolved path -> *fcBinaryEntry
 	fcDirCache    sync.Map // clean path -> *fcDirEntry
@@ -180,8 +186,8 @@ func firecrackerHostInit() {
 		path   string
 		fields []int
 	}{
-		{"/etc/passwd", []int{2, 3}},
-		{"/etc/group", []int{2}},
+		{fcPasswdPath, []int{2, 3}},
+		{fcGroupPath, []int{2}},
 	} {
 		data, err := os.ReadFile(f.path)
 		if err != nil {
@@ -681,7 +687,7 @@ func fcTuningProblems(t fcHostTuning) (warns, infos []string) {
 	}
 
 	if v, err := strconv.Atoi(strings.TrimSpace(t.OOMScoreAdj)); err == nil && v > -1000 {
-		infos = append(infos, fmt.Sprintf("minimega oom_score_adj is %v, so the OOM killer can stop minimega; a lower value also applies to the VMs that minimega starts", v))
+		infos = append(infos, fmt.Sprintf("minimega oom_score_adj is %v, so the OOM killer can stop minimega; a lower value also applies to the KVM VMs and containers that minimega starts, but each firecracker VMM gets 0", v))
 	}
 
 	if t.CgroupVersion == 2 && t.RootIsChild && strings.TrimSpace(t.RootProcs) != "" {

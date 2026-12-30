@@ -243,6 +243,92 @@ func TestFCCheckBinaries(t *testing.T) {
 			t.Fatalf("got %v, want a permission error", err)
 		}
 	})
+
+	t.Run("unsafe jailer", func(t *testing.T) {
+		fcPath, jailerPath := setup(t, "v1.17.0", "v1.17.0")
+		fcPermStat = fcFakeStat(map[string]os.FileMode{jailerPath: 0o775})
+		defer func() { fcPermStat = fcFakeStat(nil) }()
+
+		_, _, err := fcCheckBinaries(fcPath, jailerPath)
+		if err == nil || !strings.Contains(err.Error(), "jailer: "+jailerPath+" is writable by group or others") {
+			t.Fatalf("got %v, want a permission error for the jailer", err)
+		}
+	})
+}
+
+// TestFCCheckHostDefault checks that a launch refuses a Firecracker directory
+// with a problem.
+func TestFCCheckHostDefault(t *testing.T) {
+	top, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	setFCJailGlobals(t, filepath.Join(top, "parent", "fc"))
+	hostCgroupVersion = 1
+
+	oldRun, oldStat, oldProbe := fcRunVersion, fcPermStat, fcProbeDirFn
+	t.Cleanup(func() {
+		fcRunVersion, fcPermStat, fcProbeDirFn = oldRun, oldStat, oldProbe
+		fcCgroupMu.Lock()
+		fcCgroupDone = false
+		fcCgroupMu.Unlock()
+	})
+	fcRunVersion = func(string) (string, error) { return "v1.17.0", nil }
+	fcPermStat = fcFakeStat(nil)
+
+	if err := os.MkdirAll(*f_firecrackerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var bins []string
+	for _, name := range []string{"firecracker", "jailer"} {
+		p := filepath.Join(top, name)
+		if err := os.WriteFile(p, testELF(t, elf.PT_LOAD), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bins = append(bins, p)
+	}
+
+	// The probe sees the mode of parent as mode, and no other problem.
+	parent := filepath.Dir(*f_firecrackerDir)
+	mode := os.ModeDir | 0o775
+	fcProbeDirFn = func(dir string) fcDirInfo {
+		statfs := func(string, *unix.Statfs_t) error { return nil }
+		return fcProbeDir(dir, statfs, fcFakeStat(map[string]os.FileMode{parent: mode}))
+	}
+
+	_, _, err = fcCheckHostDefault(bins[0], bins[1])
+	if want := "firecracker directory: " + parent + " is writable by group or others"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("fcCheckHostDefault() = %v, want an error with %q", err, want)
+	}
+
+	mode = os.ModeDir | 0o755
+	fc, jailer, err := fcCheckHostDefault(bins[0], bins[1])
+	if err != nil || fc != bins[0] || jailer != bins[1] {
+		t.Errorf("fcCheckHostDefault() after the fix = %q, %q, %v, want %q", fc, jailer, err, bins)
+	}
+}
+
+// TestFirecrackerHostInitReservesIDs checks that a restore never uses a gid
+// that an account or a group of the host has.
+func TestFirecrackerHostInitReservesIDs(t *testing.T) {
+	dir := t.TempDir()
+	setFCJailGlobals(t, dir)
+
+	oldGroups, oldPasswd, oldGroup := fcSnapGroups, fcPasswdPath, fcGroupPath
+	t.Cleanup(func() { fcSnapGroups, fcPasswdPath, fcGroupPath = oldGroups, oldPasswd, oldGroup })
+	fcSnapGroups = newFCSnapGroups()
+
+	// The uid base of the test is 200000.
+	fcPasswdPath = fcWriteFile(t, filepath.Join(dir, "passwd"), []byte("root:x:0:0::/root:/bin/sh\nu:x:199999:199998::/:/bin/false\n"))
+	fcGroupPath = fcWriteFile(t, filepath.Join(dir, "group"), []byte("root:x:0:\ng:x:199997:alice\n"))
+
+	firecrackerHostInit()
+
+	fcSnapGroups.mu.Lock()
+	defer fcSnapGroups.mu.Unlock()
+	if gid, err := fcSnapGroups.freeGID(); err != nil || gid != 199996 {
+		t.Errorf("first snapshot gid = %v, %v, want 199996", gid, err)
+	}
 }
 
 func TestFCUnsafePerms(t *testing.T) {

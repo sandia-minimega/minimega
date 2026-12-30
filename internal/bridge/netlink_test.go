@@ -503,6 +503,20 @@ func TestNetlinkIntegration(t *testing.T) {
 		t.Error("netlink_integration: reapTaps left the tap in the tap table")
 	}
 
+	// A tap that a failed port add left in the netns does not stop a retry.
+	addTap := netnsAddTap
+	netnsAddTap = func(*Bridge, string, string, int) error { return errors.New("add port failed") }
+	tapChan <- "nltest_tap3"
+	if _, _, err := b.CreateNetnsTap(ns, "00:11:22:33:44:58", 103, 2, uid); err == nil {
+		t.Error("netlink_integration: failed port add: no error")
+	}
+	netnsAddTap = addTap
+	tapChan <- "nltest_tap4"
+	if _, _, err := b.CreateNetnsTap(ns, "00:11:22:33:44:58", 103, 2, uid); err != nil {
+		t.Fatalf("netlink_integration: CreateNetnsTap after a failed port add: %v", err)
+	}
+	checkNetnsLinks(t, ns, 2, uid, mtu)
+
 	if err := ns.Close(); err != nil {
 		t.Fatal(err)
 	}

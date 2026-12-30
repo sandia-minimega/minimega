@@ -77,6 +77,7 @@ func TestFCTuningProblems(t *testing.T) {
 		{name: "ksm on", edit: func(h *fcHostTuning) { h.KSM = "1\n" }, warn: "KSM is on"},
 		{name: "ksm unreadable", edit: func(h *fcHostTuning) { h.KSM = "" }, clean: true},
 		{name: "oom score", edit: func(h *fcHostTuning) { h.OOMScoreAdj = "0\n" }, info: "oom_score_adj is 0"},
+		{name: "oom score of the VMM", edit: func(h *fcHostTuning) { h.OOMScoreAdj = "-500\n" }, info: "each firecracker VMM gets 0"},
 		{name: "oom unreadable", edit: func(h *fcHostTuning) { h.OOMScoreAdj = "" }, clean: true},
 		{name: "container root with processes", edit: func(h *fcHostTuning) { h.RootIsChild = true }, warn: "child cgroup"},
 		{name: "container root empty", edit: func(h *fcHostTuning) { h.RootIsChild = true; h.RootProcs = "\n" }, clean: true},

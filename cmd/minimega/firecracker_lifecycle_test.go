@@ -343,6 +343,27 @@ func TestFCBootArgs(t *testing.T) {
 			wantRoot: 0,
 		},
 		{
+			name:     "init arguments",
+			args:     []string{"root=/dev/vda1 init=/sbin/init -- single", "ro panic=5 reboot=x"},
+			disks:    1,
+			wantArgs: "root=/dev/vda1 init=/sbin/init console=ttyS0 reboot=k panic=1 rw -- single ro panic=5 reboot=x",
+			wantRoot: -1,
+		},
+		{
+			name:     "root for init only",
+			args:     []string{"-- root=/dev/vda1 -- x"},
+			disks:    1,
+			wantArgs: "console=ttyS0 reboot=k panic=1 -- root=/dev/vda1 -- x",
+			wantRoot: 0,
+		},
+		{
+			name:     "no init arguments",
+			args:     []string{"quiet --"},
+			disks:    1,
+			wantArgs: "quiet console=ttyS0 reboot=k panic=1",
+			wantRoot: 0,
+		},
+		{
 			name:    "reboot=t",
 			args:    []string{"reboot=t"},
 			disks:   1,
@@ -767,5 +788,45 @@ func TestFCEasterEggs(t *testing.T) {
 
 	if fcBeaconMessage != "the miniature beacons of gondor have been lit, it's a minifire!" {
 		t.Errorf("fcBeaconMessage = %q", fcBeaconMessage)
+	}
+}
+
+// TestFCConsoleTail checks that the end of the output stays available after
+// the log file is full, also when the limit splits a line.
+func TestFCConsoleTail(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "serial.out")
+	log := filepath.Join(dir, "console.log")
+
+	const limit = 8 << 10
+	data := strings.Repeat("x", limit-4) + "Kernel panic - not syncing\n"
+	if err := os.WriteFile(src, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var c fcConsole
+	if got := c.Tail(); got != nil {
+		t.Errorf("Tail() before Start() = %q, want nil", got)
+	}
+	if err := c.Start(src, log, limit); err != nil {
+		t.Fatal(err)
+	}
+	waitFileContent(t, log, data[:limit]+"\n[console log truncated at 8192 bytes]\n")
+	c.Stop()
+	if got, want := string(c.Tail()), data[len(data)-fcTailBytes:]; got != want {
+		t.Errorf("Tail() = %d bytes that end with %q, want %d that end with %q", len(got), got[max(0, len(got)-30):], len(want), want[len(want)-30:])
+	}
+
+	// A new Start does not keep the tail of the last output.
+	if err := os.WriteFile(src, []byte("boot two\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(src, log, limit); err != nil {
+		t.Fatal(err)
+	}
+	waitFileContent(t, log, "boot two\n")
+	c.Stop()
+	if got := string(c.Tail()); got != "boot two\n" {
+		t.Errorf("Tail() after a new Start() = %q, want %q", got, "boot two\n")
 	}
 }

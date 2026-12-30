@@ -238,6 +238,7 @@ func setupFCClone(t *testing.T, clone bool) *fcCloneFixture {
 	fcWriteFile(t, prefix+".json", data)
 
 	cfg.Networks[0].MAC = fcCloneMAC
+	cfg.Networks[0].Alias = "101"
 	x.vm = f.newVM(t, cfg)
 	x.cc = newFCCloneFakeCC(t, x.vm)
 
@@ -676,5 +677,125 @@ func TestFCCloneScripts(t *testing.T) {
 	out, err := exec.Command(sh, "-c", fcCloneNICFunc+"mm_nic 06:00:00:00:00:fe").CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "no NIC has MAC 06:00:00:00:00:fe") {
 		t.Errorf("mm_nic of an unknown MAC = %q, %v", out, err)
+	}
+}
+
+// useFCCloneBridge gives clone x a bridge with fake Open vSwitch tools, and
+// the real networkConnect in place of the fake connect. The VLAN 101 of its
+// NIC was set as a number.
+func useFCCloneBridge(t *testing.T, x *fcCloneFixture, connect func(*FirecrackerVM, int, int, string) error) {
+	t.Helper()
+
+	fakeHostTaps(t)
+	if vlan, err := lookupVLAN(DefaultNamespace, "101"); err != nil || vlan != 101 {
+		t.Fatalf("lookupVLAN(101) = %v, %v", vlan, err)
+	}
+
+	fake := fcCloneConnect
+	fcCloneConnect = func(vm *FirecrackerVM, i, vlan int, br string) error {
+		if err := connect(vm, i, vlan, br); err != nil {
+			return err
+		}
+		return fake(vm, i, vlan, br)
+	}
+}
+
+func checkFCCloneConfig(t *testing.T, vm *FirecrackerVM) {
+	t.Helper()
+
+	var b strings.Builder
+	if err := saveVMConfigOnly(&b, vm); err != nil {
+		t.Fatal(err)
+	}
+	if want := "vm config networks 101," + fcCloneMAC + "\n"; !strings.Contains(b.String(), want) {
+		t.Errorf("saved configuration =\n%v\nwant the line %q", b.String(), want)
+	}
+}
+
+// TestFCCloneKeepsAlias checks that ns save writes the configured VLAN of a
+// clone, before and after its identity is set.
+func TestFCCloneKeepsAlias(t *testing.T) {
+	connect := fcCloneConnect
+	x := setupFCClone(t, true)
+	useFCCloneBridge(t, x, connect)
+
+	checkFCCloneConfig(t, x.vm)
+
+	x.cc.setRespond(func(*ron.Command) (int, string, bool) { return 0, "", true })
+	x.cc.setClient(true)
+	x.start(t)
+	if v := waitFCCloneTag(t, x.vm); v != "ok" {
+		t.Fatalf("%v tag = %q, want ok", fcCloneTag, v)
+	}
+
+	if nic := x.nic(); nic.VLAN != 101 || nic.Alias != "101" {
+		t.Errorf("NIC after the identity = VLAN %v, alias %q, want 101 and 101", nic.VLAN, nic.Alias)
+	}
+	checkFCCloneConfig(t, x.vm)
+}
+
+// TestFCCloneUserNetwork changes the network of a clone that waits for its
+// identity. The identity then does not move the NIC.
+func TestFCCloneUserNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*FirecrackerVM) error
+		want   int
+	}{
+		{"connect", func(vm *FirecrackerVM) error { return vm.NetworkConnect(0, 200, "") }, 200},
+		{"disconnect", func(vm *FirecrackerVM) error { return vm.NetworkDisconnect(0) }, DisconnectedVLAN},
+		{"connect and disconnect", func(vm *FirecrackerVM) error {
+			if err := vm.NetworkConnect(0, 200, ""); err != nil {
+				return err
+			}
+			return vm.NetworkDisconnect(0)
+		}, DisconnectedVLAN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connect := fcCloneConnect
+			x := setupFCClone(t, true)
+			useFCCloneBridge(t, x, connect)
+
+			x.start(t)
+			if err := tc.change(x.vm); err != nil {
+				t.Fatal(err)
+			}
+			if v := x.vm.Tag(fcCloneTag); v != "pending" {
+				t.Fatalf("%v tag = %q, want pending", fcCloneTag, v)
+			}
+
+			x.cc.setRespond(func(*ron.Command) (int, string, bool) { return 0, "", true })
+			x.cc.setClient(true)
+			if v := waitFCCloneTag(t, x.vm); v != "ok" {
+				t.Fatalf("%v tag = %q, want ok", fcCloneTag, v)
+			}
+
+			if _, connects := x.record(); len(connects) != 0 {
+				t.Errorf("the identity connected %q", connects)
+			}
+			if nic := x.nic(); nic.VLAN != tc.want {
+				t.Errorf("VLAN = %v, want %v", nic.VLAN, tc.want)
+			}
+		})
+	}
+}
+
+// TestFCCloneGuestText checks that guest output cannot send control sequences
+// or a large text to the operator.
+func TestFCCloneGuestText(t *testing.T) {
+	x := setupFCClone(t, true)
+
+	x.cc.setRespond(func(*ron.Command) (int, string, bool) {
+		return 1, "bad\x1b]0;title\a \u202e\u009b\xff\n" + strings.Repeat("A", 1<<20), true
+	})
+	x.cc.setClient(true)
+	x.start(t)
+
+	v := waitFCCloneTag(t, x.vm)
+	if want := "cc command exited with status 1: bad?]0;title? ??? AAAA"; !strings.HasPrefix(v, want) {
+		t.Errorf("%v tag starts with %q, want %q", fcCloneTag, v[:min(len(v), len(want))], want)
+	}
+	if len(v) > 600 || !strings.HasSuffix(v, "AAAA...") {
+		t.Errorf("%v tag has %d bytes, want at most 600 that end with ...", fcCloneTag, len(v))
 	}
 }

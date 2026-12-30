@@ -68,12 +68,18 @@ type fcCCServer interface {
 
 var _ fcCCServer = (*ron.Server)(nil)
 
+// fcTapAdd is a bridge port add that fcStartTapAdd started.
+type fcTapAdd struct {
+	br   *bridge.Bridge
+	done chan error
+}
+
 // fcTapAdds holds the bridge port add of each tap that fcCreateTapDefault
 // created, until fcWaitTapAdd returns its result.
 var fcTapAdds = struct {
 	sync.Mutex
-	m map[string]chan error
-}{m: map[string]chan error{}}
+	m map[string]fcTapAdd
+}{m: map[string]fcTapAdd{}}
 
 type FirecrackerConfig struct {
 	// Set the Firecracker binary to use. The value is a path on the host or
@@ -192,8 +198,12 @@ type FirecrackerVM struct {
 	KVMConfig         // embed; kernel, initrd, append, and disks
 	FirecrackerConfig // embed
 
-	// Host objects that the first launch creates and flush removes.
+	// Host objects that the first launch creates and flush removes. errorDir
+	// is true while the instance path is the directory from createErrorDir, and
+	// aliased is true when the alias of the instance path exists.
 	dirReady  bool
+	errorDir  bool
+	aliased   bool
 	disks     []fcDisk
 	stale     []fcDisk // disks that vm reset-disk could not release
 	injected  bool
@@ -373,21 +383,27 @@ func fcCreateTapDefault(nic NetConfig, ns *bridge.Netns, index, uid int) (string
 		return tap, mtu, nil
 	}
 
-	done := make(chan error, 1)
-	fcTapAdds.Lock()
-	fcTapAdds.m[tap] = done
-	fcTapAdds.Unlock()
-
-	go func() { done <- br.AddNetnsTap(tap, nic.MAC, nic.VLAN) }()
+	fcStartTapAdd(br, tap, nic)
 
 	return tap, mtu, nil
 }
 
-// fcWaitTapAdd returns the result of the bridge port add of tap, or nil when
-// fcCreateTapDefault started none.
-func fcWaitTapAdd(tap string) error {
+// fcStartTapAdd starts the bridge port add of tap, the host end of nic.
+func fcStartTapAdd(br *bridge.Bridge, tap string, nic NetConfig) {
+	add := fcTapAdd{br: br, done: make(chan error, 1)}
 	fcTapAdds.Lock()
-	done, ok := fcTapAdds.m[tap]
+	fcTapAdds.m[tap] = add
+	fcTapAdds.Unlock()
+
+	go func() { add.done <- br.AddNetnsTap(tap, nic.MAC, nic.VLAN) }()
+}
+
+// fcWaitTapAdd returns the result of the bridge port add of tap, or nil when
+// fcCreateTapDefault started none. After an add, it records the VM that owns
+// the tap, so that captures of the namespace include it.
+func fcWaitTapAdd(tap, namespace, vm string) error {
+	fcTapAdds.Lock()
+	add, ok := fcTapAdds.m[tap]
 	delete(fcTapAdds.m, tap)
 	fcTapAdds.Unlock()
 
@@ -395,7 +411,12 @@ func fcWaitTapAdd(tap string) error {
 		return nil
 	}
 
-	return <-done
+	if err := <-add.done; err != nil {
+		return err
+	}
+	add.br.SetTapOwner(tap, namespace, vm)
+
+	return nil
 }
 
 func fcDestroyTapDefault(nic NetConfig) error {
@@ -466,17 +487,17 @@ func (vm *FirecrackerVM) launch(first bool) error {
 	if !vm.dirReady {
 		if err := vm.createInstanceDir(); err != nil {
 			// The VM needs an instance path to enter ERROR and be flushed.
-			if err2 := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err2 != nil {
+			if err2 := vm.createErrorDir(); err2 != nil {
 				vm.State = VM_ERROR
 				return fmt.Errorf("unable to create VM dir: %v", err)
 			}
-			if err2 := vm.createInstancePathAlias(); err2 != nil {
+			if err2 := vm.aliasInstancePath(); err2 != nil {
 				log.Error("vm %v: createInstancePathAlias: %v", vm.ID, err2)
 			}
 			return vm.setErrorf("unable to create VM dir: %v", err)
 		}
 
-		if err := vm.createInstancePathAlias(); err != nil {
+		if err := vm.aliasInstancePath(); err != nil {
 			return vm.setErrorf("createInstancePathAlias: %v", err)
 		}
 
@@ -560,7 +581,83 @@ func (vm *FirecrackerVM) createInstanceDir() error {
 		return err
 	}
 
+	return vm.linkInstancePath(dir)
+}
+
+// linkInstancePath links the instance path to dir. It replaces a link to dir, a
+// link that has no target, and the directory from createErrorDir. It returns an
+// error for any other file, because a directory can hold the files of a VM from
+// an earlier run.
+func (vm *FirecrackerVM) linkInstancePath(dir string) error {
+	err := os.Symlink(dir, vm.instancePath)
+	if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+
+	if vm.errorDir {
+		for _, name := range []string{"state", "config"} {
+			if err := os.Remove(vm.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	} else if !fcStaleLink(vm.instancePath, dir) {
+		return err
+	}
+
+	if err := os.Remove(vm.instancePath); err != nil {
+		return err
+	}
+	vm.errorDir = false
+
 	return os.Symlink(dir, vm.instancePath)
+}
+
+// fcStaleLink returns true when path is a link to dir or a link that has no
+// target.
+func fcStaleLink(path, dir string) bool {
+	if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+
+	target, err := os.Stat(path)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+
+	want, err := os.Stat(dir)
+	return err == nil && os.SameFile(target, want)
+}
+
+// createErrorDir creates a directory at the instance path when there is none,
+// for the state of a VM whose instance directory cannot be created.
+func (vm *FirecrackerVM) createErrorDir() error {
+	if fi, err := os.Stat(vm.instancePath); err == nil && fi.IsDir() {
+		return nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(vm.instancePath), os.FileMode(0700)); err != nil {
+		return err
+	}
+	if err := os.Mkdir(vm.instancePath, os.FileMode(0700)); err != nil {
+		return err
+	}
+	vm.errorDir = true
+
+	return nil
+}
+
+// aliasInstancePath creates the alias of the instance path one time.
+func (vm *FirecrackerVM) aliasInstancePath() error {
+	if vm.aliased {
+		return nil
+	}
+
+	if err := vm.createInstancePathAlias(); err != nil {
+		return err
+	}
+	vm.aliased = true
+
+	return nil
 }
 
 // prepare creates the disks, the boot file cache entries, the netns, and the
@@ -700,7 +797,7 @@ func (vm *FirecrackerVM) addTaps(created []int) error {
 	var errs []error
 	for _, i := range created {
 		nic := &vm.Networks[i]
-		if err := fcWaitTapAdd(nic.Tap); err != nil {
+		if err := fcWaitTapAdd(nic.Tap, vm.Namespace, vm.Name); err != nil {
 			errs = append(errs, fmt.Errorf("unable to create tap %v: %v", i, err))
 			nic.Tap = ""
 		}
@@ -1077,13 +1174,12 @@ func (vm *FirecrackerVM) stopConsole() {
 func (vm *FirecrackerVM) classifyExit(p *fcProcess) (VMState, string) {
 	dir := fcInstanceDir(vm.ID)
 
-	console, _ := fcTail(filepath.Join(dir, "console.log"), fcTailBytes)
 	fcLog, _ := fcTail(filepath.Join(dir, "firecracker.log"), fcTailBytes)
 	if len(bytes.TrimSpace(fcLog)) == 0 {
 		fcLog, _ = fcTail(filepath.Join(dir, "jailer.log"), fcTailBytes)
 	}
 
-	return fcClassifyExit(p.state, p.err, p.killed.Load(), console, fcLog)
+	return fcClassifyExit(p.state, p.err, p.killed.Load(), vm.console.Tail(), fcLog)
 }
 
 // waitForExit handles the exit of p: it stops the console reader, removes the
@@ -1301,7 +1397,7 @@ func (vm *FirecrackerVM) Flush() error {
 	if err := os.RemoveAll(fcInstanceDir(vm.ID)); err != nil {
 		log.Error("vm %v: remove instance directory: %v", vm.ID, err)
 	}
-	vm.dirReady = false
+	vm.dirReady, vm.errorDir, vm.aliased = false, false, false
 
 	fcExports.remove(vm.ID)
 	fcSaves.remove(vm.ID)

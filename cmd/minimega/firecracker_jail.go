@@ -30,6 +30,7 @@ var (
 	fcHardLink      = os.Link
 	fcMount         = unix.Mount
 	fcUnmount       = unix.Unmount
+	fcRmdir         = unix.Rmdir
 	fcBindMount     = func(src, dst string) error {
 		return fcMount(src, dst, "", unix.MS_BIND, "")
 	}
@@ -364,7 +365,7 @@ func fcVMCgroups(root, parent, id string, version int) []string {
 
 func fcRmdirRetry(dir string) error {
 	for i := 0; ; i++ {
-		err := unix.Rmdir(dir)
+		err := fcRmdir(dir)
 		if err == nil || err == unix.ENOENT || err == unix.ENOTDIR {
 			return nil
 		}

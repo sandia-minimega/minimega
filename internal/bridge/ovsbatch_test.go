@@ -441,3 +441,101 @@ func TestCreateNetnsTapBatched(t *testing.T) {
 		})
 	}
 }
+
+// TestAddNetnsTapBatchedErrors checks that a failed batched port add leaves no
+// veth pair and no entry in the tap table.
+func TestAddNetnsTapBatchedErrors(t *testing.T) {
+	add := []string{"--", "add-port", "mega_bridge", "mega_tap7", "tag=101"}
+	del := []string{"--if-exists", "del-port", "mega_bridge", "mega_tap7"}
+
+	for _, tc := range []struct {
+		name  string
+		ovs   func(b *Bridge) error // result of the port add
+		calls [][]string
+		want  string
+	}{
+		{
+			name:  "add fails",
+			ovs:   func(*Bridge) error { return errors.New("no ovs-vswitchd") },
+			calls: [][]string{add},
+			want:  "no ovs-vswitchd",
+		},
+		{
+			name: "bridge destroyed during the add",
+			ovs: func(b *Bridge) error {
+				bridgeLock.Lock()
+				defer bridgeLock.Unlock()
+				return b.destroy()
+			},
+			calls: [][]string{add, del},
+			want:  "bridge mega_bridge was destroyed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &fakeNetns{}
+			n.install(t)
+			OVSBatching = true
+
+			b := netnsTestBridge()
+			b.preExist = true
+
+			f := &fakeOVSRecorder{fail: func(args []string) error {
+				if hasTap(args, "mega_tap7") {
+					return tc.ovs(b)
+				}
+				return nil
+			}}
+			f.install(t)
+
+			oldPorts := ovsPorts
+			ovsPorts = newTestBatcher(t, f.run)
+			t.Cleanup(func() { ovsPorts = oldPorts })
+
+			err := b.AddNetnsTap("mega_tap7", "00:11:22:33:44:55", 101)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("AddNetnsTap() = %v, want an error with %q", err, tc.want)
+			}
+
+			if !reflect.DeepEqual(f.calls, tc.calls) {
+				t.Errorf("ovs calls =\n%q\nwant\n%q", f.calls, tc.calls)
+			}
+			if f.locked != 0 {
+				t.Errorf("%d ovs calls ran while bridgeLock was held", f.locked)
+			}
+			if want := []string{"del mega_tap7"}; !reflect.DeepEqual(n.steps, want) {
+				t.Errorf("steps = %q, want %q", n.steps, want)
+			}
+			if len(b.taps) != 0 {
+				t.Errorf("tap table = %v, want empty", b.taps)
+			}
+		})
+	}
+}
+
+func TestAddNetnsTapBatchedKnownTap(t *testing.T) {
+	n := &fakeNetns{}
+	n.install(t)
+	OVSBatching = true
+
+	f := &fakeOVSRecorder{}
+	f.install(t)
+
+	oldPorts := ovsPorts
+	ovsPorts = newTestBatcher(t, f.run)
+	t.Cleanup(func() { ovsPorts = oldPorts })
+
+	b := netnsTestBridge()
+	known := &Tap{Name: "mega_tap7", Bridge: b.Name, VLAN: 7}
+	b.taps["mega_tap7"] = known
+
+	err := b.AddNetnsTap("mega_tap7", "00:11:22:33:44:55", 101)
+	if err == nil || !strings.Contains(err.Error(), "tap already on bridge") {
+		t.Errorf("AddNetnsTap() = %v, want an already on bridge error", err)
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("ovs calls = %q, want none", f.calls)
+	}
+	if b.taps["mega_tap7"] != known {
+		t.Errorf("tap table entry = %+v, want it unchanged", b.taps["mega_tap7"])
+	}
+}

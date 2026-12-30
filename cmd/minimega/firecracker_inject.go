@@ -19,6 +19,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// fcMaxLinks is the limit of the links in one path, as in the kernel.
+const fcMaxLinks = 40
+
 // fcWaitDev waits for a device node to appear. Tests replace it.
 var fcWaitDev = func(dev string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
@@ -267,8 +270,10 @@ func fcInjectCopy(root *os.Root, src, rel string) error {
 		return err
 	}
 
-	if dfi, err := root.Lstat(rel); err == nil && dfi.IsDir() {
-		rel = filepath.Join(rel, filepath.Base(src))
+	if p, err := fcRootResolve(root, rel); err == nil {
+		if dfi, err := root.Lstat(p); err == nil && dfi.IsDir() {
+			rel = filepath.Join(p, filepath.Base(src))
+		}
 	}
 
 	if err := fcRootMkdirAll(root, filepath.Dir(rel)); err != nil {
@@ -276,6 +281,66 @@ func fcInjectCopy(root *os.Root, src, rel string) error {
 	}
 
 	return fcRootCopy(root, src, rel, fi)
+}
+
+// fcRootResolve returns rel without symlinks. It follows each link as the guest
+// does, so an absolute target and a ".." target stay in root.
+func fcRootResolve(root *os.Root, rel string) (string, error) {
+	res := "."
+	rest := strings.Split(rel, "/")
+
+	for links := 0; len(rest) > 0; {
+		name := rest[0]
+		rest = rest[1:]
+
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			res = filepath.Dir(res)
+			continue
+		}
+
+		next := filepath.Join(res, name)
+		fi, err := root.Lstat(next)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			res = next
+			continue
+		}
+
+		if links++; links > fcMaxLinks {
+			return "", fmt.Errorf("resolve %v: %w", rel, unix.ELOOP)
+		}
+		target, err := fcRootReadlink(root, next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			res = "."
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+
+	return res, nil
+}
+
+func fcRootReadlink(root *os.Root, rel string) (string, error) {
+	d, err := root.Open(filepath.Dir(rel))
+	if err != nil {
+		return "", err
+	}
+	defer d.Close()
+
+	buf := make([]byte, unix.PathMax)
+	n, err := unix.Readlinkat(int(d.Fd()), filepath.Base(rel), buf)
+	if err != nil {
+		return "", err
+	}
+
+	return string(buf[:n]), nil
 }
 
 func fcFileMode(fi os.FileInfo) os.FileMode {

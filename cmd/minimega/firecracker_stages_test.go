@@ -198,7 +198,7 @@ func TestFCLaunchStageFailures(t *testing.T) {
 					done := make(chan error, 1)
 					done <- fail
 					fcTapAdds.Lock()
-					fcTapAdds.m[tap] = done
+					fcTapAdds.m[tap] = fcTapAdd{done: done}
 					fcTapAdds.Unlock()
 				}
 				return tap, 1500, nil

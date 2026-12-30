@@ -44,7 +44,9 @@ func TestConnectHandlerFirecracker(t *testing.T) {
 	}
 }
 
+// The fake minimega fails each vm screenshot command, which gives status 500.
 func TestScreenshotHandlerFirecracker(t *testing.T) {
+	fakeMinimega(t)
 	setFirecrackerVMInfo(t)
 
 	req := httptest.NewRequest("GET", "/vm/fc1/screenshot.png", nil)

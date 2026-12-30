@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -204,9 +205,15 @@ func fcPlural(n int, noun string) string {
 
 // fcBootArgs returns the boot_args for a VM with numDisks disks and
 // numDevices devices, and the index of the disk that is the root device (-1
-// for none).
+// for none). The kernel gives the arguments after "--" to init, so minimega
+// neither reads nor adds kernel arguments there.
 func fcBootArgs(appendArgs []string, numDisks, numDevices int, pci bool) (args string, rootIndex int, err error) {
 	fields := strings.Fields(strings.Join(appendArgs, " "))
+
+	var initArgs []string
+	if i := slices.Index(fields, "--"); i >= 0 {
+		fields, initArgs = fields[:i:i], fields[i+1:]
+	}
 
 	keys := map[string]bool{}
 	var mode bool
@@ -238,6 +245,9 @@ func fcBootArgs(appendArgs []string, numDisks, numDevices int, pci bool) (args s
 	}
 
 	args = strings.Join(fields, " ")
+	if len(initArgs) > 0 {
+		args += " -- " + strings.Join(initArgs, " ")
+	}
 
 	extra := fcCmdlinePerDevice * numDevices
 	if !pci {
@@ -277,6 +287,33 @@ type fcConsole struct {
 	mu   sync.Mutex
 	in   *os.File
 	done chan struct{}
+
+	// tail holds the end of the output since Start, also of the output that
+	// is over the limit of the log file.
+	tail *fcTailBuffer
+}
+
+// fcTailBuffer keeps the last fcTailBytes of the data that is written to it.
+type fcTailBuffer struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (b *fcTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.data = append(b.data, p[max(0, len(p)-fcTailBytes):]...)
+	b.data = append(b.data[:0], b.data[max(0, len(b.data)-fcTailBytes):]...)
+
+	return len(p), nil
+}
+
+func (b *fcTailBuffer) bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return bytes.Clone(b.data)
 }
 
 // Start rotates logPath to logPath.1, and copies fifo to a new logPath until
@@ -311,16 +348,29 @@ func (c *fcConsole) Start(fifo, logPath string, maxBytes int64) error {
 	}
 
 	done := make(chan struct{})
-	c.in, c.done = in, done
+	tail := &fcTailBuffer{}
+	c.in, c.done, c.tail = in, done, tail
 
 	go func() {
 		defer close(done)
 		defer out.Close()
 
-		fcCopyCapped(out, in, maxBytes, label)
+		fcCopyCapped(out, io.TeeReader(in, tail), maxBytes, label)
 	}()
 
 	return nil
+}
+
+// Tail returns the last fcTailBytes of the output since Start.
+func (c *fcConsole) Tail() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.tail == nil {
+		return nil
+	}
+
+	return c.tail.bytes()
 }
 
 // Stop waits until the pipe is empty, closes it, and waits for the copy to
