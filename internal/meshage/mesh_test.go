@@ -212,7 +212,7 @@ func TestLostPeerLeavesMesh(t *testing.T) {
 	if err != nil || got == nil || len(got) != 0 {
 		t.Errorf("Set([b]) = %#v, %v; want an empty slice and nil", got, err)
 	}
-	if diff := cmp.Diff(mesh{"a": nil}, a.Mesh()); diff != "" {
+	if diff := cmp.Diff(map[string][]string{"a": nil}, a.Mesh()); diff != "" {
 		t.Errorf("Mesh() (-want +got):\n%s", diff)
 	}
 }
