@@ -8,13 +8,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io/ioutil"
 	"os"
-	"os/exec"
-	"path/filepath"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/sandia-minimega/minimega/v2/internal/vmconfig"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -38,6 +40,9 @@ var (
 	f_target        = flag.String("O", "", "specify output name, by default uses name of config")
 	f_dry_run       = flag.Bool("dry-run", false, "parse and print configs and then exit")
 )
+
+// ctx is canceled when a signal stops the build.
+var ctx = context.Background()
 
 var banner string = `vmbetter, Copyright 2012 Sandia Corporation.
 vmbetter comes with ABSOLUTELY NO WARRANTY. This is free software, and you are
@@ -63,24 +68,48 @@ func main() {
 		os.Exit(1)
 	}
 
+	// clean up the mounts of the build on a signal. SIGPIPE arrives when a
+	// program that reads the output exits.
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGPIPE}
+	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGHUP} {
+		if !signal.Ignored(s) { // as with nohup
+			signals = append(signals, s)
+		}
+	}
+	var stop context.CancelFunc
+	ctx, stop = signal.NotifyContext(ctx, signals...)
+	defer stop()
+
+	if err := run(flag.Arg(0)); ctx.Err() != nil && err != nil {
+		log.Fatalln("stopped by a signal:", err)
+	} else if err != nil {
+		log.Fatalln(err)
+	}
+}
+
+// run builds the targets of configfile.
+func run(configfile string) error {
 	externalCheck()
 
 	// stage 1 and stage 2 flags are mutually exclusive
 	if *f_stage1 && *f_stage2 != "" {
-		log.Fatalln("-1 cannot be used with -2")
+		return errors.New("-1 cannot be used with -2")
 	}
 
 	// find any other dependent configs and get an ordered list of those
-	configfile := flag.Arg(0)
 	log.Debugln("using config:", configfile)
 	config, err := vmconfig.ReadConfig(configfile, strings.Split(*f_constraints, ",")...)
 	if err != nil {
-		log.Fatalln(err)
+		return err
 	} else if *f_dry_run {
 		fmt.Printf("%v", config)
-		os.Exit(0)
+		return nil
 	} else {
 		log.Debugln("read config:", config)
+	}
+
+	if err := check(config); err != nil {
+		return err
 	}
 
 	// If we're doing a LiveCD, we need to add the live-boot package
@@ -95,7 +124,7 @@ func main() {
 		// create a build path
 		buildPath, err = ioutil.TempDir("", "vmbetter_build_")
 		if err != nil {
-			log.Fatalln("cannot create temporary directory:", err)
+			return fmt.Errorf("cannot create temporary directory: %w", err)
 		}
 		log.Debugln("using build path:", buildPath)
 
@@ -103,14 +132,14 @@ func main() {
 		fmt.Println("invoking debootstrap (this may take a while)...")
 		err = Debootstrap(buildPath, config)
 		if err != nil {
-			log.Fatalln(err)
+			return err
 		}
 
 		// copy any overlay into place in reverse order of opened dependencies
 		fmt.Println("copying overlays")
 		err = Overlays(buildPath, config)
 		if err != nil {
-			log.Fatalln(err)
+			return err
 		}
 
 		//
@@ -118,30 +147,17 @@ func main() {
 		//
 
 		if *f_stage1 {
-			stage1Target := strings.Split(filepath.Base(config.Path), ".")[0] + "_stage1"
+			stage1Target := stage1Name(config)
 			log.Infoln("writing stage 1 target", stage1Target)
 
 			err = os.Mkdir(stage1Target, 0666)
 			if err != nil {
-				log.Fatalln(err)
+				return err
 			}
 
-			p := process("cp")
-			cmd := exec.Command(p, "-r", "-v", buildPath+"/.", stage1Target)
-			stdout, err := cmd.StdoutPipe()
-			if err != nil {
-				log.Fatalln(err)
-			}
-			stderr, err := cmd.StderrPipe()
-			if err != nil {
-				log.Fatalln(err)
-			}
-			log.LogAll(stdout, log.INFO, "cp")
-			log.LogAll(stderr, log.ERROR, "cp")
-
-			err = cmd.Run()
-			if err != nil {
-				log.Fatalln(err)
+			cp := job{program: "cp", args: []string{"-r", "-v", buildPath + "/.", stage1Target}, out: log.INFO, err: log.ERROR}
+			if err := cp.run(); err != nil {
+				return err
 			}
 		}
 	} else {
@@ -154,7 +170,7 @@ func main() {
 		fmt.Println("executing post-build commands")
 		err = PostBuildCommands(buildPath, config)
 		if err != nil {
-			log.Fatalln(err)
+			return err
 		}
 
 		// build the image file
@@ -169,17 +185,19 @@ func main() {
 			err = BuildTargets(buildPath, config)
 		}
 		if err != nil {
-			log.Fatalln(err)
+			return err
 		}
 	}
 
 	// cleanup?
 	if !*f_noclean && *f_stage2 == "" {
 		fmt.Println("cleaning up")
-		err = os.RemoveAll(buildPath)
+		err = removeBuild(buildPath)
 		if err != nil {
 			log.Errorln(err)
 		}
 	}
 	fmt.Println("done")
+
+	return nil
 }

@@ -239,6 +239,57 @@ packages = "d"`},
 	}
 }
 
+// An overlay that does not exist can be next to the config that names it, and
+// not next to a different one.
+func TestReadConfigOverlayFolder(t *testing.T) {
+	tests := []struct {
+		name  string
+		files map[string]string
+		want  string // {dir} is the folder of the files
+	}{
+		{"path from the repository", map[string]string{
+			"head.conf":   `parents = "misc/b.conf"`,
+			"misc/b.conf": `overlay = "misc/ov/"`,
+			"misc/ov/f":   "",
+		}, "{dir}/misc/ov"},
+		{"absolute path of a different machine", map[string]string{
+			"head.conf": `overlay = "/none/ov"`,
+			"ov/f":      "",
+		}, "{dir}/ov"},
+		{"both", map[string]string{
+			"head.conf": `overlay = "a/ov"`,
+			"a/ov/f":    "",
+			"ov/f":      "",
+		}, "{dir}/a/ov"},
+		{"folder of the head config", map[string]string{
+			"head.conf": `parents = "b/b.conf"`,
+			"b/b.conf":  `overlay = "none/ov"`,
+			"ov/f":      "",
+		}, "{dir}/b/none/ov"},
+		{"folder of another parent", map[string]string{
+			"head.conf": `parents = "a/a.conf b/b.conf"`,
+			"a/a.conf":  "",
+			"a/ov/f":    "",
+			"b/b.conf":  `overlay = "none/ov"`,
+		}, "{dir}/b/none/ov"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := writeConfigs(t, tt.files)
+
+			c, err := ReadConfig(filepath.Join(dir, "head.conf"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := strings.Replace(tt.want, "{dir}", dir, 1)
+			if diff := cmp.Diff([]string{want}, c.Overlays); diff != "" {
+				t.Errorf("overlays (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // A relative parent is first looked for in the current folder.
 func TestReadConfigParentInCurrentFolder(t *testing.T) {
 	head := filepath.Join(writeConfigs(t, map[string]string{

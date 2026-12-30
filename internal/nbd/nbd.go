@@ -5,6 +5,7 @@
 package nbd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/ioutil"
@@ -24,14 +25,13 @@ var (
 	// callers can't claim the same device.
 	nbdLock sync.Mutex
 
-	// The folders and the file that GetDevice and Ready read, the command
-	// runner, and the sleep between attempts. Tests replace them.
+	// Paths, command runner, and retry timer. Tests replace them.
 	devDir      = "/dev"
 	lockDir     = "/var/lock"
 	sysBlockDir = "/sys/block"
 	maxPartPath = "/sys/module/nbd/parameters/max_part"
 	runCommand  = processWrapper
-	sleep       = time.Sleep
+	after       = time.After
 )
 
 const (
@@ -120,15 +120,21 @@ func GetDevice() (string, error) {
 // ConnectImage exports a image using the NBD protocol using the qemu-nbd. If
 // successful, returns the NBD device.
 func ConnectImage(image string) (string, error) {
-	return connectImage(image, false)
+	return ConnectImageContext(context.Background(), image)
+}
+
+// ConnectImageContext is like ConnectImage, but stops waiting for a free device
+// when ctx is done.
+func ConnectImageContext(ctx context.Context, image string) (string, error) {
+	return connectImage(ctx, image, false)
 }
 
 // ConnectImageReadOnly is like ConnectImage, but exports the image read-only.
 func ConnectImageReadOnly(image string) (string, error) {
-	return connectImage(image, true)
+	return connectImage(context.Background(), image, true)
 }
 
-func connectImage(image string, readOnly bool) (string, error) {
+func connectImage(ctx context.Context, image string, readOnly bool) (string, error) {
 	var err error
 
 	for i := 0; i < maxConnectRetries; i++ {
@@ -151,7 +157,12 @@ func connectImage(image string, readOnly bool) (string, error) {
 			}
 
 			log.Debug("all nbds in use, sleeping before retrying")
-			sleep(retryDelay)
+
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-after(retryDelay):
+			}
 
 			continue
 		}

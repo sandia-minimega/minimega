@@ -6,6 +6,7 @@ package nbd
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -22,13 +23,14 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 var errFake = errors.New("fake failure")
 
-// fakeEnv replaces the folders, the command runner, and the sleep of the
+// fakeEnv replaces the folders, the command runner, and the timer of the
 // package, and records each command and each sleep.
 type fakeEnv struct {
 	dev, lock, sysBlock string
@@ -58,11 +60,11 @@ func newEnv(t testing.TB) *fakeEnv {
 	}
 
 	oldDev, oldLock, oldSysBlock, oldMaxPart := devDir, lockDir, sysBlockDir, maxPartPath
-	oldRun, oldSleep := runCommand, sleep
+	oldRun, oldAfter := runCommand, after
 
 	t.Cleanup(func() {
 		devDir, lockDir, sysBlockDir, maxPartPath = oldDev, oldLock, oldSysBlock, oldMaxPart
-		runCommand, sleep = oldRun, oldSleep
+		runCommand, after = oldRun, oldAfter
 	})
 
 	devDir, lockDir, sysBlockDir = e.dev, e.lock, e.sysBlock
@@ -81,7 +83,7 @@ func newEnv(t testing.TB) *fakeEnv {
 		return run(args)
 	}
 
-	sleep = func(d time.Duration) {
+	after = func(d time.Duration) <-chan time.Time {
 		e.mu.Lock()
 		e.sleeps = append(e.sleeps, d)
 		slept := e.slept
@@ -90,6 +92,8 @@ func newEnv(t testing.TB) *fakeEnv {
 		if slept != nil {
 			slept()
 		}
+
+		return time.After(0)
 	}
 
 	return e
@@ -722,6 +726,25 @@ func TestConnectImage(t *testing.T) {
 
 			checkErr(t, err, tt.wantErr, tt.wantIs)
 		})
+	}
+}
+
+// The end of the context ends the wait for a free device.
+func TestConnectImageContext(t *testing.T) {
+	e := newEnv(t)
+	ctx, stop := context.WithCancel(t.Context())
+	after = func(time.Duration) <-chan time.Time {
+		stop()
+		return nil // the wait has no end of its own
+	}
+
+	var err error
+	polltest.Within(t, "ConnectImageContext", func() { _, err = ConnectImageContext(ctx, "img") })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("ConnectImageContext() error = %v, want %v", err, context.Canceled)
+	}
+	if calls, _ := e.recorded(); len(calls) != 0 {
+		t.Errorf("ConnectImageContext() ran %q", calls)
 	}
 }
 

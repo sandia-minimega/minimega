@@ -217,6 +217,7 @@ func parse(f io.Reader, path string, chain []source, c *Config) error {
 				if !filepath.IsAbs(d[i]) {
 					d[i] = filepath.Join(filepath.Dir(path), d[i])
 				}
+				d[i] = findOverlay(d[i], filepath.Dir(path))
 			}
 			c.Overlays = append(c.Overlays, d...)
 		case "postbuild":
@@ -226,4 +227,20 @@ func parse(f io.Reader, path string, chain []source, c *Config) error {
 		}
 	}
 	return r.err
+}
+
+// findOverlay returns overlay. If it does not exist but dir, the directory of
+// its config, has an entry with the same name, findOverlay returns that one.
+func findOverlay(overlay, dir string) string {
+	if _, err := os.Stat(overlay); !os.IsNotExist(err) {
+		return overlay
+	}
+
+	near := filepath.Join(dir, filepath.Base(overlay))
+	if _, err := os.Stat(near); err != nil {
+		return overlay
+	}
+	log.Warn("could not find %v, but found %v, using that instead", overlay, near)
+
+	return near
 }
