@@ -204,9 +204,9 @@ func (r *Reader) send(v string) {
 }
 
 // New returns a new Plumber object over meshage node n
-func New(n *meshage.Node) *Plumber {
-	// a nil node must not become a mesh that is not nil
-	if n == nil {
+func New(n mesh) *Plumber {
+	// keep a nil *meshage.Node from becoming a non-nil mesh
+	if node, ok := n.(*meshage.Node); ok && node == nil {
 		return newPlumber(nil)
 	}
 
@@ -337,8 +337,8 @@ func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r, skip int
 // in round-robin and random modes. So the messages that touch a pipe go to
 // the pipe's inbox, and queries are answered by goroutines of their own.
 func (p *Plumber) handleMessages() {
-	for {
-		m := (<-p.Messages).Body.(Message)
+	for got := range p.Messages {
+		m := got.Body.(Message)
 
 		log.Debug("got message type %v from %v", m.Type, m.From)
 

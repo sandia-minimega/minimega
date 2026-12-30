@@ -143,6 +143,10 @@ deploy stdout /var/log/minimega.out
 deploy stderr /var/log/minimega.err
 ```
 
+On each node, `sh` reads the text of `deploy flags`, `deploy stdout`, and `deploy stderr`. A variable that only `bash` sets, such as `$HOSTNAME`, can be empty there.
+
+`deploy launch` gives an error when the binary cannot run on a node, when `sudo` needs a password, or when an output file cannot be opened. `deploy launch` does not see a minimega that ends later.
+
 See [`deploy`](../reference/minimega.md#deploy) for the other forms.
 
 Start the head node itself with the mesh flags, and attach to it with `minimega -attach`. A typical start is `minimega -nostdin -context lab -degree 3` plus any other flags that you need.
@@ -187,6 +191,8 @@ The other [`mesh` commands](../reference/minimega.md#mesh-commands) are for runn
 | `mesh hangup <host>` | Drop a connection. |
 | `mesh timeout [seconds]` | Set the time that a command sent over the mesh waits for its responses. `0`, the default, waits forever. |
 | `mesh send <hosts> <command>` | Run a command on other nodes and print their responses here. |
+
+Each node waits up to 10 seconds for the next node to confirm a message.
 
 For `mesh send`, the hosts can be a name, a range, a list, or `all` for every node but this one:
 

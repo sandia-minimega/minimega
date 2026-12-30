@@ -172,6 +172,16 @@ Under it, acquire only the bridge and VLAN locks that the file contents need.
 `writeState` may be called with `namespaceLock` or `VM.lock` held, but not
 `tapMu`.
 
+#### `meshageVMWaitersLock`
+
+`meshageVMWaitersLock` protects the list of launches waiting for a peer. Do not
+acquire another lock or send a message while holding it.
+
+#### `deployLock`
+
+`deployLock` protects the flags, stdout, and stderr of `deploy`. Do not acquire
+another lock or send a message while holding it.
+
 ### Hierarchy of locks
 
 One way to prevent deadlocks in programs with multiple locks is to ensure that
