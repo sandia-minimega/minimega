@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,11 @@ type Tunnel struct {
 
 	lastFID  atomic.Int64 // last forward ID, IDs start at 1
 	forwards map[int]*forward
+
+	// dialed is true on the host's end, whose peer is a guest
+	dialed bool
+	// destinations that Reverse asked for, protected by reverseLock
+	requested map[string]bool
 
 	// reverses that the remote end acknowledged, protected by reverseLock
 	reverses    []ReverseTunnel
@@ -114,7 +120,9 @@ func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 		quit:  make(chan bool),
 		chans: makeChans(),
 
-		forwards: make(map[int]*forward),
+		forwards:  make(map[int]*forward),
+		dialed:    true,
+		requested: make(map[string]bool),
 	}
 
 	handshake := &tunnelMessage{
@@ -163,6 +171,11 @@ func (t *Tunnel) Reverse(source int, host string, dest int) error {
 	TID := rand.Int()
 	in := t.chans.add(TID)
 	defer t.chans.remove(TID)
+
+	// the peer may connect before its answer arrives
+	t.reverseLock.Lock()
+	t.requested[net.JoinHostPort(host, strconv.Itoa(dest))] = true
+	t.reverseLock.Unlock()
 
 	// send a message to invoke Forward() on the remote side
 	m := &tunnelMessage{

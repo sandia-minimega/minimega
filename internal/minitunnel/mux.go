@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -119,7 +120,9 @@ func (t *Tunnel) mux() {
 		log.Debug("new message: %v", m.Type)
 
 		// create new session if necessary
-		if m.Type == CONNECT {
+		if t.dialed && (m.Type == FORWARD || m.Type == CONNECT && !t.wasRequested(m.Host, m.Port)) {
+			t.refuse(&m)
+		} else if m.Type == CONNECT {
 			t.handleRemote(&m)
 		} else if m.Type == FORWARD {
 			t.handleReverse(&m)
@@ -171,6 +174,27 @@ func (t *Tunnel) handleRemote(m *tunnelMessage) {
 		Type:  CLOSED,
 		TID:   TID,
 		Error: err.Error(),
+	}
+
+	if err := t.sendMessage(resp); err != nil {
+		log.Errorln(err)
+	}
+}
+
+func (t *Tunnel) wasRequested(host string, port int) bool {
+	t.reverseLock.Lock()
+	defer t.reverseLock.Unlock()
+
+	return t.requested[net.JoinHostPort(host, strconv.Itoa(port))]
+}
+
+// refuse answers a guest that asks the host to connect or to listen on its own.
+func (t *Tunnel) refuse(m *tunnelMessage) {
+	log.Error("refused tunnel message type %v for %v:%v from a guest", m.Type, m.Host, m.Port)
+
+	resp := &tunnelMessage{Type: CLOSED, TID: m.TID, Error: "refused"}
+	if m.Type == FORWARD {
+		resp = &tunnelMessage{Type: DATA, TID: m.TID, Ack: true, Error: "refused"}
 	}
 
 	if err := t.sendMessage(resp); err != nil {

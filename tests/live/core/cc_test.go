@@ -623,3 +623,23 @@ func testCCTunnel(t *testing.T) {
 		t.Errorf("port %v still answers after cc tunnel close: %q", port, out)
 	}
 }
+
+// testCCRTunnel forwards a port of host-c1 through its client to miniweb on the
+// minimega host.
+func testCCRTunnel(t *testing.T) {
+	const vm, port = "host-c1", "28081"
+
+	harness.MustRun(t, "cc filter name="+vm)
+	t.Cleanup(func() { logRun(t, "clear cc filter") })
+	harness.MustRun(t, "cc rtunnel "+port+" 127.0.0.1 9001")
+
+	rows := harness.MustTable(t, "cc rtunnel list "+vm)
+	if len(rows) != 1 || rows[0]["src port"] != port || rows[0]["dst"] != "127.0.0.1" || rows[0]["dst port"] != "9001" {
+		t.Fatalf("cc rtunnel list %v = %v, want one tunnel from %v to 127.0.0.1:9001", vm, rows, port)
+	}
+
+	out := harness.CCEventually(t, vm, "curl -sf -m 10 http://127.0.0.1:"+port+"/hosts.json", time.Minute)
+	if !strings.Contains(out, `"cpus"`) {
+		t.Errorf("hosts.json through the reverse tunnel = %q, want the host table", out)
+	}
+}

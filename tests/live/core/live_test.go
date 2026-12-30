@@ -86,6 +86,7 @@ func TestLive(t *testing.T) {
 		p("CCFileTransfer", testCCFileTransfer, cc),
 		p("CCGuestTags", testCCGuestTags, cc),
 		p("CCTunnel", testCCTunnel, cc),
+		p("CCRTunnel", testCCRTunnel, cc),
 		p("CCPipeOrder", testCCPipeOrder, cc),
 
 		// what the guest sees of its VM configuration
