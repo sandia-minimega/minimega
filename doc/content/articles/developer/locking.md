@@ -90,19 +90,17 @@ do not use this lock to synchronize access to the underlying Namespace structs
 
 #### `vlanUseLock`
 
-`vlanUseLock` lets `clear vlans blacklist` wait for commands that looked up a
-VLAN before the VLAN was held. It is not a mutex. A command that looks up a
-VLAN and then stores it in a VM, a VM configuration, or a host tap calls
-`vlanUseLock.Use` before the lookup. The command ends the use after it stores
-the VLAN. `clear vlans blacklist` calls `vlanUseLock.Wait`, which waits only for
-the uses that started before it. Other commands do not wait for `Wait`. Call
-`Use` before `vmLock`. Do not hold a lock or a use while you call `Wait`.
+`vlanUseLock` (not a mutex) lets `clear vlans blacklist` wait for commands that
+looked up a VLAN before it was held. A command that stores a looked-up VLAN in
+a VM, VM configuration, or host tap calls `vlanUseLock.Use` before the lookup
+(and before `vmLock`) and ends the use once it is stored. `vlanUseLock.Wait`
+waits only for earlier uses and blocks no other command. Do not hold a lock or
+a use while calling `Wait`.
 
 #### `Namespace.configLock`
 
-`Namespace.configLock` protects the hosts, the saved VM configurations, the VM
-queue, and the launching VMs of a namespace. It also protects the writes that
-replace the VM configuration, its `BaseConfig`, or its `Networks`. Hold it to
+`Namespace.configLock` protects the hosts, the VM configuration, the saved VM
+configurations, the VM queue, and the launching VMs of a namespace. Hold it to
 read these fields from a different goroutine. `clear vlans blacklist` holds it
 to read these fields from all namespaces. It is one of the other locks: acquire
 it after `VM.lock`. Do not acquire other minimega locks or send commands while

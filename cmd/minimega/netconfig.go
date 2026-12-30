@@ -478,7 +478,7 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	for i, iface := range ifaces {
 		idx, err := strconv.Atoi(iface)
-		if err != nil {
+		if err != nil || idx < 0 {
 			return nil, fmt.Errorf("invalid interface index %s provided in bondspec", iface)
 		}
 

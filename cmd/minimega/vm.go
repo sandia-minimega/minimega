@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -327,7 +328,7 @@ func (vm *BaseVM) GetNetwork(i int) (NetConfig, error) {
 }
 
 func (vm *BaseVM) getNetwork(i int) (NetConfig, error) {
-	if len(vm.Networks) <= i {
+	if i < 0 || len(vm.Networks) <= i {
 		return NetConfig{}, fmt.Errorf("no such interface %v for %v", i, vm.Name)
 	}
 
@@ -725,7 +726,7 @@ func (vm *BaseVM) NetworkConnect(pos, vlan int, bridge string) error {
 
 // networkConnect assumes that the VM lock is held.
 func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, VM only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -833,7 +834,7 @@ func (vm *BaseVM) NetworkDisconnect(pos int) error {
 
 // networkDisconnect assumes that the VM lock is held.
 func (vm *BaseVM) networkDisconnect(pos int) error {
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, VM only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -1085,7 +1086,13 @@ func writeVMConfig(vm VM) error {
 	}
 	defer f.Close()
 
-	return vm.WriteConfig(f)
+	// the buffer keeps the first write error, which WriteConfig ignores
+	w := bufio.NewWriter(f)
+	if err := vm.WriteConfig(w); err != nil {
+		return err
+	}
+
+	return w.Flush()
 }
 
 func vmNotFound(name string) error {

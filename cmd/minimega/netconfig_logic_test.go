@@ -148,6 +148,7 @@ func FuzzParseBondConfig(f *testing.F) {
 		"active-backup,active,qinq",
 		"0,1,balance-tcp,OFF,off",
 		"1,active-backup,no-lacp-fallback",
+		"-1,0,active-backup",
 	} {
 		f.Add(s)
 	}
@@ -159,6 +160,9 @@ func FuzzParseBondConfig(f *testing.F) {
 		}
 		if !slices.Contains(bondModes, c.Mode) || !slices.Contains(lacpModes, c.LACP) {
 			t.Fatalf("%q: %#v", s, c)
+		}
+		if slices.ContainsFunc(c.Interfaces, func(i int) bool { return i < 0 }) {
+			t.Fatalf("%q has a negative interface index: %v", s, c.Interfaces)
 		}
 
 		// String loses the name when it looks like an option or a generated name
