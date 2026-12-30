@@ -161,6 +161,9 @@ func TestSplitRangeErrors(t *testing.T) {
 		{"node1", "invalid range specification"},
 		{"knx", "invalid range specification"},
 		{"kn", "invalid range specification"},
+		{"kn0", "value of out range: 0"},
+		{"kn521", "value of out range: 521"},
+		{"kn-1", "value of out range: -1"},
 		{"kn[0]", "out range: 0"},
 		{"kn[521]", "out range: 521"},
 		{"kn[0-3]", "out range: 0-3"},
@@ -169,6 +172,20 @@ func TestSplitRangeErrors(t *testing.T) {
 	for _, tt := range tests {
 		if got, err := r.SplitRange(tt.input); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("SplitRange(%q) = %q, %v, want an error with %q", tt.input, got, err, tt.want)
+		}
+	}
+}
+
+func TestSplitRangeNoBrackets(t *testing.T) {
+	r, _ := NewRange("kn", 1, 520)
+
+	for _, name := range []string{"kn1", "kn007", "kn520"} {
+		got, err := r.SplitRange(name)
+		if err != nil {
+			t.Errorf("SplitRange(%q) error = %v, want nil", name, err)
+		}
+		if diff := cmp.Diff([]string{name}, got); diff != "" {
+			t.Errorf("SplitRange(%q) mismatch (-want +got):\n%s", name, diff)
 		}
 	}
 }

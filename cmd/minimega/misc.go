@@ -392,7 +392,10 @@ func recoverVLANs() error {
 				return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", fields[1], alias, err)
 			}
 
-			if err := vlans.AddAlias("", alias, vlan); err != nil {
+			if err := vlans.AddAlias("", alias, vlan); errors.Is(err, vlans.ErrInvalidVLAN) {
+				// an older version accepted such a VLAN
+				log.Error("skipping VLAN alias %s (ID %d) from vlans file: %v", alias, vlan, err)
+			} else if err != nil {
 				return fmt.Errorf("unable to add VLAN alias %s (ID %d): %w", alias, vlan, err)
 			}
 		}

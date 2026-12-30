@@ -26,9 +26,6 @@ type vlansModel struct {
 	// held has the release functions of the active holds, stale those of the holds that ended
 	held  map[int]func()
 	stale []func()
-
-	// skipped is true for a range when a free VLAN can be below its Next counter
-	skipped map[string]bool
 }
 
 func newVLANsModel() *vlansModel {
@@ -37,9 +34,11 @@ func newVLANsModel() *vlansModel {
 		black:   map[int]bool{},
 		ranges:  map[string][2]int{"": {VLANStart, VLANEnd}},
 		held:    map[int]func(){},
-		skipped: map[string]bool{},
 	}
 }
+
+// exists returns true for a VLAN from 0 to 4095.
+func exists(vlan int) bool { return 0 <= vlan && vlan <= 4095 }
 
 func (m *vlansModel) used(vlan int) bool {
 	for _, n := range m.aliases {
@@ -60,17 +59,15 @@ func (m *vlansModel) rangeKey(namespace string) string {
 	return ""
 }
 
-// free returns the lowest free VLANs of a range, at most 200: no run gets further than that.
-func (m *vlansModel) free(key string) []int {
-	var res []int
-
-	for n := m.ranges[key][0]; n < m.ranges[key][1] && len(res) < 200; n++ {
+// lowestFree returns the lowest free VLAN of a range, or false when no VLAN is free.
+func (m *vlansModel) lowestFree(key string) (int, bool) {
+	for n := m.ranges[key][0]; n < m.ranges[key][1]; n++ {
 		if !m.used(n) && !(key == "" && m.reserved(n)) {
-			res = append(res, n)
+			return n, true
 		}
 	}
 
-	return res
+	return 0, false
 }
 
 // reserved returns true if the VLAN is in the range of a namespace.
@@ -92,41 +89,19 @@ func (m *vlansModel) endHold(vlan int) {
 }
 
 func (m *vlansModel) delete(namespace, prefix string) {
-	for a, vlan := range m.aliases {
-		if a.Namespace != namespace || !strings.HasPrefix(a.Value, prefix) {
-			continue
-		}
-
-		delete(m.aliases, a)
-
-		for key, r := range m.ranges {
-			if r[0] <= vlan && vlan < r[1] {
-				m.skipped[key] = true
-			}
-		}
-	}
+	maps.DeleteFunc(m.aliases, func(a Alias, _ int) bool {
+		return a.Namespace == namespace && strings.HasPrefix(a.Value, prefix)
+	})
 
 	if prefix != "" {
 		return
 	}
-
-	clear(m.skipped)
 
 	if namespace == "" {
 		m.ranges[""] = [2]int{VLANStart, VLANEnd}
 	} else {
 		delete(m.ranges, namespace)
 	}
-}
-
-func (m *vlansModel) setRange(namespace string, lo, hi int) {
-	// the VLANs of the old range go back to the default range
-	if _, ok := m.ranges[namespace]; ok {
-		m.skipped[""] = true
-	}
-
-	m.skipped[namespace] = false
-	m.ranges[namespace] = [2]int{lo, hi}
 }
 
 // check compares the public results of v with the model.
@@ -220,6 +195,8 @@ func TestVLANsStateMachine(t *testing.T) {
 	namespaces := rapid.SampledFrom([]string{"", "foo", "bar"})
 	names := rapid.SampledFrom([]string{"a", "ab", "b", "foo//a"})
 	vlans := rapid.IntRange(100, 105)
+	// mostly the small set, and the limits on both sides
+	anyVLAN := rapid.OneOf(vlans, vlans, vlans, rapid.SampledFrom([]int{-1, 0, 4095, 4096}))
 
 	rapid.Check(t, func(t *rapid.T) {
 		v := NewVLANs()
@@ -239,31 +216,26 @@ func TestVLANsStateMachine(t *testing.T) {
 					return
 				}
 
-				key := m.rangeKey(a.Namespace)
-				free := m.free(key)
-
-				if err != nil {
-					if !errors.Is(err, ErrOutOfVLANs) || (len(free) > 0 && !m.skipped[key]) {
-						t.Fatalf("Allocate(%q, %q) error = %v, want one of the free VLANs %v", ns, name, err, free)
+				want, ok := m.lowestFree(m.rangeKey(a.Namespace))
+				if !ok {
+					if !errors.Is(err, ErrOutOfVLANs) {
+						t.Fatalf("Allocate(%q, %q) = %v, %v, %v, want the error %q", ns, name, got, created, err, ErrOutOfVLANs)
 					}
 					return
 				}
 
-				if !created || !slices.Contains(free, got) {
-					t.Fatalf("Allocate(%q, %q) = %v, %v, nil, want one of %v, true, nil", ns, name, got, created, free)
-				}
-				if !m.skipped[key] && got != free[0] {
-					t.Fatalf("Allocate(%q, %q) = %v, want the lowest free VLAN %v", ns, name, got, free[0])
+				if got != want || !created || err != nil {
+					t.Fatalf("Allocate(%q, %q) = %v, %v, %v, want the lowest free VLAN %v, true, nil", ns, name, got, created, err, want)
 				}
 
 				m.aliases[a] = got
 			},
 			"add alias": func(t *rapid.T) {
-				ns, name, vlan := namespaces.Draw(t, "namespace"), names.Draw(t, "name"), vlans.Draw(t, "vlan")
+				ns, name, vlan := namespaces.Draw(t, "namespace"), names.Draw(t, "name"), anyVLAN.Draw(t, "vlan")
 				a := ParseAlias(ns, name)
 
 				_, known := m.aliases[a]
-				wantErr := known || m.used(vlan)
+				wantErr := known || m.used(vlan) || !exists(vlan)
 
 				err := v.AddAlias(ns, name, vlan)
 				if (err != nil) != wantErr {
@@ -274,9 +246,14 @@ func TestVLANsStateMachine(t *testing.T) {
 				}
 			},
 			"blacklist": func(t *rapid.T) {
-				vlan := vlans.Draw(t, "vlan")
+				vlan := anyVLAN.Draw(t, "vlan")
 
-				v.Blacklist(vlan)
+				if err := v.Blacklist(vlan); (err != nil) != !exists(vlan) {
+					t.Fatalf("Blacklist(%v) error = %v, want an error: %v", vlan, err, !exists(vlan))
+				}
+				if !exists(vlan) {
+					return
+				}
 
 				maps.DeleteFunc(m.aliases, func(_ Alias, n int) bool { return n == vlan })
 				m.black[vlan] = true
@@ -323,14 +300,14 @@ func TestVLANsStateMachine(t *testing.T) {
 				m.stale[rapid.IntRange(0, len(m.stale)-1).Draw(t, "hold")]()
 			},
 			"parse number": func(t *rapid.T) {
-				ns, vlan := namespaces.Draw(t, "namespace"), vlans.Draw(t, "vlan")
+				ns, vlan := namespaces.Draw(t, "namespace"), anyVLAN.Draw(t, "vlan")
 				s := rapid.SampledFrom([]string{"", "bar//"}).Draw(t, "prefix") + strconv.Itoa(vlan)
 
 				got, err := v.ParseVLAN(ns, s)
 
-				if _, held := m.held[vlan]; held {
+				if _, held := m.held[vlan]; held || !exists(vlan) {
 					if err == nil {
-						t.Fatalf("ParseVLAN(%q, %q) = %v, nil, want an error for a held VLAN", ns, s, got)
+						t.Fatalf("ParseVLAN(%q, %q) = %v, nil, want an error for a held or invalid VLAN", ns, s, got)
 					}
 					return
 				}
@@ -362,27 +339,22 @@ func TestVLANsStateMachine(t *testing.T) {
 				m.delete(ns, prefix)
 			},
 			"set range": func(t *rapid.T) {
-				ns, lo := namespaces.Draw(t, "namespace"), vlans.Draw(t, "min")
+				ns, lo := namespaces.Draw(t, "namespace"), anyVLAN.Draw(t, "min")
 				hi := lo + rapid.IntRange(1, 4).Draw(t, "size")
 
-				var overlap, adjacent bool
+				wantErr := !exists(lo) || !exists(hi-1)
 				for ns2, r := range m.ranges {
 					if ns2 != ns && ns2 != "" {
-						overlap = overlap || (lo < r[1] && r[0] < hi)
-						adjacent = adjacent || hi == r[0]
+						wantErr = wantErr || (lo < r[1] && r[0] < hi)
 					}
 				}
 
 				err := v.SetRange(ns, lo, hi)
-				if err == nil && overlap {
-					t.Fatalf("SetRange(%q, %v, %v) = nil, want an error for the overlap with %v", ns, lo, hi, m.ranges)
-				}
-				// SetRange rejects a range that ends where a different one starts: accept both results
-				if err != nil && !overlap && !adjacent {
-					t.Fatalf("SetRange(%q, %v, %v) = %v, want nil", ns, lo, hi, err)
+				if (err != nil) != wantErr {
+					t.Fatalf("SetRange(%q, %v, %v) = %v with the ranges %v, want an error: %v", ns, lo, hi, err, m.ranges, wantErr)
 				}
 				if err == nil {
-					m.setRange(ns, lo, hi)
+					m.ranges[ns] = [2]int{lo, hi}
 				}
 			},
 			"": func(t *rapid.T) { m.check(t, v) },

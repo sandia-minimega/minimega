@@ -5,6 +5,8 @@
 package main
 
 import (
+	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -23,5 +25,26 @@ func TestClearAffinityFilterKeepsAffinityDisabled(t *testing.T) {
 	}
 	if ns.affinityEnabled {
 		t.Error("clear optimize affinity filter enabled affinity")
+	}
+}
+
+// A filter with a CPU that this node does not have is an error, with and without brackets.
+func TestAffinityFilterLimits(t *testing.T) {
+	n := runtime.NumCPU()
+	want := fmt.Sprintf("cannot expand CPU range: value of out range: %v", n)
+
+	for _, filter := range []string{fmt.Sprint(n), fmt.Sprintf("[%v]", n)} {
+		ns := &Namespace{VMs: VMs{m: map[int]VM{}}}
+		c := &minicli.Command{
+			BoolArgs:   map[string]bool{"affinity": true, "filter": true},
+			StringArgs: map[string]string{"filter": filter},
+		}
+
+		if err := cliOptimizeAffinity(ns, c, &minicli.Response{}); err == nil || err.Error() != want {
+			t.Errorf("filter %q: got error %v, want %q", filter, err, want)
+		}
+		if len(ns.affinityFilter) != 0 || ns.affinityEnabled {
+			t.Errorf("filter %q: got filter %v and affinity %v, want no change", filter, ns.affinityFilter, ns.affinityEnabled)
+		}
 	}
 }

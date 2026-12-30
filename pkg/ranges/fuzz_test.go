@@ -74,7 +74,7 @@ func FuzzSplitList(f *testing.F) {
 
 func FuzzSplitRange(f *testing.F) {
 	for _, s := range []string{
-		"kn1", "kn[1-3,100]", "kn[008-011,100]", "kn[1-521]", "kn[", "kn[]", "kn[+5]",
+		"kn1", "kn521", "kn[1-3,100]", "kn[008-011,100]", "kn[1-521]", "kn[", "kn[]", "kn[+5]",
 		"x1", "kn[5,1-2,5]",
 	} {
 		f.Add(s)
@@ -86,9 +86,8 @@ func FuzzSplitRange(f *testing.F) {
 			t.Fatalf("NewRange() error = %v", err)
 		}
 
-		// SplitRange does not check the limits of a name that has no brackets
 		names, err := r.SplitRange(in)
-		if err != nil || !strings.HasPrefix(in, "kn[") {
+		if err != nil {
 			return
 		}
 		if len(names) == 0 {
