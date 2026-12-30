@@ -156,15 +156,14 @@ func (s *Server) Reverse(filter *Filter, source int, host string, dest int) erro
 
 	results := make(chan result, len(tunnels))
 	for uuid, p := range tunnels {
-		done := func() {
-			s.clientLock.Lock()
-			defer s.clientLock.Unlock()
-
-			p.c.reversePending = false
-		}
-
 		go func() {
-			results <- result{uuid, reverse(p.tunnel, source, host, dest, reverseTimeout, done)}
+			err := reverse(p.tunnel, source, host, dest, reverseTimeout)
+
+			s.clientLock.Lock()
+			p.c.reversePending = false
+			s.clientLock.Unlock()
+
+			results <- result{uuid, err}
 		}()
 	}
 
@@ -190,14 +189,11 @@ func (s *Server) Reverse(filter *Filter, source int, host string, dest int) erro
 
 // reverse calls tunnel.Reverse and stops waiting after timeout, so a client
 // that never answers cannot block the caller. The client can still open the
-// listener after the timeout. reverse calls finished when tunnel.Reverse
-// returns, which can be after reverse returns.
-func reverse(tunnel *minitunnel.Tunnel, source int, host string, dest int, timeout time.Duration, finished func()) error {
+// listener after the timeout.
+func reverse(tunnel *minitunnel.Tunnel, source int, host string, dest int, timeout time.Duration) error {
 	done := make(chan error, 1)
 	go func() {
-		err := tunnel.Reverse(source, host, dest)
-		finished()
-		done <- err
+		done <- tunnel.Reverse(source, host, dest)
 	}()
 
 	timer := time.NewTimer(timeout)

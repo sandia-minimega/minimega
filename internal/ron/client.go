@@ -78,8 +78,8 @@ type client struct {
 
 	tunnel *minitunnel.Tunnel
 
-	// reversePending is true while a Tunnel.Reverse call for this client has
-	// not returned, protected by Server.clientLock
+	// reversePending is true while a Server.Reverse call waits for this client,
+	// protected by Server.clientLock
 	reversePending bool
 
 	// writeMu serializes calls to enc.Encode

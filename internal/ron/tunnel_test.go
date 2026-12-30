@@ -399,35 +399,35 @@ func newHeldTunnel(t *testing.T, forward chan<- int) (*minitunnel.Tunnel, chan<-
 	return tunnel, answers
 }
 
-func TestReverseSkipsClientWithPendingRequest(t *testing.T) {
-	defer func(d time.Duration) { reverseTimeout = d }(reverseTimeout)
-	reverseTimeout = 100 * time.Millisecond
+// nextForward returns the TID of the next FORWARD message that the miniccc end of
+// a newHeldTunnel gets.
+func nextForward(t *testing.T, forward <-chan int) int {
+	t.Helper()
 
+	select {
+	case tid := <-forward:
+		return tid
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not get the FORWARD message")
+		return 0
+	}
+}
+
+func TestReverseSkipsClientWithPendingRequest(t *testing.T) {
 	forward := make(chan int, 1)
 	tunnel, answers := newHeldTunnel(t, forward)
+	s := &Server{clients: map[string]*client{"held": {Client: &Client{UUID: "held"}, tunnel: tunnel}}}
 
-	c := &client{Client: &Client{UUID: "held"}, tunnel: tunnel}
-	s := &Server{clients: map[string]*client{"held": c}}
+	errs := make(chan error, 1)
+	go func() {
+		errs <- s.Reverse(nil, 4444, "127.0.0.1", 80)
+	}()
+	tid := nextForward(t, forward)
 
-	first, second := freePort(t), freePort(t)
-
-	err := s.Reverse(nil, first, "127.0.0.1", 80)
-	if err == nil || !strings.HasPrefix(err.Error(), "held: no response from client") {
-		t.Fatalf("first Reverse error = %v, want a timeout for client held", err)
-	}
-
-	var tid int
-	select {
-	case tid = <-forward:
-	case <-time.After(5 * time.Second):
-		t.Fatal("client did not get the first FORWARD message")
-	}
-
-	err = s.Reverse(nil, second, "127.0.0.1", 81)
+	err := s.Reverse(nil, 4445, "127.0.0.1", 81)
 	if err == nil || err.Error() != "held: a reverse request is already pending" {
 		t.Fatalf("second Reverse error = %v, want a pending request for client held", err)
 	}
-
 	select {
 	case <-forward:
 		t.Fatal("client got a FORWARD message while a request was pending")
@@ -435,40 +435,61 @@ func TestReverseSkipsClientWithPendingRequest(t *testing.T) {
 	}
 
 	answers <- tid
+	if err := <-errs; err != nil {
+		t.Fatalf("first Reverse: %v", err)
+	}
+}
 
-	polltest.Until(t, "the pending marker to clear", func() bool {
-		s.clientLock.Lock()
-		defer s.clientLock.Unlock()
+// Bug: a client that did not answer in time kept its request pending, so each
+// later Reverse skipped the client.
+func TestReverseAfterTimeout(t *testing.T) {
+	defer func(d time.Duration) { reverseTimeout = d }(reverseTimeout)
+	reverseTimeout = 100 * time.Millisecond
 
-		return !c.reversePending
-	})
+	forward := make(chan int, 1)
+	tunnel, answers := newHeldTunnel(t, forward)
+	c := &client{Client: &Client{UUID: "held"}, tunnel: tunnel}
+	s := &Server{clients: map[string]*client{"held": c}}
 
+	err := s.Reverse(nil, 4444, "127.0.0.1", 80)
+	if err == nil || !strings.HasPrefix(err.Error(), "held: no response from client") {
+		t.Fatalf("first Reverse error = %v, want a timeout for client held", err)
+	}
+	late := nextForward(t, forward)
+
+	reverseTimeout = time.Minute
 	errs := make(chan error, 1)
 	go func() {
-		errs <- s.Reverse(nil, second, "127.0.0.1", 81)
+		errs <- s.Reverse(nil, 4445, "127.0.0.1", 81)
 	}()
-
+	var tid int
 	select {
 	case tid = <-forward:
-	case <-time.After(5 * time.Second):
-		t.Fatal("client did not get the third FORWARD message")
+	case err := <-errs:
+		t.Fatalf("second Reverse error = %v, want a new request", err)
 	}
+
+	// the late answer still counts, and it does not end the second request
+	want := []minitunnel.ReverseTunnel{{Source: 4444, Host: "127.0.0.1", Dest: 80}}
+	answers <- late
+	polltest.Until(t, "the first tunnel is listed", func() bool {
+		got, err := s.ListReverses("held")
+		return err == nil && reflect.DeepEqual(got, want)
+	})
+	s.clientLock.Lock()
+	pending := c.reversePending
+	s.clientLock.Unlock()
+	if !pending {
+		t.Error("the late answer ended the second request")
+	}
+
 	answers <- tid
-
 	if err := <-errs; err != nil {
-		t.Fatalf("third Reverse: %v", err)
+		t.Fatalf("second Reverse: %v", err)
 	}
-
-	got, err := s.ListReverses("held")
-	if err != nil {
-		t.Fatalf("ListReverses(held): %v", err)
-	}
-	want := []minitunnel.ReverseTunnel{
-		{Source: first, Host: "127.0.0.1", Dest: 80},
-		{Source: second, Host: "127.0.0.1", Dest: 81},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("ListReverses(held) = %v, want %v", got, want)
+	want = append(want, minitunnel.ReverseTunnel{Source: 4445, Host: "127.0.0.1", Dest: 81})
+	if got, err := s.ListReverses("held"); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ListReverses(held) = %v, %v, want %v", got, err, want)
 	}
 }
 
