@@ -212,6 +212,11 @@ not an external runtime. Each container gets its own PID, network, mount, and
 IPC namespaces, a chroot into a root filesystem, cgroup limits, and a reduced
 set of root capabilities.
 
+!!! warning "A container isolates less than a KVM VM"
+    A container shares the kernel of the host and has no user namespace, and
+    its root user keeps capabilities such as `CAP_NET_ADMIN`, `CAP_MKNOD`, and
+    `CAP_DAC_READ_SEARCH`. Use a KVM VM for code that you do not trust.
+
 A container needs at least a root filesystem (`vm config filesystem`) with the
 usual top-level directories (for example `/dev`, `/proc`, and `/sys`). It also
 needs an executable in the filesystem to run as PID 1 (`vm config init`,
@@ -331,8 +336,10 @@ the container and then waits, frozen through its cgroup, with the VM in
 `BUILDING`. `vm start` thaws the cgroup, and the shim execs `init`. `vm stop`
 freezes the whole container again.
 
-Each container exposes a console on a local TCP port (the `console_port` column
-of `vm info`), which miniweb uses for its browser terminal. A miniccc client
+Each container exposes a console on a TCP port of its host (the `console_port`
+column of `vm info`), which miniweb uses for its browser terminal. The port
+listens on all addresses of the host and needs no login (see
+[Security considerations](security.md#vm-consoles)). A miniccc client
 inside a container talks to minimega over a Unix socket (`cc` in the container's
 root). See [Command and Control (cc)](cc.md).
 
