@@ -271,7 +271,7 @@ Note: this configuration only applies to KVM-based VMs.`,
 		},
 		Call: wrapSimpleCLI(cliVMConfigQemuOverride),
 	},
-	{ // vm config inject
+	{ // vm config firecracker-inject
 		HelpShort: "inject files into the disk of a Firecracker VM",
 		HelpLong: `
 Inject files into the first disk of a Firecracker VM when it launches. The
@@ -281,22 +281,22 @@ requires snapshot true.
 To copy files or directories, specify a partition and one or more src:dst
 pairs:
 
-	vm config inject 1 miniccc:/usr/local/bin/miniccc
+	vm config firecracker-inject 1 miniccc:/usr/local/bin/miniccc
 
 To delete files or directories, use the delete keyword:
 
-	vm config inject delete 1 /etc/motd
+	vm config firecracker-inject delete 1 /etc/motd
 
 Use partition 0 for a disk that has a filesystem but no partition table.
 Relative source paths are relative to the files directory (-filepath).
 
-Each call adds entries, which are applied in order. Calling vm config inject
-with no arguments prints the entries, and "clear vm config inject" removes
-them.
+Each call adds entries, which are applied in order. Calling vm config
+firecracker-inject with no arguments prints the entries, and "clear vm config
+firecracker-inject" removes them.
 
 Note: this configuration only applies to Firecracker-based VMs.`,
 		Patterns: []string{
-			"vm config inject [injectspec]...",
+			"vm config firecracker-inject [injectspec]...",
 		},
 		Call: wrapSimpleCLI(cliVMConfigInject),
 	},

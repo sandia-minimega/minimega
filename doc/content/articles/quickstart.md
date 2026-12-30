@@ -186,7 +186,7 @@ nothing set, it shows the defaults:
     PCI:              false
     Entropy:          true
     Vsock CID:        3
-    Snapshot:
+    Restore:
     Clone:            false
     Scratch:
     Injects:          []

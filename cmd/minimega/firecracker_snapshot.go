@@ -1035,10 +1035,10 @@ func fcCheckSnapshot(prefix string, info fcSnapshotInfo, cfg VMConfig, host fcSn
 	}
 
 	if cfg.KernelPath == "" {
-		fail("firecracker-snapshot needs vm config kernel to boot the VM again after a guest reboot")
+		fail("firecracker-restore needs vm config kernel to boot the VM again after a guest reboot")
 	}
 	if len(cfg.Injects) > 0 {
-		fail("vm config inject does not apply to a restore: clear vm config inject")
+		fail("vm config firecracker-inject does not apply to a restore: clear vm config firecracker-inject")
 	}
 
 	if info.Arch != host.Arch {
@@ -1466,8 +1466,8 @@ func writeFirecrackerRestore(w io.Writer, vm VM, dst string, useIOM bool) error 
 		snap, _ = filepath.Rel(*f_iomBase, dst)
 	}
 
-	fmt.Fprintf(w, "clear vm config inject\n")
-	fmt.Fprintf(w, "vm config firecracker-snapshot %v\n", snap)
+	fmt.Fprintf(w, "clear vm config firecracker-inject\n")
+	fmt.Fprintf(w, "vm config firecracker-restore %v\n", snap)
 	if len(diskConfigs) > 0 {
 		fmt.Fprintf(w, "vm config disks %s\n", diskConfigs.String())
 	}

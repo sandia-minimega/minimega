@@ -71,7 +71,7 @@ func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) 
 		fail("firecracker VMs do not support virtio ports: clear vm config virtio-ports")
 	}
 	if kvm.MigratePath != "" {
-		fail("firecracker VMs do not support vm config state: use firecracker-snapshot")
+		fail("firecracker VMs do not support vm config state: use firecracker-restore")
 	}
 	for i, nic := range base.Networks {
 		if nic.QinQ {
@@ -85,15 +85,15 @@ func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) 
 		fail("%v", err)
 	}
 	if len(fc.Injects) > 0 && len(kvm.Disks) > 0 && kvm.Disks[0].ReadOnly {
-		fail("vm config inject needs a writable disk 0: disk 0 has option ro")
+		fail("vm config firecracker-inject needs a writable disk 0: disk 0 has option ro")
 	}
 	if _, err := fcParseSize(fc.FirecrackerScratch); err != nil {
 		fail("firecracker-scratch: %v", err)
 	}
 	for _, v := range []struct{ key, val string }{
 		{"firecracker-path", fc.FirecrackerPath},
-		{"jailer-path", fc.JailerPath},
-		{"firecracker-snapshot", fc.FirecrackerSnapshotPath},
+		{"firecracker-jailer-path", fc.JailerPath},
+		{"firecracker-restore", fc.FirecrackerSnapshotPath},
 	} {
 		if strings.ContainsFunc(v.val, unicode.IsSpace) {
 			fail("vm config %v %q has white space, which firecracker VMs do not support", v.key, v.val)
@@ -147,7 +147,7 @@ func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) 
 		}
 	}
 	if fc.FirecrackerClone && fc.FirecrackerSnapshotPath == "" {
-		warnings = append(warnings, fmt.Sprintf("VM %v: firecracker-clone has no effect without firecracker-snapshot", name))
+		warnings = append(warnings, fmt.Sprintf("VM %v: firecracker-clone has no effect without firecracker-restore", name))
 	}
 	for i, nic := range base.Networks {
 		if nic.Driver != "" && nic.Driver != DefaultKVMDriver && !strings.HasPrefix(nic.Driver, "virtio") {

@@ -232,7 +232,7 @@ func TestQueuedVMsFirecrackerSnapshotFiles(t *testing.T) {
 }
 
 // TestGetFilesFirecrackerInjects checks that a host fetches the source files of
-// "vm config inject" that it can get from the mesh.
+// "vm config firecracker-inject" that it can get from the mesh.
 func TestGetFilesFirecrackerInjects(t *testing.T) {
 	oldFiles, oldGet := *f_iomBase, getFile
 	t.Cleanup(func() { *f_iomBase, getFile = oldFiles, oldGet })

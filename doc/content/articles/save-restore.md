@@ -12,7 +12,7 @@ namespace and also writes a script that relaunches them.
 
 The file names and the `vm config state` steps on this page are for KVM VMs. A
 Firecracker VM saves to different files and restores with
-`vm config firecracker-snapshot`, see
+`vm config firecracker-restore`, see
 [Firecracker VMs](firecracker.md#save-and-restore).
 
 Saving captures running state. Snapshot mode and the `disk` API manage disk

@@ -684,8 +684,8 @@ func TestFCCheckSnapshot(t *testing.T) {
 		want string // empty for no error
 	}{
 		{name: "vm_type", info: func(i *fcSnapshotInfo) { i.VMType = "kvm" }, want: "is not a Firecracker snapshot"},
-		{name: "kernel", cfg: func(c *VMConfig) { c.KernelPath = "" }, want: "firecracker-snapshot needs vm config kernel"},
-		{name: "inject", cfg: func(c *VMConfig) { c.Injects = FCInjects{{Partition: 1, Src: "/a", Dst: "/b"}} }, want: "vm config inject does not apply"},
+		{name: "kernel", cfg: func(c *VMConfig) { c.KernelPath = "" }, want: "firecracker-restore needs vm config kernel"},
+		{name: "inject", cfg: func(c *VMConfig) { c.Injects = FCInjects{{Partition: 1, Src: "/a", Dst: "/b"}} }, want: "vm config firecracker-inject does not apply"},
 		{name: "arch", info: func(i *fcSnapshotInfo) { i.Arch = "aarch64" }, want: "is for aarch64, but this host is x86_64"},
 		{name: "format major", host: func(h *fcSnapshotHost) { h.SnapshotVersion = fcVersion{13, 0, 0} }, want: "the major versions must be the same"},
 		{name: "format minor", info: func(i *fcSnapshotInfo) { i.SnapshotVersion = "v12.1.0" }, want: "the snapshot minor version must not be higher"},
@@ -1443,8 +1443,8 @@ func TestWriteFirecrackerRestore(t *testing.T) {
 	if !strings.HasPrefix(out, "clear vm config\n") || !strings.Contains(out, "vm config kernel /images/vmlinux\n") {
 		t.Errorf("output does not start with clear vm config and the VM config:\n%v", out)
 	}
-	wantEnd := "clear vm config inject\n" +
-		"vm config firecracker-snapshot saved/ns1/fc1\n" +
+	wantEnd := "clear vm config firecracker-inject\n" +
+		"vm config firecracker-restore saved/ns1/fc1\n" +
 		"vm config disks file:saved/ns1/fc1.hdd file:saved/ns1/fc1.hdd1,unsafe /images/shared.squashfs,ro\n" +
 		"vm launch firecracker \"fc1\"\n\n"
 	if !strings.HasSuffix(out, wantEnd) {
@@ -1455,8 +1455,8 @@ func TestWriteFirecrackerRestore(t *testing.T) {
 	if err := writeFirecrackerRestore(&buf, vm, "/saves/fc1", false); err != nil {
 		t.Fatalf("writeFirecrackerRestore() = %v", err)
 	}
-	wantEnd = "clear vm config inject\n" +
-		"vm config firecracker-snapshot /saves/fc1\n" +
+	wantEnd = "clear vm config firecracker-inject\n" +
+		"vm config firecracker-restore /saves/fc1\n" +
 		"vm config disks /saves/fc1.hdd /saves/fc1.hdd1,unsafe /images/shared.squashfs,ro\n" +
 		"vm launch firecracker \"fc1\"\n\n"
 	if out := buf.String(); !strings.HasSuffix(out, wantEnd) {

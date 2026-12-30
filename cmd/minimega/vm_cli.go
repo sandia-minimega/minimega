@@ -482,13 +482,13 @@ will fail.
 
 To restore a Firecracker VM, use the same vm config as the saved VM, but with
 each writable disk replaced by its saved file and "vm config
-firecracker-snapshot" set:
+firecracker-restore" set:
 
 	vm config disk saved/foo.hdd
-	vm config firecracker-snapshot saved/foo
+	vm config firecracker-restore saved/foo
 	vm launch firecracker foo
 
-See "vm config firecracker-snapshot" for the requirements. KVM and Firecracker
+See "vm config firecracker-restore" for the requirements. KVM and Firecracker
 saves are not interchangeable.
 
 Note: vm save is currently supported for KVM and Firecracker VMs only. Android
@@ -559,9 +559,9 @@ Other VM types are not supported.`,
 		HelpLong: `
 Rebuild the disks of one or more Firecracker VMs from their configuration, as
 "vm launch" did, discarding everything that the guest wrote. Files from "vm
-config inject" are injected again. The VMs must be in the quit or error state,
-and the next "vm start" uses the fresh disks. See "vm start" for a full
-description of allowable targets.
+config firecracker-inject" are injected again. The VMs must be in the quit or
+error state, and the next "vm start" uses the fresh disks. See "vm start" for a
+full description of allowable targets.
 
 This only works with snapshot true. With snapshot false, the VM writes to the
 image itself, so there is nothing to rebuild the disk from.

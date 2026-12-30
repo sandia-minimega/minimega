@@ -131,7 +131,7 @@ func TestSaveVMConfigOnlyFirecracker(t *testing.T) {
 		"vm config kernel /images/vmlinux\n",
 		"vm config initrd /images/initrd\n",
 		"vm config firecracker-pci true\n",
-		"vm config vsock-cid 7\n",
+		"vm config firecracker-vsock-cid 7\n",
 	} {
 		if !strings.Contains(out, line) {
 			t.Errorf("output does not contain %q:\n%v", line, out)

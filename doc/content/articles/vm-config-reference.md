@@ -113,14 +113,14 @@ Android VMs also honor the common fields and, for the backend QEMU, the KVM
 | Field | Type | Default | Meaning | Reference |
 |---|---|---|---|---|
 | `firecracker-path` | host path or name | `firecracker` on `PATH` | Firecracker binary. | [`vm config firecracker-path`](../reference/minimega.md#vm-config-firecracker-path) |
-| `jailer-path` | host path or name | `jailer` on `PATH` | Jailer binary. It must have the same version as the Firecracker binary. | [`vm config jailer-path`](../reference/minimega.md#vm-config-jailer-path) |
+| `firecracker-jailer-path` | host path or name | `jailer` on `PATH` | Jailer binary. It must have the same version as the Firecracker binary. | [`vm config firecracker-jailer-path`](../reference/minimega.md#vm-config-firecracker-jailer-path) |
 | `firecracker-pci` | boolean | `false` | Use the PCI transport, which raises the device limit from 17 to 31. The guest kernel must support PCI. | [`vm config firecracker-pci`](../reference/minimega.md#vm-config-firecracker-pci) |
 | `firecracker-entropy` | boolean | `true` | Add a virtio entropy device. | [`vm config firecracker-entropy`](../reference/minimega.md#vm-config-firecracker-entropy) |
 | `firecracker-scratch` | size | none | Add an empty writable disk of this size, for example `64M`, as the last disk. | [`vm config firecracker-scratch`](../reference/minimega.md#vm-config-firecracker-scratch) |
-| `vsock-cid` | integer | `3` | Guest CID of the vsock device, from 3 to 4294967294. VMs can share a CID. | [`vm config vsock-cid`](../reference/minimega.md#vm-config-vsock-cid) |
-| `firecracker-snapshot` | path | none | Save from `vm save` to restore at launch, instead of booting. | [`vm config firecracker-snapshot`](../reference/minimega.md#vm-config-firecracker-snapshot) |
-| `firecracker-clone` | boolean | `false` | Give a VM that restores `firecracker-snapshot` its own MAC addresses and hostname. | [`vm config firecracker-clone`](../reference/minimega.md#vm-config-firecracker-clone) |
-| `inject <partition> <src>:<dst> ...` | list | none | Files to copy into the first disk at launch. Partition `0` is the whole disk. `inject delete <partition> <path>` removes a file. | [`vm config inject`](../reference/minimega.md#vm-config-inject) |
+| `firecracker-vsock-cid` | integer | `3` | Guest CID of the vsock device, from 3 to 4294967294. VMs can share a CID. | [`vm config firecracker-vsock-cid`](../reference/minimega.md#vm-config-firecracker-vsock-cid) |
+| `firecracker-restore` | path | none | Save from `vm save` to restore at launch, instead of booting. | [`vm config firecracker-restore`](../reference/minimega.md#vm-config-firecracker-restore) |
+| `firecracker-clone` | boolean | `false` | Give a VM restored with `firecracker-restore` its own MAC addresses and hostname. | [`vm config firecracker-clone`](../reference/minimega.md#vm-config-firecracker-clone) |
+| `firecracker-inject <partition> <src>:<dst> ...` | list | none | Files to copy into the first disk at launch. Partition `0` is the whole disk. `firecracker-inject delete <partition> <path>` removes a file. | [`vm config firecracker-inject`](../reference/minimega.md#vm-config-firecracker-inject) |
 
 Firecracker VMs also use the KVM fields `kernel` (required), `initrd`,
 `append`, and `disks`. The disk interface is ignored, and a diskspec can end

@@ -91,7 +91,7 @@ type FirecrackerConfig struct {
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: "jailer"
-	JailerPath string `config:"jailer-path" path:"false"`
+	JailerPath string `config:"firecracker-jailer-path" path:"false"`
 
 	// Enable or disable PCI for the VM's devices (Firecracker's --enable-pci
 	// flag). With PCI a VM can have 31 devices instead of 17, but the guest
@@ -116,7 +116,7 @@ type FirecrackerConfig struct {
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: 3
-	VsockCID uint64 `config:"vsock-cid" validate:"validVsockCID"`
+	VsockCID uint64 `config:"firecracker-vsock-cid" validate:"validVsockCID"`
 
 	// Restore the VM from a Firecracker snapshot instead of booting it. The
 	// value is the filename that was given to vm save, relative to the files
@@ -131,7 +131,7 @@ type FirecrackerConfig struct {
 	// with one writable disk that was saved with "vm save foo bar":
 	//
 	// 	vm config disk bar.hdd
-	// 	vm config firecracker-snapshot bar
+	// 	vm config firecracker-restore bar
 	//
 	// Keep vm config kernel set, because after a guest reboot vm start boots
 	// the disk with that kernel instead of loading the snapshot again. NIC
@@ -148,9 +148,9 @@ type FirecrackerConfig struct {
 	// firecracker-clone to give each VM its own MACs and hostname.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
-	FirecrackerSnapshotPath string `config:"firecracker-snapshot" path:"false"`
+	FirecrackerSnapshotPath string `config:"firecracker-restore" path:"false"`
 
-	// Give a VM restored from firecracker-snapshot its own identity, so that
+	// Give a VM restored with firecracker-restore its own identity, so that
 	// many VMs can be launched from one snapshot.
 	//
 	// A clone launches with its NICs disconnected. Once it is started and
@@ -182,7 +182,7 @@ type FirecrackerConfig struct {
 
 	// Files to inject into the first disk at launch, handler is not generated
 	// by vmconfiger.
-	Injects FCInjects `config:"inject"`
+	Injects FCInjects `config:"firecracker-inject"`
 }
 
 type FirecrackerVM struct {
@@ -272,7 +272,7 @@ func (vm *FirecrackerConfig) String() string {
 	fmt.Fprintf(w, "PCI:\t%v\n", vm.FirecrackerPCI)
 	fmt.Fprintf(w, "Entropy:\t%v\n", vm.FirecrackerEntropy)
 	fmt.Fprintf(w, "Vsock CID:\t%v\n", vm.VsockCID)
-	fmt.Fprintf(w, "Snapshot:\t%v\n", vm.FirecrackerSnapshotPath)
+	fmt.Fprintf(w, "Restore:\t%v\n", vm.FirecrackerSnapshotPath)
 	fmt.Fprintf(w, "Clone:\t%v\n", vm.FirecrackerClone)
 	fmt.Fprintf(w, "Scratch:\t%v\n", vm.FirecrackerScratch)
 	fmt.Fprintf(w, "Injects:\t%v\n", vm.Injects)
@@ -283,7 +283,7 @@ func (vm *FirecrackerConfig) String() string {
 
 func validVsockCID(_ VMConfig, cid uint64) error {
 	if cid < MinVsockCID || cid > MaxVsockCID {
-		return fmt.Errorf("vsock-cid must be in range %d-%d", MinVsockCID, MaxVsockCID)
+		return fmt.Errorf("firecracker-vsock-cid must be in range %d-%d", MinVsockCID, MaxVsockCID)
 	}
 
 	return nil
@@ -499,7 +499,7 @@ func (vm *FirecrackerVM) launch(first bool) error {
 		return vm.setErrorf("%v", err)
 	}
 	if len(vm.Injects) > 0 && len(vm.Disks) == 0 {
-		return vm.setErrorf("vm config inject needs a disk")
+		return vm.setErrorf("vm config firecracker-inject needs a disk")
 	}
 
 	fcBin, jailerBin, err := fcCheckHost(vm.FirecrackerPath, vm.JailerPath)

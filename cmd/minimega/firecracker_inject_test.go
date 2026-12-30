@@ -92,7 +92,7 @@ func TestFCCheckInjects(t *testing.T) {
 	if err := fcCheckInjects(false, nil); err != nil {
 		t.Errorf("no injects: %v", err)
 	}
-	if err := fcCheckInjects(false, injects); err == nil || err.Error() != "vm config inject needs snapshot true" {
+	if err := fcCheckInjects(false, injects); err == nil || err.Error() != "vm config firecracker-inject needs snapshot true" {
 		t.Errorf("snapshot false: error = %v", err)
 	}
 }
@@ -416,7 +416,7 @@ func TestCLIVMConfigInject(t *testing.T) {
 		t.Errorf("rows = %q, want %q", resp.Tabular, want)
 	}
 
-	if got, err := ns.vmConfig.FirecrackerConfig.Info("inject"); err != nil || got != "[1 a:/b, 1 c d:/e f, delete 2 /x]" {
+	if got, err := ns.vmConfig.FirecrackerConfig.Info("firecracker-inject"); err != nil || got != "[1 a:/b, 1 c d:/e f, delete 2 /x]" {
 		t.Errorf("Info(inject) = %q, %v", got, err)
 	}
 
@@ -432,9 +432,9 @@ func TestCLIVMConfigInject(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, line := range []string{
-		"vm config inject 1 a:/b\n",
-		"vm config inject 1 \"c d:/e f\"\n",
-		"vm config inject delete 2 /x\n",
+		"vm config firecracker-inject 1 a:/b\n",
+		"vm config firecracker-inject 1 \"c d:/e f\"\n",
+		"vm config firecracker-inject delete 2 /x\n",
 	} {
 		if !strings.Contains(buf.String(), line) {
 			t.Errorf("WriteConfig() = %q, want line %q", buf.String(), line)
@@ -449,9 +449,9 @@ func TestCLIVMConfigInject(t *testing.T) {
 		t.Errorf("round trip = %+v, want %+v", cfg.Injects, ns.vmConfig.Injects)
 	}
 
-	ns.vmConfig.Clear("inject")
+	ns.vmConfig.Clear("firecracker-inject")
 	if len(ns.vmConfig.Injects) != 0 {
-		t.Errorf("clear vm config inject left %+v", ns.vmConfig.Injects)
+		t.Errorf("clear vm config firecracker-inject left %+v", ns.vmConfig.Injects)
 	}
 	if resp, err := run(); err != nil || len(resp.Tabular) != 0 {
 		t.Errorf("after clear: %+v, %v", resp, err)

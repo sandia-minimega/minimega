@@ -25,7 +25,7 @@ as it goes.
 | 5-7 | Stop and resume, kill and relaunch, and the console logs. |
 | 8 | The three VMs share one cached image, as reflink copies on XFS or device-mapper snapshots on ext4. |
 | 9 | `snapshot false` refuses an image that another VM uses, and a qcow2 image. |
-| 10 | `vm config inject` into a partitioned raw image, `vm memory-dump`, and `vm save` followed by a restore with `vm config firecracker-snapshot`. |
+| 10 | `vm config firecracker-inject` into a partitioned raw image, `vm memory-dump`, and `vm save` followed by a restore with `vm config firecracker-restore`. |
 | 11-12 | `vm info` still answers during a launch of 20 VMs. After `vm kill all` and `vm flush`, no host objects are left. |
 | 13 | The `minifire` command. |
 | 14 | Ten VMs boot from one read-only squashfs image through hard links, half of them with a `firecracker-scratch` disk. |

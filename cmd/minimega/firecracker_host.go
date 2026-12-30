@@ -562,7 +562,7 @@ func checkFirecracker() {
 
 	for _, p := range []string{"/dev/loop-control", "/dev/mapper/control"} {
 		if _, err := os.Stat(p); err != nil {
-			log.Warn("%v not found, firecracker needs it for disk snapshots without reflink and for vm config inject", p)
+			log.Warn("%v not found, firecracker needs it for disk snapshots without reflink and for vm config firecracker-inject", p)
 		} else {
 			log.Info("%v found", p)
 		}

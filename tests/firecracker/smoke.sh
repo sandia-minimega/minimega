@@ -519,7 +519,7 @@ echo "minifire inject test $(date +%s) $$" >"$inject_src"
 
 mm "vm config disk ${PART}"
 mm "vm config append root=/dev/vda1"
-mm "vm config inject 1 ${inject_src}:/etc/minifire-test"
+mm "vm config firecracker-inject 1 ${inject_src}:/etc/minifire-test"
 mm "vm config net ${VLAN},$(guest_mac 4)"
 mm "vm launch firecracker fc4"
 wait_state fc4 BUILDING 120
@@ -545,7 +545,7 @@ INJECT_MNT=""
 losetup -d "$INJECT_LOOP"
 INJECT_LOOP=""
 
-mm "clear vm config inject"
+mm "clear vm config firecracker-inject"
 mm "vm flush"
 wait_for 30 "fc4 is flushed" vm_absent fc4
 
@@ -589,7 +589,7 @@ base_config
 mm "vm config disk ${SNAP}.hdd"
 mm "vm config backchannel true"
 mm "vm config net ${VLAN},$(guest_mac 1)"
-mm "vm config firecracker-snapshot ${SNAP}"
+mm "vm config firecracker-restore ${SNAP}"
 mm "vm launch firecracker fcr"
 wait_state fcr BUILDING 120
 mm "vm start fcr"
@@ -600,7 +600,7 @@ fcr_uuid="$(vm_field fcr uuid)"
 [[ -n "$fcr_uuid" ]] || fail "no UUID for fcr"
 wait_for 90 "restored fcr (${fcr_uuid}) is a cc client" cc_has_client "$fcr_uuid"
 echo "restored fcr is a cc client"
-mm "clear vm config firecracker-snapshot"
+mm "clear vm config firecracker-restore"
 
 # ---------------------------------------------------------------------------
 step "11. launch and start 20 VMs"
@@ -953,7 +953,7 @@ mm "vm config kernel ${KERNEL}"
 mm "vm config disk ${MINIMAL},ro"
 mm "vm config backchannel true"
 mm "vm config append root=/dev/vda ro rootfstype=squashfs init=/init"
-mm "vm config firecracker-snapshot ${CSNAP}"
+mm "vm config firecracker-restore ${CSNAP}"
 mm "vm config firecracker-clone true"
 for i in $(seq 1 "$CLONES"); do
     mm "vm config net ${VLAN},$(clone_mac "$i")"

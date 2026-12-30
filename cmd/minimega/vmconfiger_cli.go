@@ -496,7 +496,7 @@ Default: "firecracker"
 		}),
 	},
 	{
-		HelpShort: "configures jailer-path",
+		HelpShort: "configures firecracker-jailer-path",
 		HelpLong: `Set the Firecracker jailer binary to use, either a path or the name of
 a binary in PATH. The jailer and Firecracker must be the same version.
 
@@ -505,7 +505,7 @@ Note: this configuration only applies to Firecracker-based VMs.
 Default: "jailer"
 `,
 		Patterns: []string{
-			"vm config jailer-path [value]",
+			"vm config firecracker-jailer-path [value]",
 		},
 
 		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
@@ -567,7 +567,7 @@ Default: true
 		}),
 	},
 	{
-		HelpShort: "configures vsock-cid",
+		HelpShort: "configures firecracker-vsock-cid",
 		HelpLong: `Set the guest CID (context ID) of the VM's vsock device, from 3 to
 4294967294. Each VM has its own vsock device, so VMs can share a CID.
 
@@ -576,7 +576,7 @@ Note: this configuration only applies to Firecracker-based VMs.
 Default: 3
 `,
 		Patterns: []string{
-			"vm config vsock-cid [value]",
+			"vm config firecracker-vsock-cid [value]",
 		},
 
 		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
@@ -600,7 +600,7 @@ Default: 3
 		}),
 	},
 	{
-		HelpShort: "configures firecracker-snapshot",
+		HelpShort: "configures firecracker-restore",
 		HelpLong: `Restore the VM from a Firecracker snapshot instead of booting it. The
 value is the filename that was given to vm save, relative to the files
 directory unless absolute. vm launch loads the snapshot and vm start
@@ -614,7 +614,7 @@ is restored from <filename>.scratch on its own. For example, for a VM
 with one writable disk that was saved with "vm save foo bar":
 
 	vm config disk bar.hdd
-	vm config firecracker-snapshot bar
+	vm config firecracker-restore bar
 
 Keep vm config kernel set, because after a guest reboot vm start boots
 the disk with that kernel instead of loading the snapshot again. NIC
@@ -633,7 +633,7 @@ firecracker-clone to give each VM its own MACs and hostname.
 Note: this configuration only applies to Firecracker-based VMs.
 `,
 		Patterns: []string{
-			"vm config firecracker-snapshot [value]",
+			"vm config firecracker-restore [value]",
 		},
 
 		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
@@ -649,7 +649,7 @@ Note: this configuration only applies to Firecracker-based VMs.
 	},
 	{
 		HelpShort: "configures firecracker-clone",
-		HelpLong: `Give a VM restored from firecracker-snapshot its own identity, so that
+		HelpLong: `Give a VM restored with firecracker-restore its own identity, so that
 many VMs can be launched from one snapshot.
 
 A clone launches with its NICs disconnected. Once it is started and
@@ -1524,13 +1524,13 @@ Default: empty map
 			"clear vm config <firecracker-pci,>",
 			"clear vm config <firecracker-path,>",
 			"clear vm config <firecracker-scratch,>",
-			"clear vm config <firecracker-snapshot,>",
+			"clear vm config <firecracker-restore,>",
 			"clear vm config <android-grpc-base-port,>",
 			"clear vm config <hostname,>",
 			"clear vm config <init,>",
 			"clear vm config <initrd,>",
-			"clear vm config <inject,>",
-			"clear vm config <jailer-path,>",
+			"clear vm config <firecracker-inject,>",
+			"clear vm config <firecracker-jailer-path,>",
 			"clear vm config <kernel,>",
 			"clear vm config <machine,>",
 			"clear vm config <memory,>",
@@ -1556,7 +1556,7 @@ Default: empty map
 			"clear vm config <vga,>",
 			"clear vm config <virtio-ports,>",
 			"clear vm config <volume,>",
-			"clear vm config <vsock-cid,>",
+			"clear vm config <firecracker-vsock-cid,>",
 			"clear vm config <android-writable-system,>",
 		},
 		Call: wrapSimpleCLI(func(ns *Namespace, c *minicli.Command, r *minicli.Response) error {
@@ -1999,7 +1999,7 @@ func (v *FirecrackerConfig) Info(field string) (string, error) {
 	if field == "firecracker-path" {
 		return v.FirecrackerPath, nil
 	}
-	if field == "jailer-path" {
+	if field == "firecracker-jailer-path" {
 		return v.JailerPath, nil
 	}
 	if field == "firecracker-pci" {
@@ -2008,10 +2008,10 @@ func (v *FirecrackerConfig) Info(field string) (string, error) {
 	if field == "firecracker-entropy" {
 		return strconv.FormatBool(v.FirecrackerEntropy), nil
 	}
-	if field == "vsock-cid" {
+	if field == "firecracker-vsock-cid" {
 		return strconv.FormatUint(v.VsockCID, 10), nil
 	}
-	if field == "firecracker-snapshot" {
+	if field == "firecracker-restore" {
 		return v.FirecrackerSnapshotPath, nil
 	}
 	if field == "firecracker-clone" {
@@ -2020,7 +2020,7 @@ func (v *FirecrackerConfig) Info(field string) (string, error) {
 	if field == "firecracker-scratch" {
 		return v.FirecrackerScratch, nil
 	}
-	if field == "inject" {
+	if field == "firecracker-inject" {
 		return fmt.Sprintf("%v", v.Injects), nil
 	}
 
@@ -2031,7 +2031,7 @@ func (v *FirecrackerConfig) Clear(mask string) {
 	if mask == Wildcard || mask == "firecracker-path" {
 		v.FirecrackerPath = "firecracker"
 	}
-	if mask == Wildcard || mask == "jailer-path" {
+	if mask == Wildcard || mask == "firecracker-jailer-path" {
 		v.JailerPath = "jailer"
 	}
 	if mask == Wildcard || mask == "firecracker-pci" {
@@ -2040,10 +2040,10 @@ func (v *FirecrackerConfig) Clear(mask string) {
 	if mask == Wildcard || mask == "firecracker-entropy" {
 		v.FirecrackerEntropy = true
 	}
-	if mask == Wildcard || mask == "vsock-cid" {
+	if mask == Wildcard || mask == "firecracker-vsock-cid" {
 		v.VsockCID = 3
 	}
-	if mask == Wildcard || mask == "firecracker-snapshot" {
+	if mask == Wildcard || mask == "firecracker-restore" {
 		v.FirecrackerSnapshotPath = ""
 	}
 	if mask == Wildcard || mask == "firecracker-clone" {
@@ -2052,7 +2052,7 @@ func (v *FirecrackerConfig) Clear(mask string) {
 	if mask == Wildcard || mask == "firecracker-scratch" {
 		v.FirecrackerScratch = ""
 	}
-	if mask == Wildcard || mask == "inject" {
+	if mask == Wildcard || mask == "firecracker-inject" {
 		v.Injects = nil
 	}
 }
@@ -2062,7 +2062,7 @@ func (v *FirecrackerConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config firecracker-path %v\n", v.FirecrackerPath)
 	}
 	if v.JailerPath != "jailer" {
-		fmt.Fprintf(w, "vm config jailer-path %v\n", v.JailerPath)
+		fmt.Fprintf(w, "vm config firecracker-jailer-path %v\n", v.JailerPath)
 	}
 	if v.FirecrackerPCI != false {
 		fmt.Fprintf(w, "vm config firecracker-pci %t\n", v.FirecrackerPCI)
@@ -2071,10 +2071,10 @@ func (v *FirecrackerConfig) WriteConfig(w io.Writer) error {
 		fmt.Fprintf(w, "vm config firecracker-entropy %t\n", v.FirecrackerEntropy)
 	}
 	if v.VsockCID != 3 {
-		fmt.Fprintf(w, "vm config vsock-cid %v\n", v.VsockCID)
+		fmt.Fprintf(w, "vm config firecracker-vsock-cid %v\n", v.VsockCID)
 	}
 	if v.FirecrackerSnapshotPath != "" {
-		fmt.Fprintf(w, "vm config firecracker-snapshot %v\n", v.FirecrackerSnapshotPath)
+		fmt.Fprintf(w, "vm config firecracker-restore %v\n", v.FirecrackerSnapshotPath)
 	}
 	if v.FirecrackerClone != false {
 		fmt.Fprintf(w, "vm config firecracker-clone %t\n", v.FirecrackerClone)
@@ -2105,22 +2105,22 @@ func (v *FirecrackerConfig) ReadConfig(r io.Reader, ns string, vmConfig *VMConfi
 		switch field {
 		case "firecracker-path":
 			v.FirecrackerPath = config[1]
-		case "jailer-path":
+		case "firecracker-jailer-path":
 			v.JailerPath = config[1]
 		case "firecracker-pci":
 			v.FirecrackerPCI, _ = strconv.ParseBool(config[1])
 		case "firecracker-entropy":
 			v.FirecrackerEntropy, _ = strconv.ParseBool(config[1])
-		case "vsock-cid":
+		case "firecracker-vsock-cid":
 			v.VsockCID, _ = strconv.ParseUint(config[1], 10, 64)
-		case "firecracker-snapshot":
+		case "firecracker-restore":
 			v.FirecrackerSnapshotPath = config[1]
 		case "firecracker-clone":
 			v.FirecrackerClone, _ = strconv.ParseBool(config[1])
 		case "firecracker-scratch":
 			v.FirecrackerScratch = config[1]
-		case "inject":
-			if err := v.ReadFieldConfig(strings.NewReader(line), "inject", ns, vmConfig); err != nil {
+		case "firecracker-inject":
+			if err := v.ReadFieldConfig(strings.NewReader(line), "firecracker-inject", ns, vmConfig); err != nil {
 				return err
 			}
 		}

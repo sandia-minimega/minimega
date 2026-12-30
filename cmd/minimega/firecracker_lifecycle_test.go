@@ -55,7 +55,7 @@ func TestFCValidateConfigErrors(t *testing.T) {
 		{name: "cdrom", edit: func(c *VMConfig) { c.CdromPath = "x.iso" }, want: "CD-ROM"},
 		{name: "serial ports", edit: func(c *VMConfig) { c.SerialPorts = 1 }, want: "serial ports"},
 		{name: "virtio ports", edit: func(c *VMConfig) { c.VirtioPorts = "foo" }, want: "virtio ports"},
-		{name: "migrate", edit: func(c *VMConfig) { c.MigratePath = "x.state" }, want: "use firecracker-snapshot"},
+		{name: "migrate", edit: func(c *VMConfig) { c.MigratePath = "x.state" }, want: "use firecracker-restore"},
 		{name: "qinq", edit: func(c *VMConfig) { c.Networks = NetConfigs{{VLAN: 1, QinQ: true}} }, want: "QinQ: NIC 0"},
 		{name: "bond", edit: func(c *VMConfig) { c.Bonds = BondConfigs{{Name: "b0"}} }, want: "bonds"},
 		{
@@ -76,7 +76,7 @@ func TestFCValidateConfigErrors(t *testing.T) {
 				c.Disks = DiskConfigs{{Path: "root.squashfs", ReadOnly: true}}
 				c.Injects = FCInjects{{Partition: 1, Src: "a", Dst: "/a"}}
 			},
-			want: "vm config inject needs a writable disk 0: disk 0 has option ro",
+			want: "vm config firecracker-inject needs a writable disk 0: disk 0 has option ro",
 		},
 		{
 			name: "inject with ro disk 1",
@@ -100,14 +100,14 @@ func TestFCValidateConfigErrors(t *testing.T) {
 			want: `vm config firecracker-path "/opt/fc bin/firecracker" has white space`,
 		},
 		{
-			name: "jailer-path with tab",
+			name: "firecracker-jailer-path with tab",
 			edit: func(c *VMConfig) { c.JailerPath = "/opt/fc\tbin/jailer" },
-			want: `vm config jailer-path "/opt/fc\tbin/jailer" has white space`,
+			want: `vm config firecracker-jailer-path "/opt/fc\tbin/jailer" has white space`,
 		},
 		{
-			name: "firecracker-snapshot with space",
+			name: "firecracker-restore with space",
 			edit: func(c *VMConfig) { c.FirecrackerSnapshotPath = "/images/base snapshot" },
-			want: `vm config firecracker-snapshot "/images/base snapshot" has white space`,
+			want: `vm config firecracker-restore "/images/base snapshot" has white space`,
 		},
 		{name: "snapshot without space", edit: func(c *VMConfig) { c.FirecrackerSnapshotPath = "/images/base_snapshot" }},
 		{

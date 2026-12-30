@@ -221,13 +221,13 @@ func TestFirecrackerConfigDefaults(t *testing.T) {
 	cfg := NewVMConfig()
 
 	tests := map[string]string{
-		"firecracker-entropy":  "true",
-		"firecracker-pci":      "false",
-		"firecracker-path":     "firecracker",
-		"jailer-path":          "jailer",
-		"vsock-cid":            "3",
-		"firecracker-snapshot": "",
-		"firecracker-scratch":  "",
+		"firecracker-entropy":     "true",
+		"firecracker-pci":         "false",
+		"firecracker-path":        "firecracker",
+		"firecracker-jailer-path": "jailer",
+		"firecracker-vsock-cid":   "3",
+		"firecracker-restore":     "",
+		"firecracker-scratch":     "",
 	}
 
 	for field, want := range tests {

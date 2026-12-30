@@ -63,7 +63,7 @@ needs:
   version. Use the static binaries from a
   [Firecracker release](https://github.com/firecracker-microvm/firecracker/releases).
 - `losetup`, `dmsetup`, `/dev/loop-control`, and `/dev/mapper/control`, for
-  device-mapper snapshots and for `vm config inject`.
+  device-mapper snapshots and for `vm config firecracker-inject`.
 - `setfacl`, for disks with `vm config snapshot false`.
 
 minimega runs the jailer as root, so the group and other users must not be able
@@ -81,7 +81,7 @@ down a host with many VMs. The
 section of the Docker guide has the fixes. Firecracker is optional, so these
 checks only warn, and they only look at `firecracker` and `jailer` in `$PATH`.
 `vm launch` checks the binaries that `vm config firecracker-path` and
-`vm config jailer-path` name, and fails if something is wrong.
+`vm config firecracker-jailer-path` name, and fails if something is wrong.
 
 ### The Firecracker directory
 
@@ -167,12 +167,13 @@ blocks that the guest writes. The minimal guest boots this way.
 
 ### Injecting files
 
-`vm config inject` copies files into the first disk of each VM at launch, or
-deletes files from it. It changes the VM's own disk, never the image:
+`vm config firecracker-inject` copies files into the first disk of each VM at
+launch, or deletes files from it. It changes the VM's own disk, never the
+image:
 
 ```minimega
-vm config inject 1 miniccc:/usr/local/bin/miniccc
-vm config inject delete 1 /etc/motd
+vm config firecracker-inject 1 miniccc:/usr/local/bin/miniccc
+vm config firecracker-inject delete 1 /etc/motd
 ```
 
 The number is the partition. Use 0 for a disk that has a filesystem and no
@@ -229,10 +230,11 @@ are often still there when you launch Firecracker VMs. Start with
 `vm launch` fails for these:
 
 - `cdrom`, `serial-ports`, and `virtio-ports`
-- `state` (use `firecracker-snapshot` instead)
+- `state` (use `firecracker-restore` instead)
 - bonds, and a NIC with QinQ
 - no kernel, or fewer than 1 or more than 32 vCPUs
-- white space in `firecracker-path`, `jailer-path`, or `firecracker-snapshot`
+- white space in `firecracker-path`, `firecracker-jailer-path`, or
+  `firecracker-restore`
 
 minimega ignores the other KVM fields (`qemu`, `cpu`, `machine`, `vga`,
 `qemu-append`, and so on), a disk interface or NIC driver other than virtio,
@@ -304,8 +306,8 @@ miniccc -family vsock -port 9002
 minimega knows which VM is at the other end, so it gives miniccc the UUID of
 the VM, and a guest can't connect as another VM. The guest opens the
 connection, and miniccc reconnects by itself after a reboot, a restore, a
-memory dump, or a save. `vm config vsock-cid` sets the CID of the guest, but
-each VM has its own vsock device, so all VMs can use the same CID.
+memory dump, or a save. `vm config firecracker-vsock-cid` sets the CID of the
+guest, but each VM has its own vsock device, so all VMs can use the same CID.
 
 ## Memory dumps
 
@@ -344,7 +346,7 @@ no arguments shows `completed`. Like a memory dump, a save resets the guest's
 vsock connections, and `vm info` blocks while the snapshot is taken.
 
 To restore the VM, give a new VM the same configuration, with the saved disks
-in place of the originals, and set `vm config firecracker-snapshot`. For a VM
+in place of the originals, and set `vm config firecracker-restore`. For a VM
 that was saved to `day1`:
 
 ```minimega
@@ -353,7 +355,7 @@ vm config kernel vmlinux
 vm config disks day1.hdd
 vm config memory 256
 vm config net LAN
-vm config firecracker-snapshot day1
+vm config firecracker-restore day1
 
 vm launch firecracker fc0
 vm start fc0
@@ -377,7 +379,7 @@ A save has some limits:
 - It only loads on the same kind of host: the same architecture, CPU model, and
   host kernel. The Firecracker binary must also be able to read its snapshot
   format, which usually changes with a Firecracker upgrade.
-- `vm config inject` can't be used with a restore.
+- `vm config firecracker-inject` can't be used with a restore.
 - Don't change or remove the files while a restored VM exists, because the VM
   uses `<filename>.mem` for as long as it lives. Saving to the same name again
   is safe: it replaces the files and does not write into them.
@@ -391,7 +393,7 @@ A save has some limits:
 
 A clone is a VM that restores a save and then gets its own MACs and hostname,
 so you can start many VMs from one saved VM. Set
-`vm config firecracker-clone true` along with `vm config firecracker-snapshot`.
+`vm config firecracker-clone true` along with `vm config firecracker-restore`.
 For example, save `src`:
 
 ```minimega
@@ -408,7 +410,7 @@ vm config kernel vmlinux
 vm config disks rootfs.squashfs,ro
 vm config memory 64
 vm config net LAN
-vm config firecracker-snapshot base
+vm config firecracker-restore base
 vm config firecracker-clone true
 
 vm launch firecracker clone[1-100]
@@ -549,5 +551,5 @@ in `BUILDING`.
     - [`vm reset-disk`](../reference/minimega.md#vm-reset-disk)
     - [`vm export-disk`](../reference/minimega.md#vm-export-disk)
     - [`vm memory-dump`](../reference/minimega.md#vm-memory-dump)
-    - [`vm config inject`](../reference/minimega.md#vm-config-inject)
+    - [`vm config firecracker-inject`](../reference/minimega.md#vm-config-firecracker-inject)
     - [`disk`](../reference/minimega.md#disk)

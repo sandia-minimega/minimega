@@ -38,7 +38,8 @@ var fcWaitDev = func(dev string, timeout time.Duration) error {
 	}
 }
 
-// FCInject is one entry of vm config inject. Partition 0 is the whole disk.
+// FCInject is one entry of vm config firecracker-inject. Partition 0 is the
+// whole disk.
 type FCInject struct {
 	Partition int
 	Src, Dst  string
@@ -65,7 +66,7 @@ func (c FCInjects) String() string {
 
 func (c FCInjects) WriteConfig(w io.Writer) error {
 	for _, i := range c {
-		if _, err := fmt.Fprintf(w, "vm config inject %v\n", quoteJoin(i.args(), " ")); err != nil {
+		if _, err := fmt.Fprintf(w, "vm config firecracker-inject %v\n", quoteJoin(i.args(), " ")); err != nil {
 			return err
 		}
 	}
@@ -74,18 +75,18 @@ func (c FCInjects) WriteConfig(w io.Writer) error {
 }
 
 func (vm *FirecrackerConfig) ReadFieldConfig(r io.Reader, field, namespace string, _ *VMConfig) error {
-	if field != "inject" {
+	if field != "firecracker-inject" {
 		return nil
 	}
 
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "vm config inject ") {
+		if !strings.HasPrefix(line, "vm config firecracker-inject ") {
 			continue
 		}
 
-		injects, err := fcParseInjects(fieldsQuoteEscape(`"`, strings.TrimPrefix(line, "vm config inject ")))
+		injects, err := fcParseInjects(fieldsQuoteEscape(`"`, strings.TrimPrefix(line, "vm config firecracker-inject ")))
 		if err != nil {
 			return err
 		}
@@ -138,7 +139,7 @@ func fcParseInjects(args []string) (FCInjects, error) {
 
 func fcCheckInjects(snapshot bool, injects FCInjects) error {
 	if len(injects) > 0 && !snapshot {
-		return errors.New("vm config inject needs snapshot true")
+		return errors.New("vm config firecracker-inject needs snapshot true")
 	}
 	return nil
 }

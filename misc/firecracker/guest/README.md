@@ -94,8 +94,9 @@ guest uses about 28 MiB after boot, so 64 to 96 MiB of memory is enough.
 
 With `ro`, minimega caches the image once and hard-links the cached copy into
 the jail of each VM. No VM gets its own copy, loop device, or device-mapper
-target, and `vm config snapshot` does not apply to the disk. `vm config inject`
-needs a writable disk 0, so it does not work here.
+target, and `vm config snapshot` does not apply to the disk.
+`vm config firecracker-inject` needs a writable disk 0, so it does not work
+here.
 
 The `firecracker-scratch` line is optional. It adds an empty writable disk
 after the other disks (`/dev/vdb` here) for a guest that needs somewhere to

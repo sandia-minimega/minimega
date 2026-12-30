@@ -618,7 +618,7 @@ func TestFCValidateClone(t *testing.T) {
 	cfg.FirecrackerSnapshotPath = ""
 	cfg.Backchannel = false
 	w, err := fcValidateConfig(long, cfg)
-	if err != nil || len(w) != 1 || !strings.Contains(w[0], "firecracker-clone has no effect without firecracker-snapshot") {
+	if err != nil || len(w) != 1 || !strings.Contains(w[0], "firecracker-clone has no effect without firecracker-restore") {
 		t.Errorf("fcValidateConfig() without a snapshot = %q, %v", w, err)
 	}
 

@@ -40,7 +40,7 @@ stricter: it fails if `bonds` or
 | `kvm` (bare metal) | `baremetal true`, `baremetal-network-driver`, `kernel`, `qemu`, `machine`, `cpu`, `serial-ports`, `backchannel false` | [Bare-metal firmware](#bare-metal-firmware) |
 | `container` | `filesystem` (required), `init`, `preinit`, `hostname`, `fifos`, `volume` | [Containers](#containers) |
 | `android` | `android-avd` (required), `android-sdk`, `android-emulator`, `android-adb`, `android-avd-dir` | [Android virtual machines](#android-virtual-machines) |
-| `firecracker` | `kernel` (required), `disks`, `initrd`, `append`, `firecracker-scratch`, `firecracker-snapshot`, `inject` | [Firecracker microVMs](#firecracker-microvms) |
+| `firecracker` | `kernel` (required), `disks`, `initrd`, `append`, `firecracker-scratch`, `firecracker-restore`, `firecracker-inject` | [Firecracker microVMs](#firecracker-microvms) |
 
 The [VM config reference](vm-config-reference.md) lists every field
 with its type and default.
