@@ -56,12 +56,15 @@ func TestClearRouterParts(t *testing.T) {
 		gone  string // prefixes of the lines that go away
 		added string // the line that replaces them
 	}{
-		{"rid", "bird routerid ", "bird routerid 11.0.0.1"},
+		{"rid", "bird routerid ", "bird routerid 11.0.0.2"},
 		{"interface", "ip add ", ""},
 		{"interface 0", "ip add 0 ", ""},
-		{"interface 1 dhcp", "ip add 1 ", ""},
+		// a static address and dhcp on one interface
+		{"interface 1 dhcp", "ip add 1 dhcp", ""},
+		{"interface 1 10.0.2.1/24", "ip add 1 10.0.2.1/24", ""},
 		{"interface 2 all", "ip add 2 ", ""},
-		{"interface 7 11.0.0.1/32 lo", "ip add lo ", ""},
+		{"interface 7 11.0.0.1/32 lo", "ip add lo 11.0.0.1/32", ""},
+		// the index has no effect here
 		{"interface 7 all lo", "ip add lo ", ""},
 		{"dhcp", "dnsmasq dhcp ", ""},
 		{"dhcp 10.0.1.1", "dnsmasq dhcp relay ", ""},
@@ -70,29 +73,29 @@ func TestClearRouterParts(t *testing.T) {
 		{"dhcp 10.0.0.1 dns", "dnsmasq dhcp option dns ", ""},
 		{"dhcp 10.0.0.1 netmask", "dnsmasq dhcp netmask ", ""},
 		{"dhcp 10.0.0.1 static", "dnsmasq dhcp static ", ""},
-		{"dhcp 10.0.0.1 static 00:11:22:33:44:55", "dnsmasq dhcp static ", ""},
+		{"dhcp 10.0.0.1 static 00:11:22:33:44:55", "dnsmasq dhcp static 10.0.0.1 00:11:22:33:44:55 ", ""},
 		{"dhcp 10.0.1.1 relay", "dnsmasq dhcp relay ", ""},
 		{"dhcp 10.0.1.1 relay 10.0.0.2", "dnsmasq dhcp relay ", ""},
 		{"dns", "dnsmasq dns ", ""},
-		{"dns 10.0.0.5", "dnsmasq dns ", ""},
+		{"dns 10.0.0.5", "dnsmasq dns 10.0.0.5 ", ""},
 		{"upstream", "dnsmasq upstream ", ""},
 		{"dnsmasq", "dnsmasq custom ", ""},
 		{"dnsmasq address=/x.example/10.0.0.6", `dnsmasq custom "address=`, ""},
 		{"gw", "route add default ", "route del default"},
 		{"ra", "dnsmasq ra ", ""},
-		{"ra 2001:db8::", "dnsmasq ra ", ""},
+		{"ra 2001:db8::", "dnsmasq ra 2001:db8::", ""},
 		{"route", bird, ""},
-		{"route static", "bird static 12.", ""},
-		{"route static all", "bird static 12.", ""},
+		{"route static", "bird static 12.|bird static 15.", ""},
+		{"route static all", "bird static 12.|bird static 15.", ""},
 		{"route static 12.0.0.0/24", "bird static 12.", ""},
 		{"route static all out", "bird static 13.|bird static 14.", ""},
 		{"route static 13.0.0.0/24 out", "bird static 13.", ""},
-		{"route namedstatic", "bird static 13.|bird static 14.", ""},
+		{"route namedstatic", "bird static 13.|bird static 14.|bird static 16.", ""},
 		{"route ospf", "bird ospf ", ""},
-		{"route ospf 0", "bird ospf ", ""},
+		{"route ospf 0", "bird ospf 0 ", ""},
 		{"route ospf 0 1", "bird ospf 0 1", ""},
 		{"route ospf 0 export out", "bird ospf 0 filter out", ""},
-		{"route bgp b", "bird bgp ", ""},
+		{"route bgp b", "bird bgp b ", ""},
 		{"route bgp b rrclient", "bird bgp b rrclient", ""},
 		{"fw", "fw default |fw chain |fw accept |fw reject |fw drop ", "fw default accept"},
 	} {
@@ -231,6 +234,7 @@ func TestRouterErrors(t *testing.T) {
 		{"clear router rtr interface x", notNumber},
 		{"clear router rtr interface 0 x", "invalid IP: x"},
 		{"clear router rtr interface 0 10.0.0.2/24", "no such network: 10.0.0.2/24"},
+		{"clear router rtr interface 0 10.0.0.1/16", "no such network: 10.0.0.1/16"},
 		{"clear router rtr interface 3 all", "no such network index: 3"},
 		// Bug: the index -1 removed each address of the router.
 		{"clear router rtr interface -1", "no such network index: -1"},
@@ -291,6 +295,7 @@ func TestRouterErrors(t *testing.T) {
 func TestRouterChoices(t *testing.T) {
 	ns, vm := rtrTNamespace(t)
 	for _, tc := range []struct{ args, want string }{
+		{"gw 10.0.0.254", "log level error"}, // the default
 		{"log level fatal", "log level fatal"},
 		{"log level error", "log level error"},
 		{"log level warn", "log level warn"},
@@ -314,10 +319,11 @@ func TestRouterChoices(t *testing.T) {
 func TestRouterSummary(t *testing.T) {
 	const want = `IPs:
 Network: 0: [10.0.0.1/24]
-Network: 1: [dhcp]
+Network: 1: [dhcp 10.0.2.1/24]
 Network: 2: [2001:db8::1/64]
 Loopback IPs:
 11.0.0.1/32
+11.0.0.2/32
 
 Listen address: 10.0.0.1
 Low address:    10.0.0.2
@@ -327,6 +333,7 @@ Router:         10.0.0.1
 DNS:            10.0.0.3
 Static IPs:
      00:11:22:33:44:55 10.0.0.5
+     00:11:22:33:44:66 10.0.0.6
 
 Listen address: 10.0.1.1
 Low address:
@@ -339,6 +346,7 @@ Static IPs:
 DNS:
 10.0.0.5	h.example
 10.0.0.5	i.example
+10.0.0.6	j.example
 
 Upstream DNS: 8.8.8.8
 Custom dnsmasq config:
@@ -347,12 +355,16 @@ txt-record=a,"b # c"
 
 Default Gateway: 10.0.0.254
 Router Advertisements:
+2001:db8:1::
 2001:db8::
 
 Static Routes:
 12.0.0.0/24	10.0.0.7
+15.0.0.0/24	10.0.0.9
 
 Named Static Routes:
+other
+	16.0.0.0/24	10.0.0.8
 out
 	13.0.0.0/24
 	14.0.0.0/24	10.0.0.8
@@ -360,9 +372,14 @@ out
 OSPF Area:	0
 Interfaces:
 	1
+	2
 OSPF Export Networks or Routes:
 	10.0.0.0/24
 	out
+
+OSPF Area:	1
+Interfaces:
+	2
 
 BGP Process Name:	b
 BGP Local IP:	10.0.0.1
@@ -373,6 +390,13 @@ BGP RouteReflector:	true
 BGP Export Networks or Routes:
 	all
 	out
+
+BGP Process Name:	c
+BGP Local IP:	10.0.0.1
+BGP Local As:	101
+BGP Neighbor IP:	20.0.0.2
+BGP Neighbor As:	201
+BGP RouteReflector:	false
 
 Firewall Rules:
   (iface 0) incoming: <any> --> 10.0.0.5:80 via tcp -> accept

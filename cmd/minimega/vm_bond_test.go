@@ -50,7 +50,7 @@ func TestVMNetLeavesBond(t *testing.T) {
 		{name: "disconnect", cmds: []string{"vm net disconnect vm0 0"},
 			info: "[b0 (mmbond1)]", saved: "1,active-backup,active,b0", names: "b0", members: []string{"mmbond1"}},
 		{name: "connect to another bridge", cmds: []string{"vm net connect vm0 0 lan2 " + br2},
-			info: "[b0 (mmbond1)]", saved: "1,active-backup,active,b0", names: "b0", members: []string{"mmbond1"}},
+			info: "[b0 (mmbond1)]", saved: "1,active-backup,active,b0", nets: br2 + ",lan2 " + br1 + ",lan1", names: "b0", members: []string{"mmbond1"}},
 		{name: "connect to the same VLAN", cmds: []string{"vm net connect vm0 1 lan1"},
 			info: "[b0 (mmbond0)]", saved: "0,active-backup,active,b0", names: "b0", members: []string{"mmbond0"}},
 		{name: "connect all", cmds: []string{"vm net connect vm0 0 lan2", "vm net connect vm0 1 lan2"}, info: "[]"},

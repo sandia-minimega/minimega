@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,10 +14,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"pgregory.net/rapid"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
 
@@ -289,6 +294,132 @@ func TestBirdCommit(t *testing.T) {
 	}
 	if !slices.Contains(configLines(t, BIRD_CONFIG), "route 12.0.0.0/24 via 10.0.0.7;") {
 		t.Error("the second commit did not write the route")
+	}
+	wantLog(t, logs, "")
+}
+
+// birdRoutes returns the IPv4 routes that BIRD put in the kernel of the network
+// namespace of the test, sorted.
+func birdRoutes(t *testing.T) []string {
+	t.Helper()
+
+	const protoBIRD = 12 // RTPROT_BIRD
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Protocol: protoBIRD}, netlink.RT_FILTER_PROTOCOL)
+	// a list that a change interrupts is not complete, and the next poll reads it again
+	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+		t.Fatal(err)
+	}
+
+	var res []string
+	for _, r := range routes {
+		res = append(res, fmt.Sprintf("%v via %v", r.Dst, r.Gw))
+	}
+	slices.Sort(res)
+
+	return res
+}
+
+// The static, OSPF, and BGP routes of three routers a - b - c reach their
+// kernels, and a ping from a to c uses the BGP routes.
+func TestBirdKernel(t *testing.T) {
+	testenv.RequirePrivileged(t, "bird", "ip", "ping")
+	logs := newGuest(t)
+
+	// the default hello of 10 seconds makes OSPF wait 40 seconds for its neighbors
+	routers := []struct {
+		name, lines string
+		want        []string
+	}{
+		// the next hop of the route from c is on the default route from b
+		{"a", `ip add 0 10.1.0.1/24
+bird static 3.0.0.0/24 10.1.0.2 null
+bird ospf 0 0 "hello" "1"
+bird bgp ibgp local 10.1.0.1 100
+bird bgp ibgp neighbor 10.1.0.2 100
+bird routerid 1.1.1.1`, []string{"0.0.0.0/0 via 10.1.0.2", "11.0.0.0/24 via 10.1.0.2", "3.0.0.0/24 via 10.1.0.2"}},
+		{"b", `ip add 0 10.1.0.2/24
+ip add 1 192.168.1.1/24
+bird static 0.0.0.0/0 192.168.1.2 defaultroute
+bird static 10.0.0.0/8 null tobgp
+bird ospf 0 0 "hello" "1"
+bird ospf 0 filter defaultroute
+bird bgp ibgp local 10.1.0.2 100
+bird bgp ibgp neighbor 10.1.0.1 100
+bird bgp ibgp filter all
+bird bgp ebgp local 192.168.1.1 100
+bird bgp ebgp neighbor 192.168.1.2 200
+bird bgp ebgp filter tobgp
+bird routerid 2.2.2.2`, []string{"0.0.0.0/0 via 192.168.1.2", "10.0.0.0/8 via <nil>", "11.0.0.0/24 via 192.168.1.2"}},
+		{"c", `ip add 0 192.168.1.2/24
+ip add lo 11.0.0.1/32
+bird static 11.0.0.0/24 null tobgp
+bird bgp ebgp local 192.168.1.2 200
+bird bgp ebgp neighbor 192.168.1.1 100
+bird bgp ebgp filter tobgp
+bird routerid 3.3.3.3`, []string{"10.0.0.0/8 via 192.168.1.1", "11.0.0.0/24 via <nil>"}},
+	}
+
+	spaces := make([]netns.NsHandle, len(routers))
+	for i := range spaces {
+		testenv.NetNS(t)
+		ns, err := netns.Get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ns.Close()
+		spaces[i] = ns
+	}
+	enter := func(i int) {
+		t.Helper()
+		if err := netns.Set(spaces[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// b has a link to eth0 of a and of c
+	enter(1)
+	for name, peer := range map[string]int{"eth0": 0, "eth1": 2} {
+		link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}, PeerName: "eth0", PeerNamespace: netlink.NsFd(spaces[peer])}
+		if err := netlink.LinkAdd(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i, r := range routers {
+		enter(i)
+		dir := t.TempDir()
+		BIRD_CONFIG = filepath.Join(dir, "bird.conf")
+		command(t, "bird flush")
+		commands(t, r.lines)
+		birdConfig()
+		// "bird commit" would give each BIRD the same control socket
+		d := restartDaemon(nil, "bird", "-f", "-s", filepath.Join(dir, "sock"), "-P", filepath.Join(dir, "pid"), "-c", BIRD_CONFIG)
+		defer d.stop()
+	}
+
+	defer func() {
+		for i, r := range routers {
+			if t.Failed() {
+				enter(i)
+				t.Logf("routes of %v: %q", r.name, birdRoutes(t))
+			}
+		}
+	}()
+	for i, r := range routers {
+		enter(i)
+		polltest.UntilWithin(t, fmt.Sprintf("%v has the routes %q", r.name, r.want), 30*time.Second, func() bool {
+			return slices.Equal(r.want, birdRoutes(t))
+		})
+	}
+
+	// this file is the one of the network namespace of the thread
+	enter(1)
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	enter(0)
+	if out, err := exec.Command("ping", "-n", "-c", "1", "-W", "10", "11.0.0.1").CombinedOutput(); err != nil {
+		t.Errorf("ping from a to c: %v: %s", err, out)
 	}
 	wantLog(t, logs, "")
 }

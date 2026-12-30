@@ -37,6 +37,7 @@ func meshTVNC(t *testing.T, name string) (*Namespace, *fakeRFBServer) {
 }
 
 func TestVNCRecordCommands(t *testing.T) {
+	other, _ := meshTVNC(t, "vnc-other")
 	ns, _ := meshTVNC(t, "vnc-record")
 	fb := filepath.Join(t.TempDir(), "a.fb")
 
@@ -72,6 +73,24 @@ func TestVNCRecordCommands(t *testing.T) {
 	kbRow, fbRow := []string{"a", "record kb", filepath.Join(*f_iomBase, "a.kb")}, []string{"a", "record fb", fb}
 	check("after the two starts", kbRow, fbRow)
 
+	// the table of a namespace has only its own recordings, also for equal VM names
+	checkOther := func(when string, want ...string) {
+		t.Helper()
+
+		var got []string
+		for _, row := range runCmdOK(t, other, "vnc")[0].Tabular {
+			got = append(got, row[3])
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("%s: files in the other namespace (-want +got):\n%s", when, diff)
+		}
+	}
+	checkOther("before its start")
+	runCmdOK(t, other, "vnc record kb a other.kb")
+	otherFile := filepath.Join(*f_iomBase, "other.kb")
+	checkOther("after its start", otherFile)
+	check("after a start in the other namespace", kbRow, fbRow)
+
 	fails("vnc record kb a b.kb", "kb recording for a already running")
 	fails("vnc record fb a b.fb", "fb recording for a already running")
 	fails("vnc record kb zz a.kb", "vm not found: zz")
@@ -90,6 +109,7 @@ func TestVNCRecordCommands(t *testing.T) {
 	check("after a new start", kbRow)
 	runCmdOK(t, ns, "clear vnc")
 	check("after the clear")
+	checkOther("after the clear", otherFile)
 }
 
 func TestVNCPlayCommands(t *testing.T) {

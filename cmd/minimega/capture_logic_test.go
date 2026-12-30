@@ -939,12 +939,13 @@ func TestNetflowFileInUse(t *testing.T) {
 	runCmdOK(t, ns, "capture netflow delete bridge lo")
 }
 
-// Bug: a delete of a VM capture did not take the ID or the UUID of the VM.
+// Bug: a delete of a VM capture did not take the ID or the UUID of the VM. With
+// no interface, a delete stops each capture of the VM.
 func TestCaptureDeleteVMID(t *testing.T) {
 	noBridges(t)
 	ns := capTNamespace(t, "capture-delete-vm-id")
 	ns.VMs.m = map[int]VM{}
-	for id := 3; id <= 4; id++ {
+	for id := 3; id <= 5; id++ {
 		vm := vmTKVM(t, id, fmt.Sprintf("vm%d", id))
 		vm.UUID = fmt.Sprintf("uuid-%d", id)
 		ns.VMs.m[id] = vm
@@ -963,14 +964,61 @@ func TestCaptureDeleteVMID(t *testing.T) {
 		target string
 		want   []string
 	}{
-		{"3 1", []string{"vm3:0", "vm4:0", "vm4:1"}},
-		{"4 0", []string{"vm3:0", "vm4:1"}},
-		{"uuid-4", []string{"vm3:0"}},
+		{"3 1", []string{"vm3:0", "vm4:0", "vm4:1", "vm5:0", "vm5:1"}},
+		{"4 0", []string{"vm3:0", "vm4:1", "vm5:0", "vm5:1"}},
+		{"uuid-4", []string{"vm3:0", "vm5:0", "vm5:1"}},
+		{"vm5", []string{"vm3:0"}},
 		{"vm3 0", nil},
 	} {
 		runCmdOK(t, ns, "capture pcap delete vm "+tc.target)
 		if diff := cmp.Diff(tc.want, left()); diff != "" {
 			t.Errorf("captures after the delete of %v (-want +got):\n%v", tc.target, diff)
+		}
+	}
+}
+
+// The list, a delete, and a clear of captures see only their own namespace, also
+// for equal VM names. The IDs of each namespace start at 0, and none comes back.
+func TestCapturePerNamespace(t *testing.T) {
+	noBridges(t)
+	old := captureVM
+	t.Cleanup(func() { captureVM = old })
+	captureVM = func(c *captures, vm VM, iface int, _ string, _ bridge.CaptureConfig) (int, error) {
+		return c.addCapture(&pcapVMCapture{pcapCapture: pcapCapture{Bridge: "br"}, VM: vm, Interface: iface}), nil
+	}
+
+	foo := nsTNew(t, "foo")
+	bar := GetOrCreateNamespace("bar")
+	for _, ns := range []*Namespace{foo, bar} {
+		ns.VMs.m = map[int]VM{0: captureTestVM(ns.Name), 1: captureTestVM("car")}
+	}
+	list := func(ns *Namespace) (res []string) {
+		for _, row := range runCmdOK(t, ns, "capture")[0].Tabular {
+			res = append(res, row[5]+" "+row[2])
+		}
+		return res
+	}
+
+	for _, tc := range []struct {
+		ns       *Namespace
+		cmd      string
+		foo, bar []string // the ID and the interface of each capture
+	}{
+		{foo, "capture pcap vm car 0 f", []string{"0 car:0"}, nil},
+		{foo, "capture pcap vm foo 0 f", []string{"0 car:0", "1 foo:0"}, nil},
+		{bar, "capture pcap vm car 0 f", []string{"0 car:0", "1 foo:0"}, []string{"0 car:0"}},
+		{bar, "capture pcap vm bar 0 f", []string{"0 car:0", "1 foo:0"}, []string{"0 car:0", "1 bar:0"}},
+		{foo, "capture pcap delete vm car", []string{"1 foo:0"}, []string{"0 car:0", "1 bar:0"}},
+		{foo, "capture pcap vm car 0 f", []string{"1 foo:0", "2 car:0"}, []string{"0 car:0", "1 bar:0"}},
+		{bar, "capture pcap delete id 1", []string{"1 foo:0", "2 car:0"}, []string{"0 car:0"}},
+		{foo, "clear capture", nil, []string{"0 car:0"}},
+		{foo, "capture pcap vm car 0 f", []string{"3 car:0"}, []string{"0 car:0"}},
+		{bar, "capture pcap vm bar 0 f", []string{"3 car:0"}, []string{"0 car:0", "2 bar:0"}},
+		{bar, "capture pcap delete vm all", []string{"3 car:0"}, nil},
+	} {
+		runCmdOK(t, tc.ns, tc.cmd)
+		if diff := cmp.Diff([][]string{tc.foo, tc.bar}, [][]string{list(foo), list(bar)}); diff != "" {
+			t.Errorf("captures of foo and bar after %q in %v (-want +got):\n%v", tc.cmd, tc.ns, diff)
 		}
 	}
 }

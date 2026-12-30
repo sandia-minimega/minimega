@@ -188,9 +188,8 @@ The suite follows a few rules, and this test followed them:
 - Never accept a `.got` file that you did not read. The `.want` file is the
   claim that your test makes about minimega.
 
-`tests/vm_lifecycle` and `tests/taps_lifecycle` are the models in the
-repository for VM and tap tests. `tests/router` covers the whole router
-API, including the DHCP and DNS listings above.
+The Go tests in `cmd/minimega` and `tests/live` cover the router API, including
+the DHCP and DNS listings above.
 
 ## Contributing
 

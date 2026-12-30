@@ -162,6 +162,90 @@ func TestVMCommandTargets(t *testing.T) {
 	}
 }
 
+// "vm info", "vm start all", "vm kill all", and "vm flush" see and change only
+// the VMs of their namespace, also when another one has VMs with the same names.
+func TestVMCommandsOwnNamespace(t *testing.T) {
+	other, otherRec := vmcTStates(t)
+	other.Name = "vmc-other"
+	addTestNamespace(t, other)
+	ns, rec := vmcTStates(t)
+
+	check := func(when string, ns *Namespace, want ...string) {
+		t.Helper()
+
+		var got []string
+		for _, row := range runCmdOK(t, ns, ".columns name vm info")[0].Tabular {
+			got = append(got, row[0])
+		}
+		slices.Sort(got)
+		if d := cmp.Diff(want, got); d != "" {
+			t.Errorf("VMs of %v %v (-want +got):\n%s", ns.Name, when, d)
+		}
+	}
+	all := []string{"building", "error", "paused", "quit", "running"}
+	check("before the commands", ns, all...)
+
+	for _, tc := range []struct {
+		cmd   string
+		calls []string // sorted
+	}{
+		{"vm start all", []string{"start building", "start paused"}},
+		{"vm kill all", []string{"kill building", "kill paused", "kill running"}},
+		{"vm flush", []string{"flush error", "flush quit"}},
+	} {
+		rec.calls = nil
+		runCmdOK(t, ns, tc.cmd)
+
+		slices.Sort(rec.calls)
+		if !slices.Equal(rec.calls, tc.calls) || len(otherRec.calls) != 0 {
+			t.Errorf("%v: calls %q, and %q in the other namespace, want %q and none", tc.cmd, rec.calls, otherRec.calls, tc.calls)
+		}
+	}
+	check("after the flush", ns, "building", "paused", "running")
+	check("after the flush of vmc-test", other, all...)
+
+	// a name of the other namespace is free
+	runCmdOK(t, ns, "ns queueing true")
+	runCmdOK(t, ns, "vm launch kvm quit")
+}
+
+// Each launched VM has a copy of the configured tags.
+func TestVMLaunchTags(t *testing.T) {
+	ns := nsTNew(t, "tags")
+	ns.vmConfig.QemuPath = "/no/such/qemu" // each VM exists, with the tag "error"
+
+	want := map[string]string{"vm0 color": "red", "vm0 shape": "square", "vm1 color": "red", "vm1 shape": "square"}
+	check := func(when string) {
+		t.Helper()
+
+		got := map[string]string{}
+		for _, row := range runCmdOK(t, ns, "vm tag all")[0].Tabular {
+			if row[1] != "error" {
+				got[row[0]+" "+row[1]] = row[2]
+			}
+		}
+		if d := cmp.Diff(want, got); d != "" {
+			t.Errorf("tags after %v (-want +got):\n%s", when, d)
+		}
+	}
+
+	runCmdOK(t, ns, "vm config tag color red")
+	runCmdOK(t, ns, "vm config tag shape square")
+	runCmdOK(t, ns, "vm launch kvm vm[0-1]")
+	check("the launch")
+	runCmdOK(t, ns, "clear vm config tag color")
+	check("the clear of one configured tag")
+
+	runCmdOK(t, ns, "vm tag vm1 color blue")
+	want["vm1 color"] = "blue"
+	check("a change of vm1")
+
+	runCmdOK(t, ns, "vm launch kvm vm2")
+	want["vm2 shape"] = "square"
+	runCmdOK(t, ns, "clear vm config tag")
+	check("the clear of all configured tags")
+}
+
 // An error of a VM is the error of the command.
 func TestVMCommandErrors(t *testing.T) {
 	for _, tc := range []struct{ cmd, call string }{

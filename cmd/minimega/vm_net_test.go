@@ -5,11 +5,14 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/vishvananda/netlink"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -133,6 +136,48 @@ func TestNetConnectAfterFailure(t *testing.T) {
 		}
 		if nic := vm.Networks[0]; nic.VLAN == DisconnectedVLAN && (nic.Bridge != "" || nic.Alias != "") {
 			t.Errorf("%q: disconnected interface has bridge %q and alias %q", tc.cmd, nic.Bridge, nic.Alias)
+		}
+	}
+}
+
+// The target all changes the interface of each VM, and a connect with no bridge
+// puts a disconnected interface on the default bridge.
+func TestNetTargetAll(t *testing.T) {
+	fakeHostTaps(t)
+	ct := nsTVM(3, "vmc-test", "c0")
+	ct.State, ct.instancePath = VM_RUNNING, t.TempDir()
+	k0, k1 := vmTKVM(t, 1, "k0"), vmTKVM(t, 2, "k1")
+	ns := vmcTNamespace(t, k0, k1, ct)
+	cfTVLANs(t, ns)
+
+	br, err := bridges.Get("br1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, vm := range []*BaseVM{k0.BaseVM, k1.BaseVM, ct.BaseVM} {
+		for i := range 2 {
+			tap := fmt.Sprintf("%v-%d", vm.Name, i)
+			if err := br.RecoverTap(tap, "", 101, false); err != nil {
+				t.Fatal(err)
+			}
+			vm.Networks = append(vm.Networks, NetConfig{Alias: "lan1", VLAN: 101, Bridge: "br1", Tap: tap})
+		}
+	}
+
+	for _, tc := range []struct{ cmd, vlan, bridge string }{
+		{"vm net disconnect all 1", "[lan1 (101), disconnected]", "[br1, ]"},
+		{"vm net connect all 1 lan2", "[lan1 (101), lan2 (102)]", "[br1, " + DefaultBridge + "]"},
+	} {
+		runCmdOK(t, ns, tc.cmd)
+
+		var want [][]string
+		for _, name := range []string{"c0", "k0", "k1"} {
+			want = append(want, []string{name, tc.vlan, tc.bridge})
+		}
+		got := runCmdOK(t, ns, ".columns name,vlan,bridge vm info")[0].Tabular
+		slices.SortFunc(got, slices.Compare[[]string])
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("VMs after %q (-want +got):\n%s", tc.cmd, diff)
 		}
 	}
 }
@@ -340,17 +385,17 @@ func TestQosCommands(t *testing.T) {
 	o := vmTNewOVS(t)
 	ns, vm := vmTOnBridge(t, o, 2)
 
-	runCmdOK(t, ns, "qos add vm0 1 loss 5")
+	runCmdOK(t, ns, "qos add vm0 1 loss 0.50")
 	runCmdOK(t, ns, "qos add vm0 1 delay 10ms")
-	if got, err := vm.Info("qos"); got != "[1: loss 5 delay 10ms]" || err != nil {
+	if got, err := vm.Info("qos"); got != "[1: loss 0.50 delay 10ms]" || err != nil {
 		t.Errorf("qos column %q, error %v", got, err)
 	}
 	runCmdOK(t, ns, "qos add vm0 0 rate 2 mbit")
-	if got, err := vm.Info("qos"); got != "[0: rate 2mbit, 1: loss 5 delay 10ms]" || err != nil {
+	if got, err := vm.Info("qos"); got != "[0: rate 2mbit, 1: loss 0.50 delay 10ms]" || err != nil {
 		t.Errorf("qos column with a rate %q, error %v", got, err)
 	}
 	runCmdOK(t, ns, "clear qos vm0 0")
-	if got, err := vm.Info("qos"); got != "[1: loss 5 delay 10ms]" || err != nil {
+	if got, err := vm.Info("qos"); got != "[1: loss 0.50 delay 10ms]" || err != nil {
 		t.Errorf("qos column after the clear of interface 0 %q, error %v", got, err)
 	}
 	runCmdOK(t, ns, "clear qos vm0 1")

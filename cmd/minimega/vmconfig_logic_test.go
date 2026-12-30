@@ -596,6 +596,17 @@ func TestVMConfigQemuOverride(t *testing.T) {
 	if table, _, after := show(); table != header || after != plain {
 		t.Errorf("after the clear: table %q and args %q", table, after)
 	}
+
+	// the snapshot setting changes only a cache mode that is not given
+	runCmdOK(t, ns, "vm config disks /a,virtio /b,writethrough /c,virtio,none")
+	for snapshot, cache := range map[string]string{"true": "unsafe", "false": "writeback"} {
+		runCmdOK(t, ns, "vm config snapshot "+snapshot)
+		want := " -drive file=/a,media=disk,if=virtio,cache=" + cache +
+			" -drive file=/b,media=disk,if=ide,cache=writethrough -drive file=/c,media=disk,if=virtio,cache=none "
+		if _, args, _ := show(); !strings.Contains(args, want) {
+			t.Errorf("snapshot %v: no %q in %q", snapshot, want, args)
+		}
+	}
 }
 
 func TestVMConfigString(t *testing.T) {

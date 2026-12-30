@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -42,7 +43,7 @@ var vmcTFields = []struct {
 	{"bonds", "[]", "0,1,active-backup,off", "[0,1,active-backup,off]", "0,1", "malformed bondspec"},
 	{"qemu", "kvm", "/bin/q", "/bin/q", "", ""},
 	{"kernel", "", "k", "FILES/k", "", ""},
-	{"initrd", "", "/i", "/i", "", ""},
+	{"initrd", "", "i", "FILES/i", "", ""},
 	{"cdrom", "", "c", "FILES/c", "", ""},
 	{"state", "", "s", "FILES/s", "", ""},
 	{"migrate", "", "m", "FILES/m", "", ""},
@@ -241,6 +242,46 @@ func TestVMConfigFields(t *testing.T) {
 	c := NewVMConfig()
 	if got, err := vmcTInfo(&c, "nosuch"); err == nil {
 		t.Errorf("info of an unknown field = %q, want an error", got)
+	}
+}
+
+// "clear vm config" gives each field its default. The test finds the fields by
+// reflection, so it also covers a new field.
+func TestClearVMConfigAll(t *testing.T) {
+	ns := vmcTNamespace(t)
+
+	config := reflect.ValueOf(&ns.vmConfig).Elem()
+	for i := range config.NumField() {
+		part := config.Field(i)
+		for j := range part.NumField() {
+			field, v := part.Type().Field(j), part.Field(j)
+			if !field.IsExported() {
+				continue
+			}
+
+			switch v.Kind() {
+			case reflect.String:
+				v.SetString("changed")
+			case reflect.Bool:
+				v.SetBool(!v.Bool())
+			case reflect.Int64:
+				v.SetInt(v.Int() + 1)
+			case reflect.Uint64:
+				v.SetUint(v.Uint() + 1)
+			case reflect.Slice:
+				v.Set(reflect.MakeSlice(v.Type(), 2, 2))
+			case reflect.Map:
+				v.Set(reflect.MakeMap(v.Type()))
+				v.SetMapIndex(reflect.Zero(v.Type().Key()), reflect.Zero(v.Type().Elem()))
+			default:
+				t.Fatalf("the test cannot change the field %v of the type %v", field.Name, v.Type())
+			}
+		}
+	}
+
+	runCmdOK(t, ns, "clear vm config")
+	if d := cmp.Diff(NewVMConfig(), ns.vmConfig, vmcTConfigOpts); d != "" {
+		t.Errorf("config after the clear (-want +got):\n%s", d)
 	}
 }
 

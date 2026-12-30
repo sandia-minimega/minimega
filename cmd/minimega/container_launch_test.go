@@ -453,10 +453,73 @@ func TestContainerRestartDisconnected(t *testing.T) {
 	ctrTKill(t, vm)
 }
 
-// A container whose init does not exist ends right after its launch. The launch
-// sets the error state and removes what it made.
-// Bug: the log did not have the reason, because the shim closed it before the
-// exec of init.
+// Killing a container removes its port, while the port of a KVM VM stays until
+// the flush.
+func TestKilledVMsNet(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl")
+	ovs, err := exec.LookPath("ovs-vsctl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kvm, _ := kvmTCanLaunch(t, "exec sleep 60", func(c *VMConfig) {
+		c.Networks = NetConfigs{{Alias: "lan1", VLAN: 101, Bridge: "mmctr_br"}}
+	})
+	nsTTool(t, "ovs-vsctl", "exec "+ovs+` "$@"`) // the one of kvmTCanLaunch fails
+
+	ct, logs := ctrTLaunchable(t)
+	ctrTUseHostTools(ct)
+	ct.Backchannel = false
+	ns := ctrTNet(t, ct, logs, "mmctr_br", NetConfig{Alias: "lan1", VLAN: 101})
+	kvm.Namespace = ns.Name
+	ns.VMs.m[kvm.ID] = kvm
+	for _, vm := range []VM{ct, kvm} {
+		if err := vm.Launch(); err != nil {
+			t.Fatalf("launch: %v\n%v", err, logs)
+		}
+	}
+
+	tap := kvm.Networks[0].Tap
+	if got, want := ctrTOVS(t, "list-ports", "mmctr_br"), tap+" mmctr0"; got != want {
+		t.Errorf("ports of the bridge after the launch: %q, want %q", got, want)
+	}
+	ctrTKill(t, ct)
+	if err := kvm.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	reapTaps()
+
+	for _, tc := range []struct{ cmd, vlan, bridge, tag string }{
+		{"vm info", "[lan1 (101)]", "[mmctr_br]", "101"},
+		{"vm net connect all 0 lan2", "[lan2 (102)]", "[mmctr_br]", "102"},
+		{"vm net disconnect all 0", "[disconnected]", "[]", ""},
+		{"vm net connect all 0 lan1 mmctr_br", "[lan1 (101)]", "[mmctr_br]", "101"},
+	} {
+		runCmdOK(t, ns, tc.cmd)
+		for _, vm := range []VM{ct, kvm} {
+			vlan, _ := vm.Info("vlan")
+			bridge, _ := vm.Info("bridge")
+			if vlan != tc.vlan || bridge != tc.bridge {
+				t.Errorf("%q: %v has the VLAN %v and the bridge %v, want %v and %v", tc.cmd, vm.GetName(), vlan, bridge, tc.vlan, tc.bridge)
+			}
+		}
+
+		ports, tag := "", ""
+		if tc.tag != "" {
+			ports, tag = tap, ctrTOVS(t, "get", "Port", tap, "tag")
+		}
+		if got := ctrTOVS(t, "list-ports", "mmctr_br"); got != ports || tag != tc.tag {
+			t.Errorf("%q: ports of the bridge %q and VLAN %q, want %q and %q", tc.cmd, got, tag, ports, tc.tag)
+		}
+	}
+
+	runCmdOK(t, ns, "vm flush")
+	if got := ctrTOVS(t, "list-ports", "mmctr_br"); got != "" {
+		t.Errorf("ports of the bridge after the flush: %q, want none", got)
+	}
+}
+
+// Bug: the log lacked the reason for a missing init, because the shim closed
+// the log before the exec.
 func TestContainerInitMissing(t *testing.T) {
 	vm, logs := ctrTLaunchable(t)
 	vm.Init = []string{"/no-such-init"}

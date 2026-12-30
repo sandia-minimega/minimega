@@ -335,6 +335,11 @@ func TestTapCreateRejectsReservedNames(t *testing.T) {
 func TestTapDelete(t *testing.T) {
 	fakeHostTaps(t)
 	ns, other := testTapNamespace(), testTapNamespace()
+	other.Name = "other"
+	kept, err := tapCreate(other, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var taps []string
 	for i := 0; i < 3; i++ {
@@ -366,12 +371,20 @@ func TestTapDelete(t *testing.T) {
 		t.Errorf("unexpected taps file after deleting %v:\n%s", taps[0], got)
 	}
 
-	// deleting all taps also has to empty the file used for recovery
+	// deleting all taps keeps the taps of the other namespaces
 	if err := hostTapDelete(ns, Wildcard); err != nil {
 		t.Fatal(err)
 	}
 	if len(ns.Taps) != 0 {
 		t.Errorf("got namespace taps %v after deleting all", ns.Taps)
+	}
+	if left := bridges.HostTaps(); len(left) != 1 || left[0].Name != kept || !other.Taps[kept] {
+		t.Errorf("got host taps %+v after deleting all, want %v of the other namespace", left, kept)
+	}
+
+	// deleting the last tap also has to empty the file used for recovery
+	if err := hostTapDelete(other, Wildcard); err != nil {
+		t.Fatal(err)
 	}
 	if left := bridges.HostTaps(); len(left) != 0 {
 		t.Errorf("got host taps %+v after deleting all", left)

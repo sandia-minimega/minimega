@@ -596,4 +596,9 @@ func TestVLANsAddNumberAlias(t *testing.T) {
 			}
 		})
 	}
+
+	// an alias keeps its VLAN
+	if got, want := runCmdErr(t, ns, "vlans add lan 304"), "alias already in use"; got != want {
+		t.Errorf("a second VLAN for lan: error %q, want %q", got, want)
+	}
 }

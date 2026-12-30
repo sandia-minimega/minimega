@@ -211,6 +211,9 @@ func TestKVMQemuArgsDefault(t *testing.T) {
 	}
 
 	joined := strings.Join(args, " ")
+	if n := strings.Count(joined, "virtserialport,"); n != 1 || !strings.Contains(joined, ",name=cc ") {
+		t.Errorf("%v serial ports, want only cc: %s", n, joined)
+	}
 	for _, forbidden := range []string{"-mem-path", "-display", "-incoming", "-M ", "-kernel"} {
 		if strings.Contains(joined, forbidden) {
 			t.Errorf("default arguments contain %q: %s", forbidden, joined)

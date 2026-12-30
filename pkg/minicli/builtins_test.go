@@ -173,6 +173,9 @@ func TestColumns(t *testing.T) {
 		{".columns na half", []batch{{2, "host | name\nh1   | a", ""}}},
 		{".columns name .filter id=10 tab", []batch{{2, "host | name\nh2   | b", ""}}},
 		{".filter id=10 .columns name tab", []batch{{1, "", "Error (local): no such column `id`"}}},
+		// the outer list gives the order
+		{".columns id,name .columns name,id tab", []batch{{2, "host | id | name\nh1   | 1  | c\nh2   | 9  | a\nh2   | 10 | b", ""}}},
+		{".columns name,id .columns id,name tab", []batch{{2, "host | name | id\nh1   | c    | 1\nh2   | a    | 9\nh2   | b    | 10", ""}}},
 		{".columns NAME,Id tab", []batch{{2, "host | name | id\nh1   | c    | 1\nh2   | a    | 9\nh2   | b    | 10", ""}}},
 		{".columns NA tab", []batch{{2, "host | name\nh1   | c\nh2   | a\nh2   | b", ""}}},
 		{".columns NAME nn", []batch{{1, "host | name\nh1   | a", ""}}},

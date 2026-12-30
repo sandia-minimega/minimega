@@ -651,11 +651,24 @@ func TestKVMQemuArgsOptions(t *testing.T) {
 			[]string{"-drive file=/a,media=disk,if=ide,cache=writeback"}, "file=/s"},
 		{"disk with a snapshot", func(c *VMConfig) { c.Snapshot, c.Disks = true, DiskConfigs{{Path: "/a", SnapshotPath: "/s"}} },
 			[]string{"-drive file=/s,media=disk,if=ide,cache=unsafe"}, "file=/a"},
+		{"ahci disks between other disks", func(c *VMConfig) {
+			c.Disks = DiskConfigs{{Path: "/a", Interface: "ide"}, {Path: "/b", Interface: "ahci"}, {Path: "/c", Interface: "virtio"}, {Path: "/d", Interface: "ahci", Cache: "none"}}
+		}, []string{"-drive file=/a,media=disk,if=ide,cache=unsafe " +
+			"-device ahci,id=ahci -device ide-hd,drive=ahci-drive-0,bus=ahci.0 -drive id=ahci-drive-0,file=/b,media=disk,if=none,cache=unsafe " +
+			"-drive file=/c,media=disk,if=virtio,cache=unsafe " +
+			"-device ide-hd,drive=ahci-drive-1,bus=ahci.1 -drive id=ahci-drive-1,file=/d,media=disk,if=none,cache=none"}, ""},
+		{"nics", func(c *VMConfig) {
+			c.Networks = NetConfigs{{Tap: "t0", Driver: "e1000", MAC: "00:00:00:00:00:0a"}, {Tap: "t1", Driver: "virtio-net-pci", MAC: "00:00:00:00:00:0b"}}
+		}, []string{"-netdev tap,id=t0,script=no,ifname=t0 -device driver=e1000,netdev=t0,mac=00:00:00:00:00:0a,bus=pci.1,addr=0x1 " +
+			"-netdev tap,id=t1,script=no,ifname=t1 -device driver=virtio-net-pci,netdev=t1,mac=00:00:00:00:00:0b,bus=pci.1,addr=0x2"}, ""},
 		{"copy and paste", func(c *VMConfig) { c.Backchannel, c.BidirectionalCopyPaste = false, true },
 			[]string{"-device virtio-serial-pci,id=virtio-serial0,bus=pci.1,addr=0x1 -chardev qemu-vdagent,id=vdagent,clipboard=on -device virtserialport,bus=virtio-serial0.0,chardev=vdagent,name=com.redhat.spice.0"}, ""},
 		{"named ports", func(c *VMConfig) { c.VirtioPorts = "cc,b" },
 			[]string{"virtserialport,bus=virtio-serial1.0,chardev=charvserial0,id=charvserial0,name=cc",
-				"virtserialport,bus=virtio-serial1.0,chardev=charvserial1,id=charvserial1,name=b"}, ""},
+				"socket,id=charvserial1,path=/vm/3/virtio-serial1,server=on,wait=off -device virtserialport,bus=virtio-serial1.0,chardev=charvserial1,id=charvserial1,name=b"}, ""},
+		{"number of ports", func(c *VMConfig) { c.VirtioPorts = "2" },
+			[]string{"virtserialport,bus=virtio-serial1.0,chardev=charvserial0,id=charvserial0,name=virtio-serial0",
+				"virtserialport,bus=virtio-serial1.0,chardev=charvserial1,id=charvserial1,name=virtio-serial1"}, "name=virtio-serial2"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewVMConfig()

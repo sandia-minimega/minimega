@@ -186,6 +186,18 @@ func TestKVMAddNIC(t *testing.T) {
 				t.Error(err)
 			}
 
+			// a second NIC comes after the first
+			if err := vm.AddNIC(NetConfig{Bridge: "lo", VLAN: 102, Driver: "e1000"}); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := vm.Info("vlan"); got != "[101, 102]" || err != nil {
+				t.Errorf("VLANs %v, error %v, want [101, 102]", got, err)
+			}
+			both := nic.Tap + "\n" + vm.Networks[1].Tap
+			if got, err := os.ReadFile(vm.path("taps")); string(got) != both || err != nil {
+				t.Errorf("taps file %q, error %v, want %q", got, err, both)
+			}
+
 			if err := vm.Flush(); err != nil {
 				t.Fatal(err)
 			}

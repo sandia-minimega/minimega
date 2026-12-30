@@ -34,34 +34,45 @@ const rtrTAll = `log level debug
 rid 1.1.1.1
 interface 0 10.0.0.1/24
 interface 1 dhcp
+interface 1 10.0.2.1/24
 interface 2 2001:db8::1/64
 interface 7 11.0.0.1/32 lo
+interface 8 11.0.0.2/32 lo
 dhcp 10.0.0.1 range 10.0.0.2 10.0.0.9
 dhcp 10.0.0.1 router 10.0.0.1
 dhcp 10.0.0.1 dns 10.0.0.3
 dhcp 10.0.0.1 static 00:11:22:33:44:55 10.0.0.5
+dhcp 10.0.0.1 static 00:11:22:33:44:66 10.0.0.6
 dhcp 10.0.0.1 netmask 255.255.255.0
 dhcp 10.0.1.1 relay 10.0.0.2
 dns 10.0.0.5 h.example
 dns 10.0.0.5 i.example
+dns 10.0.0.6 j.example
 upstream 8.8.8.8
 dnsmasq address=/x.example/10.0.0.6
 dnsmasq "txt-record=a,\"b # c\""
 gw 10.0.0.254
 ra 2001:db8::
+ra 2001:db8:1::
 route static 12.0.0.0/24 10.0.0.7
+route static 15.0.0.0/24 10.0.0.9
 route static 13.0.0.0/24 0 out
 route static 14.0.0.0/24 10.0.0.8 out
+route static 16.0.0.0/24 10.0.0.8 other
 route ospf 0 1
+route ospf 0 2
 route ospf 0 1 cost 10
 route ospf 0 1 password "\"a b\""
 route ospf 0 export 10.0.0.0/24
 route ospf 0 export out
+route ospf 1 2
 route bgp b local 10.0.0.1 100
 route bgp b neighbor 20.0.0.1 200
 route bgp b rrclient
 route bgp b export all x
 route bgp b export filter out
+route bgp c local 10.0.0.1 101
+route bgp c neighbor 20.0.0.2 201
 fw default drop
 fw accept in 0 10.0.0.5:80 tcp
 fw reject out 1 10.0.0.0/24 10.0.0.5 udp
@@ -80,37 +91,48 @@ const rtrTAllConfig = `log level debug
 ip flush
 ip add 0 10.0.0.1/24
 ip add 1 dhcp
+ip add 1 10.0.2.1/24
 ip add 2 2001:db8::1/64
 ip add lo 11.0.0.1/32
+ip add lo 11.0.0.2/32
 dnsmasq flush
 dnsmasq dhcp range 10.0.0.1 10.0.0.2 10.0.0.9
 dnsmasq dhcp netmask 10.0.0.1 255.255.255.0
 dnsmasq dhcp option router 10.0.0.1 10.0.0.1
 dnsmasq dhcp option dns 10.0.0.1 10.0.0.3
 dnsmasq dhcp static 10.0.0.1 00:11:22:33:44:55 10.0.0.5
+dnsmasq dhcp static 10.0.0.1 00:11:22:33:44:66 10.0.0.6
 dnsmasq dhcp relay 10.0.1.1 10.0.0.2
 dnsmasq dns 10.0.0.5 h.example
 dnsmasq dns 10.0.0.5 i.example
+dnsmasq dns 10.0.0.6 j.example
 dnsmasq upstream 8.8.8.8
 route add default gw 10.0.0.254
 dnsmasq ra 2001:db8::
+dnsmasq ra 2001:db8:1::
 dnsmasq custom "address=/x.example/10.0.0.6"
 dnsmasq custom "txt-record=a,\"b # c\""
 dnsmasq commit
 bird flush
 bird static 12.0.0.0/24 10.0.0.7 null
+bird static 15.0.0.0/24 10.0.0.9 null
 bird static 13.0.0.0/24 null out
 bird static 14.0.0.0/24 10.0.0.8 out
+bird static 16.0.0.0/24 10.0.0.8 other
 bird ospf 0 1
+bird ospf 0 2
 bird ospf 0 1 "cost" "10"
 bird ospf 0 1 "password" "\"a b\""
 bird ospf 0 filter 10.0.0.0/24
 bird ospf 0 filter out
+bird ospf 1 2
 bird bgp b local 10.0.0.1 100
 bird bgp b neighbor 20.0.0.1 200
 bird bgp b rrclient
 bird bgp b filter all
 bird bgp b filter out
+bird bgp c local 10.0.0.1 101
+bird bgp c neighbor 20.0.0.2 201
 bird routerid 1.1.1.1
 bird commit
 fw flush
@@ -616,6 +638,21 @@ func TestRouterCommitKeepsIPs(t *testing.T) {
 	}
 }
 
+// The default namespace has no folder: a commit writes to the files folder itself.
+func TestRouterCommitDefaultNamespace(t *testing.T) {
+	ns := nsTNew(t, DefaultNamespace)
+	vm := vmTKVM(t, 1, "rtr", NetConfig{})
+	vm.Namespace = ns.Name
+	ns.VMs.m[1] = vm
+
+	runCmdOK(t, ns, "router rtr interface 0 10.0.0.1/24")
+	runCmdOK(t, ns, "router rtr commit")
+
+	if got := readFile(t, filepath.Join(*f_iomBase, "minirouter-rtr")); !strings.Contains(got, "\nip add 0 10.0.0.1/24\n") {
+		t.Errorf("the config does not have the address:\n%s", got)
+	}
+}
+
 // Bug: the router did not know an interface that "vm net add" gave to its VM.
 func TestRouterNewInterface(t *testing.T) {
 	ns, vm := rtrTNamespace(t)
@@ -641,9 +678,15 @@ func TestRouterNewInterface(t *testing.T) {
 		}
 	}
 
-	runCmdOK(t, ns, "clear router rtr interface 4")
-	if got, want := runCmdErr(t, ns, "router rtr interface 5 10.0.5.1/24"), "no such network index: 5"; got != want {
-		t.Errorf("got %q, want %q", got, want)
+	// the interfaces stay when their addresses go away, and no others appear
+	for _, args := range []string{" 4", ""} {
+		runCmdOK(t, ns, "clear router rtr interface"+args)
+		runCmdOK(t, ns, "router rtr interface 4 10.0.4.1/24")
+		for _, bad := range []string{"interface 5 10.0.5.1/24", "fw accept out 5 10.0.5.5 tcp"} {
+			if got, want := runCmdErr(t, ns, "router rtr "+bad), "no such network index: 5"; got != want {
+				t.Errorf("%v: got %q, want %q", bad, got, want)
+			}
+		}
 	}
 }
 
@@ -715,6 +758,9 @@ func TestRouterNoIPv4ID(t *testing.T) {
 		{"rid 0.0.0.1", "bird routerid 0.0.0.1"},
 		{"rid 0.0.0.0", ""},
 		{"interface 1 10.0.0.1/24", "bird routerid 10.0.0.1"},
+		// the highest address, which is not on the first or the last interface
+		{"interface 0 9.0.0.1/24", "bird routerid 10.0.0.1"},
+		{"interface 2 2.0.0.1/24", "bird routerid 10.0.0.1"},
 	} {
 		runCmdOK(t, ns, "router rtr "+tc.args)
 

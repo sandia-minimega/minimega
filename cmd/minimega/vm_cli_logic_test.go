@@ -71,12 +71,16 @@ func vmTDevices(t *testing.T) (*Namespace, *KvmVM, *qmpRecorder) {
 
 func TestVMCdromTargets(t *testing.T) {
 	ns, a, rec := vmTDevices(t)
+	b := ns.VMs.m[2].(*KvmVM)
 	iso := filepath.Join(t.TempDir(), "new.iso")
 	if err := os.WriteFile(iso, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	runCmdOK(t, ns, "vm cdrom eject all")
+	if a.CdromPath != "" {
+		t.Errorf("CD %q after the eject, want none", a.CdromPath)
+	}
 	if got := runCmdErr(t, ns, "vm cdrom eject b"); got != "no cdrom inserted" {
 		t.Errorf("eject of a VM with no CD: error %q", got)
 	}
@@ -86,11 +90,16 @@ func TestVMCdromTargets(t *testing.T) {
 			t.Errorf("%q: error %q", cmd, got)
 		}
 	}
-	if got := ns.VMs.m[2].(*KvmVM).CdromPath; a.CdromPath != iso || got != iso {
-		t.Errorf("CDs %q and %q, want %q", a.CdromPath, got, iso)
+	if a.CdromPath != iso || b.CdromPath != iso {
+		t.Errorf("CDs %q and %q, want %q", a.CdromPath, b.CdromPath, iso)
 	}
 	if e, c := len(rec.executed("eject")), len(rec.executed("blockdev-change-medium")); e != 1 || c != 1 {
 		t.Errorf("VM a got %v ejects and %v changes, want 1 of each", e, c)
+	}
+
+	runCmdOK(t, ns, "vm cdrom eject all")
+	if a.CdromPath != "" || b.CdromPath != "" {
+		t.Errorf("CDs %q and %q after the eject, want none", a.CdromPath, b.CdromPath)
 	}
 }
 
@@ -102,10 +111,15 @@ func TestVMHotplugTargets(t *testing.T) {
 	}
 
 	runCmdOK(t, ns, "vm hotplug remove all 0")
+	if got := a.HotplugInfo(); len(got) != 0 {
+		t.Errorf("hotplug disks after the remove: %v, want none", got)
+	}
 	runCmdOK(t, ns, "vm hotplug remove all all")
 	runCmdOK(t, ns, "vm hotplug add all "+disk+" serial s1")
-	if diff := cmp.Diff(map[int]vmHotplug{0: {disk, "1.1"}}, a.HotplugInfo(), cmp.AllowUnexported(vmHotplug{})); diff != "" {
-		t.Errorf("hotplug disks (-want +got):\n%s", diff)
+	for _, vm := range []*KvmVM{a, ns.VMs.m[2].(*KvmVM)} {
+		if diff := cmp.Diff(map[int]vmHotplug{0: {disk, "1.1"}}, vm.HotplugInfo(), cmp.AllowUnexported(vmHotplug{})); diff != "" {
+			t.Errorf("hotplug disks of %v (-want +got):\n%s", vm.Name, diff)
+		}
 	}
 	if got := strings.Join(hmpLines(rec), "\n"); !strings.Contains(got, "serial=s1") {
 		t.Errorf("QEMU commands %q, want the serial number s1", got)

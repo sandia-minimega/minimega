@@ -20,12 +20,14 @@ PACKAGES=(
     bash
     cpio
     dnsmasq-base       # dnsmasq
+    dosfstools         # mkfs.fat
     e2fsprogs          # mkfs.ext4
     fdisk              # sfdisk
     findutils          # find
     gzip               # gzip, zcat
     iproute2           # ip, tc
     iptables
+    iputils-ping       # ping
     isc-dhcp-client    # dhclient
     kmod               # lsmod, modprobe
     mount
@@ -41,9 +43,9 @@ PACKAGES=(
 # The commands that the tests look up through the tool gate of internal/testenv.
 COMMANDS=(
     bash bird bird6 blockdev cp cpio dhclient dnsmasq find gzip ip iptables ls
-    lsmod mkfs.ext4 modprobe mount nsenter ovs-vsctl python3 qemu-img qemu-nbd
-    qemu-system-x86_64 route sfdisk sh sleep ssh-keygen taskset tc umount unshare
-    zcat
+    lsmod mkfs.ext4 mkfs.fat modprobe mount nsenter ovs-vsctl ping python3
+    qemu-img qemu-nbd qemu-system-x86_64 route sfdisk sh sleep ssh-keygen taskset
+    tc umount unshare zcat
 )
 
 "${SUDO[@]}" apt-get update

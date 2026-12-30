@@ -253,6 +253,7 @@ func TestQueueVMNameLetterCase(t *testing.T) {
 		{"existing vm in a list", []string{"Web1"}, nil, "db1,web1", "", 1, []string{"`web1`", "existing vm `Web1`"}},
 		{"queued vm", nil, []string{"web1"}, "WEB1", "", 1, []string{"`WEB1`", "queued vm `web1`", "RFC 4343"}},
 		{"queued vm in a range", nil, []string{"WEB2"}, "web[1-3]", "", 1, []string{"`web2`", "queued vm `WEB2`"}},
+		{"queued vms, the first one", nil, []string{"web1", "WEB1"}, "Web1", "", 1, []string{"queued vm `web1`"}},
 		{"existing and queued vm", []string{"web1"}, []string{"Web1"}, "WEB1", "", 2, []string{"existing vm `web1`", "queued vm `Web1`"}},
 		{"same launch list", nil, nil, "web1,WEB1", "", 1, []string{"`web1` and `WEB1`", "RFC 4343"}},
 		{"same launch list, three names", nil, nil, "web1,WEB1,Web1", "", 3, []string{"`web1` and `WEB1`", "`web1` and `Web1`", "`WEB1` and `Web1`"}},

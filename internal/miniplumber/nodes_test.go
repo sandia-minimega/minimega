@@ -311,6 +311,75 @@ func TestRoundRobin(t *testing.T) {
 	})
 }
 
+// TestPipeTree checks the values and the counts of pipelines that connect pipes:
+// p0 feeds p1 and p2, p1 feeds p3 and p4, and p2 feeds p5 and p6.
+func TestPipeTree(t *testing.T) {
+	p := New(nil)
+	for _, pl := range []string{"p0 p1", "p0 p2", "p1 p3", "p1 p4", "p2 p5", "p2 p6"} {
+		if err := p.Plumb(strings.Fields(pl)...); err != nil {
+			t.Fatalf("Plumb returned error: %v", err)
+		}
+	}
+
+	// table returns the readers, the writers, and the count of each pipe
+	table := func() (res []string) {
+		for _, pp := range p.Pipes() {
+			res = append(res, fmt.Sprint(pp.Name(), " ", pp.NumReaders(), " ", pp.NumWriters(), " ", pp.NumMessages()))
+		}
+		return res
+	}
+	want := []string{"p0 2 0 0", "p1 2 1 0", "p2 2 1 0", "p3 0 1 0", "p4 0 1 0", "p5 0 1 0", "p6 0 1 0"}
+	if diff := cmp.Diff(want, table()); diff != "" {
+		t.Errorf("pipes before the first write (-want +got):\n%s", diff)
+	}
+
+	var leaves []*drained
+	for _, pipe := range []string{"p3", "p4", "p5", "p6"} {
+		leaves = append(leaves, drain(t, p, pipe))
+	}
+	p.Write("p0", "all")
+	expect(t, []string{"all\n"}, leaves...)
+
+	parents := []string{"p0", "p1", "p2"}
+	for _, pipe := range parents {
+		p.Mode(pipe, MODE_RR)
+	}
+	for _, v := range numbers(4) {
+		p.Write("p0", v)
+	}
+	polltest.Until(t, "each value arrives", func() bool {
+		n, _ := sum(leaves)
+		return n >= 8
+	})
+	want = []string{"p0 2 0 5", "p1 2 1 3", "p2 2 1 3", "p3 1 1 2", "p4 1 1 2", "p5 1 1 2", "p6 1 1 2"}
+	if diff := cmp.Diff(want, table()); diff != "" {
+		t.Errorf("pipes after the last write (-want +got):\n%s", diff)
+	}
+
+	// a pipeline ends after its last value, so no value is on its way after this
+	for _, pipe := range parents {
+		if err := p.PipeDelete(pipe); err != nil {
+			t.Fatalf("PipeDelete returned error: %v", err)
+		}
+		polltest.Until(t, "the pipelines from "+pipe+" end", func() bool {
+			return !slices.ContainsFunc(p.Pipelines(), func(pl string) bool { return strings.HasPrefix(pl, pipe+" ") })
+		})
+	}
+
+	var got []string
+	for i, d := range leaves {
+		lines := d.lines()
+		if len(lines) != 2 || lines[0] != "all\n" {
+			t.Errorf("values of p%d: %q, want all and one number", i+3, lines)
+		}
+		got = append(got, lines[1:]...)
+	}
+	slices.Sort(got)
+	if diff := cmp.Diff(numbers(4), got); diff != "" {
+		t.Errorf("numbers of p3 to p6 (-want +got):\n%s", diff)
+	}
+}
+
 // TestViaOverNodes uses a via that changes its own output, so a value that
 // passes it twice is not the same.
 func TestViaOverNodes(t *testing.T) {

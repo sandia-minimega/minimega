@@ -283,7 +283,7 @@ func TestSaveLoadedVM(t *testing.T) {
 
 	for i, disks := range []DiskConfigs{{{Path: "/one.qc2"}, {Path: "/two disks.qc2", Interface: "ide"}}, nil} {
 		t.Run(fmt.Sprint(len(disks), " disks"), func(t *testing.T) {
-			vm, _ := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
+			vm, rec := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
 			t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
 			cfTSnapshots(t, vm, disks...)
 			vm.Memory, vm.CPU = 4096, "cpu1"
@@ -291,6 +291,16 @@ func TestSaveLoadedVM(t *testing.T) {
 			first := fmt.Sprint("a b", i)
 			runCmdOK(t, ns, fmt.Sprintf("ns save %q", first))
 			state, specs := nsTSaved(t, filepath.Join(*f_iomBase, "saved", first))
+
+			// a VM with no disk has a state file only
+			if n := len(rec.executed("drive-backup")); n != len(disks) {
+				t.Errorf("the save made %d disk copies, want %d", n, len(disks))
+			}
+			if got := rec.executed("migrate"); len(got) != 1 {
+				t.Errorf("the save made %d state files, want 1", len(got))
+			} else if uri := got[0]["arguments"].(map[string]interface{})["uri"].(string); !strings.HasSuffix(uri, "/x.state'") {
+				t.Errorf("the state goes to %q, want x.state", uri)
+			}
 
 			// load the script into the VM
 			t.Cleanup(func() { ns.vmConfig = NewVMConfig() })
@@ -768,9 +778,12 @@ func TestNamespaceCommand(t *testing.T) {
 	}
 	check("foo", "bar", "foo", DefaultNamespace)
 
-	for _, row := range runCmdOK(t, nil, "namespace")[0].Tabular {
-		if row[0] == "foo" && row[1] != "200-300" {
-			t.Errorf("VLANs of foo = %q, want 200-300", row[1])
+	// a namespace with no range of its own shows none, but the default one does
+	rows := [][]string{{"bar", "", "false"}, {"foo", "200-300", "true"}, {DefaultNamespace, "101-4096", "false"}}
+	// a prefix does not change the active namespace that the list shows
+	for _, cmd := range []string{"namespace", "namespace bar namespace"} {
+		if diff := cmp.Diff(rows, runCmdOK(t, nil, cmd)[0].Tabular); diff != "" {
+			t.Errorf("%q: namespace, vlans, active (-want +got):\n%s", cmd, diff)
 		}
 	}
 
@@ -1585,8 +1598,10 @@ func TestVMConfigSpecs(t *testing.T) {
 	ns := nsTNew(t, "specs")
 
 	runCmdOK(t, ns, "vm config disks /old")
-	if got := runCmdErr(t, ns, "vm config disks /a /a"); got != "disk conflict: /a" {
-		t.Errorf("error = %q, want a disk conflict", got)
+	for _, disks := range []string{"/a /a", "/a,virtio /a"} {
+		if got := runCmdErr(t, ns, "vm config disks "+disks); got != "disk conflict: /a" {
+			t.Errorf("%v: error = %q, want a disk conflict", disks, got)
+		}
 	}
 	if got := ns.vmConfig.Disks; len(got) != 1 || got[0].Path != "/old" {
 		t.Errorf("disks after an error = %v, want /old", got)

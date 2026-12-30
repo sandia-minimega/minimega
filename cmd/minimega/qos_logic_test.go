@@ -125,6 +125,7 @@ func TestParseQos(t *testing.T) {
 		"rate 3 gbit":  {Type: bridge.Rate, Value: "3gbit"},
 		"loss 0":       {Type: bridge.Loss, Value: "0"},
 		"loss 99.9":    {Type: bridge.Loss, Value: "99.9"},
+		"loss 0.50":    {Type: bridge.Loss, Value: "0.50"},
 		"delay 7":      {Type: bridge.Delay, Value: "7ms"},
 		"delay 1.5s":   {Type: bridge.Delay, Value: "1.5s"},
 		"delay 100us":  {Type: bridge.Delay, Value: "100us"},

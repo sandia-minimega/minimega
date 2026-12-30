@@ -112,7 +112,7 @@ tests:
 
 ## Images
 
-Several tests launch VMs from files under `$images`. minimega expands
+The distributed tests launch VMs from files under `$images`. minimega expands
 environment variables in command arguments, so set `images` in the environment
 of the minimega daemon, not of minitest:
 
@@ -124,9 +124,6 @@ The tests use these names:
 
 | File | Built from |
 |---|---|
-| `$images/minicccfs` | `misc/vmbetter_configs/miniccc_container.conf` (container filesystem) |
-| `$images/minirouterfs` | `misc/vmbetter_configs/minirouter_container.conf` (container filesystem) |
-| `$images/miniccc.kernel`, `$images/miniccc.initrd` | `misc/vmbetter_configs/miniccc.conf` |
 | `$images/miniception.kernel`, `$images/miniception.initrd` | `misc/vmbetter_configs/miniception.conf` |
 | `$images/uminicccfs.tar.gz`, `$images/uminirouterfs` | `misc/uminiccc/build.bash` and `misc/uminirouter/build.bash` (busybox-based container filesystems) |
 
@@ -136,8 +133,7 @@ See [Building images with vmbetter](vmbetter.md) for the vmbetter builds.
 
 VM IDs, UUIDs, tap names, uptime, and host names change from run to run, so a
 test that prints all of `vm info` never matches twice. Use `.columns` and
-`.filter` to keep only the fields that the test is about, as
-`tests/vm_lifecycle` and `tests/taps_lifecycle` do:
+`.filter` to keep only the fields that the test is about:
 
 ```minimega
 vm launch kvm foo[0-2]

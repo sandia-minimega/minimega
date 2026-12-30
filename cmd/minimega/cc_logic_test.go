@@ -550,6 +550,57 @@ func TestCCResponseFlow(t *testing.T) {
 	}
 }
 
+// Each namespace has its own clients, command IDs, and responses, and "clear
+// cc" clears only its own.
+func TestCCNamespaces(t *testing.T) {
+	nsTRegistry(t)
+	type state struct {
+		Clients, Commands [][]string
+		Responses         []ron.ClientResponse
+	}
+	get := func(ns *Namespace) state {
+		t.Helper()
+		s := state{
+			Clients:  slices.Concat(ccTTable(t, ns, "cc"), ccTTable(t, ns, ".columns uuid,hostname cc clients")),
+			Commands: ccTTable(t, ns, ".columns id,command,responses,issued cc commands"),
+		}
+		s.Responses, _ = runCmdOK(t, ns, "cc responses all")[0].Data.([]ron.ClientResponse)
+		return s
+	}
+
+	var spaces []*Namespace
+	var want []state
+	for i, cmds := range [][]string{{"a1", "a2"}, {"b1"}} {
+		ns := GetOrCreateNamespace(fmt.Sprint("ccspace", i))
+		g := &ccTGuest{answer: func(c *ron.Command) *ron.Response { return &ron.Response{Stdout: ns.Name + c.Command[0]} }}
+		g.client.Hostname = "guest" + strconv.Itoa(i)
+		uuid := ccTVM(t, ns, 1, "vm", g).UUID
+
+		w := state{Clients: [][]string{{"1"}, {uuid, g.client.Hostname}}}
+		for j, cmd := range cmds {
+			runCmdOK(t, ns, "cc exec "+cmd)
+			w.Commands = append(w.Commands, []string{strconv.Itoa(j + 1), "[" + cmd + "]", "1", "1"})
+			w.Responses = append(w.Responses, ron.ClientResponse{ID: j + 1, UUID: uuid, Stdout: ns.Name + cmd})
+		}
+		spaces, want = append(spaces, ns), append(want, w)
+	}
+
+	for i, ns := range spaces {
+		polltest.Until(t, ns.Name+" has its responses", func() bool { return cmp.Equal(want[i].Commands, get(ns).Commands) })
+		if diff := cmp.Diff(want[i], get(ns)); diff != "" {
+			t.Errorf("%v (-want +got):\n%s", ns.Name, diff)
+		}
+	}
+
+	runCmdOK(t, spaces[0], "clear cc")
+	want[0].Commands, want[0].Responses = nil, nil
+	for i, ns := range spaces {
+		if diff := cmp.Diff(want[i], get(ns), cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("%v after the clear of %v (-want +got):\n%s", ns.Name, spaces[0].Name, diff)
+		}
+	}
+}
+
 // Bug: "cc responses <prefix>" failed when one command had no response yet, and
 // the responses had no fixed order.
 func TestCCResponsesPrefix(t *testing.T) {

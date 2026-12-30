@@ -65,6 +65,8 @@ func TestListAndDelete(t *testing.T) {
 		mustWrite(t, filepath.Join(iom.base, "f2"), nil)
 		mustWrite(t, filepath.Join(iom.base, "d", "g"), []byte("123"))
 		mustWrite(t, filepath.Join(iom.base, "d", "sub", "h"), []byte("12"))
+		mustWrite(t, filepath.Join(iom.base, "e", "g"), []byte("4"))
+		mustWrite(t, filepath.Join(iom.base, "e", "k"), []byte("56"))
 
 		return iom
 	}
@@ -77,12 +79,17 @@ func TestListAndDelete(t *testing.T) {
 		deleted   []string
 		wantErr   bool
 	}{
-		{"/", []string{"d/", "f1 1", "f2 0"}, []string{"d/g 3", "d/sub/h 2", "f1 1", "f2 0"},
-			[]string{"base/f1", "base/f2", "base/d/g", "base/d/sub/h"}, false},
+		{"/", []string{"d/", "e/", "f1 1", "f2 0"}, []string{"d/g 3", "d/sub/h 2", "e/g 1", "e/k 2", "f1 1", "f2 0"},
+			[]string{"base/f1", "base/f2", "base/d/g", "base/d/sub/h", "base/e/g", "base/e/k"}, false},
 		{"d", []string{"d/g 3", "d/sub/"}, []string{"d/g 3", "d/sub/h 2"},
 			[]string{"base/d/g", "base/d/sub/h"}, false},
 		{"f*", []string{"f1 1", "f2 0"}, []string{"f1 1", "f2 0"},
 			[]string{"base/f1", "base/f2"}, false},
+		// the folders d and e
+		{"?", []string{"d/g 3", "d/sub/", "e/g 1", "e/k 2"}, []string{"d/g 3", "d/sub/h 2", "e/g 1", "e/k 2"},
+			[]string{"base/d/g", "base/d/sub/h", "base/e/g", "base/e/k"}, false},
+		{"*/g", []string{"d/g 3", "e/g 1"}, []string{"d/g 3", "e/g 1"},
+			[]string{"base/d/g", "base/e/g"}, false},
 		{"f1", []string{"f1 1"}, []string{"f1 1"}, []string{"base/f1"}, false},
 		{"none", nil, nil, nil, false},
 		{"../x", nil, nil, nil, false},
@@ -124,6 +131,8 @@ func TestListAndDelete(t *testing.T) {
 				"base/f2":      mode,
 				"base/d/g":     mode + "123",
 				"base/d/sub/h": mode + "12",
+				"base/e/g":     mode + "4",
+				"base/e/k":     mode + "56",
 			}
 			for _, name := range tt.deleted {
 				delete(want, name)
