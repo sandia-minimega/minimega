@@ -25,7 +25,6 @@ func identicalHelp(handlers []*Handler) bool {
 	return true
 }
 
-// visibleHandlers returns the handlers that are not hidden.
 func visibleHandlers(handlers []*Handler) []*Handler {
 	res := []*Handler{}
 	for _, h := range handlers {

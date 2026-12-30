@@ -473,8 +473,8 @@ Default: empty map
 	},
 	{
 		HelpShort: "configures firecracker-path",
-		HelpLong: `Set the Firecracker binary to use. The value is a path on the host or
-the name of a binary in the host PATH.
+		HelpLong: `Set the Firecracker binary to use, either a path or the name of a
+binary in PATH.
 
 Note: this configuration only applies to Firecracker-based VMs.
 
@@ -497,9 +497,8 @@ Default: "firecracker"
 	},
 	{
 		HelpShort: "configures jailer-path",
-		HelpLong: `Set the Firecracker jailer binary to use. The value is a path on the
-host or the name of a binary in the host PATH. The jailer must have the
-same version as the Firecracker binary.
+		HelpLong: `Set the Firecracker jailer binary to use, either a path or the name of
+a binary in PATH. The jailer and Firecracker must be the same version.
 
 Note: this configuration only applies to Firecracker-based VMs.
 
@@ -522,10 +521,9 @@ Default: "jailer"
 	},
 	{
 		HelpShort: "configures firecracker-pci",
-		HelpLong: `Enable the PCI transport for the devices of a VM. This sets the
---enable-pci flag of Firecracker. With the PCI transport, a VM can have
-up to 31 devices. Without it, the limit is 17 devices. The guest kernel
-must support PCI.
+		HelpLong: `Enable or disable PCI for the VM's devices (Firecracker's --enable-pci
+flag). With PCI a VM can have 31 devices instead of 17, but the guest
+kernel must support PCI.
 
 Note: this configuration only applies to Firecracker-based VMs.
 
@@ -547,8 +545,8 @@ Default: false
 	},
 	{
 		HelpShort: "configures firecracker-entropy",
-		HelpLong: `Add a virtio entropy device to a VM. The guest kernel can use this
-device as a source of random numbers.
+		HelpLong: `Enable or disable the virtio entropy device, which gives the guest
+kernel a source of random numbers.
 
 Note: this configuration only applies to Firecracker-based VMs.
 
@@ -570,9 +568,8 @@ Default: true
 	},
 	{
 		HelpShort: "configures vsock-cid",
-		HelpLong: `Set the guest context ID (CID) of the vsock device of a VM. Each VM has
-its own vsock device, so all VMs can use the same CID. The value must be
-in the range 3 to 4294967294.
+		HelpLong: `Set the guest CID (context ID) of the VM's vsock device, from 3 to
+4294967294. Each VM has its own vsock device, so VMs can share a CID.
 
 Note: this configuration only applies to Firecracker-based VMs.
 
@@ -604,32 +601,34 @@ Default: 3
 	},
 	{
 		HelpShort: "configures firecracker-snapshot",
-		HelpLong: `Set the path prefix of a Firecracker snapshot that vm save wrote. When
-set, vm launch loads <prefix>.state and <prefix>.mem in place of a
-boot, and vm start resumes the VM. A relative prefix is relative to the
-files directory (-filepath).
+		HelpLong: `Restore the VM from a Firecracker snapshot instead of booting it. The
+value is the filename that was given to vm save, relative to the files
+directory unless absolute. vm launch loads the snapshot and vm start
+resumes the VM.
 
-The configuration must match <prefix>.json: the same vCPUs, memory,
-disks, ro disks, scratch disk, NICs, backchannel, entropy device, and
-PCI setting. Set vm config disk to the disks of the saved VM, in the
-same order. Keep each ro disk, and replace each writable disk with the
-file that vm save wrote: <prefix>.hdd for disk 0, <prefix>.hdd<N> for
-disk N. Without firecracker-clone, the VM gets the NIC MACs of the
-snapshot. A scratch disk gets the content of <prefix>.scratch.
+Use the same config as the saved VM (<filename>.json has its vcpus,
+memory, and devices), but replace each writable disk with the copy
+that vm save wrote: <filename>.hdd for disk 0, and <filename>.hdd<N>
+for disk N. Leave firecracker-scratch as is, because the scratch disk
+is restored from <filename>.scratch on its own. For example, for a VM
+with one writable disk that was saved with "vm save foo bar":
 
-minimega restores a snapshot only on the same kind of host (the same
-CPU model and host kernel) and with a Firecracker version that loads
-its snapshot format version. A Firecracker upgrade usually changes the
-format version. Keep vm config kernel set: when the guest reboots, the
-VM boots its disk with that kernel and does not load the snapshot again.
+	vm config disk bar.hdd
+	vm config firecracker-snapshot bar
 
-After a restore, guest TCP sessions with other nodes break, vsock
-connections reset, and the guest clock is behind until the guest sets
-it, for example with NTP. minimega does not set the clock_realtime
-option of the load. All restores of one snapshot have the same MACs,
-addresses, and memory, so do not run two of them on one VLAN. A source
-VM that resumes after vm save also shares that state. Use
-firecracker-clone to give each restore its own MACs and host name.
+Keep vm config kernel set, because after a guest reboot vm start boots
+the disk with that kernel instead of loading the snapshot again. NIC
+MACs come from the snapshot unless firecracker-clone is set.
+
+A snapshot only loads on the same kind of host (CPU model and host
+kernel) and with a Firecracker version that reads its snapshot format,
+which usually changes between Firecracker releases.
+
+A restored guest has broken TCP connections, and its clock is behind
+until something like NTP sets it. VMs restored from the same snapshot
+also share MACs, IPs, and memory contents, as does the source VM if it
+is resumed, so do not run two of them on the same VLAN. Use
+firecracker-clone to give each VM its own MACs and hostname.
 
 Note: this configuration only applies to Firecracker-based VMs.
 `,
@@ -650,22 +649,21 @@ Note: this configuration only applies to Firecracker-based VMs.
 	},
 	{
 		HelpShort: "configures firecracker-clone",
-		HelpLong: `Make a VM that loads firecracker-snapshot a clone with its own
-identity. Use clones to start many VMs from one snapshot.
+		HelpLong: `Give a VM restored from firecracker-snapshot its own identity, so that
+many VMs can be launched from one snapshot.
 
-A clone keeps its configured NIC MACs. vm launch creates each NIC
-disconnected, and vm start resumes the guest. When miniccc in the
-guest connects, minimega runs one cc command in the guest. The command
-finds each NIC by the MAC that the snapshot recorded, sets the
-configured MAC, and sets the first 63 bytes of the VM name as the host
-name. Then minimega connects each NIC to its configured VLAN. When
-udhcpc runs in the guest, minimega then runs udhcpc one time on each NIC.
+A clone launches with its NICs disconnected. Once it is started and
+miniccc connects, minimega uses cc to set the configured MACs and the
+hostname (the first 63 bytes of the VM name) in the guest, and then
+connects the NICs to their VLANs. If the guest runs udhcpc, minimega
+also runs it once per NIC to get a lease for the new MAC.
 
-The clone_identity tag shows the result: pending, ok, or an error. After
-an error, the NICs stay disconnected, and vm save refuses the clone. vm
-kill and vm start boot the disk and connect the NICs. A clone needs
-backchannel true and miniccc in the guest. The VM name must be 64 bytes
-or shorter.
+The clone_identity tag shows the result: pending, ok, or an error. On
+an error the NICs stay disconnected and vm save refuses the VM, but vm
+kill and vm start boot it from disk with its NICs connected.
+
+Clones need backchannel enabled, miniccc in the guest, and a VM name of
+64 bytes or less.
 
 Note: this configuration only applies to Firecracker-based VMs.
 
@@ -687,12 +685,11 @@ Default: false
 	},
 	{
 		HelpShort: "configures firecracker-scratch",
-		HelpLong: `Add an empty writable scratch disk of this size to a VM, for example
-64M or 1G. The K, M, G, and T suffixes are powers of 1024, and the size
-must be a multiple of 512 bytes. The scratch disk is a sparse file, so
-it uses only the blocks that the guest writes. It is the last disk of
-the VM. vm reset-disk makes it empty again. Empty or 0 adds no scratch
-disk.
+		HelpLong: `Add an empty, unformatted scratch disk as the VM's last disk. The value
+is its size in bytes, or with a K, M, G, or T suffix (powers of 1024),
+such as 64M or 1G. The size must be a multiple of 512 bytes. The disk
+is a sparse file, so it only uses the space that the guest writes, and
+vm reset-disk empties it again. Unset or 0 means no scratch disk.
 
 Note: this configuration only applies to Firecracker-based VMs.
 `,
@@ -1460,11 +1457,11 @@ Default: true
 	},
 	{
 		HelpShort: "configures cc-policy",
-		HelpLong: `Set the policy for the command and control layer of a VM. "strict"
-applies stricter rules to requests from the guest, and denies tunnel
-requests from the guest. "legacy" keeps the behavior of earlier
-releases. An empty value uses the default of the VM type: strict for
-Firecracker-based VMs, and legacy for all other VM types.
+		HelpLong: `Set how minimega handles tunnel requests that come from the guest
+itself. "strict" refuses them, and "legacy" allows them as in earlier
+releases. Tunnels that you create with "cc tunnel" and "cc rtunnel" work
+with both. If not set, Firecracker-based VMs use strict and all other
+VMs use legacy.
 `,
 		Patterns: []string{
 			"vm config cc-policy [value]",

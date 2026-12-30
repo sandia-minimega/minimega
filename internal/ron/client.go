@@ -108,13 +108,13 @@ type client struct {
 	// policy is the cc policy of the client's VM, set during handshake
 	policy string
 
-	// recvTmps holds the base name of the temporary file of each upload that is
-	// in progress, by the path of the final file. Only clientHandler uses it.
+	// recvTmps maps the final path of each upload in progress to the base
+	// name of its temporary file. Only clientHandler uses it.
 	recvTmps map[string]string
 
-	// refused holds the reasons for the files that the server refused, by the
-	// ID of the command, until the response to the command arrives. Only
-	// clientHandler uses it.
+	// refused holds the reasons the server refused files for a command, by
+	// command ID, until that command's response arrives. Only clientHandler
+	// uses it.
 	refused map[int][]string
 
 	// reverse tunnel destinations that the operator created for this client
@@ -143,8 +143,6 @@ type client struct {
 	shutdownOnce sync.Once
 }
 
-// sendMessage sends m to the client. A client that stops reading must not block
-// the writer for ever, so the write has a time limit.
 func (c *client) sendMessage(m *Message) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -152,8 +150,7 @@ func (c *client) sendMessage(m *Message) error {
 	return c.encode(m)
 }
 
-// encode writes m to the client in c.writeTimeout, or in writeTimeout when that
-// is zero. The caller must hold writeMu.
+// The caller must hold writeMu.
 func (c *client) encode(m *Message) error {
 	limit := c.writeTimeout
 	if limit == 0 {
@@ -163,9 +160,9 @@ func (c *client) encode(m *Message) error {
 	return c.encodeWithin(m, limit)
 }
 
-// encodeWithin writes m to the client. The write fails after limit, and a timed
-// out write leaves a partial message on the wire, so it closes the connection.
-// The caller must hold writeMu.
+// encodeWithin fails after limit, so a client that stops reading can't block
+// the writer forever. A write that times out leaves a partial message on the
+// wire, so it also closes the connection. The caller must hold writeMu.
 func (c *client) encodeWithin(m *Message, limit time.Duration) error {
 	d, ok := c.conn.(interface{ SetWriteDeadline(time.Time) error })
 	if ok {
@@ -183,8 +180,6 @@ func (c *client) encodeWithin(m *Message, limit time.Duration) error {
 	return err
 }
 
-// decode reads the next message from the client, enforcing the size limits
-// of limit.
 func (c *client) decode(m *Message) error {
 	if c.limit != nil {
 		c.limit.reset()
@@ -194,10 +189,9 @@ func (c *client) decode(m *Message) error {
 	return c.dec.Decode(m)
 }
 
-// closeConn closes the connection and the heartbeat of the client. Closing
-// the heartbeat also releases a PIPE_DATA write blocked in pipeHandler, and a
-// tunnel write blocked in handleMessage. It is safe to call more than once, and
-// it does not wait for pipeLock, so the caller can hold Server.clientLock.
+// closeConn closes the client's connection and stops its heartbeat, which
+// also unblocks a write stuck in pipeHandler or handleMessage. It doesn't take
+// pipeLock, so the caller can hold Server.clientLock.
 func (c *client) closeConn() {
 	c.shutdownOnce.Do(func() {
 		c.conn.Close()
@@ -208,8 +202,7 @@ func (c *client) closeConn() {
 	})
 }
 
-// shutdown closes the connection, the heartbeat, and the pipes of the client.
-// It is safe to call more than once. The caller must not hold
+// shutdown also closes the pipes, so the caller must not hold
 // Server.clientLock, see Server.dropClient.
 func (c *client) shutdown() {
 	c.closeConn()
@@ -344,9 +337,9 @@ func (c *client) closePipes() {
 	}
 }
 
-// pipeHandler handles a pipe message from the client. It returns an error
-// only for a malformed message. A refused name is not an error: the client
-// sends its pipes and runs its commands again on each new connection.
+// pipeHandler only returns an error, which closes the connection, for a
+// malformed message. A refused pipe name is just logged, since the client
+// would reconnect and send the same pipes again.
 func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) error {
 	if !ValidPipeName(m.Pipe) {
 		warnLimited(c.uuid+":pipe", "cc client %v: refused pipe name %q", c.uuid, truncate(m.Pipe, maxErrorLog))

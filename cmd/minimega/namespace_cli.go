@@ -77,11 +77,10 @@ Note: namespace save records Android VM configuration so Android VMs can be
 relaunched, but it does not capture Android Emulator runtime state, AVD data
 changes, guest IP addresses, guest policy routing, or guest firewall state.
 
-Note: namespace save uses "vm save" to save each running or paused Firecracker
-VM with its state. The saved launch script uses "vm config firecracker-snapshot"
-to restore these VMs. For all other Firecracker VMs, namespace save records only
-the configuration. The script launches these VMs again from their configuration.
-The memory and disk changes of their guests are not saved.
+Note: namespace save uses "vm save" for running and paused Firecracker VMs,
+and the launch script restores them from those files. Firecracker VMs in any
+other state are saved as configuration only, without their memory and disk
+changes.
 `,
 		Patterns: []string{
 			"ns <hosts,>",

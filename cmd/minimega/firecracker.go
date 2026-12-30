@@ -29,14 +29,11 @@ const (
 	MinVsockCID = 3
 	MaxVsockCID = 1<<32 - 2
 
-	// fcSocketTimeout is how long launch waits for the API socket.
 	fcSocketTimeout = 10 * time.Second
 
-	// fcVsockUDS is the uds_path of the vsock device in the jail.
 	fcVsockUDS = "/v.sock"
 
-	// fcCCPort is the vsock port that miniccc dials for cc, the default
-	// -port of miniccc.
+	// fcCCPort is miniccc's default -port.
 	fcCCPort = 9002
 
 	fcTailBytes = 4096
@@ -57,8 +54,7 @@ var (
 	fcProcDir        = "/proc"
 )
 
-// fcCCServer is the part of the ron server that Firecracker VMs use. Tests
-// replace it.
+// fcCCServer lets tests replace the ron server.
 type fcCCServer interface {
 	RegisterVM(ron.VM)
 	UnregisterVM(ron.VM)
@@ -68,122 +64,118 @@ type fcCCServer interface {
 
 var _ fcCCServer = (*ron.Server)(nil)
 
-// fcTapAdd is a bridge port add that fcStartTapAdd started.
 type fcTapAdd struct {
 	br   *bridge.Bridge
 	done chan error
 }
 
-// fcTapAdds holds the bridge port add of each tap that fcCreateTapDefault
-// created, until fcWaitTapAdd returns its result.
+// fcTapAdds holds the bridge port adds in progress, by tap, until
+// fcWaitTapAdd collects them.
 var fcTapAdds = struct {
 	sync.Mutex
 	m map[string]fcTapAdd
 }{m: map[string]fcTapAdd{}}
 
 type FirecrackerConfig struct {
-	// Set the Firecracker binary to use. The value is a path on the host or
-	// the name of a binary in the host PATH.
+	// Set the Firecracker binary to use, either a path or the name of a
+	// binary in PATH.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: "firecracker"
 	FirecrackerPath string `config:"firecracker-path" path:"false"`
 
-	// Set the Firecracker jailer binary to use. The value is a path on the
-	// host or the name of a binary in the host PATH. The jailer must have the
-	// same version as the Firecracker binary.
+	// Set the Firecracker jailer binary to use, either a path or the name of
+	// a binary in PATH. The jailer and Firecracker must be the same version.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: "jailer"
 	JailerPath string `config:"jailer-path" path:"false"`
 
-	// Enable the PCI transport for the devices of a VM. This sets the
-	// --enable-pci flag of Firecracker. With the PCI transport, a VM can have
-	// up to 31 devices. Without it, the limit is 17 devices. The guest kernel
-	// must support PCI.
+	// Enable or disable PCI for the VM's devices (Firecracker's --enable-pci
+	// flag). With PCI a VM can have 31 devices instead of 17, but the guest
+	// kernel must support PCI.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: false
 	FirecrackerPCI bool `config:"firecracker-pci"`
 
-	// Add a virtio entropy device to a VM. The guest kernel can use this
-	// device as a source of random numbers.
+	// Enable or disable the virtio entropy device, which gives the guest
+	// kernel a source of random numbers.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: true
 	FirecrackerEntropy bool `config:"firecracker-entropy"`
 
-	// Set the guest context ID (CID) of the vsock device of a VM. Each VM has
-	// its own vsock device, so all VMs can use the same CID. The value must be
-	// in the range 3 to 4294967294.
+	// Set the guest CID (context ID) of the VM's vsock device, from 3 to
+	// 4294967294. Each VM has its own vsock device, so VMs can share a CID.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: 3
 	VsockCID uint64 `config:"vsock-cid" validate:"validVsockCID"`
 
-	// Set the path prefix of a Firecracker snapshot that vm save wrote. When
-	// set, vm launch loads <prefix>.state and <prefix>.mem in place of a
-	// boot, and vm start resumes the VM. A relative prefix is relative to the
-	// files directory (-filepath).
+	// Restore the VM from a Firecracker snapshot instead of booting it. The
+	// value is the filename that was given to vm save, relative to the files
+	// directory unless absolute. vm launch loads the snapshot and vm start
+	// resumes the VM.
 	//
-	// The configuration must match <prefix>.json: the same vCPUs, memory,
-	// disks, ro disks, scratch disk, NICs, backchannel, entropy device, and
-	// PCI setting. Set vm config disk to the disks of the saved VM, in the
-	// same order. Keep each ro disk, and replace each writable disk with the
-	// file that vm save wrote: <prefix>.hdd for disk 0, <prefix>.hdd<N> for
-	// disk N. Without firecracker-clone, the VM gets the NIC MACs of the
-	// snapshot. A scratch disk gets the content of <prefix>.scratch.
+	// Use the same config as the saved VM (<filename>.json has its vcpus,
+	// memory, and devices), but replace each writable disk with the copy
+	// that vm save wrote: <filename>.hdd for disk 0, and <filename>.hdd<N>
+	// for disk N. Leave firecracker-scratch as is, because the scratch disk
+	// is restored from <filename>.scratch on its own. For example, for a VM
+	// with one writable disk that was saved with "vm save foo bar":
 	//
-	// minimega restores a snapshot only on the same kind of host (the same
-	// CPU model and host kernel) and with a Firecracker version that loads
-	// its snapshot format version. A Firecracker upgrade usually changes the
-	// format version. Keep vm config kernel set: when the guest reboots, the
-	// VM boots its disk with that kernel and does not load the snapshot again.
+	// 	vm config disk bar.hdd
+	// 	vm config firecracker-snapshot bar
 	//
-	// After a restore, guest TCP sessions with other nodes break, vsock
-	// connections reset, and the guest clock is behind until the guest sets
-	// it, for example with NTP. minimega does not set the clock_realtime
-	// option of the load. All restores of one snapshot have the same MACs,
-	// addresses, and memory, so do not run two of them on one VLAN. A source
-	// VM that resumes after vm save also shares that state. Use
-	// firecracker-clone to give each restore its own MACs and host name.
+	// Keep vm config kernel set, because after a guest reboot vm start boots
+	// the disk with that kernel instead of loading the snapshot again. NIC
+	// MACs come from the snapshot unless firecracker-clone is set.
+	//
+	// A snapshot only loads on the same kind of host (CPU model and host
+	// kernel) and with a Firecracker version that reads its snapshot format,
+	// which usually changes between Firecracker releases.
+	//
+	// A restored guest has broken TCP connections, and its clock is behind
+	// until something like NTP sets it. VMs restored from the same snapshot
+	// also share MACs, IPs, and memory contents, as does the source VM if it
+	// is resumed, so do not run two of them on the same VLAN. Use
+	// firecracker-clone to give each VM its own MACs and hostname.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	FirecrackerSnapshotPath string `config:"firecracker-snapshot" path:"false"`
 
-	// Make a VM that loads firecracker-snapshot a clone with its own
-	// identity. Use clones to start many VMs from one snapshot.
+	// Give a VM restored from firecracker-snapshot its own identity, so that
+	// many VMs can be launched from one snapshot.
 	//
-	// A clone keeps its configured NIC MACs. vm launch creates each NIC
-	// disconnected, and vm start resumes the guest. When miniccc in the
-	// guest connects, minimega runs one cc command in the guest. The command
-	// finds each NIC by the MAC that the snapshot recorded, sets the
-	// configured MAC, and sets the first 63 bytes of the VM name as the host
-	// name. Then minimega connects each NIC to its configured VLAN. When
-	// udhcpc runs in the guest, minimega then runs udhcpc one time on each NIC.
+	// A clone launches with its NICs disconnected. Once it is started and
+	// miniccc connects, minimega uses cc to set the configured MACs and the
+	// hostname (the first 63 bytes of the VM name) in the guest, and then
+	// connects the NICs to their VLANs. If the guest runs udhcpc, minimega
+	// also runs it once per NIC to get a lease for the new MAC.
 	//
-	// The clone_identity tag shows the result: pending, ok, or an error. After
-	// an error, the NICs stay disconnected, and vm save refuses the clone. vm
-	// kill and vm start boot the disk and connect the NICs. A clone needs
-	// backchannel true and miniccc in the guest. The VM name must be 64 bytes
-	// or shorter.
+	// The clone_identity tag shows the result: pending, ok, or an error. On
+	// an error the NICs stay disconnected and vm save refuses the VM, but vm
+	// kill and vm start boot it from disk with its NICs connected.
+	//
+	// Clones need backchannel enabled, miniccc in the guest, and a VM name of
+	// 64 bytes or less.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	//
 	// Default: false
 	FirecrackerClone bool `config:"firecracker-clone"`
 
-	// Add an empty writable scratch disk of this size to a VM, for example
-	// 64M or 1G. The K, M, G, and T suffixes are powers of 1024, and the size
-	// must be a multiple of 512 bytes. The scratch disk is a sparse file, so
-	// it uses only the blocks that the guest writes. It is the last disk of
-	// the VM. vm reset-disk makes it empty again. Empty or 0 adds no scratch
-	// disk.
+	// Add an empty, unformatted scratch disk as the VM's last disk. The value
+	// is its size in bytes, or with a K, M, G, or T suffix (powers of 1024),
+	// such as 64M or 1G. The size must be a multiple of 512 bytes. The disk
+	// is a sparse file, so it only uses the space that the guest writes, and
+	// vm reset-disk empties it again. Unset or 0 means no scratch disk.
 	//
 	// Note: this configuration only applies to Firecracker-based VMs.
 	FirecrackerScratch string `config:"firecracker-scratch" validate:"validFCScratch"`
@@ -198,9 +190,9 @@ type FirecrackerVM struct {
 	KVMConfig         // embed; kernel, initrd, append, and disks
 	FirecrackerConfig // embed
 
-	// Host objects that the first launch creates and flush removes. errorDir
-	// is true while the instance path is the directory from createErrorDir, and
-	// aliased is true when the alias of the instance path exists.
+	// Host resources that the first launch creates and flush removes.
+	// errorDir is set while the instance path is the stand-in directory from
+	// createErrorDir.
 	dirReady  bool
 	errorDir  bool
 	aliased   bool
@@ -212,20 +204,19 @@ type FirecrackerVM struct {
 	netns     *bridge.Netns
 	mtus      []int
 	exportSeq int
-	snapGroup string   // key of the snapshot group that the VM is in, or empty
+	snapGroup string   // key of the VM's snapshot group, if any
 	snapACLs  []string // snapshot files with an ACL entry for the VM uid
 
-	// restoring is the snapshot that the current launch loads. restored is
-	// true after a launch loaded firecracker-snapshot, so later launches
-	// boot the disk.
+	// restoring is the snapshot that the current launch is loading. Once
+	// restored is set, later launches boot from disk.
 	restoring *fcRestore
 	restored  bool
 
-	// clone is the identity that a restored clone waits for, or nil.
+	// clone is the identity that a restored clone still waits for, or nil.
 	clone *fcClone
 
-	// Objects of the current VMM. loaded is true while the VMM holds a
-	// loaded snapshot that vm start did not resume yet.
+	// State of the current VMM. loaded is set while the VMM holds a snapshot
+	// that vm start has not resumed yet.
 	fcBin   string
 	jail    fcJail
 	console *fcConsole
@@ -233,17 +224,17 @@ type FirecrackerVM struct {
 	vmm     *fcProcess
 	client  *fcClient
 	loaded  bool
-	gen     int // changes at each launch and at flush
+	gen     int // bumped on every launch and flush
 
 	times fcLaunchTimes // of the last launch
 
-	// cc is the ron server from Connect. ccPath is the cc listener of the
+	// cc is the ron server from Connect, and ccPath the cc listener of the
 	// current jail, or empty.
 	cc     fcCCServer
 	ccPath string
 }
 
-// fcProcess is one jailer process, which execs the VMM in place.
+// fcProcess is a jailer process, which execs into the VMM.
 type fcProcess struct {
 	cmd    *exec.Cmd
 	killed atomic.Bool
@@ -254,12 +245,10 @@ type fcProcess struct {
 	err   error
 }
 
-// fcCachedFile is a cache entry that a VM uses.
 type fcCachedFile struct {
 	key, path string
 }
 
-// Ensure that FirecrackerVM implements the VM interface.
 var _ VM = (*FirecrackerVM)(nil)
 
 func (old FirecrackerConfig) Copy() FirecrackerConfig {
@@ -327,10 +316,8 @@ func (vm *FirecrackerVM) Copy() VM {
 func (vm *FirecrackerVM) copyNoLock() VM {
 	vm2 := new(FirecrackerVM)
 
-	// Make shallow copies of all fields.
 	*vm2 = *vm
 
-	// Make deep copies.
 	vm2.BaseVM = vm.BaseVM.copy()
 	vm2.KVMConfig = vm.KVMConfig.Copy()
 	vm2.FirecrackerConfig = vm.FirecrackerConfig.Copy()
@@ -344,14 +331,12 @@ func (vm *FirecrackerVM) copyNoLock() VM {
 	return vm2
 }
 
-// fcInstanceDir returns the instance directory of VM vmID. <base>/<ID> links
-// to it.
+// fcInstanceDir is the directory that <base>/<ID> links to.
 func fcInstanceDir(vmID int) string {
 	return filepath.Join(fcResolve(*f_firecrackerDir), "vm", strconv.Itoa(vmID))
 }
 
-// fcCheckHostDefault checks the binaries, the Firecracker directory, and the
-// parent cgroup. It returns the paths of the Firecracker and jailer binaries.
+// fcCheckHostDefault returns the paths of the Firecracker and jailer binaries.
 func fcCheckHostDefault(fcPath, jailerPath string) (string, string, error) {
 	fc, jailer, err := fcCheckBinaries(fcPath, jailerPath)
 	if err != nil {
@@ -369,10 +354,9 @@ func fcCheckHostDefault(fcPath, jailerPath string) (string, string, error) {
 	return fc.Path, jailer.Path, nil
 }
 
-// fcCreateTapDefault creates the links of a NIC in ns, and starts the bridge
-// port add of the host end. The add can wait on the OVS batcher, so the launch
-// waits for it with fcWaitTapAdd after the network stage. A NIC on
-// DisconnectedVLAN gets no bridge port.
+// fcCreateTapDefault creates the links for a NIC in ns and starts adding the
+// host end to the bridge, except on DisconnectedVLAN. The add can block on the
+// OVS batcher, so launch collects it with fcWaitTapAdd after the network stage.
 func fcCreateTapDefault(nic NetConfig, ns *bridge.Netns, index, uid int) (string, int, error) {
 	br, err := getBridge(nic.Bridge)
 	if err != nil {
@@ -392,7 +376,6 @@ func fcCreateTapDefault(nic NetConfig, ns *bridge.Netns, index, uid int) (string
 	return tap, mtu, nil
 }
 
-// fcStartTapAdd starts the bridge port add of tap, the host end of nic.
 func fcStartTapAdd(br *bridge.Bridge, tap string, nic NetConfig) {
 	add := fcTapAdd{br: br, done: make(chan error, 1)}
 	fcTapAdds.Lock()
@@ -402,9 +385,9 @@ func fcStartTapAdd(br *bridge.Bridge, tap string, nic NetConfig) {
 	go func() { add.done <- br.AddNetnsTap(tap, nic.MAC, nic.VLAN) }()
 }
 
-// fcWaitTapAdd returns the result of the bridge port add of tap, or nil when
-// fcCreateTapDefault started none. After an add, it records the VM that owns
-// the tap, so that captures of the namespace include it.
+// fcWaitTapAdd returns nil if no add was started for tap. After a successful
+// add it records the VM as the owner of the tap, so that namespace captures
+// include it.
 func fcWaitTapAdd(tap, namespace, vm string) error {
 	fcTapAdds.Lock()
 	add, ok := fcTapAdds.m[tap]
@@ -436,7 +419,6 @@ func fcDestroyTapDefault(nic NetConfig) error {
 	return br.DestroyNetnsTap(nic.Tap)
 }
 
-// fcCacheBootFile caches a kernel or initrd for VM vmID.
 func fcCacheBootFile(src string, vmID int) (fcCachedFile, error) {
 	key, path, err := fcCache.get(src, "raw", vmID)
 	if err != nil {
@@ -458,7 +440,6 @@ func (vm *FirecrackerVM) Launch() error {
 	return vm.launch(true)
 }
 
-// launchTimes returns the times of the last launch.
 func (vm *FirecrackerVM) launchTimes() fcLaunchTimes {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -466,10 +447,8 @@ func (vm *FirecrackerVM) launchTimes() fcLaunchTimes {
 	return vm.times
 }
 
-// launch prepares the VM on first use, then starts and configures a new VMM.
-// The VM stays in its state; the caller holds vm.lock. A first launch waits
-// for the in-flight bound. Each step runs in its stage, and a launch skips the
-// disk and network stages when they have no work left.
+// launch only changes the VM state on an error. The caller should hold the
+// VM's lock.
 func (vm *FirecrackerVM) launch(first bool) error {
 	st := fcGetStages()
 
@@ -545,7 +524,7 @@ func (vm *FirecrackerVM) launch(first bool) error {
 			vm.holdClone(r.macs)
 		}
 	} else if c := vm.clone; c != nil {
-		// The relaunch boots the disk, and the guest gets the configured MACs.
+		// A relaunch boots from disk, so the guest gets the configured MACs.
 		vm.clone = nil
 		vm.releaseClone(c)
 	}
@@ -566,15 +545,13 @@ func (vm *FirecrackerVM) launch(first bool) error {
 	}
 
 	if vm.restoring != nil {
-		log.Info("vm %v: loaded snapshot %v; vm start resumes it", vm.ID, vm.restoring.prefix)
+		log.Info("vm %v: loaded snapshot %v, resume with vm start", vm.ID, vm.restoring.prefix)
 		vm.restored = true
 	}
 
 	return nil
 }
 
-// createInstanceDir creates the instance directory and links <base>/<ID> to
-// it.
 func (vm *FirecrackerVM) createInstanceDir() error {
 	dir := fcInstanceDir(vm.ID)
 	if err := os.MkdirAll(dir, os.FileMode(0700)); err != nil {
@@ -591,10 +568,9 @@ func (vm *FirecrackerVM) createInstanceDir() error {
 	return vm.linkInstancePath(dir)
 }
 
-// linkInstancePath links the instance path to dir. It replaces a link to dir, a
-// link that has no target, and the directory from createErrorDir. It returns an
-// error for any other file, because a directory can hold the files of a VM from
-// an earlier run.
+// linkInstancePath replaces a stale link or the directory from createErrorDir.
+// Anything else is an error, since a directory could hold the files of a VM
+// from an earlier run.
 func (vm *FirecrackerVM) linkInstancePath(dir string) error {
 	err := os.Symlink(dir, vm.instancePath)
 	if !errors.Is(err, os.ErrExist) {
@@ -619,8 +595,7 @@ func (vm *FirecrackerVM) linkInstancePath(dir string) error {
 	return os.Symlink(dir, vm.instancePath)
 }
 
-// fcStaleLink returns true when path is a link to dir or a link that has no
-// target.
+// fcStaleLink returns true if path is a link to dir or a dangling link.
 func fcStaleLink(path, dir string) bool {
 	if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		return false
@@ -635,8 +610,8 @@ func fcStaleLink(path, dir string) bool {
 	return err == nil && os.SameFile(target, want)
 }
 
-// createErrorDir creates a directory at the instance path when there is none,
-// for the state of a VM whose instance directory cannot be created.
+// createErrorDir creates a plain directory at the instance path, for a VM
+// whose instance directory could not be created.
 func (vm *FirecrackerVM) createErrorDir() error {
 	if fi, err := os.Stat(vm.instancePath); err == nil && fi.IsDir() {
 		return nil
@@ -653,7 +628,6 @@ func (vm *FirecrackerVM) createErrorDir() error {
 	return fcMarkInstanceDir(vm.instancePath)
 }
 
-// aliasInstancePath creates the alias of the instance path one time.
 func (vm *FirecrackerVM) aliasInstancePath() error {
 	if vm.aliased {
 		return nil
@@ -667,9 +641,8 @@ func (vm *FirecrackerVM) aliasInstancePath() error {
 	return nil
 }
 
-// prepare creates the disks, the boot file cache entries, the netns, and the
-// taps that are not there yet, in the disk and network stages. The bridge port
-// adds run after the network stage. Flush removes these objects.
+// prepare creates whatever is still missing of the disks, boot files, netns,
+// and taps. Flush removes them.
 func (vm *FirecrackerVM) prepare(st *fcLaunchStages, t *fcLaunchTimes) error {
 	if err := st.disk.runIf(!vm.filesReady(), &t.Disk, vm.prepareFiles); err != nil {
 		return err
@@ -699,7 +672,7 @@ func (vm *FirecrackerVM) prepare(st *fcLaunchStages, t *fcLaunchTimes) error {
 	return nil
 }
 
-// filesReady returns true when prepareFiles has no work left.
+// filesReady returns true if prepareFiles has nothing left to do.
 func (vm *FirecrackerVM) filesReady() bool {
 	want := len(vm.Disks)
 	if size, err := fcParseSize(vm.FirecrackerScratch); err != nil {
@@ -718,7 +691,7 @@ func (vm *FirecrackerVM) filesReady() bool {
 	return true
 }
 
-// networkReady returns true when createLinks has no work left.
+// networkReady returns true if createLinks has nothing left to do.
 func (vm *FirecrackerVM) networkReady() bool {
 	if vm.netns == nil {
 		return false
@@ -733,8 +706,6 @@ func (vm *FirecrackerVM) networkReady() bool {
 	return true
 }
 
-// prepareFiles creates the disks and the boot file cache entries that are not
-// there yet.
 func (vm *FirecrackerVM) prepareFiles() error {
 	if err := vm.prepareDisks(); err != nil {
 		return err
@@ -759,9 +730,7 @@ func (vm *FirecrackerVM) prepareFiles() error {
 	return nil
 }
 
-// createLinks creates the netns and the links of each NIC that has no tap
-// yet. It returns the NICs that it gave a tap. addTaps waits for their bridge
-// port adds.
+// createLinks returns the indexes of the NICs that it gave a tap.
 func (vm *FirecrackerVM) createLinks() ([]int, error) {
 	if vm.netns == nil {
 		ns, err := fcCreateNetns()
@@ -797,9 +766,8 @@ func (vm *FirecrackerVM) createLinks() ([]int, error) {
 	return created, nil
 }
 
-// addTaps waits for the bridge port adds of the NICs that createLinks gave a
-// tap. When an add fails, the bridge deletes the links, and the NIC gets no
-// tap.
+// addTaps waits for the bridge port adds of the NICs from createLinks. If an
+// add fails, the bridge deletes the links, so the NIC is left without a tap.
 func (vm *FirecrackerVM) addTaps(created []int) error {
 	var errs []error
 	for _, i := range created {
@@ -813,9 +781,6 @@ func (vm *FirecrackerVM) addTaps(created []int) error {
 	return errors.Join(errs...)
 }
 
-// prepareDisks creates the disks that are not there yet, then the scratch
-// disk as the last disk, and applies the injects to disk 0 once. A restore
-// gets the scratch disk of its snapshot.
 func (vm *FirecrackerVM) prepareDisks() error {
 	dir := fcInstanceDir(vm.ID)
 	uid := fcVMUID(vm.ID)
@@ -858,9 +823,7 @@ func (vm *FirecrackerVM) prepareDisks() error {
 	return nil
 }
 
-// startVMM builds a new jail, starts the jailer in it, and configures the
-// VMM over its API socket. For a restore, the VMM loads the snapshot in place
-// of the boot configuration.
+// startVMM replaces the current VMM with a new one in a new jail.
 func (vm *FirecrackerVM) startVMM(cfg VMConfig, fcBin, jailerBin string) error {
 	vm.stopVMM()
 	vm.stopConsole()
@@ -1041,7 +1004,6 @@ func (vm *FirecrackerVM) startVMM(cfg VMConfig, fcBin, jailerBin string) error {
 	return nil
 }
 
-// configure sends the VM configuration to a new VMM.
 func (vm *FirecrackerVM) configure(c *fcClient, bootArgs string, rootIndex int) error {
 	if err := c.PutLogger("/firecracker.log", "Info"); err != nil {
 		return err
@@ -1087,8 +1049,7 @@ func (vm *FirecrackerVM) configure(c *fcClient, bootArgs string, rootIndex int) 
 	return c.PutSerial("/console.fifo")
 }
 
-// fcResetOOMScore sets the oom_score_adj of process pid to 0, so that a VMM
-// does not keep the score of minimega.
+// fcResetOOMScore keeps a VMM from inheriting minimega's oom_score_adj.
 func fcResetOOMScore(pid int) error {
 	f, err := os.OpenFile(filepath.Join(fcProcDir, strconv.Itoa(pid), "oom_score_adj"), os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
@@ -1103,15 +1064,14 @@ func fcResetOOMScore(pid int) error {
 	return f.Close()
 }
 
-// CCSocket returns the host path of the cc listener in the jail. The guest
-// dials vsock CID 2, port fcCCPort, and the VMM connects to this socket.
+// CCSocket returns the host path of the cc listener in the jail. When the
+// guest dials vsock CID 2 on port fcCCPort, the VMM connects to this socket.
 func (j fcJail) CCSocket() string {
 	return j.HostPath(fmt.Sprintf("%v_%d", fcVsockUDS, fcCCPort))
 }
 
-// startCCListener creates the cc listener in jail j, when the VM has a cc
-// server and the jail has no listener yet. The VM uid owns the socket, so only
-// the VMM of the VM can connect to it.
+// startCCListener creates the cc listener in jail j, unless one exists. The
+// VM's uid owns the socket, so only this VM's VMM can connect to it.
 //
 // LOCK: Assumes vm.lock is held. ListenUnixBound takes only the ron listener
 // lock and never calls back into the VM, so it is safe under vm.lock.
@@ -1145,8 +1105,8 @@ func (vm *FirecrackerVM) stopCCListener() {
 	vm.ccPath = ""
 }
 
-// stopVMM kills the current VMM and waits for it to exit. The caller holds
-// vm.lock, so the exit handler runs after the caller releases it.
+// stopVMM kills the VMM and waits for it to exit. The caller holds vm.lock,
+// so the exit handler runs after the caller releases it.
 func (vm *FirecrackerVM) stopVMM() {
 	p := vm.vmm
 	if p == nil {
@@ -1166,7 +1126,6 @@ func (vm *FirecrackerVM) stopVMM() {
 	<-p.exited
 }
 
-// stopConsole stops the console and log readers.
 func (vm *FirecrackerVM) stopConsole() {
 	if vm.console != nil {
 		vm.console.Stop()
@@ -1176,8 +1135,6 @@ func (vm *FirecrackerVM) stopConsole() {
 	}
 }
 
-// classifyExit returns the state of the VM after p exited, and an error
-// message for VM_ERROR.
 func (vm *FirecrackerVM) classifyExit(p *fcProcess) (VMState, string) {
 	dir := fcInstanceDir(vm.ID)
 
@@ -1189,9 +1146,8 @@ func (vm *FirecrackerVM) classifyExit(p *fcProcess) (VMState, string) {
 	return fcClassifyExit(p.state, p.err, p.killed.Load(), vm.console.Tail(), fcLog)
 }
 
-// waitForExit handles the exit of p: it stops the console reader, removes the
-// jail, and sets the VM state. It does nothing to the VM when a later launch
-// or a flush replaced p.
+// waitForExit cleans up after p exits and sets the VM state, unless a later
+// launch or a flush has replaced p.
 func (vm *FirecrackerVM) waitForExit(p *fcProcess, gen int) {
 	go func() {
 		defer close(p.done)
@@ -1251,19 +1207,15 @@ func (vm *FirecrackerVM) Recover(string, int) error {
 	return errors.New("recovery is not supported for firecracker VMs")
 }
 
-// fcStartSem limits the InstanceStart requests that run at the same time to
-// -firecracker-start-parallel. "vm start all" starts each VM in its own
-// goroutine. Without a limit, the requests at the end of a large start miss
-// the timeout.
+// fcStartSem limits concurrent InstanceStart requests to
+// -firecracker-start-parallel. Without it, the last requests of a large "vm
+// start all" time out.
 var fcStartSem = fcSemaphore{size: fcStartParallel}
 
-// fcStartTimeout is the timeout of one InstanceStart request. It is longer
-// than the API timeout, because the guests that boot at the same time use the
-// CPUs of the host, and the request then waits for CPU time.
+// fcStartTimeout is longer than the API timeout, because InstanceStart
+// competes for host CPU with the guests that are already booting.
 var fcStartTimeout = 60 * time.Second
 
-// fcInstanceStart boots the guest of the VMM at c. The timeout starts when the
-// request gets a place in fcStartSem.
 func fcInstanceStart(c *fcClient) error {
 	fcStartSem.Acquire()
 	defer fcStartSem.Release()
@@ -1306,7 +1258,7 @@ func (vm *FirecrackerVM) Start() error {
 		return vm.setErrorf("unable to start: no firecracker VMM")
 	}
 
-	// A loaded snapshot is paused, and InstanceStart is only for a boot.
+	// A loaded snapshot is paused and needs a resume. InstanceStart only boots.
 	if vm.loaded {
 		log.Info("resuming restored VM: %v", vm.ID)
 		if err := vm.client.PatchVMState("Resumed"); err != nil {
@@ -1400,7 +1352,7 @@ func (vm *FirecrackerVM) Flush() error {
 		vm.netns = nil
 	}
 
-	// A failed launch can leave the directory with dirReady false.
+	// A failed launch can leave the directory behind with dirReady false.
 	if err := os.RemoveAll(fcInstanceDir(vm.ID)); err != nil {
 		log.Error("vm %v: remove instance directory: %v", vm.ID, err)
 	}
@@ -1417,7 +1369,6 @@ func (vm *FirecrackerVM) String() string {
 }
 
 func (vm *FirecrackerVM) Info(field string) (string, error) {
-	// Let BaseVM answer generic fields first.
 	if v, err := vm.BaseVM.Info(field); err == nil {
 		return v, nil
 	}
@@ -1460,14 +1411,12 @@ func (vm *FirecrackerVM) Conflicts(vm2 VM) error {
 	return errors.New("unknown VM type")
 }
 
-// fcWritesDisk returns true when a VM with this snapshot setting writes the
-// image of d. A Firecracker VM does not write a disk that has the ro option.
 func fcWritesDisk(snapshot bool, d DiskConfig) bool {
 	return !snapshot && !d.ReadOnly
 }
 
-// conflictsDisks returns an error when vm and a VM with these disks share an
-// image that one of them writes.
+// conflictsDisks returns an error if vm and a VM with these disks share an
+// image that either of them writes to.
 func (vm *FirecrackerVM) conflictsDisks(disks DiskConfigs, snapshot bool) error {
 	for _, d := range vm.Disks {
 		for _, d2 := range disks {
@@ -1492,9 +1441,9 @@ func (vm *FirecrackerVM) Disconnect(cc *ron.Server) error {
 	return vm.disconnectCC(cc)
 }
 
-// connectCC registers the VM with cc once, and creates the cc listener when a
-// VMM runs without one. A relaunch creates the listener before boot, but the
-// first boot gets it here: the namespace calls Connect after the first Start.
+// connectCC also creates the cc listener for the first boot, because the
+// namespace only calls Connect after Start. A relaunch creates it before
+// boot.
 func (vm *FirecrackerVM) connectCC(cc fcCCServer) error {
 	if !vm.Backchannel {
 		return nil
@@ -1520,7 +1469,6 @@ func (vm *FirecrackerVM) connectCC(cc fcCCServer) error {
 	return vm.startCCListener(vm.jail)
 }
 
-// disconnectCC closes the cc listener and unregisters the VM from cc.
 func (vm *FirecrackerVM) disconnectCC(cc fcCCServer) error {
 	if !vm.Backchannel {
 		return nil

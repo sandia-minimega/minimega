@@ -36,9 +36,9 @@ type HostStats struct {
 	Uptime        time.Duration
 	QEMU          string
 
-	// LaunchingVLANs has the VLANs of the VMs that the host is launching, and of
-	// the clones that wait for their identity, by namespace. `vm info` does not
-	// report these VLANs.
+	// LaunchingVLANs holds the VLANs, by namespace, of VMs that the host is
+	// still launching and of clones that are waiting for their identity. `vm
+	// info` does not report these yet.
 	LaunchingVLANs map[string][]int
 }
 

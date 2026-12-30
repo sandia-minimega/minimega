@@ -1,10 +1,10 @@
 # shellcheck shell=bash
 #
-# Helpers of smoke.sh and service.sh, which source this file. They set these
-# variables first: MM, MM_BASE, FC_DIR, KERNEL, QCOW2, BRIDGE, HOST_TAP, and TMP,
-# a temporary directory.
+# Helpers for smoke.sh and service.sh. Before sourcing this file they set MM,
+# MM_BASE, FC_DIR, KERNEL, QCOW2, BRIDGE, HOST_TAP, and TMP (a temporary
+# directory).
 
-# The limit in seconds for one minimega command.
+# Timeout in seconds for one minimega command.
 MM_TIMEOUT=300
 
 fail() {
@@ -25,7 +25,7 @@ mm() {
 
     out="$(timeout "$MM_TIMEOUT" "$MM" -base "$MM_BASE" -e "$*" 2>"${TMP}/mm.err")" || rc=$?
     if [[ $rc -eq 124 ]]; then
-        echo "minimega command did not end in ${MM_TIMEOUT}s: $*" >&2
+        echo "minimega command timed out after ${MM_TIMEOUT}s: $*" >&2
         return 1
     fi
     if [[ $rc -ne 0 ]] || grep -q 'Error (' "${TMP}/mm.err"; then
@@ -39,7 +39,7 @@ mm() {
     return 0
 }
 
-# vm_field prints one vm info column of one VM.
+# vm_field prints vm info column $2 of VM $1.
 vm_field() {
     mm ".annotate false .headers false .csv true .columns $2 .filter name=$1 vm info" | head -n 1 | tr -d '[:space:]'
 }
@@ -55,8 +55,8 @@ state_is() {
     [[ "$(vm_field "$1" state 2>/dev/null)" == "$2" ]]
 }
 
-# wait_for runs a command once each second until it succeeds or the timeout
-# (seconds) passes.
+# wait_for retries a command every second until it succeeds, and fails the
+# test after $1 seconds. $2 says what it is waiting for.
 wait_for() {
     local timeout=$1 desc=$2
     shift 2
@@ -64,7 +64,7 @@ wait_for() {
     local deadline=$((SECONDS + timeout))
     until "$@"; do
         if ((SECONDS >= deadline)); then
-            fail "$desc: not true after ${timeout}s"
+            fail "timed out after ${timeout}s waiting for: $desc"
         fi
         sleep 1
     done
@@ -79,7 +79,7 @@ wait_state() {
     fi
 }
 
-# wait_for_quiet is wait_for, but returns 1 at the timeout.
+# wait_for_quiet is wait_for, but returns 1 on timeout and has no description.
 wait_for_quiet() {
     local timeout=$1
     shift
@@ -104,8 +104,8 @@ base_config() {
     mm "vm config backchannel false"
 }
 
-# leftovers prints one line for each host object that a flushed Firecracker
-# VM left behind.
+# leftovers prints a line for each kind of host object that Firecracker VMs
+# left behind.
 leftovers() {
     local ns dm port
     ns="$(ip netns list | awk '{print $1}' | grep '^mm-fc-' || true)"
@@ -143,11 +143,11 @@ check_clean() {
         leftovers >&2
         fail "flushed VMs left host objects behind"
     fi
-    echo "no netns, device-mapper targets, instance directories, jails, loop devices, cgroups, or OVS ports are left"
+    echo "no netns, device-mapper targets, instance directories, jails, loop devices, cgroups, or OVS ports left"
 }
 
-# proc_gone returns 0 when process $1 does not exist or is a zombie with no
-# other threads, which can still hold files open.
+# proc_gone returns 0 when process $1 is gone, or is a zombie with no other
+# threads. A zombie that still has threads can hold files open.
 proc_gone() {
     local s
     s="$(awk '/^State:/ {s = $2} /^Threads:/ {n = $2} END {if (s != "Z" || n > 1) print s}' "/proc/$1/status" 2>/dev/null || true)"

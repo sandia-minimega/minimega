@@ -378,11 +378,9 @@ func namespaceVMs(ns *Namespace) ([]VM, error) {
 	return append(vms, peerVMs...), nil
 }
 
-// peerLaunchUsers reads all the `host` responses from out and returns a
-// description of each host other than this node that is launching VMs in the
-// namespace that use the VLAN, or has clones that wait for it. `vm info` does
-// not report these VLANs. Returns an error for each error response. A host that does not respond is an error in
-// namespaceVMs.
+// peerLaunchUsers returns a description of each host other than this node whose
+// launching VMs or waiting clones use the VLAN in the namespace. namespaceVMs
+// reports the hosts that do not respond.
 func peerLaunchUsers(namespace string, vlan int, out <-chan minicli.Responses) ([]string, error) {
 	var res []string
 	var errs []error
@@ -512,7 +510,7 @@ func (n *Namespace) vlanVMUsers(vlan int, vms []VM) []string {
 	var res []string
 
 	for _, vm := range vms {
-		// A clone that waits for its identity has its NICs on DisconnectedVLAN
+		// A clone waiting for its identity has its NICs on DisconnectedVLAN
 		fc, ok := vm.(*FirecrackerVM)
 		held := ok && slices.Contains(fc.heldVLANs(), vlan)
 

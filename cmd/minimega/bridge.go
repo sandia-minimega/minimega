@@ -78,14 +78,11 @@ func bridgesDestroy() error {
 	})
 }
 
-// bridgeFileDelay is the maximum time that a change other than a new bridge
-// waits before bridgeFileWriter writes it.
 const bridgeFileDelay = time.Second
 
 // bridgeFileWriter writes the bridges state file, which nuke reads to find the
-// bridges to delete. It writes the file at once for a bridge that the last
-// write did not include. It writes other changes, such as VLANs, at most once
-// each delay.
+// bridges to delete. A new bridge is written immediately. Other changes, such
+// as VLANs, are batched and written at most once per delay.
 type bridgeFileWriter struct {
 	mu    sync.Mutex
 	delay time.Duration
@@ -109,7 +106,6 @@ var bridgesFile = &bridgeFileWriter{
 	},
 }
 
-// update records a use of bridge name.
 func (w *bridgeFileWriter) update(name string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -136,7 +132,6 @@ func (w *bridgeFileWriter) flush() {
 	}
 }
 
-// reset cancels a pending write, forgets the bridges, and runs fn.
 func (w *bridgeFileWriter) reset(fn func() error) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

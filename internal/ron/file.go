@@ -38,9 +38,9 @@ type File struct {
 	Unchanged bool   // reply: the copy is the same, no data follows
 }
 
-// errNoFirstPart is the error for a part of a file whose first part did not
-// arrive.
-var errNoFirstPart = errors.New("the file did not start at offset 0")
+// errNoFirstPart means that the first part of a file never arrived, or the
+// file was refused.
+var errNoFirstPart = errors.New("no transfer in progress")
 
 // Recv part of a file. It writes the data to a temporary file next to fpath.
 // tmp holds the name of that file between calls. It starts empty. The chunk at
@@ -104,9 +104,9 @@ func (f *File) Write(fpath string) error {
 }
 
 // recvInRoot is like Recv, but writes f.Name inside root, which is opened at
-// dir. It refuses names that leave root. tmp holds the base name of the
-// temporary file, which is next to the final file. Uploaded modes lose the
-// setuid, setgid, and sticky bits and all write bits except the owner's.
+// dir, and refuses names that leave it. tmp holds only the base name of the
+// temporary file. Uploaded files lose their setuid, setgid, and sticky bits
+// and all write bits except the owner's.
 func (f *File) recvInRoot(root *os.Root, dir string, tmp *string) error {
 	name := filepath.Clean(f.Name)
 	parent := filepath.Dir(name)
@@ -209,7 +209,6 @@ func SendFile(dir, fpath string, ID int, chunkSize int64, send func(m *Message) 
 	return sendOpenFile(f, rel, ID, chunkSize, send)
 }
 
-// sendOpenFile sends the open file f in chunks with the name rel.
 func sendOpenFile(f *os.File, rel string, ID int, chunkSize int64, send func(m *Message) error) error {
 	fpath := f.Name()
 

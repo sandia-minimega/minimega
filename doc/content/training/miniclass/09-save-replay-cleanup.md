@@ -168,7 +168,7 @@ device state into them.
 
 The miniccc agent in the saved memory can keep the UUID of the old VM: a Windows
 agent does, and so does a Linux agent from minimega 3.4.0 or earlier. minimega
-accepts such an agent only when the VM has its UUID. So read the UUID before you
+only accepts such an agent when the VM has its UUID. So read the UUID before you
 kill the VM, and give it to the new VM with `vm config uuid`:
 
 ```minimega

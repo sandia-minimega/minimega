@@ -60,15 +60,14 @@ type Server struct {
 	// accepted stores the open connections accepted on each listener
 	accepted   map[string]map[net.Conn]struct{}
 	acceptLock sync.Mutex
-	// acceptWG counts the goroutines that serve accepted connections
-	acceptWG sync.WaitGroup
+	acceptWG   sync.WaitGroup
 
-	// uploads counts the bytes that each client wrote in the current hour
+	// uploads tracks what each client has uploaded in its current hour
 	uploads    map[string]*uploadWindow
 	uploadLock sync.Mutex
 
-	// onMessage, when set, is called with each message from a client before
-	// it is handled. Used by tests.
+	// onMessage is a test hook, called with each client message before it is
+	// handled
 	onMessage func(*Message)
 
 	// commands stores commands that are still active and will be pushed to
@@ -238,10 +237,9 @@ func (s *Server) Destroy() {
 		s.listenersLock.Unlock()
 	}
 
-	// close the accepted connections and wait for their handlers, so that no
-	// handshake can add a client after the wait below. A handler that waits
-	// for a tunnel or a pipe needs shutdown: it does not see that its
-	// connection closed.
+	// close the accepted connections and wait for their handlers, so no
+	// handshake can add a client after the wait below. A handler blocked on a
+	// tunnel or a pipe won't notice the close, so shut down each client too.
 	s.closeAccepted("")
 
 	s.clientLock.Lock()
@@ -374,13 +372,9 @@ func (s *Server) ListenUnix(path string) error {
 }
 
 // ListenUnixBound creates a unix domain socket at path for the VM with the
-// given UUID, and accepts connections on it in a goroutine. Every connection
-// is bound to uuid: a client that sends an empty UUID gets uuid, and a client
-// that claims another UUID is refused. The socket is owned by uid and the
-// group uid, with mode 0600, so only uid and root can connect to it. A
-// negative uid keeps the owner and the group. Close the socket with
-// CloseUnix. The VM must be registered with RegisterVM before its client can
-// complete the handshake.
+// given UUID. Every connection is bound to uuid: a client that sends no UUID
+// gets uuid, and one that claims a different UUID is refused. The socket gets
+// mode 0600, and is chowned to uid (user and group) unless uid is negative.
 func (s *Server) ListenUnixBound(path, uuid string, uid int) error {
 	if uuid == "" {
 		return errors.New("bound listener needs a VM UUID")
@@ -435,8 +429,8 @@ func (s *Server) handshakeReadLimit() time.Duration {
 }
 
 // handshakeWriteLimit is how long the write of the handshake reply can take.
-// handshake holds the write lock of the client during that write, so the limit
-// is short.
+// handshake holds the client's write lock during that write, so the limit is
+// short.
 func (s *Server) handshakeWriteLimit() time.Duration {
 	if s.handshakeTimeout > 0 {
 		return s.handshakeTimeout
@@ -586,8 +580,7 @@ func (s *Server) CloseUnix(path string) error {
 		err = l.Close()
 	}
 
-	// serve closes a connection that it accepted before the close above, but
-	// tracks after this call
+	// serve itself closes a connection that it tracks after this call
 	s.closeAccepted(path)
 
 	if !ok {
@@ -597,10 +590,8 @@ func (s *Server) CloseUnix(path string) error {
 	return err
 }
 
-// countAccepted adds a connection from ln to acceptWG. It returns false, and
-// does not add the connection, when ln is not the listener on addr any more.
-// It holds listenersLock, so Destroy, which waits after the listeners are gone,
-// waits for each connection that they accepted.
+// countAccepted holds listenersLock, so Destroy, which waits once the
+// listeners are gone, waits for every connection they accepted.
 func (s *Server) countAccepted(addr string, ln net.Listener) bool {
 	s.listenersLock.Lock()
 	defer s.listenersLock.Unlock()
@@ -613,8 +604,7 @@ func (s *Server) countAccepted(addr string, ln net.Listener) bool {
 	return true
 }
 
-// track records conn as accepted on addr. It returns false, and does not
-// record conn, when max is positive and addr already has max connections.
+// track returns false if max is positive and addr already has max connections.
 func (s *Server) track(addr string, conn net.Conn, max int) bool {
 	s.acceptLock.Lock()
 	defer s.acceptLock.Unlock()
@@ -649,8 +639,7 @@ func (s *Server) untrack(addr string, conn net.Conn) {
 	}
 }
 
-// closeAccepted closes the connections accepted on addr, or on every
-// listener when addr is empty.
+// closeAccepted closes the connections of every listener when addr is empty.
 func (s *Server) closeAccepted(addr string) {
 	s.acceptLock.Lock()
 	defer s.acceptLock.Unlock()
@@ -939,9 +928,8 @@ func (s *Server) Clients() int {
 	return len(s.clients)
 }
 
-// DeleteCommand removes a command from the active command list. The server
-// drops the responses and the files that clients send later for the deleted
-// command.
+// DeleteCommand removes a command from the active command list. Responses and
+// files that clients send later for the deleted command are dropped.
 func (s *Server) DeleteCommand(id int) error {
 	log.Debug("delete command: %v", id)
 
@@ -980,8 +968,8 @@ func (s *Server) DeleteCommands(prefix string) error {
 }
 
 // ClearCommands deletes all commands and sets the command ID counter back to
-// zero. As with DeleteCommand, the server drops later responses to the
-// deleted commands, except for an ID that a new command uses again.
+// zero. As with DeleteCommand, later responses to the deleted commands are
+// dropped, unless a new command has reused the ID.
 func (s *Server) ClearCommands() {
 	log.Debug("clearing commands")
 
@@ -1109,8 +1097,7 @@ func (s *Server) makeResponseDir() error {
 	return os.MkdirAll(s.responsePath(nil), 0775)
 }
 
-// serve accepts connections on ln and serves each one in its own goroutine.
-// A non-empty expectedUUID binds every connection to that VM.
+// serve
 func (s *Server) serve(addr string, ln net.Listener, expectedUUID string) {
 	defer func() {
 		s.listenersLock.Lock()
@@ -1143,13 +1130,13 @@ func (s *Server) serve(addr string, ln net.Listener, expectedUUID string) {
 		}
 
 		if !s.track(addr, conn, max) {
-			warnLimited(addr+":conns", "refused connection on %v: more than %d open connections", addr, max)
+			warnLimited(addr+":conns", "refused connection on %v: already %d open connections", addr, max)
 			conn.Close()
 			continue
 		}
 
 		if !s.countAccepted(addr, ln) {
-			// CloseUnix closed ln, and may not see conn
+			// CloseUnix closed ln and may have missed conn
 			s.untrack(addr, conn)
 			conn.Close()
 			return
@@ -1161,8 +1148,6 @@ func (s *Server) serve(addr string, ln net.Listener, expectedUUID string) {
 	}
 }
 
-// serveConn runs the handshake and the client handler for one accepted
-// connection.
 func (s *Server) serveConn(addr string, conn net.Conn, expectedUUID string) {
 	defer s.acceptWG.Done()
 	defer s.untrack(addr, conn)
@@ -1198,7 +1183,7 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("handshake: recovered from panic: %v\n%s", r, debug.Stack())
-			res, err = nil, fmt.Errorf("handshake failed: %v", r)
+			res, err = nil, fmt.Errorf("panic: %v", r)
 		}
 	}()
 
@@ -1259,8 +1244,8 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 	}
 
 	if majorVersion(m.Version) == 0 {
-		// Only send heartbeats to clients that send a message version: older
-		// clients fail on a message type that they do not recognize.
+		// A client that sends no message version is too old: it fails on a
+		// message type that it doesn't recognize, such as the heartbeat.
 		return nil, fmt.Errorf("client %s: %w", m.Client.UUID, errClientTooOld)
 	}
 
@@ -1276,7 +1261,7 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 		return nil, err
 	}
 
-	// addClient holds writeMu, so that the reply is the first message.
+	// addClient returned with writeMu held
 	err = c.encodeWithin(&ack, s.handshakeWriteLimit())
 	c.writeMu.Unlock()
 	if err != nil {
@@ -1315,11 +1300,9 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 	return c, nil
 }
 
-// addClient adds c, with the handshake message m, to the client list, and
-// starts the auto-update of the client when update is the path of a binary. On
-// success, it returns with c.writeMu held, so that the update starts after the
-// reply to the handshake. It returns a copy of the client for that reply,
-// because route can change c.Client as soon as c is in the list.
+// On success, addClient returns with c.writeMu held, so the update can't start
+// before the reply to the handshake, and with a copy of the client for that
+// reply, because route can change c.Client as soon as c is in the list.
 func (s *Server) addClient(c *client, m *Message, update string) (*Client, error) {
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
@@ -1383,9 +1366,8 @@ func (s *Server) addClient(c *client, m *Message, update string) (*Client, error
 
 var errUUIDMismatch = errors.New("client UUID does not match the channel")
 
-// bindClientUUID applies the UUID that the host bound to the channel, if any,
-// to the handshake message m. A client on a bound channel can send an empty
-// UUID, the bound UUID, or its mangled form. Any other UUID is refused.
+// bindClientUUID refuses a client on a bound channel that claims a UUID other
+// than the bound one or its mangled form.
 func bindClientUUID(m *Message, expectedUUID string) error {
 	if m.Client == nil {
 		return fmt.Errorf("client handshake missing client metadata")
@@ -1432,8 +1414,8 @@ func (s *Server) clientHandler(c *client) {
 	defer local.Close()
 	defer remote.Close()
 
-	// This handler can wait for ever in a write to remote, and then it does not
-	// see that c.conn closed. closeConn closes cancelHeartbeat in all cases.
+	// This handler can block forever in a write to remote, where it won't see
+	// that c.conn closed, so close remote when cancelHeartbeat closes.
 	go func() {
 		<-c.cancelHeartbeat
 		remote.Close()
@@ -1497,7 +1479,7 @@ func (s *Server) clientHandler(c *client) {
 		case <-c.cancelHeartbeat:
 			log.Debugln(err)
 		default:
-			warnLimited(c.uuid+":tunnelend", "closing cc client %v: its tunnel ended", c.uuid)
+			warnLimited(c.uuid+":tunnelend", "closing cc client %v: tunnel ended", c.uuid)
 		}
 		return
 	}
@@ -1517,9 +1499,8 @@ func (s *Server) clientHandler(c *client) {
 	log.Errorln(err)
 }
 
-// handleMessage handles one message from client c. Messages are bound to the
-// connection: the UUID inside a message is ignored. An error closes the
-// connection.
+// handleMessage ignores the UUID inside m: the connection says who the message
+// is from. An error closes the connection.
 func (s *Server) handleMessage(c *client, m *Message, remote net.Conn) error {
 	log.Debug("new message: %v", m.Type)
 
@@ -1581,9 +1562,8 @@ func (s *Server) handleMessage(c *client, m *Message, remote net.Conn) error {
 	return nil
 }
 
-// removeClient removes c from the client list, if it is still the registered
-// client for its UUID, and closes its connection and plumbing. It does not
-// change the client list if it has a different client for the same UUID, for
+// removeClient closes c's connection and plumbing, and removes c from the
+// client list unless the list has a different client for the same UUID, for
 // example after the client reconnected.
 func (s *Server) removeClient(c *client) {
 	log.Debug("removeClient: %v", c.uuid)
@@ -1689,14 +1669,14 @@ func (s *Server) NewFilesSendCommand(files []string) (*Command, error) {
 }
 
 // sendFile reads the requested file and sends it in multiple chunks to the
-// client. The file must be inside the files directory, or inside its subpath.
-// If the request has the size and hash of the client copy and the server file
-// matches, it sends one Unchanged message instead.
+// client. The file must be inside the files directory. If the request has the
+// size and hash of the client copy and the server file matches, it sends one
+// Unchanged message instead.
 func (s *Server) sendFile(c *client, req *File) error {
 	filename := req.Name
 	log.Debug("sendFile: %v to %v", truncate(filename, maxErrorLog), c.uuid)
 
-	// refuse with an error reply, so that the guest stops waiting for the file
+	// refuse with an error reply, so the guest stops waiting for the file
 	refuse := func() error {
 		warnLimited(c.uuid+":file", "cc client %v: refused request for file %q outside the files directory", c.uuid, truncate(filename, maxErrorLog))
 		return sendFileError(0, filename, errors.New("invalid file name"), c.sendMessage)
@@ -1715,9 +1695,9 @@ func (s *Server) sendFile(c *client, req *File) error {
 	}
 	inFiles := func(p string) bool { return inFilesDir(s.path, root, p) }
 
-	// open the resolved path through the files dir as a root, so that a link
-	// that changes after the checks above cannot lead outside it. A root
-	// refuses each link with an absolute target.
+	// Open the resolved path through an os.Root on the files dir, so a link
+	// that changes after the checks above can't lead outside it. Resolve the
+	// links first, because a root refuses any link with an absolute target.
 	open := func(fpath string) (*os.File, error) {
 		real, err := filepath.EvalSymlinks(fpath)
 		if err != nil {
@@ -1777,8 +1757,8 @@ func (s *Server) sendFile(c *client, req *File) error {
 }
 
 // sameFile reports whether the open file f is a regular file with the given
-// size and sha256 hash (hex). It hashes the file only when the size matches, and
-// then goes back to the start of f.
+// size and sha256 hash (hex). It hashes the file only when the size matches,
+// and then rewinds f.
 func sameFile(f *os.File, size int64, hash string) bool {
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
@@ -1793,7 +1773,6 @@ func sameFile(f *os.File, size int64, hash string) bool {
 	return hex.EncodeToString(h.Sum(nil)) == hash
 }
 
-// dropUpload removes the temporary file of an unfinished upload to fpath.
 func (c *client) dropUpload(fpath string) {
 	if tmp, ok := c.recvTmps[fpath]; ok {
 		os.Remove(filepath.Join(filepath.Dir(fpath), tmp))
@@ -1801,10 +1780,9 @@ func (c *client) dropUpload(fpath string) {
 	}
 }
 
-// refuseFile drops the file of f and keeps the reason for the response to its
-// command. The caller drops the other parts of the file and must not close the
-// connection: the server sends the command again on each new connection, so the
-// client would send the file again for ever.
+// The caller of refuseFile must not close the connection: the server sends the
+// command again on each new connection, so the client would send the file
+// again forever.
 func (s *Server) refuseFile(c *client, f *File, reason string) {
 	name := truncate(f.Name, maxErrorLog)
 	warnLimited(c.uuid+":upload", "cc client %v: refused file %q: %v", c.uuid, name, reason)
@@ -1826,8 +1804,7 @@ func (s *Server) refuseFile(c *client, f *File, reason string) {
 	c.refused[f.ID] = append(reasons, msg)
 }
 
-// reportRefused adds the files that the server refused for the command of r to
-// r, and makes r a failure, as miniccc does for a file that it cannot send.
+// reportRefused fails r the same way miniccc reports a file it can't send.
 func (c *client) reportRefused(r *Response) {
 	reasons := c.refused[r.ID]
 	if len(reasons) == 0 {
@@ -1842,8 +1819,8 @@ func (c *client) reportRefused(r *Response) {
 	r.ExitCode, r.RecordExitCode = -1, true
 }
 
-// recvFile writes one part of a file that the client sent. The file must stay
-// inside the response directory of its command and client.
+// recvFile keeps the file inside the response directory of its command and
+// client.
 func (s *Server) recvFile(c *client, f *File) error {
 	if !validFileName(f.Name) || !filepath.IsLocal(c.uuid) {
 		warnLimited(c.uuid+":file", "cc client %v: refused file %q outside the responses directory", c.uuid, truncate(f.Name, maxErrorLog))
@@ -2121,15 +2098,13 @@ func (s *Server) responseHandler() {
 	}
 }
 
-// queuedClient is a client update in the responses queue, with its encoded
-// size.
 type queuedClient struct {
 	cl   *Client
 	size int64
 }
 
-// queueWait waits until the responses queue has room for n bytes, and
-// reserves them. A queue that is empty accepts any size.
+// queueWait blocks until the responses queue has room for n bytes. An empty
+// queue accepts any size.
 func (s *Server) queueWait(n int64) {
 	s.queueLock.Lock()
 	defer s.queueLock.Unlock()
@@ -2148,8 +2123,8 @@ func (s *Server) queueDone(n int64) {
 	s.queueCond.Broadcast()
 }
 
-// handleResponses processes one client update. A panic is logged and skips
-// the update, so that the response handler keeps running.
+// A panic in handleResponses skips the update, so the response handler keeps
+// running.
 func (s *Server) handleResponses(cin *Client) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -2173,7 +2148,7 @@ func (s *Server) handleResponses(cin *Client) {
 		if !s.chargeUpload(cin.UUID, int64(len(v.Stdout)+len(v.Stderr))) {
 			warnLimited(cin.UUID+":upload", "cc client %v: dropped response %v: more than %d bytes in one hour", cin.UUID, v.ID, int64(MaxUploadPerHour))
 
-			// each command has at most one such text, so it needs no charge
+			// at most one of these per command, so it isn't charged
 			v = &Response{
 				ID:             v.ID,
 				Stderr:         fmt.Sprintf("minimega dropped the output: more than %d bytes in one hour", int64(MaxUploadPerHour)),
@@ -2292,8 +2267,7 @@ func (s *Server) updateClient(cin *Client) {
 	}
 }
 
-// commandCheckIn marks that the client uuid responded to command id. It
-// returns false when there is no such command.
+// mark which commands have been responded to by which client
 func (s *Server) commandCheckIn(id int, uuid string) bool {
 	log.Debug("commandCheckIn %v %v", id, uuid)
 
@@ -2308,7 +2282,6 @@ func (s *Server) commandCheckIn(id int, uuid string) bool {
 	return ok
 }
 
-// liveCommand reports whether command id is in the active command list.
 func (s *Server) liveCommand(id int) bool {
 	s.commandLock.Lock()
 	defer s.commandLock.Unlock()

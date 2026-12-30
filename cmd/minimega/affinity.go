@@ -127,9 +127,9 @@ func (ns *Namespace) disableAffinity() error {
 	return nil
 }
 
-// setAffinityArgs returns the command that sets the affinity of all the
-// threads of the PID. Threads that start later, such as the vCPU threads of a
-// Firecracker VMM, get the same affinity.
+// setAffinityArgs returns the command that sets the affinity for all threads
+// of the PID. Threads that start later, such as Firecracker's vCPU threads,
+// inherit it.
 func setAffinityArgs(cpu string, pid int) []string {
 	return []string{"taskset", "-a", "-c", "-p", cpu, strconv.Itoa(pid)}
 }
@@ -145,7 +145,7 @@ func setAffinity(cpu string, pid int) error {
 	return nil
 }
 
-// clearAffinity removes the affinity of all the threads of a PID.
+// clearAffinity removes the affinity for all threads of a PID.
 func clearAffinity(pid int) error {
 	log.Debug("clear affinity for %v", pid)
 

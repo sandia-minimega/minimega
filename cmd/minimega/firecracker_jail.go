@@ -35,8 +35,7 @@ var (
 	}
 )
 
-// fcCgroupDone is true after the setup of the parent cgroup. containerInitLock
-// protects it.
+// containerInitLock protects fcCgroupDone.
 var fcCgroupDone bool
 
 // fcJail describes the jailer chroot for one Firecracker VM. The jailer
@@ -47,19 +46,16 @@ type fcJail struct {
 	ID       string
 	Root     string
 
-	// UID is the uid of the VMM, and the owner and group of the jail objects
-	// that minimega creates. GID is the gid of the VMM: UID, or the shared
-	// group of the snapshot that the VMM loads.
+	// UID is the uid of the VMM, and the owner and group of everything that
+	// minimega creates in the jail. GID is the gid of the VMM: UID, or the
+	// shared group of the snapshot that the VMM loads.
 	UID, GID int
 
-	// mounts records the bind mounts that Link made, and copies of the jail
-	// share it. It is nil for a jail that newFCJail did not return, and
-	// Destroy then reads the mount table.
+	// mounts records the bind mounts that Link made; copies of the jail share
+	// it. It is nil for a jail that newFCJail did not make.
 	mounts *[]string
 }
 
-// newFCJail returns the jail for VM vmID that runs the Firecracker binary
-// fcBin.
 func newFCJail(vmID int, fcBin string) fcJail {
 	j := fcJail{
 		Base:     fcJailBase(),
@@ -79,8 +75,6 @@ func fcJailBase() string {
 	return filepath.Join(fcResolve(*f_firecrackerDir), "jail")
 }
 
-// fcVMUID returns the uid of the VMM of VM vmID. It is also the gid of a VMM
-// that does not load a snapshot.
 func fcVMUID(vmID int) int {
 	return int(*f_firecrackerUIDBase) + vmID
 }
@@ -95,17 +89,14 @@ func (j fcJail) HostPath(inJail string) string {
 	return filepath.Join(j.Root, filepath.Clean("/"+inJail))
 }
 
-// fcCheckSocketPath returns an error when p is too long for a Unix socket.
 func fcCheckSocketPath(p string) error {
 	if len(p) >= fcMaxSocketPath {
-		return fmt.Errorf("socket path %v is %d bytes, but a Unix socket path must be shorter than %d bytes: use a shorter -firecracker-dir", p, len(p), fcMaxSocketPath)
+		return fmt.Errorf("socket path %v is too long (%d bytes, must be under %d), use a shorter -firecracker-dir", p, len(p), fcMaxSocketPath)
 	}
 
 	return nil
 }
 
-// fcJailerArgs returns the jailer arguments that start Firecracker in API
-// mode. The jailer execs Firecracker in place, so the jailer PID is the VMM.
 func fcJailerArgs(j fcJail, fcBin, netnsPath string, cgroupVersion int, enablePCI bool) []string {
 	cgroup := "cpu.weight=100"
 	if cgroupVersion != 2 {
@@ -145,10 +136,9 @@ func fcCgroupFlag() (string, bool) {
 	return dir, err == nil
 }
 
-// fcFindCgroupBase returns the cgroup v2 for the parent cgroup of the jails,
-// and whether systemd delegated it to minimega. That is the cgroup that holds
-// the cgroups of the containers. When there is no delegated cgroup and -cgroup
-// cannot be used, it is fcCgroupRoot.
+// fcFindCgroupBase returns fcCgroupBase and fcCgroupDelegated. The base is the
+// cgroup that holds the container cgroups too, or fcCgroupRoot when nothing is
+// delegated and the jailer cannot use -cgroup.
 func fcFindCgroupBase() (string, bool) {
 	mount, ok := fcCgroupFlag()
 	if !ok {
@@ -162,8 +152,8 @@ func fcFindCgroupBase() (string, bool) {
 	return mount, false
 }
 
-// fcParentCgroupPath returns the path of the parent cgroup for Firecracker VMs
-// in a cgroup hierarchy.
+// fcParentCgroupPath returns the parent cgroup for Firecracker VMs, relative
+// to the root of a cgroup hierarchy.
 func fcParentCgroupPath(version int) string {
 	if version != 2 {
 		return fcParentCgroup()
@@ -172,10 +162,10 @@ func fcParentCgroupPath(version int) string {
 	return strings.TrimPrefix(filepath.Join(fcCgroupBase, fcParentCgroup()), fcCgroupRoot+"/")
 }
 
-// fcEnsureParentCgroup creates the parent cgroup for Firecracker VMs. After a
-// success it does nothing. After a failure the next call tries again. In a
-// delegated cgroup, it first moves minimega to a child cgroup, as the first
-// container launch does, so both hold containerInitLock.
+// fcEnsureParentCgroup creates the parent cgroup for Firecracker VMs, and
+// tries again on each call until it succeeds. In a delegated cgroup, it first
+// moves minimega to a child cgroup, as the first container launch does, so
+// both hold containerInitLock.
 func fcEnsureParentCgroup() error {
 	containerInitLock.Lock()
 	defer containerInitLock.Unlock()
@@ -185,11 +175,11 @@ func fcEnsureParentCgroup() error {
 	}
 
 	if hostCgroupVersion == 2 && fcCgroupDelegated {
-		// the containers must also find the cgroup when the move fails
+		// so that containers still find the cgroup if the move fails
 		cgroupInitRoot()
 
 		if err := cgroupVacate(fcCgroupBase, "cpu"); err != nil {
-			return fmt.Errorf("set up the cgroup %v of minimega: %w", fcCgroupBase, err)
+			return fmt.Errorf("set up minimega cgroup %v: %w", fcCgroupBase, err)
 		}
 	}
 	if err := fcSetupParentCgroup(fcCgroupRoot, fcParentCgroupPath(hostCgroupVersion), hostCgroupVersion); err != nil {
@@ -200,9 +190,8 @@ func fcEnsureParentCgroup() error {
 	return nil
 }
 
-// fcSetupParentCgroup creates root/parent and enables the cpu controller for
-// the children of each cgroup from root to it. The parent holds no processes.
-// cgroup v1 needs no setup.
+// fcSetupParentCgroup creates root/parent and enables the cpu controller from
+// root down to it. cgroup v1 needs no setup.
 func fcSetupParentCgroup(root, parent string, version int) error {
 	if version != 2 {
 		return nil
@@ -239,7 +228,7 @@ func fcEnableController(path, ctrl string) error {
 
 	if err := os.WriteFile(path, []byte("+"+ctrl), 0644); err != nil {
 		if errors.Is(err, unix.EBUSY) {
-			return fmt.Errorf("enable %v controller in %v: %v: the cgroup holds processes, so move them into a child cgroup first (docker/start-minimega.sh does this in a container)", ctrl, path, err)
+			return fmt.Errorf("enable %v controller in %v: %v: the cgroup holds processes, move them to a child cgroup first (docker/start-minimega.sh does this)", ctrl, path, err)
 		}
 		return fmt.Errorf("enable %v controller in %v: %v", ctrl, path, err)
 	}
@@ -248,8 +237,7 @@ func fcEnableController(path, ctrl string) error {
 }
 
 // Prepare removes any jail left from an earlier launch and creates an empty
-// jail root and /out, owned by the VM uid with mode 0700. It reads the mount
-// table only when a jail directory is left.
+// one. It only reads the mount table when there is a leftover jail directory.
 func (j fcJail) Prepare() error {
 	_, statErr := os.Lstat(j.Dir())
 	if err := j.destroy(j.mounts == nil || statErr == nil); err != nil {
@@ -268,11 +256,10 @@ func (j fcJail) Prepare() error {
 	return nil
 }
 
-// Link makes src available at name inside the jail. A block device gets a new
-// device node, a file on the jail filesystem gets a hard link, and any other
-// file gets a bind mount. A hard link that fails with EXDEV, for example
-// between two mounts of one filesystem, also gets a bind mount. It returns
-// the method it used.
+// Link makes src available at name inside the jail and returns the method it
+// used: a device node for a block device, a hard link for a file on the jail
+// filesystem, and a bind mount for anything else or when the hard link fails
+// with EXDEV.
 func (j fcJail) Link(src, name string) (string, error) {
 	dst := j.HostPath(name)
 
@@ -352,10 +339,9 @@ func (j fcJail) mkdirs(dir string) error {
 	return nil
 }
 
-// Destroy unmounts the bind mounts that Link made, removes the jail
-// directory, and removes the VM cgroup. Missing paths are not errors. It reads
-// the mount table when the jail has no mount record or when the directory
-// stays busy.
+// Destroy removes the jail, its bind mounts, and the VM cgroup. Missing paths
+// are not errors. It only reads the mount table when the jail has no mount
+// record or the directory stays busy.
 func (j fcJail) Destroy() error {
 	return j.destroy(j.mounts == nil)
 }
@@ -428,8 +414,6 @@ func fcRmdirRetry(dir string) error {
 	}
 }
 
-// fcUnmountUnder unmounts every mount point in the mount table that is dir or
-// below it.
 func fcUnmountUnder(dir string) error {
 	data, err := os.ReadFile(fcMountinfoPath)
 	if err != nil {
@@ -439,8 +423,7 @@ func fcUnmountUnder(dir string) error {
 	return fcUnmountAll(fcMountsUnder(string(data), dir))
 }
 
-// fcUnmountAll detaches each mount point in order. A path that is gone or not
-// a mount point is not an error.
+// fcUnmountAll ignores a path that is gone or is not a mount point.
 func fcUnmountAll(mounts []string) error {
 	for _, m := range mounts {
 		if err := fcUnmount(m, unix.MNT_DETACH); err != nil && err != unix.EINVAL && err != unix.ENOENT {
@@ -472,8 +455,7 @@ func fcMountsUnder(mountinfo, dir string) []string {
 	return fcDeepestFirst(res)
 }
 
-// fcDeepestFirst sorts paths by depth, deepest first, and keeps the later
-// mount first among paths of the same depth.
+// fcDeepestFirst keeps the later mount first among paths of the same depth.
 func fcDeepestFirst(paths []string) []string {
 	res := make([]string, len(paths))
 	for i, p := range paths {

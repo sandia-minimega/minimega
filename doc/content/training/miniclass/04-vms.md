@@ -50,10 +50,9 @@ minimega$ vm config memory
 ```
 
 `vm launch` ignores fields that do not apply to the type that you launch, so a
-leftover `disks` value does no harm to a container, unless a disk has the `ro`
-option: then the launch fails. The
-[VM config reference](../../articles/vm-config-reference.md) lists every field
-with its default.
+leftover `disks` value does no harm to a container. The
+[VM config reference](../../articles/vm-config-reference.md) lists every
+field with its default.
 
 ## Launching by name, count, and range
 
@@ -308,10 +307,10 @@ browser console with the display, input, GPS, and orientation.
 [Chapter 18](18-android.md) launches one.
 
 Firecracker VMs (`vm launch firecracker`) are small Linux guests that boot
-quickly from a kernel and a disk image. Each runs in a jail with a small device
-model, which suits many small nodes and guests that run code that you do not
-trust. They have no graphics console.
-[Firecracker VMs](../../articles/firecracker.md) describes them.
+quickly from a kernel and a disk image. Each one runs in a jail with a minimal
+device model, which suits many small nodes and guests that run code you do not
+trust, but it has no graphics console. This course does not use them, see
+[Firecracker VMs](../../articles/firecracker.md).
 
 Bare-metal firmware guests are KVM VMs with `vm config baremetal true`. They are
 QEMU with the PC devices removed, for firmware and RTOS images that are built

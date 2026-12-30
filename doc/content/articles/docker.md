@@ -172,12 +172,12 @@ is unrelated to the `/etc/minimega/minimega.conf` of the host service.
 | `MM_FIRECRACKER_LAUNCH_PARALLEL` | `0` | `-firecracker-launch-parallel` |
 | `MM_FIRECRACKER_START_PARALLEL` | `0` | `-firecracker-start-parallel` |
 | `MM_APPEND` | empty | appended verbatim to the command line |
-| `MM_OOM_SCORE_ADJ` | empty | `oom_score_adj` of the minimega process |
+| `MM_OOM_SCORE_ADJ` | empty | `oom_score_adj` of minimega (see [OOM killer](#oom-killer)) |
 | `MINIWEB_ROOT` | `/opt/minimega/web` | miniweb `-root` |
 | `MINIWEB_HOST` | `0.0.0.0` | miniweb `-addr` (with `MINIWEB_PORT`) |
 | `MINIWEB_PORT` | `9001` | miniweb `-addr` |
 | `MINIWEB_APPEND` | empty | appended verbatim to the miniweb command line |
-| `MINIWEB_ENABLED` | `true` | with `false`, the entry point does not start miniweb |
+| `MINIWEB_ENABLED` | `true` | `false` skips miniweb |
 | `OVS_APPEND` | empty | extra arguments to `ovs-ctl start` |
 | `OVS_HOST_IFACE` | empty | host interfaces to add to a bridge |
 
@@ -203,13 +203,13 @@ the health check use the new directory. A value that is only in
 ### OOM killer
 
 The entry point sets `oom_score_adj` to `-1000` for the Open vSwitch daemons,
-so the OOM killer does not stop them. Set `MM_OOM_SCORE_ADJ=-1000` to also
-protect minimega.
+so the OOM killer leaves them alone. Set `MM_OOM_SCORE_ADJ=-1000` to protect
+minimega the same way.
 
 !!! warning
-    The VMs that minimega starts get the `oom_score_adj` value of minimega,
-    except Firecracker VMs, which always get `0`. With `-1000`, the OOM killer
-    cannot stop the other VMs either.
+    The VMs that minimega starts inherit its `oom_score_adj`, so with `-1000`
+    the OOM killer cannot stop them either. Firecracker VMs are the exception
+    and always get `0`.
 
 ### Open vSwitch inside the container
 
@@ -275,8 +275,8 @@ documentation, served from `/opt/minimega/web/docs`. If you point
     Without `-passwords`, miniweb requires no login, and a visitor can list,
     start, stop, and kill VMs and connect to their consoles.
 
-Set `MINIWEB_ENABLED=false` to not start miniweb. With a value other than
-`true` or `false`, the entry point stops before it starts any service.
+Set `MINIWEB_ENABLED=false` to run without miniweb. Any value other than `true`
+or `false` is an error, and the entry point exits before it starts anything.
 
 `MINIWEB_APPEND` carries the miniweb flags that have no variable, for example
 `MINIWEB_APPEND="-passwords=/etc/miniweb/passwords"` to require a password (see
@@ -309,7 +309,7 @@ of the Docker container to a child cgroup (`init`), enables the `cpu` and
 `memory` controllers, and sets `MM_CGROUP` to the cgroup of the Docker
 container. The cgroups of the containers are below that cgroup and stop with
 the Docker container. This also works with `--cgroupns host`. The cgroups of
-Firecracker VMs are in the same place.
+Firecracker VMs go in the same place.
 
 This setup needs the writable cgroup filesystem that `--privileged` provides. It
 also needs the `cpu` and `memory` controllers in `cgroup.controllers` of the

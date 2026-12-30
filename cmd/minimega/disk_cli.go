@@ -204,25 +204,23 @@ Examples:
 	{
 		HelpShort: "shows or clears the Firecracker image cache",
 		HelpLong: `
-Shows the entries of the image cache for Firecracker VMs on this host. The
-cache is in the cache directory of -firecracker-dir. Each entry is a raw copy
-of a disk image, kernel, or initrd that Firecracker VMs use.
+Shows the image cache for Firecracker VMs on this host. Each entry is a raw
+copy of a disk image, kernel, or initrd, kept in the cache directory under
+-firecracker-dir. The columns are:
 
-The columns are:
+	key     - name of the entry
+	source  - disk image, kernel, or initrd that was copied
+	format  - format of the source file
+	size    - size of the raw copy
+	created - when the entry was made
+	inuse   - number of Firecracker VMs on this host using the entry
 
-	key     - the name of the entry
-	source  - the disk image, kernel, or initrd that minimega copied
-	format  - the format of the source file
-	size    - the size of the raw copy
-	created - the time that minimega made the entry
-	inuse   - the number of Firecracker VMs on this host that use the entry
-
-To remove the entries that no VM uses:
+To remove the entries that no VM is using:
 
 	disk cache clear
 
-disk cache clear shows the number of entries that it removed. It also removes
-the temporary files of cache copies that did not complete.`,
+This returns the number of entries removed. It also cleans up temporary files
+left by copies that did not finish.`,
 		Patterns: []string{"disk cache [clear,]"},
 		Call:     wrapSimpleCLI(cliDiskCache),
 	},

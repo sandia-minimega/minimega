@@ -26,8 +26,8 @@ import (
 // hierarchy per controller (<cgroup>/<controller>/minimega/<vm id>), cgroup v2
 // a single unified one (<cgroup>/minimega/<vm id>). When systemd delegates the
 // cgroup of minimega to it (Delegate=yes), cgroup v2 uses that cgroup instead
-// of -cgroup, so that systemd stops the containers with the service. The
-// Firecracker VMs use the same cgroup, see fcFindCgroupBase.
+// of -cgroup, so that systemd stops the containers with the service.
+// Firecracker VMs go below the same cgroup, see fcFindCgroupBase.
 
 // cgroupControllers are the cgroup v1 controllers that containers use.
 var cgroupControllers = []string{"freezer", "memory", "devices", "cpu"}
@@ -86,9 +86,9 @@ func cgroupDirs(id ...string) []string {
 }
 
 // cgroupInitRoot sets cgroupRoot to the cgroup v2 that is delegated to
-// minimega, if there is one, and returns that cgroup. It keeps a cgroup that it
-// found before: a cgroupVacate that failed can hide it from cgroupOwnDelegated.
-// The caller holds containerInitLock.
+// minimega, if there is one, and returns that cgroup. A cgroup found earlier is
+// kept, because a failed cgroupVacate can hide it from cgroupOwnDelegated. The
+// caller must hold containerInitLock.
 func cgroupInitRoot() (string, bool) {
 	if root := cgroupRoot.Load(); root != nil {
 		return *root, true
@@ -146,8 +146,8 @@ func cgroupInitUnified() error {
 	return cgroupDelegate(dir, cgroupUnifiedControllers...)
 }
 
-// cgroupDelegate enables the available cgroupUnifiedControllers for the children
-// of a cgroup v2. It returns an error when a required one is not available.
+// cgroupDelegate enables whichever cgroupUnifiedControllers are available for
+// the children of a cgroup v2, and fails if a required one is missing.
 func cgroupDelegate(dir string, required ...string) error {
 	b, err := os.ReadFile(filepath.Join(dir, "cgroup.controllers"))
 	if err != nil {
@@ -208,7 +208,7 @@ func cgroupOwnDelegated(mount string) (string, bool) {
 	// the path is relative to the cgroup namespace, which mount may not be from
 	procs, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
 	if err != nil || !slices.Contains(strings.Fields(string(procs)), strconv.Itoa(os.Getpid())) {
-		log.Warn("cgroup %v is delegated but minimega is not in it, so minimega uses %v", root, mount)
+		log.Warn("cgroup %v is delegated but minimega is not in it, using %v", root, mount)
 		return dir, false
 	}
 

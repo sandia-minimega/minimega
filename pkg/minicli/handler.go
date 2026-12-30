@@ -34,8 +34,8 @@ type Handler struct {
 	// and the user's input for the variable so far.
 	Suggest SuggestFunc `json:"-"`
 
-	// Hidden handlers parse and run like any other handler, but help
-	// listings, suggestions, and Doc output do not include them.
+	// Hidden handlers work like any other handler, but are left out of help,
+	// suggestions, and Doc output.
 	Hidden bool `json:"-"`
 }
 

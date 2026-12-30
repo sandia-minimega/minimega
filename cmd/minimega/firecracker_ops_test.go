@@ -192,7 +192,7 @@ func TestFCResetDisk(t *testing.T) {
 	}
 	waitFCState(t, vm, VM_RUNNING)
 
-	if err := vm.ResetDisk(); err == nil || !strings.Contains(err.Error(), "needs a vm in quit or error") {
+	if err := vm.ResetDisk(); err == nil || !strings.Contains(err.Error(), "needs a quit or error vm") {
 		t.Errorf("ResetDisk() in RUNNING = %v, want state error", err)
 	}
 
@@ -354,7 +354,7 @@ func TestFCExportDiskRunning(t *testing.T) {
 	cleanupFCVM(t, vm)
 
 	dst := filepath.Join(f.dir, "out", "disk.qcow2")
-	if err := vm.ExportDisk(dst, "qcow2"); err == nil || !strings.Contains(err.Error(), "needs a vm in running, paused, or quit") {
+	if err := vm.ExportDisk(dst, "qcow2"); err == nil || !strings.Contains(err.Error(), "needs a running, paused, or quit vm") {
 		t.Errorf("ExportDisk() in BUILDING = %v, want state error", err)
 	}
 
@@ -410,7 +410,7 @@ func TestFCExportDiskRunning(t *testing.T) {
 	// A failed reflink copy of a running VM is an error, not a slow copy.
 	fcCloneFile = func(string, string) error { return errors.New("EOPNOTSUPP") }
 	raw := filepath.Join(f.dir, "out", "disk.raw")
-	if err := vm.ExportDisk(raw, "raw"); err == nil || !strings.Contains(err.Error(), "Pause or stop the VM first") {
+	if err := vm.ExportDisk(raw, "raw"); err == nil || !strings.Contains(err.Error(), "stop or kill the VM first") {
 		t.Fatalf("ExportDisk(raw) with a failed reflink = %v, want a fast copy error", err)
 	}
 	if got := vm.GetState(); got != VM_RUNNING {
@@ -427,7 +427,7 @@ func TestFCExportDiskRunning(t *testing.T) {
 	}
 
 	before = len(f.requests(1))
-	if err := vm.ExportDisk(raw, "raw"); err == nil || !strings.Contains(err.Error(), "Pause or stop the VM first") {
+	if err := vm.ExportDisk(raw, "raw"); err == nil || !strings.Contains(err.Error(), "stop or kill the VM first") {
 		t.Fatalf("ExportDisk(raw) without reflink = %v, want a fast copy error", err)
 	}
 	if got := f.requests(1)[before:]; len(got) != 0 {

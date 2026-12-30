@@ -23,7 +23,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fcSnapshotType is the vm_type of a Firecracker snapshot in <prefix>.json.
 const fcSnapshotType = "firecracker"
 
 // Jail paths of the snapshot files that a restore loads.
@@ -34,20 +33,13 @@ const (
 
 // Tests replace these.
 var (
-	// fcSaveSnapshot creates the full snapshot of a vm save through c.
 	fcSaveSnapshot = func(ctx context.Context, c *fcClient, statePath, memPath string) error {
 		return c.CreateSnapshotSync(ctx, statePath, memPath)
 	}
 
-	// fcSnapshotHostFn returns the facts about the host and the Firecracker
-	// binary fcBin that a snapshot records and a restore checks.
 	fcSnapshotHostFn = fcSnapshotHostDefault
+	fcSaveRename     = os.Rename
 
-	// fcSaveRename renames the files of a vm save into place.
-	fcSaveRename = os.Rename
-
-	// fcRunSnapshotVersion runs `<path> --snapshot-version` and returns its
-	// output.
 	fcRunSnapshotVersion = func(path string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -57,17 +49,14 @@ var (
 	}
 )
 
-// fcSaves holds the latest vm save of each Firecracker VM, by VM ID.
 var fcSaves = &fcExportRegistry{m: map[int]*fcExport{}}
 
-// fcPrefixes holds the snapshot path prefixes that a vm save writes or a
-// restore reads.
 var fcPrefixes = &fcPrefixTable{saving: map[string]bool{}, locks: map[string]*fcPrefixLock{}}
 
-// fcPrefixTable makes the saves to one prefix exclusive. A save holds the
-// write lock of its prefix while it renames its files into place, and a
-// restore holds the read lock from the sidecar read until the jail links the
-// files.
+// fcPrefixTable allows one save to a prefix at a time. A save holds the
+// prefix's write lock while it renames its files into place, and a restore
+// holds the read lock from when it reads the sidecar (<prefix>.json) until
+// the jail has linked the files.
 type fcPrefixTable struct {
 	mu     sync.Mutex
 	saving map[string]bool
@@ -79,15 +68,11 @@ type fcPrefixLock struct {
 	refs int
 }
 
-// fcPrefixKey returns the key of the snapshot path prefix p: the real path of
-// its directory and the base name.
 func fcPrefixKey(p string) string {
 	p = filepath.Clean(p)
 	return filepath.Join(fcResolve(filepath.Dir(p)), filepath.Base(p))
 }
 
-// beginSave records a save to prefix p. It returns an error when another save
-// to p is running.
 func (t *fcPrefixTable) beginSave(p string) error {
 	key := fcPrefixKey(p)
 
@@ -102,7 +87,6 @@ func (t *fcPrefixTable) beginSave(p string) error {
 	return nil
 }
 
-// endSave removes the record of beginSave.
 func (t *fcPrefixTable) endSave(p string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -110,8 +94,8 @@ func (t *fcPrefixTable) endSave(p string) {
 	delete(t.saving, fcPrefixKey(p))
 }
 
-// lock takes the write or read lock of prefix p, and returns the function that
-// releases it. The function can run more than one time.
+// lock returns the function that releases the lock, which is safe to call more
+// than once.
 func (t *fcPrefixTable) lock(p string, write bool) func() {
 	key := fcPrefixKey(p)
 
@@ -148,7 +132,6 @@ func (t *fcPrefixTable) lock(p string, write bool) func() {
 	}
 }
 
-// fcSnapshotDevices are the device counts of a snapshot.
 type fcSnapshotDevices struct {
 	Disks   int  `json:"disks"`
 	RODisks int  `json:"ro_disks"`
@@ -164,9 +147,8 @@ func (d fcSnapshotDevices) String() string {
 		fcPlural(d.Disks, "disk"), d.RODisks, d.Scratch, fcPlural(d.NICs, "NIC"), d.Vsock, d.Entropy, d.PCI)
 }
 
-// fcSnapshotDrive is one drive of a snapshot. Source is the image of a
-// read-only drive, which vm save does not copy. File is the name of the file
-// that vm save wrote for a writable drive.
+// vm save doesn't copy a read-only drive, so Source is the path of its image.
+// File is the name of the file that vm save wrote for a writable drive.
 type fcSnapshotDrive struct {
 	ID       string `json:"id"`
 	JailPath string `json:"jail_path"`
@@ -176,7 +158,7 @@ type fcSnapshotDrive struct {
 	Size     int64  `json:"size,omitempty"`
 }
 
-// fcSnapshotInfo is the content of <prefix>.json, which vm save writes last.
+// fcSnapshotInfo is the sidecar of a snapshot, <prefix>.json.
 type fcSnapshotInfo struct {
 	VMType             string            `json:"vm_type"`
 	FirecrackerVersion string            `json:"firecracker_version"`
@@ -193,8 +175,8 @@ type fcSnapshotInfo struct {
 	Created            time.Time         `json:"created"`
 }
 
-// fcSnapshotHost holds the facts about a host and its Firecracker binary that
-// decide whether a snapshot loads.
+// fcSnapshotHost describes a host and its Firecracker binary, which decide
+// whether a snapshot will load.
 type fcSnapshotHost struct {
 	Arch     string
 	CPUModel string
@@ -203,8 +185,7 @@ type fcSnapshotHost struct {
 	Version    fcVersion
 	VersionErr error
 
-	// SnapshotVersion is the snapshot format version that the binary writes
-	// and loads.
+	// SnapshotVersion is the format version that the binary writes and loads.
 	SnapshotVersion    fcVersion
 	SnapshotVersionErr error
 }
@@ -219,21 +200,19 @@ type fcRestore struct {
 	unlock  func()   // releases the read lock of the prefix
 }
 
-// release releases the read lock of the prefix of r.
 func (r *fcRestore) release() {
 	if r.unlock != nil {
 		r.unlock()
 	}
 }
 
-// fcSave is one vm save after its snapshot.
+// fcSave is a vm save that has its snapshot and still has files to write.
 type fcSave struct {
 	job   *fcExport
 	info  fcSnapshotInfo
 	files []fcSaveFile // in rename order, without <prefix>.json
 }
 
-// fcSaveFile is one file of a vm save: src moves or copies to dst.
 type fcSaveFile struct {
 	src    string
 	dst    string
@@ -249,8 +228,8 @@ var (
 	fcSnapshotFormats sync.Map // resolved path -> *fcSnapshotFormatEntry
 )
 
-// fcSnapshotFormatEntry caches the snapshot format of one binary. It keeps
-// only a success, and only for the same file size and mtime.
+// fcSnapshotFormatEntry caches the snapshot format of one binary. Only a
+// success is cached, and only while the file's size and mtime stay the same.
 type fcSnapshotFormatEntry struct {
 	mu    sync.Mutex
 	ok    bool
@@ -278,9 +257,6 @@ func fcSnapshotHostDefault(fcBin string) fcSnapshotHost {
 	return h
 }
 
-// fcSnapshotFormat returns the snapshot format version of the Firecracker
-// binary fcBin from `fcBin --snapshot-version`. It runs the binary again
-// after a failure or when the file changes.
 func fcSnapshotFormat(fcBin string) (fcVersion, error) {
 	p := fcResolve(fcBin)
 
@@ -309,8 +285,8 @@ func fcSnapshotFormat(fcBin string) (fcVersion, error) {
 	return ver, nil
 }
 
-// fcCPUModel returns the CPU model in the content of /proc/cpuinfo: the model
-// name on x86_64, else the CPU implementer and part.
+// fcCPUModel returns the model name on x86_64, otherwise the CPU implementer
+// and part.
 func fcCPUModel(cpuinfo string) string {
 	var impl, part string
 
@@ -341,7 +317,6 @@ func fcCPUModel(cpuinfo string) string {
 	return fmt.Sprintf("implementer %v part %v", impl, part)
 }
 
-// fcArchName returns the uname name of a GOARCH value.
 func fcArchName(goarch string) string {
 	switch goarch {
 	case "amd64":
@@ -353,8 +328,7 @@ func fcArchName(goarch string) string {
 	return goarch
 }
 
-// fcSnapshotPrefix returns the path prefix of the snapshot p. A relative
-// prefix is relative to the files directory (-filepath), as for vm save.
+// A relative path starts at the files directory (-filepath), as for vm save.
 func fcSnapshotPrefix(p string) string {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(*f_iomBase, p)
@@ -363,9 +337,6 @@ func fcSnapshotPrefix(p string) string {
 	return filepath.Clean(p)
 }
 
-// fcSaveSuffix returns the suffix of the file that vm save writes for disk i:
-// .hdd for disk 0, .hdd<i> for the other disks, and .scratch for the scratch
-// disk.
 func fcSaveSuffix(i int, scratch bool) string {
 	switch {
 	case scratch:
@@ -377,8 +348,6 @@ func fcSaveSuffix(i int, scratch bool) string {
 	return fmt.Sprintf(".hdd%d", i)
 }
 
-// fcSnapshotDevicesOf returns the device counts of a VM with configuration
-// cfg.
 func fcSnapshotDevicesOf(cfg VMConfig) fcSnapshotDevices {
 	d := fcSnapshotDevices{
 		Disks: len(cfg.Disks),
@@ -404,8 +373,7 @@ func fcSnapshotDevicesOf(cfg VMConfig) fcSnapshotDevices {
 	return d
 }
 
-// fcSnapshotDrives returns the drives of a VM with configuration cfg, in
-// order, without the file names.
+// fcSnapshotDrives returns the drives that cfg gives, without the file names.
 func fcSnapshotDrives(cfg VMConfig) []fcSnapshotDrive {
 	var res []fcSnapshotDrive
 
@@ -453,8 +421,6 @@ func fcDriveList(drives []fcSnapshotDrive) string {
 	return "[" + strings.Join(res, ", ") + "]"
 }
 
-// snapshotInfo returns the sidecar of a save of the VM to dst on host.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) snapshotInfo(dst string, host fcSnapshotHost) fcSnapshotInfo {
 	cfg := VMConfig{BaseConfig: vm.BaseConfig, KVMConfig: vm.KVMConfig, FirecrackerConfig: vm.FirecrackerConfig}
@@ -475,7 +441,7 @@ func (vm *FirecrackerVM) snapshotInfo(dst string, host fcSnapshotHost) fcSnapsho
 	if host.SnapshotVersionErr == nil {
 		info.SnapshotVersion = host.SnapshotVersion.String()
 	} else {
-		log.Warn("vm %v: the snapshot does not record its format version, so a restore needs firecracker %v: %v", vm.ID, host.Version, host.SnapshotVersionErr)
+		log.Warn("vm %v: unable to get the snapshot format version, so only firecracker %v can restore this snapshot: %v", vm.ID, host.Version, host.SnapshotVersionErr)
 	}
 
 	for _, nic := range vm.Networks {
@@ -511,12 +477,8 @@ func (vm *FirecrackerVM) snapshotInfo(dst string, host fcSnapshotHost) fcSnapsho
 	return info
 }
 
-// Save starts a vm save of a running or paused VM to the path prefix dst. It
-// pauses a running VM, has Firecracker write a full snapshot, and takes frozen
-// copies of the writable disks. The VM stays paused, as a KVM VM does after vm
-// save, and vm start resumes it. Save returns before minimega writes
-// <dst>.state, <dst>.mem, the disk files, and <dst>.json, which vm save with
-// no arguments reports.
+// Save starts a vm save to the path prefix dst. Like a KVM VM after vm save,
+// the VM stays paused until vm start. The files are written in the background.
 func (vm *FirecrackerVM) Save(dst string) error {
 	// HasClient takes a ron lock, so it runs without vm.lock.
 	vm.lock.Lock()
@@ -528,7 +490,7 @@ func (vm *FirecrackerVM) Save(dst string) error {
 	}
 
 	if s, ok := cc.(interface{ HasClient(string) bool }); ok && s.HasClient(uuid) {
-		log.Warn("vm %v: the save resets the vsock connections of the guest, so cc commands, file transfers, and tunnels in progress fail", vm.ID)
+		log.Warn("vm %v: vm save resets the guest's vsock connections, so cc commands, file transfers, and tunnels in progress will fail", vm.ID)
 	}
 
 	host := fcSnapshotHostFn(fcBin)
@@ -545,28 +507,25 @@ func (vm *FirecrackerVM) Save(dst string) error {
 	return nil
 }
 
-// checkSaveState returns an error when the VM cannot be saved.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) checkSaveState() error {
 	switch vm.State {
 	case VM_RUNNING, VM_PAUSED:
 	default:
-		return fmt.Errorf("vm %v is %v: vm save needs a vm in running or paused", vm.Name, vm.State)
+		return fmt.Errorf("vm %v is %v: vm save needs a running or paused vm", vm.Name, vm.State)
 	}
 	if vm.client == nil {
 		return vmNotRunning(vm.Name)
 	}
 	if vm.clone != nil {
-		return fmt.Errorf("vm %v is a clone without its identity (clone_identity %q): vm save needs clone_identity ok, or a relaunch with vm kill and vm start", vm.Name, vm.Tags[fcCloneTag])
+		return fmt.Errorf("vm %v is a clone without its identity (clone_identity %q): save it once clone_identity is ok, or after vm kill and vm start", vm.Name, vm.Tags[fcCloneTag])
 	}
 
 	return nil
 }
 
-// checkSaveFiles returns an error when a file of a save to the path prefix dst
-// is a writable disk that the VM uses. The save would replace the file, and
-// the later writes of the guest would be lost.
+// checkSaveFiles refuses a save that would replace a writable disk of the VM,
+// because the guest's later writes would be lost.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) checkSaveFiles(dst string) error {
@@ -589,8 +548,6 @@ func (vm *FirecrackerVM) checkSaveFiles(dst string) error {
 	return nil
 }
 
-// startSave records a save of the VM in fcSaves and takes the snapshot.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) startSave(dst string, host fcSnapshotHost) (*fcSave, error) {
 	if err := vm.checkSaveState(); err != nil {
@@ -614,7 +571,7 @@ func (vm *FirecrackerVM) startSave(dst string, host fcSnapshotHost) (*fcSave, er
 
 	prev, err := fcSaves.start(job)
 	if err != nil {
-		return nil, fmt.Errorf("vm %v already has a vm save in progress", vm.Name)
+		return nil, fmt.Errorf("vm %v already has a save in progress", vm.Name)
 	}
 	if err := fcPrefixes.beginSave(dst); err != nil {
 		fcSaves.restore(job, prev)
@@ -631,10 +588,8 @@ func (vm *FirecrackerVM) startSave(dst string, host fcSnapshotHost) (*fcSave, er
 	return s, nil
 }
 
-// snapshotForSave pauses a running VM, writes a full snapshot to /out in the
-// jail, moves the snapshot files into the instance directory, and takes a
-// frozen copy of each writable disk. The VM stays paused. When a step fails,
-// it resumes a VM that was running.
+// snapshotForSave leaves the VM paused, unless a step fails: then a VM that
+// was running is resumed.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) snapshotForSave(job *fcExport, info fcSnapshotInfo) (*fcSave, error) {
@@ -711,13 +666,12 @@ func (vm *FirecrackerVM) snapshotForSave(job *fcExport, info fcSnapshotInfo) (*f
 
 	if running {
 		vm.setState(VM_PAUSED)
-		log.Info("vm %v: vm save paused the VM after %v; vm start resumes it", vm.ID, time.Since(start))
+		log.Info("vm %v: paused for vm save (snapshot and disk copies took %v), resume with vm start", vm.ID, time.Since(start))
 	}
 
 	return s, nil
 }
 
-// release removes the files and host objects that s holds.
 func (s *fcSave) release() error {
 	var errs []error
 
@@ -734,7 +688,6 @@ func (s *fcSave) release() error {
 	return errors.Join(errs...)
 }
 
-// fcFinishSave writes the files of s, then releases the files that s holds.
 func fcFinishSave(s *fcSave) {
 	err := fcWriteSave(s)
 
@@ -753,12 +706,10 @@ func fcFinishSave(s *fcSave) {
 	s.job.finish(fcExportCompleted)
 }
 
-// fcWriteSave writes each file of s and the sidecar to a temporary name next
-// to its destination, syncs it, and renames it into place. It renames the
-// sidecar last, so a reader that finds <dst>.json finds a complete snapshot.
-// A new save to the same prefix replaces the files, and a restored VM keeps
-// the old memory file that it maps. The renames wait for the restores that
-// read the prefix.
+// fcWriteSave renames the sidecar into place last, so whoever finds <dst>.json
+// finds a complete snapshot. A save to a prefix that already has a snapshot
+// replaces the files, but a restored VM keeps the old memory file that it has
+// mapped.
 func fcWriteSave(s *fcSave) error {
 	dst := s.job.Dst
 	suffix := ".tmp-" + fcRandomSuffix()
@@ -781,8 +732,8 @@ func fcWriteSave(s *fcSave) error {
 	sidecar := dst + ".json"
 	sidecarTmp := sidecar + suffix
 
-	// Without the old sidecar, the files of two saves never look like one
-	// snapshot.
+	// Remove the old sidecar first, so that a mix of files from two saves
+	// never looks like one snapshot.
 	if err := os.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fail(err)
 	}
@@ -798,8 +749,6 @@ func fcWriteSave(s *fcSave) error {
 	return fcSyncPath(filepath.Dir(dst))
 }
 
-// fcWriteSaveTemps writes each file of s and the sidecar to its destination
-// with suffix, syncs it, and appends its name to tmps.
 func fcWriteSaveTemps(s *fcSave, suffix string, tmps *[]string) error {
 	fcLaunchSem.Acquire()
 	defer fcLaunchSem.Release()
@@ -866,12 +815,10 @@ func fcWriteSaveTemps(s *fcSave, suffix string, tmps *[]string) error {
 	return nil
 }
 
-// fcSavePoll is the interval at which fcWaitSave checks a vm save. Tests
-// replace it.
+// Tests replace fcSavePoll.
 var fcSavePoll = 100 * time.Millisecond
 
-// fcWaitSave waits until the vm save of the VM with ID id ends. It returns an
-// error when the save failed or when the VM has no save.
+// fcWaitSave returns an error if the save failed or the VM has no save.
 func fcWaitSave(id int) error {
 	for {
 		fcSaves.mu.Lock()
@@ -893,12 +840,10 @@ func fcWaitSave(id int) error {
 	}
 }
 
-// fcRemoteSavePoll is the interval at which fcWaitRemoteSave checks a vm save
-// on another host. Tests replace it.
+// Tests replace fcRemoteSavePoll.
 var fcRemoteSavePoll = time.Second
 
-// fcQueryRemoteSaves returns the responses of vm save with no arguments from
-// host, a host of namespace ns other than this host. Tests replace it.
+// Tests replace fcQueryRemoteSaves.
 var fcQueryRemoteSaves = func(ns *Namespace, host string) minicli.Responses {
 	cmd := minicli.MustCompile("vm save")
 
@@ -910,10 +855,8 @@ var fcQueryRemoteSaves = func(ns *Namespace, host string) minicli.Responses {
 	return res
 }
 
-// fcWaitRemoteSave waits until the vm save of VM name to dst on host ends. It
-// reads the save status from host, and finds the VM by name because VM IDs
-// are unique only on one host. It returns an error when the save failed, when
-// host has no save of the VM, or when host does not answer.
+// fcWaitRemoteSave finds the VM by name, since VM IDs are only unique per
+// host.
 func fcWaitRemoteSave(ns *Namespace, host, name, dst string) error {
 	for {
 		status, err := fcRemoteSaveStatus(fcQueryRemoteSaves(ns, host), host, name)
@@ -925,16 +868,14 @@ func fcWaitRemoteSave(ns *Namespace, host, name, dst string) error {
 		case fcExportCompleted:
 			return nil
 		case fcExportFailed:
-			return fmt.Errorf("vm save of vm %v to %v on host %v failed, see the minimega log of %v", name, dst, host, host)
+			return fmt.Errorf("vm save of vm %v to %v on host %v failed, see the minimega log on %v", name, dst, host, host)
 		}
 
 		time.Sleep(fcRemoteSavePoll)
 	}
 }
 
-// fcWaitVMSave waits until the vm save to dst of the VM with ID id and name
-// name on host ends. A VM on this host has its save here, and a remote VM has
-// its save on its own host.
+// A save is tracked on the VM's own host.
 func fcWaitVMSave(ns *Namespace, host string, id int, name, dst string) error {
 	if host == hostname {
 		return fcWaitSave(id)
@@ -943,10 +884,9 @@ func fcWaitVMSave(ns *Namespace, host string, id int, name, dst string) error {
 	return fcWaitRemoteSave(ns, host, name, dst)
 }
 
-// fcRemoteSaveStatus returns the status of VM name in resps, the responses of
-// vm save with no arguments from host. The rows are in ID order. The last row
-// with the name is the newest VM, because a VM that was flushed during its save
-// keeps its row.
+// A VM that was flushed during its save keeps its row, so more than one row
+// can have the same name. The rows are in ID order, so the last one is the
+// newest VM.
 func fcRemoteSaveStatus(resps minicli.Responses, host, name string) (string, error) {
 	if len(resps) == 0 {
 		return "", fmt.Errorf("host %v did not answer vm save", host)
@@ -1004,7 +944,6 @@ func fcFileSize(p string) (int64, error) {
 	return f.Seek(0, io.SeekEnd)
 }
 
-// fcSyncPath syncs the file or directory p to disk.
 func fcSyncPath(p string) error {
 	f, err := os.Open(p)
 	if err != nil {
@@ -1019,7 +958,6 @@ func fcSyncPath(p string) error {
 	return f.Close()
 }
 
-// fcWriteSynced creates the file p with data and mode 0600, and syncs it.
 func fcWriteSynced(p string, data []byte) error {
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -1038,7 +976,6 @@ func fcWriteSynced(p string, data []byte) error {
 	return f.Close()
 }
 
-// fcReadSnapshotInfo reads <prefix>.json.
 func fcReadSnapshotInfo(prefix string) (fcSnapshotInfo, error) {
 	var info fcSnapshotInfo
 
@@ -1056,10 +993,8 @@ func fcReadSnapshotInfo(prefix string) (fcSnapshotInfo, error) {
 	return info, nil
 }
 
-// fcCheckSnapshotVersion returns an error when the Firecracker binary of host
-// cannot load the snapshot format of info. The major versions must be the
-// same, and the snapshot minor version must not be higher. When a format
-// version is unknown, the Firecracker versions must be the same.
+// If either snapshot format version is unknown, the Firecracker versions must
+// be the same.
 func fcCheckSnapshotVersion(info fcSnapshotInfo, host fcSnapshotHost) error {
 	if host.VersionErr != nil {
 		return fmt.Errorf("unable to get firecracker version: %v", host.VersionErr)
@@ -1087,9 +1022,8 @@ func fcCheckSnapshotVersion(info fcSnapshotInfo, host fcSnapshotHost) error {
 	return nil
 }
 
-// fcCheckSnapshot checks the sidecar info of the snapshot at prefix against
-// cfg and host. It returns a warning for each difference that does not stop
-// the restore.
+// fcCheckSnapshot returns the differences that don't stop the restore as
+// warnings.
 func fcCheckSnapshot(prefix string, info fcSnapshotInfo, cfg VMConfig, host fcSnapshotHost) ([]string, error) {
 	if info.VMType != fcSnapshotType {
 		return nil, fmt.Errorf("snapshot %v is not a Firecracker snapshot: %v.json has vm_type %q", prefix, prefix, info.VMType)
@@ -1101,7 +1035,7 @@ func fcCheckSnapshot(prefix string, info fcSnapshotInfo, cfg VMConfig, host fcSn
 	}
 
 	if cfg.KernelPath == "" {
-		fail("firecracker-snapshot needs vm config kernel: after a guest reboot, a restored VM boots that kernel")
+		fail("firecracker-snapshot needs vm config kernel to boot the VM again after a guest reboot")
 	}
 	if len(cfg.Injects) > 0 {
 		fail("vm config inject does not apply to a restore: clear vm config inject")
@@ -1155,8 +1089,7 @@ func fcCheckSnapshot(prefix string, info fcSnapshotInfo, cfg VMConfig, host fcSn
 	return warnings, nil
 }
 
-// fcSnapshotMACs returns the NIC MACs of a sidecar in the lowercase form of
-// net.HardwareAddr. It returns an error when one is not a 6-byte MAC.
+// fcSnapshotMACs returns the MACs in the lowercase form of net.HardwareAddr.
 func fcSnapshotMACs(macs []string) ([]string, error) {
 	res := make([]string, 0, len(macs))
 
@@ -1174,16 +1107,16 @@ func fcSnapshotMACs(macs []string) ([]string, error) {
 	return res, nil
 }
 
-// checkRestore reads and checks the snapshot of firecracker-snapshot for a
-// launch with cfg and the Firecracker binary fcBin. It gives the NICs the MACs
-// of the snapshot, because the restored guest keeps them. A clone keeps its
-// configured MACs, and its identity sets them in the guest. The restore holds
-// the read lock of the prefix until r.unlock runs.
+// checkRestore gives the NICs the MACs of the snapshot, since those are the
+// ones the restored guest has. A clone keeps its configured MACs instead, and
+// its identity sets them in the guest. The prefix stays read-locked until
+// r.unlock runs.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) checkRestore(cfg VMConfig, fcBin string) (*fcRestore, error) {
-	// Take the disks from the snapshot again: an earlier attempt can have the
-	// disks of an older save, and vm reset-disk makes an empty scratch disk.
+	// Start over with the snapshot's disks: an earlier attempt may have left
+	// the disks of an older save, and vm reset-disk makes an empty scratch
+	// disk.
 	if err := vm.releaseDisks(); err != nil {
 		return nil, err
 	}
@@ -1201,8 +1134,6 @@ func (vm *FirecrackerVM) checkRestore(cfg VMConfig, fcBin string) (*fcRestore, e
 	return r, nil
 }
 
-// readRestore reads and checks the snapshot at prefix for checkRestore.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) readRestore(prefix string, cfg VMConfig, fcBin string) (*fcRestore, error) {
 	info, err := fcReadSnapshotInfo(prefix)
@@ -1250,7 +1181,7 @@ func (vm *FirecrackerVM) readRestore(prefix string, cfg VMConfig, fcBin string) 
 
 	for i, mac := range macs {
 		if !strings.EqualFold(vm.Networks[i].MAC, mac) {
-			log.Info("vm %v: NIC %d gets MAC %v from snapshot %v in place of %v", vm.Name, i, mac, prefix, vm.Networks[i].MAC)
+			log.Info("vm %v: NIC %d gets MAC %v from snapshot %v instead of %v", vm.Name, i, mac, prefix, vm.Networks[i].MAC)
 		}
 		vm.Networks[i].MAC = mac
 	}
@@ -1258,11 +1189,11 @@ func (vm *FirecrackerVM) readRestore(prefix string, cfg VMConfig, fcBin string) 
 	return r, nil
 }
 
-// fcSnapGroups holds the shared group of each snapshot that VMs restore.
 var fcSnapGroups = newFCSnapGroups()
 
-// fcSnapGroup is the group of the VMs that restore one snapshot. A gid of -1
-// means that the files did not get the group, so each VM gets ACL entries.
+// fcSnapGroup is the group shared by the VMs that restore one snapshot. A gid
+// of -1 means the files couldn't be given the group, so each VM gets ACL
+// entries instead.
 type fcSnapGroup struct {
 	gid   int
 	files []string
@@ -1270,8 +1201,8 @@ type fcSnapGroup struct {
 }
 
 // fcSnapGroupTable gives each snapshot that VMs restore a gid in
-// fcSnapGIDRange: the highest gid that no other snapshot in use and no host
-// account or group has. The gid is free again when no VM uses the snapshot.
+// fcSnapGIDRange: the highest one that isn't taken by another snapshot in use
+// or by a host account or group.
 type fcSnapGroupTable struct {
 	mu       sync.Mutex
 	m        map[string]*fcSnapGroup // real path of <prefix>.mem -> group
@@ -1282,8 +1213,8 @@ func newFCSnapGroups() *fcSnapGroupTable {
 	return &fcSnapGroupTable{m: map[string]*fcSnapGroup{}, reserved: map[int]bool{}}
 }
 
-// fcSnapGIDRange returns the range [lo, hi) of the snapshot gids: the fcIDRange
-// gids below the uid base, without gid 0.
+// fcSnapGIDRange returns the range [lo, hi) of the snapshot gids: the
+// fcIDRange gids just below the uid base, leaving out gid 0.
 func fcSnapGIDRange() (uint64, uint64) {
 	hi := uint64(*f_firecrackerUIDBase)
 	if hi <= fcIDRange {
@@ -1293,7 +1224,6 @@ func fcSnapGIDRange() (uint64, uint64) {
 	return hi - fcIDRange, hi
 }
 
-// reserve keeps the host IDs ids out of the snapshot gids.
 func (t *fcSnapGroupTable) reserve(ids []uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1303,8 +1233,6 @@ func (t *fcSnapGroupTable) reserve(ids []uint64) {
 	}
 }
 
-// freeGID returns the highest free gid in fcSnapGIDRange.
-//
 // LOCK: Assumes t.mu is held.
 func (t *fcSnapGroupTable) freeGID() (int, error) {
 	used := map[int]bool{}
@@ -1322,9 +1250,8 @@ func (t *fcSnapGroupTable) freeGID() (int, error) {
 	return 0, fmt.Errorf("no free gid for the snapshot group in %v-%v", lo, int(hi)-1)
 }
 
-// acquire adds a VM to the group of the snapshot files state and mem, and
-// gives the files to root:<gid> with mode 0640. It returns the key of the group
-// and its gid, or -1 when the files cannot get the group.
+// acquire returns the group's key and gid, or a gid of -1 if the files
+// couldn't be given the group.
 func (t *fcSnapGroupTable) acquire(state, mem string) (string, int, error) {
 	key := fcResolve(mem)
 
@@ -1341,12 +1268,13 @@ func (t *fcSnapGroupTable) acquire(state, mem string) (string, int, error) {
 		g = &fcSnapGroup{gid: gid, files: []string{state, mem}}
 		if err := fcShareSnapshot(g.files, gid); err != nil {
 			fcUnshareSnapshot(g.files)
-			log.Warn("unable to give %v and %v to group %v, so each restore of them adds an ACL entry for its uid, and ext4 holds only about 500 ACL entries on a file: %v", state, mem, gid, err)
+			log.Warn("unable to give %v and %v to group %v, so each restore adds an ACL entry instead (ext4 fits about 500 on a file): %v", state, mem, gid, err)
 			g.gid = -1
 		}
 		t.m[key] = g
 	} else if g.gid >= 0 {
-		// A vm save to the same prefix replaces the files.
+		// A vm save to the same prefix replaces the files, so the new ones
+		// need the group too.
 		if err := fcShareSnapshot([]string{state, mem}, g.gid); err != nil {
 			return "", 0, err
 		}
@@ -1357,8 +1285,6 @@ func (t *fcSnapGroupTable) acquire(state, mem string) (string, int, error) {
 	return key, g.gid, nil
 }
 
-// release removes a VM from the group key. After the last VM, it gives the
-// files back to root:root with mode 0600, and the gid is free.
 func (t *fcSnapGroupTable) release(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1374,12 +1300,11 @@ func (t *fcSnapGroupTable) release(key string) {
 
 	if g.gid >= 0 {
 		if err := fcUnshareSnapshot(g.files); err != nil {
-			log.Error("snapshot group %v: %v", g.gid, err)
+			log.Error("unable to take snapshot files back from group %v: %v", g.gid, err)
 		}
 	}
 }
 
-// fcShareSnapshot gives the snapshot files to root:<gid> with mode 0640.
 func fcShareSnapshot(files []string, gid int) error {
 	for _, p := range files {
 		if err := fcChown(p, os.Geteuid(), gid); err != nil {
@@ -1393,8 +1318,6 @@ func fcShareSnapshot(files []string, gid int) error {
 	return nil
 }
 
-// fcUnshareSnapshot gives the snapshot files back to root:root with mode 0600.
-// A missing file is not an error.
 func fcUnshareSnapshot(files []string) error {
 	var errs []error
 
@@ -1411,15 +1334,13 @@ func fcUnshareSnapshot(files []string) error {
 	return errors.Join(errs...)
 }
 
-// grantSnapshotRead gives the VM read access to the state and memory files of
-// r, and returns the gid of its VMM. The VMs that restore one snapshot share a
-// group that can read its files. When the files cannot get the group, the VM
-// uid gets an ACL entry on each file, and the gid is the VM uid. Flush
-// releases the access.
+// grantSnapshotRead returns the gid for the VMM: the snapshot's group, or the
+// VM uid if the files got an ACL entry for it instead.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) grantSnapshotRead(r *fcRestore) (int, error) {
-	// A relaunch after a failed restore gets the access again.
+	// A relaunch after a failed restore still has the access, so drop it
+	// before granting it again.
 	vm.revokeSnapshotRead()
 
 	key, gid, err := fcSnapGroups.acquire(r.state, r.mem)
@@ -1443,9 +1364,6 @@ func (vm *FirecrackerVM) grantSnapshotRead(r *fcRestore) (int, error) {
 	return uid, nil
 }
 
-// revokeSnapshotRead removes the ACL entries of grantSnapshotRead and removes
-// the VM from its snapshot group.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) revokeSnapshotRead() {
 	uid := fcVMUID(vm.ID)
@@ -1464,9 +1382,9 @@ func (vm *FirecrackerVM) revokeSnapshotRead() {
 }
 
 // configureRestore loads the snapshot r into a new VMM, which leaves the VM
-// paused. Only the logger and the serial output can precede the load. The
-// load does not set clock_realtime: a failed load ends the VMM, and minimega
-// cannot know the clock source of the guest.
+// paused. Only the logger and the serial output can be set up before the
+// load. The load leaves clock_realtime off, because a failed load ends the
+// VMM and minimega can't tell which clock source the guest uses.
 func (vm *FirecrackerVM) configureRestore(c *fcClient, r *fcRestore) error {
 	if err := c.PutLogger("/firecracker.log", "Info"); err != nil {
 		return err
@@ -1485,8 +1403,6 @@ func (vm *FirecrackerVM) configureRestore(c *fcClient, r *fcRestore) error {
 	return nil
 }
 
-// fcRestoreScratch copies the scratch disk src that vm save wrote to the
-// scratch disk of a VM in instanceDir. uid owns the copy.
 func fcRestoreScratch(instanceDir, src string, uid int) (fcDisk, error) {
 	p := filepath.Join(instanceDir, "scratch.raw")
 
@@ -1508,10 +1424,10 @@ func fcRestoreScratch(instanceDir, src string, uid int) (fcDisk, error) {
 	return fcDisk{HostPath: p, Scratch: true, CacheType: fcCacheType("")}, nil
 }
 
-// writeFirecrackerRestore writes the namespace save commands that restore the
-// Firecracker VM vm from the snapshot that vm save wrote to the prefix dst.
-// With useIOM, the paths are relative to the files directory, and the disks
-// use file: paths, which iomeshage fetches.
+// writeFirecrackerRestore writes the part of an ns save launch script that
+// restores vm from the snapshot at the prefix dst. With useIOM, the paths are
+// relative to the files directory and the disks use file: paths, so that
+// iomeshage fetches them.
 func writeFirecrackerRestore(w io.Writer, vm VM, dst string, useIOM bool) error {
 	fmt.Fprintf(w, "clear vm config\n")
 

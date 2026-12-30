@@ -20,11 +20,11 @@ type chans struct {
 	// maps of transaction id/incoming channel pairs for routing multiple tunnels
 	chans map[int]*registration
 
-	// max is the maximum number of entries in chans, zero for no limit
+	// max caps the entries in chans, zero for no limit
 	max int
 
-	// ctx ends when stop is called. Then send gives up on a full channel, and
-	// handleRemote stops to dial.
+	// stop cancels ctx, which makes send give up on a full channel and
+	// handleRemote give up on a dial
 	ctx  context.Context
 	stop context.CancelFunc
 }
@@ -151,8 +151,7 @@ func (t *Tunnel) mux() {
 	}
 }
 
-// dispatch handles one message from the remote end. A panic ends the tunnel
-// instead of the process.
+// A panic in dispatch ends the tunnel instead of the process.
 func (t *Tunnel) dispatch(m *tunnelMessage) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -177,8 +176,8 @@ func (t *Tunnel) dispatch(m *tunnelMessage) (err error) {
 	return nil
 }
 
-// handleRemote connects to the host and port of a CONNECT message. It returns
-// an error only when it cannot send its reply, which means the tunnel ended.
+// handleRemote only returns an error if it can't send its reply, which means
+// the tunnel is gone.
 func (t *Tunnel) handleRemote(m *tunnelMessage) error {
 	host := m.Host
 	port := m.Port
@@ -235,7 +234,7 @@ func (t *Tunnel) refuse(m *tunnelMessage) error {
 }
 
 // reverse tunnels are made by simply asking the remote end to invoke 'Forward'.
-// It returns an error only when it cannot send its reply.
+// Returns an error only if it can't send its reply.
 func (t *Tunnel) handleReverse(m *tunnelMessage) error {
 	resp := &tunnelMessage{
 		Type: DATA,

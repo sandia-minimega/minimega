@@ -115,8 +115,7 @@ func RecoverVMs(root string) (map[string][]MinimegaQemuKVM, error) {
 
 // processes finds all the `qemu-system-*` processes running and determines
 // which ones are related to minimega by looking at the process arguments for
-// specific -name and -uuid options. It ignores all other processes, such as
-// Firecracker VMMs.
+// specific -name and -uuid options.
 func processes() (map[string]QemuProcess, error) {
 	return processesIn("/proc")
 }

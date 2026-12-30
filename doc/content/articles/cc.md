@@ -60,10 +60,10 @@ miniccc is a single static binary for Linux and Windows:
 | `-serial <device>` | Connect over the virtio-serial port instead of TCP. |
 | `-parent <host or path>` | Host running minimega (TCP) or socket path (`-family unix`). |
 | `-port <n>` | TCP or vsock port to connect to (default 9002). |
-| `-family tcp\|unix\|vsock` | Dial family (default `tcp`). `tcp` and `unix` connect to `-parent`, and `vsock` connects to `-vsock-cid` (Linux only). |
-| `-vsock-cid <n>` | vsock CID to connect to with `-family vsock` (default 2, the host. Linux only). |
+| `-family tcp\|unix\|vsock` | Dial family (default `tcp`). `vsock` is Linux only and dials `-vsock-cid` instead of `-parent`. |
+| `-vsock-cid <n>` | vsock CID to dial with `-family vsock` (default 2, the host). |
 | `-path <dir>` | Where miniccc keeps its state, received files and, on Linux, its PID file (default `/tmp/miniccc`). |
-| `-uuid <uuid>` | Override the UUID that the client reports. On the virtio-serial port, minimega accepts only the UUID of the VM. |
+| `-uuid <uuid>` | Override the UUID that the client reports. Over virtio-serial and vsock, minimega only accepts the UUID of the VM. |
 | `-pipe <name>` | Attach standard input and output to a minimega named pipe, then exit (Linux only). |
 | `-tag <key> <value>` | Set a VM tag through a running miniccc, then exit (Linux only). |
 | `-level`, `-logfile`, `-v` | Logging, as for every minimega tool. |
@@ -80,8 +80,8 @@ The stock miniccc image starts the agent from its init script:
 If miniccc cannot connect, it tries again every 15 seconds for up to two hours,
 and then it exits with an error.
 
-Without `-uuid`, a Linux miniccc sends no UUID over the virtio-serial port.
-minimega gives it the UUID of the VM at each connection.
+On Linux, miniccc without `-uuid` sends no UUID over the serial port, and
+minimega assigns it the UUID of the VM on every connection.
 
 ### UNIX socket (containers)
 
@@ -93,15 +93,15 @@ miniccc -family unix -parent /cc -logfile /miniccc.log
 
 ### vsock (Firecracker guests)
 
-A Firecracker VM has no virtio-serial port, so the guest connects to the host
-over vsock:
+Firecracker VMs have no virtio-serial port, so miniccc connects to the host
+over vsock instead:
 
 ```bash
 miniccc -family vsock -port 9002
 ```
 
-The guest kernel needs the virtio vsock transport. As over the virtio-serial
-port, minimega gives miniccc the UUID of the VM. See
+The guest kernel needs the virtio vsock driver (`CONFIG_VIRTIO_VSOCKETS`). As
+over serial, minimega assigns the UUID. See
 [Firecracker VMs](firecracker.md#command-and-control-over-vsock).
 
 ### TCP (any guest)
@@ -201,33 +201,26 @@ recovery action that `miniccc.exe -install` sets then starts the new binary.
 
 ### Client limits
 
-minimega does not trust the messages from a guest. These limits apply to each
-client:
+minimega does not trust what a guest sends, so it limits each client:
 
 | Item | Limit |
 |---|---|
-| Size of a message | 16 MiB, or 256 KiB for the first message of a connection |
-| Size of a file that the guest sends | 1 GiB |
-| Responses and files in one hour | 4 GiB, and 65536 files and directories |
+| One message | 16 MiB (256 KiB for the first message of a connection) |
+| One file from the guest | 1 GiB |
+| Responses and files per hour | 4 GiB, and 65536 files and directories |
 | Open tunnel streams | 256 |
 | Open pipes | 64 |
-| Tags on the VM | 1024, with a total size of 1 MiB |
+| Tags on the VM | 1024, and 1 MiB in total |
 
-minimega closes the connection of a client that does one of these:
+minimega drops a file that is over a limit, and the `cc recv` response gets
+exit code -1 with the reason in `stderr`. Once a client is over the hourly
+limit, a short error replaces the output of its responses. Responses and files
+for a command that you deleted are dropped too.
 
-- It sends a message that is too large or is not valid.
-- It does not read a message in 15 seconds.
-- It does not send all of a message larger than 1 MiB in 30 seconds. minimega
-  reads at most two of these messages at the same time, for all clients.
-
-A file over a limit does not close the connection. minimega drops the file, and
-the response of the `cc recv` command has the reason in its `stderr` and exit
-code -1. When a client is over the limit for one hour, a short error replaces
-the output of a response.
-
-minimega refuses a file path from the guest that is absolute or goes out of its
-directory. It drops responses and files for a command that does not exist, for
-example a command that you deleted.
+minimega closes the connection when a client sends a message that is too large
+or not valid (a file path that leaves the response directory, for example),
+does not read a message within 15 seconds, or takes more than 30 seconds to
+send a message larger than 1 MiB.
 
 ## Executing commands
 
@@ -535,17 +528,13 @@ only on the VM that you name.
 
 ### Tunnel requests from the guest
 
-A program in the guest can also ask minimega for a tunnel. `vm config cc-policy`
-sets what minimega does with these requests:
-
-| Policy | A request to listen on the host | A request to connect from the host |
-|---|---|---|
-| `strict` | refused | refused, except for a reverse tunnel that you made with `cc rtunnel` |
-| `legacy` | allowed | allowed |
-
-The default is `strict` for Firecracker VMs and `legacy` for the other types.
-`cc tunnel` works with both policies. Use `strict` for a guest that runs code
-that you do not trust:
+A program in the guest can also ask minimega to open a tunnel, and
+`vm config cc-policy` decides what minimega does with these requests. With
+`legacy`, the default for every VM type except Firecracker, minimega grants
+them. With `strict`, the default for Firecracker VMs, minimega will not listen
+on a host port for the guest, and it only connects out for a reverse tunnel
+that you made with `cc rtunnel`. `cc tunnel` works under both policies. Use
+`strict` for guests that run code you do not trust:
 
 ```minimega
 vm config cc-policy strict

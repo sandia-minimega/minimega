@@ -28,8 +28,7 @@ and keyboard actions by the user or of the framebuffer for the VM.
 Note: recordings are written to the host where the VM is running. When the VM
 is killed or flushed, its recordings stop.
 
-Note: Firecracker VMs do not have VNC. vnc record returns an error for a
-Firecracker VM.`,
+Note: Firecracker VMs do not have VNC.`,
 		Patterns: []string{
 			"vnc <record,> <kb,fb> <vm name> <filename>",
 			"vnc <stop,> <kb,fb> <vm name>",
@@ -77,9 +76,7 @@ below.
 
 #: This is an example of a vnc playback comment
 
-Firecracker VMs do not have VNC. For a Firecracker VM that you name in the
-target, vnc playback returns an error. A wildcard target skips Firecracker
-VMs.`,
+Note: Firecracker VMs do not have VNC.`,
 		Patterns: []string{
 			"vnc <play,> <vm target> <filename>",
 			"vnc <type,> <vm target> <str>...",

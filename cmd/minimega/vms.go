@@ -30,10 +30,9 @@ type VMs struct {
 	// named VM. A KVM VM calls it when QEMU exits.
 	stopVNC func(name string)
 
-	// pending holds a copy of each VM that Launch has reserved and is
-	// launching, keyed by ID. The launch holds the lock of the VM and changes
-	// its fields, so other code reads the copy. The VM moves to m when its
-	// Launch returns.
+	// pending holds a copy of each VM that Launch is launching, keyed by ID.
+	// The launch holds the VM's lock and changes its fields, so everything
+	// else reads the copy. The VM moves to m when its Launch returns.
 	pending  map[int]VM
 	launched *sync.Cond // broadcast when a VM leaves pending
 
@@ -41,7 +40,7 @@ type VMs struct {
 	closed bool
 }
 
-// newVM creates the VMs that Launch launches. Tests replace it.
+// Tests replace newVM.
 var newVM = NewVM
 
 // vmApplyFunc is passed into VMs.apply
@@ -113,7 +112,6 @@ func (q *QueuedVMs) GetFiles(updatee string) error {
 	return nil
 }
 
-// files returns the paths of the files that the VMs in q use.
 func (q *QueuedVMs) files() []string {
 	files := []string{
 		q.ContainerConfig.Preinit,
@@ -339,8 +337,8 @@ func (vms *VMs) FindKvmVMs() []*KvmVM {
 	return res
 }
 
-// heldVLANs returns the VLANs that Firecracker clones get after their identity
-// is set.
+// heldVLANs returns the VLANs that Firecracker clones will join once their
+// identity is set.
 func (vms *VMs) heldVLANs() []int {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
@@ -451,8 +449,7 @@ func (vms *VMs) Launch(requestor, namespace string, q *QueuedVMs) <-chan error {
 	return errs
 }
 
-// conflicts tests vm for conflicts against the launched and the launching
-// VMs. Assumes vms.mu is held.
+// Assumes vms.mu is held.
 func (vms *VMs) conflicts(vm VM) error {
 	for _, m := range []map[int]VM{vms.m, vms.pending} {
 		for _, vm2 := range m {
@@ -465,8 +462,6 @@ func (vms *VMs) conflicts(vm VM) error {
 	return nil
 }
 
-// finishLaunch moves vm from pending to the launched VMs, whether or not its
-// Launch succeeded.
 func (vms *VMs) finishLaunch(vm VM) {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
@@ -477,8 +472,7 @@ func (vms *VMs) finishLaunch(vm VM) {
 	vms.launchedCond().Broadcast()
 }
 
-// launchedCond returns the condition that finishLaunch broadcasts. Assumes
-// vms.mu is held.
+// Assumes vms.mu is held.
 func (vms *VMs) launchedCond() *sync.Cond {
 	if vms.launched == nil {
 		vms.launched = sync.NewCond(&vms.mu)
@@ -487,7 +481,7 @@ func (vms *VMs) launchedCond() *sync.Cond {
 	return vms.launched
 }
 
-// waitLaunches waits until no VM that match accepts is launching. Assumes
+// waitLaunches waits until no VM that satisfies match is launching. Assumes
 // vms.mu is held, and releases it during the wait.
 func (vms *VMs) waitLaunches(match func(VM) bool) {
 	launching := func() bool {
@@ -505,8 +499,8 @@ func (vms *VMs) waitLaunches(match func(VM) bool) {
 	}
 }
 
-// refuseLaunches makes each launch that has not reserved its VMs fail, for
-// example a launch that still fetches files.
+// refuseLaunches fails any launch that has not reserved its VMs yet, such as
+// one that is still fetching files.
 func (vms *VMs) refuseLaunches() {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
@@ -611,8 +605,8 @@ func (vms *VMs) Flush(target string, cc *ron.Server) error {
 }
 
 // FlushAll deletes VMs that are in the QUIT or ERROR state, disconnecting them
-// from the provided ron.Server first. It waits for running launches first, so
-// that it also deletes the VMs whose launch failed. FlushAll destroys the taps
+// from the provided ron.Server first. It waits for any launches in progress so
+// that it also deletes the VMs that fail to launch. FlushAll destroys the taps
 // of the VMs before it returns.
 func (vms *VMs) FlushAll(cc *ron.Server) error {
 	vms.flushAll(cc)
@@ -863,8 +857,6 @@ func meshageVMLauncher() {
 	}
 }
 
-// newMeshageVMResponse returns the response to cmd, from the errors of the
-// launch.
 func newMeshageVMResponse(cmd meshageVMLaunch, launchErrs []error) meshageVMResponse {
 	errs := []string{}
 	for _, err := range launchErrs {
@@ -878,8 +870,7 @@ func newMeshageVMResponse(cmd meshageVMLaunch, launchErrs []error) meshageVMResp
 	}
 }
 
-// launchBatchError is an error that stops the launch of all the VMs of a
-// queued entry.
+// launchBatchError is an error that fails every VM of a queued entry.
 type launchBatchError struct {
 	err error
 }
@@ -887,8 +878,6 @@ type launchBatchError struct {
 func (e launchBatchError) Error() string { return e.err.Error() }
 func (e launchBatchError) Unwrap() error { return e.err }
 
-// launchedCount returns the number of VMs of a queued entry with total VMs that
-// launched, from the errors of the launch.
 func launchedCount(total int, errs []error) int {
 	for _, err := range errs {
 		if errors.As(err, new(launchBatchError)) {

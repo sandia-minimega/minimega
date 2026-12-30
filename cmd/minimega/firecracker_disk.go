@@ -51,8 +51,8 @@ var (
 	fcCacheFill = fcFillCache
 )
 
-// fcSemaphore limits the number of Firecracker VMs that do slow launch work,
-// such as conversions and full copies, at the same time.
+// fcSemaphore limits how many VMs do slow launch work, such as conversions and
+// full copies, at once.
 type fcSemaphore struct {
 	once sync.Once
 	ch   chan struct{}
@@ -94,8 +94,7 @@ const (
 	fcDiskConvert
 )
 
-// fcDiskChain returns the backing chain of src, src first. It runs qemu-img
-// again only when src or an image in its chain changes.
+// fcDiskChain returns the backing chain of src, src first.
 func fcDiskChain(src string) ([]fcImage, error) {
 	if chain, ok := fcCache.chains.get(src); ok {
 		return append([]fcImage(nil), chain...), nil
@@ -140,8 +139,7 @@ func fcParseChain(src, out string) ([]fcImage, error) {
 	return chain, nil
 }
 
-// fcPlanDisk chooses how to build a raw disk from a backing chain. For a
-// cached disk or an overlay, it also returns the image to cache.
+// For a cached disk or an overlay, fcPlanDisk also returns the image to cache.
 func fcPlanDisk(chain []fcImage) (fcDiskMode, fcImage, error) {
 	switch {
 	case len(chain) == 0:
@@ -186,11 +184,10 @@ func fcStatSource(src string) (fcSourceID, error) {
 	return id, nil
 }
 
-// fcStatCacheMax is the maximum number of entries in a statCache.
 const fcStatCacheMax = 1024
 
-// statCache keeps one value for each path. A value is valid while the path
-// and each file that the value depends on keep the same fcSourceID.
+// statCache keeps one value per path. A value stays valid while the path and
+// the files it depends on keep the same fcSourceID.
 type statCache[V any] struct {
 	mu sync.Mutex
 	m  map[string]statCacheEntry[V]
@@ -206,7 +203,6 @@ func newStatCache[V any]() *statCache[V] {
 	return &statCache[V]{m: map[string]statCacheEntry[V]{}}
 }
 
-// get returns the value of path when no file that it depends on changed.
 func (c *statCache[V]) get(path string) (V, bool) {
 	c.mu.Lock()
 	e, ok := c.m[path]
@@ -226,9 +222,8 @@ func (c *statCache[V]) get(path string) (V, bool) {
 	return e.v, true
 }
 
-// put keeps v for path. v also depends on deps. before is the fcSourceID of
-// path from before v was made. put keeps nothing when path changed since then,
-// or when it cannot read a file.
+// before is the fcSourceID of path from before v was computed: put stores
+// nothing if path has changed since then, or if a file cannot be read.
 func (c *statCache[V]) put(path string, before fcSourceID, v V, deps ...string) {
 	files := append([]string{path}, deps...)
 	ids := make([]fcSourceID, len(files))
@@ -292,7 +287,6 @@ type fcCacheState struct {
 	users    map[string]map[int]int
 	bases    map[string]*fcBaseLoop
 
-	// chains keeps the backing chain of each source image.
 	chains *statCache[[]fcImage]
 }
 
@@ -307,8 +301,8 @@ func newFCCacheState() *fcCacheState {
 
 var fcCache = newFCCacheState()
 
-// get returns the cache entry for src, filling it once when it is missing,
-// and records that VM vmID uses it.
+// get returns the key and the path of the cache entry for src, and records
+// that VM vmID uses it.
 func (c *fcCacheState) get(src, format string, vmID int) (string, string, error) {
 	id, err := fcStatSource(src)
 	if err != nil {
@@ -377,7 +371,6 @@ func (c *fcCacheState) removeUser(key string, vmID int) {
 	}
 }
 
-// inUse returns the number of VMs that use key.
 func (c *fcCacheState) inUse(key string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -385,8 +378,7 @@ func (c *fcCacheState) inUse(key string) int {
 	return len(c.users[key])
 }
 
-// attachBase returns the read-only loop device of the entry, and attaches it
-// on first use.
+// attachBase returns the entry's read-only loop device, attached on first use.
 func (c *fcCacheState) attachBase(key, path string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -407,8 +399,6 @@ func (c *fcCacheState) attachBase(key, path string) (string, error) {
 	return dev, nil
 }
 
-// releaseBase drops a reference to the loop device of the entry, and detaches
-// it at zero.
 func (c *fcCacheState) releaseBase(key string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -437,8 +427,6 @@ func fcRandomSuffix() string {
 	return hex.EncodeToString(b)
 }
 
-// fcFillEntry writes <key>.raw and <key>.json. It writes to temporary files
-// and renames them into place.
 func fcFillEntry(dir, key string, id fcSourceID, format string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create cache: %v", err)
@@ -489,7 +477,6 @@ func fcFillEntry(dir, key string, id fcSourceID, format string) error {
 	return nil
 }
 
-// fcFillCache writes a raw copy of src to dst.
 func fcFillCache(src, dst, format string) error {
 	if format == "raw" {
 		return fcSparseCopy(src, dst)
@@ -522,14 +509,13 @@ func fcReflinkCopy(src, dst string) error {
 	return out.Close()
 }
 
-// fcSparseCopy copies src to dst and leaves holes where src has holes or
-// zero blocks.
+// fcSparseCopy copies src, a file or a block device, to dst and leaves holes
+// where src has holes or zero blocks.
 func fcSparseCopy(src, dst string) error {
 	return fcSparseCopyProgress(src, dst, nil)
 }
 
-// fcSparseCopyProgress is fcSparseCopy that also accepts a block device as
-// src. When progress is not nil, it gets the percent of src that is copied.
+// progress, if not nil, is called with the percent of src copied so far.
 func fcSparseCopyProgress(src, dst string, progress func(float64)) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -647,7 +633,6 @@ type fcDisk struct {
 	aclUID       int
 }
 
-// fcDMName returns the device-mapper name of disk index of VM vmID.
 func fcDMName(vmID, index int) string {
 	return fmt.Sprintf("mm-fc-%s-%d-%d", fcInstance, vmID, index)
 }
@@ -657,12 +642,10 @@ func fcDMSnapshotTable(size int64, base, cow string) string {
 	return fmt.Sprintf("0 %d snapshot %s %s P 8", size/512, base, cow)
 }
 
-// fcDMNodeTimeout is how long fcDMNode waits for a /dev/mapper node.
 const fcDMNodeTimeout = 5 * time.Second
 
-// fcDMNode makes the /dev/mapper node of the device-mapper target name, waits
-// for it, and returns its path. Without udev, for example in a container,
-// dmsetup create can return before the node exists.
+// fcDMNode creates the /dev/mapper node and waits for it. Without udev (in a
+// container, for example) dmsetup create can return before the node exists.
 func fcDMNode(name string) (string, error) {
 	p := filepath.Join("/dev/mapper", name)
 
@@ -684,9 +667,8 @@ func fcCacheType(cache string) string {
 	return "Writeback"
 }
 
-// fcPrepareDisk builds disk index of VM vmID from dc in instanceDir. The VMM
-// runs as uid. A read-only disk is the cache entry itself, which all VMs
-// share, and snapshot does not apply to it.
+// A read-only disk is the cache entry itself, shared by all VMs, so snapshot
+// does not apply to it.
 func fcPrepareDisk(instanceDir string, index int, dc DiskConfig, snapshot bool, vmID, uid int) (d fcDisk, err error) {
 	d = fcDisk{CacheType: fcCacheType(dc.Cache), vmID: vmID}
 
@@ -707,10 +689,10 @@ func fcPrepareDisk(instanceDir string, index int, dc DiskConfig, snapshot bool, 
 	}
 
 	if dc.ReadOnly {
-		// The cache key covers only src, so a change to a backing file would
-		// not be seen.
+		// The cache key only covers src, so a change to a backing file would
+		// go unnoticed.
 		if len(chain) != 1 {
-			return d, fmt.Errorf("firecracker needs an image without a backing file for a disk with ro: %v", dc.Path)
+			return d, fmt.Errorf("ro disk cannot have a backing file: %v", dc.Path)
 		}
 
 		d.key, d.HostPath, err = fcCache.get(src, chain[0].Format, vmID)
@@ -801,8 +783,6 @@ func fcPrepareDisk(instanceDir string, index int, dc DiskConfig, snapshot bool, 
 	return d, nil
 }
 
-// fcPrepareScratch creates an empty sparse scratch disk of size bytes in
-// instanceDir. uid owns it.
 func fcPrepareScratch(instanceDir string, size int64, uid int) (fcDisk, error) {
 	p := filepath.Join(instanceDir, "scratch.raw")
 
@@ -825,8 +805,7 @@ func fcPrepareScratch(instanceDir string, size int64, uid int) (fcDisk, error) {
 	return fcDisk{HostPath: p, Scratch: true, CacheType: fcCacheType("")}, nil
 }
 
-// fcDriveID returns the drive ID of disk i of a VM. It is also the name of
-// the disk in the jail.
+// The drive ID is also the name of the disk in the jail.
 func fcDriveID(i int, d fcDisk) string {
 	if d.Scratch {
 		return "scratch"
@@ -834,8 +813,7 @@ func fcDriveID(i int, d fcDisk) string {
 	return fmt.Sprintf("disk%d", i)
 }
 
-// fcParseSize parses a size such as 4096, 64M, or 1G. The K, M, G, and T
-// suffixes are powers of 1024. An empty size is 0.
+// fcParseSize parses a size such as 4096, 64M, or 1G. An empty size is 0.
 func fcParseSize(s string) (int64, error) {
 	if s == "" {
 		return 0, nil
@@ -863,7 +841,7 @@ func fcParseSize(s string) (int64, error) {
 
 	n *= mult
 	if n%512 != 0 {
-		return 0, fmt.Errorf("invalid size %q: the size must be a multiple of 512 bytes", s)
+		return 0, fmt.Errorf("invalid size %q: must be a multiple of 512 bytes", s)
 	}
 
 	return n, nil
@@ -874,8 +852,6 @@ func validFCScratch(_ VMConfig, s string) error {
 	return err
 }
 
-// fcCheckDiskOptions returns an error when disks use an option that VMs of
-// type t do not support.
 func fcCheckDiskOptions(t VMType, disks DiskConfigs) error {
 	if t == FIRECRACKER {
 		return nil
@@ -921,8 +897,7 @@ func fcCommitOverlay(overlay, dst, instanceDir string, index int) error {
 	return nil
 }
 
-// fcSnapshotDisk gives d a device-mapper snapshot of its cache entry, with a
-// sparse copy-on-write file in the instance directory.
+// fcSnapshotDisk gives d a device-mapper snapshot of its cache entry.
 func fcSnapshotDisk(d *fcDisk, instanceDir string, index int) error {
 	cached := d.HostPath
 	d.HostPath = ""
@@ -976,10 +951,9 @@ func fcSnapshotDisk(d *fcDisk, instanceDir string, index int) error {
 	return nil
 }
 
-// fcReleaseDisk removes the host objects of d: the device-mapper snapshot, its
-// loop devices, its use of the cache entry, and the ACL entry. The instance
-// directory cleanup removes the files. It clears the field of each object that
-// it removed, so a call after a failure does only the steps that are left.
+// fcReleaseDisk tears down the host state of d, except its files, which go
+// away with the instance directory. Each field is cleared once its object is
+// gone, so calling again after a failure only redoes what is left.
 func fcReleaseDisk(d *fcDisk) error {
 	var errs []error
 
@@ -992,7 +966,7 @@ func fcReleaseDisk(d *fcDisk) error {
 	}
 
 	if d.dmName != "" {
-		// The target uses the loop devices and the cache entry.
+		// The target still uses the loop devices and the cache entry.
 		if !run("dmsetup", "remove", "--retry", d.dmName) {
 			return errors.Join(errs...)
 		}
@@ -1002,7 +976,7 @@ func fcReleaseDisk(d *fcDisk) error {
 		d.cowLoop = ""
 	}
 	if d.baseAttached {
-		// releaseBase drops the reference also when it returns an error.
+		// releaseBase drops the reference even if it returns an error.
 		if err := fcCache.releaseBase(d.key); err != nil {
 			errs = append(errs, err)
 		}
@@ -1019,7 +993,7 @@ func fcReleaseDisk(d *fcDisk) error {
 	return errors.Join(errs...)
 }
 
-// fcCacheEntry is one entry of the cache, for disk cache.
+// fcCacheEntry is one row of `disk cache`.
 type fcCacheEntry struct {
 	Key      string
 	Source   string
@@ -1030,7 +1004,6 @@ type fcCacheEntry struct {
 	Attached bool
 }
 
-// fcCacheList returns the cache entries, sorted by key.
 func fcCacheList() ([]fcCacheEntry, error) {
 	fcCache.mu.Lock()
 	defer fcCache.mu.Unlock()
@@ -1083,8 +1056,7 @@ func (c *fcCacheState) list(dir string) ([]fcCacheEntry, error) {
 	return res, nil
 }
 
-// fcCacheClear removes the cache entries that no VM uses and that have no
-// loop device. It returns the number of entries that it removed.
+// fcCacheClear removes the unused cache entries and returns how many.
 func fcCacheClear() (int, error) {
 	fcCache.mu.Lock()
 	defer fcCache.mu.Unlock()
@@ -1120,8 +1092,8 @@ func fcCacheClear() (int, error) {
 	return n, errors.Join(errs...)
 }
 
-// removeOrphans removes the temporary files of interrupted cache fills, and
-// each <key>.json that has no <key>.raw, when no fill of the key runs.
+// removeOrphans removes the temporary files of interrupted cache fills and
+// each <key>.json that has no <key>.raw.
 //
 // LOCK: Assumes c.mu is held.
 func (c *fcCacheState) removeOrphans(dir string) error {

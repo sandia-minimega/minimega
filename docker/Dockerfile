@@ -63,10 +63,10 @@ RUN python scripts/zensical_build.py build --strict
 
 
 # -- Firecracker download --
-# Installs Firecracker and the jailer of FIRECRACKER_VERSION, so the build needs
-# network access to github.com. FIRECRACKER_SHA256 is the expected SHA-256 of the
-# release tarball; when it is empty, the build uses the .sha256.txt file of the
-# release. Change both together. An empty FIRECRACKER_VERSION leaves them out.
+# Downloads the firecracker and jailer binaries of FIRECRACKER_VERSION from
+# github.com and checks the tarball against FIRECRACKER_SHA256, or against the
+# .sha256.txt file of the release when that is empty. Change the two arguments
+# together. An empty FIRECRACKER_VERSION builds the image without Firecracker.
 FROM ${BASE_IMAGE} AS fcfetch
 
 ARG FIRECRACKER_VERSION="1.17.0"
@@ -101,7 +101,8 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND="noninteractive" \
     PATH="$PATH:/opt/minimega/bin"
 
-# acl (setfacl), dmsetup, iproute2, and qemu-utils are for Firecracker VMs.
+# acl (setfacl), dmsetup: for the disks of Firecracker VMs, which also need
+# iproute2 and qemu-utils.
 # libxkbfile1: the Android emulator (vm launch android, with the Android SDK
 # mounted into the container) links against it.
 # cpio: vmbetter and passwordify unpack and pack initramfs images with it.
@@ -124,7 +125,7 @@ RUN apt-get update \
 COPY --from=gobuilder /minimega/bin/ /opt/minimega/bin/
 COPY --from=gobuilder /licenses/ /usr/share/doc/minimega/
 
-# Empty unless the build set FIRECRACKER_VERSION.
+# /fc is empty when FIRECRACKER_VERSION is empty.
 COPY --from=fcfetch /fc/ /usr/local/bin/
 
 # Pre-generate the bash tab-completion script so it's available out of the

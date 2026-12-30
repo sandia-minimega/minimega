@@ -16,7 +16,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// vsockAddr is the net.Addr of one end of a vsock connection.
 type vsockAddr struct {
 	CID  uint32
 	Port uint32
@@ -30,8 +29,8 @@ func (a vsockAddr) String() string {
 	return fmt.Sprintf("vsock:%d:%d", a.CID, a.Port)
 }
 
-// vsockConn is a connected AF_VSOCK stream socket. The net package cannot
-// wrap AF_VSOCK sockets with net.FileConn, so it uses a pollable *os.File.
+// vsockConn uses a pollable *os.File, because net.FileConn can't wrap AF_VSOCK
+// sockets.
 type vsockConn struct {
 	*os.File
 	local, remote vsockAddr
@@ -47,7 +46,6 @@ func (c *vsockConn) RemoteAddr() net.Addr {
 
 var _ net.Conn = (*vsockConn)(nil)
 
-// vsockSockaddr returns the address to dial for the given CID and port.
 func vsockSockaddr(cid uint, port int) (*unix.SockaddrVM, error) {
 	if cid > math.MaxUint32 {
 		return nil, fmt.Errorf("invalid vsock CID: %v", cid)
@@ -59,7 +57,6 @@ func vsockSockaddr(cid uint, port int) (*unix.SockaddrVM, error) {
 	return &unix.SockaddrVM{CID: uint32(cid), Port: uint32(port)}, nil
 }
 
-// dialVsock connects to the -vsock-cid CID (the host by default) on port.
 func dialVsock(port int) (net.Conn, error) {
 	sa, err := vsockSockaddr(*f_vsockCID, port)
 	if err != nil {

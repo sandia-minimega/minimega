@@ -23,8 +23,8 @@ var (
 	fcChroot = unix.Chroot
 )
 
-// fcJailerShimCommand returns the command that runs the jailer bin with args
-// through fcJailerShim, in a new mount namespace.
+// fcJailerShimCommand runs the jailer bin through fcJailerShim, in a new mount
+// namespace.
 func fcJailerShimCommand(bin string, args []string) *exec.Cmd {
 	return &exec.Cmd{
 		Path: "/proc/self/exe",
@@ -36,20 +36,18 @@ func fcJailerShimCommand(bin string, args []string) *exec.Cmd {
 	}
 }
 
-// fcJailerShimRequested returns true when args, the arguments after the
-// flags, are those that fcJailerShimCommand gives.
+// fcJailerShimRequested takes the arguments after the flags.
 func fcJailerShimRequested(args []string) bool {
 	return len(args) > 2 && args[0] == fcJailerShimMagic
 }
 
-// fcJailerShim replaces this process with the jailer bin, with a root whose
+// fcJailerShim replaces this process with the jailer bin, under a root whose
 // parent mount is private. It does not return.
 //
-// The jailer calls pivot_root, and the kernel refuses pivot_root with EINVAL
-// when the parent mount of the current root is shared. The jailer cannot
-// change that mount, because the mount is outside its root. For example,
-// Docker with DOCKER_RAMDISK=true puts a container root directly on the host
-// root, and a shared volume makes that host root shared in the container.
+// The jailer calls pivot_root, which the kernel refuses with EINVAL when the
+// parent mount of the current root is shared, and the jailer cannot change
+// that mount because it is outside its root. Docker with DOCKER_RAMDISK=true
+// and a shared volume is one way to get there.
 func fcJailerShim(dir, bin string, args []string) {
 	err := fcEnterJailerRoot(dir)
 	if err == nil {
@@ -61,10 +59,10 @@ func fcJailerShim(dir, bin string, args []string) {
 	os.Exit(1)
 }
 
-// fcEnterJailerRoot binds / recursively on dir and makes the bind the root of
-// this process. The parent of the new root is then the mount that holds dir.
-// Inside the new root, dir shows its usual contents, because the kernel copies
-// the mounts under / before it mounts the copy on dir.
+// fcEnterJailerRoot binds / on dir and makes the bind the root of this
+// process, so that the parent of the new root is the mount that holds dir.
+// dir still shows its usual contents there, because the kernel copies the
+// mounts under / before it mounts the copy on dir.
 func fcEnterJailerRoot(dir string) error {
 	if err := fcMount("/", dir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 		return fmt.Errorf("bind / on %v: %w", dir, err)

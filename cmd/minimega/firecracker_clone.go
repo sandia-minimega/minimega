@@ -18,24 +18,22 @@ import (
 )
 
 const (
-	// fcCloneTag is the tag that shows the identity state of a clone. It is
-	// also the prefix of the cc commands of the identity.
+	// fcCloneTag is the VM tag that reports a clone's identity: pending, ok,
+	// or an error. It's also the prefix of the cc commands that set it.
 	fcCloneTag = "clone_identity"
 
-	// fcCloneDHCPMarker is the line that the identity script prints when
-	// udhcpc runs in the guest.
+	// fcCloneDHCPMarker is what the identity script prints if udhcpc is
+	// running in the guest.
 	fcCloneDHCPMarker = "minimega-clone-dhcp"
 
-	// fcCloneOutputMax is the limit of the guest output, in bytes, in the
-	// error of a clone.
+	// fcCloneOutputMax is how many bytes of guest output a clone error keeps.
 	fcCloneOutputMax = 512
 
-	// fcCloneHostnameMax is the size limit of the guest host name, the limit
-	// of a DNS label.
+	// fcCloneHostnameMax caps a clone's hostname at the size of a DNS label.
 	fcCloneHostnameMax = 63
 
 	// fcCloneNICFunc is a shell function that prints the name of the guest
-	// NIC with MAC $1. It skips links without a device, for example bridges.
+	// NIC with MAC $1. It skips links with no device, such as bridges.
 	fcCloneNICFunc = `mm_nic() {
 	for mm_a in /sys/class/net/*/address; do
 		mm_d=${mm_a%/address}
@@ -52,21 +50,18 @@ const (
 
 // Tests replace these.
 var (
-	// fcCloneTimeout is how long a clone waits for its cc client, and then
-	// for the response to each cc command. The time while the VM is paused
-	// does not count. fcClonePoll is the check interval.
+	// fcCloneTimeout is how long a clone waits for its cc client, and then for
+	// each cc command to respond, not counting time the VM is paused.
 	fcCloneTimeout = 120 * time.Second
 	fcClonePoll    = 250 * time.Millisecond
 
-	// fcCloneConnect moves NIC i of vm to vlan on bridge br.
-	//
 	// LOCK: Assumes vm.lock is held.
 	fcCloneConnect = func(vm *FirecrackerVM, i, vlan int, br string) error {
 		return vm.networkConnect(i, vlan, br)
 	}
 )
 
-// fcCloneCC is the part of the ron server that the identity of a clone uses.
+// fcCloneCC is the part of the ron server that a clone's identity uses.
 type fcCloneCC interface {
 	HasClient(string) bool
 	NewCommand(*ron.Command) int
@@ -79,20 +74,19 @@ type fcCloneCC interface {
 
 var _ fcCloneCC = (*ron.Server)(nil)
 
-// fcClone is the identity that a restored clone waits for.
+// fcClone is the identity that a restored clone is waiting for.
 type fcClone struct {
-	from  []string // the MAC of each NIC in the snapshot
-	vlans []int    // the VLAN of each NIC after the identity
+	from  []string // MAC of each NIC in the snapshot
+	vlans []int    // VLAN that each NIC joins once the identity is set
 }
 
 func (c *fcClone) copy() *fcClone {
 	return &fcClone{from: slices.Clone(c.from), vlans: slices.Clone(c.vlans)}
 }
 
-// holdClone records the VLAN of each NIC and puts the NICs on
-// DisconnectedVLAN, so that the taps of a clone get no bridge port before its
-// identity is set. Each NIC keeps its VLAN alias, which the saved
-// configuration of the VM has. from holds the NIC MACs of the snapshot.
+// holdClone sets each NIC to DisconnectedVLAN, so a clone's taps stay off the
+// bridge until its identity is set. The NICs keep their VLAN aliases, which is
+// what ns save writes.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) holdClone(from []string) {
@@ -121,8 +115,6 @@ func (vm *FirecrackerVM) holdClone(from []string) {
 	vm.clone = c
 }
 
-// heldVLANs returns the VLANs that the NICs of a clone get after its identity
-// is set.
 func (vm *FirecrackerVM) heldVLANs() []int {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -136,8 +128,6 @@ func (vm *FirecrackerVM) heldVLANs() []int {
 	})
 }
 
-// startCloneIdentity starts the identity of a clone that vm start resumed.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) startCloneIdentity() {
 	c := vm.clone
@@ -151,13 +141,12 @@ func (vm *FirecrackerVM) startCloneIdentity() {
 	}
 
 	vm.Tags[fcCloneTag] = "pending"
-	log.Info("vm %v: the clone waits for its cc client to set its identity", vm.ID)
+	log.Info("vm %v: waiting for cc client to set clone identity", vm.ID)
 
 	go vm.cloneIdentity(vm.gen, vm.UUID, fcCloneScript(c.from, macs, vm.Name), macs)
 }
 
-// cloneIdentity sets the identity of the clone of launch gen through cc, then
-// connects its NICs. It does not hold vm.lock during the cc calls.
+// The cc calls run without vm.lock.
 func (vm *FirecrackerVM) cloneIdentity(gen int, uuid, script string, macs []string) {
 	alive := func() (bool, error) {
 		_, paused, err := vm.cloneCC(gen)
@@ -179,13 +168,11 @@ func (vm *FirecrackerVM) cloneIdentity(gen int, uuid, script string, macs []stri
 		return
 	}
 	if _, err := fcCloneRun(s, uuid, fcCloneDHCPScript(macs), alive); err != nil {
-		log.Warn("vm %v: udhcpc in the clone: %v", vm.ID, err)
+		log.Warn("vm %v: unable to run udhcpc in the clone: %v", vm.ID, err)
 	}
 }
 
-// cloneCC returns the cc server of the VM, and true when the VM is paused. It
-// returns an error when the VM stopped, or when a relaunch or a flush replaced
-// launch gen.
+// cloneCC returns the VM's cc server and whether the VM is paused.
 func (vm *FirecrackerVM) cloneCC(gen int) (fcCCServer, bool, error) {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -200,7 +187,7 @@ func (vm *FirecrackerVM) cloneCC(gen int) (fcCCServer, bool, error) {
 	return vm.cc, vm.State == VM_PAUSED, nil
 }
 
-// fcCloneClock counts the time of a clone wait while the VM is not paused.
+// fcCloneClock times a clone wait, skipping the time that the VM is paused.
 type fcCloneClock struct {
 	left time.Duration
 	last time.Time
@@ -210,8 +197,6 @@ func newFCCloneClock() *fcCloneClock {
 	return &fcCloneClock{left: fcCloneTimeout, last: time.Now()}
 }
 
-// expired adds the time since the last call when the VM was not paused, and
-// returns true when the wait used all of fcCloneTimeout.
 func (c *fcCloneClock) expired(paused bool) bool {
 	now := time.Now()
 	if !paused {
@@ -222,8 +207,6 @@ func (c *fcCloneClock) expired(paused bool) bool {
 	return c.left <= 0
 }
 
-// waitCloneClient waits until the cc server of the VM has a client with UUID
-// uuid, for at most fcCloneTimeout.
 func (vm *FirecrackerVM) waitCloneClient(gen int, uuid string) (fcCloneCC, error) {
 	clock := newFCCloneClock()
 
@@ -250,11 +233,8 @@ func (vm *FirecrackerVM) waitCloneClient(gen int, uuid string) (fcCloneCC, error
 	}
 }
 
-// fcCloneRun runs script with sh in the guest of cc client uuid, as one cc
-// command, and waits for the response for at most fcCloneTimeout. It returns
-// the output, and an error when the script fails or alive returns an error.
-// alive also returns true when the VM is paused. fcCloneRun then deletes the
-// command and its response.
+// fcCloneRun runs script in the guest as one cc command and returns the
+// output. alive reports whether the VM is paused, and its error ends the wait.
 func fcCloneRun(s fcCloneCC, uuid, script string, alive func() (bool, error)) (string, error) {
 	id := s.NewCommand(&ron.Command{
 		Command: []string{"sh", "-c", script},
@@ -306,9 +286,9 @@ func fcCloneRun(s fcCloneCC, uuid, script string, alive func() (bool, error)) (s
 	}
 }
 
-// fcGuestText returns the first limit bytes of guest output s on one line, for
-// an error message. It replaces each character that is not printable, because
-// the guest can send control sequences for the terminal of the operator.
+// fcGuestText squeezes the first limit bytes of guest output s onto one line
+// for an error message. Unprintable characters are replaced, since the guest
+// could otherwise send control sequences to the operator's terminal.
 func fcGuestText(s string, limit int) string {
 	more := ""
 	if len(s) > limit {
@@ -323,11 +303,9 @@ func fcGuestText(s string, limit int) string {
 	}, strings.Join(strings.Fields(s), " ")) + more
 }
 
-// finishClone ends the identity of the clone of launch gen. When err is nil,
-// it connects each NIC that is still disconnected to its VLAN. When the guest
-// of launch gen is gone, it also gives the NICs their VLANs. When the guest
-// runs without its identity, the NICs stay disconnected, and vm.clone stays
-// set. It records the result in the clone_identity tag, and returns the error.
+// finishClone records the result in the clone_identity tag. On failure the
+// NICs stay disconnected if that guest is still running, and get their VLANs
+// back if it is gone.
 func (vm *FirecrackerVM) finishClone(gen int, err error) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -345,7 +323,7 @@ func (vm *FirecrackerVM) finishClone(gen int, err error) error {
 
 	if err != nil {
 		vm.Tags[fcCloneTag] = err.Error()
-		log.Error("vm %v: clone identity: %v", vm.ID, err)
+		log.Error("vm %v: unable to set clone identity: %v", vm.ID, err)
 
 		if c != nil && vm.gen == gen && vm.State&(VM_QUIT|VM_ERROR) == 0 {
 			vm.clone = c
@@ -361,9 +339,6 @@ func (vm *FirecrackerVM) finishClone(gen int, err error) error {
 	return nil
 }
 
-// connectClone connects each NIC of clone c that is still disconnected to its
-// VLAN.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) connectClone(c *fcClone) error {
 	var errs []string
@@ -382,9 +357,8 @@ func (vm *FirecrackerVM) connectClone(c *fcClone) error {
 	return nil
 }
 
-// connectCloneNIC connects NIC i to vlan. The NIC keeps its configured alias,
-// because a VLAN that has only a number gets no usable alias from
-// networkConnect.
+// connectCloneNIC restores the configured alias, which networkConnect clears
+// for a VLAN that was set by number.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) connectCloneNIC(i, vlan int) error {
@@ -401,8 +375,8 @@ func (vm *FirecrackerVM) connectCloneNIC(i, vlan int) error {
 	return nil
 }
 
-// NetworkDisconnect disconnects NIC pos. A NIC of a clone that waits for its
-// identity then also stays disconnected after the identity.
+// NetworkDisconnect disconnects NIC pos. On a clone that is still waiting for
+// its identity, the NIC then stays disconnected once the identity is set.
 func (vm *FirecrackerVM) NetworkDisconnect(pos int) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -419,9 +393,9 @@ func (vm *FirecrackerVM) NetworkDisconnect(pos int) error {
 	return nil
 }
 
-// releaseClone gives the NICs of clone c the VLANs that holdClone recorded,
-// when the guest that waited for the identity is gone. A NIC without a tap
-// gets its VLAN in the configuration only.
+// releaseClone gives the NICs back the VLANs that holdClone recorded. Only
+// call it once the guest that was waiting for the identity is gone. A NIC
+// with no tap only gets its VLAN in the config.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) releaseClone(c *fcClone) {
@@ -441,13 +415,10 @@ func (vm *FirecrackerVM) releaseClone(c *fcClone) {
 	}
 }
 
-// fcCloneScript returns the identity script of a clone. For each NIC, it
-// finds the guest NIC with MAC from[i] and gives it MAC to[i]. A live change
-// keeps the addresses and routes of the NIC. When the driver refuses a live
-// change, the script sets the NIC down for the change. Then the script sets
-// the host name to the first fcCloneHostnameMax bytes of name, and prints
-// fcCloneDHCPMarker when udhcpc runs in the guest. A failure to set the host
-// name does not stop the script.
+// fcCloneScript returns the clone's identity script. It gives the guest NIC
+// with MAC from[i] the MAC to[i], live if the driver allows that (which keeps
+// the NIC's addresses and routes) or else with the NIC down. Setting the
+// hostname is allowed to fail.
 func fcCloneScript(from, to []string, name string) string {
 	var b strings.Builder
 
@@ -466,8 +437,6 @@ func fcCloneScript(from, to []string, name string) string {
 	return b.String()
 }
 
-// fcCloneHostname returns the first fcCloneHostnameMax bytes of name, without
-// a part of a UTF-8 character at the end.
 func fcCloneHostname(name string) string {
 	if len(name) <= fcCloneHostnameMax {
 		return name
@@ -481,8 +450,8 @@ func fcCloneHostname(name string) string {
 	return name
 }
 
-// fcCloneDHCPScript returns the script that runs udhcpc one time on the guest
-// NIC with each MAC in macs, to get a lease for the MAC of the clone.
+// fcCloneDHCPScript returns a script that runs udhcpc once on each NIC, so
+// the clone gets a lease for its new MAC.
 func fcCloneDHCPScript(macs []string) string {
 	var b strings.Builder
 
@@ -496,7 +465,6 @@ func fcCloneDHCPScript(macs []string) string {
 	return b.String()
 }
 
-// fcShellQuote quotes s for sh.
 func fcShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

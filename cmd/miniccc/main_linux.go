@@ -31,7 +31,7 @@ var (
 	f_path     = flag.String("path", "/tmp/miniccc", "path to store files in")
 	f_serial   = flag.String("serial", "", "use serial device instead of tcp")
 	f_uuid     = flag.String("uuid", "", "override the client UUID")
-	f_family   = flag.String("family", "tcp", "[tcp,unix,vsock] family to dial on; vsock dials -vsock-cid on -port and lets the host set the UUID")
+	f_family   = flag.String("family", "tcp", "[tcp,unix,vsock] family to dial on; vsock dials -vsock-cid on -port and gets its UUID from the host")
 	f_vsockCID = flag.Uint("vsock-cid", 2, "vsock CID to dial with -family vsock (2 is the host)")
 	f_tag      = flag.Bool("tag", false, "add a key value tag in minimega for this vm")
 	f_pipe     = flag.String("pipe", "", "read/write to or from a named pipe")
@@ -59,8 +59,8 @@ func main() {
 
 	log.Init()
 
-	// These modes only talk to the miniccc that runs, so they need no UUID. A
-	// guest without DMI has none.
+	// -pipe and -tag only talk to the running miniccc, so handle them before
+	// NewClient, which needs a UUID that a guest without DMI doesn't have
 	if *f_pipe != "" {
 		pipeHandler(*f_pipe)
 		return
@@ -161,7 +161,7 @@ func updateTag() error {
 	v := args[1]
 
 	if !ron.ValidTag(k, v) {
-		return fmt.Errorf("invalid tag %.64q: the key or the value is too long or has invalid characters", k)
+		return fmt.Errorf("invalid tag %.64q: key or value is too long or has invalid characters", k)
 	}
 
 	conn, err := net.Dial("unix", host)

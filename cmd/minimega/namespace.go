@@ -43,17 +43,14 @@ type scheduleStat struct {
 	launched, failures, total, hosts int
 }
 
-// launchingVMs is the record of a queued entry in Namespace.launching.
 type launchingVMs struct {
 	count int // endLaunch removes the entry when count is 0
 
-	// host and names are not set until the entry has a host. names is a copy,
-	// because the scheduler sets the names of the entry without a lock.
+	// names is a copy: the scheduler sets the entry's names without a lock
 	host  string
 	names []string
 }
 
-// namespaceVM identifies a VM that is launched or launching in a namespace.
 type namespaceVM struct {
 	name, uuid, host string
 }
@@ -106,8 +103,8 @@ type Namespace struct {
 	// readers of Hosts do not hold it.
 	configLock sync.Mutex
 
-	// launching has the queued VMs that are launching. These VMs can be absent
-	// from queue and from VMs.
+	// launching tracks the queued VMs that are launching. These VMs can be
+	// absent from queue and from VMs.
 	launching map[*QueuedVMs]launchingVMs
 
 	captures // embed captures for this namespace
@@ -304,15 +301,14 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 	}
 
 	// Look for name and UUID conflicts across the namespace. With queueing,
-	// Schedule does this one time for all the queued VMs, because a `vm info`
-	// on each host for each queued VM is slow with many VMs. takenName and
-	// takenUUID then stay empty.
+	// leave this to Schedule, which checks the whole queue at once: a `vm info`
+	// across the namespace for every queued entry is too slow.
 	takenName := map[string][]string{}
 	takenUUID := map[string]bool{}
 
 	if !n.QueueVMs {
-		// Get the launching VMs first, so that a VM whose launch ends now is in
-		// one of the two lists.
+		// Get the launching VMs first so that a VM that finishes launching in
+		// the meantime is in one list or the other.
 		n.configLock.Lock()
 		vms := n.launchingVMs()
 		n.configLock.Unlock()
@@ -353,7 +349,6 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
 
-	// look for conflicts with the VMs that are launching now
 	launchWarnings, err := vmConflicts(n.launchingVMs(), []*QueuedVMs{q})
 	if err != nil {
 		return nil, err
@@ -365,8 +360,8 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 		}
 	}
 
-	// look for conflicts with the queued VMs. The index has the queued VM
-	// names only, so that an existing VM gives no second warning.
+	// The index has the queued VM names only, so that an existing VM gives no
+	// second warning.
 	n.indexQueue()
 
 	for _, name := range names {
@@ -450,9 +445,9 @@ func (n *Namespace) queuedLaunching() (queue []*QueuedVMs, launching []namespace
 	return queue, launching, func() { n.endLaunch(queue) }
 }
 
-// launchingVMs returns the VMs that the scheduler assigned to a host and whose
-// launch has not ended. `vm info` does not report them. A VM that has no name
-// yet has an empty name. The caller must hold configLock.
+// launchingVMs returns the VMs that have a host and are still launching, which
+// `vm info` does not report. A VM that the scheduler has not named yet has an
+// empty name. The caller must hold configLock.
 func (n *Namespace) launchingVMs() []namespaceVM {
 	var vms []namespaceVM
 
@@ -465,7 +460,6 @@ func (n *Namespace) launchingVMs() []namespaceVM {
 	return vms
 }
 
-// launchedVMs returns the VMs that `vm info` reports in the namespace.
 func (n *Namespace) launchedVMs() []namespaceVM {
 	var vms []namespaceVM
 
@@ -476,8 +470,6 @@ func (n *Namespace) launchedVMs() []namespaceVM {
 	return vms
 }
 
-// launchingVLANs returns the VLANs of the launching VMs, and of the clones that
-// wait for their identity.
 func (n *Namespace) launchingVLANs() []int {
 	res := n.VMs.heldVLANs()
 
@@ -516,8 +508,6 @@ func (n *Namespace) copyVMConfig(name string) (config VMConfig, done func(), err
 	return config, func() { n.endLaunch(pending) }, nil
 }
 
-// takenVMs returns the names and the UUIDs of vms. The first map has
-// vmNameKey of each name and the names with that key.
 func takenVMs(vms []namespaceVM) (map[string][]string, map[string]bool) {
 	takenName := map[string][]string{}
 	takenUUID := map[string]bool{}
@@ -531,9 +521,8 @@ func takenVMs(vms []namespaceVM) (map[string][]string, map[string]bool) {
 	return takenName, takenUUID
 }
 
-// vmConflicts returns an error when a queued VM has the name or UUID of one of
-// the VMs in vms. It returns a warning for each queued VM name that differs
-// from the name of one of the VMs only in letter case.
+// vmConflicts returns an error if a queued VM has the name or UUID of one of
+// vms, and a warning for each queued name that only differs by case.
 func vmConflicts(vms []namespaceVM, queue []*QueuedVMs) ([]string, error) {
 	takenName, takenUUID := takenVMs(vms)
 
@@ -556,15 +545,13 @@ func vmConflicts(vms []namespaceVM, queue []*QueuedVMs) ([]string, error) {
 	return warnings, nil
 }
 
-// clearQueue removes all the queued VMs and the index of their names and
-// UUIDs. The caller must hold configLock.
+// The caller must hold configLock.
 func (n *Namespace) clearQueue() {
 	n.queue = nil
 	n.queuedNames, n.queuedUUIDs = nil, nil
 }
 
-// indexQueue makes the index of the names and UUIDs in the queue, if it does
-// not exist. The caller must hold configLock.
+// The caller must hold configLock.
 func (n *Namespace) indexQueue() {
 	if n.queuedNames != nil {
 		return
@@ -578,8 +565,7 @@ func (n *Namespace) indexQueue() {
 	}
 }
 
-// addToQueueIndex adds the names and UUID of q to the index of the queue, if
-// the index exists. The caller must hold configLock.
+// The caller must hold configLock.
 func (n *Namespace) addToQueueIndex(q *QueuedVMs) {
 	if n.queuedNames == nil {
 		return
@@ -629,9 +615,8 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	return err
 }
 
-// scheduleResponse runs the scheduler for a command. It logs the warnings of
-// the scheduler that are not in known, and returns known with those warnings
-// added.
+// scheduleResponse runs the scheduler, logs its warnings that are not in known,
+// and returns known plus those warnings.
 func (n *Namespace) scheduleResponse(dryRun bool, known []string) ([]string, error) {
 	warnings, err := n.scheduleWarnings(dryRun)
 
@@ -645,9 +630,8 @@ func (n *Namespace) scheduleResponse(dryRun bool, known []string) ([]string, err
 	return known, err
 }
 
-// scheduleWarnings does the work of Schedule. It also returns a warning for
-// each queued VM name that differs from the name of a VM in the namespace only
-// in letter case. It returns no warnings with an error.
+// scheduleWarnings does the work of Schedule, and returns a warning for each
+// queued VM name that only differs by case from a VM in the namespace.
 func (n *Namespace) scheduleWarnings(dryRun bool) ([]string, error) {
 	if len(n.Hosts) == 0 {
 		return nil, errors.New("namespace must contain at least one host to launch VMs")
@@ -684,8 +668,8 @@ func (n *Namespace) scheduleWarnings(dryRun bool) ([]string, error) {
 
 	vms := append(launching, n.launchedVMs()...)
 
-	// The queued VMs were not checked against the VMs in the namespace when
-	// queueing was enabled.
+	// With queueing, Queue did not check the queued VMs against the VMs in the
+	// namespace.
 	warnings, err := vmConflicts(vms, queue)
 	if err != nil {
 		return nil, err
@@ -763,7 +747,6 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 	var wg sync.WaitGroup
 
 	for host, queue := range assignment {
-		// limit the launches in progress on each host
 		slots := make(chan struct{}, scheduleHostParallel())
 
 		for _, q := range queue {
@@ -916,8 +899,7 @@ func (n *Namespace) addLaunching(qs []*QueuedVMs) {
 	}
 }
 
-// recordHost records the host and the names of qs, which are in launching. The
-// caller must hold configLock.
+// The caller must hold configLock.
 func (n *Namespace) recordHost(host string, qs []*QueuedVMs) {
 	for _, q := range qs {
 		l := n.launching[q]
@@ -926,8 +908,6 @@ func (n *Namespace) recordHost(host string, qs []*QueuedVMs) {
 	}
 }
 
-// recordNames records the names that the scheduler set for the VMs in
-// assignment, which are in launching.
 func (n *Namespace) recordNames(assignment map[string][]*QueuedVMs) {
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
@@ -965,18 +945,16 @@ func (ns *Namespace) NewCommand(c *ron.Command) int {
 	return id
 }
 
-// scheduleResult is the result of the launch of one queued entry on one host.
 type scheduleResult struct {
 	host             string
 	launched, failed int
 	err              string
 }
 
-// scheduleLaunch launches q on host. Tests replace it.
+// Tests replace scheduleLaunch.
 var scheduleLaunch = (*Namespace).hostLaunch
 
-// scheduleHostParallel returns the maximum number of launches in progress on
-// each host. It uses the same limit as the stages of a Firecracker launch.
+// scheduleHostParallel limits the launches in progress on a host.
 func scheduleHostParallel() int {
 	return fcLaunchParallel()
 }
@@ -1277,7 +1255,7 @@ func (n *Namespace) Save(dir string) error {
 				return err
 			}
 
-			// The launch script needs the files of the save.
+			// The launch script needs the saved files, so wait for the save.
 			if err := fcWaitVMSave(n, vm.GetHost(), vm.GetID(), vm.GetName(), vmDst); err != nil {
 				return err
 			}
@@ -1305,9 +1283,6 @@ func (n *Namespace) Save(dir string) error {
 	return nil
 }
 
-// saveVMConfigOnly writes the launch commands for a VM that namespace save
-// saves as configuration only: container, Android, and Firecracker VMs that
-// are not running or paused.
 func saveVMConfigOnly(f io.Writer, vm VM) error {
 	switch vm.GetType() {
 	case CONTAINER:

@@ -30,15 +30,13 @@ var (
 	netnsDelLink   = DeleteLink
 )
 
-// netnsAddTap adds the host end to the bridge. The caller holds bridgeLock.
-// Tests replace it.
+// The caller must hold bridgeLock. Tests replace it.
 var netnsAddTap = func(b *Bridge, tap, mac string, vlan int) error {
 	return b.addTap(tap, mac, vlan, false)
 }
 
-// Netns is a network namespace that minimega holds open as a file
-// descriptor, with no name in /run/netns. The namespace exists until Close
-// and until every process in it exits.
+// Netns is an unnamed network namespace (nothing in /run/netns) that minimega
+// holds open as a file descriptor.
 type Netns struct {
 	f  *os.File
 	fd int
@@ -78,8 +76,8 @@ func NewNetns() (*Netns, error) {
 	return ns, err
 }
 
-// Path returns a path that opens the namespace while it is open in minimega,
-// for example for `jailer --netns`.
+// Path returns a path to the namespace, e.g. for `jailer --netns`. It only
+// works while minimega holds the namespace open.
 func (ns *Netns) Path() string {
 	if ns == nil || ns.f == nil {
 		return ""
@@ -88,8 +86,8 @@ func (ns *Netns) Path() string {
 	return fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), ns.fd)
 }
 
-// Close releases the namespace. The kernel removes it, and the links in it,
-// when no process is left in it.
+// Close releases the namespace. The kernel removes it and its links once no
+// process is left in it.
 func (ns *Netns) Close() error {
 	if ns == nil || ns.f == nil {
 		return nil
@@ -128,9 +126,9 @@ func (ns *Netns) Do(fn func() error) error {
 	})
 }
 
-// onNetnsThread runs fn on a new locked OS thread. When fn returns false, the
-// thread stays locked and Go discards it with the goroutine, because the
-// thread is in another namespace.
+// onNetnsThread runs fn on a new locked OS thread. If fn returns false, the
+// thread is stuck in another namespace, so it stays locked and Go discards it
+// when the goroutine exits.
 func onNetnsThread(fn func() (bool, error)) error {
 	ch := make(chan error, 1)
 
@@ -146,8 +144,8 @@ func onNetnsThread(fn func() (bool, error)) error {
 	return <-ch
 }
 
-// DeleteLink deletes the named link in the network namespace of minimega.
-// Deleting one end of a veth pair deletes both ends.
+// DeleteLink deletes the named link in minimega's network namespace. Deleting
+// one end of a veth pair deletes both.
 func DeleteLink(name string) error {
 	c, err := nlDial()
 	if err != nil {
@@ -160,11 +158,13 @@ func DeleteLink(name string) error {
 
 // CreateNetnsTap connects a tap in the network namespace ns to the bridge. It
 // creates a veth pair with the host end on the bridge and the peer vm<index>
-// in ns, then a tap fc<index> in ns that uid owns, and redirects all traffic
-// between vm<index> and fc<index> with tc. mac is the guest MAC address, used
-// to snoop the guest IP addresses. It returns the host end name and its MTU.
-// Only the OVS port and the tap table update hold the bridge lock. With
-// OVSBatching, the OVS port add waits on the batcher without the lock.
+// in ns, then a tap fc<index> in ns owned by uid, and uses tc to redirect all
+// traffic between vm<index> and fc<index>. mac is the guest MAC address, used
+// to snoop the guest's IP addresses. It returns the name of the host end and
+// its MTU.
+//
+// The netlink work runs without the bridge lock, and with OVSBatching so does
+// the OVS port add.
 func (b *Bridge) CreateNetnsTap(ns *Netns, mac string, vlan, index, uid int) (string, int, error) {
 	tap, mtu, err := b.CreateNetnsLinks(ns, mac, vlan, index, uid)
 	if err != nil {
@@ -178,10 +178,8 @@ func (b *Bridge) CreateNetnsTap(ns *Netns, mac string, vlan, index, uid int) (st
 	return tap, mtu, nil
 }
 
-// CreateNetnsLinks is the netlink part of CreateNetnsTap: the veth pair, the
-// tap, and the tc redirects. It returns the host end name and its MTU.
-// AddNetnsTap then adds the host end to the bridge. On failure, it deletes the
-// veth pair.
+// CreateNetnsLinks is the netlink half of CreateNetnsTap. It returns the name
+// of the host end and its MTU, for AddNetnsTap to add to the bridge.
 func (b *Bridge) CreateNetnsLinks(ns *Netns, mac string, vlan, index, uid int) (string, int, error) {
 	tap := <-b.tapChan
 	peer := fmt.Sprintf("vm%d", index)
@@ -204,8 +202,8 @@ func (b *Bridge) CreateNetnsLinks(ns *Netns, mac string, vlan, index, uid int) (
 	return tap, mtu, nil
 }
 
-// AddNetnsTap adds the host end tap from CreateNetnsLinks to the bridge. On
-// failure, it deletes the veth pair.
+// AddNetnsTap adds tap, the host end from CreateNetnsLinks, to the bridge. The
+// veth pair is deleted on failure.
 func (b *Bridge) AddNetnsTap(tap, mac string, vlan int) error {
 	var err error
 	if OVSBatching {
@@ -229,13 +227,12 @@ func deleteNetnsLink(tap string) {
 	}
 }
 
-// DestroyNetnsTap marks a tap that CreateNetnsTap created as defunct, like
-// DestroyTap. ReapTaps removes it from the bridge and deletes its veth pair.
+// DestroyNetnsTap marks a tap from CreateNetnsTap as defunct, like DestroyTap.
+// ReapTaps then removes it from the bridge and deletes its veth pair.
 func (b *Bridge) DestroyNetnsTap(tap string) error {
 	return b.DestroyTap(tap)
 }
 
-// addNetnsVeth creates the veth pair tap and peer, with peer in ns.
 func addNetnsVeth(tap, peer string, ns *Netns) error {
 	c, err := nlDial()
 	if err != nil {
@@ -246,7 +243,6 @@ func addNetnsVeth(tap, peer string, ns *Netns) error {
 	return c.linkAddVethPeerNetns(tap, peer, ns)
 }
 
-// setupNetnsHost sets the host end tap up and returns its MTU.
 func setupNetnsHost(tap string) (int, error) {
 	c, err := nlDial()
 	if err != nil {
@@ -266,9 +262,6 @@ func setupNetnsHost(tap string) (int, error) {
 	return l.MTU, nil
 }
 
-// setupNetnsTap creates tap fc<index> in ns, sets it and vm<index> up with
-// mtu, and redirects traffic both ways between them. It replaces a tap
-// fc<index> that a failed launch left in ns.
 func setupNetnsTap(ns *Netns, index, uid, mtu int) error {
 	veth := fmt.Sprintf("vm%d", index)
 	tap := fmt.Sprintf("fc%d", index)
@@ -280,7 +273,7 @@ func setupNetnsTap(ns *Netns, index, uid, mtu int) error {
 		}
 		defer c.Close()
 
-		// The tap is persistent, and its old qdisc makes the qdisc add fail.
+		// a leftover tap still has its qdisc, which makes the qdisc add fail
 		if err := c.linkDel(tap); err != nil && !errors.Is(err, unix.ENODEV) {
 			return err
 		}
@@ -314,9 +307,8 @@ func setupNetnsTap(ns *Netns, index, uid, mtu int) error {
 	})
 }
 
-// addNetnsTapBatched adds the host end to the bridge through the OVS batcher.
-// It holds bridgeLock only to reap taps and to update the tap table. When the
-// bridge is destroyed during the add, it removes the port again.
+// addNetnsTapBatched only holds bridgeLock to reap taps and to update the tap
+// table. If the bridge is destroyed during the add, it removes the port again.
 func (b *Bridge) addNetnsTapBatched(tap, mac string, vlan int) error {
 	log.Info("adding tap on bridge: %v %v %v %v %v", b.Name, tap, mac, vlan, false)
 

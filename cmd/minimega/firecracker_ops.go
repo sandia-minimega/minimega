@@ -23,21 +23,20 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// Status values of an export, the same values that vm save reports.
+// Status values of an export, the same ones that vm save reports.
 const (
 	fcExportActive    = "active"
 	fcExportCompleted = "completed"
 	fcExportFailed    = "failed"
 )
 
-// fcExportHeader is the header of the vm export-disk progress table, the same
-// header as the vm save progress table.
+// The same header as vm save's.
 var fcExportHeader = []string{"id", "name", "status", "complete (%)"}
 
-// fcConvertQcow2 writes the raw image src to dst as qcow2. Tests replace it.
+// Tests replace fcConvertQcow2.
 var fcConvertQcow2 = fcConvertQcow2Default
 
-// fcExport is one vm export-disk job.
+// fcExport is one vm export-disk, vm save, or vm memory-dump job.
 type fcExport struct {
 	ID        int
 	Name      string
@@ -79,7 +78,7 @@ func (e *fcExport) finish(status string) {
 	}
 }
 
-// fcExportRegistry holds the latest export of each Firecracker VM, by VM ID.
+// fcExportRegistry holds the latest job of each VM, by VM ID.
 type fcExportRegistry struct {
 	mu sync.Mutex
 	m  map[int]*fcExport
@@ -87,8 +86,8 @@ type fcExportRegistry struct {
 
 var fcExports = &fcExportRegistry{m: map[int]*fcExport{}}
 
-// start records e as the export of its VM. It returns the export that e
-// replaces, and an error when that export is still active.
+// start returns the job that e replaces, or an error if that one is still
+// active.
 func (r *fcExportRegistry) start(e *fcExport) (*fcExport, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -96,7 +95,7 @@ func (r *fcExportRegistry) start(e *fcExport) (*fcExport, error) {
 	prev := r.m[e.ID]
 	if prev != nil {
 		if status, _ := prev.get(); status == fcExportActive {
-			return nil, fmt.Errorf("vm %v already has an export-disk in progress", e.Name)
+			return nil, fmt.Errorf("vm %v already has a disk export in progress", e.Name)
 		}
 	}
 	r.m[e.ID] = e
@@ -104,7 +103,6 @@ func (r *fcExportRegistry) start(e *fcExport) (*fcExport, error) {
 	return prev, nil
 }
 
-// restore puts prev back in place of e.
 func (r *fcExportRegistry) restore(e, prev *fcExport) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -119,8 +117,7 @@ func (r *fcExportRegistry) restore(e, prev *fcExport) {
 	}
 }
 
-// remove removes the export of VM id, unless it is still active. An active
-// export keeps its row, so vm export-disk shows how it ends.
+// An active job keeps its row, so that its command can show how it ends.
 func (r *fcExportRegistry) remove(id int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -133,7 +130,6 @@ func (r *fcExportRegistry) remove(id int) {
 	delete(r.m, id)
 }
 
-// table returns one progress row for each export of a VM in namespace.
 func (r *fcExportRegistry) table(namespace string) [][]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -161,8 +157,8 @@ func (r *fcExportRegistry) table(namespace string) [][]string {
 	return res
 }
 
-// Shutdown sends Ctrl-Alt-Del to the guest and returns. With reboot=k, the
-// guest reboot ends the VMM and the VM goes to QUIT.
+// Shutdown sends Ctrl-Alt-Del to the guest and returns. Firecracker VMs boot
+// with reboot=k, so the guest's reboot ends the VMM and the VM goes to QUIT.
 func (vm *FirecrackerVM) Shutdown() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -179,10 +175,9 @@ func (vm *FirecrackerVM) Shutdown() error {
 	return nil
 }
 
-// ResetDisk releases the disks of a VM in QUIT or ERROR and builds them again
-// from the VM configuration, as the first launch did. The next start boots
-// the new disks. When the snapshot restore of the VM is still to be done, the
-// next start replaces them with the disks of the snapshot.
+// ResetDisk rebuilds the disks of a VM in QUIT or ERROR from the VM config, as
+// the first launch did. If the VM still has a snapshot to restore, the next
+// start uses the snapshot's disks instead.
 func (vm *FirecrackerVM) ResetDisk() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -191,7 +186,7 @@ func (vm *FirecrackerVM) ResetDisk() error {
 		return errors.New("vm reset-disk needs snapshot true")
 	}
 	if vm.State != VM_QUIT && vm.State != VM_ERROR {
-		return fmt.Errorf("vm %v is %v: vm reset-disk needs a vm in quit or error", vm.Name, vm.State)
+		return fmt.Errorf("vm %v is %v: vm reset-disk needs a quit or error vm", vm.Name, vm.State)
 	}
 	if !vm.dirReady {
 		return fmt.Errorf("vm %v has no instance directory", vm.Name)
@@ -210,9 +205,8 @@ func (vm *FirecrackerVM) ResetDisk() error {
 	return vm.prepareDisks()
 }
 
-// releaseDisks stops the VMM and releases the disks, so that prepareDisks
-// builds them again. It keeps a disk that fails to release in vm.stale, so
-// that a later call or a flush tries again.
+// releaseDisks also stops the VMM. A disk that fails to release goes in
+// vm.stale for a later call or a flush to retry.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) releaseDisks() error {
@@ -237,7 +231,8 @@ func (vm *FirecrackerVM) releaseDisks() error {
 	return nil
 }
 
-// fcFrozenDisk is a copy of a disk that does not change while it is exported.
+// fcFrozenDisk is a point-in-time copy of a disk for an export or a save to
+// read.
 type fcFrozenDisk struct {
 	Path string // the file or device to read
 
@@ -247,7 +242,6 @@ type fcFrozenDisk struct {
 	baseKey string
 }
 
-// release removes the host objects and files of f.
 func (f fcFrozenDisk) release() error {
 	var errs []error
 
@@ -277,11 +271,10 @@ func (f fcFrozenDisk) release() error {
 	return errors.Join(errs...)
 }
 
-// ExportDisk starts an export of disk 0 to dst in format raw or qcow2. It
-// takes a frozen copy of the disk, and pauses a running VM only for that
-// copy. For a running VM the copy must be fast: a device-mapper snapshot or a
-// reflink copy. It returns before the conversion to dst, which vm export-disk with
-// no arguments reports.
+// ExportDisk starts an export of disk 0 to dst as raw or qcow2. A running VM
+// is paused only while minimega takes a frozen copy of the disk, so that copy
+// has to be quick: a device-mapper snapshot or a reflink copy. dst is written
+// in the background.
 func (vm *FirecrackerVM) ExportDisk(dst, format string) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -289,7 +282,7 @@ func (vm *FirecrackerVM) ExportDisk(dst, format string) error {
 	switch vm.State {
 	case VM_RUNNING, VM_PAUSED, VM_QUIT:
 	default:
-		return fmt.Errorf("vm %v is %v: vm export-disk needs a vm in running, paused, or quit", vm.Name, vm.State)
+		return fmt.Errorf("vm %v is %v: vm export-disk needs a running, paused, or quit vm", vm.Name, vm.State)
 	}
 	if len(vm.disks) == 0 || vm.disks[0].Scratch {
 		return fmt.Errorf("vm %v has no disk", vm.Name)
@@ -320,9 +313,6 @@ func (vm *FirecrackerVM) ExportDisk(dst, format string) error {
 	return nil
 }
 
-// freezeDisk takes a frozen copy of disk 0, and pauses the VM for the copy
-// when it runs.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) freezeDisk() (fcFrozenDisk, error) {
 	vm.exportSeq++
@@ -333,7 +323,7 @@ func (vm *FirecrackerVM) freezeDisk() (fcFrozenDisk, error) {
 		return fcFrozenDisk{}, vmNotRunning(vm.Name)
 	}
 	if running && vm.disks[0].dmName == "" && !fcReflinkOK() {
-		return fcFrozenDisk{}, fmt.Errorf("vm %v is running, and export-disk cannot make a fast copy of its disk: the disk is not a device-mapper snapshot and %v does not support reflink. Pause or stop the VM first", vm.Name, *f_firecrackerDir)
+		return fcFrozenDisk{}, fmt.Errorf("vm %v is running and its disk cannot be copied quickly (not a device-mapper snapshot, and %v has no reflink support): stop or kill the VM first", vm.Name, *f_firecrackerDir)
 	}
 
 	var start time.Time
@@ -355,21 +345,21 @@ func (vm *FirecrackerVM) freezeDisk() (fcFrozenDisk, error) {
 			}
 			return fcFrozenDisk{}, vm.setErrorf("unable to resume: %v", err2)
 		}
-		log.Info("vm %v: export-disk paused the VM for %v", vm.ID, time.Since(start))
+		log.Info("vm %v: disk export paused the VM for %v", vm.ID, time.Since(start))
 	}
 
 	return f, err
 }
 
-// fcFreezeDisk copies disk d of VM vmID into instanceDir. A device-mapper
-// disk gets a copy of its copy-on-write file in a new snapshot of the same
-// base. A file gets a reflink copy, or a sparse copy without reflink.
+// fcFreezeDisk gives a device-mapper disk a new snapshot of the same base with
+// a copy of its copy-on-write file. A file gets a reflink copy, or a sparse
+// copy if there's no reflink.
 func fcFreezeDisk(d fcDisk, instanceDir string, vmID, n int) (fcFrozenDisk, error) {
 	return fcFreezeDiskCopy(d, instanceDir, vmID, n, true)
 }
 
-// fcFreezeDiskCopy is fcFreezeDisk. With slow false, it returns an error
-// instead of a sparse copy when the reflink copy fails.
+// With slow false, a failed reflink copy is an error instead of falling back
+// to a sparse copy.
 func fcFreezeDiskCopy(d fcDisk, instanceDir string, vmID, n int, slow bool) (fcFrozenDisk, error) {
 	if d.dmName != "" {
 		return fcFreezeDM(d, instanceDir, vmID, n)
@@ -385,7 +375,7 @@ func fcFreezeDiskCopy(d fcDisk, instanceDir string, vmID, n int, slow bool) (fcF
 		}
 		if !slow {
 			os.Remove(dst)
-			return fcFrozenDisk{}, fmt.Errorf("reflink copy of %v failed, and a running VM needs a fast copy: %v. Pause or stop the VM first", d.HostPath, err)
+			return fcFrozenDisk{}, fmt.Errorf("reflink copy of %v failed, stop or kill the VM first: %v", d.HostPath, err)
 		}
 		log.Warn("vm %v: reflink copy failed, using a sparse copy: %v", vmID, err)
 	}
@@ -450,8 +440,6 @@ func fcFreezeDM(d fcDisk, instanceDir string, vmID, n int) (fcFrozenDisk, error)
 	return f, nil
 }
 
-// fcFinishExport writes the frozen disk to the destination of e, then
-// removes the frozen disk.
 func fcFinishExport(e *fcExport, f fcFrozenDisk) {
 	err := fcWriteExport(e, f.Path)
 
@@ -460,7 +448,7 @@ func fcFinishExport(e *fcExport, f fcFrozenDisk) {
 	}
 
 	if err != nil {
-		log.Error("vm %v: export-disk to %v failed: %v", e.ID, e.Dst, err)
+		log.Error("vm %v: disk export to %v failed: %v", e.ID, e.Dst, err)
 		e.finish(fcExportFailed)
 		return
 	}
@@ -469,8 +457,6 @@ func fcFinishExport(e *fcExport, f fcFrozenDisk) {
 	e.finish(fcExportCompleted)
 }
 
-// fcWriteExport converts src to a temporary file and links it to the
-// destination of e.
 func fcWriteExport(e *fcExport, src string) error {
 	fcLaunchSem.Acquire()
 	defer fcLaunchSem.Release()
@@ -497,8 +483,6 @@ func fcWriteExport(e *fcExport, src string) error {
 	return err
 }
 
-// fcConvertQcow2Default runs qemu-img convert -p and reports the percent
-// that qemu-img prints.
 func fcConvertQcow2Default(src, dst string, progress func(float64)) error {
 	cmd := exec.Command("qemu-img", "convert", "-p", "-f", "raw", "-O", "qcow2", src, dst)
 
@@ -525,8 +509,7 @@ func fcConvertQcow2Default(src, dst string, progress func(float64)) error {
 
 var fcProgressRE = regexp.MustCompile(`\((\d+(?:\.\d+)?)/100%\)`)
 
-// fcReadProgress reads qemu-img -p output, such as "    (42.00/100%)\r",
-// until EOF, and calls progress with each percent.
+// qemu-img -p prints progress such as "    (42.00/100%)\r".
 func fcReadProgress(r io.Reader, progress func(float64)) {
 	s := bufio.NewScanner(r)
 	s.Split(func(data []byte, atEOF bool) (int, []byte, error) {

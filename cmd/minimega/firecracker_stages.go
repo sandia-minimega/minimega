@@ -12,12 +12,11 @@ import (
 	"time"
 )
 
-// fcNetworkStageMax is the largest limit of the network stage. The kernel
-// serializes netlink changes on rtnl, so more launches in the stage only wait
-// on that lock.
+// fcNetworkStageMax caps the network stage. The kernel serializes netlink
+// changes on rtnl, so more launches would only wait on that lock.
 const fcNetworkStageMax = 8
 
-// fcStage limits the number of launches in one stage at the same time.
+// fcStage limits how many launches can be in one stage at a time.
 type fcStage struct {
 	ch chan struct{}
 }
@@ -34,7 +33,6 @@ func (s *fcStage) release() {
 	<-s.ch
 }
 
-// run runs fn in the stage and records the times in t.
 func (s *fcStage) run(t *fcStageTime, fn func() error) error {
 	start := time.Now()
 	s.acquire()
@@ -48,8 +46,7 @@ func (s *fcStage) run(t *fcStageTime, fn func() error) error {
 	return fn()
 }
 
-// runIf is run when enter is true. Otherwise it runs fn outside the stage and
-// records nothing.
+// runIf runs fn outside the stage, and records nothing, if enter is false.
 func (s *fcStage) runIf(enter bool, t *fcStageTime, fn func() error) error {
 	if !enter {
 		return fn()
@@ -58,15 +55,14 @@ func (s *fcStage) runIf(enter bool, t *fcStageTime, fn func() error) error {
 	return s.run(t, fn)
 }
 
-// fcLaunchStages are the stages of a Firecracker launch: disk (disks,
-// injects, and boot files), network (netns and netlink setup of the NICs), and
-// vmm (jail, jailer, API socket, and VMM configuration). inflight bounds the
-// first launches from the start of the launch to the end of the vmm stage.
+// fcLaunchStages are the stages of a launch: disk (disks, injects, and boot
+// files), network (netns and NICs), and vmm (jail, jailer, and VMM
+// configuration). inflight limits how many first launches can be anywhere
+// before the end of the vmm stage.
 type fcLaunchStages struct {
 	inflight, disk, network, vmm *fcStage
 }
 
-// newFCLaunchStages returns the stages for p parallel launches.
 func newFCLaunchStages(p int) *fcLaunchStages {
 	p = max(p, 1)
 
@@ -78,8 +74,8 @@ func newFCLaunchStages(p int) *fcLaunchStages {
 	}
 }
 
-// fcStages are the launch stages. When nil, fcGetStages sets the stages for
-// -firecracker-launch-parallel. Tests set it.
+// fcGetStages sizes fcStages from -firecracker-launch-parallel on first use.
+// Tests set it.
 var (
 	fcStages   *fcLaunchStages
 	fcStagesMu sync.Mutex
@@ -96,8 +92,6 @@ func fcGetStages() *fcLaunchStages {
 	return fcStages
 }
 
-// fcLaunchParallel returns -firecracker-launch-parallel, or the number of
-// CPUs when it is 0.
 func fcLaunchParallel() int {
 	if n := *f_firecrackerLaunchParallel; n > 0 {
 		return n
@@ -106,8 +100,6 @@ func fcLaunchParallel() int {
 	return runtime.NumCPU()
 }
 
-// fcStartParallel returns -firecracker-start-parallel, or the number of CPUs
-// when it is 0.
 func fcStartParallel() int {
 	if n := *f_firecrackerStartParallel; n > 0 {
 		return n
@@ -116,8 +108,6 @@ func fcStartParallel() int {
 	return runtime.NumCPU()
 }
 
-// fcStageTime is the time that a launch waited for a stage and the time that
-// it ran in the stage.
 type fcStageTime struct {
 	Entered   bool
 	Wait, Run time.Duration
@@ -132,15 +122,13 @@ func (t fcStageTime) String() string {
 }
 
 // fcLaunchTimes are the times of one launch. Admit is the wait for the
-// in-flight bound, and Bridge is the wait for the bridge port adds after the
-// network stage.
+// in-flight limit, and Bridge the wait for the bridge port adds.
 type fcLaunchTimes struct {
 	Admit              time.Duration
 	Disk, Network, VMM fcStageTime
 	Bridge             time.Duration
 }
 
-// waits returns the sum of the times that the launch waited for a stage.
 func (t fcLaunchTimes) waits() time.Duration {
 	return t.Admit + t.Disk.Wait + t.Network.Wait + t.VMM.Wait
 }
@@ -150,7 +138,6 @@ func (t fcLaunchTimes) String() string {
 		fcRoundDuration(t.Admit), t.Disk, t.Network, fcRoundDuration(t.Bridge), t.VMM)
 }
 
-// fcTimedVM is a VM that keeps the times of its last launch.
 type fcTimedVM interface {
 	launchTimes() fcLaunchTimes
 }
@@ -188,9 +175,6 @@ func (b *fcLaunchBatch) message(total time.Duration) string {
 	return fcLaunchSummary(b.times, total)
 }
 
-// fcLaunchSummary returns fcLaunchedMessage for the launches with times,
-// with the batch time total and the p50 and p95 run time of each stage and
-// p95 of the waits.
 func fcLaunchSummary(times []fcLaunchTimes, total time.Duration) string {
 	var disk, network, vmm, waits []time.Duration
 	for _, t := range times {
@@ -210,8 +194,7 @@ func fcMedianP95(d []time.Duration) string {
 	return fmt.Sprintf("%v/%v", fcRoundDuration(fcPercentile(d, 50)), fcRoundDuration(fcPercentile(d, 95)))
 }
 
-// fcPercentile returns the p-th percentile of d by the nearest-rank method.
-// It sorts d.
+// fcPercentile uses the nearest-rank method. It sorts d in place.
 func fcPercentile(d []time.Duration, p int) time.Duration {
 	if len(d) == 0 {
 		return 0
@@ -223,8 +206,6 @@ func fcPercentile(d []time.Duration, p int) time.Duration {
 	return d[min(max(i, 0), len(d)-1)]
 }
 
-// fcRoundDuration rounds d to milliseconds from one second, to 0.1 ms from
-// one millisecond, and to microseconds below that.
 func fcRoundDuration(d time.Duration) time.Duration {
 	switch {
 	case d >= time.Second:

@@ -97,9 +97,7 @@ Additional fields are available for Firecracker VMs:
 - disks  : disk images
 - kernel : kernel image
 - initrd : initrd image
-- pid    : pid of the Firecracker VMM process
-
-For Firecracker VMs, vnc_port is empty.
+- pid    : pid of Firecracker process
 
 The optional summary flag limits the columns to those denoted with a '*'.
 
@@ -128,7 +126,7 @@ supported VM types are:
 - kvm : QEMU-based vms
 - container: Linux containers
 - android : Android emulator-based VMs
-- firecracker : Firecracker microVM under the jailer (minifire)
+- firecracker : Firecracker microVMs
 
 If you supply a name instead of a number of VMs, one VM with that name will be
 launched. You may also supply a range expression to launch VMs with a specific
@@ -161,9 +159,8 @@ example:
 
 If queueing is enabled (see "ns"), VMs will be queued for launching until "vm
 launch" is called with no additional arguments. This allows the scheduler to
-better allocate resources across the cluster. With queueing, minimega checks
-the names and UUIDs of the queued VMs against the VMs in the namespace when the
-queue launches.
+better allocate resources across the cluster. Queued VMs are not checked for
+name and UUID conflicts with existing VMs until the queue launches.
 
 Android VMs use host-side emulator console/ADB port pairs. minimega currently
 uses 64 valid port pairs per host, so each host can run at most 64 Android VMs
@@ -280,9 +277,7 @@ For example, to remove the drive added above, named 0:
 
 To remove all hotplug devices, use ID "all" for the disk ID.
 
-Firecracker VMs do not support vm hotplug. For a Firecracker VM that you name
-in the target, vm hotplug returns an error. A wildcard target skips Firecracker
-VMs.
+Note: Firecracker VMs do not support hotplug.
 
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
@@ -362,10 +357,8 @@ will also be configured in "dot1q-tunnel" mode if at least one of the bonded
 interfaces was configured in "dot1q-tunnel" mode, even without the "qinq"
 option.
 
-For Firecracker VMs, vm net connect and disconnect operate on the host end of
-the veth pair of the NIC. vm net add and vm net bond return an error for
-Firecracker VMs: Firecracker VMs get all their NICs at launch, and do not
-support bonds.`,
+Firecracker VMs only support connect and disconnect. All of their NICs are
+created at launch, and they cannot be bonded.`,
 		Patterns: []string{
 			"vm net <add,> <vm target> [netspec]...",
 			"vm net <connect,> <vm target> <tap position> <vlan> [bridge]",
@@ -416,10 +409,9 @@ Examples:
 	vm serial freertos
 	vm serial freertos 0 1500 131072
 
-Firecracker VMs have one serial port, port 0. For a Firecracker VM, vm serial
-returns the last part of the console log of the VM, with the output limit as
-its size. The default size is 64 KiB. The read interval has no effect. Other
-port numbers are an error.`,
+For Firecracker VMs, vm serial returns the end of the VM's console log
+instead, up to the output limit. They only have port 0, and the read interval
+is ignored.`,
 		Patterns: []string{
 			"vm serial <vm name>",
 			"vm serial <vm name> <port>",
@@ -471,41 +463,37 @@ filename provided. If no filename is provided, the state and disk image will be 
 On success, a call to 'vm save' a VM will return immediately. You can check the
 status of in-flight saves by invoking 'vm save' with no arguments.
 
-Note: This will overwrite any prior saved files. A save of a Firecracker VM
-fails when it would replace a writable disk of that VM.
+Note: This will overwrite any prior saved files.
 
-For a Firecracker VM, the VM must be in the running or paused state. minimega
-pauses the VM, Firecracker writes a full snapshot, and minimega copies the
-writable disks. The VM stays paused, as a KVM VM does after vm save. Use "vm
-start" to resume it. minimega then writes these files in the background, each
-to a temporary name that it renames into place:
+Firecracker VMs must be running or paused. minimega pauses the VM, takes a
+full Firecracker snapshot, and copies the writable disks. As with KVM, the VM
+stays paused afterwards; use "vm start" to resume it. The save writes:
 
-- <filename>.state: the Firecracker state file
-- <filename>.mem: the guest memory, as large as the memory of the VM
-- <filename>.hdd: disk 0 if it is writable, raw. Other writable disks go to
-  <filename>.hdd<N>, where N is the disk index, and the scratch disk goes to
-  <filename>.scratch.
-- <filename>.json: the VM type, the Firecracker and snapshot format versions,
-  the host CPU model and kernel, the vCPUs, the memory, the devices, the NIC
-  MACs, and the memory regions. minimega writes it last.
+- <filename>.state   : Firecracker VM state
+- <filename>.mem     : guest memory, the same size as the VM's memory
+- <filename>.hdd     : disk 0, as a raw image
+- <filename>.hdd<N>  : disk N, for any other writable disk
+- <filename>.scratch : the scratch disk, if there is one
+- <filename>.json    : description of the saved VM, written last
 
-minimega does not copy a disk with option ro. <filename>.json records its
-path. The snapshot resets the vsock connections of the guest, so cc commands,
-file transfers, and tunnels in progress fail. Only one save to a filename can
-run at a time. A clone that does not have its identity cannot be saved.
+Disks with the "ro" option are not copied. The snapshot resets the guest's
+vsock connections, so any cc commands, file transfers, or tunnels in progress
+will fail.
 
-To restore a Firecracker VM, use the same vm config as the saved VM, set "vm
-config firecracker-snapshot <filename>", and then use "vm launch firecracker".
-In "vm config disk", keep the disk order and each ro disk, and replace each
-writable disk with its saved file. See "vm config firecracker-snapshot" for
-the limits. A KVM VM cannot load a Firecracker snapshot, and a Firecracker VM
-cannot load a KVM snapshot.
+To restore a Firecracker VM, use the same vm config as the saved VM, but with
+each writable disk replaced by its saved file and "vm config
+firecracker-snapshot" set:
 
-Note: vm save is supported for KVM and Firecracker VMs. Android VM save is not
-supported because Android Emulator snapshot/AVD state is managed separately
-from minimega's KVM migration state. For other VM types, vm save returns the
-error "vm save is not supported for "<name>" (type <type>)". The old names vm
-snapshot and vm migrate do the same as vm save.`,
+	vm config disk saved/foo.hdd
+	vm config firecracker-snapshot saved/foo
+	vm launch firecracker foo
+
+See "vm config firecracker-snapshot" for the requirements. KVM and Firecracker
+saves are not interchangeable.
+
+Note: vm save is currently supported for KVM and Firecracker VMs only. Android
+VM save is not supported because Android Emulator snapshot/AVD state is managed
+separately from minimega's KVM migration state.`,
 		Patterns: []string{
 			"vm save",
 			"vm save <vm name>",
@@ -545,23 +533,21 @@ status of in-flight migrations by invoking vm migrate with no arguments.`,
 		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
 	},
 	{ // vm shutdown
-		HelpShort: "ask the guest of running VMs to shut down",
+		HelpShort: "ask running virtual machines to shut down",
 		HelpLong: `
-Ask the guest of one or more running VMs to shut down. See "vm start" for a
-full description of allowable targets.
+Ask the guest of one or more running virtual machines to shut down, instead of
+killing the VM. See "vm start" for a full description of allowable targets.
 
-The command returns immediately. The guest decides when to power off or
-reboot, and it can ignore the request. Use "vm info" to see the VM state.
+The command returns immediately. It is up to the guest when it powers off, and
+it may ignore the request, so check "vm info" for the VM state.
 
-For KVM VMs, minimega sends the QMP command system_powerdown, which is an ACPI
-power button event.
+KVM VMs get an ACPI power button event (the QMP command system_powerdown).
 
-For Firecracker VMs, minimega sends Ctrl-Alt-Del. Firecracker has no ACPI
-power-off, so the guest reboots. With reboot=k, the reboot stops the VMM and
-the VM goes to the quit state. The guest kernel must have CONFIG_SERIO_I8042
-and CONFIG_KEYBOARD_ATKBD.
+Firecracker VMs get Ctrl-Alt-Del instead, since Firecracker has no ACPI
+power-off. This reboots the guest, and a Firecracker VM quits when its guest
+reboots. The guest kernel needs CONFIG_SERIO_I8042 and CONFIG_KEYBOARD_ATKBD.
 
-Other VM types do not support vm shutdown.`,
+Other VM types are not supported.`,
 		Patterns: []string{
 			"vm shutdown <vm target>",
 		},
@@ -569,22 +555,18 @@ Other VM types do not support vm shutdown.`,
 		Suggest: wrapVMSuggest(VM_RUNNING, true),
 	},
 	{ // vm reset-disk
-		HelpShort: "build the disks of quit Firecracker VMs again",
+		HelpShort: "reset the disks of Firecracker VMs",
 		HelpLong: `
-Build the disks of one or more Firecracker VMs again from their configuration,
-the same way that "vm launch" built them. The VM must be in the quit or error
-state. The next "vm start" boots the new disks. After a failed restore, it
-copies the disks of the snapshot again and loads the snapshot. All changes that
-the guest made to its disks are lost. See "vm start" for a full description of allowable
-targets.
+Rebuild the disks of one or more Firecracker VMs from their configuration, as
+"vm launch" did, discarding everything that the guest wrote. Files from "vm
+config inject" are injected again. The VMs must be in the quit or error state,
+and the next "vm start" uses the fresh disks. See "vm start" for a full
+description of allowable targets.
 
-If the configuration has "vm config inject" entries, minimega injects the
-files again.
+This only works with snapshot true. With snapshot false, the VM writes to the
+image itself, so there is nothing to rebuild the disk from.
 
-The VM must have snapshot true. With snapshot false, the disk is the shared
-source image, and vm reset-disk returns an error.
-
-Other VM types do not support vm reset-disk.`,
+Other VM types are not supported.`,
 		Patterns: []string{
 			"vm reset-disk <vm target>",
 		},
@@ -592,32 +574,27 @@ Other VM types do not support vm reset-disk.`,
 		Suggest: wrapVMSuggest(VM_QUIT|VM_ERROR, true),
 	},
 	{ // vm export-disk
-		HelpShort: "write the disk of a Firecracker VM to a file",
+		HelpShort: "write the disk of a Firecracker VM to file",
 		HelpLong: `
-Write the first disk of a Firecracker VM to a qcow2 or raw image file. The
-default format is qcow2. The VM must be in the running, paused, or quit state.
+Write the first disk of a Firecracker VM, including the guest's changes, to a
+new image file. The format is qcow2 unless you ask for raw:
 
-A relative destination path is relative to the files directory (-filepath).
-minimega creates the parent directories. The destination must not exist.
+	vm export-disk foo foo.qcow2
+	vm export-disk foo foo.img raw
 
-For a running VM, minimega pauses the VM, takes a fast copy of the disk, and
-resumes the VM. The log shows the pause duration. A fast copy is possible only
-when the disk is a device-mapper snapshot or -firecracker-dir supports
-reflink. Otherwise, minimega refuses the export of a running VM. Pause or stop
-the VM first. The result is
-crash-consistent: data that the guest did not write to its disk is not in the
-image.
+The VM must be running, paused, or quit. Relative paths are relative to the
+files directory (-filepath), and the file must not already exist.
 
-The command returns after the copy. minimega then writes the image in the
-background. To see the progress of the exports, use vm export-disk with no
-arguments. The output has the same columns and status values as "vm save"
-with no arguments. For qcow2, the complete column is the percent that
-"qemu-img convert -p" reports. For raw, it is the percent of the disk that is
-copied.
+A running VM is paused only while minimega takes a quick copy of its disk.
+That needs the disk to be a device-mapper snapshot, or -firecracker-dir to be
+on a filesystem with reflink support; otherwise, stop or kill the VM first.
+The image is crash-consistent: anything that the guest had not yet written to
+its disk is missing.
 
-Only one export of a VM can run at a time.
+The image is written in the background. As with "vm save", you can check the
+status of in-flight exports by invoking vm export-disk with no arguments.
 
-Other VM types do not support vm export-disk.`,
+Other VM types are not supported.`,
 		Patterns: []string{
 			"vm export-disk",
 			"vm export-disk <vm name> <dst> [raw,qcow2]",
@@ -649,8 +626,7 @@ Change a VM to use a new ISO:
 
 "vm cdrom change" ejects the current ISO, if there is one.
 
-Firecracker VMs do not have a cdrom. For a Firecracker VM that you name in the
-target, vm cdrom returns an error. A wildcard target skips Firecracker VMs.
+Note: Firecracker VMs do not have a cdrom.
 
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
@@ -956,7 +932,7 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 		if err == nil && !ns.QueueVMs {
 			// no error queueing and user has disabled queueing -- launch now!
-			// Queue gave the warnings for the names of this command.
+			// Queue already warned about these names.
 			warnings, err = ns.scheduleResponse(false, warnings)
 		}
 
@@ -965,8 +941,6 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		return err
 	}
 
-	// With queueing, the names in the queue were not compared with the VMs in
-	// the namespace: the warnings for them come now.
 	warnings, err := ns.scheduleResponse(false, nil)
 	resp.Response = strings.Join(warnings, "\n")
 
@@ -993,8 +967,6 @@ func cliVMQmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	return nil
 }
 
-// serialArgs returns the port, read interval, and output limit of a vm serial
-// command.
 func serialArgs(c *minicli.Command) (port, milliseconds, limit int, err error) {
 	port, milliseconds, limit = 0, 750, 65536
 	for key, target := range map[string]*int{
@@ -1236,15 +1208,14 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	return vm.Migrate(state_name)
 }
 
-// vmSaver is a VM type other than KVM that vm save supports. Save writes the
-// files of the VM with the path prefix dst. KVM VMs have their own path in
-// cliVMSave.
+// vmSaver is implemented by the VM types, other than KVM, that support vm
+// save. Save writes the VM's files using dst as the path prefix.
 type vmSaver interface {
 	Save(dst string) error
 }
 
-// vmUnsupported is the vmApplyFunc result for a VM that a command does not
-// support: an error when the target names a Firecracker VM, else a skip.
+// vmUnsupported returns the vmApplyFunc result for a VM that cmd does not
+// support.
 func vmUnsupported(vm VM, wild bool, cmd string) (bool, error) {
 	if vm.GetType() == FIRECRACKER && !wild {
 		return true, fmt.Errorf("%v is not supported for firecracker VMs", cmd)
@@ -1253,7 +1224,6 @@ func vmUnsupported(vm VM, wild bool, cmd string) (bool, error) {
 	return false, nil
 }
 
-// vmShutdown asks the guest of vm to shut down.
 func vmShutdown(vm VM) error {
 	switch vm := vm.(type) {
 	case *KvmVM:
@@ -1286,8 +1256,8 @@ func cliVMResetDisk(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 	var mu sync.Mutex
 	var targets []*FirecrackerVM
 
-	// Collect the VMs, then reset them without vms.mu, because a reset copies
-	// disks.
+	// Collect the VMs first so that the resets, which copy disks, run without
+	// vms.mu.
 	err := ns.VMs.Apply(c.StringArgs["vm"], func(vm VM, wild bool) (bool, error) {
 		fc, ok := vm.(*FirecrackerVM)
 		if !ok {

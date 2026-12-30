@@ -129,7 +129,7 @@ func TestFCMemoryDump(t *testing.T) {
 	vm.lock.Unlock()
 
 	dst := filepath.Join(f.dir, "dump.elf")
-	if err := vm.MemoryDump(dst, "elf"); err == nil || !strings.Contains(err.Error(), "needs a vm in running or paused") {
+	if err := vm.MemoryDump(dst, "elf"); err == nil || !strings.Contains(err.Error(), "needs a running or paused vm") {
 		t.Errorf("MemoryDump() in BUILDING = %v, want state error", err)
 	}
 

@@ -10,24 +10,22 @@ import (
 	"path/filepath"
 )
 
-// fcMarkerFile is the name of the empty file that marks an instance directory
-// as the directory of a Firecracker VM, for recovery with a different
-// -firecracker-dir.
+// fcMarkerFile marks the instance directory of a Firecracker VM, so that
+// recovery still recognizes it under a different -firecracker-dir.
 const fcMarkerFile = "firecracker-vm"
 
-// fcMarkInstanceDir writes fcMarkerFile in the instance directory dir.
 func fcMarkInstanceDir(dir string) error {
 	return os.WriteFile(filepath.Join(dir, fcMarkerFile), nil, 0600)
 }
 
-// fcIgnoredLaunchSettings returns one warning for each container setting, for
-// the Android settings, and for each optimization that a launch of Firecracker
-// VMs with cfg ignores. hugepages is the hugepages path of the namespace.
+// fcIgnoredLaunchSettings returns a warning for each container setting, the
+// Android settings, and optimize hugepages that a launch of Firecracker VMs
+// ignores. hugepages is the hugepages path of the namespace.
 func fcIgnoredLaunchSettings(cfg VMConfig, hugepages string) []string {
 	var res []string
 
 	if hugepages != "" {
-		res = append(res, fmt.Sprintf("firecracker VMs ignore optimize hugepages %v: huge pages for Firecracker VMs are not supported", hugepages))
+		res = append(res, fmt.Sprintf("firecracker VMs ignore optimize hugepages %v", hugepages))
 	}
 
 	c := cfg.ContainerConfig
@@ -54,7 +52,6 @@ func fcIgnoredLaunchSettings(cfg VMConfig, hugepages string) []string {
 	return res
 }
 
-// fcSerialTail returns the last limit bytes of the console log of vm.
 func fcSerialTail(vm *FirecrackerVM, limit int) ([]byte, error) {
 	path, err := vm.Info("console")
 	if err != nil {
@@ -69,10 +66,9 @@ func fcSerialTail(vm *FirecrackerVM, limit int) ([]byte, error) {
 	return out, nil
 }
 
-// fcRecoveredID returns the VM ID and true when the instance directory of a
-// VM that recovery found is a Firecracker instance directory: it is in
-// -firecracker-dir, or it has the marker file. vmid is the path of the instance
-// directory relative to base.
+// fcRecoveredID returns the VM ID and true if the instance directory at
+// base/vmid belongs to a Firecracker VM: it is in -firecracker-dir or has the
+// marker file.
 func fcRecoveredID(base, vmid string) (string, bool) {
 	dir := fcResolve(filepath.Join(base, vmid))
 	if filepath.Dir(dir) != filepath.Join(fcResolve(*f_firecrackerDir), "vm") {

@@ -173,7 +173,7 @@ log() {
   echo "$*" | tee -a "${MM_LOGFILE}"
 }
 
-# Each Firecracker VM uses several file descriptors in minimega.
+# minimega uses several file descriptors for each Firecracker VM.
 raise_nofile() {
   local hard
 
@@ -183,7 +183,7 @@ raise_nofile() {
   fi
 
   if [[ "$(ulimit -n)" != "unlimited" && "$(ulimit -n)" -lt 100000 ]]; then
-    log "WARNING: the open file limit is $(ulimit -n); firecracker VMs need more (docker run --ulimit nofile=1048576:1048576)"
+    log "WARNING: the open file limit is $(ulimit -n), too low for many Firecracker VMs (docker run --ulimit nofile=1048576:1048576)"
   fi
 }
 
@@ -275,7 +275,7 @@ else
 fi
 
 echo "[$(date --rfc-3339=seconds)] starting minimega..." | tee -a ${MM_LOGFILE}
-# The VMs that minimega starts, except Firecracker VMs, inherit its oom_score_adj, so it is opt-in.
+# Opt-in, because the VMs that minimega starts inherit it (Firecracker VMs get 0).
 if [[ -n "${MM_OOM_SCORE_ADJ}" ]]; then
   echo "${MM_OOM_SCORE_ADJ}" > /proc/self/oom_score_adj 2>/dev/null \
     || log "unable to set the oom_score_adj of minimega to ${MM_OOM_SCORE_ADJ}"

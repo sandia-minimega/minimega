@@ -111,9 +111,9 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
   `capabilities` column of `cc clients`.
 - **One host runs at most 64 Android VMs.**
 - **Firecracker VMs do not survive a restart of minimega.** `-recover` skips
-  them, and each start of minimega removes the VMs in `-firecracker-dir`. So a
-  second daemon on one host needs its own `-firecracker-dir` and
-  `-firecracker-uid-base`, also when its `-base` is different.
+  them, and every start kills and removes the VMs in `-firecracker-dir`. A
+  second daemon on one host therefore needs its own `-firecracker-dir` and
+  `-firecracker-uid-base`, even with a different `-base`.
 - **A Firecracker guest has no virtio-serial port for `cc`.** Start
   `miniccc -family vsock` in the guest.
 - **In Docker and under systemd, the defaults and the stop procedure differ**
@@ -150,6 +150,6 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 | A VM stays in `BUILDING` | That is the state before `vm start`. With queueing on, run `vm launch` with no arguments first. |
 | A VM is in `ERROR` | Read `vm info` and the minimega log. Run `check` for missing external tools. Check the image path and that KVM is available. |
 | An image is not found | A relative path is under `-filepath`. In Docker, the path must exist inside the container. |
-| Peers are not in the mesh | The daemons need the same `-context` and `-port`, one broadcast domain, and at least one daemon with a `-degree` above 0. Otherwise connect them with `mesh dial`. Upgrade minimega on every node if a log says `peer uses an older mesh protocol` (a new node that dials an older one) or `gob: decoding into local type *string` (an older node that dials a new one, which logs nothing). |
+| Peers are not in the mesh | The daemons need the same `-context` and `-port`, one broadcast domain, and at least one daemon with a `-degree` above 0. Otherwise connect them with `mesh dial`. Upgrade minimega on every node if a newer node logs `peer uses an older mesh protocol`, or an older node logs `gob: decoding into local type *string`. |
 | A phēnix experiment fails in minimega | Run the minimega command through `phenix mm <command>`, then look at the namespace, VM, file, and `cc` state. |
 | A FIREWHEEL experiment fails in minimega | Get the minimega command that FIREWHEEL made, and run it directly. |

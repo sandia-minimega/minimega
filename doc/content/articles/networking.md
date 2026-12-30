@@ -156,7 +156,7 @@ To remove one VLAN from the blacklist, use the `clear vlans blacklist` API with 
 minimega[dev2]$ clear vlans blacklist 333
 ```
 
-If the VLAN is not blacklisted or is in use, the command fails. The command checks the VMs and the launching VMs on this node and on the hosts in each namespace that this node knows about. It checks VM configurations, saved VM configurations, queued VMs, and host taps on this node only. Kill and flush those VMs and clear those configurations first. While the command runs, other commands on this node cannot use the VLAN. The blacklist is local to each node.
+If the VLAN is not blacklisted or is in use, the command fails. The command checks the VMs, including ones that are still launching, on this node and on the hosts in each namespace that this node knows about. It checks VM configurations, saved VM configurations, queued VMs, and host taps on this node only. Kill and flush those VMs and clear those configurations first. While the command runs, other commands on this node cannot use the VLAN. The blacklist is local to each node.
 
 If a host in one of those namespaces does not return its VMs, the command also fails. If a host left the mesh, remove it from each namespace that contains it with `ns del-hosts`. For example, to remove `node5` from the `dev2` namespace:
 

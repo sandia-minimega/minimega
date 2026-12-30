@@ -4,12 +4,12 @@
 #
 # Usage: build-kernel.sh <kernel-src> <out-dir> --fc-config <path>
 #
-# <kernel-src> is a Linux 6.18 source tree. --fc-config is Firecracker's
-# resources/guest_configs/microvm-kernel-ci-x86_64-6.18.config (or set
-# FC_CONFIG). The script copies that config into the tree, merges
-# kernel/minimal-6.18.fragment onto it, runs "make olddefconfig", and builds
-# vmlinux. It stops before the build when olddefconfig dropped a fragment
-# option. It writes <out-dir>/vmlinux and <out-dir>/config.
+# <kernel-src> is a Linux 6.18 source tree, and --fc-config (or FC_CONFIG) is
+# Firecracker's resources/guest_configs/microvm-kernel-ci-x86_64-6.18.config.
+# The script overwrites <kernel-src>/.config with that config, merges
+# kernel/minimal-6.18.fragment onto it, runs "make olddefconfig", and writes
+# <out-dir>/vmlinux and <out-dir>/config. It stops before the build if
+# olddefconfig dropped a fragment option. JOBS sets the number of build jobs.
 
 set -euo pipefail
 
@@ -41,7 +41,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${fc_config}" ]]; then
-    echo "error: give the Firecracker guest config with --fc-config or FC_CONFIG" >&2
+    echo "error: no Firecracker guest config: use --fc-config or FC_CONFIG" >&2
     usage
 fi
 for f in "${fc_config}" "${FRAGMENT}" "${src}/Makefile" "${src}/scripts/kconfig/merge_config.sh"; do
@@ -58,7 +58,7 @@ cp "${fc_config}" "${src}/.config"
 (cd "${src}" && ./scripts/kconfig/merge_config.sh -m .config "${FRAGMENT}")
 make -C "${src}" olddefconfig
 
-# Compare each fragment option with the final .config.
+# Check that every fragment option survived olddefconfig.
 dropped=0
 while IFS= read -r line; do
     if [[ "${line}" =~ ^(CONFIG_[A-Za-z0-9_]+)=(.*)$ ]]; then

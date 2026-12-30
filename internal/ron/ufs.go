@@ -165,7 +165,7 @@ func (c *client) ufsMessage(m *Message) {
 	c.Unlock()
 
 	if conn == nil {
-		warnLimited(c.uuid+":ufs", "cc client %v: ufs data without a ufs connection", c.uuid)
+		warnLimited(c.uuid+":ufs", "cc client %v: dropped ufs message, no active connection", c.uuid)
 		return
 	}
 

@@ -17,8 +17,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// kvmQMPRaw sends a raw QMP command to the QEMU process of vm. Tests replace
-// it.
+// Tests replace kvmQMPRaw.
 var kvmQMPRaw = func(vm *KvmVM, input string) (string, error) {
 	return vm.q.Raw(input)
 }
@@ -27,40 +26,41 @@ var memdumpCLIHandlers = []minicli.Handler{
 	{ // vm memory-dump
 		HelpShort: "write the guest memory of a VM to a file",
 		HelpLong: `
-Write the guest memory of a KVM or Firecracker VM to a file. The VM must be in
-the running or paused state.
+Write the guest memory of a running or paused KVM or Firecracker VM to a file:
 
-The default format is elf. An elf file is an ELF core file with one PT_LOAD
-segment for each range of guest physical memory. Memory analysis tools read
-the elf files of KVM and Firecracker VMs in the same way.
+	vm memory-dump foo foo.elf
 
-The raw format is for Firecracker VMs only. A raw file is the memory file of a
-Firecracker snapshot, which holds the guest memory regions one after the other.
-minimega also writes <file>.json. This file gives the guest physical address,
-the size, and the file offset of each region.
+The default format is elf: an ELF core file with one PT_LOAD segment for each
+range of guest physical memory, which memory analysis tools read the same way
+for both VM types.
 
-A relative path is relative to the files directory (-filepath). minimega
-creates the parent directories. The file must not exist.
+The raw format is only for Firecracker VMs. It writes the memory file of a
+Firecracker snapshot, which holds the guest memory regions back to back, plus
+<file>.json with the guest physical address, size, and file offset of each
+region:
 
-The command returns when the dump starts. To see the progress of the dumps,
-use vm memory-dump with no arguments. The output has the same columns and
-status values as "vm save" with no arguments.
+	vm memory-dump foo foo.mem raw
 
-For a KVM VM, minimega sends the QMP command dump-guest-memory. QEMU stops the
-guest while it writes the file, then continues the guest.
+Relative paths are relative to the files directory (-filepath). Parent
+directories are created as needed, and the file must not already exist.
+
+The command returns once the dump has started. Run vm memory-dump with no
+arguments to see the status (active, completed, or failed) and percent
+complete of each dump.
+
+For a KVM VM, minimega sends the QMP command dump-guest-memory, and QEMU stops
+the guest until the file is written.
 
 For a Firecracker VM, minimega pauses a running VM while Firecracker writes
-the guest memory to a snapshot file, then resumes the VM. The pause time
-increases with the memory size of the VM. The log shows the pause time. For
-elf, minimega then copies the memory into the elf file, so the dump uses disk
-space for two copies of the guest memory for a short time. Only one memory
-dump of a Firecracker VM can run at a time.
+the memory to a snapshot file, then resumes it. The pause grows with the
+memory size of the VM, and minimega logs how long it was. An elf dump is then
+copied out of the snapshot, so for a short time it needs disk space for two
+copies of the guest memory. A Firecracker VM can only run one memory dump at a
+time.
 
-The snapshot of a Firecracker VM resets all vsock connections of the guest.
-cc commands, file transfers, and tunnels that are in progress fail. The cc
-client of the guest connects again automatically.
-
-Other VM types do not support vm memory-dump.`,
+The Firecracker snapshot also resets the guest's vsock connections, so any cc
+commands, file transfers, and tunnels in progress will fail. miniccc
+reconnects on its own.`,
 		Patterns: []string{
 			"vm memory-dump",
 			"vm memory-dump <vm name> <file> [elf,raw]",
@@ -70,7 +70,6 @@ Other VM types do not support vm memory-dump.`,
 	},
 }
 
-// memoryDumper is a VM type that vm memory-dump supports.
 type memoryDumper interface {
 	MemoryDump(dst, format string) error
 }
@@ -134,9 +133,6 @@ func cliVMMemoryDump(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 	return dumper.MemoryDump(dst, format)
 }
 
-// memoryDumpRows returns one progress row for each memory dump of a VM in ns,
-// in VM ID order. Firecracker rows come from fcMemDumps, and KVM rows come
-// from query-dump.
 func memoryDumpRows(ns *Namespace) ([][]string, error) {
 	type row struct {
 		id   int
@@ -167,7 +163,7 @@ func memoryDumpRows(ns *Namespace) ([][]string, error) {
 
 		status, complete, err := vm.QueryDump()
 		if err != nil {
-			log.Warn("vm %v: unable to get the memory dump status: %v", vm.GetID(), err)
+			log.Warn("vm %v: unable to get memory dump status: %v", vm.GetID(), err)
 			continue
 		}
 		if status == "" {
@@ -197,7 +193,7 @@ func memoryDumpRows(ns *Namespace) ([][]string, error) {
 
 // MemoryDump starts a dump of the guest memory to dst with the QMP command
 // dump-guest-memory. QEMU writes the dump in the background, and QueryDump
-// reports its progress. KVM VMs support only the elf format.
+// reports its progress.
 func (vm *KvmVM) MemoryDump(dst, format string) error {
 	if format != "elf" {
 		return errors.New("raw memory dumps are supported only for firecracker VMs")
@@ -207,7 +203,7 @@ func (vm *KvmVM) MemoryDump(dst, format string) error {
 	defer vm.lock.Unlock()
 
 	if vm.State&(VM_RUNNING|VM_PAUSED) == 0 {
-		return fmt.Errorf("vm %v is %v: vm memory-dump needs a vm in running or paused", vm.Name, vm.State)
+		return fmt.Errorf("vm %v is %v: vm memory-dump needs a running or paused vm", vm.Name, vm.State)
 	}
 
 	cmd, err := json.Marshal(map[string]any{

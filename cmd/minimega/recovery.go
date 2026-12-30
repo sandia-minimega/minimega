@@ -16,10 +16,10 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// skipUsedVMIDs makes sure that new VMs do not get the ID of an entry in the
-// base directory. An earlier minimega process can leave the instance directories
-// of its VMs there, and a VM with the same ID would use and then delete the
-// directory. Run it before recover, and also when recover does not run.
+// skipUsedVMIDs keeps new VMs off the IDs that have an entry in the base
+// directory. An earlier minimega can leave instance directories there, and a
+// new VM with the same ID would use and then delete one. Run it before
+// recover, and also when recover doesn't run.
 func skipUsedVMIDs() error {
 	entries, err := os.ReadDir(*f_base)
 	if err != nil {
@@ -62,7 +62,7 @@ func recover() error {
 			if id, ok := fcRecoveredID(*f_base, vm.VMID); ok {
 				body, _ := ioutil.ReadFile(filepath.Join(*f_base, vm.VMID, "name"))
 				log.Warn(
-					"skipping recovery of Firecracker VM %s (ID: %s): firecracker VMs are not recovered after a minimega restart",
+					"skipping recovery of Firecracker VM %s (ID: %s): Firecracker recovery is not supported",
 					strings.TrimSpace(string(body)),
 					id,
 				)

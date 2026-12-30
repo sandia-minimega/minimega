@@ -25,10 +25,9 @@ After a crash, the VM state on the machine can be difficult to recover from.
 nuke attempts to kill all instances of QEMU, remove all taps and bridges, and
 removes the temporary minimega state on the harddisk.
 
-nuke also kills the Firecracker VMM and jailer processes of this minimega
-instance. It removes their jails, instance directories, network namespaces,
-device-mapper targets, loop devices, and cgroups. It keeps the image cache in
-the Firecracker directory.
+nuke also kills the Firecracker VMs of this minimega instance and removes
+their jails, instance directories, network namespaces, device-mapper targets,
+loop devices, and cgroups. The image cache is kept.
 
 Should be run with caution.`,
 		Patterns: []string{

@@ -158,7 +158,7 @@ func TestFCIgnoredLaunchSettings(t *testing.T) {
 	cfg.AndroidConfig.AVDName = "pixel"
 
 	want := []string{
-		"firecracker VMs ignore optimize hugepages /mnt/huge: huge pages for Firecracker VMs are not supported",
+		"firecracker VMs ignore optimize hugepages /mnt/huge",
 		"firecracker VMs ignore vm config filesystem",
 		"firecracker VMs ignore vm config init",
 		"firecracker VMs ignore vm config volume",

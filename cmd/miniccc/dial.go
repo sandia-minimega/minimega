@@ -20,7 +20,7 @@ var errTimeout = fmt.Errorf("timeout waiting for function")
 
 var errVsockUnsupported = errors.New("-family vsock is only supported on Linux")
 
-// vsockDialer dials the host for -family vsock. Tests replace it.
+// Tests replace vsockDialer.
 var vsockDialer = dialVsock
 
 func dial() error {

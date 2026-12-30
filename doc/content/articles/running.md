@@ -61,12 +61,12 @@ you edit. Use only plain `KEY=value` lines in it.
 | `MM_PANIC` | `-panic` | `false` | panic on SIGINT or SIGTERM to dump stack traces |
 | `MM_ABSSNAPSHOT` | `-abssnapshot` | `false` | absolute backing-file paths in snapshots |
 | `MM_FIRECRACKER_DIR` | `-firecracker-dir` | `/var/lib/minimega/firecracker` | jails, instance directories and image cache of Firecracker VMs |
-| `MM_FIRECRACKER_UID_BASE` | `-firecracker-uid-base` | `2000000000` | first uid and gid of the Firecracker processes |
-| `MM_FIRECRACKER_LAUNCH_PARALLEL` | `-firecracker-launch-parallel` | `0` | Firecracker VMs that prepare at the same time |
-| `MM_FIRECRACKER_START_PARALLEL` | `-firecracker-start-parallel` | `0` | Firecracker VMs that boot at the same time |
+| `MM_FIRECRACKER_UID_BASE` | `-firecracker-uid-base` | `2000000000` | first uid and gid for Firecracker VMs |
+| `MM_FIRECRACKER_LAUNCH_PARALLEL` | `-firecracker-launch-parallel` | `0` | Firecracker VMs to launch in parallel |
+| `MM_FIRECRACKER_START_PARALLEL` | `-firecracker-start-parallel` | `0` | Firecracker VMs to boot in parallel |
 
-The `ExecStart` line has no flag for the four `MM_FIRECRACKER_*` variables. The
-daemon reads them from its environment.
+The four `MM_FIRECRACKER_*` variables have no flag on the `ExecStart` line, and
+the daemon reads them from its environment instead.
 
 Only the legacy init script uses `MINIMEGA_DIR` from the same file.
 
@@ -96,8 +96,8 @@ The unit also does the following:
   service, also after a crash. See [VM types](vmtypes.md#cgroup-v2).
 - `LimitNOFILE=1024000`, `LimitNPROC=4096000` and `TasksMax=infinity`: raised
   limits, so that a host with hundreds of VMs does not run out of file
-  descriptors or processes. If you start minimega by hand, set the same limits
-  with `ulimit -n` and `ulimit -u`.
+  descriptors, processes or threads. If you start minimega by hand, set the
+  same limits with `ulimit -n` and `ulimit -u`.
 - `Wants=openvswitch-switch.service`: pulls in Open vSwitch on Debian and
   Ubuntu. On RHEL, the unit is named `openvswitch.service`, and you must enable
   it yourself.
@@ -150,10 +150,10 @@ run `minimega -e read /path/to/script.mm` (see
 | `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers and, on cgroup v2, for Firecracker VMs |
 | `-hashfiles` | `false` | hash files served by the file API |
 | `-abssnapshot` | `false` | write absolute paths to backing images into snapshots |
-| `-firecracker-dir` | `/var/lib/minimega/firecracker` | directory for the jails, instance directories and image cache of [Firecracker VMs](firecracker.md#the-firecracker-directory) |
-| `-firecracker-uid-base` | `2000000000` | first uid and gid of the Firecracker processes. Each VM uses the base plus its VM ID |
-| `-firecracker-launch-parallel` | `0` | maximum number of Firecracker VMs that prepare at the same time. `0` is the number of CPUs |
-| `-firecracker-start-parallel` | `0` | maximum number of Firecracker VMs that boot at the same time. `0` is the number of CPUs |
+| `-firecracker-dir` | `/var/lib/minimega/firecracker` | jails, instance directories and image cache of [Firecracker VMs](firecracker.md#the-firecracker-directory) |
+| `-firecracker-uid-base` | `2000000000` | first uid and gid for Firecracker VMs. Each VM runs as the base plus its VM ID |
+| `-firecracker-launch-parallel` | `0` | Firecracker VMs to launch in parallel. `0` means the number of CPUs |
+| `-firecracker-start-parallel` | `0` | Firecracker VMs to boot in parallel on `vm start`. `0` means the number of CPUs |
 | `-panic` | `false` | panic on SIGINT (Ctrl-C) or SIGTERM, for stack traces |
 | `-level` | `error` | log level: `debug`, `info`, `warn`, `error`, `fatal` |
 | `-logfile` | | file to log to. minimega creates the parent directories |
@@ -194,8 +194,8 @@ minimega keeps everything that it knows about the running experiment under
 Two daemons cannot share a base directory. If the socket exists, a second start
 with the same `-base` exits with `minimega appears to already be running,
 override with -force`. Check that the old instance is gone, then pass `-force`,
-which removes the stale socket. Two daemons on one host also need different
-`-firecracker-dir` and `-firecracker-uid-base` values (see
+which removes the stale socket. Two daemons on one host also need their own
+`-firecracker-dir` and `-firecracker-uid-base` (see
 [Firecracker VMs](firecracker.md#startup-flags)).
 
 !!! warning
@@ -230,15 +230,14 @@ of the daemon, so a host process can take part in a pipeline (see
 
 If the base directory is left over from a crash and you want a clean slate,
 start with `-force`. minimega then removes the stale socket and ignores the old
-state, except that each start of minimega does the following:
+state. Every start, with or without `-force`, also kills and removes the
+Firecracker VMs that the previous daemon left behind, removes the Open vSwitch
+ports of VM taps that are gone, and numbers new VMs above the highest ID left in
+the base directory.
 
-- It kills and removes the Firecracker VMs that the previous daemon left.
-- It removes the Open vSwitch ports of VM taps that no longer exist.
-- It gives new VMs IDs above the highest numeric entry in the base directory.
-
-If the previous daemon died but its QEMU
-processes still run and you want them back, start with `-recover` instead. After
-the mesh comes up, recovery does the following:
+If the previous daemon died but its QEMU processes still run and you want them
+back, start with `-recover` instead. After the mesh comes up, recovery does the
+following:
 
 - It reloads the VLAN allocations and host taps recorded under the base
   directory.
@@ -250,9 +249,9 @@ the mesh comes up, recovery does the following:
 - It reattaches the taps and bonds of the VM to their bridges.
 
 Recovery handles only KVM VMs. It skips Android VMs with a warning and does not
-adopt containers. The startup cleanup kills and removes Firecracker VMs before
-recovery. When the previous daemon had a different `-firecracker-dir`, recovery
-skips its Firecracker VMs with a warning.
+adopt containers. Firecracker VMs are killed before recovery runs, so it never
+adopts them. If the previous daemon had a different `-firecracker-dir`, recovery
+still finds their entries in the base directory and skips them with a warning.
 
 The daemon attempts recovery whenever `-recover` is set, with or without
 `-force`. Both flags remove a stale socket, and `-force -recover` then adopts

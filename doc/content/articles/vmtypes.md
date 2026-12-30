@@ -31,8 +31,8 @@ Some fields apply to every VM type: `memory`, `vcpus`, `networks`, `bonds`,
 `snapshot`, `uuid`, `backchannel`, `cc-policy`, `tags`, and the scheduler hints
 `schedule`, `colocate`, and `coschedule`. The rest are type specific, and
 minimega ignores fields that do not apply to the type that you launch. A
-Firecracker launch is stricter: it does not support `bonds`, and it fails for
-[some KVM fields](firecracker.md#ignored-and-unsupported-settings).
+Firecracker launch is stricter: it fails if `bonds` or
+[some KVM fields](firecracker.md#ignored-and-unsupported-settings) are set.
 
 | Type | Fields you will usually set | Details |
 |---|---|---|
@@ -245,8 +245,8 @@ attaches an eBPF program to the cgroup that permits the same devices as the
 `devices` subsystem of cgroup v1 does.
 
 The `minimega` cgroup is in the cgroup of minimega itself when systemd
-delegated that cgroup to minimega, and in the `-cgroup` path otherwise. The
-cgroup of [Firecracker VMs](firecracker.md), `minimega-fc-<instance>`, is next to
+delegated that cgroup to minimega, and in the `-cgroup` path otherwise.
+[Firecracker VMs](firecracker.md) get a `minimega-fc-<instance>` cgroup next to
 it.
 
 - **systemd.** `misc/daemon/minimega.service`, which the deb and rpm packages
@@ -372,36 +372,26 @@ troubleshooting.
 
 `firecracker` VMs are Linux guests that run in
 [Firecracker](https://firecracker-microvm.github.io/) under its jailer. Use
-them for many small Linux nodes, or for guests that run code that you do not
-trust. The host needs the `firecracker` and `jailer` binaries.
+them for many small Linux nodes, or for guests that run code you do not trust.
+The host needs the `firecracker` and `jailer` binaries.
 
-A Firecracker VM needs a guest kernel (`vm config kernel`), and usually a disk.
-It also uses `disks`, `initrd`, and `append` of the KVM fields:
+Firecracker boots a kernel directly, so a VM needs `vm config kernel` and
+usually a disk. It shares `kernel`, `initrd`, `append`, and `disks` with KVM:
 
 ```minimega
 clear vm config
 vm config kernel vmlinux
-vm config disk rootfs.ext4
+vm config disks rootfs.ext4
 vm config net LAN
 vm launch firecracker fc0
 vm start fc0
 ```
 
-These fields apply only to Firecracker VMs:
-
-| Field | Purpose |
-|---|---|
-| `firecracker-path`, `jailer-path` | Firecracker and jailer binaries. Both must have the same version. |
-| `firecracker-pci` | The PCI transport for the devices, which raises the device limit from 17 to 31. |
-| `firecracker-entropy` | A virtio entropy device (default `true`). |
-| `firecracker-scratch` | An empty writable disk of this size. |
-| `vsock-cid` | The guest CID of the vsock device that miniccc uses. |
-| `firecracker-snapshot`, `firecracker-clone` | A save from `vm save` to restore, and whether the VM is a clone with its own MAC addresses and host name. |
-| `inject` | Files to copy into the first disk, or to remove from it, at launch. |
-
 A Firecracker VM has no VNC console, CD-ROM, or hotplug, and it gets all of its
 interfaces at launch. [Firecracker VMs](firecracker.md) describes the host
-requirements, disks, boot arguments, and limits.
+requirements, disks, boot arguments, save and restore, and limits, and the
+[VM config reference](vm-config-reference.md#firecracker) lists the
+Firecracker-only fields.
 
 ## See also
 

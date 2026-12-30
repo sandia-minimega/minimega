@@ -11,8 +11,8 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// OVSBatching sends the OVS port adds of netns taps through the batcher. KVM
-// and container taps always add their ports one at a time.
+// OVSBatching batches the OVS port adds for netns taps. KVM and container
+// taps always add their ports one at a time.
 var OVSBatching = true
 
 const (
@@ -39,9 +39,9 @@ func (r *ovsPortReq) args() []string {
 	return args
 }
 
-// ovsBatcher commits queued port adds in groups: one ovs-vsctl transaction
-// per group of at most max requests. A request does not wait for others. The
-// requests that arrive while a transaction runs make the next group.
+// ovsBatcher groups queued port adds into ovs-vsctl transactions of at most
+// max requests. It never waits for a batch to fill: whatever arrives while one
+// transaction runs becomes the next.
 type ovsBatcher struct {
 	run func([]string) (string, error)
 	max int
@@ -58,7 +58,6 @@ var ovsPorts = newOVSBatcher(func(args []string) (string, error) {
 	return ovsCmdWrapper(args)
 }, ovsBatchMax)
 
-// ovsAddPortBatched is ovsAddPort through the process-wide batcher.
 func ovsAddPortBatched(bridge, tap string, vlan int, host bool) error {
 	return ovsPorts.add(bridge, tap, vlan, host)
 }
@@ -85,8 +84,6 @@ func (o *ovsBatcher) loop() {
 	}
 }
 
-// collect returns r and the requests that are in the queue now, at most max
-// in total. It does not wait for more requests.
 func (o *ovsBatcher) collect(r *ovsPortReq) []*ovsPortReq {
 	batch := []*ovsPortReq{r}
 
@@ -102,8 +99,8 @@ func (o *ovsBatcher) collect(r *ovsPortReq) []*ovsPortReq {
 	return batch
 }
 
-// flush rejects repeated tap names, then commits the batch in chunks that
-// keep the argument list under ovsBatchArgBytes.
+// flush commits the batch in chunks that keep the argument list under
+// ovsBatchArgBytes.
 func (o *ovsBatcher) flush(batch []*ovsPortReq) {
 	seen := map[string]bool{}
 	var todo []*ovsPortReq

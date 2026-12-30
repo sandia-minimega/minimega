@@ -4,8 +4,8 @@
 #
 # Usage: sudo -E smoke.sh <workdir>
 #
-# The last checks kill minimega, start it again, and run nuke. Thus minimega
-# does not run when the script ends, and its base directory is gone.
+# The last checks kill minimega, start it again, and run nuke, so when the
+# script ends minimega is stopped and its base directory is gone.
 #
 # <workdir> holds the files from prepare-guest.sh: vmlinux, rootfs.qcow2, and
 # rootfs-part.raw. <workdir>/minimal holds rootfs.squashfs from
@@ -21,13 +21,13 @@
 #   MINIMAL  minimal guest root image (default: <workdir>/minimal/rootfs.squashfs)
 #   RATE_VMS number of VMs in the launch rate check, check 15 (default: 100)
 #
-# fc1, fc2, and fc3 use vm config backchannel true. The guest root filesystem
-# starts miniccc over vsock (prepare-guest.sh), and the cc checks use it.
+# fc1, fc2, and fc3 launch with backchannel true. The images from
+# prepare-guest.sh start miniccc over vsock, which the cc checks use.
 #
-# Guest addresses: the guest root filesystem runs fcnet-setup.sh from the
-# Firecracker CI images. It reads a MAC of the form 06:00:AA:BB:CC:DD, sets
-# the address AA.BB.CC.DD/30 on that NIC, and adds no routes. So each guest
-# gets its own /30, and the host tap holds the other address of each /30:
+# Guest addresses: the Firecracker CI root filesystem runs fcnet-setup.sh,
+# which turns a MAC of the form 06:00:AA:BB:CC:DD into the address
+# AA.BB.CC.DD/30 on that NIC and adds no routes. So each guest gets its own
+# /30, and the host tap holds the other address of each /30:
 #
 #   VM    MAC                guest        host tap
 #   fc1   06:00:ac:10:00:02  172.16.0.2   172.16.0.1/30
@@ -35,7 +35,7 @@
 #   fc3   06:00:ac:10:00:0a  172.16.0.10  172.16.0.9/30
 #   fc4   06:00:ac:10:00:0e  172.16.0.14  172.16.0.13/30
 #
-# Check 14 boots the minimal guest, which reads its address from the kernel
+# Check 14 boots the minimal guest, which takes its address from the kernel
 # command line (mm.ip= and mm.gw=). VM roN gets 172.16.1.(4N-2)/30, and the
 # host tap holds 172.16.1.(4N-3)/30.
 
@@ -82,10 +82,10 @@ INJECT_MNT=""
 CC_SEND_NAME="minifire-cc-$$"
 CC_SEND_SRC=""
 
-# The path prefix of the vm save of fc1, in the minimega files directory.
+# Path prefix of the vm save of fc1, in the minimega files directory.
 SNAP=""
 
-# The path prefix of the vm save of csrc (check 16), in the files directory.
+# Path prefix of the vm save of csrc (check 16), in the files directory.
 CSNAP=""
 
 # shellcheck source=tests/firecracker/lib.sh
@@ -198,14 +198,14 @@ cc_dump() {
 }
 
 # wait_cc is wait_for for a cc response check: wait_cc <timeout> <desc>
-# <check> <prefix> <text>. At the timeout, it prints the responses and the
-# commands of the prefix, and fails the test.
+# <check> <prefix> <text>. On timeout it also prints the responses and the
+# commands of the prefix.
 wait_cc() {
     local timeout=$1 desc=$2 check=$3 prefix=$4 text=$5
 
     if ! wait_for_quiet "$timeout" "$check" "$prefix" "$text"; then
         cc_dump "$prefix"
-        fail "$desc: not true after ${timeout}s"
+        fail "timed out after ${timeout}s waiting for: $desc"
     fi
 }
 
@@ -239,12 +239,12 @@ ro_running() {
     [[ "$n" -eq "$RO_VMS" ]]
 }
 
-# jail_root prints the jail root directory of VM id.
+# jail_root prints the jail root directory of VM ID $1.
 jail_root() {
     find "${FC_DIR}/jail" -mindepth 3 -maxdepth 3 -type d -path "*/vm$1/root" | head -n 1
 }
 
-# instance_disk prints the host path of disk 0 of VM id: a file on xfs, a
+# instance_disk prints the host path of disk 0 of VM ID $1: a file on xfs, a
 # device-mapper snapshot on ext4.
 instance_disk() {
     local id=$1
@@ -303,7 +303,7 @@ for f in "$MM" "$KERNEL" "$QCOW2" "$PART" "$MINIMAL"; do
     [[ -s "$f" ]] || fail "$f is missing or empty"
 done
 MINIMAL="$(readlink -f "$MINIMAL")"
-"$MM" -base "$MM_BASE" -e version >/dev/null || fail "minimega does not answer on ${MM_BASE}"
+"$MM" -base "$MM_BASE" -e version >/dev/null || fail "minimega is not answering on ${MM_BASE}"
 
 # ---------------------------------------------------------------------------
 step "1. check reports Firecracker ${FS}"
@@ -813,7 +813,7 @@ rate_run() {
     "$MM" -base "$MM_BASE" -e "vm launch firecracker ${prefix}[1-${n}]" >"${TMP}/${prefix}.out" 2>&1 &
     launch_pid=$!
     while kill -0 "$launch_pid" 2>/dev/null; do
-        ((SECONDS < deadline)) || fail "vm launch firecracker ${prefix}[1-${n}] did not end in ${RATE_TIMEOUT}s"
+        ((SECONDS < deadline)) || fail "vm launch firecracker ${prefix}[1-${n}] did not finish in ${RATE_TIMEOUT}s"
         mm "vm start all" >/dev/null
         sleep 1
     done
@@ -870,7 +870,7 @@ rate_run scale "$RATE_VMS"
 kill_flush_all
 check_clean
 
-# A static address keeps udhcpc out of the boot. The check does not use it.
+# A static address keeps udhcpc out of the boot. Nothing uses the address.
 mm "vm config append root=/dev/vda ro rootfstype=squashfs init=/init mm.ip=192.0.2.1/32"
 mm "vm config net ${VLAN}"
 rate_run scalenic "$RATE_NIC_VMS"
@@ -963,10 +963,10 @@ for i in $(seq 1 "$CLONES"); do
     name="clone${i}"
     wait_state "$name" BUILDING 60
     v="$(vm_field "$name" vlan)"
-    [[ "$v" == "[disconnected]" ]] || fail "${name} has VLAN ${v} before its identity, not [disconnected]"
+    [[ "$v" == "[disconnected]" ]] || fail "${name} has VLAN ${v} before it has its identity, not [disconnected]"
     tap="$(vm_field "$name" tap | tr -d '[]')"
     if ovs-vsctl port-to-br "$tap" >/dev/null 2>&1; then
-        fail "the tap ${tap} of ${name} is on a bridge before its identity"
+        fail "the tap ${tap} of ${name} is on a bridge before ${name} has its identity"
     fi
 done
 mm ".columns name,state,vlan,mac,tap vm info"
@@ -1078,7 +1078,8 @@ for i in 1 2; do
     old_pids+=("$(vm_field "old${i}" pid)")
 done
 
-# A VM of another type also leaves its instance directory.
+# Stands in for the instance directory that a VM of another type leaves
+# behind. The restart must keep it, and give new VMs a higher ID.
 LEFT_ID=1000
 mkdir "${MM_BASE}/${LEFT_ID}"
 echo keep >"${MM_BASE}/${LEFT_ID}/keep"
@@ -1101,12 +1102,12 @@ leftovers
 nohup "$mm_bin" "${mm_args[@]:1}" -force >"${TMP}/mm.stdout" 2>&1 &
 if ! wait_for_quiet 60 mm_answers; then
     cat "${TMP}/mm.stdout" >&2
-    fail "minimega does not answer 60s after the restart"
+    fail "minimega is not answering 60s after the restart"
 fi
 
 check_clean
 for pid in "${old_pids[@]}"; do
-    proc_gone "$pid" || fail "the VMM with pid ${pid} still runs after the restart"
+    proc_gone "$pid" || fail "the VMM with pid ${pid} is still running after the restart"
 done
 links="$(find "$MM_BASE" -mindepth 1 -maxdepth 1 -type l -name '[0-9]*')"
 [[ -z "$links" ]] || fail "links to removed instance directories are left: ${links//$'\n'/ }"
@@ -1129,8 +1130,8 @@ step "18. nuke with a VM up"
 mm_pid="$(cat "${MM_BASE}/minimega.pid")"
 new_pid="$(vm_field new1 pid)"
 
-# nuke flushes the VMs that minimega knows. No VM has this directory and this
-# loop device, so only the Firecracker cleanup of nuke removes them.
+# nuke flushes the VMs that minimega knows about. This directory and loop
+# device belong to no VM, so only the Firecracker cleanup of nuke removes them.
 mkdir "${FC_DIR}/vm/9999"
 truncate -s 1M "${FC_DIR}/vm/9999/disk-0.cow"
 losetup -f "${FC_DIR}/vm/9999/disk-0.cow"
@@ -1139,7 +1140,7 @@ losetup -f "${FC_DIR}/vm/9999/disk-0.cow"
 "$MM" -base "$MM_BASE" -e nuke >"${TMP}/nuke.out" 2>&1 || true
 wait_for 60 "minimega (${mm_pid}) is gone after nuke" proc_gone "$mm_pid"
 check_clean
-proc_gone "$new_pid" || fail "the VMM of new1 (pid ${new_pid}) still runs after nuke"
+proc_gone "$new_pid" || fail "the VMM of new1 (pid ${new_pid}) is still running after nuke"
 [[ -n "$(find "${FC_DIR}/cache" -name '*.raw')" ]] || fail "nuke removed the image cache"
 echo "nuke removed the Firecracker objects and kept the image cache"
 

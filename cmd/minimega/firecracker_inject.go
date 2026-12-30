@@ -19,10 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fcMaxLinks is the limit of the links in one path, as in the kernel.
+// fcMaxLinks is the most symlinks followed to resolve one path, as in the
+// kernel.
 const fcMaxLinks = 40
 
-// fcWaitDev waits for a device node to appear. Tests replace it.
+// Tests replace fcWaitDev.
 var fcWaitDev = func(dev string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -46,7 +47,6 @@ type FCInject struct {
 
 type FCInjects []FCInject
 
-// args returns the vm config inject arguments of i.
 func (i FCInject) args() []string {
 	p := strconv.Itoa(i.Partition)
 	if i.Delete {
@@ -96,8 +96,6 @@ func (vm *FirecrackerConfig) ReadFieldConfig(r io.Reader, field, namespace strin
 	return scanner.Err()
 }
 
-// fcParseInjects parses `<partition> <src:dst>...` or
-// `delete <partition> <dst>...`.
 func fcParseInjects(args []string) (FCInjects, error) {
 	del := len(args) > 0 && args[0] == "delete"
 	if del {
@@ -113,7 +111,7 @@ func fcParseInjects(args []string) (FCInjects, error) {
 
 	part, err := strconv.Atoi(args[0])
 	if err != nil || part < 0 {
-		return nil, fmt.Errorf("invalid partition %q: must be an integer that is 0 or more", args[0])
+		return nil, fmt.Errorf("invalid partition %q: must be a non-negative integer", args[0])
 	}
 
 	var res FCInjects
@@ -138,7 +136,6 @@ func fcParseInjects(args []string) (FCInjects, error) {
 	return res, nil
 }
 
-// fcCheckInjects returns an error when injects cannot apply to the VM disks.
 func fcCheckInjects(snapshot bool, injects FCInjects) error {
 	if len(injects) > 0 && !snapshot {
 		return errors.New("vm config inject needs snapshot true")
@@ -146,18 +143,16 @@ func fcCheckInjects(snapshot bool, injects FCInjects) error {
 	return nil
 }
 
-// fcInjectRel returns dst as a path relative to the root of the filesystem.
 func fcInjectRel(dst string) (string, error) {
 	rel := filepath.Clean(strings.TrimLeft(dst, "/"))
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
-		return "", fmt.Errorf("inject destination %q is not in the filesystem of the disk", dst)
+		return "", fmt.Errorf("invalid inject destination %q: must be a path below the root of the disk", dst)
 	}
 
 	return rel, nil
 }
 
-// fcApplyInjects copies files into or deletes files from the disk at
-// diskHostPath, a raw file or a block device.
+// diskHostPath is a raw file or a block device.
 func fcApplyInjects(diskHostPath string, injects FCInjects) (err error) {
 	if len(injects) == 0 {
 		return nil
@@ -225,8 +220,7 @@ func fcInjectPartition(loop string, part int, injects []FCInject) (err error) {
 	return fcInjectInto(mnt, injects)
 }
 
-// fcInjectInto applies injects to the filesystem at dir. No change reaches a
-// path outside dir.
+// fcInjectInto changes nothing outside dir.
 func fcInjectInto(dir string, injects []FCInject) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -283,8 +277,8 @@ func fcInjectCopy(root *os.Root, src, rel string) error {
 	return fcRootCopy(root, src, rel, fi)
 }
 
-// fcRootResolve returns rel without symlinks. It follows each link as the guest
-// does, so an absolute target and a ".." target stay in root.
+// fcRootResolve returns rel with its symlinks resolved. It follows each link
+// the way the guest would, so absolute and ".." targets stay inside root.
 func fcRootResolve(root *os.Root, rel string) (string, error) {
 	res := "."
 	rest := strings.Split(rel, "/")
@@ -434,7 +428,7 @@ func fcRootCopy(root *os.Root, src, rel string, fi os.FileInfo) error {
 }
 
 // fcRootReplace removes a symlink at rel, so that a write replaces the link
-// and does not follow it. It refuses a device, FIFO, or socket at rel.
+// instead of following it. It refuses a device, FIFO, or socket at rel.
 func fcRootReplace(root *os.Root, rel string) error {
 	fi, err := root.Lstat(rel)
 	if errors.Is(err, os.ErrNotExist) {

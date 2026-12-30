@@ -22,9 +22,9 @@ import (
 
 const BufferSize = 32768
 
-// drainTimeout is how long a stream can write its queued data after the tunnel
-// ended. Tests change it while streams of other tests can still end, so it is
-// atomic.
+// drainTimeout is how long a stream gets to write out its queued data after
+// the tunnel ends. It is atomic because tests change it while streams from
+// other tests are still finishing.
 var drainTimeout atomic.Int64
 
 // tunnel message types
@@ -65,8 +65,8 @@ type Tunnel struct {
 // Policy limits what the remote end of a Tunnel may ask this end to do. The
 // zero Policy allows every request.
 type Policy struct {
-	// AllowConnect, when set, reports whether a CONNECT from the remote end
-	// may dial host:port from this end.
+	// AllowConnect, when set, reports whether the remote end may dial
+	// host:port from this end.
 	AllowConnect func(host string, port int) bool
 
 	// DenyForward refuses FORWARD requests, which make this end listen.
@@ -79,15 +79,13 @@ type Policy struct {
 	// Zero means no cap.
 	MaxMessage int64
 
-	// OnRefuse, when set, receives the reason for each refused request
-	// instead of the log.
+	// OnRefuse, when set, is called with the reason for each refused request
+	// instead of logging it.
 	OnRefuse func(reason string)
 }
 
 var errMessageTooLarge = errors.New("tunnel message too large")
 
-// limitReader returns an error when more than limit bytes are read between
-// two calls to reset.
 type limitReader struct {
 	r     io.Reader
 	limit int64
@@ -191,8 +189,7 @@ func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 	return DialWithPolicy(transport, Policy{})
 }
 
-// DialWithPolicy is like Dial, but applies p to the requests that the remote
-// end sends.
+// DialWithPolicy is like Dial, but applies p to requests from the remote end.
 func DialWithPolicy(transport io.ReadWriteCloser, p Policy) (*Tunnel, error) {
 	t := &Tunnel{
 		transport: transport,
@@ -241,10 +238,9 @@ func DialWithPolicy(transport io.ReadWriteCloser, p Policy) (*Tunnel, error) {
 	return t, nil
 }
 
-// Close ends the tunnel, its forwards, and its streams. The end of the
-// transport alone does not end a tunnel that has a stalled stream or a
-// destination that does not answer: the mux waits for it and does not read the
-// transport.
+// Close ends the tunnel along with its forwards and streams. Closing the
+// transport is not enough: with a stalled stream or a destination that never
+// answers, the mux is stuck and never reads the transport.
 func (t *Tunnel) Close() error {
 	t.chans.stop()
 
@@ -374,7 +370,8 @@ func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
 	done := make(chan struct{})
 	defer close(done)
 
-	// a peer that does not read must not hold the writer after the tunnel ends
+	// don't let a peer that stopped reading hold the writer after the tunnel
+	// ends
 	written := make(chan struct{})
 	go func() {
 		select {

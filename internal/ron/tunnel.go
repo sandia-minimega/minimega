@@ -107,8 +107,8 @@ func (s *Server) ListReverses(uuid string) ([]minitunnel.ReverseTunnel, error) {
 // filter. Otherwise, it tries every matching client and returns one error that
 // names each client that failed. A client whose previous reverse request has
 // not finished is skipped and named in the error. Under the strict cc policy,
-// the host connects only to the destinations of reverse tunnels that were
-// created here for that client.
+// the host only connects to the destinations of reverse tunnels created here
+// for that client.
 func (s *Server) Reverse(filter *Filter, source int, host string, dest int) error {
 	type pending struct {
 		c      *client
@@ -138,7 +138,6 @@ func (s *Server) Reverse(filter *Filter, source int, host string, dest int) erro
 			continue
 		}
 
-		// the strict policy accepts the CONNECT requests for this tunnel
 		c.allowReverse(host, dest)
 
 		c.reversePending = true
@@ -221,8 +220,8 @@ func reverse(tunnel *minitunnel.Tunnel, source int, host string, dest int, timeo
 }
 
 // Trunk reads data from remote, constructs a *Message, and sends it using fn.
-// It stops at the first error and closes remote, or the other end of remote
-// would wait for ever for Trunk to read.
+// It stops at the first error and closes remote, so the other end isn't left
+// waiting forever for Trunk to read.
 func Trunk(remote io.ReadCloser, uuid string, fn func(*Message) error) {
 	defer remote.Close()
 

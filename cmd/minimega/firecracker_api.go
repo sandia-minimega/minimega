@@ -18,10 +18,9 @@ import (
 	"time"
 )
 
-// fcAPITimeout is the default timeout of one Firecracker API request.
 const fcAPITimeout = 10 * time.Second
 
-// Serial console rate limit: 1 MiB for each 1000 ms.
+// Serial console rate limit: 1 MiB every 1000 ms.
 const (
 	fcSerialRateBytes  = 1 << 20
 	fcSerialRefillTime = 1000
@@ -141,7 +140,6 @@ type fcFault struct {
 	FaultMessage string `json:"fault_message"`
 }
 
-// newFCClient returns a client for the API socket at socket.
 func newFCClient(socket string) *fcClient {
 	return &fcClient{
 		socket:  socket,
@@ -158,7 +156,7 @@ func newFCClient(socket string) *fcClient {
 	}
 }
 
-// do sends one request. When ctx has no deadline, the client timeout applies.
+// do uses the client timeout if ctx has no deadline.
 func (c *fcClient) do(ctx context.Context, method, path string, in, out any) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -247,7 +245,7 @@ func (c *fcClient) PutDrive(id, path string, isRoot, readOnly bool, cacheType st
 	})
 }
 
-// PutNetworkInterface adds a NIC. An mtu of 0 does not advertise an MTU to
+// PutNetworkInterface adds a NIC. With an mtu of 0, no MTU is advertised to
 // the guest.
 func (c *fcClient) PutNetworkInterface(id, hostDev, guestMAC string, mtu int) error {
 	return c.put("/network-interfaces/"+url.PathEscape(id), fcNetworkInterface{
@@ -293,8 +291,7 @@ func (c *fcClient) Action(actionType string) error {
 	return c.put("/actions", fcInstanceAction{ActionType: actionType})
 }
 
-// ActionContext is Action, but the deadline of ctx applies, else the client
-// timeout.
+// ActionContext is Action with the deadline of ctx.
 func (c *fcClient) ActionContext(ctx context.Context, actionType string) error {
 	return c.do(ctx, http.MethodPut, "/actions", fcInstanceAction{ActionType: actionType}, nil)
 }
@@ -304,15 +301,14 @@ func (c *fcClient) PatchVMState(state string) error {
 	return c.do(context.Background(), http.MethodPatch, "/vm", fcVMState{State: state}, nil)
 }
 
-// CreateSnapshot writes a full snapshot of a paused VM and does not wait for
-// the host to sync the files to disk. The deadline of ctx applies, else the
-// client timeout.
+// CreateSnapshot writes a full snapshot of a paused VM without waiting for
+// the files to sync to disk.
 func (c *fcClient) CreateSnapshot(ctx context.Context, statePath, memPath string) error {
 	return c.createSnapshot(ctx, statePath, memPath, false)
 }
 
-// CreateSnapshotSync is CreateSnapshot, but Firecracker syncs the state and
-// memory files to disk before it returns.
+// CreateSnapshotSync is CreateSnapshot, but Firecracker syncs the files to
+// disk before returning.
 func (c *fcClient) CreateSnapshotSync(ctx context.Context, statePath, memPath string) error {
 	return c.createSnapshot(ctx, statePath, memPath, true)
 }
@@ -326,8 +322,7 @@ func (c *fcClient) createSnapshot(ctx context.Context, statePath, memPath string
 	}, nil)
 }
 
-// LoadSnapshot loads a snapshot into a new VMM and leaves the VM paused. The
-// deadline of ctx applies, else the client timeout.
+// LoadSnapshot loads a snapshot into a new VMM and leaves the VM paused.
 func (c *fcClient) LoadSnapshot(ctx context.Context, statePath, memPath string, clockRealtime bool) error {
 	return c.do(ctx, http.MethodPut, "/snapshot/load", fcSnapshotLoad{
 		SnapshotPath: statePath,
@@ -351,14 +346,13 @@ func (c *fcClient) GetVersion() (string, error) {
 	return v.FirecrackerVersion, err
 }
 
-// The probes of the API socket start fcSocketPollMin apart, and the interval
-// doubles up to fcSocketPollMax.
+// Probes of the API socket start fcSocketPollMin apart and back off to
+// fcSocketPollMax.
 const (
 	fcSocketPollMin = time.Millisecond
 	fcSocketPollMax = 10 * time.Millisecond
 )
 
-// fcSocketBackoff returns the interval after the interval d.
 func fcSocketBackoff(d time.Duration) time.Duration {
 	if d *= 2; d > fcSocketPollMax {
 		d = fcSocketPollMax

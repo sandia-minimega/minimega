@@ -117,8 +117,8 @@ func processCommand(cmd *ron.Command, s *session) {
 }
 
 // failResponse adds a file transfer error to the response and makes the exit
-// code visible, so the operator does not see a success. It limits the size of
-// the error, which can name many files.
+// code visible, so the operator does not see a success. The error can name
+// many files, so it is capped at maxOutput.
 func failResponse(resp *ron.Response, err error) {
 	if resp.Stderr != "" {
 		resp.Stderr += "\n"

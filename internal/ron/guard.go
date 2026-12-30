@@ -24,73 +24,66 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// Limits on what one cc client can send. They apply to all clients, under
-// both cc policies.
+// Limits on what a cc client can send. They apply to every client, under
+// either cc policy. Sizes are in bytes.
 const (
-	// MaxMessageSize is the maximum encoded size of one message from a
-	// client.
+	// MaxMessageSize is the largest encoded message.
 	MaxMessageSize = 16 << 20
 
-	// MaxHandshakeSize is the maximum encoded size of the handshake message
-	// from a client.
+	// MaxHandshakeSize is the largest encoded handshake message.
 	MaxHandshakeSize = 256 << 10
 
-	// LargeMessageSize is the encoded size above which a message from a
-	// client must wait for one of MaxLargeMessages decode slots, which all
-	// clients share. A client must send the rest of the message in
-	// LargeMessageTimeout.
+	// A message over LargeMessageSize has to wait for one of the
+	// MaxLargeMessages decode slots that all clients share, and then the rest
+	// of it must arrive within LargeMessageTimeout.
 	LargeMessageSize    = 1 << 20
 	MaxLargeMessages    = 2
 	LargeMessageTimeout = 30 * time.Second
 
-	// MaxQueuedResponses is the maximum encoded size of the client updates
-	// that wait for the response handler, for all clients.
+	// MaxQueuedResponses is the total encoded size of the client updates,
+	// across all clients, that can wait for the response handler.
 	MaxQueuedResponses = 64 << 20
 
-	// WriteTimeout is the time that a write to a client can take. minimega
-	// closes a client that does not read its messages in this time.
+	// WriteTimeout is how long a write to a client can take before the client
+	// is disconnected.
 	WriteTimeout = 15 * time.Second
 
-	// MaxFileChunk is the maximum data in one file message from a client.
+	// MaxFileChunk is the most data in one file message.
 	MaxFileChunk = 2 * PART_SIZE
 
-	// MaxUploadFileSize is the maximum size of one file that a client sends.
+	// MaxUploadFileSize is the largest file a client can send.
 	MaxUploadFileSize = 1 << 30
 
-	// MaxUploadPerHour is the maximum number of bytes that one client can
-	// write to the responses directory (files, stdout, and stderr) in one
-	// clock hour, counted from its first write in that hour.
+	// MaxUploadPerHour is how much one client can write to the responses
+	// directory (files, stdout, and stderr) in an hour. The hour starts at
+	// the client's first write.
 	MaxUploadPerHour = 4 << 30
 
-	// MaxUploadEntriesPerHour is the maximum number of files that one client
-	// can start to send in the same hour. Each directory in the name of a
-	// file also counts as one.
+	// MaxUploadEntriesPerHour is how many files one client can start sending
+	// in that hour. Each directory in a file's name counts as one more.
 	MaxUploadEntriesPerHour = 65536
 
-	// MaxVMTags and MaxVMTagBytes are the maximum number of tags and the
-	// maximum total size of the tag keys and values that the clients can
-	// set on one VM.
+	// A client can't add a tag once its VM has MaxVMTags tags, or set one
+	// that would bring the VM's tags (keys plus values) over MaxVMTagBytes.
 	MaxVMTags     = 1024
 	MaxVMTagBytes = 1 << 20
 
-	// MaxTunnelStreams is the maximum number of open tunnel streams for one
-	// client.
+	// MaxTunnelStreams is how many tunnel streams one client can have open.
 	MaxTunnelStreams = 256
 
-	// MaxPipes is the maximum number of open pipe readers and writers for one
-	// client.
+	// MaxPipes is how many pipe readers and writers one client can have
+	// open.
 	MaxPipes = 64
 
-	// MaxBoundConns is the maximum number of open connections on one listener
-	// that ListenUnixBound creates.
+	// MaxBoundConns is how many connections can be open on one
+	// ListenUnixBound listener.
 	MaxBoundConns = 4
 
-	// MaxListLen is the maximum number of IPs, of MACs, of capabilities, and
-	// of tags in one message from a client.
+	// MaxListLen is the most IPs, MACs, capabilities, or tags in one message.
 	MaxListLen = 1024
 
-	// MaxProcesses and MaxResponses are the maximum number of processes and
-	// of command responses in one message from a client.
+	// MaxProcesses and MaxResponses are the most processes and command
+	// responses in one message.
 	MaxProcesses = 4096
 	MaxResponses = 4096
 )
@@ -107,19 +100,18 @@ const (
 	maxTagValueLen = 64 << 10
 	maxErrorLog    = 256
 
-	// maxTagBytes is the maximum total size of the tag keys and values that
-	// FitTags returns. The rest of MaxHandshakeSize is for the other fields.
+	// maxTagBytes caps the tags that FitTags returns (keys plus values), which
+	// leaves the rest of MaxHandshakeSize for the other fields.
 	maxTagBytes = MaxHandshakeSize / 2
 
-	// maxRefusedFiles is the maximum number of refused files that the server
-	// names in the response to one command.
+	// maxRefusedFiles is how many refused files the server names in the
+	// response to one command.
 	maxRefusedFiles = 16
 
 	refuseLogInterval = time.Minute
 )
 
-// ccPolicyVM is implemented by VMs that set their own cc policy. VMs that do
-// not implement it use the legacy policy.
+// VMs that don't implement ccPolicyVM get the legacy policy.
 type ccPolicyVM interface {
 	CCPolicy() string
 }
@@ -135,8 +127,8 @@ func invalidf(format string, arg ...interface{}) error {
 	return fmt.Errorf("%w: %v", errInvalidMessage, fmt.Sprintf(format, arg...))
 }
 
-// writeTimeout holds WriteTimeout. Tests change it while goroutines of other
-// tests can still write to clients, so it is atomic.
+// writeTimeout is atomic because tests change it while goroutines from other
+// tests may still be writing to clients.
 var writeTimeout = newDuration(WriteTimeout)
 
 func newDuration(d time.Duration) *atomic.Int64 {
@@ -146,11 +138,10 @@ func newDuration(d time.Duration) *atomic.Int64 {
 	return v
 }
 
-// largeMessages holds the decode slots for messages above LargeMessageSize.
 var largeMessages = make(chan struct{}, MaxLargeMessages)
 
 // limitReader returns errMessageTooLarge when more than limit bytes are read
-// between two calls to reset. When slots is set, a read past small bytes
+// between two calls to reset. When slots is set, reading past small bytes
 // first takes a slot, which release gives back.
 type limitReader struct {
 	r     io.Reader
@@ -201,7 +192,6 @@ func (l *limitReader) acquire() error {
 	return nil
 }
 
-// release gives back the slot that the current message holds, if any.
 func (l *limitReader) release() {
 	if !l.held {
 		return
@@ -214,7 +204,7 @@ func (l *limitReader) release() {
 	}
 }
 
-// size returns the number of bytes read since the last reset.
+// size returns the bytes read since the last reset.
 func (l *limitReader) size() int64 {
 	return l.limit - l.n
 }
@@ -224,13 +214,11 @@ func (l *limitReader) reset() {
 	l.n = l.limit
 }
 
-// rateLimiter allows one event for each key in each refuseLogInterval.
 type rateLimiter struct {
 	mu   sync.Mutex
 	last map[string]time.Time
 }
 
-// refusals limits the log entries for refused or malformed client requests.
 var refusals rateLimiter
 
 func (r *rateLimiter) allow(key string) bool {
@@ -263,8 +251,7 @@ func warnLimited(key, format string, arg ...interface{}) {
 	}
 }
 
-// recoverConn recovers a panic in a connection handler, logs it, and closes
-// the connection. It must be deferred directly.
+// recoverConn must be deferred directly.
 func recoverConn(what string, conn io.Closer) {
 	if r := recover(); r != nil {
 		log.Error("%v: recovered from panic: %v\n%s", what, r, debug.Stack())
@@ -281,7 +268,6 @@ func truncate(s string, n int) string {
 	return s
 }
 
-// validField reports whether s is a short, printable identifier.
 func validField(s string, max int) bool {
 	if len(s) > max {
 		return false
@@ -318,8 +304,8 @@ func validFileName(name string) bool {
 	return len(name) <= maxNameLen && !strings.ContainsRune(name, 0) && filepath.IsLocal(name) && filepath.Clean(name) != "."
 }
 
-// ValidPipeName reports whether the server accepts name as the name of a pipe
-// from a client.
+// ValidPipeName reports whether the server accepts name as a pipe name from a
+// client.
 func ValidPipeName(name string) bool {
 	return name != "" && validField(name, maxFieldLen) && !strings.Contains(name, "/")
 }
@@ -329,11 +315,10 @@ func ValidTag(k, v string) bool {
 	return validField(k, maxFieldLen) && validValue(v, maxTagValueLen)
 }
 
-// FitTags returns the tags that a client can send in one message, also in its
-// handshake. The server closes the connection for a tag that it does not
-// accept, or for more tags than fit. The client keeps its tags after a refused
-// handshake, so without this limit it could never connect again. The result
-// has at least one tag if one of the tags is valid.
+// FitTags returns the tags that a client can send in one message, handshake
+// included, at least one if any is valid. The server closes the connection
+// over a tag it doesn't accept or over too many, and the client keeps its tags,
+// so without this it could never connect again.
 func FitTags(tags map[string]string) map[string]string {
 	res := make(map[string]string)
 
@@ -414,14 +399,13 @@ func validateClient(cl *Client) error {
 	}
 	for _, r := range cl.Responses {
 		if r == nil || r.ID < 0 {
-			return invalidf("response")
+			return invalidf("empty response or negative ID")
 		}
 	}
 
 	return nil
 }
 
-// uuidMatches reports whether claimed is expected or its mangled form.
 func uuidMatches(claimed, expected string) bool {
 	if strings.EqualFold(claimed, expected) {
 		return true
@@ -430,7 +414,6 @@ func uuidMatches(claimed, expected string) bool {
 	return uuidRE.MatchString(claimed) && strings.EqualFold(unmangle(claimed), expected)
 }
 
-// vmPolicy returns the cc policy of vm.
 func vmPolicy(vm VM) string {
 	if pv, ok := vm.(ccPolicyVM); ok && pv.CCPolicy() == CCPolicyStrict {
 		return CCPolicyStrict
@@ -445,8 +428,7 @@ type uploadWindow struct {
 	entries int64
 }
 
-// window returns the current upload window of uuid. The caller must hold
-// uploadLock.
+// The caller must hold uploadLock.
 func (s *Server) window(uuid string) *uploadWindow {
 	if s.uploads == nil {
 		s.uploads = make(map[string]*uploadWindow)
@@ -462,8 +444,6 @@ func (s *Server) window(uuid string) *uploadWindow {
 	return w
 }
 
-// chargeUpload counts n bytes against the hourly upload limit of uuid. It
-// returns false when the limit does not allow them.
 func (s *Server) chargeUpload(uuid string, n int64) bool {
 	s.uploadLock.Lock()
 	defer s.uploadLock.Unlock()
@@ -477,8 +457,6 @@ func (s *Server) chargeUpload(uuid string, n int64) bool {
 	return true
 }
 
-// chargeEntries counts n files and directories against the hourly limit of
-// uuid. It returns false when the limit does not allow them.
 func (s *Server) chargeEntries(uuid string, n int64) bool {
 	s.uploadLock.Lock()
 	defer s.uploadLock.Unlock()
@@ -496,8 +474,6 @@ func reverseKey(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// allowReverse records a reverse tunnel that the operator created, so that
-// the strict policy accepts the CONNECT requests that it causes.
 func (c *client) allowReverse(host string, port int) {
 	c.reverseLock.Lock()
 	defer c.reverseLock.Unlock()
@@ -527,7 +503,6 @@ func (c *client) reverseAllowed(host string, port int) bool {
 	return c.reverses[reverseKey(host, port)] > 0
 }
 
-// tunnelPolicy returns the minitunnel policy for requests from c.
 func (s *Server) tunnelPolicy(c *client) minitunnel.Policy {
 	uuid := c.uuid
 

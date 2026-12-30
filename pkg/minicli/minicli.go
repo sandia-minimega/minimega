@@ -365,7 +365,7 @@ func ClearHistory() {
 	history = make([]string, 0)
 }
 
-// Doc generate CLI documentation, in JSON format. Hidden handlers are omitted.
+// Doc generate CLI documentation, in JSON format.
 func Doc() (string, error) {
 	bytes, err := json.Marshal(visibleHandlers(handlers))
 	return string(bytes), err

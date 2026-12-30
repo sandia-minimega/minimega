@@ -29,10 +29,10 @@ concurrency:
 
 env:
   FC_VERSION: v1.17.0
-  # sha256 of firecracker-${FC_VERSION}-x86_64.tgz. Change it with FC_VERSION.
+  # sha256 of firecracker-${FC_VERSION}-x86_64.tgz; update it with FC_VERSION.
   FC_TGZ_SHA256: 06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558
-  # Guest kernel and root filesystem from the Firecracker CI artifact bucket.
-  # The bucket listing gives the newest prefix:
+  # Guest kernel and rootfs from the Firecracker CI artifact bucket. List the
+  # bucket to find the newest prefix:
   #   https://s3.amazonaws.com/spec.ccfc.min?list-type=2&prefix=firecracker-ci/&delimiter=/
   FC_CI_BASE: https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci
   FC_CI_ID: 20261105-6ea6634994fa-0
@@ -85,7 +85,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           sudo udevadm settle
           if [ ! -c /dev/kvm ]; then
-            echo "::error::/dev/kvm is not a character device. This runner does not provide KVM."
+            echo "::error::No /dev/kvm: this runner does not provide KVM."
             exit 1
           fi
           if ! python3 -I -c 'import os; os.close(os.open("/dev/kvm", os.O_RDWR))'; then
@@ -118,7 +118,7 @@ jobs:
           printf '%s  %s\n' "$FC_TGZ_SHA256" "$tgz" | sha256sum -c -
           tar -xzf "$tgz"
           rel="release-${FC_VERSION}-x86_64"
-          # minimega refuses binaries in a directory that other users can write; the runner image ships /usr/local/bin as 0777.
+          # minimega refuses binaries in a directory that others can write, and the runner image ships /usr/local/bin as 0777.
           sudo chmod 0755 /usr/local /usr/local/bin
           sudo install -o root -g root -m 0755 "${rel}/firecracker-${FC_VERSION}-x86_64" /usr/local/bin/firecracker
           sudo install -o root -g root -m 0755 "${rel}/jailer-${FC_VERSION}-x86_64" /usr/local/bin/jailer
@@ -219,12 +219,12 @@ jobs:
       - name: Run smoke tests
         env:
           FS: ${{ matrix.fs }}
-          # On the AWS-hosted runners (nested KVM on Intel), 100 VMs at the same time can fail with KVM_EXIT_FAIL_ENTRY.
+          # Booting 100 VMs at once can fail with KVM_EXIT_FAIL_ENTRY on the AWS-hosted runners (nested KVM on Intel).
           # https://github.blog/changelog/2026-10-28-github-actions-adds-multi-cloud-compute-to-improve-reliability/
           RATE_VMS: "25"
         run: sudo -E bash tests/firecracker/smoke.sh "${RUNNER_TEMP}/guest"
 
-      # The smoke test ends with nuke, which stops minimega.
+      # The smoke tests end with nuke, so minimega is stopped by now.
       - name: Run systemd service test
         timeout-minutes: 10
         env:
@@ -243,7 +243,7 @@ jobs:
             shift
             "$@" > "${d}/${out}" 2>&1
           }
-          # first: a minimega that does not answer must not cost the logs
+          # copy the logs first, in case minimega hangs on the commands below
           sudo cp "$MM_LOG" /tmp/mm.stdout /tmp/mm-service.log "$d/"
           save service-journal.txt sudo journalctl --no-pager -u mmfc-test.service
           save vm-info.txt sudo timeout 30 bin/minimega -base "$MM_BASE" -e 'vm info'

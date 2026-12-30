@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# Check that the Firecracker VMs of a minimega systemd service stop with the
-# service: when minimega is killed, and when the service stops.
+# Check that Firecracker VMs stop with the minimega systemd service, both when
+# minimega is killed and when the service is stopped.
 #
 # Usage: sudo -E service.sh <workdir>
 #
 # The script starts minimega as the transient unit mmfc-test.service, with the
-# settings of misc/daemon/minimega.service that stop the VMs. No other minimega
-# can run at the same time. The script leaves the unit stopped, and keeps the
-# base directory.
+# settings from misc/daemon/minimega.service that stop the VMs. No other
+# minimega can be running. It leaves the unit stopped and keeps the base
+# directory.
 #
 # <workdir> holds vmlinux and rootfs.qcow2 from prepare-guest.sh.
 #
@@ -18,7 +18,7 @@
 #   MM_LOG   minimega -logfile (default: /tmp/mm-service.log)
 #   FC_DIR   minimega -firecracker-dir (default: /var/lib/mmfc)
 #
-# Requirements: root, KVM, Open vSwitch, systemd 244 or later, and cgroup v2.
+# Needs root, KVM, Open vSwitch, systemd 244 or later, and cgroup v2.
 
 set -euo pipefail
 
@@ -47,10 +47,10 @@ HOST_TAP=""
 
 TMP="$(mktemp -d)"
 
-# Set when the script starts the unit, so that cleanup stops only that unit.
+# Set once the script has started the unit, so cleanup only stops its own unit.
 STARTED=""
 
-# The PIDs of the VMMs of the last launch.
+# VMM PIDs from the last launch_vms.
 VMMS=()
 
 # shellcheck source=tests/firecracker/lib.sh
@@ -91,7 +91,7 @@ proc_cgroup() {
     sed -n 's/^0:://p' "/proc/$1/cgroup"
 }
 
-# start_service starts the unit and waits for the command socket of minimega.
+# start_service starts the unit and waits for minimega to answer.
 start_service() {
     STARTED=1
     timeout 30 systemd-run --quiet --collect --unit="$UNIT" \
@@ -103,12 +103,12 @@ start_service() {
 
     if ! wait_for_quiet 60 mm_answers; then
         journalctl --no-pager -n 50 -u "$UNIT" >&2 || true
-        fail "minimega does not answer 60s after the start of ${UNIT}"
+        fail "minimega is not answering 60s after ${UNIT} started"
     fi
 }
 
-# launch_vms launches and starts VMs svc1 to svc$1. It makes sure that each VMM
-# is below the cgroup of the unit, and puts the PIDs of the VMMs in VMMS.
+# launch_vms launches and starts VMs svc1 to svc$1, checks that each VMM is in
+# a cgroup below the unit, and puts the VMM PIDs in VMMS.
 launch_vms() {
     local n=$1 i id main pid top cgroup
 
@@ -122,7 +122,7 @@ launch_vms() {
     mm "vm start all"
 
     top="$(unit_property ControlGroup)"
-    [[ "$top" == /*/"$UNIT" ]] || fail "${UNIT} has the cgroup '${top}'"
+    [[ "$top" == /*/"$UNIT" ]] || fail "unexpected cgroup for ${UNIT}: '${top}'"
     main="$(unit_property MainPID)"
     cgroup="$(proc_cgroup "$main")"
     [[ "$cgroup" == "${top}/init" ]] || fail "minimega (${main}) is in ${cgroup}, not in ${top}/init"
@@ -159,9 +159,9 @@ done
 MM="$(readlink -f "$MM")"
 [[ -d /run/systemd/system ]] || fail "systemd is not running"
 [[ "$(stat -f -c %T "$CGROUP")" == cgroup2fs ]] || fail "${CGROUP} is not cgroup v2"
-unit_stopped || fail "${UNIT} already runs"
+unit_stopped || fail "${UNIT} is already running"
 if mm_answers; then
-    fail "a minimega already runs with -base ${MM_BASE}"
+    fail "minimega is already running with -base ${MM_BASE}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -175,14 +175,14 @@ step "2. kill minimega"
 
 top="$(unit_property ControlGroup)"
 main="$(unit_property MainPID)"
-# kill sends a PID of 0 to the process group of this script
+# kill -KILL 0 would kill the process group of this script
 [[ "$main" =~ ^[1-9][0-9]*$ ]] || fail "${UNIT} has no main PID: '${main}'"
 kill -KILL "$main"
 wait_for 30 "the VMMs of the killed minimega (${VMMS[*]}) are gone" vmms_gone
 wait_for 30 "${UNIT} is not active" unit_stopped
 wait_for 30 "the cgroup ${top} is gone" path_gone "${CGROUP}${top}"
 if mm_answers; then
-    fail "minimega runs again after SIGKILL, so this check proves nothing"
+    fail "minimega is running again after SIGKILL, so this check proves nothing"
 fi
 if no_leftovers; then
     fail "the killed minimega left no host objects, so the next check proves nothing"
@@ -200,7 +200,7 @@ launch_vms 1
 # ---------------------------------------------------------------------------
 step "4. stop the service"
 
-timeout 60 systemctl stop "$UNIT" || fail "systemctl stop ${UNIT} failed, or did not end in 60s"
+timeout 60 systemctl stop "$UNIT" || fail "systemctl stop ${UNIT} failed or timed out after 60s"
 wait_for 30 "the VMMs of the stopped service (${VMMS[*]}) are gone" vmms_gone
 wait_for 30 "${UNIT} is not active" unit_stopped
 echo "the VMMs stopped with the service"

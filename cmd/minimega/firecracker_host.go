@@ -34,11 +34,9 @@ const (
 	fcNetnsDir = "/var/run/netns"
 )
 
-// fcMinVersion is the oldest Firecracker release that minimega supports.
 var fcMinVersion = fcVersion{1, 17, 0}
 
-// fcRunVersion runs `<path> --version` and returns its output. Tests replace
-// it.
+// Tests replace fcRunVersion.
 var fcRunVersion = func(path string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -47,11 +45,10 @@ var fcRunVersion = func(path string) (string, error) {
 	return string(out), err
 }
 
-// fcPermStat reads the permissions of a binary and its parents. Tests replace
-// it.
+// Tests replace fcPermStat.
 var fcPermStat = os.Stat
 
-// The account files that firecrackerHostInit reads. Tests replace these.
+// Tests replace these.
 var (
 	fcPasswdPath = "/etc/passwd"
 	fcGroupPath  = "/etc/group"
@@ -80,9 +77,8 @@ func (v fcVersion) Less(o fcVersion) bool {
 	return v.Patch < o.Patch
 }
 
-// fcBinaryInfo holds the facts about a Firecracker or jailer binary. Unsafe
-// lists the binary and parent directories that the group or others can write
-// to.
+// fcBinaryInfo describes a Firecracker or jailer binary. Unsafe is the result
+// of fcUnsafePerms.
 type fcBinaryInfo struct {
 	Path    string
 	Version fcVersion
@@ -91,8 +87,6 @@ type fcBinaryInfo struct {
 	Err     error
 }
 
-// fcBinaryEntry caches the facts about one binary. It keeps a result only when
-// the binary has no problem, and only for the same file size and mtime.
 type fcBinaryEntry struct {
 	mu    sync.Mutex
 	ok    bool
@@ -100,13 +94,11 @@ type fcBinaryEntry struct {
 	info  fcBinaryInfo
 }
 
-// fcFileStamp identifies the content of a file by its size and mtime.
 type fcFileStamp struct {
 	size  int64
 	mtime time.Time
 }
 
-// fcStampOf returns the stamp of path, and false when path cannot be read.
 func fcStampOf(path string) (fcFileStamp, bool) {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -120,7 +112,6 @@ func (s fcFileStamp) equal(o fcFileStamp) bool {
 	return s.size == o.size && s.mtime.Equal(o.mtime)
 }
 
-// fcDirInfo holds the facts about the -firecracker-dir directory.
 type fcDirInfo struct {
 	Path       string
 	Exists     bool
@@ -133,15 +124,13 @@ type fcDirInfo struct {
 	Err        error
 }
 
-// fcDirEntry caches the facts about one directory. It keeps a result only when
-// the directory exists and has no problem.
 type fcDirEntry struct {
 	mu   sync.Mutex
 	ok   bool
 	info fcDirInfo
 }
 
-// fcProbeDirFn probes a directory. Tests replace it.
+// Tests replace fcProbeDirFn.
 var fcProbeDirFn = func(dir string) fcDirInfo {
 	return fcProbeDir(dir, unix.Statfs, os.Stat)
 }
@@ -162,24 +151,23 @@ func (d fcDirInfo) Problems() []string {
 }
 
 var (
-	// hostCgroupVersion is the cgroup version of the host, 1 or 2. It is set
-	// once at startup because it cannot change while minimega runs.
+	// hostCgroupVersion is 1 or 2, set once at startup.
 	hostCgroupVersion int
 
-	// fcInstance is a short name for this minimega instance, derived from
-	// -base. It keeps the names of host objects from two instances apart.
+	// fcInstance is instanceName(*f_base). It keeps the host objects of two
+	// minimega instances apart.
 	fcInstance string
 
 	// fcCgroupBase is the cgroup v2 that holds the parent cgroup of the jails,
-	// and fcCgroupDelegated is true when systemd delegated it to minimega. They
-	// are set once at startup, because the first launch moves minimega to a
-	// child cgroup, and a jail must have the same cgroup until its cleanup.
+	// and fcCgroupDelegated is true when systemd delegated it to minimega. Both
+	// are set once at startup: the first launch moves minimega to a child
+	// cgroup, and a jail must keep the same cgroup until its cleanup.
 	fcCgroupBase      = hostCgroupRoot
 	fcCgroupDelegated bool
 )
 
-// firecrackerHostInit caches the host facts that Firecracker VMs use. It does
-// not create any file, directory, or cgroup.
+// firecrackerHostInit caches what Firecracker VMs need to know about the host.
+// It creates nothing on the host.
 func firecrackerHostInit() {
 	hostCgroupVersion = detectCgroupVersion(unix.Statfs)
 	log.Debug("host cgroup version: %v", hostCgroupVersion)
@@ -207,20 +195,20 @@ func firecrackerHostInit() {
 		}
 
 		if names, _ := fcIDOverlaps(string(data), base, base+fcIDRange, f.fields...); len(names) > 0 {
-			log.Warn("%v has IDs in the Firecracker uid range %v-%v: %v", f.path, base, base+fcIDRange-1, strings.Join(names, ", "))
+			log.Warn("%v has IDs in the firecracker uid range %v-%v (see -firecracker-uid-base): %v", f.path, base, base+fcIDRange-1, strings.Join(names, ", "))
 		}
 
 		names, ids := fcIDOverlaps(string(data), lo, hi, f.fields...)
 		if len(names) > 0 {
-			log.Warn("%v has IDs in the Firecracker snapshot gid range %v-%v, and restores do not use these gids: %v", f.path, lo, hi-1, strings.Join(names, ", "))
+			log.Warn("%v has IDs in the firecracker snapshot gid range %v-%v, restores will skip them: %v", f.path, lo, hi-1, strings.Join(names, ", "))
 		}
 		fcSnapGroups.reserve(ids)
 	}
 }
 
-// fcIDOverlaps returns "name:id" for each entry of a passwd or group file
-// with an ID, at one of the field indexes, in [lo, hi). It also returns each
-// ID in the range.
+// fcIDOverlaps returns "name:id" for each entry of a passwd or group file that
+// has an ID in [lo, hi) at one of the field indexes, and every ID it found in
+// the range.
 func fcIDOverlaps(data string, lo, hi uint64, fields ...int) ([]string, []uint64) {
 	var names []string
 	var ids []uint64
@@ -259,7 +247,6 @@ func fcIDOverlaps(data string, lo, hi uint64, fields ...int) ([]string, []uint64
 
 var fcVersionRe = regexp.MustCompile(`v(\d+)\.(\d+)\.(\d+)`)
 
-// parseFCVersion returns the first v<major>.<minor>.<patch> in out.
 func parseFCVersion(out string) (fcVersion, error) {
 	m := fcVersionRe.FindStringSubmatch(out)
 	if m == nil {
@@ -278,8 +265,6 @@ func parseFCVersion(out string) (fcVersion, error) {
 	return v, nil
 }
 
-// elfIsStatic returns true when the ELF file has no PT_INTERP program header
-// and no DT_NEEDED entries.
 func elfIsStatic(r io.ReaderAt) (bool, error) {
 	f, err := elf.NewFile(r)
 	if err != nil {
@@ -301,8 +286,8 @@ func elfIsStatic(r io.ReaderAt) (bool, error) {
 	return len(libs) == 0, nil
 }
 
-// fcUnsafePerms returns a problem for path and each parent directory that the
-// group or others can write to.
+// fcUnsafePerms returns a problem for each of path and its parent directories
+// that the group or others can write to.
 func fcUnsafePerms(path string, stat func(string) (os.FileInfo, error)) []string {
 	var res []string
 
@@ -332,8 +317,8 @@ func fcResolve(path string) string {
 	return path
 }
 
-// fcBinary returns the facts about a binary, a path or a name in PATH. It
-// probes the binary again after a failed probe or when the file changes.
+// fcBinary probes a binary, given as a path or a name in $PATH. Only a result
+// without problems is cached, and only until the file's size or mtime changes.
 func fcBinary(name string) fcBinaryInfo {
 	path, err := exec.LookPath(name)
 	if err != nil {
@@ -393,7 +378,6 @@ func fcProbeBinary(path, resolved string) fcBinaryInfo {
 	return info
 }
 
-// fcCheckBinaries checks that the Firecracker and jailer binaries can run VMs.
 func fcCheckBinaries(fcPath, jailerPath string) (fc, jailer fcBinaryInfo, err error) {
 	fc = fcBinary(fcPath)
 	jailer = fcBinary(jailerPath)
@@ -428,7 +412,6 @@ func fcCheckBinaries(fcPath, jailerPath string) (fc, jailer fcBinaryInfo, err er
 	return fc, jailer, errors.Join(errs...)
 }
 
-// fcFSTypeName returns the name of a statfs f_type value.
 func fcFSTypeName(t int64) string {
 	switch t {
 	case unix.XFS_SUPER_MAGIC:
@@ -444,8 +427,8 @@ func fcFSTypeName(t int64) string {
 	return fmt.Sprintf("0x%x", t)
 }
 
-// fcCheckDir returns the facts about dir. It probes dir again until a probe
-// finds that dir exists and has no problem.
+// fcCheckDir probes dir. The result is cached once dir exists and has no
+// problems.
 func fcCheckDir(dir string) fcDirInfo {
 	dir = filepath.Clean(dir)
 
@@ -497,7 +480,6 @@ func fcProbeDir(dir string, statfs func(string, *unix.Statfs_t) error, stat func
 	return info
 }
 
-// fcProbeReflink returns true when dir supports FICLONE.
 func fcProbeReflink(dir string) (bool, error) {
 	src, err := os.CreateTemp(dir, ".reflink-src-")
 	if err != nil {
@@ -520,15 +502,15 @@ func fcProbeReflink(dir string) (bool, error) {
 	return unix.IoctlFileClone(int(dst.Fd()), int(src.Fd())) == nil, nil
 }
 
-// checkFirecracker reports the host facts for Firecracker VMs. Firecracker is
-// optional, so it only logs.
+// checkFirecracker logs whether the host can run Firecracker VMs. Firecracker
+// is optional, so a problem is only a warning.
 func checkFirecracker() {
 	_, fcErr := exec.LookPath("firecracker")
 	_, jailerErr := exec.LookPath("jailer")
 	_, dirErr := os.Stat(*f_firecrackerDir)
 
 	if fcErr != nil && jailerErr != nil && dirErr != nil {
-		log.Info("firecracker support is not configured: no firecracker or jailer in $PATH and no %v", *f_firecrackerDir)
+		log.Info("no firecracker or jailer in $PATH and no %v, skipping firecracker checks", *f_firecrackerDir)
 		return
 	}
 
@@ -553,7 +535,7 @@ func checkFirecracker() {
 	if hostCgroupVersion == 2 {
 		log.Info("firecracker cgroups are below: %v", fcCgroupBase)
 		if dir, ok := fcCgroupFlag(); !ok {
-			log.Warn("firecracker does not use -cgroup %v, because it is not a cgroup v2 in %v", dir, fcCgroupRoot)
+			log.Warn("firecracker does not use -cgroup %v, it is not a cgroup v2 under %v", dir, fcCgroupRoot)
 		}
 	}
 
@@ -567,7 +549,7 @@ func checkFirecracker() {
 
 	dir := fcCheckDir(*f_firecrackerDir)
 	if !dir.Exists && dir.Err == nil {
-		log.Info("%v does not exist; the first firecracker launch creates it", dir.Path)
+		log.Info("%v does not exist, the first firecracker launch will create it", dir.Path)
 	} else if dir.Exists {
 		log.Info("%v filesystem: %v, reflink: %v", dir.Path, dir.FSType, dir.Reflink)
 		if dir.ReflinkErr != nil {
@@ -580,7 +562,7 @@ func checkFirecracker() {
 
 	for _, p := range []string{"/dev/loop-control", "/dev/mapper/control"} {
 		if _, err := os.Stat(p); err != nil {
-			log.Warn("%v not found; firecracker needs it for disk snapshots without reflink and for vm config inject", p)
+			log.Warn("%v not found, firecracker needs it for disk snapshots without reflink and for vm config inject", p)
 		} else {
 			log.Info("%v found", p)
 		}
@@ -592,7 +574,7 @@ func checkFirecracker() {
 		{"setfacl", "for disks with snapshot false"},
 	} {
 		if path, err := exec.LookPath(b.name); err != nil {
-			log.Warn("%v not found in $PATH; firecracker needs it %v", b.name, b.use)
+			log.Warn("%v not found in $PATH, firecracker needs it %v", b.name, b.use)
 		} else {
 			log.Info("%v found at: %v", b.name, path)
 		}
@@ -610,8 +592,8 @@ func checkFirecracker() {
 // fcMinNofile is the lowest RLIMIT_NOFILE soft limit that does not warn.
 const fcMinNofile = 100000
 
-// fcHostTuning holds the host settings that break or slow a host with many
-// Firecracker VMs. The string fields hold the contents of the named files.
+// fcHostTuning holds the settings that break or slow down a host with many
+// Firecracker VMs.
 type fcHostTuning struct {
 	CgroupVersion int
 	Mounts        string // /proc/self/mounts
@@ -625,9 +607,8 @@ type fcHostTuning struct {
 	RootProcs     string // cgroup.procs of the cgroup root
 }
 
-// fcReadHostTuning reads the host settings. root is the cgroup that holds
-// the parent cgroup of the jails. A file that cannot be read gives an empty
-// string, which no check reports.
+// fcReadHostTuning takes the cgroup that holds the parent cgroup of the jails.
+// An unreadable file gives an empty string, which no check reports.
 func fcReadHostTuning(root string) fcHostTuning {
 	read := func(path string) string {
 		data, _ := os.ReadFile(path)
@@ -656,8 +637,8 @@ func fcReadHostTuning(root string) fcHostTuning {
 	return t
 }
 
-// fcCgroup2Options returns the mount options of the cgroup2 mount at
-// hostCgroupRoot, or of the first cgroup2 mount when none is at hostCgroupRoot.
+// fcCgroup2Options returns the options of the cgroup2 mount at hostCgroupRoot,
+// or else of the first cgroup2 mount.
 func fcCgroup2Options(mounts string) ([]string, bool) {
 	var res []string
 	found := false
@@ -679,8 +660,6 @@ func fcCgroup2Options(mounts string) ([]string, bool) {
 	return res, found
 }
 
-// fcTuningProblems returns the warnings and the information messages for the
-// host settings in t.
 func fcTuningProblems(t fcHostTuning) (warns, infos []string) {
 	if t.CgroupVersion == 2 {
 		if opts, ok := fcCgroup2Options(t.Mounts); ok {
@@ -689,36 +668,35 @@ func fcTuningProblems(t fcHostTuning) (warns, infos []string) {
 				favor = favor || o == "favordynmods"
 			}
 			if !favor {
-				warns = append(warns, "cgroup2 is mounted without favordynmods, so each jailer cgroup change is slow with many VMs; on the host, run: mount -o remount,favordynmods /sys/fs/cgroup")
+				warns = append(warns, "cgroup2 is mounted without favordynmods, which makes launches slow with many VMs; on the host, run: mount -o remount,favordynmods /sys/fs/cgroup")
 			}
 		}
 	}
 
 	if t.NofileOK && t.NofileSoft < fcMinNofile {
-		warns = append(warns, fmt.Sprintf("the open file limit (RLIMIT_NOFILE) is %v; minimega uses several file descriptors for each firecracker VM, so set it to %v or more (in Docker: --ulimit nofile=1048576:1048576)", t.NofileSoft, fcMinNofile))
+		warns = append(warns, fmt.Sprintf("the open file limit is %v, raise it to %v or more (in Docker: --ulimit nofile=1048576:1048576)", t.NofileSoft, fcMinNofile))
 	}
 
 	if strings.Contains(t.THP, "[always]") {
-		warns = append(warns, "transparent hugepages are set to always, which increases the host memory that each small VM uses; set /sys/kernel/mm/transparent_hugepage/enabled to madvise")
+		warns = append(warns, "transparent hugepages are set to always, which wastes host memory on small VMs; run: echo madvise > /sys/kernel/mm/transparent_hugepage/enabled")
 	}
 
 	if strings.TrimSpace(t.KSM) == "1" {
-		warns = append(warns, "KSM is on (/sys/kernel/mm/ksm/run is 1); it uses host CPU to scan guest memory; set it to 0")
+		warns = append(warns, "KSM is on, which costs host CPU and does nothing for firecracker VMs; run: echo 0 > /sys/kernel/mm/ksm/run")
 	}
 
 	if v, err := strconv.Atoi(strings.TrimSpace(t.OOMScoreAdj)); err == nil && v > -1000 {
-		infos = append(infos, fmt.Sprintf("minimega oom_score_adj is %v, so the OOM killer can stop minimega; a lower value also applies to the KVM VMs and containers that minimega starts, but each firecracker VMM gets 0", v))
+		infos = append(infos, fmt.Sprintf("minimega oom_score_adj is %v, so the OOM killer can kill it; KVM VMs and containers inherit this value, firecracker VMs always get 0", v))
 	}
 
 	if t.CgroupVersion == 2 && t.RootIsChild && !t.RootDelegated && strings.TrimSpace(t.RootProcs) != "" {
-		warns = append(warns, fmt.Sprintf("%v holds processes, so the parent cgroup of the jails cannot enable controllers; move the processes into a child cgroup first (docker/start-minimega.sh does this in a container)", fcCgroupBase))
+		warns = append(warns, fmt.Sprintf("%v holds processes, so minimega cannot enable cgroup controllers for firecracker VMs; move the processes to a child cgroup first (docker/start-minimega.sh does this)", fcCgroupBase))
 	}
 
 	return warns, infos
 }
 
-// detectCgroupVersion returns 2 when the cgroup root is a cgroup2 filesystem,
-// else 1. Hybrid hosts use version 1.
+// detectCgroupVersion returns 1 for a hybrid host.
 func detectCgroupVersion(statfs func(string, *unix.Statfs_t) error) int {
 	var st unix.Statfs_t
 	if err := statfs(hostCgroupRoot, &st); err != nil {
@@ -733,9 +711,6 @@ func detectCgroupVersion(statfs func(string, *unix.Statfs_t) error) int {
 	return 1
 }
 
-// instanceName returns a short, stable name for the minimega instance that
-// uses base: the first 6 hex characters of the SHA-256 of the clean absolute
-// path.
 func instanceName(base string) string {
 	if abs, err := filepath.Abs(base); err == nil {
 		base = abs
@@ -745,7 +720,6 @@ func instanceName(base string) string {
 	return hex.EncodeToString(sum[:])[:6]
 }
 
-// fcParentCgroup returns the name of the parent cgroup for Firecracker VMs.
 func fcParentCgroup() string {
 	return "minimega-fc-" + fcInstance
 }

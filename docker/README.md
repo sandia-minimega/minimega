@@ -132,17 +132,15 @@ docker run --rm -it minimega /opt/minimega/bin/minimega -version
 
 ## Firecracker VMs
 
-The image includes Firecracker and the jailer v1.17.0, and the tools that
-Firecracker VMs need at run time (`acl`, `dmsetup`, `iproute2`, and
-`qemu-utils`). The build needs network access to `github.com` to get
-Firecracker. It checks the SHA-256 of the release tarball against the
-`FIRECRACKER_SHA256` build argument, or against the `.sha256.txt` file of the
-release when `FIRECRACKER_SHA256` is empty. Images of release 3.4.0 and earlier
-do not include Firecracker.
+The image ships with Firecracker and its jailer (v1.17.0) and the tools that
+[Firecracker VMs](../doc/content/articles/firecracker.md) need at run time.
+Images of release 3.4.0 and earlier do not include Firecracker.
 
-To install a different version, set `FIRECRACKER_VERSION`, and set
-`FIRECRACKER_SHA256` to its SHA-256 or to an empty value. To build the image
-without Firecracker, set `FIRECRACKER_VERSION` to an empty value:
+The build downloads the Firecracker release from `github.com` and checks the
+tarball against the `FIRECRACKER_SHA256` build argument, or against the
+`.sha256.txt` file of the release if that argument is empty. For a different
+version, set `FIRECRACKER_VERSION` and `FIRECRACKER_SHA256` together. An empty
+`FIRECRACKER_VERSION` builds the image without Firecracker:
 
 ```bash
 docker build --build-arg FIRECRACKER_VERSION= -t minimega -f docker/Dockerfile .
@@ -168,77 +166,74 @@ docker run -d \
   ghcr.io/sandia-minimega/minimega:latest
 ```
 
-- Use one bind mount for the images (`MM_FILEPATH`) and for the Firecracker
-  directory (`MM_FIRECRACKER_DIR`, default `/var/lib/minimega/firecracker`).
-  minimega puts hard links to the disk images into each jail. A hard link
-  cannot go across two mounts. The bind mount also keeps the VM disk writes
-  out of the overlay2 storage driver.
-- Set the open file limit. minimega uses several file descriptors for each
-  Firecracker VM, so 10,000 VMs need more than 50,000. Docker Engine 29 sets
-  a limit of 1024 in containers. `start-minimega.sh` sets the soft limit to
-  the hard limit and shows a warning when the result is less than 100000.
-- Do not use `--pids-limit`. Each VM adds processes and threads.
-- Do not use a `--memory` value that is less than the total memory of all the
-  VMs.
+- Put the images (`MM_FILEPATH`) and the Firecracker directory
+  (`MM_FIRECRACKER_DIR`, default `/var/lib/minimega/firecracker`) on one bind
+  mount. minimega hard-links disk images into each jail when it can, and a hard
+  link cannot cross mounts. The bind mount also keeps the disk writes of the
+  VMs out of the overlay2 storage driver.
+- Raise the open file limit. minimega uses several file descriptors for each
+  Firecracker VM, so 10,000 VMs need more than 50,000, and Docker Engine 29
+  sets a limit of 1024 in containers. `start-minimega.sh` raises the soft limit
+  to the hard limit and warns if the result is below 100000.
+- Do not set `--pids-limit`, because each VM adds processes and threads, and do
+  not set `--memory` below the total memory of all the VMs.
 
-The `docker-compose.yml` file sets the open file limit and the bind mount for
-`/var/lib/minimega/firecracker`. It uses host networking.
+The [Compose file](#using-docker-compose) already sets the open file limit,
+bind-mounts `/var/lib/minimega/firecracker`, and uses host networking.
 
-### cgroup v2
-
-On cgroup v2, a cgroup that holds processes cannot enable controllers for its
-child cgroups. Before minimega starts, `start-minimega.sh` moves all the
-container processes into the child cgroup `/sys/fs/cgroup/init`. Then it
-enables the `cpu` and `memory` controllers in
-`/sys/fs/cgroup/cgroup.subtree_control`. The parent cgroup of the jails can
-then use these controllers. The script does not change the host root cgroup.
-With `--cgroupns host`, it does this in the cgroup of the Docker container on the
-host, and the parent cgroup of the jails is below that cgroup.
+On a cgroup v2 host, the cgroups of Firecracker VMs go below the cgroup of the
+Docker container, which `start-minimega.sh` sets up as described under
+[Linux containers](#linux-containers).
 
 ## OOM killer
 
 `start-minimega.sh` sets `oom_score_adj` to -1000 for the Open vSwitch
-daemons. Set `MM_OOM_SCORE_ADJ=-1000` to also protect minimega.
+daemons, so the OOM killer leaves them alone. Set `MM_OOM_SCORE_ADJ=-1000` to
+protect minimega the same way.
 
 > [!CAUTION]
-> The VMs that minimega starts get the `oom_score_adj` value of minimega, except
-> Firecracker VMs, which always get 0. With -1000, the OOM killer cannot stop
-> the other VMs either.
+> The VMs that minimega starts inherit its `oom_score_adj`, so with -1000 the
+> OOM killer cannot stop them either. Firecracker VMs are the exception and
+> always get 0.
 
 ## Docker daemon
 
-1. Add `"live-restore": true` to `/etc/docker/daemon.json`. The containers
-   then continue to run when the Docker daemon restarts.
+A restart of the Docker daemon normally stops every container, and all of your
+VMs with it. To keep the containers running through a restart, add
+`"live-restore": true` to `/etc/docker/daemon.json` and run
+`sudo systemctl reload docker`:
 
-   ```json
-   {
-     "live-restore": true
-   }
-   ```
+```json
+{
+  "live-restore": true
+}
+```
 
-2. Reload the Docker daemon: `sudo systemctl reload docker`.
-3. Stop automatic upgrades of the Docker packages. An upgrade can restart the
-   Docker daemon and containerd at a time that you do not control. Upgrade
-   the packages manually instead.
+An automatic upgrade of the Docker packages can restart the Docker daemon and
+containerd in the middle of an experiment, so hold the packages and upgrade
+them by hand:
 
-   ```bash
-   sudo apt-mark hold docker-ce docker-ce-cli containerd.io  # Docker packages
-   sudo apt-mark hold docker.io containerd                   # Ubuntu packages
-   ```
+```bash
+sudo apt-mark hold docker-ce docker-ce-cli containerd.io  # Docker packages
+sudo apt-mark hold docker.io containerd                   # Ubuntu packages
+```
 
 ## Host settings
 
-minimega shows a `firecracker host tuning` warning at startup for each of the
-first three settings that is not correct. It does not check the other settings.
+These settings matter on a host that runs many Firecracker VMs. minimega logs a
+`firecracker host tuning` warning at startup for each of the first three that
+is not set this way, and does not check the other two.
 
-- Mount cgroup v2 with `favordynmods`. Without it, each cgroup change of the
-  jailer is slow when many VMs run. Do this again after each boot:
+- Mount cgroup v2 with `favordynmods`, or each cgroup change of the jailer gets
+  slow with many VMs. Run this again after each boot:
   `sudo mount -o remount,favordynmods /sys/fs/cgroup`
-- Set transparent hugepages to `madvise`:
+- Set transparent hugepages to `madvise`, because `always` makes each small VM
+  use more host memory:
   `echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`
-- Stop KSM: `echo 0 | sudo tee /sys/kernel/mm/ksm/run`
-- Stop systemd-udevd from setting a MAC address on each new minimega
-  interface. Write this to `/etc/systemd/network/10-minimega.link`, then run
+- Turn off KSM, which costs host CPU and does nothing for Firecracker VMs:
+  `echo 0 | sudo tee /sys/kernel/mm/ksm/run`
+- Stop systemd-udevd from setting a MAC address on each new minimega tap.
+  Write this to `/etc/systemd/network/10-minimega.link`, then run
   `sudo udevadm control --reload`:
 
   ```ini
@@ -249,8 +244,8 @@ first three settings that is not correct. It does not check the other settings.
   MACAddressPolicy=none
   ```
 
-- When Open vSwitch runs on the host, set `OOMScoreAdjust=-1000` in a
-  systemd drop-in file for `ovs-vswitchd.service` and `ovsdb-server.service`.
+- If Open vSwitch runs on the host, set `OOMScoreAdjust=-1000` in a systemd
+  drop-in file for `ovs-vswitchd.service` and `ovsdb-server.service`.
 
 ## Extras
 
@@ -365,8 +360,7 @@ MM_FIRECRACKER_START_PARALLEL=0
 MM_OOM_SCORE_ADJ=
 ```
 
-`MM_OOM_SCORE_ADJ` is empty by default, so the script does not change the
-`oom_score_adj` of minimega. See [OOM killer](#oom-killer).
+See [OOM killer](#oom-killer) for `MM_OOM_SCORE_ADJ`.
 
 The defaults set for miniweb are:
 
@@ -378,8 +372,8 @@ MINIWEB_APPEND=
 MINIWEB_ENABLED=true
 ```
 
-Set `MINIWEB_ENABLED=false` to not start miniweb. With a value other than
-`true` or `false`, the script stops before it starts any service.
+Set `MINIWEB_ENABLED=false` to run without miniweb. Any value other than `true`
+or `false` is an error, and the script exits before it starts anything.
 
 The default miniweb root contains the bundled documentation under `docs/`.
 When `MINIWEB_ROOT` points elsewhere, the documentation remains available

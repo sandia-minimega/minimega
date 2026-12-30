@@ -181,7 +181,7 @@ func TestFCSave(t *testing.T) {
 	}
 	dst := filepath.Join(dir, "fc1snap")
 
-	if err := vm.Save(dst); err == nil || !strings.Contains(err.Error(), "needs a vm in running or paused") {
+	if err := vm.Save(dst); err == nil || !strings.Contains(err.Error(), "needs a running or paused vm") {
 		t.Errorf("Save() in BUILDING = %v, want state error", err)
 	}
 
@@ -411,7 +411,7 @@ func TestFCSave(t *testing.T) {
 		t.Fatalf("Kill() = %v", err)
 	}
 	waitFCState(t, vm, VM_QUIT)
-	if err := vm.Save(dst); err == nil || !strings.Contains(err.Error(), "needs a vm in running or paused") {
+	if err := vm.Save(dst); err == nil || !strings.Contains(err.Error(), "needs a running or paused vm") {
 		t.Errorf("Save() in QUIT = %v, want state error", err)
 	}
 }

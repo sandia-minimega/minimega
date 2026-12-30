@@ -33,19 +33,18 @@ const (
 	// MMIO64_MEM_SIZE
 	fcMMIO64Size = 256 << 30
 
-	// PAST_64BITS_MMIO_SIZE, the size of the memory past the 64-bit MMIO gap
+	// PAST_64BITS_MMIO_SIZE, the memory past the 64-bit MMIO gap
 	fcPast64Size = 512 << 30
 )
 
-// fcMemDumpArch is the host architecture. Tests replace it.
+// Tests replace fcMemDumpArch.
 var fcMemDumpArch = runtime.GOARCH
 
-// fcMemDumpSnapshot creates a full snapshot through c. Tests replace it.
+// Tests replace fcMemDumpSnapshot.
 var fcMemDumpSnapshot = func(ctx context.Context, c *fcClient, statePath, memPath string) error {
 	return c.CreateSnapshot(ctx, statePath, memPath)
 }
 
-// fcMemDumps holds the latest memory dump of each Firecracker VM, by VM ID.
 var fcMemDumps = &fcExportRegistry{m: map[int]*fcExport{}}
 
 // fcMemDumpInfo is the content of the JSON file next to a raw memory dump.
@@ -58,7 +57,7 @@ type fcMemDumpInfo struct {
 	Regions            []memRegion `json:"regions"`
 }
 
-// fcMemDump is one memory dump after its snapshot.
+// fcMemDump is a memory dump whose snapshot has been written.
 type fcMemDump struct {
 	job     *fcExport
 	mem     string
@@ -66,13 +65,11 @@ type fcMemDump struct {
 	info    fcMemDumpInfo
 }
 
-// fcMemoryRegions returns the guest memory regions of a Firecracker VM with
-// memMiB of memory on an x86_64 host, as arch_memory_regions of Firecracker
-// v1.17 computes them. Offset is the position of each region in the snapshot
-// memory file, which holds the regions back to back. It returns an error for a
-// size that the layout does not cover. The layout does not depend on the PCI
-// transport. minimega does not enable memory hotplug, so the layout has no
-// hotplug region.
+// fcMemoryRegions returns the guest memory regions on x86_64, as
+// arch_memory_regions of Firecracker v1.17 computes them. Offset is where each
+// region starts in the snapshot memory file, which holds the regions back to
+// back. The layout is the same with or without the PCI transport, and has no
+// hotplug region because minimega does not enable memory hotplug.
 func fcMemoryRegions(memMiB uint64) ([]memRegion, error) {
 	const limit = fcMMIO32Start + (fcMMIO64Start - fcMMIO32Start - fcMMIO32Size) + fcPast64Size
 
@@ -80,7 +77,7 @@ func fcMemoryRegions(memMiB uint64) ([]memRegion, error) {
 		return nil, errors.New("memory size is 0")
 	}
 	if memMiB > limit>>20 {
-		return nil, fmt.Errorf("memory dumps of firecracker VMs support at most %d MiB of memory", limit>>20)
+		return nil, fmt.Errorf("firecracker memory dumps support at most %d MiB of memory", limit>>20)
 	}
 
 	var regions []memRegion
@@ -110,28 +107,26 @@ func fcMemoryRegions(memMiB uint64) ([]memRegion, error) {
 	return regions, nil
 }
 
-// fcMemDumpTimeout returns how long a snapshot of memMiB of memory can take:
-// one minute, plus 30 seconds for each GiB.
+// One minute, plus 30 seconds per GiB.
 func fcMemDumpTimeout(memMiB uint64) time.Duration {
 	return time.Minute + time.Duration(memMiB)*30*time.Second/1024
 }
 
-// MemoryDump starts a dump of the guest memory to dst in format elf or raw.
+// MemoryDump starts a dump of the guest memory to dst, in elf or raw format.
 // It pauses a running VM while Firecracker writes a full snapshot, then
-// resumes it. It returns before minimega writes dst, which vm memory-dump
-// with no arguments reports.
+// resumes it. dst is written in the background.
 func (vm *FirecrackerVM) MemoryDump(dst, format string) error {
 	if format != "elf" && format != "raw" {
 		return fmt.Errorf("invalid memory dump format: %v", format)
 	}
 
-	// HasClient takes a ron lock, so it runs without vm.lock.
+	// HasClient takes a ron lock, so call it without vm.lock.
 	vm.lock.Lock()
 	cc, uuid := vm.cc, vm.UUID
 	vm.lock.Unlock()
 
 	if s, ok := cc.(interface{ HasClient(string) bool }); ok && s.HasClient(uuid) {
-		log.Warn("vm %v: the memory dump resets the vsock connections of the guest, so cc commands, file transfers, and tunnels in progress fail", vm.ID)
+		log.Warn("vm %v: memory dump resets the guest's vsock connections, so cc commands, file transfers, and tunnels in progress will fail", vm.ID)
 	}
 
 	vm.lock.Lock()
@@ -146,21 +141,18 @@ func (vm *FirecrackerVM) MemoryDump(dst, format string) error {
 	return nil
 }
 
-// startMemoryDump records a dump of the VM in fcMemDumps and writes the
-// snapshot memory file of the dump.
-//
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) startMemoryDump(dst, format string) (*fcMemDump, error) {
 	switch vm.State {
 	case VM_RUNNING, VM_PAUSED:
 	default:
-		return nil, fmt.Errorf("vm %v is %v: vm memory-dump needs a vm in running or paused", vm.Name, vm.State)
+		return nil, fmt.Errorf("vm %v is %v: vm memory-dump needs a running or paused vm", vm.Name, vm.State)
 	}
 	if vm.client == nil {
 		return nil, vmNotRunning(vm.Name)
 	}
 	if fcMemDumpArch != "amd64" {
-		return nil, fmt.Errorf("memory dumps of firecracker VMs need an x86_64 host, not %v", fcMemDumpArch)
+		return nil, fmt.Errorf("firecracker memory dumps need an x86_64 host, not %v", fcMemDumpArch)
 	}
 
 	regions, err := fcMemoryRegions(vm.Memory)
@@ -187,7 +179,7 @@ func (vm *FirecrackerVM) startMemoryDump(dst, format string) (*fcMemDump, error)
 
 	prev, err := fcMemDumps.start(job)
 	if err != nil {
-		return nil, fmt.Errorf("vm %v already has a memory-dump in progress", vm.Name)
+		return nil, fmt.Errorf("vm %v already has a memory dump in progress", vm.Name)
 	}
 
 	if format == "raw" {
@@ -208,9 +200,8 @@ func (vm *FirecrackerVM) startMemoryDump(dst, format string) (*fcMemDump, error)
 	return &fcMemDump{job: job, mem: mem, regions: regions, info: info}, nil
 }
 
-// snapshotMemory pauses a running VM, writes a full snapshot to /out in the
-// jail, and resumes the VM. It moves the memory file into the instance
-// directory, removes the state file, and returns the path of the memory file.
+// snapshotMemory returns the path of the memory file, which it moves into the
+// instance directory.
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) snapshotMemory() (string, error) {
@@ -240,7 +231,7 @@ func (vm *FirecrackerVM) snapshotMemory() (string, error) {
 			os.Remove(hostMem)
 			return "", vm.setErrorf("unable to resume: %v", err2)
 		}
-		log.Info("vm %v: memory-dump paused the VM for %v", vm.ID, time.Since(start))
+		log.Info("vm %v: memory dump paused the VM for %v", vm.ID, time.Since(start))
 	}
 
 	if err != nil {
@@ -256,8 +247,6 @@ func (vm *FirecrackerVM) snapshotMemory() (string, error) {
 	return dst, nil
 }
 
-// fcMemDumpMove renames src to dst. When they are on different filesystems,
-// it copies src to dst and removes src.
 func fcMemDumpMove(src, dst string, progress func(float64)) error {
 	err := os.Rename(src, dst)
 	if err == nil {
@@ -278,8 +267,6 @@ func fcMemDumpMove(src, dst string, progress func(float64)) error {
 	return os.Remove(src)
 }
 
-// fcFinishMemoryDump writes the destination of d, then removes the memory
-// file of d.
 func fcFinishMemoryDump(d *fcMemDump) {
 	err := fcWriteMemoryDump(d)
 
@@ -288,7 +275,7 @@ func fcFinishMemoryDump(d *fcMemDump) {
 	}
 
 	if err != nil {
-		log.Error("vm %v: memory-dump to %v failed: %v", d.job.ID, d.job.Dst, err)
+		log.Error("vm %v: memory dump to %v failed: %v", d.job.ID, d.job.Dst, err)
 		d.job.finish(fcExportFailed)
 		return
 	}
@@ -297,9 +284,8 @@ func fcFinishMemoryDump(d *fcMemDump) {
 	d.job.finish(fcExportCompleted)
 }
 
-// fcWriteMemoryDump writes the destination of d from its memory file: an ELF
-// core file, or the memory file itself and a JSON file with the region map.
-// It writes temporary files and renames them into place.
+// fcWriteMemoryDump writes either an ELF core file, or the memory file itself
+// plus a JSON file with the region map.
 func fcWriteMemoryDump(d *fcMemDump) error {
 	fcLaunchSem.Acquire()
 	defer fcLaunchSem.Release()
@@ -314,7 +300,7 @@ func fcWriteMemoryDump(d *fcMemDump) error {
 		return err
 	}
 	if uint64(fi.Size()) != total {
-		return fmt.Errorf("memory file is %d bytes, but the memory layout of %d MiB has %d bytes", fi.Size(), d.info.MemoryMiB, total)
+		return fmt.Errorf("memory file is %d bytes, but a %d MiB VM should have %d", fi.Size(), d.info.MemoryMiB, total)
 	}
 
 	dst := d.job.Dst
@@ -374,7 +360,6 @@ func fcWriteMemoryDump(d *fcMemDump) error {
 	return nil
 }
 
-// fcMemDumpELF writes the ELF core file dst from the memory file src.
 func fcMemDumpELF(src, dst string, regions []memRegion, progress func(float64)) error {
 	in, err := os.Open(src)
 	if err != nil {

@@ -4,14 +4,14 @@
 #
 # Usage: build-rootfs.sh <out-dir> [--miniccc <path>] [--busybox <path>]
 #
-# The root tree has a static BusyBox (from the Alpine busybox-static package)
-# with its applet links, /init, a minimal /etc, the udhcpc event script, and a
-# static miniccc in /usr/local/bin. The script writes <out-dir>/rootfs.squashfs
-# and <out-dir>/rootfs.ext4 and prints their sizes.
+# The image has a static BusyBox with its applet links, /init, a minimal /etc,
+# the udhcpc event script, and a static miniccc in /usr/local/bin. BusyBox
+# comes from the Alpine busybox-static package unless --busybox is given, and
+# miniccc is built from this repository with "go build" unless --miniccc is
+# given. The script writes <out-dir>/rootfs.squashfs and <out-dir>/rootfs.ext4.
 #
-# Without --miniccc, the script builds a static miniccc from this repository
-# with "go build". The image work runs in a Docker container from
-# ALPINE_IMAGE. On Alpine Linux as root, it runs on the host instead.
+# The build runs in a Docker container from ALPINE_IMAGE, or on the host when
+# run as root on Alpine Linux.
 
 set -euo pipefail
 
@@ -28,8 +28,8 @@ usage() {
     exit 2
 }
 
-# stage builds the images. It runs as root on Alpine. /in holds the inputs and
-# /out gets the images.
+# stage builds the images in $2 from the inputs in $1. It runs as root on
+# Alpine.
 stage() {
     local in="$1" out="$2" root
     root="$(mktemp -d)"

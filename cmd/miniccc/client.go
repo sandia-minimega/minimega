@@ -27,9 +27,8 @@ var client struct {
 	ron.Client // embed
 	sync.Mutex // embed
 
-	// claim is the UUID in the handshake: the -uuid flag or the guest's own
-	// UUID. It is empty on a host-bound channel, so that the host sets the
-	// UUID of the VM that the channel is bound to on every connection.
+	// claim is the UUID we send in the handshake. If it is empty, the host
+	// fills in the VM's UUID on every connection.
 	claim string
 
 	Processes map[int]*Process
@@ -59,8 +58,8 @@ type session struct {
 
 	files chan *ron.Message
 
-	// uuid is the UUID of the client on this connection, guarded by
-	// client.Lock. It is empty before the ack of the handshake.
+	// uuid is the client UUID on this connection, empty until the server acks
+	// the handshake. Guarded by client.Lock.
 	uuid string
 
 	// mu guards pending. pending holds the commands that did not start, in
@@ -220,7 +219,7 @@ func (s *session) takeCommands(old *session) {
 	s.queue(taken...)
 }
 
-// forget drops the commands that did not start.
+// forget drops the commands that have not started.
 func (s *session) forget() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -322,11 +321,9 @@ func resolveClientUUID(configured string, discover func() string) string {
 	return discover()
 }
 
-// ackHandshake returns the client UUID after the server acknowledged the
-// handshake. A client that claimed no UUID takes the one in the ack. That UUID
-// can change between connections, for example when a VM snapshot is restored
-// into another VM. The queued state then belongs to the other VM: the commands
-// of this one can have the same IDs. ackHandshake drops that state.
+// When the UUID in the ack changes between connections (say a snapshot was
+// restored into another VM), everything queued belongs to the old VM, whose
+// command IDs can collide with ours, so ackHandshake drops it.
 func ackHandshake(ack *ron.Client, s *session) string {
 	client.Lock()
 	defer client.Unlock()
@@ -335,7 +332,7 @@ func ackHandshake(ack *ron.Client, s *session) string {
 		if client.UUID == "" {
 			log.Debug("adopted host-bound UUID: %v", ack.UUID)
 		} else {
-			log.Info("cc channel now bound to %v", ack.UUID)
+			log.Info("UUID changed to %v, dropping queued responses, tags, and commands", ack.UUID)
 
 			client.Responses = nil
 			clear(client.Tags)
@@ -348,7 +345,6 @@ func ackHandshake(ack *ron.Client, s *session) string {
 	return client.UUID
 }
 
-// clientUUID returns the client UUID.
 func clientUUID() string {
 	client.Lock()
 	defer client.Unlock()
@@ -459,8 +455,8 @@ func sendOn(done <-chan struct{}, m *ron.Message) error {
 }
 
 // appendResponse allows a client to post a *Response to a given command. The
-// response will be queued until the next heartbeat. s is the session that ran
-// the command. If the client has another UUID now, the response is dropped.
+// response will be queued until the next heartbeat, or dropped if the client's
+// UUID has changed since s ran the command.
 func appendResponse(r *ron.Response, s *session) {
 	log.Debug("response: %v", r.ID)
 
@@ -468,7 +464,7 @@ func appendResponse(r *ron.Response, s *session) {
 	defer client.Unlock()
 
 	if s.uuid != "" && s.uuid != client.UUID {
-		log.Info("dropped response %v: the command ran for %v", r.ID, s.uuid)
+		log.Info("dropped response %v: command ran for old UUID %v", r.ID, s.uuid)
 		return
 	}
 

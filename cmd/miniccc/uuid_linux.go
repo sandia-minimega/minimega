@@ -40,20 +40,18 @@ func readLinuxUUID(readFile func(string) ([]byte, error)) (string, error) {
 	return "", fmt.Errorf("no usable VM UUID source (%s)", strings.Join(errors, "; "))
 }
 
-// hostBoundChannel reports whether the host binds the connection to one VM
-// and sets the UUID of that VM in the handshake.
+// hostBoundChannel reports whether the host ties the connection to one VM and
+// supplies that VM's UUID in the handshake.
 func hostBoundChannel() bool {
 	return *f_serial != "" || *f_family == "vsock"
 }
 
-// getUUID returns the UUID that miniccc claims when -uuid is not set.
 func getUUID() string {
 	return guestUUID(ioutil.ReadFile)
 }
 
-// guestUUID returns the DMI UUID of the guest, or an empty UUID on a
-// host-bound channel. A UUID in guest memory stays the same when a snapshot
-// is restored into another VM, but the host sets the UUID of the restored VM.
+// guestUUID returns "" on a host-bound channel, because the guest's DMI UUID
+// goes stale when a snapshot is restored into another VM.
 func guestUUID(readFile func(string) ([]byte, error)) string {
 	if hostBoundChannel() {
 		log.Debug("requesting host-bound identity")

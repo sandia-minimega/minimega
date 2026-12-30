@@ -132,8 +132,6 @@ func ovsAddPort(bridge, tap string, vlan int, host bool) error {
 	return nil
 }
 
-// ovsAddPortError returns the error for an add-port of one port that failed
-// with err: errAlreadyExists when the port is already on this bridge.
 func ovsAddPortError(bridge, tap string, err error) error {
 	if ovsCommandError(err) {
 		if br, err2 := ovsPortBridge(tap); err2 == nil && br == bridge {
@@ -172,10 +170,9 @@ func ovsDelPort(bridge, tap string) error {
 	return nil
 }
 
-// ListSystemPorts returns the names of the Open vSwitch ports on all bridges
-// that are network devices of the host, such as the taps of VMs. It omits the
-// ports that Open vSwitch makes itself: host taps, tunnels, and bridges. It also
-// omits bonds.
+// ListSystemPorts returns the names of the Open vSwitch ports, on all bridges,
+// that are host network devices such as VM taps. Ports that Open vSwitch
+// creates itself (host taps, tunnels, bridges) and bonds are left out.
 func ListSystemPorts() ([]string, error) {
 	rows, err := ovsList("Port", "name")
 	if err != nil {
@@ -204,9 +201,8 @@ func ListSystemPorts() ([]string, error) {
 	return ports, nil
 }
 
-// DeletePorts removes the Open vSwitch ports from their bridges, in one
-// transaction unless the argument list is longer than ovsBatchArgBytes. A port
-// that does not exist is not an error.
+// DeletePorts removes the Open vSwitch ports from their bridges. A missing
+// port is not an error.
 func DeletePorts(ports []string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -224,7 +220,7 @@ func DeletePorts(ports []string) error {
 			n++
 		}
 
-		// The error of ovsCmdWrapper has all the arguments.
+		// ovsCmdWrapper would put every argument in the error
 		if out, err := ovsExec(args); err != nil {
 			errs = append(errs, fmt.Errorf("remove %v ports failed: %v: %w", n, strings.TrimSpace(out), err))
 		}

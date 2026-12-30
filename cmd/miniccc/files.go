@@ -19,9 +19,9 @@ import (
 )
 
 // sendFiles reads the files and sends them in multiple chunks to the server.
-// It tries every file and returns all errors. The files go only to the
-// connection of s: the next connection can be for another VM. If it is for the
-// same VM, the server sends the command again.
+// It tries every file and returns all errors. The files only go out on s's
+// connection: the next one could be for another VM, and the same VM gets the
+// command again anyway.
 func sendFiles(ID int, files []string, s *session) error {
 	var errs []error
 

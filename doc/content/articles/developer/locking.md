@@ -60,8 +60,10 @@ on the `VMs` type handle locking automatically. Developers should not range over
 the `VMs` map or access a VM by key -- these functionalities should only be
 performed by the exported functions.
 
-`Launch` does not hold `vmLock` while the VMs launch. `Apply` waits for the
-launching VMs that match its target, so do not call `Apply` from a launch.
+`Launch` only holds `vmLock` to reserve the names and IDs of the new VMs, not
+while they launch. `Apply` waits for any launching VMs that match its target, so
+it should not be called from within a launch, where it can end up waiting on
+itself.
 
 #### `VM.lock`
 
@@ -81,9 +83,9 @@ channel.
 #### `containerInitLock`
 
 `containerInitLock` ensures that we only initialize the container environment
-for minimega once, when we try to launch the first container. The first launch of
-a Firecracker VM also holds it, because both launches can move minimega to the
-child cgroup `init`.
+for minimega once, when we try to launch the first container. The first
+Firecracker launch takes it too, since both can move minimega into the `init`
+child cgroup.
 
 #### `namespaceLock`
 

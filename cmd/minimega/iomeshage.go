@@ -26,10 +26,9 @@ const (
 var (
 	iom *iomeshage.IOMeshage
 
-	// iomDiskInfo is diskInfo. Tests replace it.
+	// iomDiskInfo is diskInfo, replaced in tests
 	iomDiskInfo = diskInfo
 
-	// iomBackings keeps the backing file of each file that iomHelper read.
 	iomBackings = newStatCache[string]()
 )
 
@@ -252,8 +251,8 @@ func iomRel(file string) (string, error) {
 	return strings.TrimPrefix(file, string(filepath.Separator)), nil
 }
 
-// iomBackingFile returns the backing file of dst, and false when qemu-img
-// cannot read dst. It runs qemu-img again only when dst changes.
+// iomBackingFile returns the backing file of dst, or false if qemu-img cannot
+// read dst. The result is cached until dst changes.
 func iomBackingFile(dst string) (string, bool) {
 	if backing, ok := iomBackings.get(dst); ok {
 		return backing, true

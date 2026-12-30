@@ -210,7 +210,7 @@ func TestFCLaunchStageFailures(t *testing.T) {
 				return nil
 			})
 
-			// More launches than the in-flight bound and each stage limit.
+			// More launches than the in-flight limit and each stage limit.
 			vms, errs := launchFCVMs(t, f, 6)
 			for i, err := range errs {
 				if err == nil || !strings.Contains(err.Error(), fail.Error()) {
@@ -265,7 +265,7 @@ func TestFCRelaunchUsesOnlyVMMStage(t *testing.T) {
 	}
 	waitFCState(t, vm, VM_QUIT)
 
-	// A relaunch that waits for the in-flight bound, the disk stage, or the
+	// A relaunch that waits for the in-flight limit, the disk stage, or the
 	// network stage blocks.
 	st := newFCLaunchStages(1)
 	for _, s := range []*fcStage{st.inflight, st.disk, st.network} {
@@ -297,7 +297,7 @@ func TestFCRelaunchUsesOnlyVMMStage(t *testing.T) {
 }
 
 func TestFCLaunchStageSizes(t *testing.T) {
-	// The limits of the in-flight bound, disk, network, and vmm.
+	// The sizes of inflight, disk, network, and vmm.
 	for p, want := range map[int][4]int{
 		0:  {4, 1, 1, 2},
 		2:  {8, 2, 2, 4},

@@ -28,7 +28,7 @@ generated [command reference](../reference/minimega.md) is authoritative.
   [File management](file.md)). The Android host-tool paths are the exception:
   minimega uses them unchanged on the host.
 - When you launch a VM of one type, minimega ignores the fields of the other
-  types. The launch of a Firecracker VM fails for some KVM fields (see
+  types, except that a Firecracker launch fails on some KVM fields (see
   [Firecracker](#firecracker)).
 
 ## All VM types
@@ -42,7 +42,7 @@ generated [command reference](../reference/minimega.md) is authoritative.
 | `snapshot` | boolean | `true` | Run from a temporary overlay and discard writes, so that many VMs can share one image or filesystem. | [`vm config snapshot`](../reference/minimega.md#vm-config-snapshot) |
 | `uuid` | string | random at launch | System UUID. When set, only one VM can be launched from the template. | [`vm config uuid`](../reference/minimega.md#vm-config-uuid) |
 | `backchannel` | boolean | `true` | Enable the miniccc command-and-control channel. | [`vm config backchannel`](../reference/minimega.md#vm-config-backchannel) |
-| `cc-policy` | string | empty | Policy for tunnel requests from the guest: `strict` or `legacy`. Empty means the default of the VM type: `strict` for Firecracker VMs, and `legacy` for the other types. See [Command and Control (cc)](cc.md#tunnel-requests-from-the-guest). | [`vm config cc-policy`](../reference/minimega.md#vm-config-cc-policy) |
+| `cc-policy` | string | empty | What minimega does with [tunnel requests from the guest](cc.md#tunnel-requests-from-the-guest): `strict` or `legacy`. Empty means `strict` for Firecracker VMs and `legacy` for the other types. | [`vm config cc-policy`](../reference/minimega.md#vm-config-cc-policy) |
 | `tags <key> [value]` | map | empty | Tags applied to every VM launched from the template. `clear vm config tag <key>` removes one. | [`vm config tags`](../reference/minimega.md#vm-config-tags) |
 | `schedule` | hostname | none | Host the scheduler must place the VM on. Cannot be combined with `colocate`. | [`vm config schedule`](../reference/minimega.md#vm-config-schedule) |
 | `colocate` | VM name | none | Place the VM on the same host as another launched or queued VM. Cannot be combined with `schedule`. | [`vm config colocate`](../reference/minimega.md#vm-config-colocate) |
@@ -115,21 +115,21 @@ Android VMs also honor the common fields and, for the backend QEMU, the KVM
 |---|---|---|---|---|
 | `firecracker-path` | host path or name | `firecracker` on `PATH` | Firecracker binary. | [`vm config firecracker-path`](../reference/minimega.md#vm-config-firecracker-path) |
 | `jailer-path` | host path or name | `jailer` on `PATH` | Jailer binary. It must have the same version as the Firecracker binary. | [`vm config jailer-path`](../reference/minimega.md#vm-config-jailer-path) |
-| `firecracker-pci` | boolean | `false` | Use the PCI transport for the devices. The limit is then 31 devices instead of 17. The guest kernel must support PCI. | [`vm config firecracker-pci`](../reference/minimega.md#vm-config-firecracker-pci) |
+| `firecracker-pci` | boolean | `false` | Use the PCI transport, which raises the device limit from 17 to 31. The guest kernel must support PCI. | [`vm config firecracker-pci`](../reference/minimega.md#vm-config-firecracker-pci) |
 | `firecracker-entropy` | boolean | `true` | Add a virtio entropy device. | [`vm config firecracker-entropy`](../reference/minimega.md#vm-config-firecracker-entropy) |
-| `firecracker-scratch` | size | none | Add an empty writable disk of this size as the last disk, for example `64M`. | [`vm config firecracker-scratch`](../reference/minimega.md#vm-config-firecracker-scratch) |
-| `vsock-cid` | integer | `3` | Guest CID of the vsock device, from 3 to 4294967294. VMs can share one value. | [`vm config vsock-cid`](../reference/minimega.md#vm-config-vsock-cid) |
-| `firecracker-snapshot` | path | none | Name of a save that `vm save` wrote, to restore at launch. | [`vm config firecracker-snapshot`](../reference/minimega.md#vm-config-firecracker-snapshot) |
-| `firecracker-clone` | boolean | `false` | Give a VM that loads `firecracker-snapshot` its own MAC addresses and host name. | [`vm config firecracker-clone`](../reference/minimega.md#vm-config-firecracker-clone) |
+| `firecracker-scratch` | size | none | Add an empty writable disk of this size, for example `64M`, as the last disk. | [`vm config firecracker-scratch`](../reference/minimega.md#vm-config-firecracker-scratch) |
+| `vsock-cid` | integer | `3` | Guest CID of the vsock device, from 3 to 4294967294. VMs can share a CID. | [`vm config vsock-cid`](../reference/minimega.md#vm-config-vsock-cid) |
+| `firecracker-snapshot` | path | none | Save from `vm save` to restore at launch, instead of booting. | [`vm config firecracker-snapshot`](../reference/minimega.md#vm-config-firecracker-snapshot) |
+| `firecracker-clone` | boolean | `false` | Give a VM that restores `firecracker-snapshot` its own MAC addresses and hostname. | [`vm config firecracker-clone`](../reference/minimega.md#vm-config-firecracker-clone) |
 | `inject <partition> <src>:<dst> ...` | list | none | Files to copy into the first disk at launch. Partition `0` is the whole disk. `inject delete <partition> <path>` removes a file. | [`vm config inject`](../reference/minimega.md#vm-config-inject) |
 
 Firecracker VMs also use the KVM fields `kernel` (required), `initrd`,
-`append`, and `disks`. A diskspec can end with `,ro`, which attaches the disk
-read-only and is only for Firecracker VMs. The disk interface does not apply.
+`append`, and `disks`. The disk interface is ignored, and a diskspec can end
+with `,ro` to attach the disk read-only, which no other VM type accepts.
 
-A launch fails when `cdrom`, `serial-ports`, `virtio-ports`, or `state` is set,
-for bonds, and for an interface with QinQ. minimega ignores the other KVM
-fields and logs a warning for each one that is not at its default.
+A launch fails if `cdrom`, `serial-ports`, `virtio-ports`, `state`, `bonds`, or
+a QinQ interface is set. minimega ignores the other KVM fields and logs a
+warning for each one that is not at its default.
 
 ## Bare metal
 
@@ -166,7 +166,7 @@ that appears first in the output comes from the `.annotate` builtin, not from
 | `type`* | all | `kvm`, `container`, `android`, or `firecracker`. |
 | `uuid`* | all | System UUID. |
 | `cc_active`* | all | Whether a miniccc client is connected. |
-| `pid` | all | PID of QEMU, the container's init, the emulator, or the Firecracker VMM. |
+| `pid` | all | PID of QEMU, the container's init, the emulator, or Firecracker. |
 | `vlan`* | all | VLAN of each interface, or `disconnected`. |
 | `bridge` | all | Bridge of each interface. |
 | `tap` | all | Host tap name of each interface. |

@@ -25,20 +25,18 @@ const (
 	fcMaxDevicesMMIO = 17
 	fcMaxDevicesPCI  = 31
 
-	// fcMaxCmdline is the x86_64 kernel command line size, with the NUL.
+	// fcMaxCmdline is the size of the x86_64 kernel command line, NUL included.
 	fcMaxCmdline = 2048
 	// fcCmdlinePCIOff is the size of the " pci=off" that Firecracker adds.
 	fcCmdlinePCIOff = 8
 	// fcCmdlinePerDevice is about the size of one virtio_mmio.device= entry.
 	fcCmdlinePerDevice = 30
 
-	// fcMaxHostname is the size limit of a Linux host name.
+	// fcMaxHostname is the longest hostname that Linux allows.
 	fcMaxHostname = 64
 
-	// fcConsoleMaxBytes is the default size limit of console.log.
 	fcConsoleMaxBytes = 16 << 20
 
-	// fcLogMaxBytes is the size limit of firecracker.log.
 	fcLogMaxBytes = 4 << 20
 
 	// fcDrainTimeout is how long Stop waits for a reader to empty its pipe.
@@ -47,8 +45,8 @@ const (
 	fcBeaconMessage = "the miniature beacons of gondor have been lit, it's a minifire!"
 )
 
-// fcValidateConfig checks that cfg can launch as Firecracker VM name. It
-// returns one warning for each setting that Firecracker ignores.
+// fcValidateConfig also returns a warning for each setting that Firecracker
+// ignores.
 func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) {
 	base, kvm, fc := cfg.BaseConfig, cfg.KVMConfig, cfg.FirecrackerConfig
 
@@ -98,15 +96,15 @@ func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) 
 		{"firecracker-snapshot", fc.FirecrackerSnapshotPath},
 	} {
 		if strings.ContainsFunc(v.val, unicode.IsSpace) {
-			fail("vm config %v %q has white space: firecracker VMs do not support white space in this value", v.key, v.val)
+			fail("vm config %v %q has white space, which firecracker VMs do not support", v.key, v.val)
 		}
 	}
 	if fc.FirecrackerClone && fc.FirecrackerSnapshotPath != "" {
 		if !base.Backchannel {
-			fail("firecracker-clone needs vm config backchannel true: minimega sets the identity of a clone through cc")
+			fail("firecracker-clone needs vm config backchannel true")
 		}
 		if len(name) > fcMaxHostname {
-			fail("firecracker-clone sets the VM name as the guest host name, but VM name %v is %d bytes; the limit is %d bytes", name, len(name), fcMaxHostname)
+			fail("firecracker-clone uses the VM name as the hostname: %v is %d bytes, the limit is %d bytes", name, len(name), fcMaxHostname)
 		}
 	}
 
@@ -145,7 +143,7 @@ func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) 
 
 	for i, d := range kvm.Disks {
 		if d.Interface != "" && d.Interface != "virtio" {
-			warnings = append(warnings, fmt.Sprintf("VM %v: firecracker always uses virtio-blk: ignoring interface %v of disk %d", name, d.Interface, i))
+			warnings = append(warnings, fmt.Sprintf("VM %v: firecracker always uses virtio-blk, ignoring interface %v of disk %d", name, d.Interface, i))
 		}
 	}
 	if fc.FirecrackerClone && fc.FirecrackerSnapshotPath == "" {
@@ -153,7 +151,7 @@ func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) 
 	}
 	for i, nic := range base.Networks {
 		if nic.Driver != "" && nic.Driver != DefaultKVMDriver && !strings.HasPrefix(nic.Driver, "virtio") {
-			warnings = append(warnings, fmt.Sprintf("VM %v: firecracker always uses virtio-net: ignoring driver %v of NIC %d", name, nic.Driver, i))
+			warnings = append(warnings, fmt.Sprintf("VM %v: firecracker always uses virtio-net, ignoring driver %v of NIC %d", name, nic.Driver, i))
 		}
 	}
 
@@ -164,8 +162,6 @@ func fcValidateConfig(name string, cfg VMConfig) (warnings []string, err error) 
 	return warnings, nil
 }
 
-// fcDeviceCount returns the number of devices that cfg needs, the device
-// limit, and a list of the devices.
 func fcDeviceCount(cfg VMConfig) (n, limit int, detail string) {
 	disks := len(cfg.KVMConfig.Disks)
 	nics := len(cfg.BaseConfig.Networks)
@@ -203,10 +199,9 @@ func fcPlural(n int, noun string) string {
 	return fmt.Sprintf("%d %vs", n, noun)
 }
 
-// fcBootArgs returns the boot_args for a VM with numDisks disks and
-// numDevices devices, and the index of the disk that is the root device (-1
-// for none). The kernel gives the arguments after "--" to init, so minimega
-// neither reads nor adds kernel arguments there.
+// fcBootArgs returns the boot_args and the index of the root disk, or -1 for
+// none. The kernel passes everything after "--" to init, so minimega leaves
+// that part alone.
 func fcBootArgs(appendArgs []string, numDisks, numDevices int, pci bool) (args string, rootIndex int, err error) {
 	fields := strings.Fields(strings.Join(appendArgs, " "))
 
@@ -254,14 +249,12 @@ func fcBootArgs(appendArgs []string, numDisks, numDevices int, pci bool) (args s
 		extra += fcCmdlinePCIOff
 	}
 	if total := len(args) + extra; total >= fcMaxCmdline {
-		return "", 0, fmt.Errorf("kernel command line is %d bytes, with about %d bytes that firecracker adds; the limit is %d bytes", total, extra, fcMaxCmdline-1)
+		return "", 0, fmt.Errorf("kernel command line is %d bytes (about %d added by firecracker), the limit is %d", total, extra, fcMaxCmdline-1)
 	}
 
 	return args, rootIndex, nil
 }
 
-// fcMakeConsoleFIFO creates a named pipe that the VMM, which runs as uid,
-// writes the serial console or its log to.
 func fcMakeConsoleFIFO(path string, uid int) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -278,8 +271,8 @@ func fcMakeConsoleFIFO(path string, uid int) error {
 	return nil
 }
 
-// fcConsole copies the serial console or the VMM log of a VM from a named
-// pipe to a log file with a size limit.
+// fcConsole copies a VM's serial console or VMM log from a named pipe to a
+// log file with a size limit.
 type fcConsole struct {
 	// Label names the output in the truncation line. Empty is "console log".
 	Label string
@@ -288,12 +281,11 @@ type fcConsole struct {
 	in   *os.File
 	done chan struct{}
 
-	// tail holds the end of the output since Start, also of the output that
-	// is over the limit of the log file.
+	// tail also has the output past the limit of the log file.
 	tail *fcTailBuffer
 }
 
-// fcTailBuffer keeps the last fcTailBytes of the data that is written to it.
+// fcTailBuffer keeps the last fcTailBytes written to it.
 type fcTailBuffer struct {
 	mu   sync.Mutex
 	data []byte
@@ -316,8 +308,8 @@ func (b *fcTailBuffer) bytes() []byte {
 	return bytes.Clone(b.data)
 }
 
-// Start rotates logPath to logPath.1, and copies fifo to a new logPath until
-// Stop. It writes at most maxBytes of console output, then drains fifo.
+// Start rotates logPath to logPath.1 and copies fifo to a new logPath until
+// Stop.
 func (c *fcConsole) Start(fifo, logPath string, maxBytes int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -390,7 +382,7 @@ func (c *fcConsole) Stop() {
 	<-done
 }
 
-// fcDrain returns when in has no unread bytes, done is closed, or the timeout
+// fcDrain returns once in has no unread bytes, done is closed, or the timeout
 // passes.
 func fcDrain(in *os.File, done <-chan struct{}, timeout time.Duration) {
 	rc, err := in.SyscallConn()
@@ -416,7 +408,6 @@ func fcDrain(in *os.File, done <-chan struct{}, timeout time.Duration) {
 	}
 }
 
-// fcCopyConsole is fcCopyCapped for the serial console.
 func fcCopyConsole(w io.Writer, r io.Reader, maxBytes int64) {
 	fcCopyCapped(w, r, maxBytes, "console log")
 }
@@ -462,7 +453,6 @@ func fcCopyCapped(w io.Writer, r io.Reader, maxBytes int64, label string) {
 	}
 }
 
-// fcTail returns the last n bytes of the file at path.
 func fcTail(path string, n int64) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -489,7 +479,7 @@ func fcTail(path string, n int64) ([]byte, error) {
 }
 
 // fcClassifyExit returns the state of a VM after its VMM exits, and an error
-// message for VM_ERROR. killed is true when vm kill sent the signal.
+// message for VM_ERROR. killed is true if minimega killed the VMM.
 func fcClassifyExit(state *os.ProcessState, waitErr error, killed bool, consoleTail []byte, fcLogTail []byte) (VMState, string) {
 	if killed {
 		return VM_QUIT, ""
@@ -517,7 +507,6 @@ func fcClassifyExit(state *os.ProcessState, waitErr error, killed bool, consoleT
 	return VM_ERROR, msg
 }
 
-// fcLastLines returns the last n lines of b that are not empty.
 func fcLastLines(b []byte, n int) []string {
 	var lines []string
 	for _, l := range strings.Split(string(b), "\n") {

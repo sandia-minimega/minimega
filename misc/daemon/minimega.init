@@ -17,7 +17,7 @@ if [ "`id -un`" != "root" ]; then # if user running this script is not user 'roo
   exit 1
 fi
 
-set -a # export the MM_* settings: minimega reads some only from its environment
+set -a # export: minimega reads some MM_* settings only from its environment
 source /etc/minimega/minimega.conf 2> /dev/null # don't display "no file or directory" error message
 rc=$?
 set +a

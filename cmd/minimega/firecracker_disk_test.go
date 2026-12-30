@@ -1057,7 +1057,7 @@ func TestFCPrepareDiskReadOnlyChain(t *testing.T) {
 	}
 
 	_, err := fcPrepareDisk(t.TempDir(), 0, DiskConfig{Path: src, ReadOnly: true}, true, 7, 200007)
-	if err == nil || !strings.Contains(err.Error(), "without a backing file") {
+	if err == nil || !strings.Contains(err.Error(), "cannot have a backing file") {
 		t.Fatalf("fcPrepareDisk() = %v, want a backing file error", err)
 	}
 }

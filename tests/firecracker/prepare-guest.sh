@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Build the Firecracker guest images for smoke.sh from artifacts that are
-# already downloaded. This script downloads nothing.
+# Build the Firecracker guest images for smoke.sh from a kernel and a root
+# filesystem that are already downloaded.
 #
 # Usage: sudo prepare-guest.sh <workdir>
 #
@@ -9,7 +9,7 @@
 #   vmlinux          an uncompressed x86_64 guest kernel (ELF)
 #   rootfs.squashfs  a guest root filesystem without a partition table
 #
-# The script writes these files to <workdir>:
+# The script writes to <workdir>:
 #   rootfs.ext4      1 GiB ext4 image of the root filesystem
 #   rootfs.qcow2     the same filesystem in qcow2 format
 #   rootfs-part.raw  1.2 GiB raw image; partition 1 holds the same filesystem
@@ -27,7 +27,7 @@ if [[ $# -ne 1 ]]; then
 fi
 
 if [[ $EUID -ne 0 ]]; then
-    echo "FAIL: run $0 as root, so that the image keeps the file owners" >&2
+    echo "FAIL: run $0 as root, so the images keep the file owners" >&2
     exit 1
 fi
 
@@ -66,8 +66,8 @@ echo "install ${miniccc} as /usr/local/bin/miniccc"
 install -D -o root -g root -m 0755 "$miniccc" "${tree}/usr/local/bin/miniccc"
 
 # miniccc dials the host over vsock on port 9002, where minimega listens for
-# VMs with backchannel true. Its log also goes to the console, so that the
-# console log of a VM shows how miniccc connects, also after a restore.
+# VMs with backchannel true. Its log also goes to the console, so the console
+# log of a VM shows miniccc connecting, including after a restore.
 unit=/etc/systemd/system/miniccc.service
 echo "install ${unit} and enable it"
 mkdir -p "${tree}/etc/systemd/system/multi-user.target.wants"

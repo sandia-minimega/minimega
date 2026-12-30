@@ -42,10 +42,6 @@ Clone reparses the original network "vm config net". If the cloned VM was
 configured with a static MAC, the VM config will not be launchable. Clone also
 clears the UUID.
 
-For a Firecracker VM, clone copies the base settings, the kernel, initrd,
-append, and disk settings, and the Firecracker settings. It clears the
-snapshot paths of the disks.
-
 Calling clear vm config will clear all VM configuration options, but will not
 remove saved configurations.
 
@@ -114,10 +110,9 @@ To attach a disk using the "ide" interface with the "unsafe" cache mode:
 
 Disk images launched in snapshot mode may safely be used for multiple VMs.
 
-For Firecracker VMs, you may add the option "ro" at the end of a diskspec. The
-VM then gets the disk read-only. All VMs that use the image share one cached
-copy of it, and the snapshot setting does not apply to the disk. Other VM types
-do not support "ro". For example:
+For Firecracker VMs only, add "ro" to the end of a diskspec to attach the disk
+read-only. A read-only image is shared by all the VMs that use it, regardless
+of the snapshot setting:
 
 	vm config disk rootfs.squashfs,ro
 
@@ -277,13 +272,14 @@ Note: this configuration only applies to KVM-based VMs.`,
 		Call: wrapSimpleCLI(cliVMConfigQemuOverride),
 	},
 	{ // vm config inject
-		HelpShort: "inject files into the disk of a Firecracker VM at launch",
+		HelpShort: "inject files into the disk of a Firecracker VM",
 		HelpLong: `
-Inject files into the first disk of a Firecracker VM when the VM launches.
-minimega changes the VM's own copy of the disk. The source image does not
-change.
+Inject files into the first disk of a Firecracker VM when it launches. The
+source image is never modified, only the VM's snapshot of it, so inject
+requires snapshot true.
 
-To copy files, give a partition and one or more src:dst pairs:
+To copy files or directories, specify a partition and one or more src:dst
+pairs:
 
 	vm config inject 1 miniccc:/usr/local/bin/miniccc
 
@@ -291,16 +287,12 @@ To delete files or directories, use the delete keyword:
 
 	vm config inject delete 1 /etc/motd
 
-The partition is a number. Partition 0 is the whole disk, for a disk that has
-a filesystem and no partition table. A relative source path is relative to the
-files directory (-filepath). Each destination is a path in the filesystem of
-the partition. A destination that is not in that filesystem is an error.
+Use partition 0 for a disk that has a filesystem but no partition table.
+Relative source paths are relative to the files directory (-filepath).
 
-Each call adds entries. minimega applies the entries in order. To show the
-entries, call vm config inject with no arguments. To remove all entries, use
-clear vm config inject.
-
-vm config inject needs snapshot true.
+Each call adds entries, which are applied in order. Calling vm config inject
+with no arguments prints the entries, and "clear vm config inject" removes
+them.
 
 Note: this configuration only applies to Firecracker-based VMs.`,
 		Patterns: []string{
@@ -417,8 +409,6 @@ func (n *Namespace) clearVMConfig(mask string) {
 	n.vmConfig.Clear(mask)
 }
 
-// cloneVMConfig copies the launch configuration of vm into cfg. It clears the
-// per-VM disk snapshot paths.
 func cloneVMConfig(cfg *VMConfig, vm VM) error {
 	switch vm := vm.(type) {
 	case *KvmVM:
@@ -446,7 +436,7 @@ func cloneVMConfig(cfg *VMConfig, vm VM) error {
 		cfg.KVMConfig = vm.KVMConfig.Copy()
 		cfg.FirecrackerConfig = vm.FirecrackerConfig.Copy()
 
-		// the identity state is of vm, not of a new VM
+		// clone_identity describes vm, not VMs launched from this config
 		delete(cfg.Tags, fcCloneTag)
 
 		for i := range cfg.KVMConfig.Disks {

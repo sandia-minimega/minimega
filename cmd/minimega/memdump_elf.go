@@ -12,8 +12,6 @@ import (
 	"io"
 )
 
-// memDumpBlock is the copy block size of writeELFCore. An all-zero block
-// becomes a hole in the output.
 const memDumpBlock = 1 << 20
 
 // memDumpAlign is the file alignment of each PT_LOAD segment.
@@ -27,7 +25,6 @@ type memRegion struct {
 	Offset uint64 `json:"offset"`
 }
 
-// elfCoreOutput is the output of writeELFCore. *os.File implements it.
 type elfCoreOutput interface {
 	io.WriterAt
 	Truncate(size int64) error
@@ -39,9 +36,8 @@ func memAlignUp(v, a uint64) uint64 {
 
 // writeELFCore writes an ELF64 x86_64 core file to out, with one PT_LOAD
 // segment for each region of the memory file in. The physical and virtual
-// address of each segment is the guest physical address of its region. It
-// reads one block at a time, leaves holes for all-zero blocks, and calls
-// progress, when not nil, with the percent that is copied.
+// address of each segment are both the guest physical address of its region.
+// All-zero blocks are left as holes.
 func writeELFCore(out elfCoreOutput, in io.ReaderAt, regions []memRegion, progress func(float64)) error {
 	if len(regions) == 0 || len(regions) >= 0xffff {
 		return fmt.Errorf("invalid number of memory regions: %d", len(regions))

@@ -22,9 +22,8 @@ type Scheduler struct {
 	// the name of the VM to be colocated with
 	colocated map[string][]*QueuedVMs
 
-	// batches are the copies in res of each queued entry, indexed by the
-	// original entry and the host, so that a host gets all its VMs of an
-	// entry in one launch
+	// batches tracks the copy in res of each queued entry for each host, so
+	// that a host launches all of its VMs from an entry together
 	batches map[*QueuedVMs]map[string]*QueuedVMs
 }
 
@@ -351,7 +350,6 @@ func (s *Scheduler) add(host *HostStats, name string, q *QueuedVMs) error {
 
 	//log.Debug("scheduling VM on %v: %v", host.Name, name)
 
-	// add the name to the copy of q for this host, if there is one
 	if q2 := s.batches[q][host.Name]; q2 != nil {
 		q2.Names = append(q2.Names, name)
 		return nil

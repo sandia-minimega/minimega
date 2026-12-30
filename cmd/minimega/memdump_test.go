@@ -189,7 +189,7 @@ func TestKVMMemoryDump(t *testing.T) {
 	}
 
 	vm.State = VM_QUIT
-	if err := vm.MemoryDump("/x/k.elf", "elf"); err == nil || !strings.Contains(err.Error(), "needs a vm in running or paused") {
+	if err := vm.MemoryDump("/x/k.elf", "elf"); err == nil || !strings.Contains(err.Error(), "needs a running or paused vm") {
 		t.Errorf("MemoryDump() in QUIT = %v, want state error", err)
 	}
 	if len(sent) != 1 {

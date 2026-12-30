@@ -37,7 +37,6 @@ const (
 
 var ne = binary.NativeEndian
 
-// nlMsg builds one rtnetlink request.
 type nlMsg struct {
 	b     []byte
 	nests []int
@@ -137,8 +136,6 @@ func vethAddMsg(name, peer string, peerNetnsFD int) *nlMsg {
 	return m
 }
 
-// linkSetMsg sets the MTU of a link when mtu > 0, and sets it up when up is
-// true.
 func linkSetMsg(name string, mtu int, up bool) *nlMsg {
 	var flags uint32
 	if up {
@@ -189,14 +186,13 @@ func filterAddRedirectMsg(ifindex, target int32) *nlMsg {
 	return m
 }
 
-// nlAttr is one netlink attribute.
 type nlAttr struct {
 	typ  uint16
 	data []byte
 }
 
-// nlParseAttrs decodes the attributes in b. The types exclude the nested and
-// byte order flags.
+// nlParseAttrs decodes the attributes in b, with the nested and byte order
+// flags masked off the types.
 func nlParseAttrs(b []byte) ([]nlAttr, error) {
 	var res []nlAttr
 	for len(b) >= unix.SizeofRtAttr {
@@ -245,7 +241,7 @@ func nlDial() (*nlConn, error) {
 		return nil, fmt.Errorf("bind netlink socket: %w", err)
 	}
 
-	// Error messages and short acks are optional.
+	// extended error messages and capped acks, best effort
 	unix.SetsockoptInt(fd, unix.SOL_NETLINK, unix.NETLINK_EXT_ACK, 1)
 	unix.SetsockoptInt(fd, unix.SOL_NETLINK, unix.NETLINK_CAP_ACK, 1)
 
@@ -256,8 +252,8 @@ func (c *nlConn) Close() error {
 	return unix.Close(c.fd)
 }
 
-// do sends m and reads until the ack or the end of a dump. It calls fn for
-// each other reply.
+// do sends m and reads until the ack or the end of a dump, calling fn for
+// every other reply.
 func (c *nlConn) do(op string, m *nlMsg, fn func(typ uint16, data []byte) error) error {
 	c.seq++
 	seq := c.seq
@@ -332,7 +328,6 @@ func nlError(op string, errno unix.Errno, typ, flags uint16, data []byte) error 
 	return fmt.Errorf("%v: %w", op, errno)
 }
 
-// nlLink is the part of a link that minimega reads.
 type nlLink struct {
 	Index    int32
 	Up       bool

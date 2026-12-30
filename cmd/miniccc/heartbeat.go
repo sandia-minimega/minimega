@@ -17,22 +17,20 @@ import (
 // HeartbeatRate is a variable so that tests can shorten it.
 var HeartbeatRate = 5 * time.Second
 
-// The server closes the connection for a message larger than
-// ron.MaxMessageSize. With the largest possible response, of three times
-// maxOutput, these limits keep each heartbeat below that size.
+// The server drops a connection that sends a message over ron.MaxMessageSize.
+// These limits keep every heartbeat under that, even with the largest possible
+// response (three times maxOutput).
 const (
-	// maxBatch is the maximum size of the responses in one heartbeat, unless
-	// the first one is larger. A message below ron.LargeMessageSize does not
-	// wait for the large messages of other clients.
+	// maxBatch caps the size of the responses in one heartbeat. A message
+	// over ron.LargeMessageSize can wait behind other clients' large ones.
 	maxBatch = ron.LargeMessageSize / 2
 
-	// maxProcessList is the maximum size of the command lines of the
-	// processes in one heartbeat.
+	// maxProcessList caps the size of the process command lines in one
+	// heartbeat.
 	maxProcessList = 1 << 20
 
-	// maxHandshakePIDs is the maximum number of processes in the handshake.
-	// They fit in ron.MaxHandshakeSize together with the longest lists of
-	// addresses and tags.
+	// maxHandshakePIDs keeps the handshake under ron.MaxHandshakeSize, even
+	// with full lists of addresses and tags.
 	maxHandshakePIDs = 1024
 )
 
@@ -70,8 +68,8 @@ func periodic(done chan struct{}) {
 // heartbeat sends the latest client info to the ron server, on the connection
 // that done belongs to. A heartbeat of a lost connection fails. It must not be
 // the first message of the next connection: the server reads that one as the
-// handshake and drops its responses and tags. It sends more than one message
-// if the queued responses and tags do not fit in one.
+// handshake and drops its responses and tags. If the queued responses and tags
+// don't fit in one message, it sends several.
 func heartbeat(done <-chan struct{}) {
 	for sendClient(true, done) {
 	}
@@ -81,16 +79,15 @@ func heartbeat(done <-chan struct{}) {
 // the responses in it, so it carries none. They wait for the next heartbeat.
 // The server can use the tags to filter the commands that it sends at once.
 // They stay in the queue, because the server records them at the next
-// heartbeat. The handshake leaves out the tags that the server refuses, and the
-// command lines of the processes, which can be larger than the limit of the
-// handshake. It sends the claimed UUID, not one that the host set on an earlier
-// connection.
+// heartbeat. The handshake leaves out tags the server would refuse and the
+// process command lines, which can be larger than the handshake limit. It sends
+// the claimed UUID, not one the host set on an earlier connection.
 func handshake(done <-chan struct{}) {
 	sendClient(false, done)
 }
 
-// sendClient sends the client info, with the queued state if withState is true.
-// It reports whether the send worked and left some of that state in the queue.
+// sendClient also sends the queued responses and tags if withState is set. It
+// returns true if that worked and some are still queued.
 func sendClient(withState bool, done <-chan struct{}) bool {
 	client.Lock()
 	defer client.Unlock()
@@ -131,9 +128,7 @@ func sendClient(withState bool, done <-chan struct{}) bool {
 	return withState && len(client.Responses)+len(client.Tags) != 0
 }
 
-// clientInfo returns the client info for one message, without the queued
-// state. It leaves out the addresses above the limit of the server. Assumes
-// that the client lock is held.
+// clientInfo assumes that the client lock is held.
 func clientInfo() *ron.Client {
 	return &ron.Client{
 		UUID:          client.UUID,
@@ -149,15 +144,14 @@ func clientInfo() *ron.Client {
 	}
 }
 
-// processList returns the processes for one heartbeat. A process whose command
-// line does not fit keeps its PID. Assumes that the client lock is held.
+// processList assumes that the client lock is held.
 func processList() map[int]*ron.Process {
 	res := make(map[int]*ron.Process)
 
 	size := 0
 	for _, pid := range slices.Sorted(maps.Keys(client.Processes)) {
 		if len(res) == ron.MaxProcesses {
-			log.Warn("heartbeat has only %d of %d processes", len(res), len(client.Processes))
+			log.Warn("too many processes, reporting %d of %d", len(res), len(client.Processes))
 			break
 		}
 
@@ -179,10 +173,9 @@ func processList() map[int]*ron.Process {
 	return res
 }
 
-// processPIDs returns the processes for the handshake, without their command
-// lines. The server can start an auto-update at the handshake, and it then warns
-// about the processes that the update kills. Assumes that the client lock is
-// held.
+// processPIDs is for the handshake, where the server uses the PIDs to warn
+// about the processes that an auto-update will kill. Assumes that the client
+// lock is held.
 func processPIDs() map[int]*ron.Process {
 	res := make(map[int]*ron.Process)
 
@@ -194,8 +187,8 @@ func processPIDs() map[int]*ron.Process {
 	return res
 }
 
-// takeResponses takes the responses for one heartbeat from the queue, at least
-// one if there are any. Assumes that the client lock is held.
+// takeResponses removes the responses for one heartbeat from the queue, at
+// least one if any are queued. Assumes that the client lock is held.
 func takeResponses() []*ron.Response {
 	queue := client.Responses
 
@@ -213,12 +206,11 @@ func takeResponses() []*ron.Response {
 	return queue[:n:n]
 }
 
-// takeTags takes the tags for one heartbeat from the queue. It drops the tags
-// that the server does not accept. Assumes that the client lock is held.
+// takeTags assumes that the client lock is held.
 func takeTags() map[string]string {
 	for k, v := range client.Tags {
 		if !ron.ValidTag(k, v) {
-			log.Error("dropped tag %.64q: the key or the value is too long or has invalid characters", k)
+			log.Error("dropped tag %.64q: key or value is too long or has invalid characters", k)
 			delete(client.Tags, k)
 		}
 	}

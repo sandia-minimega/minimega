@@ -53,8 +53,9 @@ that every type shares (`VM configuration:`) and one block for each type
 Every field is a subcommand: `vm config memory` prints the current value and
 `vm config memory 4096` sets it. minimega ignores fields that do not apply to
 the type that you launch, so a leftover `vm config disks` does no harm to a
-container, unless a disk has the `ro` option: then the launch fails. A
-Firecracker launch fails for some leftover KVM fields, such as `cdrom` (see
+container. Firecracker is the exception: a Firecracker launch fails on a few
+leftover KVM fields such as `cdrom`, and a disk with the `ro` option fails the
+launch of any other type (see
 [Firecracker VMs](firecracker.md#ignored-and-unsupported-settings)).
 
 minimega resolves relative image paths under the files directory (`-filepath`).
@@ -295,13 +296,14 @@ Tags appear in the `tags` column of `vm info`.
 
 These commands act on VMs after launch:
 
-- `vm shutdown <target>` asks the guest of a running KVM VM to shut down, as the
-  power button of a computer does (an ACPI event). It returns at once. The
-  guest decides when to power off and can ignore the request. `vm info` shows
-  `QUIT` after the guest powers off. A Firecracker VM gets Ctrl-Alt-Del instead,
-  and its guest needs the i8042 and AT keyboard drivers.
+- `vm shutdown <target>` asks the guest of a running KVM or Firecracker VM to
+  shut down and returns immediately. A KVM VM gets an ACPI power button press.
+  A Firecracker VM gets Ctrl-Alt-Del, which needs keyboard drivers in the
+  guest kernel (see
+  [Firecracker VMs](firecracker.md#shut-down-reset-and-export-disks)). The
+  guest can ignore the request, so check `vm info` for `QUIT`.
 - `vm net add|connect|disconnect|bond` adds, moves, or removes network
-  interfaces. A Firecracker VM supports only `connect` and `disconnect`. See
+  interfaces. Firecracker VMs only support `connect` and `disconnect`. See
   [Host networking](networking.md).
 - `vm cdrom eject|change <target> ...` swaps the CD-ROM image of a KVM VM.
 - `vm hotplug add <target> <file> [1.1|2.0|3.0]` attaches a disk image as a USB
@@ -310,24 +312,22 @@ These commands act on VMs after launch:
   `vm hotplug remove <target> <id or all>` detaches them.
 - `vm screenshot <name> [max dimension]` writes `screenshot.png` to the VM's
   instance directory. `vm screenshot <name> file <path>` writes it elsewhere.
-  Firecracker VMs have no graphics device, so they do not support it.
+  Firecracker VMs have no display to capture.
 - `vm qmp <name> '<json>'` sends a raw QMP command to a KVM VM.
   `vm serial <name> [port] [milliseconds] [bytes]` reads a bounded snapshot from
   one of its serial sockets. See [VM types](vmtypes.md). For a Firecracker VM,
-  `vm serial <name> 0` returns the last part of its console log.
+  `vm serial <name> 0` returns the tail of its console log.
 - `vm save <name> [filename]` writes the memory state and disk of a KVM or
   Firecracker VM to files. See
   [Saving and restoring experiments](save-restore.md).
 - `vm memory-dump <name> <file>` writes the guest memory of a running or paused
-  KVM or Firecracker VM to an ELF core file for memory analysis tools. A KVM
-  guest stops while QEMU writes the file, and a Firecracker guest pauses only
-  while Firecracker writes its snapshot. A relative path is relative to the files
-  directory, and the file must not exist. `vm memory-dump` with no arguments
-  shows the progress of the dumps. A Firecracker VM also has a `raw` format (see
+  KVM or Firecracker VM to an ELF core file for memory analysis tools. The
+  guest is paused while its memory is read, and `vm memory-dump` with no
+  arguments shows progress. Firecracker VMs also have a `raw` format (see
   [Memory dumps](firecracker.md#memory-dumps)).
-- `vm reset-disk <target>` builds the disks of a Firecracker VM again after it
-  quits, and `vm export-disk <name> <file> [raw|qcow2]` writes its first disk to
-  an image file. See
+- `vm reset-disk <target>` rebuilds the disks of a Firecracker VM in `QUIT` or
+  `ERROR`, and `vm export-disk <name> <file> [raw|qcow2]` writes its first disk
+  to an image file. See
   [Firecracker VMs](firecracker.md#shut-down-reset-and-export-disks).
 
 ## The instance directory
@@ -347,9 +347,8 @@ Every VM owns a directory under the base path (`-base`, by default
 - `fifo<n>`: named pipes shared with a container.
 - `screenshot.png` from `vm screenshot`, `qemu.log` for bare-metal KVM VMs, and
   `android-emulator.log` for Android VMs.
-- `console.log`, `firecracker.log`, and `jailer.log` for Firecracker VMs. The
-  instance directory of a Firecracker VM is a link to a directory under
-  `-firecracker-dir`.
+- `console.log`, `firecracker.log`, and `jailer.log` for Firecracker VMs, whose
+  instance directory is a symlink into `-firecracker-dir`.
 
 A symlink `/tmp/minimega/namespaces/<namespace>/<uuid>` points at the same
 directory, so tools can find a VM by namespace and UUID instead of by the

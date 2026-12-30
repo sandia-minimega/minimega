@@ -2,7 +2,7 @@
 # PID 1 of the minimal Firecracker guest. It runs under BusyBox sh.
 #
 # Kernel command line parameters:
-#   mm.hostname=<name>   guest host name
+#   mm.hostname=<name>   guest hostname
 #   mm.ip=<addr/prefix>  static eth0 address (when the kernel ip= did not set one)
 #   mm.gw=<addr>         default gateway for mm.ip
 #   mm.dns=<addr>        name server written to /run/resolv.conf
@@ -12,7 +12,7 @@
 PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-# The vsock port of cc. minimega listens on it for VMs with backchannel true.
+# minimega listens for cc on this vsock port for VMs with backchannel true.
 cc_vsock_port=9002
 
 mount -t proc -o nosuid,nodev,noexec proc /proc
@@ -75,7 +75,7 @@ trap shutdown INT TERM
 # An explicit mm.cc wins over the vsock device.
 if [ -n "$mm_cc" ]; then
     set -- -family tcp -parent "${mm_cc%:*}" -port "${mm_cc##*:}"
-    # The guest has no DMI UUID for miniccc to claim over TCP.
+    # The guest has no DMI UUID for miniccc to read.
     [ -n "$mm_uuid" ] && set -- "$@" -uuid "$mm_uuid"
 elif [ -c /dev/vsock ]; then
     set -- -family vsock -port "$cc_vsock_port"

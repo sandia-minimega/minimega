@@ -1,5 +1,5 @@
 ---
-description: Save the memory and disk of one KVM or Firecracker VM, or of every such VM in a namespace, and restore them later to continue the experiment.
+description: Save the memory and disk of a KVM or Firecracker VM, or of every such VM in a namespace, and restore them later to continue the experiment.
 status: new
 ---
 
@@ -10,10 +10,10 @@ files, and later boot a new VM that continues exactly where the saved one
 stopped. `vm save` does this for one VM. `ns save` does it for every VM in a
 namespace and also writes a script that relaunches them.
 
-Firecracker VMs write other files and use other fields for the restore. The
-file names and the `vm config state` steps on this page are for KVM VMs. For
-Firecracker VMs, see
-[Save and restore](firecracker.md#save-and-restore) in Firecracker VMs.
+The file names and the `vm config state` steps on this page are for KVM VMs. A
+Firecracker VM saves to different files and restores with
+`vm config firecracker-snapshot`, see
+[Firecracker VMs](firecracker.md#save-and-restore).
 
 Saving captures running state. Snapshot mode and the `disk` API manage disk
 images instead, see [Disk images and the disk API](disk-images.md).
@@ -97,12 +97,11 @@ vm launch kvm web1
 vm start web1
 ```
 
-A Linux miniccc agent that connects over the virtio-serial port gets the UUID of
-the restored VM when it connects. An agent that connects over TCP, a Windows
-agent, or a Linux agent from minimega 3.4.0 or earlier, keeps the UUID of the
-saved VM. To use `cc` with such an agent, also set `vm config uuid` to that UUID,
-which the `uuid` column of `vm info` shows. The script that `ns save` writes sets
-it for you.
+A Linux miniccc on the virtio-serial port picks up the UUID of the restored VM
+when it connects. Any other agent (TCP mode, Windows, or a Linux miniccc from
+minimega 3.4.0 or earlier) keeps the UUID of the saved VM, so to use `cc` with
+it, also set `vm config uuid` to that UUID, which the `uuid` column of
+`vm info` shows. The script that `ns save` writes sets it for you.
 
 With snapshot mode on (the default), the new VM writes to an overlay and the
 saved `.hdd` stays intact, so you can restore the same save as often as you
@@ -121,8 +120,8 @@ ns save [name]
 ```
 
 `ns save <name>` pauses every VM in the active namespace with `vm stop all`,
-calls `vm save` for each KVM VM and for each Firecracker VM that is running or
-paused, and writes everything to one directory:
+calls `vm save` for each KVM VM and each running or paused Firecracker VM, and
+writes everything to one directory:
 
 ```text
 <filepath>/saved/<name>/web1.hdd
@@ -174,8 +173,8 @@ Otherwise, the VM resumes with original disks that do not match its saved
 memory.
 
 Like `vm save`, `ns save` returns while the memory saves of KVM VMs continue in
-the background. For Firecracker VMs, it waits until the files are complete.
-`ns save` with no arguments summarizes the saves:
+the background, but it waits for the saves of Firecracker VMs to finish.
+`ns save` with no arguments summarizes all the saves:
 
 ```minimega
 minimega$ ns save
@@ -191,8 +190,9 @@ experiment down after the saves complete.
 !!! warning
     Before you kill the original VMs, run `ns save` with no name. Make sure
     that `completed` equals `total` and that `total` is the number of KVM VMs
-    plus the number of saved Firecracker VMs, because a save that did not start
-    is not counted. `ns save` cannot show the saves of VMs that are gone.
+    plus the number of running or paused Firecracker VMs, because a save that
+    did not start is not counted. `ns save` cannot show the saves of VMs that
+    are gone.
 
 After that check, kill and flush the original VMs, because VM names are unique
 within a namespace, and replay the script:

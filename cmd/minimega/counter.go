@@ -46,9 +46,8 @@ func (c *Counter) Next() int {
 	return <-c.vals
 }
 
-// SkipPast makes sure that later calls to Next return values greater than n.
-// It does not change the counter when the next value is already greater than
-// n. Calling SkipPast after Stop has no effect.
+// SkipPast advances the counter so that Next only returns values greater than
+// n. It never moves the counter backwards, and does nothing after Stop.
 func (c *Counter) SkipPast(n int) {
 	select {
 	case c.skip <- n:
