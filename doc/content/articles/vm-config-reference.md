@@ -55,7 +55,7 @@ generated [command reference](../reference/minimega.md) is authoritative.
 | `kernel` | path | none | Kernel image. The VM boots from it instead of any disk. | [`vm config kernel`](../reference/minimega.md#vm-config-kernel) |
 | `initrd` | path | none | Initrd passed with the kernel. | [`vm config initrd`](../reference/minimega.md#vm-config-initrd) |
 | `append` | list of strings | none | Kernel command line. Requires `kernel`. | [`vm config append`](../reference/minimega.md#vm-config-append) |
-| `state` (alias `migrate`) | path | none | Saved memory state from `vm save` to resume from. It needs the matching disk, kernel, or CD-ROM. | [`vm config`](../reference/minimega.md#vm-config) |
+| `state` (alias `migrate`) | path | none | Saved memory state from `vm save` to resume from. It needs the matching disk, kernel, or CD-ROM. If `machine` is empty, minimega uses the machine type in the state file. | [`vm config`](../reference/minimega.md#vm-config) |
 | `qemu` | path or name | `kvm` | QEMU binary to run. minimega looks for it on `PATH` unless the path is absolute. | [`vm config qemu`](../reference/minimega.md#vm-config-qemu) |
 | `cpu` | string | `host` | CPU model. It must be a model that the configured QEMU binary lists with `-cpu help`. | [`vm config cpu`](../reference/minimega.md#vm-config-cpu) |
 | `sockets` | integer | `0` | CPU sockets. `0` lets QEMU derive it from `vcpus`, `cores`, and `threads`. | [`vm config sockets`](../reference/minimega.md#vm-config-sockets) |
@@ -168,6 +168,7 @@ that appears first in the output comes from the `.annotate` builtin, not from
 | `tpm-socket` | kvm | TPM socket path. |
 | `bidirectional-copy-paste` | kvm | Whether bidirectional clipboard is on. |
 | `vga` | kvm | Emulated graphics adapter. |
+| `machine` | kvm | Machine type from `vm config machine`, or from the state file when the VM launched from a saved state. |
 | `android_avd` | android | AVD name. |
 | `android_console_port` | android | Emulator console port. |
 | `android_adb_port` | android | ADB port (console + 1). |

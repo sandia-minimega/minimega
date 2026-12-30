@@ -76,10 +76,10 @@ The `status` column is `active`, `completed`, or `failed`.
 
 ## Restoring one VM
 
-Configure a VM the same way as the one that you saved. Memory, vCPUs, machine
-type, serial ports, and network interfaces must match, because QEMU restores
-the device state. Point `vm config state` at the state file and
-`vm config disks` at the saved disk. Then launch and start the VM:
+Configure a VM the same way as the one that you saved. Memory, vCPUs, serial
+ports, and network interfaces must match, because QEMU restores the device
+state. Point `vm config state` at the state file and `vm config disks` at the
+saved disk. Then launch and start the VM:
 
 ```minimega
 clear vm config
@@ -91,6 +91,11 @@ vm config state saved/web1.state
 vm launch kvm web1
 vm start web1
 ```
+
+QEMU loads a memory state file only with the machine type that saved it. At
+launch, minimega reads the machine type from the state file. minimega uses it
+when `vm config machine` is empty, or is `pc` or `q35` for a machine type of
+that family. The `machine` column of `vm info` shows the machine type in use.
 
 To use `cc` with the restored VM, also set `vm config uuid` to the UUID of the
 saved VM, which the `uuid` column of `vm info` shows. The miniccc agent in the
