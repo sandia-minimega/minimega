@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -365,13 +366,13 @@ func TestProbeErrors(t *testing.T) {
 		qemu  string
 		want  string
 	}{
-		{"cpus, exit status", cpus, failing, "try configuring machine first"},
-		{"cpus, missing", cpus, missing, "try configuring machine first"},
-		{"cpus with machine, exit status", cpusMachine, failing, "exit status 1"},
+		{"cpus, exit status", cpus, failing, "try configuring machine first: exit status 1: Network devices:"},
+		{"cpus, missing", cpus, missing, `try configuring machine first: exec: "` + missing + `": ` + notFound},
+		{"cpus with machine, exit status", cpusMachine, failing, "exit status 1: Network devices:"},
 		{"cpus with machine, missing", cpusMachine, missing, notFound},
-		{"machines, exit status", Machines, failing, "exit status 1"},
+		{"machines, exit status", Machines, failing, "exit status 1: Network devices:"},
 		{"machines, missing", Machines, missing, notFound},
-		{"nics, exit status", nics, failing, "exit status 1"},
+		{"nics, exit status", nics, failing, "exit status 1: Network devices:"},
 		{"nics, missing", nics, missing, notFound},
 	}
 
@@ -383,6 +384,45 @@ func TestProbeErrors(t *testing.T) {
 			}
 			if res != nil {
 				t.Errorf("got %v with an error, want a nil map", res)
+			}
+		})
+	}
+}
+
+// A caller can find the cause of a CPUs error with no machine set.
+func TestCPUsErrorCause(t *testing.T) {
+	if _, err := CPUs("minimega-no-such-qemu", ""); !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("got error %v, want one that wraps %q", err, exec.ErrNotFound)
+	}
+}
+
+// The error of a QEMU that fails has the first line of its output.
+func TestProbeFailureOutput(t *testing.T) {
+	const prefix = "unable to determine valid QEMU machines -- exit status 1"
+
+	tests := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{"no output", "", prefix},
+		{"empty lines only", "\n \t\r\n", prefix},
+		{"empty lines first", "\n  \r\n qemu: no KVM \r\nhelp\n", prefix + ": qemu: no KVM"},
+		{"no line break", "qemu: no KVM", prefix + ": qemu: no KVM"},
+		{"200 characters", strings.Repeat("é", 200) + "\n", prefix + ": " + strings.Repeat("é", 200)},
+		{"201 characters", strings.Repeat("é", 201) + "\n", prefix + ": " + strings.Repeat("é", 200)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path, _ := fakeQEMU(t, tt.out, 1)
+
+			res, err := Machines(path)
+			if err == nil || res != nil {
+				t.Fatalf("got %v, %v, want a nil map and an error", res, err)
+			}
+			if diff := cmp.Diff(tt.want, err.Error()); diff != "" {
+				t.Errorf("error mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
