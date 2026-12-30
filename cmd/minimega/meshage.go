@@ -277,7 +277,12 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 	go func() {
 		defer close(out)
 
-		if _, err := meshageNode.Set(to, msg); err != nil {
+		sent, err := meshageNode.Set(to, msg)
+		if err == nil && len(sent) == 0 {
+			// the mesh skips a host that left, so no response comes
+			err = fmt.Errorf("no route to host: %v", host)
+		}
+		if err != nil {
 			out <- errResp(err)
 			return
 		}

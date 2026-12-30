@@ -619,7 +619,7 @@ func TestClearVLANsBlacklistSchedule(t *testing.T) {
 
 	scheduled := make(chan error, 1)
 	go func() {
-		scheduled <- ns.schedule(map[string][]*QueuedVMs{hostname: {q}}, []*QueuedVMs{q})
+		scheduled <- ns.schedule(map[string][]*QueuedVMs{hostname: {q}}, []*QueuedVMs{q}, func() {})
 	}()
 
 	t.Cleanup(func() {

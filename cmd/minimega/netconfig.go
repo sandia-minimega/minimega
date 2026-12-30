@@ -266,7 +266,7 @@ func (c NetConfigs) String() string {
 
 func (c NetConfigs) WriteConfig(w io.Writer) error {
 	if len(c) > 0 {
-		_, err := fmt.Fprintf(w, "vm config networks %v\n", c)
+		_, err := fmt.Fprintf(w, "vm config networks %v\n", quoteArgs(c))
 		return err
 	}
 

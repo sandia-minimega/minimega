@@ -342,6 +342,16 @@ func quoteArg(s string) string {
 	return s
 }
 
+// quoteArgs joins the arguments with spaces, quoting each one that needs it.
+func quoteArgs[T fmt.Stringer](args []T) string {
+	res := make([]string, len(args))
+	for i, a := range args {
+		res[i] = quoteArg(a.String())
+	}
+
+	return strings.Join(res, " ")
+}
+
 // ---------------------------------------------------------------- head
 
 type headRegistry struct {

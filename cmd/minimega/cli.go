@@ -388,7 +388,7 @@ func runCommands(cmd ...*minicli.Command) <-chan minicli.Responses {
 // source set to the namespace name, and be record false.
 func namespaceCommands(ns *Namespace, cmd *minicli.Command) []*minicli.Command {
 	var hosts []string
-	for host := range ns.Hosts {
+	for host := range ns.hostSet() {
 		hosts = append(hosts, host)
 	}
 

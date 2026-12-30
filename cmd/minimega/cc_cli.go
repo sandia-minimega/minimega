@@ -1312,7 +1312,7 @@ func cliCCMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	// if local node is not in namespace, append local response too
-	if !ns.Hosts[hostname] {
+	if !ns.hostSet()[hostname] {
 		res = append(res, makeResponse())
 	}
 
