@@ -78,7 +78,6 @@ type Node struct {
 	messagePump      [numClasses]chan *Message
 	sequences        map[uint64]uint64
 	clientLock       sync.Mutex
-	solicitedPending uint // accepted connections that were told Solicited, guarded by clientLock
 	sequenceLock     sync.Mutex
 	degreeLock       sync.Mutex
 	meshLock         sync.Mutex
@@ -222,28 +221,6 @@ func (n *Node) numClients() uint {
 	return uint(len(n.clients))
 }
 
-// reserveSolicited returns true and reserves a client slot when the node
-// solicits connections. A reservation stops parallel handshakes from going
-// over the degree. Release it with releaseSolicited.
-func (n *Node) reserveSolicited() bool {
-	n.clientLock.Lock()
-	defer n.clientLock.Unlock()
-
-	if uint(len(n.clients))+n.solicitedPending < n.degree {
-		n.solicitedPending++
-		return true
-	}
-
-	return false
-}
-
-func (n *Node) releaseSolicited() {
-	n.clientLock.Lock()
-	defer n.clientLock.Unlock()
-
-	n.solicitedPending--
-}
-
 // reserveDial returns true and reserves peer for a control dial when the node
 // has no client for peer and does not dial it. A second dial would replace
 // the client of the first, and the peer could keep the other link. Release
@@ -331,12 +308,8 @@ func (n *Node) connectionListener() {
 func (n *Node) newConnection(conn net.Conn) {
 	log.Debug("newConnection: %v", conn.RemoteAddr().String())
 
-	// are we soliciting connections? The client is in the list or the
-	// connection failed when this function returns.
-	solicited := n.reserveSolicited()
-	if solicited {
-		defer n.releaseSolicited()
-	}
+	// are we soliciting connections?
+	solicited := n.numClients() < n.degree
 	log.Debug("solicited: %v", solicited)
 
 	in := &progressReader{conn: conn, timeout: n.handshakeTimeout()}
@@ -347,9 +320,12 @@ func (n *Node) newConnection(conn net.Conn) {
 	// 1.  We send our hello: our name, our solicitation status, and our version
 	// 2a. If the connection is solicited but we're all full, the remote node simply hangs up
 	// 2b. Otherwise, the remote node responds with its hello: its name, the
-	//     class of the link, and the session of the client
+	//     class of the link, the session of the client, and if it answers our
+	//     solicitation
 	// 3.  For a control link, add the client to our client list and broadcast
 	//     a MSA announcing the new connection. The remote node does the same.
+	//     If the link answers our solicitation and other nodes connected
+	//     during the handshake, we can be full: then we do not add the client.
 	// 4.  For another class, add the link to the client of the same session.
 	// 5.  We send an accept or a reject. The remote node adds the link only
 	//     after an accept.
@@ -406,9 +382,9 @@ func (n *Node) newConnection(conn net.Conn) {
 	log.Debug("handshake from: %v", h.Name)
 
 	c := newClient(h.Name, "", h.Session, h.Instance, l)
-	if !n.register(c, h.Name) {
-		log.Debug("keeping the existing control link to %v", h.Name)
-		reject(l, "it keeps its existing control link")
+	if err := n.register(c, h.Name, h.Solicited); err != nil {
+		log.Debug("reject control link from %v: %v", h.Name, err)
+		reject(l, err.Error())
 		return
 	}
 
@@ -430,14 +406,28 @@ func reject(l *link, reason string) {
 	l.close(errors.New("rejected"))
 }
 
+// The reasons that a node gives to a peer when it rejects a control link.
+var (
+	errKeepLink  = errors.New("it keeps its existing control link")
+	errDegreeMet = errors.New("it has enough peers")
+)
+
 // register adds c to the client list. When the list has a client for the same
 // peer, for example because both nodes dialed each other at the same time,
 // both nodes keep the control link that the node with the lower name dialed.
 // A new link from the same node replaces the old link. A client from a new
 // instance of the peer, which restarted, replaces the old client.
-func (n *Node) register(c *client, dialer string) bool {
+//
+// solicited is true when the peer answers a solicitation of this node. A new
+// peer is then added only below the degree, so that parallel handshakes do not
+// go over it.
+func (n *Node) register(c *client, dialer string, solicited bool) error {
 	n.clientLock.Lock()
 	old := n.clients[c.name]
+	if old == nil && solicited && uint(len(n.clients)) >= n.degree {
+		n.clientLock.Unlock()
+		return errDegreeMet
+	}
 	if old != nil && old.instance == c.instance {
 		oldDialer := old.name
 		if old.addr != "" {
@@ -446,7 +436,7 @@ func (n *Node) register(c *client, dialer string) bool {
 
 		if oldDialer != dialer && oldDialer < dialer {
 			n.clientLock.Unlock()
-			return false
+			return errKeepLink
 		}
 	}
 	n.clients[c.name] = c
@@ -456,7 +446,7 @@ func (n *Node) register(c *client, dialer string) bool {
 		old.close(errors.New("replaced"))
 	}
 
-	return true
+	return nil
 }
 
 // broadcastListener listens for broadcast connection solicitations and connects to
@@ -582,7 +572,7 @@ func (n *Node) dial(host string, solicited bool) error {
 		}
 
 		// A session is never 0, so the reply is never empty.
-		return hello{Class: Control, Session: rand.Uint64() | 1}, nil
+		return hello{Class: Control, Session: rand.Uint64() | 1, Solicited: solicited}, nil
 	})
 	if err != nil {
 		// a peer that is connected or is this node is not a dial failure
@@ -600,7 +590,7 @@ func (n *Node) dial(host string, solicited bool) error {
 	l := newLink(Control, conn.conn, conn.enc, conn.dec, conn.in, conn.timeout, n.GetMSATimeout)
 	go l.writer()
 	c := newClient(h.Name, addr, conn.session, h.Instance, l)
-	if !n.register(c, n.name) {
+	if err := n.register(c, n.name, false); err != nil {
 		l.close(errors.New("duplicate"))
 		return fmt.Errorf("%w to %v", errAlreadyConnected, h.Name)
 	}

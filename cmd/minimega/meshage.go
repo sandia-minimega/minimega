@@ -56,8 +56,8 @@ type meshageVMResponse struct {
 // the bulk link.
 const meshageBulkCells = 10000
 
-// meshageBulkBytes is the size of the response text above which a response
-// uses the bulk link.
+// meshageBulkBytes is the size of the text and data of a response above which
+// the response uses the bulk link.
 const meshageBulkBytes = 64 << 10
 
 var (
@@ -92,18 +92,24 @@ func meshageStart(host, namespace string, degree, msaTimeout uint, broadcastIP s
 
 	meshageNode = meshage.NewNode(host, namespace, degree, msaTimeout, bip, port, version.Revision)
 
-	meshageNode.Snoop = meshageSnooper
-	meshageNode.Classify = meshageClassify
-
-	// One mux for each class, so that a full channel of one class does not
-	// stop the messages of the other classes.
-	for _, class := range []meshage.Class{meshage.Control, meshage.Bulk, meshage.Log} {
-		go meshageMux(meshageNode.Messages(class))
-	}
+	meshageWire(meshageNode, meshageNode.Messages)
 	go meshageHandler()
 	go meshageVMLauncher()
 
 	return iomeshageStart(meshageNode)
+}
+
+// meshageWire sets the callbacks of node and starts the readers of messages,
+// which returns the channel of a class. Tests replace messages.
+func meshageWire(node *meshage.Node, messages func(meshage.Class) <-chan *meshage.Message) {
+	node.Snoop = meshageSnooper
+	node.Classify = meshageClassify
+
+	// One mux for each class, so that a full channel of one class does not
+	// stop the messages of the other classes.
+	for _, class := range []meshage.Class{meshage.Control, meshage.Bulk, meshage.Log} {
+		go meshageMux(messages(class))
+	}
 }
 
 // meshageClassify returns the link class for a message body.
@@ -111,14 +117,16 @@ func meshageClassify(body interface{}) meshage.Class {
 	switch body := body.(type) {
 	case meshageLogMessage:
 		return meshage.Log
-	case iomeshage.Message, meshageVMLaunch:
+	case iomeshage.Message, meshageVMLaunch, nscapture.Batch:
 		return meshage.Bulk
 	case meshageResponse:
 		cells := 0
 		for _, row := range body.Tabular {
 			cells += len(row)
 		}
-		if cells > meshageBulkCells || len(body.Response.Response)+len(body.Error) > meshageBulkBytes {
+		// for example, the image of vm screenshot
+		data, _ := body.Data.([]byte)
+		if cells > meshageBulkCells || len(body.Response.Response)+len(body.Error)+len(data) > meshageBulkBytes {
 			return meshage.Bulk
 		}
 	}
@@ -127,8 +135,7 @@ func meshageClassify(body interface{}) meshage.Class {
 }
 
 func meshageMux(messages <-chan *meshage.Message) {
-	for {
-		m := <-messages
+	for m := range messages {
 		switch m.Body.(type) {
 		case meshageCommand:
 			meshageCommandChan <- m
