@@ -18,6 +18,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/pcapgo"
@@ -691,6 +692,7 @@ type fakeSender struct {
 	batches []Batch
 	fail    bool
 	calls   int
+	onFinal func() // if set, called in the send of a final batch
 }
 
 func (f *fakeSender) Send(host string, body interface{}) error {
@@ -701,7 +703,11 @@ func (f *fakeSender) Send(host string, body interface{}) error {
 	if f.fail {
 		return errors.New("no route")
 	}
-	f.batches = append(f.batches, body.(Batch))
+	b := body.(Batch)
+	f.batches = append(f.batches, b)
+	if b.Final && f.onFinal != nil {
+		f.onFinal()
+	}
 	return nil
 }
 
@@ -943,6 +949,85 @@ func TestStreamUnknownEndsRetry(t *testing.T) {
 		t.Errorf("send drops %v, want 1", drops)
 	}
 	s.Close()
+}
+
+// TestStreamCloseUnknown checks that Close returns an error when the head does
+// not know the capture before the stream sent all its batches, and only then.
+func TestStreamCloseUnknown(t *testing.T) {
+	const want = "stream br did not send all its batches: head does not know the capture"
+
+	unknown := Control{Op: OpAck, Unknown: true}
+
+	for name, tc := range map[string]struct {
+		fail     bool // the sender fails
+		flush    bool // the stream sends a batch that is not final before run
+		ackFinal bool // the ack arrives during the send of the final batch
+		run      func(s *Stream, sending func()) error
+		want     string
+	}{
+		"before the close": {false, false, false, func(s *Stream, _ func()) error {
+			s.Ack(unknown)
+			return s.Close()
+		}, want},
+		"after a batch": {false, true, false, func(s *Stream, _ func()) error {
+			s.Ack(unknown)
+			return s.Close()
+		}, want},
+		"during a send": {true, false, false, func(s *Stream, sending func()) error {
+			res := make(chan error, 1)
+			go func() { res <- s.Close() }()
+			sending()
+			s.Ack(unknown)
+			return <-res
+		}, want},
+		"during the final send": {false, false, true, func(s *Stream, _ func()) error {
+			return s.Close()
+		}, ""},
+		"after the final batch": {false, false, false, func(s *Stream, _ func()) error {
+			err := s.Close()
+			s.Ack(unknown)
+			return err
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			sender := &fakeSender{fail: tc.fail}
+			s := NewStream(StreamConfig{Head: "head", Host: "c1", Bridge: "br", Token: 7}, sender, clock)
+			if tc.ackFinal {
+				sender.onFinal = func() { s.Ack(unknown) }
+			}
+			if err := s.WriteRecord(0, rec(clock.Now(), make([]byte, 60)), pcapfile.RecordOptions{}); err != nil {
+				t.Fatal(err)
+			}
+
+			sending := func() {
+				polltest.Until(t, "a send", func() bool {
+					sender.mu.Lock()
+					defer sender.mu.Unlock()
+					return sender.calls > 0
+				})
+			}
+			if tc.flush {
+				clock.Advance(BatchAge)
+				s.Flush()
+				sending()
+			}
+
+			err := tc.run(s, sending)
+			for i, err := range []error{err, s.Close()} {
+				if got := errString(err); got != tc.want {
+					t.Errorf("Close() %d = %q, want %q", i+1, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // TestStreamSharedMAC checks that the packets of a MAC that two ports have
@@ -1217,8 +1302,8 @@ func TestMergerWaitsForStreamFinal(t *testing.T) {
 	}
 
 	streams, _ := m.Status()
-	if len(streams) != 1 || !strings.Contains(streams[0].Error, "batches 2 to 3 did not arrive") {
-		t.Errorf("streams %+v, want an error for batches 2 to 3", streams)
+	if len(streams) != 1 || streams[0].State != StateFailed || streams[0].Error != "batch 2 did not arrive" {
+		t.Errorf("streams %+v, want an error for batch 2", streams)
 	}
 
 	// with every batch, the merge is done
@@ -1231,6 +1316,64 @@ func TestMergerWaitsForStreamFinal(t *testing.T) {
 
 	if !m.Done([]string{"c1"}) {
 		t.Error("not Done() with every batch")
+	}
+}
+
+// TestMergerFinishGaps checks that Finish writes the records behind a gap, and
+// that the error names only the batches that did not arrive.
+func TestMergerFinishGaps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arrive   []uint64
+		finalSeq uint64 // 0 when no host-level final batch arrives
+		finalErr string // error in the final batch of the stream
+		wantErr  string
+	}{
+		"no gap":              {[]uint64{1, 2, 3}, 3, "", ""},
+		"first batch":         {[]uint64{2, 3}, 3, "", "batch 1 did not arrive"},
+		"end":                 {[]uint64{1}, 3, "", "batches 2 to 3 did not arrive"},
+		"two gaps":            {[]uint64{1, 3, 5}, 5, "", "batches 2, 4 did not arrive"},
+		"gaps and end":        {[]uint64{1, 3, 6}, 8, "", "batches 2, 4 to 5, 7 to 8 did not arrive"},
+		"no final batch":      {[]uint64{1, 3}, 0, "", "no final batch"},
+		"after the last one":  {[]uint64{1, 5}, 3, "", "batches 2 to 3 did not arrive"},
+		"not in order, 1 gap": {[]uint64{4, 3, 1}, 4, "", "batch 2 did not arrive"},
+		"error after a gap":   {[]uint64{1, 3}, 3, "mirror failed", "mirror failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			m, buf := newTestMerger(t, clock, 0)
+
+			// batch n of c1 has a record at n*10 ms, and the one of c2 is at 35 ms
+			start := clock.Now()
+			at := func(ms uint64) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+			want := []int64{at(35).UnixNano()}
+			m.Add(batch("c2", "br", 1, at(35), at(35)))
+			for _, seq := range tc.arrive {
+				b := batch("c1", "br", seq, at(seq*10), at(seq*10))
+				if tc.finalErr != "" && seq == tc.finalSeq {
+					b.Final, b.Err = true, tc.finalErr
+				}
+				m.Add(b)
+				want = append(want, at(seq*10).UnixNano())
+			}
+			slices.Sort(want)
+			if tc.finalSeq > 0 {
+				m.Add(&Batch{Host: "c1", Final: true, Token: 7, Finals: map[string]uint64{"br": tc.finalSeq}})
+			}
+
+			if err := m.Finish([]string{"c1"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := readTimes(t, buf.Bytes()); !slices.Equal(got, want) {
+				t.Errorf("record times %v, want %v", got, want)
+			}
+			streams, sum := m.Status()
+			if streams[0].Error != tc.wantErr || (streams[0].State == StateFailed) != (tc.wantErr != "") {
+				t.Errorf("c1 is %v with the error %q, want the error %q", streams[0].State, streams[0].Error, tc.wantErr)
+			}
+			if sum.Packets != uint64(len(want)) || sum.Late != 0 {
+				t.Errorf("status %+v, want %d packets and none late", sum, len(want))
+			}
+		})
 	}
 }
 
@@ -1700,6 +1843,45 @@ func TestStreamDrops(t *testing.T) {
 	}
 }
 
+// TestStreamFinalStats checks that the final kernel drops reach the status and
+// the file, also when an older count arrives after them.
+func TestStreamFinalStats(t *testing.T) {
+	clock := newFakeClock()
+	sender := &fakeSender{}
+	s := NewStream(StreamConfig{Head: "head", Host: "c1", Bridge: "br", Token: 7}, sender, clock)
+
+	s.SetDrops(5, 0, 0)
+	if err := s.WriteRecord(0, rec(clock.Now(), make([]byte, 60)), pcapfile.RecordOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteStats(0, pcapfile.Stats{Received: 10, IfDrop: 9, Delivered: 1}, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.SetDrops(6, 0, 0)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got := sender.get()
+	if len(got) != 1 || !got[0].Final || got[0].KernelDrops != 9 {
+		t.Fatalf("batches %+v, want a final batch with 9 kernel drops", got)
+	}
+
+	ng, _ := newWriter(t, pcapfile.FormatPcapng)
+	w := &statsWriter{Writer: ng}
+	m := NewMerger(MergerConfig{Namespace: "exp", Token: 7, SnapLen: 1600}, w, clock)
+	m.Add(&got[0])
+	if err := m.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, sum := m.Status(); sum.KDrops != 9 {
+		t.Errorf("status %+v, want KDrops 9", sum)
+	}
+	if len(w.stats) != 1 || w.stats[0].IfDrop != 9 {
+		t.Errorf("statistics of the file %+v, want IfDrop 9", w.stats)
+	}
+}
+
 // TestDefaultClock checks that a stream and a merger with no clock use the
 // system clock.
 func TestDefaultClock(t *testing.T) {
@@ -1947,6 +2129,71 @@ func TestMergerMalformedBatch(t *testing.T) {
 	}
 	if got := readTimes(t, buf.Bytes()); !slices.Equal(got, []int64{clock.Now().UnixNano()}) {
 		t.Errorf("record times %v, want the record of the good batch", got)
+	}
+}
+
+// logBuffer collects log lines.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.DeleteFunc(strings.Split(l.b.String(), "\n"), func(s string) bool { return s == "" })
+}
+
+// TestMergerLogsLostBatches checks that Finish logs one line for each stream
+// with malformed or skipped batches, and that many bad batches log no more.
+func TestMergerLogsLostBatches(t *testing.T) {
+	logs := &logBuffer{}
+	log.AddLogger(t.Name(), logs, log.DEBUG, false)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	clock := newFakeClock()
+	w, _ := newWriter(t, pcapfile.FormatPcap)
+	m := NewMerger(MergerConfig{Namespace: "exp", ID: 3, Token: 7, SnapLen: 1600}, w, clock)
+
+	now := clock.Now()
+	const bad = 1000
+	for seq := uint64(1); seq <= bad; seq++ {
+		b := batch("c1", "br", seq, now, now)
+		b.Data = b.Data[:20]
+		m.Add(b)
+	}
+	m.Add(batch("c1", "br", bad+3, now, now))
+	clock.Advance(DefaultWindow)
+	m.Tick()
+	m.Add(batch("c2", "br", 1, now, now))
+	m.Add(batch("c2", "br", 3, now, now))
+	m.Add(batch("c3", "br", 1, now, now))
+	if got := logs.lines(); len(got) != 0 {
+		t.Errorf("%d log lines before Finish, want none: %q", len(got), got[0])
+	}
+
+	if err := m.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	got := logs.lines()
+	want := []string{
+		"namespace capture 3 of exp: malformed or skipped batches of c1/br: 1002",
+		"namespace capture 3 of exp: malformed or skipped batches of c2/br: 1",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("log lines %q, want %d", got, len(want))
+	}
+	for i := range want {
+		if !strings.Contains(got[i], " WARN ") || !strings.HasSuffix(got[i], want[i]) {
+			t.Errorf("log line %q, want the level WARN and %q", got[i], want[i])
+		}
 	}
 }
 
