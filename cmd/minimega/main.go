@@ -58,7 +58,7 @@ var (
 	f_nostdin     = flag.Bool("nostdin", false, "disable reading from stdin, useful for putting minimega in the background")
 	f_version     = flag.Bool(oneShot("version"), false, "print the version and exit")
 	f_context     = flag.String("context", "minimega", "meshage context for discovery")
-	f_iomBase     = flag.String("filepath", IOM_PATH, "directory to serve files from")
+	f_iomBase     = flag.String("filepath", IOM_PATH, "directory to serve files from (if -base is not the default, "+IOM_PATH+" means <base>/files)")
 	f_cli         = flag.Bool(oneShot("cli"), false, "validate and print the minimega cli, in JSON, to stdout and exit")
 	f_completion  = flag.String(oneShot("completion"), "", "print a tab-completion script for the given shell (bash, zsh, fish) to stdout and exit")
 	f_suggest     = flag.String(oneShot("suggest"), "", "print minicli suggestions for a partial command, one per line, and exit (used by the bash completion script)")
