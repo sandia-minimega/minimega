@@ -63,6 +63,7 @@ generated [command reference](../reference/minimega.md) is authoritative.
 | `threads` | integer | `0` | Threads per core. `0` lets QEMU derive it. | [`vm config threads`](../reference/minimega.md#vm-config-threads) |
 | `machine` | string | QEMU default | Machine type. It must be a type that the configured QEMU binary lists with `-M help`. | [`vm config machine`](../reference/minimega.md#vm-config-machine) |
 | `vga` | string | `std` | Emulated graphics adapter. `std` or `cirrus` suit most guests. | [`vm config vga`](../reference/minimega.md#vm-config-vga) |
+| `vnc-port` | integer | `0` | TCP port of the VNC shim. `0` lets minimega pick a free port. The port is reserved on the host until the VM is flushed. Bare-metal and Android VMs reject it. | [`vm config vnc-port`](../reference/minimega.md#vm-config-vnc-port) |
 | `serial-ports` | integer | `0` | Serial ports, exposed as `serial<n>` sockets in the instance directory. | [`vm config serial-ports`](../reference/minimega.md#vm-config-serial-ports) |
 | `virtio-ports` | integer or names | none | Virtio-serial ports, by count or as a comma-separated list of names. | [`vm config virtio-ports`](../reference/minimega.md#vm-config-virtio-ports) |
 | `usb-use-xhci` | boolean | `true` | Use an xHCI USB controller (USB 3.0 capable) instead of EHCI. | [`vm config usb-use-xhci`](../reference/minimega.md#vm-config-usb-use-xhci) |

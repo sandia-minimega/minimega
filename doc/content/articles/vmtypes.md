@@ -80,6 +80,7 @@ These fields set the virtual hardware of a KVM VM:
 | `cpu`, `machine` | CPU model (default `host`) and machine type that minimega passes to QEMU. Both accept only values that the configured QEMU binary reports (`qemu -cpu help`, `qemu -M help`), and the prompt tab-completes them. |
 | `sockets`, `cores`, `threads` | Topology of the `vcpus` that you allocate. |
 | `vga` | Display adapter (default `std`). |
+| `vnc-port` | TCP port of the VM's VNC shim, instead of a free port that minimega picks. The port is reserved on the host, across namespaces and Android emulator ports, until the VM is flushed. Android VMs reject it. |
 | `usb-use-xhci` | An xHCI USB controller instead of an EHCI one (default `true`). It also decides whether `vm hotplug` can attach USB 3.0 drives. |
 | `serial-ports <n>` | Serial ports, which appear as `/dev/ttyS<n>` in a Linux guest and as Unix sockets `serial<n>` in the instance directory. `vm serial <name>` reads a bounded snapshot from one. |
 | `virtio-ports <n or names>` | Virtio-serial ports, which appear as `/dev/virtio-ports/<name>` in the guest. |
