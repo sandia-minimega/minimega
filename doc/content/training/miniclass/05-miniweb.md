@@ -32,9 +32,15 @@ port 9001 by default.
 
 === "Docker"
 
-    With Docker, there is nothing to do. The entry point of the container
-    starts miniweb before minimega, and `--network host` from chapter 1 puts
-    it on port 9001 of the host.
+    With Docker, start miniweb in a second container. It shares the network of
+    the minimega container, and `--network host` from chapter 1 puts it on port
+    9001 of the host:
+
+    ```bash
+    docker run -d --name miniweb --network container:minimega \
+      -v /tmp/minimega:/tmp/minimega \
+      ghcr.io/sandia-minimega/miniweb:latest
+    ```
 
 === "Source"
 

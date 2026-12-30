@@ -270,7 +270,14 @@ To connect from a browser, use miniweb, which serves a web interface on port
 
 === "Docker"
 
-    The Docker image already runs miniweb.
+    With Docker, start miniweb in a second container, which shares the network
+    of the first one:
+
+    ```bash
+    docker run -d --name miniweb --network container:minimega \
+      -v /tmp/minimega:/tmp/minimega \
+      ghcr.io/sandia-minimega/miniweb:latest
+    ```
 
 === "Source"
 
@@ -345,7 +352,7 @@ once. Use the method for your route:
 
 - With the package, `disconnect` and then run `sudo systemctl stop minimega`.
   Under systemd, `quit` restarts the daemon.
-- With Docker, run `docker stop minimega`.
+- With Docker, run `docker stop miniweb minimega`.
 - With a source build, enter `quit`.
 
 [Running minimega](running.md) explains the details.

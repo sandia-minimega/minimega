@@ -107,7 +107,7 @@ copy or as a symlink to the license file that the code includes. For example,
 `LICENSE.novnc` points at `../web/novnc/LICENSE.txt`. A symbolic link keeps the
 license text current when you update the code.
 
-The Debian and RPM packages and the container image install `LICENSE` and
+The Debian and RPM packages and the container images install `LICENSE` and
 `LICENSES/` in `/usr/share/doc/minimega/`.
 
 ## Bundled web assets

@@ -13,26 +13,31 @@ are. These tests sit on top and need a Linux host with KVM.
 ```mermaid
 flowchart LR
   subgraph CI["GitHub Actions"]
-    D["Docker workflow<br/>build + push image (master)"] --> L["Live Tests workflow<br/>(live.yml; builds the image on pull requests)"]
+    D["Docker workflow<br/>build + push images (master)"] --> L["Live Tests workflow<br/>(live.yml; builds the images on pull requests)"]
   end
   L --> R["tests/live/run.sh"]
-  R -->|1. pull or local build| I[("minimega image")]
+  R -->|1. pull or local build| I[("minimega and miniweb images")]
   R -->|2. build guest in image| G["live.kernel + live.initrd"]
-  R -->|3. docker run| C["minimega container<br/>OVS · miniweb · minimega"]
+  R -->|3. docker run| C["minimega container<br/>OVS · minimega"]
+  R -->|3. docker run| W["miniweb container<br/>network of the minimega container"]
+  W --> C
   R -->|4. mm read topology.mm| C
   R -->|5. go test -tags live| T["Go tests (one group)<br/>pkg/miniclient over /tmp/minimega/minimega"]
   T --> C
   C --> V["23 KVM VMs · 5 VLANs"]
 ```
 
-1. **Image** — on master, CI tests the exact image the Docker workflow just
-   pushed (its immutable short-SHA tag). A pull request cannot push, so the
-   live job builds the pull request's code from `docker/Dockerfile` and tests
-   that image in the same job. A pull request that changes only documentation
-   starts no live tests, unless it changes a `.mm` script (see `paths` in
+1. **Image** — on master, CI tests the exact minimega and miniweb images the
+   Docker workflow just pushed (their immutable short-SHA tags). A pull request
+   cannot push, so the live job builds both targets of the pull request's code
+   from `docker/Dockerfile` and tests those images in the same job. A pull
+   request that changes only documentation starts no live tests, unless it
+   changes a `.mm` script (see `paths` in
    `.github/workflows/docker.yml`). Run by hand (`gh workflow run live.yml --ref
    <branch>`, also on a fork) the workflow builds the dispatched branch the
-   same way; its optional `image` input tests an existing image instead.
+   same way; its optional `image` input tests an existing image instead, and
+   `miniweb-image` (default: `image` with the name `miniweb`) sets the miniweb
+   image.
 2. **Guest image** — `run.sh` runs the `vmbetter` shipped *in that image*
    (in a privileged container with `debootstrap`) on `image/live.conf`: a
    Debian bookworm kernel plus a busybox initramfs with `bird`, `dnsmasq`, and
@@ -48,8 +53,10 @@ flowchart LR
    `nbd` changes. With a cached guest,
    `run.sh` replaces `miniccc`, `minirouter`, and `protonuke` in the initrd
    with the ones in the image under test (`LIVE_GUEST_AGENTS=1`).
-3. **Deployment** — the container starts with the flags from
-   `docker/README.md` (privileged, `/dev`, `/lib/modules`, `/tmp/minimega`).
+3. **Deployment** — the containers start with the flags from
+   `docker/README.md`: minimega is privileged with `/dev`, `/lib/modules`, and
+   `/tmp/minimega`, and miniweb shares its network namespace and
+   `/tmp/minimega`.
 4. **Topology** — the group's `topology.mm` is loaded with `mm read`, exercising the CLI
    and script path used by people and FIREWHEEL.
 5. **Tests** — the group's Go tests (`//go:build live`) talk to the bind-mounted socket
@@ -278,11 +285,12 @@ Needs Linux, root, Docker, `/dev/kvm`, the `openvswitch` kernel module, and Go.
 The containers group also needs `cpio` and `gzip`.
 
 ```bash
-# test the image CI publishes for master
+# test the images CI publishes for master (miniweb: ghcr.io/sandia-minimega/miniweb:master)
 sudo tests/live/run.sh ghcr.io/sandia-minimega/minimega:master
 
-# test a local build
-docker build -t minimega:dev -f docker/Dockerfile .
+# test a local build (miniweb: miniweb:dev)
+docker build --target minimega -t minimega:dev -f docker/Dockerfile .
+docker build --target miniweb -t miniweb:dev -f docker/Dockerfile .
 sudo LIVE_PULL=0 tests/live/run.sh minimega:dev
 
 # run a subset and keep the experiment up to poke at it
@@ -294,7 +302,10 @@ docker exec minimega mm namespace live vm info
 sudo LIVE_PULL=0 LIVE_GROUP=containers tests/live/run.sh minimega:dev
 ```
 
-`run.sh` refuses to replace an existing `minimega` container, or to delete a
+`run.sh` uses the minimega image with the name `miniweb` as the miniweb image;
+set `LIVE_MINIWEB_IMAGE` to use a different one. A minimega image that is given
+by digest (`@sha256:...`) always needs `LIVE_MINIWEB_IMAGE`.
+`run.sh` refuses to replace an existing `minimega` or `minimega-miniweb` container, or to delete a
 non-empty `/tmp/minimega` (`LIVE_MM_BASE`), unless `LIVE_FORCE=1` is set, and
 always refuses a base directory that is not an absolute, normalized path at
 least two levels deep or that is a home or system directory; a finished run removes both
@@ -322,15 +333,15 @@ slower.
 
 ## Coverage
 
-The Live Tests workflow builds the image itself for a pull request and for a
+The Live Tests workflow builds the images itself for a pull request and for a
 manual run with no `image` input. In those runs, the job of the `core` group
 also measures coverage:
 
 1. It builds `minimega` and `miniweb` with coverage counters
    (`--build-arg COVERAGE=1`) and sets `LIVE_COVERDIR`.
-2. `run.sh` mounts that directory in the container as `GOCOVERDIR`. It stops
-   the container with `docker stop`, so that both processes exit and write
-   their counters.
+2. `run.sh` mounts that directory in the minimega and miniweb containers as
+   `GOCOVERDIR`. It stops the containers with `docker stop`, so that both
+   processes exit and write their counters.
 3. The job runs the unit tests of the daemons (`cmd/minimega`, `cmd/miniccc`,
    `cmd/miniweb`, and `cmd/minirouter`) as root.
 4. It merges both profiles. If a daemon is under its floor in
@@ -338,12 +349,13 @@ also measures coverage:
 
 The profiles are in the `live-coverage` artifact. The jobs of the other groups
 use a build without counters. A run on `master`, or a run with an `image`
-input, tests an image without counters and skips this check.
+input, tests images without counters and skips this check.
 
 To collect the counters locally:
 
 ```bash
-docker build --build-arg COVERAGE=1 -t minimega:cover -f docker/Dockerfile .
+docker build --build-arg COVERAGE=1 --target minimega -t minimega:cover -f docker/Dockerfile .
+docker build --build-arg COVERAGE=1 --target miniweb -t miniweb:cover -f docker/Dockerfile .
 sudo LIVE_PULL=0 LIVE_COVERDIR=/tmp/live-cover tests/live/run.sh minimega:cover
 go tool covdata percent -i=/tmp/live-cover
 ```
@@ -355,7 +367,7 @@ go tool covdata percent -i=/tmp/live-cover
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
-- A group that needs more than the one container can add a `setup.sh`, which
+- A group that needs more than these containers can add a `setup.sh`, which
   `run.sh` sources (with its variables and helpers) before loading
   `topology.mm`; define `group_cleanup` there to remove what it started.
 - Add a group by creating `tests/live/<name>/` with a `topology.mm` and

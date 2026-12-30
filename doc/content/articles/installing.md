@@ -124,10 +124,12 @@ dependencies below and the service files under `misc/daemon/`.
 
 ## The Docker image
 
-Every push to `master` and every release builds
-`ghcr.io/sandia-minimega/minimega`. The image bundles minimega, its runtime
-dependencies, miniweb, the Python bindings and this documentation on top of
-Ubuntu 24.04.
+minimega and miniweb ship as two images. Every push to `master` and every
+release builds `ghcr.io/sandia-minimega/minimega` and
+`ghcr.io/sandia-minimega/miniweb` on top of Ubuntu 24.04. The minimega image
+bundles minimega, its runtime dependencies and the Python bindings. The miniweb
+image bundles miniweb, the web assets and this documentation, and it is
+optional.
 
 | Tag | Meaning |
 |---|---|
@@ -137,12 +139,16 @@ Ubuntu 24.04.
 
 ```bash
 docker pull ghcr.io/sandia-minimega/minimega:latest
+docker pull ghcr.io/sandia-minimega/miniweb:latest
 ```
 
-The container must run privileged with `/dev` and `/lib/modules` from the host,
-because Open vSwitch and QEMU run inside it. [Running in Docker](docker.md)
-has the full `docker run` command, the environment variables and the host
-wrapper script.
+The minimega image of release 3.4.0 and earlier contains miniweb and this
+documentation, and those releases have no miniweb image.
+
+The minimega container must run privileged with `/dev` and `/lib/modules` from
+the host, because Open vSwitch and QEMU run inside it.
+[Running in Docker](docker.md) has the full `docker run` commands, the
+environment variables and the host wrapper script.
 
 ## The Python bindings
 
@@ -321,7 +327,7 @@ bucket. They are kept for reproducing old experiments and receive no updates.
 - [Quickstart](quickstart.md): build an image and boot two VMs.
 - [Running minimega](running.md): the service, the environment file and every
   flag.
-- [Running in Docker](docker.md): the container image in detail.
+- [Running in Docker](docker.md): the container images in detail.
 
 ## See also
 
