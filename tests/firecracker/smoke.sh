@@ -4,6 +4,9 @@
 #
 # Usage: sudo -E smoke.sh <workdir>
 #
+# The last checks kill minimega, start it again, and run nuke. Thus minimega
+# does not run when the script ends, and its base directory is gone.
+#
 # <workdir> holds the files from prepare-guest.sh: vmlinux, rootfs.qcow2, and
 # rootfs-part.raw. <workdir>/minimal holds rootfs.squashfs from
 # misc/firecracker/guest/build-rootfs.sh.
@@ -382,6 +385,17 @@ check_clean() {
         fail "flushed VMs left host objects behind"
     fi
     echo "no netns, device-mapper targets, instance directories, jails, loop devices, or OVS ports are left"
+}
+
+# proc_gone returns 0 when process $1 does not exist or is a zombie.
+proc_gone() {
+    local s
+    s="$(awk '/^State:/ {print $2}' "/proc/$1/status" 2>/dev/null || true)"
+    [[ -z "$s" || "$s" == Z ]]
+}
+
+mm_answers() {
+    "$MM" -base "$MM_BASE" -e version >/dev/null 2>&1
 }
 
 all_quit() {
@@ -1185,6 +1199,88 @@ rm -f "${CSNAP}.state" "${CSNAP}.mem" "${CSNAP}.json"
 CSNAP=""
 
 mm "tap delete ${HOST_TAP}"
+
+# ---------------------------------------------------------------------------
+step "17. kill minimega with VMs up and start it again"
+
+base_config
+mm "vm config memory 128"
+mm "vm config net ${VLAN}"
+mm "vm launch firecracker old[1-2]"
+for i in 1 2; do
+    wait_state "old${i}" BUILDING 60
+done
+mm "vm start all"
+old_pids=()
+for i in 1 2; do
+    wait_state "old${i}" RUNNING 30
+    old_pids+=("$(vm_field "old${i}" pid)")
+done
+
+# A VM of another type also leaves its instance directory.
+LEFT_ID=1000
+mkdir "${MM_BASE}/${LEFT_ID}"
+echo keep >"${MM_BASE}/${LEFT_ID}/keep"
+
+mm_pid="$(cat "${MM_BASE}/minimega.pid")"
+mm_bin="$(readlink -f "/proc/${mm_pid}/exe")"
+mm_args=()
+while IFS= read -r -d '' arg; do
+    mm_args+=("$arg")
+done <"/proc/${mm_pid}/cmdline"
+
+kill -KILL "$mm_pid"
+wait_for 30 "the killed minimega (${mm_pid}) is gone" proc_gone "$mm_pid"
+if no_leftovers; then
+    fail "the killed minimega left no host objects, so this check proves nothing"
+fi
+echo "the killed minimega left these objects:"
+leftovers
+
+nohup "$mm_bin" "${mm_args[@]:1}" -force >"${TMP}/mm.stdout" 2>&1 &
+if ! wait_for_quiet 60 mm_answers; then
+    cat "${TMP}/mm.stdout" >&2
+    fail "minimega does not answer 60s after the restart"
+fi
+
+check_clean
+for pid in "${old_pids[@]}"; do
+    proc_gone "$pid" || fail "the VMM with pid ${pid} still runs after the restart"
+done
+links="$(find "$MM_BASE" -mindepth 1 -maxdepth 1 -type l -name '[0-9]*')"
+[[ -z "$links" ]] || fail "links to removed instance directories are left: ${links//$'\n'/ }"
+
+base_config
+mm "vm config memory 128"
+mm "vm config net ${VLAN}"
+mm "vm launch firecracker new1"
+wait_state new1 BUILDING 60
+mm "vm start new1"
+wait_state new1 RUNNING 30
+id="$(vm_id new1)"
+((id > LEFT_ID)) || fail "new1 has ID ${id}, but the directory ${MM_BASE}/${LEFT_ID} is left"
+[[ -f "${MM_BASE}/${LEFT_ID}/keep" ]] || fail "the restart removed ${MM_BASE}/${LEFT_ID}/keep"
+echo "new1 is RUNNING with ID ${id}"
+
+# ---------------------------------------------------------------------------
+step "18. nuke with a VM up"
+
+mm_pid="$(cat "${MM_BASE}/minimega.pid")"
+new_pid="$(vm_field new1 pid)"
+
+# nuke flushes the VMs that minimega knows. No VM has this directory and this
+# loop device, so only the Firecracker cleanup of nuke removes them.
+mkdir "${FC_DIR}/vm/9999"
+truncate -s 1M "${FC_DIR}/vm/9999/disk-0.cow"
+losetup -f "${FC_DIR}/vm/9999/disk-0.cow"
+
+# minimega exits before it answers.
+"$MM" -base "$MM_BASE" -e nuke >"${TMP}/nuke.out" 2>&1 || true
+wait_for 60 "minimega (${mm_pid}) is gone after nuke" proc_gone "$mm_pid"
+check_clean
+proc_gone "$new_pid" || fail "the VMM of new1 (pid ${new_pid}) still runs after nuke"
+[[ -n "$(find "${FC_DIR}/cache" -name '*.raw')" ]] || fail "nuke removed the image cache"
+echo "nuke removed the Firecracker objects and kept the image cache"
 
 echo
 echo "PASS: all Firecracker smoke checks passed on ${FS}"

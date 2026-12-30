@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -613,7 +614,7 @@ func TestFCPrepareDisk(t *testing.T) {
 		}
 
 		cmds.reset()
-		if err := fcReleaseDisk(d); err != nil {
+		if err := fcReleaseDisk(&d); err != nil {
 			t.Fatal(err)
 		}
 		if len(cmds.get()) != 0 {
@@ -692,10 +693,10 @@ func TestFCPrepareDisk(t *testing.T) {
 		}
 
 		cmds.reset()
-		if err := fcReleaseDisk(d1); err != nil {
+		if err := fcReleaseDisk(&d1); err != nil {
 			t.Fatal(err)
 		}
-		if err := fcReleaseDisk(d2); err != nil {
+		if err := fcReleaseDisk(&d2); err != nil {
 			t.Fatal(err)
 		}
 
@@ -898,7 +899,7 @@ func TestFCPrepareDisk(t *testing.T) {
 		}
 
 		cmds.reset()
-		if err := fcReleaseDisk(d); err != nil {
+		if err := fcReleaseDisk(&d); err != nil {
 			t.Fatal(err)
 		}
 		if want := [][]string{fcCmd("setfacl", "-x", "u:200007", fcResolve(src))}; !reflect.DeepEqual(cmds.get(), want) {
@@ -1022,7 +1023,7 @@ func TestFCPrepareDiskReadOnly(t *testing.T) {
 
 			cmds.reset()
 			for _, d := range []fcDisk{d1, d2} {
-				if err := fcReleaseDisk(d); err != nil {
+				if err := fcReleaseDisk(&d); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1283,5 +1284,85 @@ func TestCLIDiskCache(t *testing.T) {
 	resp = &minicli.Response{}
 	if err := cliDiskCache(nil, &minicli.Command{BoolArgs: map[string]bool{}}, resp); err != nil || len(resp.Tabular) != 0 {
 		t.Errorf("missing cache: rows %q, error %v", resp.Tabular, err)
+	}
+}
+
+// TestFCReleaseDiskRetry checks that a second release after a failed step does
+// only the steps that are left, and that it does not drop the references of
+// other VMs to the shared base loop device.
+func TestFCReleaseDiskRetry(t *testing.T) {
+	dm := []string{"dmsetup", "remove", "mm-fc-a1b2c3-7-0"}
+	cow := []string{"losetup", "-d", "/dev/loop2"}
+	base := []string{"losetup", "-d", "/dev/loop1"}
+	acl := []string{"setfacl", "-x", "u:200007", "/img/a.raw"}
+
+	for _, tc := range []struct {
+		name   string
+		fail   []string
+		refs   int // of the base loop device before the first release
+		first  [][]string
+		mid    int // refs after the first release
+		second [][]string
+		end    int // refs after the second release
+	}{
+		{"device-mapper target", dm, 3, [][]string{dm}, 3, [][]string{dm, cow, acl}, 2},
+		{"last device-mapper target", dm, 1, [][]string{dm}, 1, [][]string{dm, cow, base, acl}, 0},
+		{"loop device", cow, 3, [][]string{dm, cow, acl}, 2, [][]string{cow}, 2},
+		{"base loop device", base, 1, [][]string{dm, cow, base, acl}, 0, nil, 0},
+		{"ACL entry", acl, 3, [][]string{dm, cow, acl}, 2, [][]string{acl}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fail := tc.fail
+			cmds := setFCDiskSeams(t, func(args []string) (string, error) {
+				if reflect.DeepEqual(args, fail) {
+					return "Device or resource busy", errors.New("exit status 1")
+				}
+				return "", nil
+			})
+			fcCache.bases["k"] = &fcBaseLoop{dev: "/dev/loop1", refs: tc.refs}
+			fcCache.users["k"] = map[int]int{7: 1, 8: 1}
+
+			refs := func() int {
+				if b := fcCache.bases["k"]; b != nil {
+					return b.refs
+				}
+				return 0
+			}
+
+			d := fcDisk{
+				vmID:         7,
+				key:          "k",
+				baseAttached: true,
+				cowLoop:      "/dev/loop2",
+				dmName:       "mm-fc-a1b2c3-7-0",
+				aclPath:      "/img/a.raw",
+				aclUID:       200007,
+			}
+
+			if err := fcReleaseDisk(&d); err == nil || !strings.Contains(err.Error(), "busy") {
+				t.Fatalf("fcReleaseDisk() = %v, want a busy error", err)
+			}
+			if got := cmds.get(); !reflect.DeepEqual(got, tc.first) {
+				t.Errorf("commands of the first release = %q, want %q", got, tc.first)
+			}
+			if got := refs(); got != tc.mid {
+				t.Errorf("base refs after the first release = %d, want %d", got, tc.mid)
+			}
+
+			fail = nil
+			cmds.reset()
+			if err := fcReleaseDisk(&d); err != nil {
+				t.Fatalf("second fcReleaseDisk() = %v", err)
+			}
+			if got := cmds.get(); !reflect.DeepEqual(got, tc.second) {
+				t.Errorf("commands of the second release = %q, want %q", got, tc.second)
+			}
+			if got := refs(); got != tc.end {
+				t.Errorf("base refs after the second release = %d, want %d", got, tc.end)
+			}
+			if got := fcCache.inUse("k"); got != 1 {
+				t.Errorf("users of the cache entry = %d, want only VM 8", got)
+			}
+		})
 	}
 }

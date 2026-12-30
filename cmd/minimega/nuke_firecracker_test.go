@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -82,13 +84,22 @@ func setNukeSeams(t *testing.T, root string, ops *nukeOps, dmls string, busy map
 
 	oldProc, oldBlock, oldNetns := nukeProcRoot, nukeSysBlock, nukeNetnsDir
 	oldRun, oldKill, oldUnmount, oldDestroy := nukeRunCmd, nukeKill, nukeUnmount, nukeRemoveNetns
+	oldSysNet, oldPorts, oldDelPorts := nukeSysNet, nukePorts, nukeDelPorts
 	t.Cleanup(func() {
 		nukeProcRoot, nukeSysBlock, nukeNetnsDir = oldProc, oldBlock, oldNetns
 		nukeRunCmd, nukeKill, nukeUnmount, nukeRemoveNetns = oldRun, oldKill, oldUnmount, oldDestroy
+		nukeSysNet, nukePorts, nukeDelPorts = oldSysNet, oldPorts, oldDelPorts
 	})
+
+	nukePorts = func() ([]string, error) { return nil, nil }
+	nukeDelPorts = func(ports []string) error {
+		ops.add("del-ports " + strings.Join(ports, " "))
+		return nil
+	}
 
 	nukeProcRoot = filepath.Join(root, "proc")
 	nukeSysBlock = filepath.Join(root, "sys", "block")
+	nukeSysNet = filepath.Join(root, "sys", "net")
 	nukeNetnsDir = filepath.Join(root, "netns")
 	fcCgroupRoot = filepath.Join(root, "cgroup")
 	fcMountinfoPath = filepath.Join(root, "mountinfo")
@@ -135,6 +146,11 @@ func TestFCNuke(t *testing.T) {
 	dir := filepath.Join(root, "fc")
 	setFCJailGlobals(t, dir)
 
+	oldBase := *f_base
+	t.Cleanup(func() { *f_base = oldBase })
+	base := filepath.Join(root, "base")
+	*f_base = base
+
 	jail := filepath.Join(dir, "jail")
 	vmRoot := filepath.Join(jail, "firecracker", "vm3", "root")
 	proc := filepath.Join(root, "proc")
@@ -156,11 +172,23 @@ func TestFCNuke(t *testing.T) {
 	nukeProc(t, proc, 202, "0::/minimega-fc-a1b2c3x/vm1")
 	nukeMkdir(t, filepath.Join(proc, "self"))
 
+	// This process can be in the parent cgroup too, and must not be killed.
+	nukeWrite(t, filepath.Join(proc, strconv.Itoa(os.Getpid()), "cgroup"), "0::/minimega-fc-a1b2c3\n")
+
+	// Two interrupted injects: one with a mounted guest partition, and one
+	// before its mount. The other entries of the base directory stay.
+	nukeMkdir(t, filepath.Join(base, "fc-inject-1"))
+	nukeMkdir(t, filepath.Join(base, "fc-inject-2"))
+	nukeMkdir(t, filepath.Join(base, "files"))
+	nukeWrite(t, filepath.Join(base, "fc-inject-file"), "")
+
 	nukeWrite(t, filepath.Join(root, "mountinfo"), mountLine(dir)+mountLine(jail)+
 		mountLine(filepath.Join(vmRoot, "disk0"))+
 		mountLine(filepath.Join(vmRoot, "vmlinux"))+
 		mountLine(filepath.Join(vmRoot, "a", "b", "deep"))+
 		mountLine(filepath.Join(dir, "vm", "9", "stuck"))+
+		mountLine(filepath.Join(base, "fc-inject-1"))+
+		mountLine(filepath.Join(base, "files"))+
 		mountLine("/other/mount"))
 
 	block := filepath.Join(root, "sys", "block")
@@ -169,6 +197,18 @@ func TestFCNuke(t *testing.T) {
 	nukeWrite(t, filepath.Join(block, "loop2", "loop", "backing_file"), "/srv/other.img\n")
 	nukeMkdir(t, filepath.Join(block, "loop3"))
 	nukeMkdir(t, filepath.Join(block, "sda"))
+
+	// The loop devices of injects into device-mapper disks, with and without
+	// udev, and loop devices on the targets of others.
+	nukeWrite(t, filepath.Join(block, "loop4", "loop", "backing_file"), "/dev/dm-0\n")
+	nukeWrite(t, filepath.Join(block, "loop5", "loop", "backing_file"), "/dev/mapper/mm-fc-a1b2c3-3-x1\n")
+	nukeWrite(t, filepath.Join(block, "loop6", "loop", "backing_file"), "/dev/dm-2\n")
+	nukeWrite(t, filepath.Join(block, "loop7", "loop", "backing_file"), "/dev/mapper/other\n")
+	nukeWrite(t, filepath.Join(block, "dm-0", "dm", "name"), "mm-fc-a1b2c3-3-0\n")
+	nukeWrite(t, filepath.Join(block, "dm-2", "dm", "name"), "mm-fc-ffffff-1-0\n")
+
+	// A sibling directory whose name starts with the name of dir.
+	nukeWrite(t, filepath.Join(block, "loop8", "loop", "backing_file"), filepath.Join(dir+"-other", "vm", "3", "disk0.cow")+"\n")
 
 	for _, n := range []string{"mm-fc-a1b2c3-3", "mm-fc-a1b2c3-10", "mm-fc-ffffff-3", "other"} {
 		nukeWrite(t, filepath.Join(root, "netns", n), "")
@@ -189,9 +229,41 @@ func TestFCNuke(t *testing.T) {
 	busy := map[string]bool{filepath.Join(dir, "vm", "9", "stuck"): true}
 	setNukeSeams(t, root, ops, dmls, busy)
 
+	// A killed process exits after a time, and keeps its mounts and devices
+	// busy until then.
+	var killed []int
+	var exits sync.WaitGroup
+	t.Cleanup(exits.Wait)
+	nukeKill = func(pid int) error {
+		ops.add("kill " + strconv.Itoa(pid))
+		killed = append(killed, pid)
+		exits.Add(1)
+		time.AfterFunc(20*time.Millisecond, func() {
+			defer exits.Done()
+			os.RemoveAll(filepath.Join(nukeProcRoot, strconv.Itoa(pid)))
+		})
+		return nil
+	}
+	checkExited := func(op string) {
+		for _, pid := range killed {
+			if !fcProcGone(nukeProcRoot, pid) {
+				t.Errorf("%v ran before the killed process %v exited", op, pid)
+			}
+		}
+	}
+	unmount, run := nukeUnmount, nukeRunCmd
+	nukeUnmount = func(p string) error {
+		checkExited("umount " + p)
+		return unmount(p)
+	}
+	nukeRunCmd = func(args ...string) (string, error) {
+		checkExited(strings.Join(args, " "))
+		return run(args...)
+	}
+
 	// The busy mount and the vm/9 entry under it stay.
-	if n := fcNuke(); n != 19 {
-		t.Errorf("fcNuke() = %v, want 19", n)
+	if n := fcNuke(); n != 24 {
+		t.Errorf("fcNuke() = %v, want 24", n)
 	}
 
 	want := []string{
@@ -200,6 +272,9 @@ func TestFCNuke(t *testing.T) {
 		"umount " + filepath.Join(vmRoot, "vmlinux"),
 		"umount " + filepath.Join(vmRoot, "disk0"),
 		"umount " + filepath.Join(dir, "vm", "9", "stuck"),
+		"umount " + filepath.Join(base, "fc-inject-1"),
+		"run losetup -d /dev/loop4",
+		"run losetup -d /dev/loop5",
 		"run dmsetup ls",
 		"run dmsetup remove mm-fc-a1b2c3-3-0",
 		"run dmsetup remove mm-fc-a1b2c3-3-x1",
@@ -216,6 +291,8 @@ func TestFCNuke(t *testing.T) {
 		filepath.Join(jail, "firecracker"),
 		filepath.Join(dir, "vm", "3"),
 		filepath.Join(cg, "minimega-fc-a1b2c3"),
+		filepath.Join(base, "fc-inject-1"),
+		filepath.Join(base, "fc-inject-2"),
 	} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Errorf("%v exists after nuke: %v", p, err)
@@ -229,11 +306,88 @@ func TestFCNuke(t *testing.T) {
 		filepath.Join(cg, "minimega-fc-ffffff", "vm1"),
 		filepath.Join(cg, "other"),
 		filepath.Join(proc, fakePID(200)),
+		filepath.Join(base, "files"),
+		filepath.Join(base, "fc-inject-file"),
 	} {
 		if _, err := os.Lstat(p); err != nil {
 			t.Errorf("%v is missing after nuke: %v", p, err)
 		}
 	}
+}
+
+// TestFCNukeInjectsBusy checks that nuke does not delete the files of a guest
+// filesystem that it cannot unmount.
+func TestFCNukeInjectsBusy(t *testing.T) {
+	root := fcResolve(t.TempDir())
+	setFCJailGlobals(t, filepath.Join(root, "fc"))
+
+	mnt := filepath.Join(root, "base", "fc-inject-1")
+	guest := filepath.Join(mnt, "etc", "passwd")
+	nukeWrite(t, guest, "root")
+	nukeWrite(t, filepath.Join(root, "mountinfo"), mountLine(mnt))
+
+	ops := &nukeOps{}
+	setNukeSeams(t, root, ops, "", map[string]bool{mnt: true})
+
+	if n := fcNukeInjects(filepath.Join(root, "base")); n != 0 {
+		t.Errorf("fcNukeInjects() = %v, want 0", n)
+	}
+	if got, want := ops.get(), []string{"umount " + mnt}; !reflect.DeepEqual(got, want) {
+		t.Errorf("operations = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(guest); err != nil {
+		t.Errorf("file of the mounted guest: %v", err)
+	}
+}
+
+func TestFCNukePorts(t *testing.T) {
+	root := fcResolve(t.TempDir())
+	setFCJailGlobals(t, filepath.Join(root, "fc"))
+
+	ops := &nukeOps{}
+	setNukeSeams(t, root, ops, "", nil)
+	nukeMkdir(t, filepath.Join(nukeSysNet, "mega_tap1"))
+
+	nukePorts = func() ([]string, error) {
+		return []string{"mega_bridge", "mega_tap0", "mega_tap1", "mega_tap2", "mega_tap30", "mega_tap", "mega_tapx", "mega_tap4x", "my_mega_tap5", "mega_bond0", "eth9"}, nil
+	}
+
+	// mega_tap1 has a network device, and the others do not have a tap name.
+	if n := fcNukePorts(map[string]bool{"mega_tap2": true}); n != 2 {
+		t.Errorf("fcNukePorts() = %v, want 2", n)
+	}
+	if got, want := ops.get(), []string{"del-ports mega_tap0 mega_tap30"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("operations = %q, want %q", got, want)
+	}
+
+	// No command runs when there is nothing to delete, or without Open vSwitch.
+	nukePorts = func() ([]string, error) { return []string{"mega_tap1"}, nil }
+	if n := fcNukePorts(nil); n != 0 {
+		t.Errorf("fcNukePorts() with only a live tap = %v, want 0", n)
+	}
+	nukePorts = func() ([]string, error) { return nil, errors.New("ovs-vsctl not found") }
+	if n := fcNukePorts(nil); n != 0 {
+		t.Errorf("fcNukePorts() without Open vSwitch = %v, want 0", n)
+	}
+	if got := ops.get(); len(got) != 1 {
+		t.Errorf("operations = %q, want no more", got)
+	}
+
+	nukePorts = func() ([]string, error) { return []string{"mega_tap0"}, nil }
+	nukeDelPorts = func([]string) error { return errors.New("database is down") }
+	if n := fcNukePorts(nil); n != 0 {
+		t.Errorf("fcNukePorts() with a failed delete = %v, want 0", n)
+	}
+}
+
+func TestFCWaitTapsGone(t *testing.T) {
+	old := nukeSysNet
+	t.Cleanup(func() { nukeSysNet = old })
+	nukeSysNet = t.TempDir()
+	nukeMkdir(t, filepath.Join(nukeSysNet, "mega_tap0"))
+
+	// A tap that stays does not block the start for ever.
+	fcWaitTapsGone(map[string]bool{"mega_tap0": true, "mega_tap1": true}, time.Millisecond)
 }
 
 func TestFCStartupClean(t *testing.T) {
@@ -243,8 +397,8 @@ func TestFCStartupClean(t *testing.T) {
 		base = filepath.Join(root, "base")
 		setFCJailGlobals(t, dir)
 
-		oldBase := *f_base
-		t.Cleanup(func() { *f_base = oldBase })
+		oldBase, oldRecover := *f_base, *f_recover
+		t.Cleanup(func() { *f_base, *f_recover = oldBase, oldRecover })
 		*f_base = base
 
 		// The <ID> links of the earlier process, a KVM instance directory, a
@@ -286,6 +440,12 @@ func TestFCStartupClean(t *testing.T) {
 		ops = &nukeOps{}
 		setNukeSeams(t, root, ops, "mm-fc-a1b2c3-1-0\t(253:1)\nmm-fc-ffffff-1-0\t(253:2)\n", nil)
 
+		// The KVM VM 2 had mega_tap2, for example before a reboot of the host.
+		nukeWrite(t, filepath.Join(base, "2", "taps"), "mega_tap2")
+		nukePorts = func() ([]string, error) {
+			return []string{"mega_tap0", "mega_tap1", "mega_tap2", "mega_bridge"}, nil
+		}
+
 		return root, dir, base, ops
 	}
 
@@ -308,6 +468,22 @@ func TestFCStartupClean(t *testing.T) {
 		nukeMkdir(t, filepath.Join(root, "cgroup", "minimega-fc-a1b2c3", "vm1"))
 		nukeMkdir(t, filepath.Join(root, "cgroup", "minimega-fc-ffffff", "vm1"))
 
+		// The kernel removes the tap of VM 1 a time after the VMM exits.
+		nukeWrite(t, filepath.Join(dir, "vm", "1", "taps"), "mega_tap0\nmega_tap1")
+		tap := filepath.Join(nukeSysNet, "mega_tap1")
+		nukeMkdir(t, tap)
+		kill := nukeKill
+		var gone sync.WaitGroup
+		t.Cleanup(gone.Wait)
+		nukeKill = func(pid int) error {
+			gone.Add(1)
+			time.AfterFunc(20*time.Millisecond, func() {
+				defer gone.Done()
+				os.Remove(tap)
+			})
+			return kill(pid)
+		}
+
 		fcStartupClean()
 
 		want := []string{
@@ -317,6 +493,7 @@ func TestFCStartupClean(t *testing.T) {
 			"run dmsetup remove mm-fc-a1b2c3-1-0",
 			"run losetup -d /dev/loop0",
 			"netns mm-fc-a1b2c3-1",
+			"del-ports mega_tap0 mega_tap1 mega_tap2",
 		}
 		if got := ops.get(); !reflect.DeepEqual(got, want) {
 			t.Errorf("operations =\n%q\nwant\n%q", got, want)
@@ -355,15 +532,30 @@ func TestFCStartupClean(t *testing.T) {
 		}
 	})
 
+	// The links and the ports of the earlier process block new VMs of all types
+	// also when the directory is gone. With recover, the taps of the VMs that
+	// are left in the base directory keep their ports.
 	t.Run("no firecracker directory", func(t *testing.T) {
-		_, _, base, ops := setup(t)
+		root, _, base, ops := setup(t)
+		*f_recover = true
+
+		// The links have the real path of the directory.
+		if err := os.Symlink(root, filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
+		*f_firecrackerDir = filepath.Join(root, "link", "fc")
 
 		fcStartupClean()
 
-		if got := ops.get(); len(got) != 0 {
-			t.Errorf("operations = %q, want none", got)
+		if got, want := ops.get(), []string{"del-ports mega_tap0 mega_tap1"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("operations = %q, want %q", got, want)
 		}
-		for _, name := range []string{"0", "1", "2", "3", "alias", "minimega.pid", "files", "namespaces/live/fc0", "namespaces/old/fc1"} {
+		for _, name := range []string{"0", "1", "namespaces/live/fc0", "namespaces/old/fc1"} {
+			if _, err := os.Lstat(filepath.Join(base, name)); !os.IsNotExist(err) {
+				t.Errorf("%v exists after the startup cleanup: %v", name, err)
+			}
+		}
+		for _, name := range []string{"2", "3", "alias", "minimega.pid", "files", "namespaces/live/kvm2", "namespaces/live/fc3"} {
 			if _, err := os.Lstat(filepath.Join(base, name)); err != nil {
 				t.Errorf("%v is missing after the startup cleanup: %v", name, err)
 			}

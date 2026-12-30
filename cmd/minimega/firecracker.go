@@ -576,6 +576,9 @@ func (vm *FirecrackerVM) createInstanceDir() error {
 	if err := os.MkdirAll(dir, os.FileMode(0700)); err != nil {
 		return err
 	}
+	if err := fcMarkInstanceDir(dir); err != nil {
+		return err
+	}
 
 	if err := os.MkdirAll(filepath.Dir(vm.instancePath), os.FileMode(0700)); err != nil {
 		return err
@@ -595,7 +598,7 @@ func (vm *FirecrackerVM) linkInstancePath(dir string) error {
 	}
 
 	if vm.errorDir {
-		for _, name := range []string{"state", "config"} {
+		for _, name := range []string{"state", "config", fcMarkerFile} {
 			if err := os.Remove(vm.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
@@ -643,7 +646,7 @@ func (vm *FirecrackerVM) createErrorDir() error {
 	}
 	vm.errorDir = true
 
-	return nil
+	return fcMarkInstanceDir(vm.instancePath)
 }
 
 // aliasInstancePath creates the alias of the instance path one time.
@@ -1361,7 +1364,7 @@ func (vm *FirecrackerVM) Flush() error {
 	}
 
 	for i, d := range append(vm.disks, vm.stale...) {
-		if err := fcReleaseDiskFn(d); err != nil {
+		if err := fcReleaseDiskFn(&d); err != nil {
 			log.Error("vm %v: release disk %v: %v", vm.ID, i, err)
 		}
 	}

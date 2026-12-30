@@ -181,7 +181,8 @@ func (vm *FirecrackerVM) Shutdown() error {
 
 // ResetDisk releases the disks of a VM in QUIT or ERROR and builds them again
 // from the VM configuration, as the first launch did. The next start boots
-// the new disks.
+// the new disks. When the snapshot restore of the VM is still to be done, the
+// next start replaces them with the disks of the snapshot.
 func (vm *FirecrackerVM) ResetDisk() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -200,17 +201,28 @@ func (vm *FirecrackerVM) ResetDisk() error {
 	disk.acquire()
 	defer disk.release()
 
+	log.Info("resetting disks of VM: %v", vm.ID)
+
+	if err := vm.releaseDisks(); err != nil {
+		return err
+	}
+
+	return vm.prepareDisks()
+}
+
+// releaseDisks stops the VMM and releases the disks, so that prepareDisks
+// builds them again. It keeps a disk that fails to release in vm.stale, so
+// that a later call or a flush tries again.
+//
+// LOCK: Assumes vm.lock is held.
+func (vm *FirecrackerVM) releaseDisks() error {
 	// A VMM can stay alive in ERROR, for example after a failed resume.
 	vm.stopVMM()
 
-	log.Info("resetting disks of VM: %v", vm.ID)
-
-	// Keep a disk that fails to release, so that a later reset-disk or
-	// flush tries again.
 	var errs []error
 	var stale []fcDisk
 	for i, d := range append(vm.disks, vm.stale...) {
-		if err := fcReleaseDiskFn(d); err != nil {
+		if err := fcReleaseDiskFn(&d); err != nil {
 			errs = append(errs, fmt.Errorf("disk %v: %v", i, err))
 			stale = append(stale, d)
 		}
@@ -222,7 +234,7 @@ func (vm *FirecrackerVM) ResetDisk() error {
 		return fmt.Errorf("unable to release disks: %v", err)
 	}
 
-	return vm.prepareDisks()
+	return nil
 }
 
 // fcFrozenDisk is a copy of a disk that does not change while it is exported.

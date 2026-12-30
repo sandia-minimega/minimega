@@ -149,7 +149,22 @@ func TestFCSave(t *testing.T) {
 		mu.Lock()
 		renames = append(renames, [2]string{filepath.Base(src), filepath.Base(dst)})
 		mu.Unlock()
+
+		// The old sidecar goes away before the first new file arrives.
+		if p, ok := strings.CutSuffix(dst, ".state"); ok {
+			if _, err := os.Stat(p + ".json"); !os.IsNotExist(err) {
+				t.Errorf("%v.json at the first rename: %v, want no file", p, err)
+			}
+		}
 		return os.Rename(src, dst)
+	}
+
+	owners := map[string][2]int{}
+	fcChown = func(p string, uid, gid int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		owners[filepath.Base(p)] = [2]int{uid, gid}
+		return nil
 	}
 
 	vm := f.newVM(t, f.config(t))
@@ -269,13 +284,21 @@ func TestFCSave(t *testing.T) {
 	}
 
 	// Each file arrives through a temporary name, and the sidecar arrives last.
+	// The files that the VMM wrote get the owner of minimega before that.
 	mu.Lock()
 	gotRenames := append([][2]string(nil), renames...)
+	gotOwners := map[string][2]int{}
+	for p, o := range owners {
+		gotOwners[p] = o
+	}
 	mu.Unlock()
 	var dsts []string
 	for _, r := range gotRenames {
 		if !strings.HasPrefix(r[0], r[1]+".tmp-") {
 			t.Errorf("rename %v to %v is not from a temporary name", r[0], r[1])
+		}
+		if got, ok := gotOwners[r[0]]; r[1] != "fc1snap.json" && (!ok || got != [2]int{os.Geteuid(), os.Getegid()}) {
+			t.Errorf("%v has the owner %v (chown %v), want %v:%v", r[1], got, ok, os.Geteuid(), os.Getegid())
 		}
 		dsts = append(dsts, r[1])
 	}
@@ -393,6 +416,64 @@ func TestFCSave(t *testing.T) {
 	}
 }
 
+// TestFCSaveOverDisk checks that vm save does not replace the image of a disk
+// with snapshot false that the VM writes to.
+func TestFCSaveOverDisk(t *testing.T) {
+	f := setupFCDriver(t)
+	setFCSnapshotSeams(t)
+	fcSaveSnapshot = fcFakeSaveSnapshot([]byte("mem"))
+
+	dir := filepath.Join(f.dir, "saved")
+	live := fcWriteFile(t, filepath.Join(dir, "p.hdd"), []byte("live"))
+	shared := fcWriteFile(t, filepath.Join(dir, "ro.hdd"), []byte("shared"))
+	if err := os.Symlink(dir, filepath.Join(f.dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	fcPrepareDiskFn = func(_ string, _ int, dc DiskConfig, _ bool, _, _ int) (fcDisk, error) {
+		return fcDisk{HostPath: dc.Path, ReadOnly: dc.ReadOnly, CacheType: "Writeback"}, nil
+	}
+
+	cfg := f.config(t)
+	cfg.Snapshot = false
+	cfg.Disks = DiskConfigs{{Path: live}, {Path: shared, ReadOnly: true}}
+	vm := f.newVM(t, cfg)
+	err := vm.Launch()
+	skipNoFIFO(t, err)
+	if err != nil {
+		t.Fatalf("Launch() = %v", err)
+	}
+	cleanupFCVM(t, vm)
+	if err := vm.Start(); err != nil {
+		t.Fatalf("Start() = %v", err)
+	}
+	waitFCState(t, vm, VM_RUNNING)
+
+	for _, dst := range []string{filepath.Join(dir, "p"), filepath.Join(f.dir, "link", "p")} {
+		if err := vm.Save(dst); err == nil || !strings.Contains(err.Error(), "would replace "+live) {
+			t.Errorf("Save(%v) = %v, want a refusal", dst, err)
+		}
+	}
+	if got := vm.GetState(); got != VM_RUNNING {
+		t.Errorf("state after the refused saves = %v, want RUNNING", got)
+	}
+	if got := fcSaves.table(DefaultNamespace); len(got) != 0 {
+		t.Errorf("table after the refused saves = %q, want no save", got)
+	}
+	if data, err := os.ReadFile(live); err != nil || string(data) != "live" {
+		t.Errorf("live disk = %q, %v", data, err)
+	}
+
+	// The VM does not write to a read-only disk, so a save can replace it.
+	if err := vm.Save(filepath.Join(dir, "ro")); err != nil {
+		t.Fatalf("Save() to another name = %v", err)
+	}
+	waitFCSave(t, vm.ID, fcExportCompleted)
+	if data, err := os.ReadFile(shared); err != nil || string(data) != "live" {
+		t.Errorf("saved disk = %q, %v, want a copy of the live disk", data, err)
+	}
+}
+
 func TestFCWaitSave(t *testing.T) {
 	setFCSnapshotSeams(t)
 
@@ -451,6 +532,15 @@ func TestFCWaitRemoteSave(t *testing.T) {
 				table([]string{"1", "a", "failed", "0.00"}),
 			},
 			want:    "vm save of vm a to /s/a on host h2 failed",
+			queries: 2,
+		},
+		{
+			// The row of the flushed VM a with ID 1 stays.
+			name: "flushed VM with the same name",
+			answers: []minicli.Responses{
+				table([]string{"1", "a", "failed", "0.00"}, []string{"3", "a", "active", "40.00"}, []string{"4", "b", "failed", "0.00"}),
+				table([]string{"1", "a", "failed", "0.00"}, []string{"3", "a", "completed", "100.00"}, []string{"4", "b", "failed", "0.00"}),
+			},
 			queries: 2,
 		},
 		{
@@ -918,6 +1008,176 @@ func TestFCRestore(t *testing.T) {
 	}
 }
 
+// fcTestRestore writes a snapshot with one disk and a 1 MiB scratch disk that
+// hold content, and returns its prefix and a configuration that restores it.
+func fcTestRestore(t *testing.T, f *fcDriverFakes, content string) (string, VMConfig) {
+	t.Helper()
+
+	prefix := filepath.Join(f.dir, "snap", "fc1")
+	fcTestSnapFiles(t, filepath.Dir(prefix), filepath.Base(prefix))
+	fcTestSnapDisks(t, prefix, content)
+
+	cfg := f.config(t)
+	cfg.Disks = DiskConfigs{{Path: prefix + ".hdd"}}
+	cfg.FirecrackerScratch = "1M"
+	cfg.FirecrackerSnapshotPath = prefix
+	cfg.Networks[0].MAC = "06:00:00:00:00:01"
+
+	data, err := json.Marshal(fcTestSnapshotInfo(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fcWriteFile(t, prefix+".json", data)
+
+	return prefix, cfg
+}
+
+// fcTestSnapDisks writes the disk and the scratch disk of a snapshot, each
+// 1 MiB that starts with content.
+func fcTestSnapDisks(t *testing.T, prefix, content string) {
+	t.Helper()
+
+	for _, ext := range []string{".hdd", ".scratch"} {
+		data := make([]byte, 1<<20)
+		copy(data, content)
+		fcWriteFile(t, prefix+ext, data)
+	}
+}
+
+// TestFCRestoreRetry checks that a launch after a failed restore takes the
+// disks from the snapshot again, also after vm reset-disk.
+func TestFCRestoreRetry(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		t.Run("reset-disk "+strconv.FormatBool(reset), func(t *testing.T) {
+			f := setupFCDriver(t)
+			setFCSnapshotSeams(t)
+
+			fcPrepareDiskFn = func(instanceDir string, index int, dc DiskConfig, _ bool, _, _ int) (fcDisk, error) {
+				p := filepath.Join(instanceDir, "disk-"+strconv.Itoa(index)+".raw")
+				return fcDisk{HostPath: p, CacheType: "Writeback"}, fcSparseCopy(dc.Path, p)
+			}
+
+			prefix, cfg := fcTestRestore(t, f, "old save")
+			vm := f.newVM(t, cfg)
+
+			startVMM := fcStartVMMFn
+			setFCStartVMM(t, func(*FirecrackerVM, VMConfig, string, string) error {
+				return errors.New("no VMM")
+			})
+			if err := vm.Launch(); err == nil || !strings.Contains(err.Error(), "no VMM") {
+				t.Fatalf("Launch() = %v, want a VMM error", err)
+			}
+			waitFCState(t, vm, VM_ERROR)
+			cleanupFCVM(t, vm)
+
+			if reset {
+				if err := vm.ResetDisk(); err != nil {
+					t.Fatalf("ResetDisk() = %v", err)
+				}
+			}
+
+			// Another vm save replaces the snapshot between the launches.
+			fcTestSnapDisks(t, prefix, "new save")
+
+			fcStartVMMFn = startVMM
+			err := vm.Start()
+			skipNoFIFO(t, err)
+			if err != nil {
+				t.Fatalf("Start() from ERROR = %v", err)
+			}
+			waitFCState(t, vm, VM_RUNNING)
+
+			if f.body(1, "PUT", "/snapshot/load") == nil {
+				t.Errorf("requests = %q, want a snapshot load", f.requests(1))
+			}
+			for name, ext := range map[string]string{"disk-0.raw": ".hdd", "scratch.raw": ".scratch"} {
+				got, err := os.ReadFile(filepath.Join(fcInstanceDir(vm.ID), name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := os.ReadFile(prefix + ext)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("%v starts with %q, want the content of %v", name, got[:min(len(got), 8)], prefix+ext)
+				}
+			}
+
+			releases := 2
+			if reset {
+				releases = 4
+			}
+			if got := f.get("release-disk"); got != releases {
+				t.Errorf("release-disk calls = %d, want %d", got, releases)
+			}
+		})
+	}
+}
+
+// TestFCRestoreLock checks that a restore holds the read lock of the prefix
+// from the disk copies until the jail has the snapshot files.
+func TestFCRestoreLock(t *testing.T) {
+	f := setupFCDriver(t)
+	setFCSnapshotSeams(t)
+
+	prefix, cfg := fcTestRestore(t, f, "save")
+
+	// A save cannot take the write lock while locked returns true.
+	locked := func() bool {
+		fcPrefixes.mu.Lock()
+		l := fcPrefixes.locks[fcPrefixKey(prefix)]
+		fcPrefixes.mu.Unlock()
+
+		if l == nil {
+			return false
+		}
+		if l.TryLock() {
+			l.Unlock()
+			return false
+		}
+		return true
+	}
+
+	var mu sync.Mutex
+	got := map[string]bool{}
+	note := func(step string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got[step] = locked()
+	}
+
+	prepare := fcPrepareDiskFn
+	fcPrepareDiskFn = func(instanceDir string, index int, dc DiskConfig, snapshot bool, vmID, uid int) (fcDisk, error) {
+		note("disk copy")
+		return prepare(instanceDir, index, dc, snapshot, vmID, uid)
+	}
+	fcChown = func(p string, _, _ int) error {
+		switch filepath.Base(p) {
+		case "out":
+			note("new jail")
+		case "firecracker.log":
+			note("jail with the snapshot files")
+		}
+		return nil
+	}
+
+	vm := f.newVM(t, cfg)
+	err := vm.Launch()
+	skipNoFIFO(t, err)
+	if err != nil {
+		t.Fatalf("Launch() = %v", err)
+	}
+	cleanupFCVM(t, vm)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]bool{"disk copy": true, "new jail": true, "jail with the snapshot files": false}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("read lock of the prefix = %v, want %v", got, want)
+	}
+}
+
 // fcTestSnapFiles writes the state and memory files of snapshot name in dir.
 func fcTestSnapFiles(t *testing.T, dir, name string) *fcRestore {
 	t.Helper()
@@ -1137,6 +1397,24 @@ func TestFCRestoreErrors(t *testing.T) {
 	vm = f.newVM(t, cfg)
 	if err := vm.Launch(); err == nil || !strings.Contains(err.Error(), "fc1.state") {
 		t.Fatalf("Launch() without a state file = %v", err)
+	}
+	if got := f.get("create-netns"); got != 0 {
+		t.Errorf("a restore without a state file prepared the VM: %d netns", got)
+	}
+	if err := vm.Flush(); err != nil {
+		t.Fatalf("Flush() = %v", err)
+	}
+
+	// The saved scratch disk must have the size of firecracker-scratch.
+	prefix, cfg = fcTestRestore(t, f, "save")
+	fcWriteFile(t, prefix+".scratch", make([]byte, 512))
+
+	vm = f.newVM(t, cfg)
+	if err := vm.Launch(); err == nil || !strings.Contains(err.Error(), "fc1.scratch is 512 bytes, but firecracker-scratch is 1048576 bytes") {
+		t.Fatalf("Launch() with a short scratch disk = %v", err)
+	}
+	if got := f.get("create-netns"); got != 0 {
+		t.Errorf("a restore with a short scratch disk prepared the VM: %d netns", got)
 	}
 	if err := vm.Flush(); err != nil {
 		t.Fatalf("Flush() = %v", err)

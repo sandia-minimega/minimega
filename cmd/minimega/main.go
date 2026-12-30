@@ -318,6 +318,9 @@ func main() {
 
 	// before the mesh and the command socket accept commands, and before recover
 	fcStartupClean()
+	if err := skipUsedVMIDs(); err != nil {
+		log.Fatal("unable to read base path: %v", err)
+	}
 
 	// fan out to the number of cpus on the system if GOMAXPROCS env variable
 	// is not set.

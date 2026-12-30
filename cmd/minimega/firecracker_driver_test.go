@@ -93,7 +93,7 @@ func setupFCDriver(t *testing.T) *fcDriverFakes {
 		}
 		return fcDisk{HostPath: p, CacheType: "Writeback"}, nil
 	}
-	fcReleaseDiskFn = func(fcDisk) error {
+	fcReleaseDiskFn = func(*fcDisk) error {
 		f.count("release-disk")
 		return nil
 	}
@@ -296,6 +296,9 @@ func TestFCDriverLifecycle(t *testing.T) {
 	}
 	if target, _ := os.Readlink(vm.instancePath); target != instanceDir {
 		t.Errorf("instance path links to %v, want %v", target, instanceDir)
+	}
+	if _, err := os.Stat(filepath.Join(instanceDir, fcMarkerFile)); err != nil {
+		t.Errorf("instance directory without the marker file: %v", err)
 	}
 
 	drive := f.body(1, "PUT", "/drives/disk0")

@@ -564,6 +564,31 @@ func (vm *FirecrackerVM) checkSaveState() error {
 	return nil
 }
 
+// checkSaveFiles returns an error when a file of a save to the path prefix dst
+// is a writable disk that the VM uses. The save would replace the file, and
+// the later writes of the guest would be lost.
+//
+// LOCK: Assumes vm.lock is held.
+func (vm *FirecrackerVM) checkSaveFiles(dst string) error {
+	files := map[string]bool{}
+	for _, ext := range []string{".state", ".mem", ".json"} {
+		files[fcResolve(dst+ext)] = true
+	}
+	for i, d := range vm.disks {
+		if !d.ReadOnly {
+			files[fcResolve(dst+fcSaveSuffix(i, d.Scratch))] = true
+		}
+	}
+
+	for _, d := range vm.disks {
+		if !d.ReadOnly && files[fcResolve(d.HostPath)] {
+			return fmt.Errorf("vm save to %v would replace %v, which vm %v uses as a disk: save to a different name", dst, d.HostPath, vm.Name)
+		}
+	}
+
+	return nil
+}
+
 // startSave records a save of the VM in fcSaves and takes the snapshot.
 //
 // LOCK: Assumes vm.lock is held.
@@ -573,6 +598,9 @@ func (vm *FirecrackerVM) startSave(dst string, host fcSnapshotHost) (*fcSave, er
 	}
 	if host.VersionErr != nil {
 		return nil, fmt.Errorf("unable to get firecracker version: %v", host.VersionErr)
+	}
+	if err := vm.checkSaveFiles(dst); err != nil {
+		return nil, err
 	}
 
 	job := &fcExport{
@@ -916,12 +944,15 @@ func fcWaitVMSave(ns *Namespace, host string, id int, name, dst string) error {
 }
 
 // fcRemoteSaveStatus returns the status of VM name in resps, the responses of
-// vm save with no arguments from host.
+// vm save with no arguments from host. The rows are in ID order. The last row
+// with the name is the newest VM, because a VM that was flushed during its save
+// keeps its row.
 func fcRemoteSaveStatus(resps minicli.Responses, host, name string) (string, error) {
 	if len(resps) == 0 {
 		return "", fmt.Errorf("host %v did not answer vm save", host)
 	}
 
+	status, found := "", false
 	for _, resp := range resps {
 		if resp.Error != "" {
 			return "", fmt.Errorf("unable to get the vm save status from host %v: %v", host, resp.Error)
@@ -942,12 +973,16 @@ func fcRemoteSaveStatus(resps minicli.Responses, host, name string) (string, err
 
 		for _, row := range resp.Tabular {
 			if len(row) > nameCol && len(row) > statusCol && row[nameCol] == name {
-				return row[statusCol], nil
+				status, found = row[statusCol], true
 			}
 		}
 	}
 
-	return "", fmt.Errorf("vm %v has no vm save on host %v", name, host)
+	if !found {
+		return "", fmt.Errorf("vm %v has no vm save on host %v", name, host)
+	}
+
+	return status, nil
 }
 
 // fcFileSize returns the size of a file or a block device.
@@ -1147,6 +1182,12 @@ func fcSnapshotMACs(macs []string) ([]string, error) {
 //
 // LOCK: Assumes vm.lock is held.
 func (vm *FirecrackerVM) checkRestore(cfg VMConfig, fcBin string) (*fcRestore, error) {
+	// Take the disks from the snapshot again: an earlier attempt can have the
+	// disks of an older save, and vm reset-disk makes an empty scratch disk.
+	if err := vm.releaseDisks(); err != nil {
+		return nil, err
+	}
+
 	prefix := fcSnapshotPrefix(vm.FirecrackerSnapshotPath)
 
 	unlock := fcPrefixes.lock(prefix, false)

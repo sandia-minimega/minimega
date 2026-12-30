@@ -6,8 +6,19 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 )
+
+// fcMarkerFile is the name of the empty file that marks an instance directory
+// as the directory of a Firecracker VM, for recovery with a different
+// -firecracker-dir.
+const fcMarkerFile = "firecracker-vm"
+
+// fcMarkInstanceDir writes fcMarkerFile in the instance directory dir.
+func fcMarkInstanceDir(dir string) error {
+	return os.WriteFile(filepath.Join(dir, fcMarkerFile), nil, 0600)
+}
 
 // fcIgnoredLaunchSettings returns one warning for each container setting, for
 // the Android settings, and for each optimization that a launch of Firecracker
@@ -59,12 +70,15 @@ func fcSerialTail(vm *FirecrackerVM, limit int) ([]byte, error) {
 }
 
 // fcRecoveredID returns the VM ID and true when the instance directory of a
-// VM that recovery found is a Firecracker instance directory. vmid is the path
-// of the instance directory relative to base.
+// VM that recovery found is a Firecracker instance directory: it is in
+// -firecracker-dir, or it has the marker file. vmid is the path of the instance
+// directory relative to base.
 func fcRecoveredID(base, vmid string) (string, bool) {
 	dir := fcResolve(filepath.Join(base, vmid))
 	if filepath.Dir(dir) != filepath.Join(fcResolve(*f_firecrackerDir), "vm") {
-		return "", false
+		if _, err := os.Stat(filepath.Join(dir, fcMarkerFile)); err != nil {
+			return "", false
+		}
 	}
 
 	return filepath.Base(dir), true

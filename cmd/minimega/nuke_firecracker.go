@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"golang.org/x/sys/unix"
 )
@@ -19,12 +21,26 @@ import (
 // fcNukeWaitTime is how long nuke waits for killed VMMs to exit.
 const fcNukeWaitTime = 5 * time.Second
 
+// fcTapGoneTime is how long the startup cleanup waits for the taps of killed
+// VMMs. The kernel removes the network namespaces of many VMs slowly.
+const fcTapGoneTime = 30 * time.Second
+
+// fcInjectPrefix starts the names of the mount directories that
+// fcInjectPartition makes in the base directory.
+const fcInjectPrefix = "fc-inject-"
+
+// fcTapNameRE matches the tap names that minimega makes from TapFmt.
+var fcTapNameRE = regexp.MustCompile("^" + fmt.Sprintf(TapFmt, "[0-9]+") + "$")
+
 // Tests replace these.
 var (
 	nukeProcRoot = "/proc"
 	nukeSysBlock = "/sys/block"
+	nukeSysNet   = "/sys/class/net"
 	nukeNetnsDir = fcNetnsDir
 	nukeRunCmd   = processWrapper
+	nukePorts    = bridge.ListSystemPorts
+	nukeDelPorts = bridge.DeletePorts
 	nukeKill     = func(pid int) error {
 		return unix.Kill(pid, unix.SIGKILL)
 	}
@@ -34,10 +50,11 @@ var (
 )
 
 // fcNuke removes what the Firecracker VMs of this minimega instance left on
-// the host: the VMM and jailer processes, the mounts in the jails, the
-// device-mapper targets, the loop devices, the netns entries, the cgroups,
-// the jails, and the instance directories. It keeps the image cache. It
-// returns the number of objects that it removed.
+// the host: the VMM and jailer processes, the mounts in the jails, the mounts
+// of interrupted vm config injects, the device-mapper targets, the loop
+// devices, the netns entries, the cgroups, the jails, and the instance
+// directories. It keeps the image cache. It returns the number of objects that
+// it removed.
 func fcNuke() int {
 	dir := fcResolve(*f_firecrackerDir)
 	jailDir := filepath.Join(dir, "jail")
@@ -59,8 +76,17 @@ func fcNuke() int {
 	fcNukeWait(nukeProcRoot, pids, fcNukeWaitTime)
 
 	n += fcNukeUnmount(jailDir, vmDir)
+	n += fcNukeInjects(fcResolve(*f_base))
+
+	// The loop device of an inject keeps the device-mapper target busy, and the
+	// target keeps the loop devices of its files busy.
+	n += fcNukeLoops(nukeSysBlock, func(f string) bool {
+		return strings.HasPrefix(fcNukeDMName(nukeSysBlock, f), prefix)
+	})
 	n += fcNukeDM(prefix)
-	n += fcNukeLoops(nukeSysBlock, dir)
+	n += fcNukeLoops(nukeSysBlock, func(f string) bool {
+		return strings.HasPrefix(f, dir+"/")
+	})
 	n += fcNukeNetns(nukeNetnsDir, prefix)
 	n += fcNukeCgroups(fcCgroupRoot, parent, hostCgroupVersion)
 
@@ -73,24 +99,40 @@ func fcNuke() int {
 
 // fcStartupClean removes the Firecracker state that an earlier minimega
 // process with the same -base and -firecracker-dir left: the objects that
-// fcNuke removes, the <base>/<ID> links to the instance directories, and the
-// namespaces/<namespace>/<UUID> links to those <ID> links. It keeps the image
-// cache and the other entries of the base directory. It does nothing when the
-// Firecracker directory does not exist.
+// fcNuke removes, the <base>/<ID> links to the instance directories, the
+// namespaces/<namespace>/<UUID> links to those <ID> links, and the Open vSwitch
+// ports of the taps. It keeps the image cache and the other entries of the base
+// directory. When the Firecracker directory does not exist, it removes only the
+// links and the ports.
 func fcStartupClean() {
 	dir := fcResolve(*f_firecrackerDir)
-	if _, err := os.Stat(dir); err != nil {
+	_, err := os.Stat(dir)
+	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Warn("unable to remove leftover firecracker state: %v", err)
 		}
-		return
+
+		// fcResolve does not resolve a path that does not exist.
+		dir = filepath.Join(fcResolve(filepath.Dir(dir)), filepath.Base(dir))
 	}
 
 	vmDir := filepath.Join(dir, "vm")
+	taps := fcTapsIn(vmDir)
 
-	n := fcNuke()
+	n := 0
+	if err == nil {
+		n += fcNuke()
+	}
 	n += fcNukeAliases(*f_base, vmDir)
 	n += fcNukeBaseLinks(*f_base, vmDir)
+
+	// recover takes back the taps of the VMs that are left in the base directory.
+	var keep map[string]bool
+	if *f_recover {
+		keep = fcTapsIn(*f_base)
+	}
+	fcWaitTapsGone(taps, fcTapGoneTime)
+	n += fcNukePorts(keep)
 
 	if n > 0 {
 		log.Info("removed %v firecracker objects that an earlier minimega process left in %v and %v", n, *f_base, dir)
@@ -197,6 +239,86 @@ func fcNukeBaseLinks(base, vmDir string) int {
 	return n
 }
 
+// fcTapsIn returns the names in the taps files of the instance directories in
+// dir.
+func fcTapsIn(dir string) map[string]bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		log.Debug("unable to list %v: %v", dir, err)
+		return nil
+	}
+
+	res := map[string]bool{}
+	for _, e := range entries {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+
+		data, err := os.ReadFile(filepath.Join(dir, e.Name(), "taps"))
+		if err != nil {
+			continue
+		}
+		for _, tap := range strings.Fields(string(data)) {
+			res[tap] = true
+		}
+	}
+
+	return res
+}
+
+// fcTapExists is true when the host has a network device with the name tap.
+func fcTapExists(tap string) bool {
+	_, err := os.Lstat(filepath.Join(nukeSysNet, tap))
+	return !os.IsNotExist(err)
+}
+
+// fcWaitTapsGone waits up to d until the host has none of the taps. A tap goes
+// away with the network namespace of its VM, some time after the VMM exits.
+func fcWaitTapsGone(taps map[string]bool, d time.Duration) {
+	deadline := time.Now().Add(d)
+
+	for tap := range taps {
+		for fcTapExists(tap) {
+			if time.Now().After(deadline) {
+				log.Warn("tap %v of a firecracker VM still exists after %v", tap, d)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+// fcNukePorts removes the Open vSwitch ports that have the name of a minimega
+// tap and no network device, except the names in keep. A new tap with the name
+// of such a port cannot be added in a batch. It keeps host taps and tunnels,
+// which can work without a device of that name in this network namespace. It
+// returns the number of ports that it removed.
+func fcNukePorts(keep map[string]bool) int {
+	ports, err := nukePorts()
+	if err != nil {
+		log.Warn("unable to remove leftover tap ports: %v", err)
+		return 0
+	}
+
+	var stale []string
+	for _, p := range ports {
+		if fcTapNameRE.MatchString(p) && !keep[p] && !fcTapExists(p) {
+			stale = append(stale, p)
+		}
+	}
+	if len(stale) == 0 {
+		return 0
+	}
+
+	log.Info("removing %v Open vSwitch ports of taps that do not exist", len(stale))
+	if err := nukeDelPorts(stale); err != nil {
+		log.Error("unable to remove leftover tap ports: %v", err)
+		return 0
+	}
+
+	return len(stale)
+}
+
 // fcNukeProcs returns the PIDs of the Firecracker and jailer processes of
 // this instance in the proc filesystem at root.
 func fcNukeProcs(root, jailDir, parent string) []int {
@@ -298,17 +420,63 @@ func fcNukeUnmount(dirs ...string) int {
 	n := 0
 	for _, d := range dirs {
 		for _, m := range fcMountsUnder(string(data), d) {
-			if m == filepath.Clean(d) {
-				continue
-			}
-
-			log.Info("unmounting %v", m)
-			if err := nukeUnmount(m); err == nil {
+			if m != filepath.Clean(d) && fcNukeMount(m) {
 				n++
-			} else if err != unix.EINVAL && err != unix.ENOENT {
-				log.Error("unmount %v: %v", m, err)
 			}
 		}
+	}
+
+	return n
+}
+
+// fcNukeMount unmounts m. It returns true when it unmounted it.
+func fcNukeMount(m string) bool {
+	log.Info("unmounting %v", m)
+
+	err := nukeUnmount(m)
+	if err != nil && err != unix.EINVAL && err != unix.ENOENT {
+		log.Error("unmount %v: %v", m, err)
+	}
+
+	return err == nil
+}
+
+// fcNukeInjects unmounts the guest filesystems that an interrupted vm config
+// inject left at <base>/fc-inject-*, and removes the empty directories. It
+// returns the number of unmounts and removed directories.
+func fcNukeInjects(base string) int {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		log.Debug("unable to list %v: %v", base, err)
+		return 0
+	}
+
+	data, err := os.ReadFile(fcMountinfoPath)
+	if err != nil {
+		log.Error("read mounts: %v", err)
+		return 0
+	}
+
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), fcInjectPrefix) {
+			continue
+		}
+
+		p := filepath.Join(base, e.Name())
+		for _, m := range fcMountsUnder(string(data), p) {
+			if fcNukeMount(m) {
+				n++
+			}
+		}
+
+		// not RemoveAll, which would delete the files of a guest that is still mounted
+		log.Info("removing %v", p)
+		if err := os.Remove(p); err != nil {
+			log.Error("remove %v: %v", p, err)
+			continue
+		}
+		n++
 	}
 
 	return n
@@ -349,10 +517,28 @@ func fcNukeDMNames(out, prefix string) []string {
 	return res
 }
 
-// fcNukeLoops detaches the loop devices with a backing file in dir.
-// sysBlock is the /sys/block directory. It returns the number of loop devices
-// that it detached.
-func fcNukeLoops(sysBlock, dir string) int {
+// fcNukeDMName returns the name of the device-mapper target with the device
+// node dev, such as /dev/dm-1 or /dev/mapper/<name>, or an empty string for
+// other paths. sysBlock is the /sys/block directory.
+func fcNukeDMName(sysBlock, dev string) string {
+	switch filepath.Dir(dev) {
+	case "/dev/mapper":
+		return filepath.Base(dev)
+	case "/dev":
+		data, err := os.ReadFile(filepath.Join(sysBlock, filepath.Base(dev), "dm", "name"))
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(data))
+	}
+
+	return ""
+}
+
+// fcNukeLoops detaches the loop devices whose backing file matches. sysBlock
+// is the /sys/block directory. It returns the number of loop devices that it
+// detached.
+func fcNukeLoops(sysBlock string, match func(string) bool) int {
 	entries, err := os.ReadDir(sysBlock)
 	if err != nil {
 		log.Debug("unable to list loop devices: %v", err)
@@ -371,7 +557,7 @@ func fcNukeLoops(sysBlock, dir string) int {
 		}
 
 		f := strings.TrimSuffix(strings.TrimSpace(string(data)), " (deleted)")
-		if !strings.HasPrefix(f, dir+"/") {
+		if !match(f) {
 			continue
 		}
 

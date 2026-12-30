@@ -255,23 +255,83 @@ func TestFCMemoryDump(t *testing.T) {
 	}
 
 	// A memory file that does not match the layout fails the dump.
-	fcMemDumpSnapshot = fcFakeSnapshot(mem[:mdMiB])
+	for _, format := range []string{"elf", "raw"} {
+		fcMemDumpSnapshot = fcFakeSnapshot(mem[:mdMiB])
 
-	short := filepath.Join(f.dir, "short.elf")
-	if err := vm.MemoryDump(short, "elf"); err != nil {
-		t.Fatalf("MemoryDump() = %v", err)
-	}
-	waitFCMemDump(t, vm.ID, fcExportFailed)
+		short := filepath.Join(f.dir, "short."+format)
+		if err := vm.MemoryDump(short, format); err != nil {
+			t.Fatalf("MemoryDump(%v) = %v", format, err)
+		}
+		waitFCMemDump(t, vm.ID, fcExportFailed)
 
-	if _, err := os.Stat(short); !os.IsNotExist(err) {
-		t.Errorf("destination of a failed dump: %v", err)
-	}
-	if m, _ := filepath.Glob(filepath.Join(fcInstanceDir(vm.ID), "memdump-*")); len(m) != 0 {
-		t.Errorf("memory files in the instance directory after a failed dump: %q", m)
+		if m, _ := filepath.Glob(short + "*"); len(m) != 0 {
+			t.Errorf("destination of a failed %v dump: %q", format, m)
+		}
+		if m, _ := filepath.Glob(filepath.Join(fcInstanceDir(vm.ID), "memdump-*")); len(m) != 0 {
+			t.Errorf("memory files in the instance directory after a failed %v dump: %q", format, m)
+		}
+
+		// Another dump makes the destination after the check of the command.
+		dst := filepath.Join(f.dir, "taken."+format)
+		full := fcFakeSnapshot(mem)
+		fcMemDumpSnapshot = func(ctx context.Context, c *fcClient, statePath, memPath string) error {
+			fcWriteFile(t, dst, []byte("first"))
+			return full(ctx, c, statePath, memPath)
+		}
+		if err := vm.MemoryDump(dst, format); err != nil {
+			t.Fatalf("MemoryDump(%v) = %v", format, err)
+		}
+		waitFCMemDump(t, vm.ID, fcExportFailed)
+
+		if data, err := os.ReadFile(dst); err != nil || string(data) != "first" {
+			t.Errorf("%v destination = %d bytes, %v, want the file of the other dump", format, len(data), err)
+		}
+		if m, _ := filepath.Glob(dst + "?*"); len(m) != 0 {
+			t.Errorf("files of the refused %v dump: %q", format, m)
+		}
 	}
 
 	fcMemDumpArch = "arm64"
 	if err := vm.MemoryDump(filepath.Join(f.dir, "arm.elf"), "elf"); err == nil || !strings.Contains(err.Error(), "x86_64 host") {
 		t.Errorf("MemoryDump() on arm64 = %v", err)
+	}
+}
+
+// TestFCMemoryDumpResumeFailure checks that a VM that vm memory-dump paused and
+// cannot resume goes to ERROR.
+func TestFCMemoryDumpResumeFailure(t *testing.T) {
+	f := setupFCDriver(t)
+	setFCOpsSeams(t)
+	setMemDumpSeams(t)
+
+	mem := make([]byte, 4*mdMiB)
+	snapshot := fcFakeSnapshot(mem)
+	fcMemDumpSnapshot = func(ctx context.Context, c *fcClient, statePath, memPath string) error {
+		defer f.closeAPI(1)
+		return snapshot(ctx, c, statePath, memPath)
+	}
+
+	vm := launchFCRunning(t, f)
+
+	vm.lock.Lock()
+	vm.Memory = 4
+	out := vm.jail.HostPath("/out")
+	vm.lock.Unlock()
+
+	dst := filepath.Join(f.dir, "dump.elf")
+	if err := vm.MemoryDump(dst, "elf"); err == nil || !strings.Contains(err.Error(), "unable to resume") {
+		t.Errorf("MemoryDump() = %v, want a resume error", err)
+	}
+	if got := vm.GetState(); got != VM_ERROR {
+		t.Errorf("state = %v, want ERROR", got)
+	}
+	if got := fcMemDumps.table(DefaultNamespace); len(got) != 0 {
+		t.Errorf("table = %q, want no memory dump", got)
+	}
+	if ents, err := os.ReadDir(out); err != nil || len(ents) != 0 {
+		t.Errorf("jail /out = %v, %v, want empty", ents, err)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Errorf("destination of a failed dump: %v", err)
 	}
 }

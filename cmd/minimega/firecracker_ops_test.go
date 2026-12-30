@@ -178,7 +178,19 @@ func TestFCResetDisk(t *testing.T) {
 		return nil
 	}
 
-	vm := launchFCRunning(t, f)
+	cfg := f.config(t)
+	cfg.Injects = FCInjects{{Partition: 1, Src: "/a", Dst: "/b"}}
+	vm := f.newVM(t, cfg)
+	err := vm.Launch()
+	skipNoFIFO(t, err)
+	if err != nil {
+		t.Fatalf("Launch() = %v", err)
+	}
+	cleanupFCVM(t, vm)
+	if err := vm.Start(); err != nil {
+		t.Fatalf("Start() = %v", err)
+	}
+	waitFCState(t, vm, VM_RUNNING)
 
 	if err := vm.ResetDisk(); err == nil || !strings.Contains(err.Error(), "needs a vm in quit or error") {
 		t.Errorf("ResetDisk() in RUNNING = %v, want state error", err)
@@ -189,15 +201,16 @@ func TestFCResetDisk(t *testing.T) {
 	}
 	waitFCState(t, vm, VM_QUIT)
 
-	vm.lock.Lock()
-	vm.Injects = FCInjects{{Partition: 1, Src: "/a", Dst: "/b"}}
-	vm.lock.Unlock()
+	// The launch applied the injects one time.
+	if got := f.get("inject"); got != 1 {
+		t.Errorf("inject calls before the reset = %d, want 1", got)
+	}
 
 	if err := vm.ResetDisk(); err != nil {
 		t.Fatalf("ResetDisk() = %v", err)
 	}
 
-	for k, want := range map[string]int{"release-disk": 1, "prepare-disk": 2, "inject": 1} {
+	for k, want := range map[string]int{"release-disk": 1, "prepare-disk": 2, "inject": 2} {
 		if got := f.get(k); got != want {
 			t.Errorf("%v calls = %d, want %d", k, got, want)
 		}
@@ -209,7 +222,7 @@ func TestFCResetDisk(t *testing.T) {
 	}
 	waitFCState(t, vm, VM_RUNNING)
 
-	for k, want := range map[string]int{"prepare-disk": 2, "inject": 1} {
+	for k, want := range map[string]int{"prepare-disk": 2, "inject": 2} {
 		if got := f.get(k); got != want {
 			t.Errorf("after start, %v calls = %d, want %d", k, got, want)
 		}
@@ -239,13 +252,15 @@ func TestFCResetDiskReleaseFailure(t *testing.T) {
 	}
 	waitFCState(t, vm, VM_QUIT)
 
-	var released []string
+	var released []fcDisk
 	fail := true
-	fcReleaseDiskFn = func(d fcDisk) error {
+	fcReleaseDiskFn = func(d *fcDisk) error {
 		if fail {
+			// One step of the release is done.
+			d.cowLoop = "released"
 			return errors.New("device busy")
 		}
-		released = append(released, d.HostPath)
+		released = append(released, *d)
 		return nil
 	}
 
@@ -261,8 +276,47 @@ func TestFCResetDiskReleaseFailure(t *testing.T) {
 	if err := vm.ResetDisk(); err != nil {
 		t.Fatalf("second ResetDisk() = %v", err)
 	}
-	if len(released) != 1 || released[0] != disk {
-		t.Errorf("released = %v, want the disk that failed to release, %v", released, disk)
+	if len(released) != 1 || released[0].HostPath != disk || released[0].cowLoop != "released" {
+		t.Errorf("released = %+v, want the disk that failed to release, %v, without the steps that are done", released, disk)
+	}
+}
+
+// TestFCFlushStaleDisk checks that a flush releases a disk that vm reset-disk
+// could not release.
+func TestFCFlushStaleDisk(t *testing.T) {
+	f := setupFCDriver(t)
+	setFCOpsSeams(t)
+
+	vm := f.newVM(t, f.config(t))
+	err := vm.Launch()
+	skipNoFIFO(t, err)
+	if err != nil {
+		t.Fatalf("Launch() = %v", err)
+	}
+	if err := vm.Kill(); err != nil {
+		t.Fatalf("Kill() = %v", err)
+	}
+	waitFCState(t, vm, VM_QUIT)
+
+	vm.lock.Lock()
+	disk := vm.disks[0].HostPath
+	vm.lock.Unlock()
+
+	fcReleaseDiskFn = func(*fcDisk) error { return errors.New("device busy") }
+	if err := vm.ResetDisk(); err == nil || !strings.Contains(err.Error(), "device busy") {
+		t.Errorf("ResetDisk() = %v, want a release error", err)
+	}
+
+	var released []string
+	fcReleaseDiskFn = func(d *fcDisk) error {
+		released = append(released, d.HostPath)
+		return nil
+	}
+	if err := vm.Flush(); err != nil {
+		t.Fatalf("Flush() = %v", err)
+	}
+	if want := []string{disk}; !reflect.DeepEqual(released, want) {
+		t.Errorf("the flush released %q, want %q", released, want)
 	}
 }
 
@@ -393,6 +447,47 @@ func TestFCExportDiskRunning(t *testing.T) {
 	}
 	if got := vm.GetState(); got != VM_PAUSED {
 		t.Errorf("state = %v, want PAUSED", got)
+	}
+}
+
+// closeAPI stops API server n (from 1), so that the next request to it fails.
+func (f *fcDriverFakes) closeAPI(n int) {
+	f.mu.Lock()
+	s := f.servers[n-1]
+	f.mu.Unlock()
+
+	s.srv.Close()
+}
+
+// TestFCExportDiskResumeFailure checks that a VM that vm export-disk paused and
+// cannot resume goes to ERROR.
+func TestFCExportDiskResumeFailure(t *testing.T) {
+	f := setupFCDriver(t)
+	setFCOpsSeams(t)
+
+	fcReflinkOK = func() bool { return true }
+	fcCloneFile = func(src, dst string) error {
+		f.closeAPI(1)
+		return fcSparseCopy(src, dst)
+	}
+	fcConvertQcow2 = func(string, string, func(float64)) error {
+		t.Error("the export converted the disk")
+		return nil
+	}
+
+	vm := launchFCRunning(t, f)
+
+	if err := vm.ExportDisk(filepath.Join(f.dir, "a.qcow2"), "qcow2"); err == nil || !strings.Contains(err.Error(), "unable to resume") {
+		t.Errorf("ExportDisk() = %v, want a resume error", err)
+	}
+	if got := vm.GetState(); got != VM_ERROR {
+		t.Errorf("state = %v, want ERROR", got)
+	}
+	if got := fcExports.table(DefaultNamespace); len(got) != 0 {
+		t.Errorf("table = %q, want no export", got)
+	}
+	if m, _ := filepath.Glob(filepath.Join(fcInstanceDir(vm.ID), "export-*")); len(m) != 0 {
+		t.Errorf("frozen copies are left: %q", m)
 	}
 }
 

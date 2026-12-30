@@ -692,7 +692,7 @@ func fcPrepareDisk(instanceDir string, index int, dc DiskConfig, snapshot bool, 
 
 	defer func() {
 		if err != nil {
-			if err2 := fcReleaseDisk(d); err2 != nil {
+			if err2 := fcReleaseDisk(&d); err2 != nil {
 				log.Warn("clean up disk %v: %v", dc.Path, err2)
 			}
 			d = fcDisk{}
@@ -978,32 +978,42 @@ func fcSnapshotDisk(d *fcDisk, instanceDir string, index int) error {
 
 // fcReleaseDisk removes the host objects of d: the device-mapper snapshot, its
 // loop devices, its use of the cache entry, and the ACL entry. The instance
-// directory cleanup removes the files.
-func fcReleaseDisk(d fcDisk) error {
+// directory cleanup removes the files. It clears the field of each object that
+// it removed, so a call after a failure does only the steps that are left.
+func fcReleaseDisk(d *fcDisk) error {
 	var errs []error
 
-	run := func(args ...string) {
-		if out, err := fcRunCmd(args...); err != nil {
+	run := func(args ...string) bool {
+		out, err := fcRunCmd(args...)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%v: %v: %v", strings.Join(args, " "), strings.TrimSpace(out), err))
 		}
+		return err == nil
 	}
 
 	if d.dmName != "" {
-		run("dmsetup", "remove", d.dmName)
+		// The target uses the loop devices and the cache entry.
+		if !run("dmsetup", "remove", d.dmName) {
+			return errors.Join(errs...)
+		}
+		d.dmName = ""
 	}
-	if d.cowLoop != "" {
-		run("losetup", "-d", d.cowLoop)
+	if d.cowLoop != "" && run("losetup", "-d", d.cowLoop) {
+		d.cowLoop = ""
 	}
 	if d.baseAttached {
+		// releaseBase drops the reference also when it returns an error.
 		if err := fcCache.releaseBase(d.key); err != nil {
 			errs = append(errs, err)
 		}
+		d.baseAttached = false
 	}
 	if d.key != "" {
 		fcCache.removeUser(d.key, d.vmID)
+		d.key = ""
 	}
-	if d.aclPath != "" {
-		run("setfacl", "-x", fmt.Sprintf("u:%d", d.aclUID), d.aclPath)
+	if d.aclPath != "" && run("setfacl", "-x", fmt.Sprintf("u:%d", d.aclUID), d.aclPath) {
+		d.aclPath = ""
 	}
 
 	return errors.Join(errs...)

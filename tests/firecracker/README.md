@@ -129,6 +129,24 @@ The check prints the seconds from `vm start all` until all clones have their
 identity. It also prints the sum of the RSS and PSS of the five VMMs, and the
 sum of the guest memory, for information.
 
+## Restart and nuke checks
+
+Check 17 of `smoke.sh` starts `old1` and `old2`, kills minimega with `SIGKILL`,
+and starts it again with the same arguments and `-force`. The check makes sure
+of these items:
+
+- The killed minimega left host objects.
+- After the restart, no VMM, network namespace, device-mapper target, instance
+  directory, jail, loop device, or OVS port of the old VMs is left. No
+  `<base>/<ID>` link is left.
+- The directory `<base>/1000`, which the check makes before the restart, stays.
+  A new VM, `new1`, starts with an ID higher than 1000.
+
+Check 18 runs `nuke` with `new1` up. It first makes an instance directory and a
+loop device that belong to no VM, so that only the Firecracker steps of `nuke`
+can remove them. After `nuke`, no host objects are left, and the image cache is
+still there. `nuke` stops minimega and removes the base directory.
+
 ## Files
 
 | File | Use |
@@ -200,5 +218,6 @@ The checks use VLAN `LAN`, the host tap `mmfc_host`, and the addresses in
 `172.16.0.0/28` and `172.16.1.0/26`. The cc checks put one file in the minimega files
 directory (`<base>/files`). Check 10b puts the `fc1snap` files there, and
 check 16 puts the `csnap` files there. The test removes them at the end. Use a minimega instance
-that has no other VMs. To use other paths, set `MM`, `MM_BASE`, `MM_LOG`,
+that has no other VMs. Checks 17 and 18 restart and stop it, so start minimega
+again before the next run. To use other paths, set `MM`, `MM_BASE`, `MM_LOG`,
 `MM_FILES`, `FC_DIR`, and `MINIMAL`.

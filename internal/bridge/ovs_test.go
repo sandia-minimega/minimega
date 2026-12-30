@@ -291,3 +291,71 @@ func TestOVSCmdWrapperKeepsOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestListSystemPorts(t *testing.T) {
+	// A host tap, a tunnel, and a bridge have no type system, also when the
+	// port has the name of a VM tap. mega_tap5 and mega_tap6 are in a bond.
+	cmds := fakeOVSDB(t, map[string]string{
+		"Port": `{"data":[["mega_tap0"],["mega_tap1"],["mega_tap2"],["mega_tap3"],["mega_tap4"],["mega_bridge"],["mega_bond0"],["eth1"]],"headings":["name"]}`,
+		"Interface": `{"data":[["mega_tap0",""],["mega_tap1","internal"],["mega_tap2","vxlan"],["mega_tap3","gre"],["mega_tap4","system"],` +
+			`["mega_bridge","internal"],["mega_tap5",""],["mega_tap6",""],["eth1",""]],"headings":["name","type"]}`,
+	}, 0)
+
+	got, err := ListSystemPorts()
+	if want := []string{"mega_tap0", "mega_tap4", "eth1"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("ListSystemPorts() = %q, %v, want %q", got, err, want)
+	}
+	if want := []string{
+		"ovs-vsctl --format=json --columns=name list Port",
+		"ovs-vsctl --format=json --columns=name,type list Interface",
+	}; !reflect.DeepEqual(cmds.cmds, want) {
+		t.Errorf("commands = %q, want %q", cmds.cmds, want)
+	}
+
+	// A host without Open vSwitch.
+	fakeOVSReplies(t, map[string]ovsReply{"--format=json": {"", errors.New("executable file not found in $PATH")}})
+	if got, err := ListSystemPorts(); err == nil {
+		t.Errorf("ListSystemPorts() without ovs-vsctl = %q, want an error", got)
+	}
+}
+
+func TestDeletePorts(t *testing.T) {
+	cmds := fakeOVSReplies(t, nil)
+
+	if err := DeletePorts(nil); err != nil || len(cmds.cmds) != 0 {
+		t.Errorf("DeletePorts(nil) = %v with the commands %q, want none", err, cmds.cmds)
+	}
+
+	if err := DeletePorts([]string{"mega_tap0", "mega_tap7"}); err != nil {
+		t.Errorf("DeletePorts() = %v", err)
+	}
+	if want := []string{"-- --if-exists del-port mega_tap0 -- --if-exists del-port mega_tap7"}; !reflect.DeepEqual(cmds.cmds, want) {
+		t.Errorf("commands = %q, want one transaction %q", cmds.cmds, want)
+	}
+
+	// A long list is more than one transaction, and a failed one does not stop
+	// the others.
+	cmds = fakeOVSReplies(t, map[string]ovsReply{"--": {"database is down\n", exitStatus(1)}})
+	var ports []string
+	for i := range 6000 {
+		ports = append(ports, fmt.Sprintf("mega_tap%d", i))
+	}
+	if err := DeletePorts(ports); err == nil || !strings.Contains(err.Error(), "database is down") || strings.Contains(err.Error(), "mega_tap") {
+		t.Errorf("DeletePorts() with a failure = %.200v, want a short error", err)
+	}
+
+	var got []string
+	for _, c := range cmds.cmds {
+		if len(c) > ovsBatchArgBytes+100 {
+			t.Errorf("transaction of %d bytes, want at most about %d", len(c), ovsBatchArgBytes)
+		}
+		for _, f := range strings.Fields(c) {
+			if strings.HasPrefix(f, "mega_tap") {
+				got = append(got, f)
+			}
+		}
+	}
+	if len(cmds.cmds) < 2 || !reflect.DeepEqual(got, ports) {
+		t.Errorf("%d transactions removed %d ports, want more than one and %d ports", len(cmds.cmds), len(got), len(ports))
+	}
+}

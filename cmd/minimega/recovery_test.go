@@ -33,6 +33,12 @@ func TestCounterSkipPast(t *testing.T) {
 	if got := c.Next(); got != 8 {
 		t.Fatalf("Next() after SkipPast(7) = %v, want 8", got)
 	}
+
+	// n is the next value
+	c.SkipPast(9)
+	if got := c.Next(); got != 10 {
+		t.Fatalf("Next() after SkipPast(9) = %v, want 10", got)
+	}
 }
 
 func TestCounterSkipPastAfterStop(t *testing.T) {
@@ -88,7 +94,69 @@ func writeRecoveryVM(t *testing.T, base, namespace, uuid, link, dir string, cfg 
 	}
 }
 
-func TestRecoverSkipsPreviousVMIDs(t *testing.T) {
+// TestSkipUsedVMIDs checks that a new VM does not get the ID of an entry that
+// an earlier minimega process left in the base directory, and that the entries
+// stay.
+func TestSkipUsedVMIDs(t *testing.T) {
+	oldBase, oldVMID := *f_base, vmID
+	vmID = NewCounter()
+	t.Cleanup(func() {
+		vmID.Stop()
+		*f_base, vmID = oldBase, oldVMID
+	})
+
+	newID := func() int {
+		t.Helper()
+
+		vm, err := NewBaseVM("", DefaultNamespace, NewVMConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm.lock.Unlock()
+
+		return vm.ID
+	}
+
+	*f_base = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(*f_base, "files"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := skipUsedVMIDs(); err != nil {
+		t.Fatalf("skipUsedVMIDs() = %v", err)
+	}
+	if got := newID(); got != 0 {
+		t.Errorf("first ID with an unused base directory = %v, want 0", got)
+	}
+
+	// No namespace links the instance directories.
+	for _, name := range []string{"3", "12"} {
+		if err := os.MkdirAll(filepath.Join(*f_base, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/other/vm/9", filepath.Join(*f_base, "9")); err != nil {
+		t.Fatal(err)
+	}
+	if err := skipUsedVMIDs(); err != nil {
+		t.Fatalf("skipUsedVMIDs() = %v", err)
+	}
+	if got := newID(); got != 13 {
+		t.Errorf("ID after the leftover directory 12 = %v, want 13", got)
+	}
+	for _, name := range []string{"3", "9", "12"} {
+		if _, err := os.Lstat(filepath.Join(*f_base, name)); err != nil {
+			t.Errorf("leftover %v: %v", name, err)
+		}
+	}
+
+	*f_base = filepath.Join(*f_base, "missing")
+	if err := skipUsedVMIDs(); err == nil {
+		t.Error("skipUsedVMIDs() without a base directory = nil, want an error")
+	}
+}
+
+// TestRecoverSkipsOtherTypes checks that recover takes back only the KVM VMs.
+func TestRecoverSkipsOtherTypes(t *testing.T) {
 	const namespace = "recovery-test"
 
 	fcDir := fcResolve(t.TempDir())
@@ -127,6 +195,31 @@ func TestRecoverSkipsPreviousVMIDs(t *testing.T) {
 	}
 	writeRecoveryVM(t, base, namespace, "fc-7", fcLink, fcInst, NewVMConfig())
 
+	// A Firecracker VM of an earlier process with a different -firecracker-dir.
+	otherInst := filepath.Join(fcResolve(t.TempDir()), "vm", "8")
+	otherLink := filepath.Join(base, "8")
+	if err := os.MkdirAll(otherInst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := fcMarkInstanceDir(otherInst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherInst, otherLink); err != nil {
+		t.Fatal(err)
+	}
+	writeRecoveryVM(t, base, namespace, "fc-8", otherLink, otherInst, NewVMConfig())
+
+	// A Firecracker VM whose instance directory could not be created. It has no
+	// name file.
+	errVM := &FirecrackerVM{BaseVM: &BaseVM{ID: 10, instancePath: filepath.Join(base, "10")}}
+	errVM.UUID, errVM.Namespace = "fc-10", namespace
+	if err := errVM.createErrorDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := errVM.createInstancePathAlias(); err != nil {
+		t.Fatal(err)
+	}
+
 	androidCfg := NewVMConfig()
 	androidCfg.AndroidConfig.AVDName = "test-avd"
 	androidDir := filepath.Join(base, "9")
@@ -138,15 +231,5 @@ func TestRecoverSkipsPreviousVMIDs(t *testing.T) {
 
 	if _, ok := ns.VMs.m[3]; !ok || len(ns.VMs.m) != 1 {
 		t.Errorf("recovered %d VMs (VM 3 recovered: %v), want only VM 3", len(ns.VMs.m), ok)
-	}
-
-	vm, err := NewBaseVM("", namespace, NewVMConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	vm.lock.Unlock()
-
-	if vm.ID != 10 {
-		t.Errorf("NewBaseVM() ID = %v, want 10", vm.ID)
 	}
 }

@@ -172,6 +172,68 @@ func ovsDelPort(bridge, tap string) error {
 	return nil
 }
 
+// ListSystemPorts returns the names of the Open vSwitch ports on all bridges
+// that are network devices of the host, such as the taps of VMs. It omits the
+// ports that Open vSwitch makes itself: host taps, tunnels, and bridges. It also
+// omits bonds.
+func ListSystemPorts() ([]string, error) {
+	rows, err := ovsList("Port", "name")
+	if err != nil {
+		return nil, err
+	}
+
+	ifaces, err := ovsList("Interface", "name", "type")
+	if err != nil {
+		return nil, err
+	}
+
+	system := map[string]bool{}
+	for _, r := range ifaces {
+		if typ := ovsString(r["type"]); typ == "" || typ == "system" {
+			system[ovsString(r["name"])] = true
+		}
+	}
+
+	var ports []string
+	for _, r := range rows {
+		if name := ovsString(r["name"]); system[name] {
+			ports = append(ports, name)
+		}
+	}
+
+	return ports, nil
+}
+
+// DeletePorts removes the Open vSwitch ports from their bridges, in one
+// transaction unless the argument list is longer than ovsBatchArgBytes. A port
+// that does not exist is not an error.
+func DeletePorts(ports []string) error {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	var errs []error
+
+	for len(ports) > 0 {
+		var args []string
+		n, size := 0, 0
+		for n < len(ports) && size < ovsBatchArgBytes {
+			for _, a := range []string{"--", "--if-exists", "del-port", ports[n]} {
+				args = append(args, a)
+				size += len(a) + 1
+			}
+			n++
+		}
+
+		// The error of ovsCmdWrapper has all the arguments.
+		if out, err := ovsExec(args); err != nil {
+			errs = append(errs, fmt.Errorf("remove %v ports failed: %v: %w", n, strings.TrimSpace(out), err))
+		}
+		ports = ports[n:]
+	}
+
+	return errors.Join(errs...)
+}
+
 // ovsSetPortQinQ sets VLAN mode to dot1q-tunnel for OVS port.
 func ovsSetPortQinQ(tap string, outer int) error {
 	args := []string{
