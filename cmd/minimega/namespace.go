@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1070,14 +1069,8 @@ func checkSaveName(name string, vms []VM) error {
 		ok = false
 	}
 
-	if !filepath.IsAbs(name) {
-		// the preprocessor parses "file:" paths as URLs
-		u, err := url.Parse("file:saved" + path)
-		ok = ok && err == nil && u.Opaque == "saved"+path
-	}
-
 	if !ok {
-		return fmt.Errorf("invalid name %q: the path of a KVM VM in the launch script cannot have a double quote, a variable such as $x, a tab, or repeated spaces, or a comma when a VM has a disk. A relative path also cannot have a #, a ?, or a control character", name)
+		return fmt.Errorf("invalid name %q: must not contain a double quote, a variable such as $x, a tab, repeated spaces, or a comma if a VM has a disk", name)
 	}
 
 	return nil
@@ -1121,17 +1114,21 @@ func (n *Namespace) Save(dir string) error {
 	queueing := n.queueing()
 	fmt.Fprintf(f, "ns queueing %v\n\n", queueing)
 
-	// pause all vms
 	var respChan <-chan minicli.Responses
-	cmd := minicli.MustCompilef("vm stop all")
-	cmd.Record = false
-	cmd.SetNamespace(n.Name)
 
-	respChan = runCommands(cmd)
+	// "vm stop" returns an error in a namespace with no hosts
+	if len(n.hostSet()) > 0 {
+		// pause all vms
+		cmd := minicli.MustCompilef("vm stop all")
+		cmd.Record = false
+		cmd.SetNamespace(n.Name)
 
-	// read the response and look for any errors
-	if err := consume(respChan); err != nil {
-		return err
+		respChan = runCommands(cmd)
+
+		// read the response and look for any errors
+		if err := consume(respChan); err != nil {
+			return err
+		}
 	}
 
 	for _, vm := range globalVMs(n) {

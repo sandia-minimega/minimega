@@ -234,7 +234,7 @@ target. See "vm start" for a full description of allowable targets.`,
 			"vm <flush,>",
 			"vm <flush,> <vm target>",
 		},
-		Call:    wrapBroadcastCLI(cliVMApply),
+		Call:    requireHosts(wrapBroadcastCLI(cliVMApply)),
 		Suggest: wrapVMSuggest((VM_QUIT | VM_ERROR), true),
 	},
 	{ // vm hotplug

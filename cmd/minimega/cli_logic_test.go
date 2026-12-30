@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -403,7 +404,8 @@ func TestCLILocal(t *testing.T) {
 	t.Cleanup(func() { runCmd(t, ns, ".unalias cli-local-echo") })
 
 	minicli.ClearHistory()
-	read := "read " + cliTWrite(t, t.TempDir(), "x.mm", "echo from the file\n")
+	file := cliTWrite(t, t.TempDir(), "x.mm", "echo from the file\n")
+	read, short := "read "+file, "rea "+file
 	p := &cliTPrompter{inputs: []any{
 		liner.ErrPromptAborted,
 		"",
@@ -413,6 +415,7 @@ func TestCLILocal(t *testing.T) {
 		"nosuch",
 		"# note",
 		read,
+		short,
 		"ns del-bridge missing",
 	}}
 
@@ -428,7 +431,7 @@ func TestCLILocal(t *testing.T) {
 			lines = append(lines, l)
 		}
 	}
-	if diff := cmp.Diff([]string{hostname + ": one", hostname + ": from the file"}, lines); diff != "" {
+	if diff := cmp.Diff([]string{hostname + ": one", hostname + ": from the file", hostname + ": from the file"}, lines); diff != "" {
 		t.Errorf("stdout (-want +got):\n%s", diff)
 	}
 	if want := "bridge is not associated with namespace"; !strings.Contains(stderr, want) || strings.Count(stderr, "\n") != 1 {
@@ -438,12 +441,13 @@ func TestCLILocal(t *testing.T) {
 		t.Errorf("the invalid command was logged %d times, want 1", n)
 	}
 
-	want := []string{".alias cli-local-echo=echo", "echo one", "# note", `namespace "cli-local" echo from the file`, "ns del-bridge missing"}
+	fromFile := `namespace "cli-local" echo from the file`
+	want := []string{".alias cli-local-echo=echo", "echo one", "# note", fromFile, fromFile, "ns del-bridge missing"}
 	if diff := cmp.Diff(want, strings.Split(minicli.History(), "\n")); diff != "" {
 		t.Errorf("history (-want +got):\n%s", diff)
 	}
 
-	want = []string{".alias cli-local-echo=echo", "cli-local-echo one", "nosuch", "# note", read, "ns del-bridge missing"}
+	want = []string{".alias cli-local-echo=echo", "cli-local-echo one", "nosuch", "# note", read, short, "ns del-bridge missing"}
 	if diff := cmp.Diff(want, p.history); diff != "" {
 		t.Errorf("history of the prompt (-want +got):\n%s", diff)
 	}
@@ -599,6 +603,67 @@ func TestCLIPreprocessHTTPErrors(t *testing.T) {
 	}
 }
 
+// A URL with no file name gave the files folder, with no error.
+func TestCLIPreprocessURLWithoutFile(t *testing.T) {
+	base := cliTFiles(t)
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		io.WriteString(w, "data")
+	}))
+	defer srv.Close()
+
+	for _, path := range []string{"", "/", "/..", "/?a=b", base, base + "/", "-filepath with a slash"} {
+		in := srv.URL + path
+		if path == "-filepath with a slash" {
+			in, *f_iomBase = srv.URL+"/", base+"/"
+		}
+		got, err := cliPreprocess(in)
+		if want := "unable to download " + in + ": URL has no file name"; got != "" || err == nil || err.Error() != want {
+			t.Errorf("%q: got %q, %v; want no path and %q", path, got, err, want)
+		}
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("the server got %d requests, want 0", n)
+	}
+
+	got, err := cliPreprocess(srv.URL + "/ok/")
+	if want := filepath.Join(base, "ok"); err != nil || got != want {
+		t.Fatalf("got %q, %v; want %q", got, err, want)
+	}
+	if b, err := os.ReadFile(got); err != nil || string(b) != "data" {
+		t.Errorf("downloaded file = %q, %v; want data", b, err)
+	}
+}
+
+// "file:" read the name as a URL, so it cut the name at a "#" or a "?".
+func TestCLIPreprocessFileNames(t *testing.T) {
+	base := cliTFiles(t)
+
+	for _, tc := range []struct{ in, want string }{
+		{"file:a#b", base + "/a#b"},
+		{"file:a?b", base + "/a?b"},
+		{"file:a?", base + "/a?"},
+		{"file:#x", base + "/#x"},
+		{"file:a#100%", base + "/a#100%"},
+		{"FILE:a#b", base + "/a#b"},
+		{"file:a%20b", base + "/a%20b"},
+		{"file:", "file:"},
+		{"file:/abs#x", "file:/abs#x"},
+		{"file://h/x?y", "file://h/x?y"},
+	} {
+		if got, err := cliPreprocess(tc.in); err != nil || got != tc.want {
+			t.Errorf("%q: got %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+
+	disk, err := ParseDiskConfig("file:disk#1.qcow2,virtio", false)
+	if want := base + "/disk#1.qcow2"; err != nil || disk.Path != want {
+		t.Errorf("path of the disk = %q, %v; want %q", disk.Path, err, want)
+	}
+}
+
 func TestCLIPreprocessTarForms(t *testing.T) {
 	const topErr = "unable to handle tar without a single top-level directory"
 
@@ -650,6 +715,42 @@ func TestVMTargetNotFound(t *testing.T) {
 
 	if diff := cmp.Diff([]string{"|vm not found: nosuch"}, cliTFlat(runCmd(t, ns, "vm kill nosuch"))); diff != "" {
 		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+}
+
+// A command on a VM did nothing and gave no error in a namespace with no hosts.
+func TestVMTargetNoHosts(t *testing.T) {
+	ns := cliTNamespace(t, "vm-target-no-hosts")
+	ns.setHosts(map[string]bool{})
+
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"vm start foo", []string{"|namespace has no hosts"}},
+		{"vm start all", []string{"|namespace has no hosts"}},
+		{"vm kill all", []string{"|namespace has no hosts"}},
+		{"vm tag all", []string{"|namespace has no hosts"}},
+		{"vm flush", []string{"|namespace has no hosts"}},
+		{"vm flush foo", []string{"|namespace has no hosts"}},
+		{`vm flush ""`, []string{"|namespace has no hosts"}},
+		{"vm info", nil},
+	} {
+		if diff := cmp.Diff(tc.want, cliTFlat(runCmd(t, ns, tc.cmd))); diff != "" {
+			t.Errorf("%q: responses (-want +got):\n%s", tc.cmd, diff)
+		}
+	}
+
+	// a node that gets the command from another node runs it
+	for _, cmd := range []string{"vm kill foo", "vm flush foo"} {
+		c := minicli.MustCompile(cmd)
+		c.SetNamespace(ns.Name)
+		c.SetSource(ns.Name)
+		c.SetRecord(false)
+
+		if err := consume(runCommands(c)); err == nil || err.Error() != "vm not found: foo" {
+			t.Errorf("%q from another node: error = %v, want vm not found: foo", cmd, err)
+		}
 	}
 }
 

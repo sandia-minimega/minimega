@@ -317,7 +317,9 @@ it deletes the whole base directory and exits.
 `clear all` is the gentler option for a daemon that is still healthy. It runs a
 fixed list of commands (`clear deploy flags`, `dnsmasq kill all`,
 `clear namespace all`, `clear vlans all`, `clear plumb`, `clear pipe` and
-`clear history`) and leaves the process running.
+`clear history`) and leaves the process running. Of these, only
+`clear namespace all` also runs on every other node in the mesh (see
+[Namespaces](namespaces.md#the-namespace-command)).
 
 ## See also
 

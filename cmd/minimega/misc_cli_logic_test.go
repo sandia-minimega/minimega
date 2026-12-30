@@ -249,7 +249,10 @@ func TestNestedCommandLimits(t *testing.T) {
 		}
 	}
 
-	for _, line := range []string{"read f", "mesh send x version", "ns run version", "vm launch"} {
+	for _, line := range []string{
+		"read f", "mesh send x version", "ns run version", "vm launch",
+		"rea f", "mesh sen x version", "ns ru version", "vm laun",
+	} {
 		want := "|cannot run `" + line + "` using `ns run`"
 		if diff := cmp.Diff([]string{want}, cliTFlat(runCmd(t, ns, "ns run "+line))); diff != "" {
 			t.Errorf("ns run %q: responses (-want +got):\n%s", line, diff)
@@ -341,6 +344,50 @@ func TestReadNamespacePrefix(t *testing.T) {
 	}
 }
 
+// A script stayed in its namespace after a short or quoted form of "namespace"
+// and after "clear namespace".
+func TestReadFollowsNamespace(t *testing.T) {
+	names := []string{"read-ns-a", "read-ns-b", "read-ns-c", DefaultNamespace}
+
+	for _, tc := range []struct{ line, want string }{
+		{"namespace read-ns-b", "read-ns-b"},
+		{"namesp read-ns-b", "read-ns-b"},
+		{`"namespace" read-ns-b`, "read-ns-b"},
+		{".record false namesp read-ns-b", "read-ns-b"},
+		{"clear namespace", DefaultNamespace},
+		{"clear namesp", DefaultNamespace},
+		{".record false clear namespace", DefaultNamespace},
+		{"mesh send all clear namespace", "read-ns-a"},
+		{"ns run clear namespace", "read-ns-a"},
+		{"clear namespace read-ns-c", "read-ns-a"},
+		{"namespace", "read-ns-a"},
+		{"namespace read-ns-b echo x", "read-ns-a"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			cliTFresh(t)
+			ns := cliTNamespace(t, "read-ns-a")
+			cliTActive(t, ns)
+			GetOrCreateNamespace("read-ns-c")
+
+			for _, resp := range cliTRead(t, ns, tc.line+"\nvlans add foo 105\n") {
+				if resp.Error != "" {
+					t.Errorf("error = %q, want none", resp.Error)
+				}
+			}
+
+			var got []string
+			for _, name := range names {
+				if _, err := vlans.GetVLAN(name, "foo"); err == nil {
+					got = append(got, name)
+				}
+			}
+			if diff := cmp.Diff([]string{tc.want}, got); diff != "" {
+				t.Errorf("namespaces with the alias (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestReadErrors(t *testing.T) {
 	cliTFresh(t)
 	ns := cliTNamespace(t, "read-errors")
@@ -356,10 +403,14 @@ func TestReadErrors(t *testing.T) {
 	}{
 		{"nested read", "echo one\nread g\necho two\n", "", []string{"one|", "|f.mm:2 cannot run nested `read` commands"}},
 		{"nested read in a namespace", "namespace foo read g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
+		{"short nested read", "rea g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
+		{"quoted nested read", "\"read\" g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
+		{"short nested read in a namespace", "namespace foo rea g\n", "", []string{"|f.mm:1 cannot run nested `read` commands"}},
 		{"long line", strings.Repeat("x", 70000) + "\n", "", []string{"|bufio.Scanner: token too long"}},
 		{"check", "# note\n\n" + addVLAN, " check", nil},
 		{"check a bad line", addVLAN + "nosuch\n", " check", []string{"|f.mm:2 invalid command: `nosuch`"}},
 		{"check a nested read", addVLAN + "read g\n", " check", []string{"|f.mm:2 cannot run nested `read` commands"}},
+		{"check a short nested read", addVLAN + "rea g\n", " check", []string{"|f.mm:2 cannot run nested `read` commands"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := cliTFlat(runCmd(t, ns, "read "+cliTWrite(t, dir, "f.mm", tc.script)+tc.args))
@@ -441,6 +492,8 @@ func TestStatusUpdates(t *testing.T) {
 		{"status updates", "status update frequency: 5s|"},
 		{"status updates x", "|invalid frequency duration provided"},
 		{"status updates", "status update frequency: 5s|"},
+		{"status updates -5s", "|invalid frequency duration provided"},
+		{"status updates", "status update frequency: 5s|"},
 		{"status updates 0", "|"},
 		{"status updates", "status updates disabled|"},
 	} {
@@ -481,15 +534,36 @@ func TestQuit(t *testing.T) {
 		closed(t)
 	})
 
-	t.Run("bad delay", func(t *testing.T) {
-		fresh(t)
-		runCmdErr(t, ns, "quit x")
-		select {
-		case <-shutdown:
-			t.Error("a bad delay started the shutdown")
-		default:
+	// "quit" with this delay leaves a goroutine that sleeps, so call the check
+	t.Run("longest delay", func(t *testing.T) {
+		if got, err := parseQuitDelay("9223372036"); int64(got) != 9223372036 || err != nil {
+			t.Errorf("got %v, %v; want 9223372036", got, err)
 		}
 	})
+
+	const rangeErr = "delay must be from 0 to 9223372036 seconds"
+
+	for _, tc := range []struct{ delay, want string }{
+		{"x", `strconv.Atoi: parsing "x": invalid syntax`},
+		{"-5", rangeErr},
+		{"9223372037", rangeErr},
+	} {
+		t.Run("bad delay "+tc.delay, func(t *testing.T) {
+			fresh(t)
+			resps := cliTFlat(runCmd(t, ns, "quit "+tc.delay))
+			if diff := cmp.Diff([]string{"|" + tc.want}, resps); diff != "" {
+				t.Errorf("responses (-want +got):\n%s", diff)
+			}
+			if resps[0] == "quitting after "+tc.delay+" seconds|" {
+				closed(t) // or it ends a later subtest
+			}
+			select {
+			case <-shutdown:
+				t.Error("a bad delay started the shutdown")
+			default:
+			}
+		})
+	}
 }
 
 func TestClearAll(t *testing.T) {
@@ -550,6 +624,41 @@ func TestClearAll(t *testing.T) {
 	if left := pipes(); len(left) != 0 {
 		t.Errorf("pipes with no writer = %v, want none", left)
 	}
+}
+
+// "clear all" at the prompt sends "clear namespace all" to the mesh. If it did
+// not, a VM on another node would keep a VLAN that this node gives away again.
+func TestClearAllGoesToMesh(t *testing.T) {
+	cliTFresh(t)
+	setTestHostname()
+	cliTActive(t, GetOrCreateNamespace(DefaultNamespace))
+	GetOrCreateNamespace("clear-all")
+
+	oldPlumber := plumber
+	plumber = miniplumber.New(nil)
+	t.Cleanup(func() { plumber = oldPlumber })
+
+	// a send to the mesh waits for this lock
+	meshageCommandLock.Lock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runCmd(t, nil, "clear all")
+	}()
+
+	polltest.Until(t, "the local namespace to go", func() bool {
+		return !slices.Contains(ListNamespaces(), "clear-all")
+	})
+
+	select {
+	case <-done:
+		t.Error("clear all ended with no send to the mesh")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	meshageCommandLock.Unlock()
+	polltest.Within(t, "clear all to end", func() { <-done })
 }
 
 func TestHistoryCommands(t *testing.T) {

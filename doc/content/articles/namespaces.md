@@ -74,7 +74,9 @@ minimega[minimega]$ .columns name,state namespace foo vm info
     It kills the VMs of the namespace, stops its captures, deletes its VLAN
     aliases and host taps, and tears down any `ns bridge` that the namespace
     created. `clear namespace all` destroys every namespace, and minimega
-    recreates the default namespace empty.
+    recreates the default namespace empty. `clear all` runs
+    `clear namespace all`, so it kills every VM on every node in the mesh,
+    including the VMs of other users.
 
 ## The `ns` command
 
