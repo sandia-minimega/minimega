@@ -50,7 +50,7 @@ func oneShot(name string) string {
 var (
 	f_base        = flag.String("base", BASE_PATH, "base path for minimega data")
 	f_degree      = flag.Uint("degree", 0, "meshage starting degree")
-	f_msaTimeout  = flag.Uint("msa", 10, "meshage MSA timeout")
+	f_msaTimeout  = flag.Uint("msa", 10, "meshage MSA timeout in seconds (at least 1)")
 	f_broadcastIP = flag.String("broadcast", "255.255.255.255", "meshage broadcast address to use")
 	f_vlanRange   = flag.String("vlanrange", "101-4096", "default VLAN range for namespaces")
 	f_port        = flag.Int("port", 9000, "meshage port to listen on")
