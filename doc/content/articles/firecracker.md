@@ -109,7 +109,8 @@ writes the results to the minimega log:
 
 - The path and the version of `firecracker` and `jailer`, if each binary is
   static, and if the two versions are the same.
-- The host cgroup version, and `/dev/kvm`.
+- The host cgroup version, the cgroup that holds the cgroups of the VMs, and
+  `/dev/kvm`.
 - The filesystem of `-firecracker-dir`, and its reflink support.
 - `/dev/loop-control`, `/dev/mapper/control`, `qemu-img`, `dmsetup`, and
   `setfacl`.
@@ -678,9 +679,16 @@ mark guest memory as mergeable.
   Open vSwitch ports of VM taps that no longer exist. It keeps the image cache
   and the other entries of the base directory. minimega logs each removal and a
   summary. It does this before it accepts commands and before `-recover` runs.
-- The cgroups of Firecracker VMs are always directly below `/sys/fs/cgroup`,
-  also with `-cgroup` or in a systemd service. Thus the VMMs can keep running
-  after the service stops, until the next start of minimega removes them.
+- On cgroup v2, the cgroups of Firecracker VMs are next to the cgroups of
+  containers: below the cgroup of the systemd service, and in the `-cgroup` path
+  otherwise (see [VM types](vmtypes.md#cgroup-v2)). Without a service, when
+  `-cgroup` is not a cgroup v2 in `/sys/fs/cgroup`, they are in
+  `/sys/fs/cgroup`.
+- The VMs stop with the systemd service, also after minimega crashed or when a
+  stop takes too long. The jails, instance directories, mounts, device-mapper
+  targets, and Open vSwitch ports of a crash stay until the next start of
+  minimega removes them. A minimega that you started by hand leaves its VMs
+  running after a crash, until its next start.
 - Do not use `-force` while a minimega process with the same `-base` runs. The
   startup cleanup kills the Firecracker VMs of that process.
 - In a cluster, each host that can get a Firecracker VM needs the Firecracker

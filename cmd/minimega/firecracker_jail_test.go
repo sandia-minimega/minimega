@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,17 +23,37 @@ func setFCJailGlobals(t *testing.T, dir string) {
 	oldDir, oldBase := *f_firecrackerDir, *f_firecrackerUIDBase
 	oldInstance, oldVersion := fcInstance, hostCgroupVersion
 	oldRoot, oldMounts, oldChown := fcCgroupRoot, fcMountinfoPath, fcChown
+	oldCgroupBase, oldDelegated := fcCgroupBase, fcCgroupDelegated
 	oldMount, oldUnmount, oldRmdir := fcMount, fcUnmount, fcRmdir
 	t.Cleanup(func() {
 		*f_firecrackerDir, *f_firecrackerUIDBase = oldDir, oldBase
 		fcInstance, hostCgroupVersion = oldInstance, oldVersion
 		fcCgroupRoot, fcMountinfoPath, fcChown = oldRoot, oldMounts, oldChown
+		fcCgroupBase, fcCgroupDelegated = oldCgroupBase, oldDelegated
 		fcMount, fcUnmount, fcRmdir = oldMount, oldUnmount, oldRmdir
 	})
 
 	*f_firecrackerDir = dir
 	*f_firecrackerUIDBase = 200000
 	fcInstance = "a1b2c3"
+}
+
+// setFCCgroupRoot makes dir the cgroup root, and the base of the parent cgroup.
+func setFCCgroupRoot(dir string) {
+	fcCgroupRoot, fcCgroupBase, fcCgroupDelegated = dir, dir, false
+}
+
+// resetFCCgroupDone makes the next launch set up the parent cgroup.
+func resetFCCgroupDone(t *testing.T) {
+	t.Helper()
+
+	reset := func() {
+		containerInitLock.Lock()
+		defer containerInitLock.Unlock()
+		fcCgroupDone = false
+	}
+	reset()
+	t.Cleanup(reset)
 }
 
 func TestFCJailerArgs(t *testing.T) {
@@ -194,7 +215,7 @@ func TestFCJailPrepareLinkDestroy(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		chowns = nil
 		hostCgroupVersion = version
-		fcCgroupRoot = filepath.Join(dir, "cgroup", strconv.Itoa(version))
+		setFCCgroupRoot(filepath.Join(dir, "cgroup", strconv.Itoa(version)))
 
 		bin := filepath.Join(dir, "firecracker")
 		if err := os.WriteFile(bin, nil, 0755); err != nil {
@@ -319,7 +340,7 @@ func TestFCJailSharedGID(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostCgroupVersion = 2
-	fcCgroupRoot = filepath.Join(dir, "cgroup")
+	setFCCgroupRoot(filepath.Join(dir, "cgroup"))
 
 	type chown struct {
 		path     string
@@ -386,7 +407,7 @@ func TestFCJailLinkEXDEV(t *testing.T) {
 	}
 	fcChown = func(string, int, int) error { return nil }
 	hostCgroupVersion = 2
-	fcCgroupRoot = filepath.Join(dir, "cgroup")
+	setFCCgroupRoot(filepath.Join(dir, "cgroup"))
 
 	j := newFCJail(3, filepath.Join(dir, "firecracker"))
 	if err := j.Prepare(); err != nil {
@@ -442,7 +463,7 @@ func TestFCJailTrackedMounts(t *testing.T) {
 	fcMountinfoPath = filepath.Join(dir, "no-mountinfo")
 	fcChown = func(string, int, int) error { return nil }
 	hostCgroupVersion = 2
-	fcCgroupRoot = filepath.Join(dir, "cgroup")
+	setFCCgroupRoot(filepath.Join(dir, "cgroup"))
 
 	var mounted, unmounted []string
 	fcMount = func(src, dst, fstype string, flags uintptr, data string) error {
@@ -568,20 +589,31 @@ func TestFCSetupParentCgroup(t *testing.T) {
 	}
 }
 
+// TestFCSetupParentCgroupNested checks that a parent cgroup below the cgroup root
+// gets the cpu controller, which each cgroup above it must enable.
+func TestFCSetupParentCgroupNested(t *testing.T) {
+	root := t.TempDir()
+	parent := "docker/c1/minimega-fc-a1b2c3"
+
+	dirs := []string{"", "docker", "docker/c1", parent}
+	for _, d := range dirs {
+		fakeCgroup(t, filepath.Join(root, d), "cgroup.subtree_control", "")
+	}
+	if err := fcSetupParentCgroup(root, parent, 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dirs {
+		if data, _ := os.ReadFile(filepath.Join(root, d, "cgroup.subtree_control")); string(data) != "+cpu" {
+			t.Errorf("cgroup.subtree_control in %q = %q, want +cpu", d, data)
+		}
+	}
+}
+
 func TestFCEnsureParentCgroupRetry(t *testing.T) {
-	oldRoot, oldVersion := fcCgroupRoot, hostCgroupVersion
-	t.Cleanup(func() {
-		fcCgroupRoot, hostCgroupVersion = oldRoot, oldVersion
-		fcCgroupMu.Lock()
-		fcCgroupDone = false
-		fcCgroupMu.Unlock()
-	})
+	setFCJailGlobals(t, t.TempDir())
+	resetFCCgroupDone(t)
 
-	fcCgroupMu.Lock()
-	fcCgroupDone = false
-	fcCgroupMu.Unlock()
-
-	fcCgroupRoot = t.TempDir()
+	setFCCgroupRoot(t.TempDir())
 	hostCgroupVersion = 2
 
 	if err := fcEnsureParentCgroup(); err == nil {
@@ -605,7 +637,7 @@ func TestFCEnsureParentCgroupRetry(t *testing.T) {
 func TestFCJailDestroyBusyCgroup(t *testing.T) {
 	setFCJailGlobals(t, t.TempDir())
 	hostCgroupVersion = 2
-	fcCgroupRoot = t.TempDir()
+	setFCCgroupRoot(t.TempDir())
 
 	j := newFCJail(7, "firecracker")
 	cgroup := filepath.Join(fcCgroupRoot, fcParentCgroup(), "vm7")
@@ -631,4 +663,247 @@ func TestFCJailDestroyBusyCgroup(t *testing.T) {
 	if _, err := os.Stat(cgroup); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("%v exists after Destroy(): %v", cgroup, err)
 	}
+}
+
+const fcTestService = "system.slice/minimega.service"
+
+// setFCService puts minimega in the fake cgroup of a systemd service with
+// Delegate=yes, as at startup. It returns the cgroup root and the cgroup of the
+// service.
+func setFCService(t *testing.T) (string, string) {
+	t.Helper()
+	setFCJailGlobals(t, t.TempDir())
+	resetFCCgroupDone(t)
+
+	oldInitRoot := cgroupRoot.Load()
+	t.Cleanup(func() { cgroupRoot.Store(oldInitRoot) })
+	cgroupRoot.Store(nil)
+
+	root := fakeCgroupSelf(t, "/"+fcTestService)
+	svc := filepath.Join(root, fcTestService)
+	for _, dir := range []string{root, filepath.Dir(svc)} {
+		fakeCgroup(t, dir, "cgroup.controllers", "cpu memory\n")
+		fakeCgroup(t, dir, "cgroup.subtree_control", "cpu memory\n")
+	}
+	fakeCgroup(t, svc, "cgroup.controllers", "cpu memory\n")
+	fakeCgroup(t, svc, "cgroup.type", "domain\n")
+	fakeCgroup(t, svc, "cgroup.procs", strconv.Itoa(os.Getpid())+"\n")
+	fakeCgroup(t, filepath.Join(svc, fcParentCgroup()), "cgroup.subtree_control", "")
+	setDelegated(t, svc)
+
+	hostCgroupVersion = 2
+	fcCgroupRoot = root
+	fcCgroupBase, fcCgroupDelegated = fcFindCgroupBase()
+
+	return root, svc
+}
+
+// TestFCFindCgroupBase checks where the parent cgroup of the jails is.
+func TestFCFindCgroupBase(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		flag      string // -cgroup below the cgroup root, or an absolute path
+		self      string // the cgroup of minimega
+		delegated bool   // the service has the attribute
+		want      string // below the cgroup root
+	}{
+		{"by hand", "", "/user.slice", false, ""},
+		{"by hand with -cgroup", "docker/c1", "/docker/c1/init", false, "docker/c1"},
+		{"-cgroup that is not a cgroup", "/dev/null", "/user.slice", false, ""},
+		{"-cgroup that does not exist", "none", "/user.slice", false, ""},
+		{"-cgroup outside of the cgroup root", "../root2", "/user.slice", false, ""},
+		{"-cgroup that is a link to the cgroup root", "../link", "/user.slice", false, ""},
+		{"service without Delegate=yes", "", "/" + fcTestService, false, ""},
+		{"service", "", "/" + fcTestService, true, fcTestService},
+		{"init of a service", "", "/" + fcTestService + "/init", true, fcTestService},
+		{"service with a -cgroup that is not a cgroup", "/dev/null", "/" + fcTestService, true, fcTestService},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setFCJailGlobals(t, t.TempDir())
+			root := filepath.Join(fakeCgroupSelf(t, tt.self), "root")
+			setFCCgroupRoot(root)
+
+			svc := filepath.Join(root, fcTestService)
+			for _, dir := range []string{root, root + "2", filepath.Join(root, "docker/c1"), svc} {
+				fakeCgroup(t, dir, "cgroup.controllers", "cpu memory\n")
+				fakeCgroup(t, dir, "cgroup.subtree_control", "cpu memory\n")
+			}
+			fakeCgroup(t, filepath.Join(root, tt.self), "cgroup.procs", strconv.Itoa(os.Getpid())+"\n")
+			if err := os.Symlink(root, filepath.Join(filepath.Dir(root), "link")); err != nil {
+				t.Fatal(err)
+			}
+			if tt.delegated {
+				setDelegated(t, svc)
+			}
+
+			*f_cgroup = tt.flag
+			if !filepath.IsAbs(tt.flag) {
+				*f_cgroup = root + "/" + tt.flag
+			}
+
+			got, delegated := fcFindCgroupBase()
+			if want := filepath.Join(root, tt.want); got != want || delegated != tt.delegated {
+				t.Errorf("fcFindCgroupBase() = %v, %v, want %v, %v", got, delegated, want, tt.delegated)
+			}
+		})
+	}
+}
+
+// TestFCServiceCgroup checks that a jail of a systemd service has its cgroup
+// below the cgroup of the service from its launch to its cleanup.
+func TestFCServiceCgroup(t *testing.T) {
+	root, svc := setFCService(t)
+	parent := filepath.Join(svc, fcParentCgroup())
+
+	if err := fcEnsureParentCgroup(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(svc, "init", "cgroup.procs")); err != nil || string(data) != strconv.Itoa(os.Getpid()) {
+		t.Errorf("processes in init = %q, %v, want minimega", data, err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(parent, "cgroup.subtree_control")); string(data) != "+cpu" {
+		t.Errorf("cgroup.subtree_control of the parent cgroup = %q, want +cpu", data)
+	}
+	if _, err := os.Stat(filepath.Join(root, fcParentCgroup())); !os.IsNotExist(err) {
+		t.Errorf("parent cgroup in the cgroup root: %v", err)
+	}
+
+	// minimega is in init now, and the flag has no effect any more
+	fakeCgroup(t, filepath.Join(svc, "init"), "cgroup.procs", "1\n")
+	*f_cgroup = os.DevNull
+
+	j := newFCJail(7, "firecracker")
+	args := fcJailerArgs(j, "firecracker", "/proc/42/fd/7", 2, false)
+	if got, want := fcArg(args, "--parent-cgroup"), fcTestService+"/minimega-fc-a1b2c3"; got != want {
+		t.Errorf("--parent-cgroup = %q, want %q", got, want)
+	}
+	args = fcJailerArgs(j, "firecracker", "/proc/42/fd/7", 1, false)
+	if got, want := fcArg(args, "--parent-cgroup"), "minimega-fc-a1b2c3"; got != want {
+		t.Errorf("--parent-cgroup on cgroup v1 = %q, want %q", got, want)
+	}
+
+	cgroup := filepath.Join(parent, "vm7")
+	if err := os.Mkdir(cgroup, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cgroup); !os.IsNotExist(err) {
+		t.Errorf("%v exists after Destroy(): %v", cgroup, err)
+	}
+}
+
+// TestFCServiceCgroupNoMemory checks that a host without the memory controller
+// can launch Firecracker VMs in a service, because the jails do not use it.
+func TestFCServiceCgroupNoMemory(t *testing.T) {
+	_, svc := setFCService(t)
+	fakeCgroup(t, svc, "cgroup.controllers", "cpuset cpu io pids\n")
+
+	if err := fcEnsureParentCgroup(); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(svc, "cgroup.subtree_control")); string(data) != "+cpu" {
+		t.Errorf("cgroup.subtree_control of the service = %q, want +cpu", data)
+	}
+	if err := cgroupInitUnified(); err == nil || !strings.Contains(err.Error(), "memory is not available") {
+		t.Errorf("cgroup setup of the containers = %v, want the error for memory", err)
+	}
+}
+
+// TestFCServiceCgroupError checks that a launch fails when minimega cannot move
+// out of its delegated cgroup, and that later launches of Firecracker VMs and
+// containers do not use another cgroup.
+func TestFCServiceCgroupError(t *testing.T) {
+	root, svc := setFCService(t)
+
+	// no process can be written to a directory
+	procs := filepath.Join(svc, "init", "cgroup.procs")
+	if err := os.MkdirAll(procs, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := fcEnsureParentCgroup(); err == nil || !strings.Contains(err.Error(), "move process") || !strings.Contains(err.Error(), svc) {
+			t.Errorf("fcEnsureParentCgroup() %d = %v, want the error of the move", i, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, fcParentCgroup())); !os.IsNotExist(err) {
+		t.Errorf("parent cgroup in the cgroup root: %v", err)
+	}
+
+	// minimega is in init, but the service has no controllers for its children
+	if err := os.WriteFile(cgroupSelf, []byte("0::/"+fcTestService+"/init\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if dir, ok := cgroupInitRoot(); !ok || dir != svc {
+		t.Errorf("cgroup of the containers = %v, %v, want %v", dir, ok, svc)
+	}
+
+	if err := os.Remove(procs); err != nil {
+		t.Fatal(err)
+	}
+	if err := fcEnsureParentCgroup(); err != nil {
+		t.Errorf("fcEnsureParentCgroup() after the fix = %v", err)
+	}
+}
+
+// TestFCServiceCgroupContainers checks that the first launches of a container
+// and of a Firecracker VM wait for each other, and that each works after the
+// other.
+func TestFCServiceCgroupContainers(t *testing.T) {
+	container := func(root string) error {
+		// the cgroup setup of the containers uses -cgroup on plain files
+		fakeCgroup(t, filepath.Join(root, "minimega"), "cgroup.freeze", "0\n")
+		fakeCgroup(t, filepath.Join(root, "minimega"), "cgroup.controllers", "cpu memory\n")
+		return cgroupInitUnified()
+	}
+
+	t.Run("container first", func(t *testing.T) {
+		root, svc := setFCService(t)
+		if err := container(root); err != nil {
+			t.Fatal(err)
+		}
+		if err := fcEnsureParentCgroup(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cgroupBase(); got != svc || fcCgroupBase != svc {
+			t.Errorf("cgroup of the containers = %v, of the Firecracker VMs = %v, want %v", got, fcCgroupBase, svc)
+		}
+	})
+
+	t.Run("Firecracker first", func(t *testing.T) {
+		root, svc := setFCService(t)
+		if err := fcEnsureParentCgroup(); err != nil {
+			t.Fatal(err)
+		}
+		if err := container(root); err != nil {
+			t.Fatal(err)
+		}
+		if got := cgroupBase(); got != svc || fcCgroupBase != svc {
+			t.Errorf("cgroup of the containers = %v, of the Firecracker VMs = %v, want %v", got, fcCgroupBase, svc)
+		}
+	})
+
+	t.Run("one lock", func(t *testing.T) {
+		_, svc := setFCService(t)
+
+		containerInitLock.Lock()
+		done := make(chan error, 1)
+		go func() { done <- fcEnsureParentCgroup() }()
+
+		select {
+		case err := <-done:
+			t.Errorf("fcEnsureParentCgroup() during the container setup = %v, want it to wait", err)
+			done <- err
+		case <-time.After(100 * time.Millisecond):
+		}
+		if _, err := os.Stat(filepath.Join(svc, "init")); !os.IsNotExist(err) {
+			t.Errorf("init during the container setup: %v", err)
+		}
+		containerInitLock.Unlock()
+
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

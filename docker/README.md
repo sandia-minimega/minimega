@@ -192,6 +192,8 @@ container processes into the child cgroup `/sys/fs/cgroup/init`. Then it
 enables the `cpu` and `memory` controllers in
 `/sys/fs/cgroup/cgroup.subtree_control`. The parent cgroup of the jails can
 then use these controllers. The script does not change the host root cgroup.
+With `--cgroupns host`, it does this in the cgroup of the Docker container on the
+host, and the parent cgroup of the jails is below that cgroup.
 
 ## OOM killer
 

@@ -57,7 +57,7 @@ you edit. Use only plain `KEY=value` lines in it.
 | `MM_VLANRANGE` | `-vlanrange` | `101-4096` | VLANs handed out to namespaces |
 | `MM_LOGLEVEL` | `-level` | `error` | log level |
 | `MM_LOGFILE` | `-logfile` | `/var/log/minimega.log` | log file |
-| `MM_CGROUP` | `-cgroup` | `/sys/fs/cgroup` | cgroup mount for containers |
+| `MM_CGROUP` | `-cgroup` | `/sys/fs/cgroup` | cgroup mount for containers and, on cgroup v2, for Firecracker VMs |
 | `MM_PANIC` | `-panic` | `false` | panic on SIGINT or SIGTERM to dump stack traces |
 | `MM_ABSSNAPSHOT` | `-abssnapshot` | `false` | absolute backing-file paths in snapshots |
 | `MM_FIRECRACKER_DIR` | `-firecracker-dir` | `/var/lib/minimega/firecracker` | jails, instance directories and image cache of Firecracker VMs |
@@ -91,13 +91,13 @@ The unit also does the following:
 - `KillMode=control-group` and `TimeoutStopSec=5`: `systemctl stop` sends
   SIGTERM, and minimega tears down its VMs, taps and dnsmasq instances. Five
   seconds later, systemd kills anything that is still alive in the cgroup.
-- `Delegate=yes`: on cgroup v2, minimega creates the cgroups of containers below
-  the cgroup of the service, so systemd stops the containers with the service,
-  also after a crash. See [VM types](vmtypes.md#cgroup-v2).
-- `LimitNOFILE=1024000` and `LimitNPROC=4096000`: raised limits, so that a host
-  with hundreds of VMs does not run out of file descriptors or processes. If
-  you start minimega by hand, set the same limits with `ulimit -n` and
-  `ulimit -u`.
+- `Delegate=yes`: on cgroup v2, minimega creates the cgroups of containers and
+  Firecracker VMs below the cgroup of the service, so systemd stops them with the
+  service, also after a crash. See [VM types](vmtypes.md#cgroup-v2).
+- `LimitNOFILE=1024000`, `LimitNPROC=4096000` and `TasksMax=infinity`: raised
+  limits, so that a host with hundreds of VMs does not run out of file
+  descriptors or processes. If you start minimega by hand, set the same limits
+  with `ulimit -n` and `ulimit -u`.
 - `Wants=openvswitch-switch.service`: pulls in Open vSwitch on Debian and
   Ubuntu. On RHEL, the unit is named `openvswitch.service`, and you must enable
   it yourself.
@@ -147,7 +147,7 @@ run `minimega -e read /path/to/script.mm` (see
 | `-msa` | `10` | mesh state announcement period in seconds |
 | `-headnode` | | mesh node to send all logs to and fetch all files from |
 | `-vlanrange` | `101-4096` | VLAN range allocated to namespaces |
-| `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers |
+| `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers and, on cgroup v2, for Firecracker VMs |
 | `-hashfiles` | `false` | hash files served by the file API |
 | `-abssnapshot` | `false` | write absolute paths to backing images into snapshots |
 | `-firecracker-dir` | `/var/lib/minimega/firecracker` | directory for the jails, instance directories and image cache of [Firecracker VMs](firecracker.md#the-firecracker-directory) |

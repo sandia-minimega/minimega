@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 const (
@@ -80,6 +82,7 @@ func TestFCTuningProblems(t *testing.T) {
 		{name: "oom score of the VMM", edit: func(h *fcHostTuning) { h.OOMScoreAdj = "-500\n" }, info: "each firecracker VMM gets 0"},
 		{name: "oom unreadable", edit: func(h *fcHostTuning) { h.OOMScoreAdj = "" }, clean: true},
 		{name: "container root with processes", edit: func(h *fcHostTuning) { h.RootIsChild = true }, warn: "child cgroup"},
+		{name: "delegated root with processes", edit: func(h *fcHostTuning) { h.RootIsChild = true; h.RootDelegated = true }, clean: true},
 		{name: "container root empty", edit: func(h *fcHostTuning) { h.RootIsChild = true; h.RootProcs = "\n" }, clean: true},
 		{name: "container root on v1", edit: func(h *fcHostTuning) { h.RootIsChild = true; h.CgroupVersion = 1 }, clean: true},
 	}
@@ -130,6 +133,33 @@ func TestFCReadHostTuningRoot(t *testing.T) {
 	h = fcReadHostTuning(root)
 	if !h.RootIsChild || h.RootProcs != "1\n" {
 		t.Errorf("child root: got RootIsChild %v, RootProcs %q", h.RootIsChild, h.RootProcs)
+	}
+}
+
+// TestCheckFirecrackerCgroup checks the messages of the host check about the
+// cgroup of the jails.
+func TestCheckFirecrackerCgroup(t *testing.T) {
+	_, svc := setFCService(t)
+
+	var logs syncBuffer
+	log.AddLogger("fc-check-test", &logs, log.INFO, false)
+	t.Cleanup(func() { log.DelLogger("fc-check-test") })
+
+	checkFirecracker()
+	if got := logs.String(); !strings.Contains(got, "cgroups are below: "+svc) {
+		t.Errorf("the check does not name %v: %v", svc, got)
+	} else if strings.Contains(got, "holds processes") || strings.Contains(got, "does not use -cgroup") {
+		t.Errorf("the check in a service warns about the cgroup: %v", got)
+	}
+
+	// the same cgroup, but minimega does not move out of it
+	fcCgroupDelegated = false
+	*f_cgroup = os.DevNull
+	checkFirecracker()
+	for _, want := range []string{svc + " holds processes", "does not use -cgroup " + os.DevNull} {
+		if got := logs.String(); !strings.Contains(got, want) {
+			t.Errorf("the check does not warn with %q: %v", want, got)
+		}
 	}
 }
 

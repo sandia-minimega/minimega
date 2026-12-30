@@ -64,7 +64,7 @@ var (
 	f_completion  = flag.String(oneShot("completion"), "", "print a tab-completion script for the given shell (bash, zsh, fish) to stdout and exit")
 	f_suggest     = flag.String(oneShot("suggest"), "", "print minicli suggestions for a partial command, one per line, and exit (used by the bash completion script)")
 	f_panic       = flag.Bool("panic", false, "panic on SIGINT or SIGTERM, producing stack traces for debugging")
-	f_cgroup      = flag.String("cgroup", "/sys/fs/cgroup", "path to cgroup mount")
+	f_cgroup      = flag.String("cgroup", "/sys/fs/cgroup", "path to cgroup mount for containers and, on cgroup v2, for Firecracker VMs; minimega uses its own cgroup instead when systemd delegates it (Delegate=yes)")
 	f_pipe        = flag.String(oneShot("pipe"), "", "read/write to or from a named pipe")
 	f_headnode    = flag.String("headnode", "", "mesh node to send all logs to and get all files from")
 	f_hashfiles   = flag.Bool("hashfiles", false, "hash files to be served by iomeshage")

@@ -101,7 +101,7 @@ func setNukeSeams(t *testing.T, root string, ops *nukeOps, dmls string, busy map
 	nukeSysBlock = filepath.Join(root, "sys", "block")
 	nukeSysNet = filepath.Join(root, "sys", "net")
 	nukeNetnsDir = filepath.Join(root, "netns")
-	fcCgroupRoot = filepath.Join(root, "cgroup")
+	setFCCgroupRoot(filepath.Join(root, "cgroup"))
 	fcMountinfoPath = filepath.Join(root, "mountinfo")
 	hostCgroupVersion = 2
 
@@ -311,6 +311,99 @@ func TestFCNuke(t *testing.T) {
 	} {
 		if _, err := os.Lstat(p); err != nil {
 			t.Errorf("%v is missing after nuke: %v", p, err)
+		}
+	}
+}
+
+// TestFCNukeService checks that nuke finds what an earlier minimega left in the
+// cgroup root, in the base of this minimega, and in the base of another service,
+// and that it keeps the VMs of other instances.
+func TestFCNukeService(t *testing.T) {
+	root := fcResolve(t.TempDir())
+	setFCJailGlobals(t, filepath.Join(root, "fc"))
+	nukeWrite(t, filepath.Join(root, "mountinfo"), "")
+
+	ops := &nukeOps{}
+	setNukeSeams(t, root, ops, "", nil)
+	fcCgroupBase = filepath.Join(fcCgroupRoot, "system.slice", "minimega.service")
+
+	nsLinks := func(pid, pidNS, cgroupNS string) {
+		dir := filepath.Join(nukeProcRoot, pid, "ns")
+		nukeMkdir(t, dir)
+		for name, ns := range map[string]string{"pid": pidNS, "cgroup": cgroupNS} {
+			if err := os.Symlink(name+":["+ns+"]", filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	nsLinks("self", "1", "1")
+
+	const parent = "minimega-fc-a1b2c3"
+	nukeProc(t, nukeProcRoot, 1, "0::/"+parent+"/vm1")
+	nukeProc(t, nukeProcRoot, 2, "0::/system.slice/minimega.service/"+parent+"/vm2")
+	nukeProc(t, nukeProcRoot, 3, "0::/system.slice/old.service/"+parent+"/vm3")
+	nukeProc(t, nukeProcRoot, 4, "0::/system.slice/minimega.service/init", "jailer", "--parent-cgroup", "system.slice/minimega.service/"+parent)
+	nsLinks(fakePID(1), "1", "1")
+
+	// other instances: other names, and a minimega in a Docker container
+	nukeProc(t, nukeProcRoot, 5, "0::/system.slice/minimega.service/minimega-fc-ffffff/vm5")
+	nukeProc(t, nukeProcRoot, 6, "0::/system.slice/minimega.service/"+parent+"x/vm6")
+	nukeProc(t, nukeProcRoot, 7, "0::/system.slice/minimega.service/x"+parent+"/vm7")
+	nukeProc(t, nukeProcRoot, 8, "0::/", "jailer", "--parent-cgroup", "docker/"+parent+"x")
+	nukeProc(t, nukeProcRoot, 9, "0::/docker/c1/"+parent+"/vm9")
+	nsLinks(fakePID(9), "2", "1")
+	nukeProc(t, nukeProcRoot, 10, "0::/docker/c2/"+parent+"/vm10")
+	nsLinks(fakePID(10), "1", "2")
+
+	var gone, kept []string
+	for dir, keep := range map[string]bool{
+		parent + "/vm1": false,
+		"system.slice/minimega.service/" + parent + "/vm2":  false,
+		"system.slice/minimega.service/" + parent + "/old":  false,
+		"system.slice/old.service/" + parent + "/vm3":       false,
+		"system.slice/minimega.service/" + parent + "x/vm6": true,
+		"docker/c1/" + parent + "/vm9":                      true,
+		"docker/c2/" + parent + "/vm10":                     true,
+	} {
+		p := filepath.Join(fcCgroupRoot, dir)
+		nukeMkdir(t, p)
+		if keep {
+			kept = append(kept, p)
+		} else {
+			gone = append(gone, p, filepath.Dir(p))
+		}
+	}
+
+	// 4 processes, 4 VM cgroups, and 3 parent cgroups
+	if n := fcNuke(); n != 11 {
+		t.Errorf("fcNuke() = %v, want 11", n)
+	}
+
+	want := []string{"kill " + fakePID(1), "kill " + fakePID(2), "kill " + fakePID(3), "kill " + fakePID(4), "run dmsetup ls"}
+	if got := ops.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("operations = %q, want %q", got, want)
+	}
+	for _, p := range gone {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%v exists after nuke: %v", p, err)
+		}
+	}
+	for _, p := range kept {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%v is missing after nuke: %v", p, err)
+		}
+	}
+
+	// a killed VMM leaves its cgroup in the root and in the base
+	for _, base := range []string{fcCgroupRoot, fcCgroupBase} {
+		nukeMkdir(t, filepath.Join(base, parent, "vm1"))
+	}
+	if n := fcNuke(); n != 4 {
+		t.Errorf("fcNuke() without processes = %v, want 4", n)
+	}
+	for _, base := range []string{fcCgroupRoot, fcCgroupBase} {
+		if _, err := os.Stat(filepath.Join(base, parent)); !os.IsNotExist(err) {
+			t.Errorf("parent cgroup in %v exists after nuke: %v", base, err)
 		}
 	}
 }
@@ -601,6 +694,8 @@ func TestFCNukeBaseLinks(t *testing.T) {
 func TestFCNukeCgroupsV1(t *testing.T) {
 	root := t.TempDir()
 	parent := "minimega-fc-a1b2c3"
+	setFCJailGlobals(t, t.TempDir())
+	setFCCgroupRoot(root)
 
 	for _, d := range []string{"cpu,cpuacct", "memory"} {
 		nukeMkdir(t, filepath.Join(root, d, parent, "vm3"))
@@ -610,7 +705,7 @@ func TestFCNukeCgroupsV1(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if n := fcNukeCgroups(root, parent, 1); n != 4 {
+	if n := fcNukeCgroups([]string{root}, parent, 1); n != 4 {
 		t.Errorf("fcNukeCgroups() = %v, want 4", n)
 	}
 

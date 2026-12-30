@@ -81,7 +81,9 @@ channel.
 #### `containerInitLock`
 
 `containerInitLock` ensures that we only initialize the container environment
-for minimega once, when we try to launch the first container.
+for minimega once, when we try to launch the first container. The first launch of
+a Firecracker VM also holds it, because both launches can move minimega to the
+child cgroup `init`.
 
 #### `namespaceLock`
 

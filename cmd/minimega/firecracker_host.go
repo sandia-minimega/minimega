@@ -169,6 +169,13 @@ var (
 	// fcInstance is a short name for this minimega instance, derived from
 	// -base. It keeps the names of host objects from two instances apart.
 	fcInstance string
+
+	// fcCgroupBase is the cgroup v2 that holds the parent cgroup of the jails,
+	// and fcCgroupDelegated is true when systemd delegated it to minimega. They
+	// are set once at startup, because the first launch moves minimega to a
+	// child cgroup, and a jail must have the same cgroup until its cleanup.
+	fcCgroupBase      = hostCgroupRoot
+	fcCgroupDelegated bool
 )
 
 // firecrackerHostInit caches the host facts that Firecracker VMs use. It does
@@ -176,6 +183,11 @@ var (
 func firecrackerHostInit() {
 	hostCgroupVersion = detectCgroupVersion(unix.Statfs)
 	log.Debug("host cgroup version: %v", hostCgroupVersion)
+
+	if hostCgroupVersion == 2 {
+		fcCgroupBase, fcCgroupDelegated = fcFindCgroupBase()
+		log.Debug("firecracker cgroup base: %v, delegated: %v", fcCgroupBase, fcCgroupDelegated)
+	}
 
 	fcInstance = instanceName(*f_base)
 	log.Debug("firecracker instance name: %v", fcInstance)
@@ -538,6 +550,12 @@ func checkFirecracker() {
 	}
 
 	log.Info("host cgroup version: %v", hostCgroupVersion)
+	if hostCgroupVersion == 2 {
+		log.Info("firecracker cgroups are below: %v", fcCgroupBase)
+		if dir, ok := fcCgroupFlag(); !ok {
+			log.Warn("firecracker does not use -cgroup %v, because it is not a cgroup v2 in %v", dir, fcCgroupRoot)
+		}
+	}
 
 	if fi, err := os.Stat("/dev/kvm"); err != nil {
 		log.Warn("firecracker needs /dev/kvm: %v", err)
@@ -580,7 +598,7 @@ func checkFirecracker() {
 		}
 	}
 
-	warns, infos := fcTuningProblems(fcReadHostTuning(fcCgroupRoot))
+	warns, infos := fcTuningProblems(fcReadHostTuning(fcCgroupBase))
 	for _, w := range warns {
 		log.Warn("firecracker host tuning: %v", w)
 	}
@@ -603,10 +621,11 @@ type fcHostTuning struct {
 	KSM           string // /sys/kernel/mm/ksm/run
 	OOMScoreAdj   string // /proc/self/oom_score_adj
 	RootIsChild   bool   // the cgroup root has cgroup.type, so it is not the host root
+	RootDelegated bool   // minimega moves the processes out of the cgroup root
 	RootProcs     string // cgroup.procs of the cgroup root
 }
 
-// fcReadHostTuning reads the host settings. root is the cgroup root that holds
+// fcReadHostTuning reads the host settings. root is the cgroup that holds
 // the parent cgroup of the jails. A file that cannot be read gives an empty
 // string, which no check reports.
 func fcReadHostTuning(root string) fcHostTuning {
@@ -621,6 +640,7 @@ func fcReadHostTuning(root string) fcHostTuning {
 		THP:           read("/sys/kernel/mm/transparent_hugepage/enabled"),
 		KSM:           read("/sys/kernel/mm/ksm/run"),
 		OOMScoreAdj:   read("/proc/self/oom_score_adj"),
+		RootDelegated: fcCgroupDelegated,
 		RootProcs:     read(filepath.Join(root, "cgroup.procs")),
 	}
 
@@ -690,8 +710,8 @@ func fcTuningProblems(t fcHostTuning) (warns, infos []string) {
 		infos = append(infos, fmt.Sprintf("minimega oom_score_adj is %v, so the OOM killer can stop minimega; a lower value also applies to the KVM VMs and containers that minimega starts, but each firecracker VMM gets 0", v))
 	}
 
-	if t.CgroupVersion == 2 && t.RootIsChild && strings.TrimSpace(t.RootProcs) != "" {
-		warns = append(warns, fmt.Sprintf("%v holds processes, so the parent cgroup of the jails cannot enable controllers; move the processes into a child cgroup first (docker/start-minimega.sh does this in a container)", fcCgroupRoot))
+	if t.CgroupVersion == 2 && t.RootIsChild && !t.RootDelegated && strings.TrimSpace(t.RootProcs) != "" {
+		warns = append(warns, fmt.Sprintf("%v holds processes, so the parent cgroup of the jails cannot enable controllers; move the processes into a child cgroup first (docker/start-minimega.sh does this in a container)", fcCgroupBase))
 	}
 
 	return warns, infos

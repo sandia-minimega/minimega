@@ -308,7 +308,8 @@ cgroup v1 or cgroup v2. On a cgroup v2 host, the entry point moves the processes
 of the Docker container to a child cgroup (`init`), enables the `cpu` and
 `memory` controllers, and sets `MM_CGROUP` to the cgroup of the Docker
 container. The cgroups of the containers are below that cgroup and stop with
-the Docker container. This also works with `--cgroupns host`.
+the Docker container. This also works with `--cgroupns host`. The cgroups of
+Firecracker VMs are in the same place.
 
 This setup needs the writable cgroup filesystem that `--privileged` provides. It
 also needs the `cpu` and `memory` controllers in `cgroup.controllers` of the

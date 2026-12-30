@@ -147,12 +147,29 @@ loop device that belong to no VM, so that only the Firecracker steps of `nuke`
 can remove them. After `nuke`, no host objects are left, and the image cache is
 still there. `nuke` stops minimega and removes the base directory.
 
+## systemd service checks
+
+`service.sh` starts minimega as a transient systemd unit with `Delegate=yes`,
+`KillMode=control-group`, and `TimeoutStopSec=5`, as
+[`misc/daemon/minimega.service`](../../misc/daemon/minimega.service) does. The
+workflow runs it after `smoke.sh`. The script makes sure of these items:
+
+- The VMMs of `svc1`, `svc2`, and `svc3` are below the cgroup of the unit, and
+  minimega is in its child cgroup `init`.
+- After a `SIGKILL` to minimega, the three VMMs exit in 30 seconds and the
+  cgroup of the unit is gone. minimega does not start again.
+- After a new start of the unit, no host objects are left, as in check 12. A new
+  VM starts.
+- After `systemctl stop`, no VMM is left.
+
 ## Files
 
 | File | Use |
 |---|---|
 | `prepare-guest.sh` | Builds `rootfs.ext4`, `rootfs.qcow2`, and `rootfs-part.raw` from a kernel and a squashfs root filesystem. It adds miniccc and a systemd unit that starts `miniccc -family vsock -port 9002`. It downloads nothing. |
 | `smoke.sh` | Runs the checks against a running minimega. |
+| `service.sh` | Runs minimega as a systemd service, and checks that the VMs stop with it. |
+| `lib.sh` | Holds the helpers of `smoke.sh` and `service.sh`. |
 
 ## Guest network addresses
 
@@ -212,6 +229,13 @@ create taps, network namespaces, loop devices, and device-mapper targets.
 
    ```bash
    sudo FS=ext4 tests/firecracker/smoke.sh <workdir>
+   ```
+
+9. Run the systemd service checks. They need a host with systemd and cgroup v2,
+   and no minimega that runs:
+
+   ```bash
+   sudo tests/firecracker/service.sh <workdir>
    ```
 
 The checks use VLAN `LAN`, the host tap `mmfc_host`, and the addresses in

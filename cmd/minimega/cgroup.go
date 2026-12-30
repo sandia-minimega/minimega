@@ -26,7 +26,8 @@ import (
 // hierarchy per controller (<cgroup>/<controller>/minimega/<vm id>), cgroup v2
 // a single unified one (<cgroup>/minimega/<vm id>). When systemd delegates the
 // cgroup of minimega to it (Delegate=yes), cgroup v2 uses that cgroup instead
-// of -cgroup, so that systemd stops the containers with the service.
+// of -cgroup, so that systemd stops the containers with the service. The
+// Firecracker VMs use the same cgroup, see fcFindCgroupBase.
 
 // cgroupControllers are the cgroup v1 controllers that containers use.
 var cgroupControllers = []string{"freezer", "memory", "devices", "cpu"}
@@ -36,7 +37,7 @@ var cgroupControllers = []string{"freezer", "memory", "devices", "cpu"}
 var cgroupUnifiedControllers = []string{"cpu", "memory"}
 
 // cgroupRoot is the cgroup v2 that holds the minimega cgroup, when it is not
-// -cgroup. containerInit sets it.
+// -cgroup. cgroupInitRoot sets it.
 var cgroupRoot atomic.Pointer[string]
 
 // cgroupUnified returns true if -cgroup is a cgroup v2 (unified) hierarchy.
@@ -85,13 +86,17 @@ func cgroupDirs(id ...string) []string {
 }
 
 // cgroupInitRoot sets cgroupRoot to the cgroup v2 that is delegated to
-// minimega, if there is one, and returns that cgroup.
+// minimega, if there is one, and returns that cgroup. It keeps a cgroup that it
+// found before: a cgroupVacate that failed can hide it from cgroupOwnDelegated.
+// The caller holds containerInitLock.
 func cgroupInitRoot() (string, bool) {
-	own, delegated := cgroupOwnDelegated()
+	if root := cgroupRoot.Load(); root != nil {
+		return *root, true
+	}
+
+	own, delegated := cgroupOwnDelegated(*f_cgroup)
 	if delegated {
 		cgroupRoot.Store(&own)
-	} else {
-		cgroupRoot.Store(nil)
 	}
 
 	return own, delegated
@@ -121,10 +126,10 @@ func cgroupInitUnified() error {
 	containerCleanCgroupDirs()
 
 	if delegated {
-		if err := cgroupVacate(own); err != nil {
+		if err := cgroupVacate(own, cgroupUnifiedControllers...); err != nil {
 			return err
 		}
-	} else if err := cgroupDelegate(*f_cgroup); err != nil {
+	} else if err := cgroupDelegate(*f_cgroup, cgroupUnifiedControllers...); err != nil {
 		return err
 	}
 
@@ -138,26 +143,32 @@ func cgroupInitUnified() error {
 		return fmt.Errorf("cgroup v2 needs Linux 5.2 or newer: %v", err)
 	}
 
-	return cgroupDelegate(dir)
+	return cgroupDelegate(dir, cgroupUnifiedControllers...)
 }
 
-// cgroupDelegate enables cgroupUnifiedControllers for the children of a
-// cgroup v2.
-func cgroupDelegate(dir string) error {
+// cgroupDelegate enables the available cgroupUnifiedControllers for the children
+// of a cgroup v2. It returns an error when a required one is not available.
+func cgroupDelegate(dir string, required ...string) error {
 	b, err := os.ReadFile(filepath.Join(dir, "cgroup.controllers"))
 	if err != nil {
 		return err
 	}
 
 	have := strings.Fields(string(b))
-	for _, c := range cgroupUnifiedControllers {
+	for _, c := range required {
 		if !slices.Contains(have, c) {
 			return fmt.Errorf("cgroup v2 controller %v is not available in %v (has: %v)", c, dir, strings.Join(have, " "))
 		}
 	}
 
-	enable := "+" + strings.Join(cgroupUnifiedControllers, " +")
-	err = os.WriteFile(filepath.Join(dir, "cgroup.subtree_control"), []byte(enable), 0644)
+	var enable []string
+	for _, c := range cgroupUnifiedControllers {
+		if slices.Contains(have, c) {
+			enable = append(enable, "+"+c)
+		}
+	}
+
+	err = os.WriteFile(filepath.Join(dir, "cgroup.subtree_control"), []byte(strings.Join(enable, " ")), 0644)
 	if errors.Is(err, syscall.EBUSY) {
 		// only the root cgroup may hold processes and have controllers for its children
 		return fmt.Errorf("%w: move the processes in %v to a child cgroup, or set -cgroup", err, dir)
@@ -169,11 +180,11 @@ func cgroupDelegate(dir string) error {
 // cgroupSelf is the file with the cgroups of minimega.
 var cgroupSelf = "/proc/self/cgroup"
 
-// cgroupOwnDelegated returns the cgroup v2 of minimega below -cgroup, and
+// cgroupOwnDelegated returns the cgroup v2 of minimega below mount, and
 // whether it is delegated to minimega. systemd marks the cgroup of a unit with
 // Delegate=yes with an extended attribute. A minimega that starts in the init
 // cgroup of cgroupVacate gets the parent of init, as the first launch did.
-func cgroupOwnDelegated() (string, bool) {
+func cgroupOwnDelegated(mount string) (string, bool) {
 	b, err := os.ReadFile(cgroupSelf)
 	if err != nil {
 		log.Debug("unable to read the cgroup of minimega: %v", err)
@@ -185,7 +196,7 @@ func cgroupOwnDelegated() (string, bool) {
 		return "", false
 	}
 
-	dir := filepath.Join(*f_cgroup, path)
+	dir := filepath.Join(mount, path)
 	root := dir
 	if !cgroupDelegated(dir) {
 		root = filepath.Dir(dir)
@@ -194,10 +205,10 @@ func cgroupOwnDelegated() (string, bool) {
 		}
 	}
 
-	// the path is relative to the cgroup namespace, which -cgroup may not be from
+	// the path is relative to the cgroup namespace, which mount may not be from
 	procs, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
 	if err != nil || !slices.Contains(strings.Fields(string(procs)), strconv.Itoa(os.Getpid())) {
-		log.Warn("cgroup %v is delegated but minimega is not in it, containers are below %v", root, *f_cgroup)
+		log.Warn("cgroup %v is delegated but minimega is not in it, so minimega uses %v", root, mount)
 		return dir, false
 	}
 
@@ -249,7 +260,7 @@ func cgroupDelegated(dir string) bool {
 // cgroupVacate moves every process in a cgroup v2 to its child cgroup init and
 // delegates the controllers, which cgroup v2 only allows in a cgroup without
 // processes. A process that starts meanwhile makes that fail, so try again.
-func cgroupVacate(dir string) error {
+func cgroupVacate(dir string, required ...string) error {
 	leaf := filepath.Join(dir, "init")
 	if err := os.MkdirAll(leaf, 0755); err != nil {
 		return fmt.Errorf("cgroup mkdir: %v", err)
@@ -271,7 +282,7 @@ func cgroupVacate(dir string) error {
 			}
 		}
 
-		if err = cgroupDelegate(dir); !errors.Is(err, syscall.EBUSY) {
+		if err = cgroupDelegate(dir, required...); !errors.Is(err, syscall.EBUSY) {
 			return err
 		}
 	}

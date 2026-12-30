@@ -224,6 +224,13 @@ jobs:
           RATE_VMS: "25"
         run: sudo -E bash tests/firecracker/smoke.sh "${RUNNER_TEMP}/guest"
 
+      # The smoke test ends with nuke, which stops minimega.
+      - name: Run systemd service test
+        timeout-minutes: 10
+        env:
+          MM_LOG: /tmp/mm-service.log
+        run: sudo -E bash tests/firecracker/service.sh "${RUNNER_TEMP}/guest"
+
       - name: Collect diagnostics
         if: always()
         run: |
@@ -237,7 +244,8 @@ jobs:
             "$@" > "${d}/${out}" 2>&1
           }
           # first: a minimega that does not answer must not cost the logs
-          sudo cp "$MM_LOG" /tmp/mm.stdout "$d/"
+          sudo cp "$MM_LOG" /tmp/mm.stdout /tmp/mm-service.log "$d/"
+          save service-journal.txt sudo journalctl --no-pager -u mmfc-test.service
           save vm-info.txt sudo timeout 30 bin/minimega -base "$MM_BASE" -e 'vm info'
           save cc-clients.txt sudo timeout 30 bin/minimega -base "$MM_BASE" -e 'cc clients'
           save cc-commands.txt sudo timeout 30 bin/minimega -base "$MM_BASE" -e 'cc commands'

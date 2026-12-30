@@ -269,10 +269,8 @@ func TestFCCheckHostDefault(t *testing.T) {
 	oldRun, oldStat, oldProbe := fcRunVersion, fcPermStat, fcProbeDirFn
 	t.Cleanup(func() {
 		fcRunVersion, fcPermStat, fcProbeDirFn = oldRun, oldStat, oldProbe
-		fcCgroupMu.Lock()
-		fcCgroupDone = false
-		fcCgroupMu.Unlock()
 	})
+	resetFCCgroupDone(t)
 	fcRunVersion = func(string) (string, error) { return "v1.17.0", nil }
 	fcPermStat = fcFakeStat(nil)
 
@@ -328,6 +326,25 @@ func TestFirecrackerHostInitReservesIDs(t *testing.T) {
 	defer fcSnapGroups.mu.Unlock()
 	if gid, err := fcSnapGroups.freeGID(); err != nil || gid != 199996 {
 		t.Errorf("first snapshot gid = %v, %v, want 199996", gid, err)
+	}
+}
+
+// TestFirecrackerHostInitCgroup checks that minimega finds the cgroup of its
+// systemd service at startup.
+func TestFirecrackerHostInitCgroup(t *testing.T) {
+	_, svc := setFCService(t)
+	setFCCgroupRoot(fcCgroupRoot)
+
+	oldPasswd, oldGroup := fcPasswdPath, fcGroupPath
+	t.Cleanup(func() { fcPasswdPath, fcGroupPath = oldPasswd, oldGroup })
+	fcPasswdPath, fcGroupPath = os.DevNull, os.DevNull
+
+	firecrackerHostInit()
+	if hostCgroupVersion != 2 {
+		t.Skip("the host has cgroup v1")
+	}
+	if fcCgroupBase != svc || !fcCgroupDelegated {
+		t.Errorf("cgroup base = %v, delegated %v, want %v, true", fcCgroupBase, fcCgroupDelegated, svc)
 	}
 }
 

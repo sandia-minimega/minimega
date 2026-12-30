@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -64,8 +65,16 @@ func fcNuke() int {
 
 	n := 0
 
+	// An earlier minimega can have used another base, for example as a service.
+	// Find the base of each process before it exits.
+	bases := []string{fcCgroupRoot, fcCgroupBase}
+
 	pids := fcNukeProcs(nukeProcRoot, jailDir, parent)
 	for _, pid := range pids {
+		if base, ok := fcNukeCgroupBase(filepath.Join(nukeProcRoot, strconv.Itoa(pid)), parent); ok {
+			bases = append(bases, filepath.Join(fcCgroupRoot, base))
+		}
+
 		log.Info("killing firecracker process: %v", pid)
 		if err := nukeKill(pid); err == nil {
 			n++
@@ -88,7 +97,7 @@ func fcNuke() int {
 		return strings.HasPrefix(f, dir+"/")
 	})
 	n += fcNukeNetns(nukeNetnsDir, prefix)
-	n += fcNukeCgroups(fcCgroupRoot, parent, hostCgroupVersion)
+	n += fcNukeCgroups(bases, parent, hostCgroupVersion)
 
 	for _, d := range []string{jailDir, vmDir} {
 		n += fcNukeDir(d)
@@ -345,18 +354,17 @@ func fcNukeProcs(root, jailDir, parent string) []int {
 	return res
 }
 
-// fcNukeMatch is true for a process in the parent cgroup or below it, a
+// fcNukeMatch is true for a process in a parent cgroup or below it, a
 // jailer with the jail directory or the parent cgroup in its arguments, or a
 // process whose binary is in the jail directory. p is the proc directory of
 // the process.
 func fcNukeMatch(p, jailDir, parent string) bool {
-	if data, err := os.ReadFile(filepath.Join(p, "cgroup")); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			parts := strings.SplitN(line, ":", 3)
-			if len(parts) == 3 && (parts[2] == "/"+parent || strings.HasPrefix(parts[2], "/"+parent+"/")) {
-				return true
-			}
-		}
+	if fcNukeOtherNS(p) {
+		return false
+	}
+
+	if _, ok := fcNukeCgroupBase(p, parent); ok {
+		return true
 	}
 
 	if data, err := os.ReadFile(filepath.Join(p, "cmdline")); err == nil {
@@ -365,7 +373,7 @@ func fcNukeMatch(p, jailDir, parent string) bool {
 			switch {
 			case args[i] == "--chroot-base-dir" && filepath.Clean(args[i+1]) == jailDir:
 				return true
-			case args[i] == "--parent-cgroup" && args[i+1] == parent:
+			case args[i] == "--parent-cgroup" && filepath.Base(args[i+1]) == parent:
 				return true
 			}
 		}
@@ -376,6 +384,44 @@ func fcNukeMatch(p, jailDir, parent string) bool {
 	}
 
 	return false
+}
+
+// fcNukeOtherNS is true for a process in a PID or cgroup namespace that is not
+// the one of minimega. It belongs to a minimega in a Docker container, which
+// has the same instance name when it has the same -base.
+func fcNukeOtherNS(p string) bool {
+	for _, ns := range []string{"pid", "cgroup"} {
+		own, err := os.Readlink(filepath.Join(filepath.Dir(p), "self", "ns", ns))
+		if err != nil {
+			continue
+		}
+		if other, err := os.Readlink(filepath.Join(p, "ns", ns)); err == nil && other != own {
+			return true
+		}
+	}
+
+	return false
+}
+
+// fcNukeCgroupBase returns the cgroup that holds the parent cgroup of a
+// process, and false when the process is not in a parent cgroup or below it.
+func fcNukeCgroupBase(p, parent string) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(p, "cgroup"))
+	if err != nil {
+		return "", false
+	}
+
+	for _, line := range strings.Split(string(data), "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if base, _, ok := strings.Cut(parts[2]+"/", "/"+parent+"/"); ok {
+			return base, true
+		}
+	}
+
+	return "", false
 }
 
 // fcNukeWait waits up to d for the processes to exit.
@@ -611,20 +657,19 @@ func fcNukeNetns(dir, prefix string) int {
 	return n
 }
 
-// fcNukeCgroups removes the VM cgroups below the parent cgroup and the parent
-// itself. On cgroup v1, each controller hierarchy has a parent. It returns the
-// number of cgroups that it removed.
-func fcNukeCgroups(root, parent string, version int) int {
-	var dirs []string
-	if version == 2 {
-		dirs = []string{filepath.Join(root, parent)}
-	} else {
-		entries, err := os.ReadDir(root)
+// fcNukeCgroups removes the VM cgroups below the parent cgroup in each base,
+// and the parent itself. On cgroup v1, each controller hierarchy has a parent.
+// It returns the number of cgroups that it removed.
+func fcNukeCgroups(bases []string, parent string, version int) int {
+	if version != 2 {
+		entries, err := os.ReadDir(fcCgroupRoot)
 		if err != nil {
 			return 0
 		}
+
+		bases = nil
 		for _, e := range entries {
-			dirs = append(dirs, filepath.Join(root, e.Name(), parent))
+			bases = append(bases, filepath.Join(fcCgroupRoot, e.Name()))
 		}
 	}
 
@@ -638,7 +683,9 @@ func fcNukeCgroups(root, parent string, version int) int {
 		n++
 	}
 
-	for _, d := range dirs {
+	slices.Sort(bases)
+	for _, base := range slices.Compact(bases) {
+		d := filepath.Join(base, parent)
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			continue

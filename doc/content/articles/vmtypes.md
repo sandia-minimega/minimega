@@ -245,7 +245,9 @@ attaches an eBPF program to the cgroup that permits the same devices as the
 `devices` subsystem of cgroup v1 does.
 
 The `minimega` cgroup is in the cgroup of minimega itself when systemd
-delegated that cgroup to minimega, and in the `-cgroup` path otherwise.
+delegated that cgroup to minimega, and in the `-cgroup` path otherwise. The
+cgroup of [Firecracker VMs](firecracker.md), `minimega-fc-<instance>`, is next to
+it.
 
 - **systemd.** `misc/daemon/minimega.service`, which the deb and rpm packages
   install, sets `Delegate=yes`, and systemd 244 or newer marks the cgroup of

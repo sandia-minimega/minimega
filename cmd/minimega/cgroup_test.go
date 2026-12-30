@@ -696,12 +696,12 @@ func TestCgroupDelegate(t *testing.T) {
 
 	// the memory controller is disabled, or bound to a cgroup v1 hierarchy
 	write("cgroup.controllers", "cpuset cpu io pids\n")
-	if err := cgroupDelegate(dir); err == nil || !strings.Contains(err.Error(), "memory is not available") {
+	if err := cgroupDelegate(dir, cgroupUnifiedControllers...); err == nil || !strings.Contains(err.Error(), "memory is not available") {
 		t.Errorf("missing controller: got %v", err)
 	}
 
 	write("cgroup.controllers", "cpuset cpu io memory pids\n")
-	if err := cgroupDelegate(dir); err != nil {
+	if err := cgroupDelegate(dir, cgroupUnifiedControllers...); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
@@ -808,14 +808,14 @@ func TestCgroupInitUnifiedDelegated(t *testing.T) {
 	}
 
 	// the test is not in the delegated cgroup yet
-	if dir, ok := cgroupOwnDelegated(); ok && dir == root {
+	if dir, ok := cgroupOwnDelegated(*f_cgroup); ok && dir == root {
 		t.Fatalf("cgroupOwnDelegated outside of %v: got %v", root, dir)
 	}
 
 	if err := os.WriteFile(filepath.Join(root, "cgroup.procs"), pid, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if dir, ok := cgroupOwnDelegated(); !ok || dir != root {
+	if dir, ok := cgroupOwnDelegated(*f_cgroup); !ok || dir != root {
 		t.Fatalf("cgroupOwnDelegated: got %v, %v, want %v, true", dir, ok, root)
 	}
 
@@ -859,7 +859,7 @@ func TestCgroupInitUnifiedDelegated(t *testing.T) {
 
 	// a minimega that starts again in init gets the same cgroup, if the
 	// controllers are enabled
-	if dir, ok := cgroupOwnDelegated(); err == nil && (!ok || dir != root) {
+	if dir, ok := cgroupOwnDelegated(*f_cgroup); err == nil && (!ok || dir != root) {
 		t.Errorf("cgroupOwnDelegated in init: got %v, %v, want %v, true", dir, ok, root)
 	} else if err != nil && ok {
 		t.Errorf("cgroupOwnDelegated in init without the controllers: got %v", dir)
@@ -939,7 +939,7 @@ func TestCgroupOwnDelegated(t *testing.T) {
 				setDelegated(t, svc)
 			}
 
-			dir, ok := cgroupOwnDelegated()
+			dir, ok := cgroupOwnDelegated(root)
 			if tt.want == "" && ok {
 				t.Errorf("cgroupOwnDelegated: got %v, want none", dir)
 			} else if want := filepath.Join(root, tt.want); tt.want != "" && (!ok || dir != want) {

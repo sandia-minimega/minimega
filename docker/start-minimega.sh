@@ -99,13 +99,13 @@ shutdown() {
   cleanup_stale_minimega_state
 }
 
-# Let minimega create cgroups for containers on a cgroup v2 host, below the
-# cgroup of this Docker container, so that they stop with it. That cgroup is the
-# root of the container's cgroup namespace, or a cgroup below the root of the
-# host with --cgroupns host. cgroup v2 only gives the CPU and memory controllers
-# to the children of a cgroup that holds no processes. Move every process to a
-# child cgroup, enable the controllers, and point minimega at the cgroup.
-# `docker exec` then puts its processes in that child cgroup too.
+# Let minimega create cgroups for containers and Firecracker VMs on a cgroup v2
+# host, below the cgroup of this Docker container, so that they stop with it.
+# That cgroup is the root of the container's cgroup namespace, or a cgroup below
+# the root of the host with --cgroupns host. cgroup v2 only gives the CPU and
+# memory controllers to the children of a cgroup that holds no processes. Move
+# every process to a child cgroup, enable the controllers, and point minimega at
+# the cgroup. `docker exec` then puts its processes in that child cgroup too.
 setup_cgroup2() {
   # Nothing to do on cgroup v1.
   if [[ ! -f "${MM_CGROUP}/cgroup.controllers" ]]; then

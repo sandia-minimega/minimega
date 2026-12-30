@@ -75,7 +75,7 @@ func setupFCDriver(t *testing.T) *fcDriverFakes {
 	*f_base = filepath.Join(dir, "base")
 	fcCache = newFCCacheState()
 	hostCgroupVersion = 2
-	fcCgroupRoot = filepath.Join(dir, "cgroup")
+	setFCCgroupRoot(filepath.Join(dir, "cgroup"))
 	fcMountinfoPath = filepath.Join(dir, "mountinfo")
 	if err := os.WriteFile(fcMountinfoPath, nil, 0600); err != nil {
 		t.Fatal(err)

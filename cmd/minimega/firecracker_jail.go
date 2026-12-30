@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -36,10 +35,9 @@ var (
 	}
 )
 
-var (
-	fcCgroupMu   sync.Mutex
-	fcCgroupDone bool
-)
+// fcCgroupDone is true after the setup of the parent cgroup. containerInitLock
+// protects it.
+var fcCgroupDone bool
 
 // fcJail describes the jailer chroot for one Firecracker VM. The jailer
 // builds it at <Base>/<ExecName>/<ID>/root.
@@ -120,7 +118,7 @@ func fcJailerArgs(j fcJail, fcBin, netnsPath string, cgroupVersion int, enablePC
 		"--uid", strconv.Itoa(j.UID),
 		"--gid", strconv.Itoa(j.GID),
 		"--cgroup-version", strconv.Itoa(cgroupVersion),
-		"--parent-cgroup", fcParentCgroup(),
+		"--parent-cgroup", fcParentCgroupPath(cgroupVersion),
 		"--cgroup", cgroup,
 		"--chroot-base-dir", j.Base,
 		"--netns", netnsPath,
@@ -135,16 +133,66 @@ func fcJailerArgs(j fcJail, fcBin, netnsPath string, cgroupVersion int, enablePC
 	return args
 }
 
+// fcCgroupFlag returns the directory of -cgroup, and false when it is not a
+// cgroup v2 at or below fcCgroupRoot. The jailer can only use those.
+func fcCgroupFlag() (string, bool) {
+	dir := fcResolve(*f_cgroup)
+	if dir != fcCgroupRoot && !strings.HasPrefix(dir, fcCgroupRoot+"/") {
+		return dir, false
+	}
+
+	_, err := os.Stat(filepath.Join(dir, "cgroup.controllers"))
+	return dir, err == nil
+}
+
+// fcFindCgroupBase returns the cgroup v2 for the parent cgroup of the jails,
+// and whether systemd delegated it to minimega. That is the cgroup that holds
+// the cgroups of the containers. When there is no delegated cgroup and -cgroup
+// cannot be used, it is fcCgroupRoot.
+func fcFindCgroupBase() (string, bool) {
+	mount, ok := fcCgroupFlag()
+	if !ok {
+		mount = fcCgroupRoot
+	}
+
+	if own, delegated := cgroupOwnDelegated(mount); delegated {
+		return own, true
+	}
+
+	return mount, false
+}
+
+// fcParentCgroupPath returns the path of the parent cgroup for Firecracker VMs
+// in a cgroup hierarchy.
+func fcParentCgroupPath(version int) string {
+	if version != 2 {
+		return fcParentCgroup()
+	}
+
+	return strings.TrimPrefix(filepath.Join(fcCgroupBase, fcParentCgroup()), fcCgroupRoot+"/")
+}
+
 // fcEnsureParentCgroup creates the parent cgroup for Firecracker VMs. After a
-// success it does nothing. After a failure the next call tries again.
+// success it does nothing. After a failure the next call tries again. In a
+// delegated cgroup, it first moves minimega to a child cgroup, as the first
+// container launch does, so both hold containerInitLock.
 func fcEnsureParentCgroup() error {
-	fcCgroupMu.Lock()
-	defer fcCgroupMu.Unlock()
+	containerInitLock.Lock()
+	defer containerInitLock.Unlock()
 
 	if fcCgroupDone {
 		return nil
 	}
-	if err := fcSetupParentCgroup(fcCgroupRoot, fcParentCgroup(), hostCgroupVersion); err != nil {
+
+	if hostCgroupVersion == 2 && fcCgroupDelegated {
+		// the containers must also find the cgroup when the move fails
+		cgroupInitRoot()
+
+		if err := cgroupVacate(fcCgroupBase, "cpu"); err != nil {
+			return fmt.Errorf("set up the cgroup %v of minimega: %w", fcCgroupBase, err)
+		}
+	}
+	if err := fcSetupParentCgroup(fcCgroupRoot, fcParentCgroupPath(hostCgroupVersion), hostCgroupVersion); err != nil {
 		return err
 	}
 	fcCgroupDone = true
@@ -153,18 +201,22 @@ func fcEnsureParentCgroup() error {
 }
 
 // fcSetupParentCgroup creates root/parent and enables the cpu controller for
-// its children. The parent holds no processes. cgroup v1 needs no setup.
+// the children of each cgroup from root to it. The parent holds no processes.
+// cgroup v1 needs no setup.
 func fcSetupParentCgroup(root, parent string, version int) error {
 	if version != 2 {
 		return nil
 	}
 
-	dir := filepath.Join(root, parent)
-	if err := os.Mkdir(dir, 0755); err != nil && !os.IsExist(err) {
+	if err := os.Mkdir(filepath.Join(root, parent), 0755); err != nil && !os.IsExist(err) {
 		return fmt.Errorf("create parent cgroup: %v", err)
 	}
 
-	for _, d := range []string{root, dir} {
+	dirs := []string{root}
+	for _, elem := range strings.Split(parent, "/") {
+		dirs = append(dirs, filepath.Join(dirs[len(dirs)-1], elem))
+	}
+	for _, d := range dirs {
 		if err := fcEnableController(filepath.Join(d, "cgroup.subtree_control"), "cpu"); err != nil {
 			return err
 		}
@@ -334,7 +386,7 @@ func (j fcJail) destroy(scan bool) error {
 		}
 	}
 
-	for _, cg := range fcVMCgroups(fcCgroupRoot, fcParentCgroup(), j.ID, hostCgroupVersion) {
+	for _, cg := range fcVMCgroups(fcCgroupRoot, fcParentCgroupPath(hostCgroupVersion), j.ID, hostCgroupVersion) {
 		if err := fcRmdirRetry(cg); err != nil {
 			return fmt.Errorf("remove cgroup %v: %v", cg, err)
 		}
