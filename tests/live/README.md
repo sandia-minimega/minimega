@@ -158,6 +158,7 @@ phases (screenshots, QMP, serial, ...) still run.
 | VNC | the RFB handshake and a frame through miniweb and the VNC shim, `vnc record fb` decoded, keys typed on the `host-d3` console with QEMU extended key events, `vnc record kb` + `vnc play`, paste as keys, `vnc type`, `vnc inject` (key and `LoadFile`, with and without a playback), `vm kill` while recording and playing (entries stop, files close) |
 | File transfer | a second minimega node in its own network namespace joins the mesh: `vm launch` pulls the guest kernel and initrd over iomeshage, `mesh send <peer> file get` of a file that fits once but not twice arrives intact, and one larger than the disk fails with a no space error and leaves nothing behind |
 | Documentation | 14 chapter scripts of the training course (chapters 2 to 9 and 11 to 16) and two user guide examples (`quickstart.mm`, `capture/mirror.mm`), each run as written with `read`. A command that returns an error fails the test, and so does output that does not show what the chapter demonstrates |
+| Optimizations | `optimize hugepages`: an extra VM runs with `-mem-path` and uses host hugepages, and a VM with memory that is not a multiple of 2 MiB fails to launch (skipped unless `LIVE_HUGEPAGES` is set) |
 | Teardown | `clear namespace` removes VMs, QEMU processes, and OVS ports; miniweb does not recreate the cleared namespace; the default namespace stays listed after `clear namespace minimega` |
 
 Out of scope: Android, bare-metal VMs, and multi-node meshes, except for the
@@ -303,6 +304,19 @@ the group in `tests/live/<name>`. Results land in
 `./live-artifacts`: the test log, a Markdown summary, minimega and container
 logs, diagnostics (`vm info`, routers, OVS), cc responses, screenshots, and a
 pcap.
+
+The `Hugepages` phase runs only when `LIVE_HUGEPAGES` is the number of 2 MiB
+hugepages that the host reserved. If `LIVE_HUGEPAGES` is unset or 0, the phase
+is skipped. A value below 192 makes the phase fail. CI reserves 320:
+
+```bash
+echo 320 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+sudo LIVE_PULL=0 LIVE_HUGEPAGES=320 tests/live/run.sh minimega:dev
+```
+
+The phase uses `/dev/hugepages` in the container when it is a hugetlbfs mount
+with 2 MiB pages. Otherwise, it mounts a hugetlbfs in the container and removes
+it at the end. If this mount fails, the phase fails.
 
 ### Without x86 KVM (e.g. an arm64 host)
 
