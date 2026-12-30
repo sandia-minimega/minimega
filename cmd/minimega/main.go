@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -105,7 +104,7 @@ rights in this software.`, time.Now().Year())
 }
 
 func usage() {
-	fmt.Println("usage: minimega [option]... [file]...")
+	fmt.Println("usage: minimega [option]...")
 	flag.PrintDefaults()
 }
 
@@ -125,6 +124,15 @@ func suggestSet() bool {
 
 func containerShimRequested() bool {
 	return flag.NArg() > 1 && flag.Arg(0) == CONTAINER_MAGIC
+}
+
+// endsMinimega returns true if line is a command that ends the local minimega,
+// which closes the client's connection.
+func endsMinimega(line string) bool {
+	cmd, err := minicli.Compile(line)
+
+	return err == nil && cmd != nil && !hasCommand(cmd, "mesh send") &&
+		(hasCommand(cmd, "quit") || hasCommand(cmd, "nuke"))
 }
 
 func localClientRequested(attach, execute bool, pipe string) bool {
@@ -203,11 +211,7 @@ func main() {
 	}
 
 	// warn if we're not root
-	user, err := user.Current()
-	if err != nil {
-		log.Fatalln(err)
-	}
-	if user.Uid != "0" {
+	if os.Getuid() != 0 {
 		log.Warnln("not running as root")
 	}
 
@@ -240,20 +244,24 @@ func main() {
 		mm.TTY = minipager.IsTerminal()
 
 		if *f_e {
-			parts := []string{}
-			if *f_namespace != "" {
-				parts = append(parts, "namespace", *f_namespace)
+			// one argument is a whole command
+			cmd := flag.Arg(0)
+			if flag.NArg() > 1 {
+				cmd = quoteJoin(flag.Args(), " ")
 			}
-
-			parts = append(parts, flag.Args()...)
-
-			cmd := quoteJoin(parts, " ")
-			if len(parts) == 1 {
-				cmd = parts[0]
+			// a blank line or a comment after "namespace x" would select x for all clients
+			text := strings.TrimSpace(cmd)
+			bare := text == "" && flag.NArg() > 0 || strings.HasPrefix(text, minicli.CommentLeader)
+			if *f_namespace != "" && !bare {
+				cmd = "namespace " + quoteArg(*f_namespace) + " " + cmd
 			}
 			log.Info("got command: `%v`", cmd)
 
 			mm.RunAndPrint(cmd, false)
+
+			if err := mm.Error(); err != nil && !endsMinimega(cmd) {
+				log.Fatalln(err)
+			}
 		} else {
 			attached = mm
 			mm.Attach(*f_namespace)
@@ -463,6 +471,9 @@ func Shutdown(format string, args ...interface{}) {
 }
 
 func teardown() {
+	// a command that launches a VM after this point would leave it behind
+	commandSocketClose()
+
 	// destroy all namespaces
 	if err := DestroyNamespace(Wildcard); err != nil {
 		log.Error("unable to destroy all namespaces: %v", err)
@@ -487,7 +498,7 @@ func teardown() {
 
 	commandSocketRemove()
 
-	if err := os.Remove(filepath.Join(*f_base, "minimega.pid")); err != nil {
+	if err := os.Remove(filepath.Join(*f_base, "minimega.pid")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Errorln(err)
 	}
 

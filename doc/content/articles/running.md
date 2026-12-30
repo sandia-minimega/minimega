@@ -81,9 +81,9 @@ The unit also does the following:
 - `Restart=on-success`: systemd restarts the daemon after a clean exit, which
   includes `quit`, but not after a crash (non-zero exit). See
   [Stopping](#stopping).
-- `KillMode=control-group` and `TimeoutStopSec=5`: `systemctl stop` sends
-  SIGTERM, and minimega tears down its VMs, taps and dnsmasq instances. Five
-  seconds later, systemd kills anything that is still alive in the cgroup.
+- `KillMode=control-group` and `TimeoutStopSec=60`: `systemctl stop` sends
+  SIGTERM, and minimega tears down its VMs, taps and dnsmasq instances. After 60
+  seconds, systemd kills anything that is still alive in the cgroup.
 - `Delegate=yes`: on cgroup v2, minimega creates the cgroups of containers below
   the cgroup of the service, so systemd stops the containers with the service,
   also after a crash. See [VM types](vmtypes.md#cgroup-v2).
@@ -281,11 +281,11 @@ that you set at the prompt, but nothing for a file that `-logfile` set.
 size prints them, which is useful on a daemon that has no log file.
 
 `log mesh <node>` forwards logs to another node in the cluster (the `-headnode`
-flag sets this at startup). `clear log` turns off the file, stderr, mesh, and
-syslog outputs, including those that the startup flags set, and resets the
-level to the startup value. `clear log file`, `clear log stderr`, and the other
-forms act on one setting. Of these, only `clear log level` returns to the
-startup value.
+flag sets this at startup). `clear log` turns off the file, mesh, and syslog
+outputs, including those that the startup flags set, and resets the level and
+the stderr output to the startup values. `clear log file`, `clear log stderr`,
+and the other forms act on one setting. Of these, only `clear log level` and
+`clear log stderr` return to the startup value.
 
 Under systemd, the log file is `/var/log/minimega.log`, and stderr output goes
 to the journal (`journalctl -u minimega`). If something does not work as you

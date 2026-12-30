@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,8 +28,16 @@ var acceptRetryDelay = time.Second
 // commandSocketListen is a variable so that tests can replace it.
 var commandSocketListen = net.Listen
 
-// socketQueueLimit is the size in bytes of the responses that can wait for a client
-// of the command socket. Above it, the command waits for the client.
+var commandSocket net.Listener
+
+// commandSocketClosed rejects new commands from connected clients, and the next
+// line of each running script.
+var commandSocketClosed atomic.Bool
+
+var errShuttingDown = errors.New("minimega is shutting down")
+
+// socketQueueLimit is how many bytes of responses can queue for a client of the
+// command socket. Above it, the command waits for the client.
 var socketQueueLimit = 64 << 20
 
 func commandSocketStart() {
@@ -37,7 +46,20 @@ func commandSocketStart() {
 		log.Fatal("commandSocketStart: %v", err)
 	}
 
+	commandSocket = l
 	go commandSocketAccept(l)
+}
+
+// commandSocketClose rejects new clients and new commands. Open connections
+// stay open, because their close is how clients see that minimega quit.
+func commandSocketClose() {
+	commandSocketClosed.Store(true)
+
+	if l, ok := commandSocket.(*net.UnixListener); ok {
+		// the file keeps a second minimega from starting until commandSocketRemove
+		l.SetUnlinkOnClose(false)
+		l.Close()
+	}
 }
 
 // commandSocketAccept handles each client of l until l closes.
@@ -60,8 +82,8 @@ func commandSocketAccept(l net.Listener) {
 
 func commandSocketRemove() {
 	f := filepath.Join(*f_base, "minimega")
-	err := os.Remove(f)
-	if err != nil {
+	// nuke removes the base directory before the teardown
+	if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Errorln(err)
 	}
 }
@@ -131,6 +153,11 @@ func commandSocketHandle(c net.Conn) {
 		// client wants a suggestion
 		if r.Suggest != "" {
 			err = sendLocalSuggest(enc, cliCompleter(r.Suggest))
+			continue
+		}
+
+		if commandSocketClosed.Load() {
+			err = sendLocalResp(enc, errResp(errShuttingDown), r.TTY)
 			continue
 		}
 

@@ -15,6 +15,7 @@ import (
 	"github.com/peterh/liner"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -53,6 +54,14 @@ func TestAttach(t *testing.T) {
 			wantPrompts:      3,
 			wantQuitWarnings: 1,
 		},
+		// Bug: only the exact text "quit" gave the question.
+		{
+			name:             "other forms of quit",
+			input:            "qui\nquit 0\nq\necho x\nquit 5\n",
+			wantCmds:         []string{"quit 0", "echo x"},
+			wantPrompts:      6,
+			wantQuitWarnings: 3,
+		},
 		{
 			name:             "command resets quit",
 			input:            "quit\necho x\nquit\n",
@@ -67,6 +76,21 @@ func TestAttach(t *testing.T) {
 			wantCmds:         []string{`namespace "lab" echo one`, `namespace "lab" quit`},
 			wantPrompts:      4,
 			wantQuitWarnings: 1,
+		},
+		// Bug: a comment made the namespace the active one for all clients.
+		{
+			name:        "comment",
+			ns:          "lab",
+			input:       "# one\n  # two\necho one # three\n",
+			wantCmds:    []string{`namespace "lab" echo one # three`},
+			wantPrompts: 4,
+		},
+		// The history of minimega has the comments.
+		{
+			name:        "comment without a namespace",
+			input:       "# one\n  # two\necho one\n",
+			wantCmds:    []string{"# one", "# two", "echo one"},
+			wantPrompts: 4,
 		},
 		{
 			name:        "server disconnects",
@@ -153,6 +177,34 @@ func TestAttach(t *testing.T) {
 			if got := logs.String(); !strings.Contains(got, tc.wantLog) {
 				t.Errorf("log = %q, want it to contain %q", got, tc.wantLog)
 			}
+		})
+	}
+}
+
+func TestIsQuit(t *testing.T) {
+	check := func(name string, namespace bool, lines map[string]bool) {
+		for line, want := range lines {
+			if got := isQuit(line, namespace); got != want {
+				t.Errorf("%s: isQuit(%q, %v) = %v, want %v", name, line, namespace, got, want)
+			}
+		}
+	}
+	// as in phenix, which knows no command of minimega
+	minicli.Reset()
+	t.Cleanup(minicli.Reset)
+	for _, namespace := range []bool{false, true} {
+		check("no commands", namespace, map[string]bool{"q": true, "quit": true, "quit 0": true, "quits": false, "vm quit": false, "# quit": false})
+	}
+
+	for _, p := range []string{"quit [delay]", "echo [args]...", "mesh send <hosts> (command)", ".record <true,false> (command)"} {
+		minicli.MustRegister(&minicli.Handler{Patterns: []string{p}})
+	}
+	for _, namespace := range []bool{false, true} {
+		check("commands", namespace, map[string]bool{
+			"qui": true, `"quit"`: true, "quit 5 # later": true, ".record false quit": true, ".record true .record false quit 1": true,
+			"echo quit": false, "mesh send all quit": false, ".record false echo": false, "# quit": false,
+			// Bug: the alias q of minimega did not run with these arguments.
+			"q": true, "q one two": namespace, "nosuch": false,
 		})
 	}
 }

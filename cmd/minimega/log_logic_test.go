@@ -120,8 +120,6 @@ func TestLogCommands(t *testing.T) {
 		{"log stderr", "false", ""},
 		{"log stderr true", "", ""},
 		{"log stderr", "true", ""},
-		{"clear log stderr", "", ""},
-		{"log stderr", "false", ""},
 
 		{"log file", "", ""},
 		{"log file " + file, "", ""},
@@ -152,6 +150,30 @@ func TestLogCommands(t *testing.T) {
 		r := runCmd(t, ns, tc.cmd)[0]
 		if tc.want != r.Response || (r.Error == "") != (tc.err == "") || !strings.Contains(r.Error, tc.err) {
 			t.Errorf("%q: response %q, error %q; want %q, %q", tc.cmd, r.Response, r.Error, tc.want, tc.err)
+		}
+	}
+}
+
+// Bug: "clear log" ended the logging to stderr, which is on by default.
+func TestClearLogStderr(t *testing.T) {
+	ns := sysTLogs(t)
+	old := log.VerboseFlag
+	t.Cleanup(func() { log.VerboseFlag = old })
+
+	for _, verbose := range []string{"true", "false"} {
+		log.VerboseFlag = verbose == "true"
+		for _, before := range []string{"true", "false"} {
+			for _, cmd := range []string{"clear log stderr", "clear log"} {
+				runCmdOK(t, ns, "log level error")
+				runCmdOK(t, ns, "log stderr "+before)
+				runCmdOK(t, ns, cmd)
+				if got := runCmdOK(t, ns, "log stderr")[0].Response; got != verbose {
+					t.Errorf("-v=%v: \"log stderr %v\", %q: log stderr = %v", verbose, before, cmd, got)
+				}
+				if level, err := log.GetLevel("stderr"); err == nil && level != logLevel {
+					t.Errorf("-v=%v: \"log stderr %v\", %q: level %v, want %v", verbose, before, cmd, level, logLevel)
+				}
+			}
 		}
 	}
 }

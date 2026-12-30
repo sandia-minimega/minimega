@@ -106,7 +106,7 @@ func TestAttachTerminal(t *testing.T) {
 	send("[lab]$ ", "lost")
 	send("lost", "\x03")
 	send("^C", "ec\t\t")
-	send("ec2", "\x03echo one\r")
+	send("ec2", "ho one\r")
 	send(`ran: namespace "lab" echo one`, "\x04")
 	polltest.UntilWithin(t, "Attach ends", 30*time.Second, func() bool {
 		select {
@@ -120,7 +120,8 @@ func TestAttachTerminal(t *testing.T) {
 	if code := cmd.ProcessState.ExitCode(); code != 0 {
 		t.Errorf("exit status %d, want 0; terminal:\n%q", code, out.String())
 	}
-	want := []Request{{Suggest: "ec"}, {Command: `namespace "lab" echo one`}}
+	// Bug: the suggestions were for the active namespace.
+	want := []Request{{Suggest: `namespace "lab" ec`}, {Command: `namespace "lab" echo one`}}
 	if diff := cmp.Diff(want, fs.requests()); diff != "" {
 		t.Errorf("requests (-want +got):\n%s; terminal:\n%q", diff, out.String())
 	}

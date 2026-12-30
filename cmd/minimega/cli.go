@@ -227,10 +227,25 @@ func wrapSuggest(fn wrappedSuggestFunc) minicli.SuggestFunc {
 			return attached.Suggest(raw)
 		}
 
-		ns := GetNamespace()
-
-		return fn(ns, val, prefix)
+		return fn(suggestNamespace(raw), val, prefix)
 	}
+}
+
+// suggestNamespace returns the namespace that the "namespace <name>" prefix of
+// line selects, or the active namespace.
+func suggestNamespace(line string) *Namespace {
+	var name string
+	for rest, ok := strings.CutPrefix(line, "namespace "); ok; rest, ok = strings.CutPrefix(rest, "namespace ") {
+		name, rest, _ = strings.Cut(rest, " ")
+	}
+
+	for _, ns := range allNamespaces() {
+		if ns.Name == strings.Trim(name, `"`) {
+			return ns
+		}
+	}
+
+	return GetNamespace()
 }
 
 func wrapVMSuggest(mask VMState, wild bool) minicli.SuggestFunc {

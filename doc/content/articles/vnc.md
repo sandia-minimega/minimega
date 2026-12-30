@@ -27,7 +27,8 @@ that connects directly to the UNIX socket of QEMU.
 ## Recording
 
 When you kill or flush a VM, or when the guest shuts down, minimega stops all
-recordings of that VM and closes their files.
+recordings of that VM and closes their files. Each recording needs its own
+file, and a new recording overwrites an existing file.
 
 ### Keyboard and mouse
 

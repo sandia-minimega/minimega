@@ -7,7 +7,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +37,9 @@ func TestShellCommand(t *testing.T) {
 		{`shell true`, "", ""},
 		{`shell sh -c "echo out; echo note >&2"`, "out\n", "note\n"},
 		{`shell sh -c "exit 7"`, "", "exit status 7"},
+		// Bug: the error of a command that fails had no output.
+		{`shell sh -c "echo out; echo note >&2; echo; exit 7"`, "", "exit status 7: note\nout"},
+		{`shell sh -c "echo out; exit 7"`, "", "exit status 7: out"},
 		{`shell sh ` + killed, "", "signal: killed"},
 		{`shell sys-nosuch`, "", `exec: "sys-nosuch": executable file not found in $PATH`},
 		{`shell ` + script, "", "fork/exec " + script + ": exec format error"},
@@ -114,14 +119,15 @@ func TestBackgroundCommands(t *testing.T) {
 		{`background-error ""`, "", "ID is a required field"},
 		{"background sys-nosuch", "", `exec: "sys-nosuch": executable file not found in $PATH`},
 	} {
-		if r := runCmd(t, ns, tc.cmd)[0]; r.Response != tc.want || r.Error != tc.err {
-			t.Errorf("%s: response %q, error %q; want %q, %q", tc.cmd, r.Response, r.Error, tc.want, tc.err)
+		if r := runCmd(t, ns, tc.cmd)[0]; r.Response != tc.want || r.Error != tc.err || r.Host != hostname {
+			t.Errorf("%s: response %q, error %q, host %q; want %q, %q", tc.cmd, r.Response, r.Error, r.Host, tc.want, tc.err)
 		}
 	}
-	if row := status("1"); row[0] != "1" || row[3] != "exit status 3" || !strings.HasSuffix(row[6], `sh -c echo out; echo problem >&2; exit 3`) {
+	if row := status("1"); row[0] != "1" || row[5] == "" || row[3] != "exit status 3" || !strings.HasSuffix(row[6], `sh -c echo out; echo problem >&2; exit 3`) {
 		t.Errorf("status 1 = %q", row)
 	}
-	if row := status("2"); row[0] != "2" || row[2] != "true" || row[3] != "" {
+	// Bug: a process that runs had an end time of the year 1.
+	if row := status("2"); row[0] != "2" || row[2] != "true" || row[3] != "" || row[5] != "" {
 		t.Errorf("status 2 = %q", row)
 	}
 
@@ -157,6 +163,30 @@ func TestBackgroundCommands(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log has no %q", want)
 		}
+	}
+}
+
+// Bug: the rows of "background-status" had a random order.
+func TestBackgroundStatusOrder(t *testing.T) {
+	ns := sysTBackground(t)
+
+	const n = 12
+	var want []string
+	backgroundProcessesRWLock.Lock()
+	for id := range n {
+		cmd := exec.Command("true")
+		cmd.Process = &os.Process{Pid: 1}
+		backgroundProcesses[id] = &BackgroundProcess{ID: id, Command: cmd}
+		want = append(want, strconv.Itoa(id))
+	}
+	backgroundProcessesRWLock.Unlock()
+
+	var got []string
+	for _, row := range runCmdOK(t, ns, "background-status")[0].Tabular {
+		got = append(got, row[0])
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("IDs (-want +got):\n%s", diff)
 	}
 }
 

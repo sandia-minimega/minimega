@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -393,6 +394,40 @@ func TestReadFollowsNamespace(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Bug: a script went on during the teardown, and nothing ended the VMs that it launched.
+func TestReadTeardown(t *testing.T) {
+	cliTFresh(t)
+	ns := cliTNamespace(t, "read-teardown")
+	t.Cleanup(func() { commandSocketClosed.Store(false) })
+
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		// this waits until the first line of the script runs
+		f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		commandSocketClose()
+		if _, err := f.WriteString("one"); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	got := cliTFlat(cliTRead(t, ns, "shell cat "+fifo+"\necho two\necho three\n"))
+	if diff := cmp.Diff([]string{"one|", "|f.mm:2 minimega is shutting down"}, got); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+	polltest.Within(t, "the writer", func() { <-done })
 }
 
 func TestReadErrors(t *testing.T) {

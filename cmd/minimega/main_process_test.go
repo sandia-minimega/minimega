@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -76,11 +75,6 @@ type sysTProc struct {
 // no MM_ variables and finds no programs, so it cannot change the host.
 func sysTProcess(t *testing.T, args ...string) *sysTProc {
 	t.Helper()
-
-	// main looks up its user
-	if _, err := user.Current(); err != nil {
-		testenv.Skipf(t, "no user entry: %v", err)
-	}
 
 	p := &sysTProc{exited: make(chan struct{})}
 	p.cmd = exec.Command(os.Args[0], append([]string{"-test.run=^TestMainHelper$", "--"}, args...)...)
@@ -178,7 +172,7 @@ func TestMainOneShot(t *testing.T) {
 		{args: []string{"-completion", "bash"}, stdout: "# bash completion for minimega"},
 		{args: []string{"-completion", "nosuch"}, status: 1, stderr: `unsupported shell "nosuch"`},
 		{args: []string{"-version"}, env: []string{"MM_PORT=x"}, status: 2, stderr: "MM_PORT"},
-		{args: []string{"-h"}, stdout: "usage: minimega", stderr: "-vlanrange"},
+		{args: []string{"-h"}, stdout: "usage: minimega [option]...\n", stderr: "-vlanrange"},
 		{args: []string{"-e", "-base", "/nosuch", "version"}, status: 1, stderr: "/nosuch/minimega: connect: no such file or directory"},
 		{args: []string{"-pipe", "p", "-base", "/nosuch"}, status: 1, stderr: "/nosuch/minimega: connect: no such file or directory"},
 	} {
@@ -246,6 +240,10 @@ func TestMainDaemon(t *testing.T) {
 		t.Errorf("-e printed %q, want %q", got, want)
 	}
 	sysTRun(t, "", "-base", base, "-namespace", "lab", "-e", "vm", "config", "memory", "77")
+	// Bug: each of these lines made lab the active namespace of all clients.
+	for _, cmd := range []string{" # vm info", " \t", ""} {
+		sysTRun(t, "", "-base", base, "-namespace", "lab", "-e", cmd)
+	}
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -258,9 +256,37 @@ func TestMainDaemon(t *testing.T) {
 			t.Errorf("%q -e printed %q (%q), want %q", tc.args, got, p.stderr.String(), want)
 		}
 	}
-	p = sysTRun(t, "echo attached\ndisconnect\n", "-base", base, "-attach")
-	if got, want := p.stdout.String(), host+": attached\n"; !strings.Contains(got, want) {
-		t.Errorf("-attach printed %q, want %q", got, want)
+	// Bug: with -namespace, a command in one argument was "invalid command".
+	p = sysTRun(t, "", "-base", base, "-namespace", "lab", "-e", "vm config memory")
+	if got, want := p.stdout.String(), host+": 77\n"; got != want {
+		t.Errorf("one argument: -e printed %q (%q), want %q", got, p.stderr.String(), want)
+	}
+	// with no argument, -e selects the namespace
+	sysTRun(t, "", "-base", base, "-namespace", "lab", "-e")
+	p = sysTRun(t, "", "-base", base, "-e", "vm config memory")
+	if got, want := p.stdout.String(), host+": 77\n"; got != want {
+		t.Errorf("no argument: -e printed %q (%q), want %q", got, p.stderr.String(), want)
+	}
+	// Bug: the prompt took an alias for quit in a line that is not a form of quit.
+	p = sysTRun(t, "echo attached\n.alias q=echo\nq one two\ndisconnect\n", "-base", base, "-attach")
+	for _, want := range []string{host + ": attached\n", host + ": one two\n"} {
+		if got := p.stdout.String(); !strings.Contains(got, want) {
+			t.Errorf("-attach printed %q, want %q", got, want)
+		}
+	}
+	// Bug: each of these lines ended the daemon with no question.
+	for _, tc := range []struct {
+		namespace, input string
+		want             int
+	}{
+		{"", "q\necho\nqui\necho\n.record false quit\necho\nnamespace lab quit 0\n", 4},
+		// with a namespace, minimega expands no alias
+		{"lab", "q\necho\nq one two\n", 2},
+	} {
+		p = sysTRun(t, tc.input, "-base", base, "-namespace", tc.namespace, "-attach")
+		if got := strings.Count(p.stdout.String(), "enter 'quit' again"); got != tc.want {
+			t.Errorf("-namespace %q -attach asked %d times, want %d:\n%s", tc.namespace, got, tc.want, p.stdout.String())
+		}
 	}
 
 	// a second daemon in the same base folder
@@ -446,5 +472,94 @@ func TestMainPanic(t *testing.T) {
 	d.cmd.Process.Signal(syscall.SIGTERM)
 	if got, want := d.wait(t), "panic: teardown"; got != 2 || !strings.Contains(d.stderr.String(), want) {
 		t.Errorf("exit status %d, want 2 and %q; stderr:\n%s", got, want, d.stderr.String())
+	}
+}
+
+// Bug: a user with no passwd entry, such as with "docker run --user", could not use -e.
+func TestMainNoPasswdEntry(t *testing.T) {
+	testenv.RequirePrivileged(t)
+
+	p := sysTProcess(t, "-base", "/nosuch", "-e", "version")
+	// the new user cannot open the folder of the test binary
+	p.cmd.Path = "/proc/self/exe"
+	p.cmd.Dir = "/"
+	p.cmd.Env = append(p.cmd.Env, "GOCOVERDIR=")
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 54321, Gid: 54321}}
+	p.start(t, p.cmd.Start).wait(t)
+	if got, want := p.stderr.String(), "/nosuch/minimega: connect: no such file or directory"; !strings.Contains(got, want) {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+// Bug: -e ended with 0 when minimega ended during the command.
+func TestMainLostConnection(t *testing.T) {
+	for _, tc := range []struct {
+		cmd, reply string
+		status     int
+		stderr     string
+	}{
+		{"version", "", 1, "server disconnected"},
+		{"version", `{"Rendered":"part","More":true}`, 1, "server disconnected"},
+		{"quit", "", 0, ""},
+		{".record false nuke", "", 0, ""},
+		// this ends a different minimega
+		{"mesh send node2 quit", "", 1, "server disconnected"},
+		// scripts and health checks use the exit status 0 after an error of the command
+		{"version", `{"Resp":[{"Host":"h","Error":"boom"}]}`, 0, "Error (h): boom\n"},
+	} {
+		t.Run(tc.cmd+tc.reply, func(t *testing.T) {
+			base := sysTBase(t)
+			l, err := net.Listen("unix", filepath.Join(base, "minimega"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				if _, err := readLocalRequest(json.NewDecoder(c)); err != nil {
+					t.Error(err)
+				}
+				io.WriteString(c, tc.reply)
+			}()
+			t.Cleanup(func() { l.Close(); <-done })
+
+			p := sysTRun(t, "", "-base", base, "-e", tc.cmd)
+			if got := p.wait(t); got != tc.status {
+				t.Errorf("exit status %d, want %d", got, tc.status)
+			}
+			if got := p.stderr.String(); !strings.Contains(got, tc.stderr) || tc.stderr == "" && got != "" {
+				t.Errorf("stderr = %q, want %q", got, tc.stderr)
+			}
+		})
+	}
+}
+
+// The client of "quit" gets its answer, and it ends after the teardown.
+func TestMainQuit(t *testing.T) {
+	for cmd, want := range map[string]string{"quit": "", "quit 0": ": quitting after 0 seconds\n"} {
+		t.Run(cmd, func(t *testing.T) {
+			base := sysTBase(t)
+			d := sysTProcess(t, sysTDaemon(t, base, "-nostdin")...)
+			d.start(t, d.cmd.Start).up(t, base)
+
+			p := sysTRun(t, "", "-base", base, "-e", cmd)
+			if got := p.stdout.String(); p.wait(t) != 0 || !strings.HasSuffix(got, want) || want == "" && got != "" {
+				t.Errorf("exit status %d, stdout %q, want 0 and %q; stderr %q", p.wait(t), got, want, p.stderr.String())
+			}
+			if cmd == "quit" {
+				if _, err := os.Stat(filepath.Join(base, "minimega.pid")); !os.IsNotExist(err) {
+					t.Errorf("pid file after the end of the client: %v", err)
+				}
+			}
+			if got := d.wait(t); got != 0 {
+				t.Errorf("exit status %d of the daemon, want 0", got)
+			}
+		})
 	}
 }
