@@ -5,8 +5,10 @@ the published Docker image — boot a real KVM experiment, and drive it over the
 command socket the way phēnix does. They answer one question: **does a change
 to minimega still run a working experiment?**
 
-Unit tests (`scripts/test.bash`) and minitest (`tests/*.want`) stay as they
-are. These tests sit on top and need a Linux host with KVM.
+Unit tests (`scripts/test.bash`) stay as they are. These tests sit on top and
+need a Linux host with KVM. The
+[testing article](../../doc/content/articles/testing.md) describes the other
+kinds of tests.
 
 ## What runs
 

@@ -143,8 +143,10 @@ anywhere.
     - The Android SDK and AVD as root (Chapter 18).
     - `swtpm` (Chapter 19).
     - The Python module that matches the release (Chapter 21).
-    - A source checkout that you built with `./scripts/build.bash`, for
-      minitest (Chapter 22).
+    - A source checkout that you built with `./scripts/build.bash`, for the
+      Go tests (Chapter 22).
+    - Optional: a second host with KVM, Docker, Go, and 16 GB of memory, for
+      the live test (Chapter 22). The test deletes `/tmp/minimega`.
 8. A run of the Chapter 3 script on each host, by you, the day before.
 
 ## Classroom pitfalls

@@ -11,7 +11,7 @@ The module is `github.com/sandia-minimega/minimega/v2`.
 | Learn how minimega behaves for an operator: flags, namespaces, VM lifecycle, Docker, systemd | [`skills/minimega/SKILL.md`](skills/minimega/SKILL.md) |
 | Build or test on macOS or Windows | [`.devcontainer/README.md`](.devcontainer/README.md) |
 | Change locking, namespaces, status updates, releases, or dependencies | The article for the topic in [`doc/content/articles/developer/`](doc/content/articles/developer/) |
-| Write or run a minitest | [`doc/content/articles/minitest.md`](doc/content/articles/minitest.md) |
+| Write or run a test | [`doc/content/articles/testing.md`](doc/content/articles/testing.md) |
 | Change VM lifecycle, networking, minirouter, or miniccc | [`tests/live/README.md`](tests/live/README.md) |
 | Open or update a pull request | [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) |
 
@@ -40,30 +40,12 @@ make lint                      # prek hooks on every file; first: make install-d
 - `./scripts/all.bash` runs the check, build, test, and documentation steps.
   The build and documentation steps write git-ignored files.
 
-### Functional tests
+### Live tests
 
-These need root on an isolated Linux host, because they change the network,
-mount, and cgroup state of the host.
-
-minitest runs command files in `tests/` against a running minimega and writes
-a `.got` file beside each `.want` file:
-
-```bash
-sudo ./bin/minitest -dir tests -run '^vm_uuid$'
-diff -u tests/vm_uuid.want tests/vm_uuid.got
-```
-
-- Always give `-run`. Without it, minitest runs every file below `tests/` that
-  is not a `.want` or `.got` file, also the files in `tests/live/`.
-- minitest visits a subdirectory only when a file in the `-dir` directory
-  matches `-run`. For a test in `tests/distributed/`, pass
-  `-dir tests/distributed`.
-- A mismatch prints `got != want`, and minitest still exits with status 0.
-  Compare the files yourself. Read a `.got` file before you make it the
-  `.want` file.
-
-The live tests boot KVM topologies from a minimega Docker image. They also
-need Docker, Go, `/dev/kvm`, and the `openvswitch` kernel module:
+The live tests boot KVM topologies from a minimega Docker image. They need
+root on an isolated Linux host, because they change the network, mount, and
+cgroup state of the host. They also need Docker, Go, `/dev/kvm`, and the
+`openvswitch` kernel module:
 
 ```bash
 sudo LIVE_PULL=0 tests/live/run.sh minimega:dev
