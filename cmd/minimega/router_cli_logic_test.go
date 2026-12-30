@@ -189,7 +189,17 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr route ospf 0 3", "no such network index: 3"},
 		{"router rtr route ospf 1 -1 cost 10", "no such network index: -1"},
 		{"router rtr route ospf 0 x", "invalid network: x : " + notNumber},
+		// Bug: an empty option dropped its value and gave no error.
+		{`router rtr route ospf 0 1 "" x`, "option must not be empty"},
 		{"router rtr dhcp x netmask 255.0.0.0", "invalid listen address: x: netmask needs an IPv4 address"},
+		// Bug: the guest dropped a route to a next hop that is not an address, and BIRD
+		// refused its whole config for an address of the other IP version.
+		{"router rtr route static 9.0.0.0/8 gw.example", "invalid next hop: gw.example, want an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 9.0.0.0/8 10.0.0.7/24 out", "invalid next hop: 10.0.0.7/24, want an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 9.0.0.0/8 ::ffff:10.0.0.7", "invalid next hop: ::ffff:10.0.0.7, want an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 2001:db8::/64 fe80::1%eth0", "invalid next hop: fe80::1%eth0, want an IP address, or 0 to reject the traffic"},
+		{"router rtr route static 9.0.0.0/8 2001:db8::7", "invalid next hop: 2001:db8::7, want the IP version of 9.0.0.0/8"},
+		{"router rtr route static 2001:db8::/64 10.0.0.7 out", "invalid next hop: 10.0.0.7, want the IP version of 2001:db8::/64"},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},
 		{"router rtr fw accept in 0 10.0.0.1:x tcp", "validating fw destination port x: " + notNumber},
@@ -205,6 +215,11 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr fw accept in 0 10.0.0.1:-1 10.0.0.2 tcp", "validating fw source port -1: must be from 0 to 65535"},
 		{"router rtr fw chain web action accept 10.0.0.1:-1 tcp", "validating fw destination port -1: must be from 0 to 65535"},
 		{"router rtr fw chain web action accept 10.0.0.1:65536 10.0.0.2 tcp", "validating fw source port 65536: must be from 0 to 65535"},
+		// Bug: a port with no address succeeded, and the guest dropped the rule.
+		{"router rtr fw accept in 0 :80 tcp", "fw destination :80 has no address: use 0.0.0.0/0:80 for any address"},
+		{"router rtr fw accept in 0 :80 10.0.0.2 tcp", "fw source :80 has no address: use 0.0.0.0/0:80 for any address"},
+		{"router rtr fw chain web action drop :80 tcp", "fw destination :80 has no address: use 0.0.0.0/0:80 for any address"},
+		{"router rtr fw chain web action drop :80 10.0.0.2 tcp", "fw source :80 has no address: use 0.0.0.0/0:80 for any address"},
 		{"router rtr fw chain web apply in x", "converting fw chain interface index: " + notNumber},
 		{"router rtr fw chain web apply in 3", "no such network index: 3"},
 		{"router rtr fw chain none apply in 0", "unknown chain none"},
@@ -232,6 +247,23 @@ func TestRouterErrors(t *testing.T) {
 		{"clear router rtr route ospf 0 export x", "no such filter: x"},
 		{"clear router rtr route bgp none", "no such bgp process: none"},
 		{"clear router rtr route bgp none rrclient", "no such bgp process: none"},
+		// Bug: an empty value cleared all entries.
+		{`clear router ""`, "vm must not be empty"},
+		{`clear router rtr interface ""`, "network must not be empty"},
+		{`clear router rtr interface 0 ""`, "IPv4/MASK must not be empty"},
+		{`clear router rtr dhcp ""`, "listen must not be empty"},
+		{`clear router rtr dhcp 10.0.0.1 static ""`, "mac must not be empty"},
+		{`clear router rtr dhcp 10.0.0.1 relay ""`, "server must not be empty"},
+		{`clear router rtr dns ""`, "ip must not be empty"},
+		{`clear router rtr dnsmasq ""`, "empty dnsmasq config line"},
+		{`clear router rtr dnsmasq "" " "`, "empty dnsmasq config line"},
+		{`clear router rtr ra ""`, "subnet must not be empty"},
+		{`clear router rtr route static ""`, "network must not be empty"},
+		{`clear router rtr route static 12.0.0.0/24 ""`, "staticroutename must not be empty"},
+		{`clear router rtr route ospf ""`, "area must not be empty"},
+		{`clear router rtr route ospf 0 ""`, "network must not be empty"},
+		{`clear router rtr route ospf 0 export ""`, "Ipv4/Mask must not be empty"},
+		{`clear router rtr route bgp ""`, "processname must not be empty"},
 	} {
 		if got := runCmdErr(t, ns, tc.cmd); got != tc.want {
 			t.Errorf("%v: got %q, want %q", tc.cmd, got, tc.want)
@@ -262,7 +294,9 @@ func TestRouterChoices(t *testing.T) {
 		{"fw default drop", "fw default drop"},
 		{"fw default accept", "fw default accept"},
 		{"fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp", "fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp"},
+		{"fw drop out 1 0.0.0.0/0:80 tcp", "fw drop out 1 0.0.0.0/0:80 tcp"},
 		{"route ospf 0 lo", "bird ospf 0 lo"},
+		{`route ospf 0 lo stub ""`, `bird ospf 0 lo "stub" ""`},
 	} {
 		runCmdOK(t, ns, "router rtr "+tc.args)
 		if got := rtrTLines(t, ns.FindRouter(vm)); !slices.Contains(got, tc.want) {
@@ -367,13 +401,23 @@ Log:
 	}
 }
 
-// rtrTDnsmasqValues has values that go to the dnsmasq config of the guest. conf
-// is the line of the guest for the value. It is empty for the names and for each
-// server that is not an IP: dnsmasq would ask a DNS server about them, so the
-// result would depend on the network of the test. An empty want is no error.
+// rtrTLabel63 is the longest label of a host name.
+var rtrTLabel63 = strings.Repeat("a", 63)
+
+// rtrTDnsmasqValues has values that go to the guest's dnsmasq config as the
+// line conf, which is empty for a server that dnsmasq would look up in DNS.
 var rtrTDnsmasqValues = []struct{ args, conf, want string }{
 	{"ra 2001:db8::", "dhcp-range=2001:db8::,ra-names", ""},
 	{"ra 2001:db8::,slaac", "dhcp-range=2001:db8::,slaac,ra-names", ""},
+	{"ra 2001:db8::,static,off-link", "dhcp-range=2001:db8::,static,off-link,ra-names", ""},
+	{"ra 2001:db8::,2001:db8::9,slaac", "dhcp-range=2001:db8::,2001:db8::9,slaac,ra-names", ""},
+	{"ra ::,constructor:lo", "dhcp-range=::,constructor:lo,ra-names", ""},
+	{"ra 2001:db8::,64", "dhcp-range=2001:db8::,64,ra-names", `invalid subnet: 2001:db8::,64: "64" is not a dnsmasq RA mode`},
+	{"ra 2001:db8::,slaac,1h", "dhcp-range=2001:db8::,slaac,1h,ra-names", `invalid subnet: 2001:db8::,slaac,1h: "1h" is not a dnsmasq RA mode`},
+	{"ra 2001:db8::,", "dhcp-range=2001:db8::,,ra-names", `invalid subnet: 2001:db8::,: "" is not a dnsmasq RA mode`},
+	{"ra 2001:db8::,constructor:lo", "dhcp-range=2001:db8::,constructor:lo,ra-names", `invalid subnet: 2001:db8::,constructor:lo: "constructor:lo" is not a dnsmasq RA mode`},
+	{"ra 2001:db8::,2001:db8:1::9", "dhcp-range=2001:db8::,2001:db8:1::9,ra-names", `invalid subnet: 2001:db8::,2001:db8:1::9: "2001:db8:1::9" is not a dnsmasq RA mode`},
+	{"ra 2001:db8::,slaac,2001:db8::9", "dhcp-range=2001:db8::,slaac,2001:db8::9,ra-names", `invalid subnet: 2001:db8::,slaac,2001:db8::9: "2001:db8::9" is not a dnsmasq RA mode`},
 	{"ra 10.0.0.0", "dhcp-range=10.0.0.0,ra-names", "invalid subnet: 10.0.0.0, want an IPv6 subnet without a prefix length"},
 	{"ra 2001:db8::%lo", "dhcp-range=2001:db8::%lo,ra-names", "invalid subnet: 2001:db8::%lo, want an IPv6 subnet without a prefix length"},
 	{"ra 2001:db8::/64", "dhcp-range=2001:db8::/64,ra-names", "invalid subnet: 2001:db8::/64, want an IPv6 subnet without a prefix length"},
@@ -405,6 +449,36 @@ var rtrTDnsmasqValues = []struct{ args, conf, want string }{
 	{"dhcp 2001:db8::1 range 2001:db8::2 2001:db8::x", "dhcp-range=2001:db8::2,2001:db8::x", "invalid DHCP range: 2001:db8::x is not an address or a dnsmasq mode"},
 	{"dhcp 2001:db8::1 range 2001:db8::2 2001:db8::9", "dhcp-range=2001:db8::2,2001:db8::9", ""},
 	{"dhcp 10.0.0.1 range 10.0.0.2 2001:db8::9,1h", "dhcp-range=10.0.0.2,2001:db8::9,1h", "DHCP range 10.0.0.2 to 2001:db8::9,1h must be all IPv4 or all IPv6"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:5A 10.0.0.5", "dhcp-host=set:10.0.0.1,00:11:22:33:44:5A,10.0.0.5", ""},
+	{"dhcp 10.0.0.1 static 06-00:11:22:*:*:* 10.0.0.5,web,1h", "dhcp-host=set:10.0.0.1,06-00:11:22:*:*:*,10.0.0.5,web,1h", ""},
+	{"dhcp 10.0.0.1 static id:01:02,tag:red 10.0.0.5/24", "dhcp-host=set:10.0.0.1,id:01:02,tag:red,10.0.0.5/24", ""},
+	{"dhcp 10.0.0.1 static id:web ignore", "dhcp-host=set:10.0.0.1,id:web,ignore", ""},
+	{"dhcp 10.0.0.1 static .web 10.0.0.5,", "dhcp-host=set:10.0.0.1,.web,10.0.0.5,", ""},
+	{"dhcp 2001:db8::1 static web [2001:db8::5]", "dhcp-host=set:2001:db8::1,web,[2001:db8::5]", ""},
+	{"dhcp 10.0.0.1 static x:y 10.0.0.5", "dhcp-host=set:10.0.0.1,x:y,10.0.0.5", "invalid MAC address: x:y"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:5g 10.0.0.5", "dhcp-host=set:10.0.0.1,00:11:22:33:44:5g,10.0.0.5", "invalid MAC address: 00:11:22:33:44:5g"},
+	{"dhcp 10.0.0.1 static id:zz:1 10.0.0.5", "dhcp-host=set:10.0.0.1,id:zz:1,10.0.0.5", "invalid MAC address: id:zz:1"},
+	{"dhcp 10.0.0.1 static * 10.0.0.5", "dhcp-host=set:10.0.0.1,*,10.0.0.5", "invalid MAC address: *"},
+	{"dhcp 10.0.0.1 static web/x 10.0.0.5", "dhcp-host=set:10.0.0.1,web/x,10.0.0.5", "invalid MAC address: web/x"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 10.0.0.5:80", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,10.0.0.5:80", "invalid static DHCP address: 10.0.0.5:80"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [10.0.0.5]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[10.0.0.5]", "invalid static DHCP address: [10.0.0.5]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [fe80::1%lo]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[fe80::1%lo]", "invalid static DHCP address: [fe80::1%lo]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 10.0.0.0/24", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,10.0.0.0/24", ""},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/]", ""},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/64]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/64]", ""},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/128]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/128]", ""},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::/120]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::/120]", ""},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8:0:1::/32]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8:0:1::/32]", ""},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 10/8", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,10/8", "invalid static DHCP address: 10/8"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::/129]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::/129]", "invalid static DHCP address: [2001:db8::/129]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::/99999999999]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::/99999999999]", "invalid static DHCP address: [2001:db8::/99999999999]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/+64]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/+64]", "invalid static DHCP address: [2001:db8::5/+64]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/127]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/127]", "invalid static DHCP address: [2001:db8::5/127]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/63]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/63]", "invalid static DHCP address: [2001:db8::5/63]"},
+	{"dhcp 10.0.0.1 static 00:11:22:33:44:55 [2001:db8::5/32]", "dhcp-host=set:10.0.0.1,00:11:22:33:44:55,[2001:db8::5/32]", "invalid static DHCP address: [2001:db8::5/32]"},
+	{"dhcp 10.0.0.1 static web." + rtrTLabel63 + " 10.0.0.5", "dhcp-host=set:10.0.0.1,web." + rtrTLabel63 + ",10.0.0.5", ""},
+	{"dhcp 10.0.0.1 static web." + rtrTLabel63 + "a 10.0.0.5", "dhcp-host=set:10.0.0.1,web." + rtrTLabel63 + "a,10.0.0.5", "invalid MAC address: web." + rtrTLabel63 + "a"},
+	{"dhcp 10.0.0.1 static id:" + rtrTLabel63 + "a 10.0.0.5", "dhcp-host=set:10.0.0.1,id:" + rtrTLabel63 + "a,10.0.0.5", ""},
 	{"upstream 2001:db8::1", "server=2001:db8::1", ""},
 	{"upstream 8.8.8.8@lo", "server=8.8.8.8@lo", ""},
 	{"upstream /x.example/10.0.0.6", "server=/x.example/10.0.0.6", ""},
@@ -448,17 +522,73 @@ func TestRouterDnsmasqValues(t *testing.T) {
 	}
 }
 
-// dnsmasq accepts the values that the router commands accept, and no others.
+// net2TDHCP has DHCP settings of more than one command. conf is the line of the
+// guest for them. An empty want is no error of the commit.
+var net2TDHCP = []struct {
+	args       []string
+	conf, want string
+}{
+	{[]string{"10.0.0.1 static 00:11:22:33:44:55 10.0.0.5"}, "dhcp-range=set:10.0.0.1,10.0.0.1,static", ""},
+	{[]string{"2001:db8::1 static web [2001:db8::5]"}, "dhcp-range=set:2001:db8::1,2001:db8::1,static", ""},
+	{[]string{"lan range 10.0.0.2 10.0.0.9", "lan router 10.0.0.1"}, "dhcp-range=set:lan,10.0.0.2,10.0.0.9", ""},
+	{[]string{"lan,tag:blue,tag:red range 10.0.0.2 10.0.0.9", "lan,tag:blue,tag:red router 10.0.0.1"},
+		"dhcp-range=set:lan,tag:blue,tag:red,10.0.0.2,10.0.0.9\ndhcp-option = tag:lan,tag:blue,tag:red, option:router, 10.0.0.1", ""},
+	{[]string{"lan,tag:blue router 10.0.0.1"}, "dhcp-range=set:lan,tag:blue,lan,tag:blue,static", "invalid DHCP listen address: lan,tag:blue: dnsmasq needs an IP address"},
+	{[]string{"lan,tag:blue,b range 10.0.0.2 10.0.0.9"}, "dhcp-range=set:lan,tag:blue,b,10.0.0.2,10.0.0.9", "invalid DHCP listen address: lan,tag:blue,b: dnsmasq needs an IP address"},
+	{[]string{"lan,set:two range 10.0.0.2 10.0.0.9"}, "dhcp-range=set:lan,set:two,10.0.0.2,10.0.0.9", "invalid DHCP listen address: lan,set:two: dnsmasq needs an IP address"},
+	{[]string{"lan router 10.0.0.1"}, "dhcp-range=set:lan,lan,static", "invalid DHCP listen address: lan: dnsmasq needs an IP address"},
+	{[]string{"10.0.0.1/24 dns 10.0.0.1"}, "dhcp-range=set:10.0.0.1/24,10.0.0.1/24,static", "invalid DHCP listen address: 10.0.0.1/24: dnsmasq needs an IP address"},
+	{[]string{"fe80::1%lo static web [2001:db8::5]"}, "dhcp-range=set:fe80::1%lo,fe80::1%lo,static", "invalid DHCP listen address: fe80::1%lo: dnsmasq needs an IP address"},
+	{[]string{"10.0.0.1,b range 10.0.0.2 10.0.0.9"}, "dhcp-range=set:10.0.0.1,b,10.0.0.2,10.0.0.9", "invalid DHCP listen address: 10.0.0.1,b: dnsmasq needs an IP address"},
+	{[]string{"10.0.0.1 netmask 255.255.255.0"}, "dhcp-range=set:10.0.0.1,10.0.0.1,static,255.255.255.0", ""},
+	{[]string{"10.0.0.1 netmask 255.255.255.0", "10.0.0.1 range tag:red,10.0.0.2 10.0.0.9"}, "dhcp-range=set:10.0.0.1,tag:red,10.0.0.2,10.0.0.9,255.255.255.0", ""},
+	{[]string{"10.0.0.1 netmask 255.255.255.0", "10.0.0.1 range 2001:db8::2 2001:db8::9"}, "dhcp-range=set:10.0.0.1,2001:db8::2,2001:db8::9,255.255.255.0",
+		"DHCP on 10.0.0.1 has an IPv4 netmask and the IPv6 range 2001:db8::2 to 2001:db8::9"},
+	{[]string{"10.0.0.1 range tag:red,2001:db8::2 static", "10.0.0.1 netmask 255.255.255.0"}, "dhcp-range=set:10.0.0.1,tag:red,2001:db8::2,static,255.255.255.0",
+		"DHCP on 10.0.0.1 has an IPv4 netmask and the IPv6 range tag:red,2001:db8::2 to static"},
+	// the guest uses only the relay
+	{[]string{"10.0.0.1 netmask 255.255.255.0", "10.0.0.1 range 2001:db8::2 2001:db8::9", "10.0.0.1 relay 10.0.1.1"}, "dhcp-relay=10.0.0.1,10.0.1.1", ""},
+}
+
+// Bug: dnsmasq refused its whole config for some DHCP settings, so the router gave
+// no DHCP and no DNS.
+func TestRouterCommitDHCP(t *testing.T) {
+	ns, _ := rtrTNamespace(t)
+	for _, tc := range net2TDHCP {
+		runCmdOK(t, ns, "clear router")
+		for _, args := range tc.args {
+			runCmdOK(t, ns, "router rtr dhcp "+args)
+		}
+		if got := runCmd(t, ns, "router rtr commit")[0].Error; got != tc.want {
+			t.Errorf("commit after %q: got %q, want %q", tc.args, got, tc.want)
+		}
+	}
+
+	// the guest gets no line for a listen address with no settings
+	runCmdOK(t, ns, "clear router")
+	runCmdOK(t, ns, "router rtr dhcp lan range 10.0.0.2 10.0.0.9")
+	runCmdOK(t, ns, "clear router rtr dhcp lan range")
+	runCmdOK(t, ns, "router rtr commit")
+}
+
+// dnsmasq accepts the values that the router commands and a commit accept, and no
+// others.
 func TestRouterDnsmasqValuesOnDnsmasq(t *testing.T) {
 	testenv.RequireCommands(t, "dnsmasq")
 
+	confs := map[string]bool{} // each line, and true when minimega accepts it
 	for _, tc := range rtrTDnsmasqValues {
-		if tc.conf == "" {
-			continue
-		}
-		file := cliTWrite(t, t.TempDir(), "test.conf", tc.conf+"\n")
-		if out, err := exec.Command("dnsmasq", "--test", "-C", file).CombinedOutput(); (err == nil) != (tc.want == "") {
-			t.Errorf("dnsmasq --test with %q: %v: %s", tc.conf, err, out)
+		confs[tc.conf] = tc.want == ""
+	}
+	for _, tc := range net2TDHCP {
+		confs[tc.conf] = tc.want == ""
+	}
+	delete(confs, "")
+
+	for conf, ok := range confs {
+		file := cliTWrite(t, t.TempDir(), "test.conf", conf+"\n")
+		if out, err := exec.Command("dnsmasq", "--test", "-C", file).CombinedOutput(); (err == nil) != ok {
+			t.Errorf("dnsmasq --test with %q: %v: %s", conf, err, out)
 		}
 	}
 }

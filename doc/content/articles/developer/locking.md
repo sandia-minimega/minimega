@@ -77,6 +77,13 @@ QMP commands hold `VM.lock`, and often `vmLock`, until QEMU answers. Send them
 only through `request` or `Raw` in the `qmp` package, which time out. Memory
 dumps and HMP commands sent through `Raw` have no timeout.
 
+`vm save` releases `VM.lock` while QEMU copies a disk and holds the VM's
+`saveLock` throughout. Acquire `saveLock` before `VM.lock`. Methods that start
+the guest or add or remove a device must not wait for `saveLock`: they call
+`checkSaving` under `VM.lock` and return its error. After code releases and
+re-acquires `VM.lock`, the VM may have a new QEMU: compare `vm.kill` with its
+earlier value before using `vm.q`.
+
 #### `meshageCommandLock`
 
 `meshageCommandLock` ensures that only one `meshageSend` operation can occur at
@@ -216,6 +223,9 @@ flowchart TD
 
 Developers must ensure that any blocking operations on channels do not
 implicitly pass locks to threads in violation with the hierarchy.
+
+There are two exceptions: `saveLock` is acquired before `VM.lock`, and
+`Schedule` holds `scheduleMu` while the commands that it runs acquire `vmLock`.
 
 ### Locking in other packages
 

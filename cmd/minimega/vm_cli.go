@@ -1037,6 +1037,12 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		return err
 	}
 
+	// QEMU cannot copy a disk twice at once, or migrate during a copy
+	vm.saveLock.Lock()
+	defer vm.saveLock.Unlock()
+
+	defer vm.setSaving(false)
+
 	// Saving disk
 	disk_name := fmt.Sprintf("%s.hdd", fname)
 	log.Info("Saving disk to file %s", disk_name)

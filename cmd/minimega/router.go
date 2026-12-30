@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -590,10 +591,39 @@ func (r *Router) checkBGP() error {
 	return nil
 }
 
+// dhcpListenTags matches a listen address with only tags after it.
+var dhcpListenTags = regexp.MustCompile(`^[^,]*(,tag:[^,]*)*$`)
+
+// checkDHCP rejects DHCP settings that, combined across commands, make dnsmasq
+// reject its whole config.
+func (r *Router) checkDHCP() error {
+	for _, addr := range slices.Sorted(maps.Keys(r.dhcp)) {
+		d := r.dhcp[addr]
+
+		// the guest gets no line, or writes only the relay lines
+		if len(d.relay) > 0 || d.low+d.netmask+d.router+d.dns == "" && len(d.static) == 0 {
+			continue
+		}
+
+		// the guest uses the listen address as a tag, and as the range if none is set
+		if ip, err := netip.ParseAddr(addr); (err != nil || ip.Zone() != "") && (d.low == "" || !dhcpListenTags.MatchString(addr)) {
+			return fmt.Errorf("invalid DHCP listen address: %v: dnsmasq needs an IP address", addr)
+		}
+		if ip, err := netip.ParseAddr(dhcpRangeStart(d.low)); d.netmask != "" && err == nil && ip.Is6() {
+			return fmt.Errorf("DHCP on %v has an IPv4 netmask and the IPv6 range %v to %v", addr, d.low, d.high)
+		}
+	}
+
+	return nil
+}
+
 // Commit completes the changes to the Minirouter configuration file
 func (r *Router) Commit(ns *Namespace) error {
 	log.Debugln("Commit")
 
+	if err := r.checkDHCP(); err != nil {
+		return err
+	}
 	if err := r.checkBGP(); err != nil {
 		return err
 	}
@@ -830,10 +860,16 @@ func (r *Router) setRouterID() string {
 	return id
 }
 
+// dhcpRangeStart returns the address in low, which can follow other
+// comma-separated dnsmasq fields.
+func dhcpRangeStart(low string) string {
+	return low[strings.LastIndex(low, ",")+1:]
+}
+
 // Sets DHCP Range
 func (r *Router) DHCPAddRange(addr, low, high string) error {
-	// more dnsmasq fields can come before low and after high, with a comma
-	first := low[strings.LastIndex(low, ",")+1:]
+	first := dhcpRangeStart(low)
+	// more fields can also follow high
 	last, _, _ := strings.Cut(high, ",")
 	l, err := netip.ParseAddr(first)
 	if err != nil || l.Zone() != "" {
@@ -959,8 +995,64 @@ func (r *Router) DHCPDelRelay(addr, server string) error {
 	return fmt.Errorf("no such relay server: %v", server)
 }
 
+var (
+	// dhcpHostField matches a field that dnsmasq accepts in a dhcp-host line,
+	// such as a MAC address, client ID, tag, IPv4 address, or host name.
+	dhcpHostField = regexp.MustCompile(`^(([Ii][Dd]:)?([0-9A-Fa-f]*-)?(\*|[0-9A-Fa-f]*)(:(\*|[0-9A-Fa-f]*))+` +
+		`|[Ii][Dd]:[^:]*|(set|net|tag):.*|[0-9]*\.[0-9.]*/[0-9]+|\.*[0-9A-Za-z][0-9A-Za-z._-]*|)$`)
+
+	// dhcpLongLabel matches a word with a label that is too long for a host name.
+	dhcpLongLabel = regexp.MustCompile(`^[^:]*[^:.]{64}[^:]*$`)
+)
+
+// isDHCPHost6 reports if dnsmasq accepts s in the brackets of a dhcp-host line:
+// an IPv6 address with an optional prefix length.
+func isDHCPHost6(s string) bool {
+	addr, bits, _ := strings.Cut(s, "/")
+	ip := net.ParseIP(addr)
+	if ip == nil || isIPv4(addr) || strings.Trim(bits, "0123456789") != "" {
+		return false
+	}
+	if bits == "" {
+		return true
+	}
+
+	n, err := strconv.Atoi(bits)
+	if err != nil || n > 128 {
+		return false
+	}
+
+	// dnsmasq checks only the last 64 bits of the address: a prefix length of 32
+	// needs the last 32 bits to be 0, and 0, 64, and 128 accept any address
+	past := uint64(1)<<((128-n)%64) - 1
+	return binary.BigEndian.Uint64(ip[8:])&past == 0
+}
+
+// isDHCPHost reports if dnsmasq accepts s, one or more comma-separated fields,
+// in a dhcp-host line.
+func isDHCPHost(s string) bool {
+	for _, f := range strings.Split(s, ",") {
+		if strings.HasPrefix(f, "[") && strings.HasSuffix(f, "]") {
+			if !isDHCPHost6(f[1 : len(f)-1]) {
+				return false
+			}
+		} else if !dhcpHostField.MatchString(f) || dhcpLongLabel.MatchString(f) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // Creates a static IP reseravtion for DHCP
 func (r *Router) DHCPAddStatic(addr, mac, ip string) error {
+	if !isDHCPHost(mac) {
+		return fmt.Errorf("invalid MAC address: %v", mac)
+	}
+	if !isDHCPHost(ip) {
+		return fmt.Errorf("invalid static DHCP address: %v", ip)
+	}
+
 	d := r.dhcpFindOrCreate(addr)
 
 	d.static[mac] = ip
@@ -973,9 +1065,15 @@ func isIPv4(s string) bool {
 	return err == nil && ip.Is4()
 }
 
-// dhcpRangeModes6 has the modes, the prefix length, and the lease time that
-// dnsmasq accepts after the first address of an IPv6 range.
-var dhcpRangeModes6 = regexp.MustCompile(`^(static|ra-only|ra-names|ra-stateless|ra-advrouter|slaac|off-link|deprecated|infinite|[0-9]+[smhdw]?)$`)
+var (
+	// dhcpRangeModes6 matches the modes that dnsmasq accepts after the first
+	// address of an IPv6 range.
+	dhcpRangeModes6 = regexp.MustCompile(`^(static|ra-only|ra-names|ra-stateless|ra-advrouter|slaac|off-link)$`)
+
+	// dhcpRangeLast6 matches the prefix length and the lease time, which must
+	// come after the modes.
+	dhcpRangeLast6 = regexp.MustCompile(`^(deprecated|infinite|[0-9]+[smhdw]?)$`)
+)
 
 // isDHCPRangeMode reports if s can follow first, the first address of a DHCP
 // range, in place of the last address.
@@ -983,6 +1081,13 @@ func isDHCPRangeMode(s string, first netip.Addr) bool {
 	if first.Is4() {
 		return s == "static" || s == "proxy"
 	}
+
+	return isRAMode(s, first) || dhcpRangeLast6.MatchString(s)
+}
+
+// isRAMode reports if s can follow first, the first address of an IPv6 range,
+// and come before other modes.
+func isRAMode(s string, first netip.Addr) bool {
 	if strings.HasPrefix(s, "constructor:") {
 		// the prefix comes from the interface
 		return strings.HasPrefix(first.String(), "::")
@@ -1204,9 +1309,23 @@ func (r *Router) GatewayDel() error {
 
 func (r *Router) RADAdd(subnet string) error {
 	// more dnsmasq fields can follow a comma
-	addr, _, _ := strings.Cut(subnet, ",")
-	if net.ParseIP(addr) == nil || isIPv4(addr) {
+	fields := strings.Split(subnet, ",")
+	first, err := netip.ParseAddr(fields[0])
+	if err != nil || first.Is4() || first.Zone() != "" {
 		return fmt.Errorf("invalid subnet: %v, want an IPv6 subnet without a prefix length", subnet)
+	}
+
+	for i, f := range fields[1:] {
+		// a last address makes a DHCPv6 range
+		last, err := netip.ParseAddr(f)
+		if i == 0 && err == nil && netip.PrefixFrom(first, 64).Contains(last) {
+			continue
+		}
+
+		// the guest adds the mode ra-names at the end
+		if !isRAMode(f, first) {
+			return fmt.Errorf("invalid subnet: %v: %q is not a dnsmasq RA mode", subnet, f)
+		}
 	}
 
 	r.rad[subnet] = true
@@ -1227,12 +1346,35 @@ func (r *Router) RADDel(subnet string) error {
 	return nil
 }
 
+// checkNextHop returns an error for a next hop that the guest drops, or that BIRD
+// refuses together with its whole config.
+func checkNextHop(network, nh string) error {
+	v6 := strings.Contains(network, ":")
+
+	if nh == "0" || nh == "null" {
+		// the guest puts a reject route only in the config of the IPv4 bird
+		if v6 {
+			return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
+		}
+		return nil
+	}
+
+	ip, err := netip.ParseAddr(nh)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() {
+		return fmt.Errorf("invalid next hop: %v, want an IP address, or 0 to reject the traffic", nh)
+	}
+	if ip.Is6() != v6 {
+		return fmt.Errorf("invalid next hop: %v, want the IP version of %v", nh, network)
+	}
+
+	return nil
+}
+
 // Adds a static routes for the router
 // These can be standard routes or named routes that can referenced by Bird
 func (r *Router) RouteStaticAdd(network, nh, name string) error {
-	// the guest puts a reject route only in the config of the IPv4 bird
-	if (nh == "0" || nh == "null") && strings.Contains(network, ":") {
-		return fmt.Errorf("an IPv6 route needs a next hop: %v", network)
+	if err := checkNextHop(network, nh); err != nil {
+		return err
 	}
 
 	if name != "" {

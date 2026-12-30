@@ -400,6 +400,10 @@ func TestKVMRelaunch(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// the flag of a save of the QEMU before it, see below
+		if vm.isSaving() {
+			t.Error("a new QEMU counts as saved")
+		}
 		if n := len(rec.executed("cont")); n != i {
 			t.Errorf("%v cont commands, want %v", n, i)
 		}
@@ -409,6 +413,7 @@ func TestKVMRelaunch(t *testing.T) {
 		if s := vm.GetState(); s != VM_QUIT {
 			t.Fatalf("state %v, want %v", s, VM_QUIT)
 		}
+		vm.setSaving(true) // a save that did not see the kill yet
 		kvmTShimCloses(t, vm.VNCPort)
 	}
 

@@ -505,9 +505,10 @@ type flakySender struct {
 	mu     sync.Mutex
 	fails  int
 	bodies []interface{}
+	hosts  []string // of each body
 }
 
-func (f *flakySender) Send(_ string, body interface{}) error {
+func (f *flakySender) Send(host string, body interface{}) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -515,7 +516,7 @@ func (f *flakySender) Send(_ string, body interface{}) error {
 		f.fails--
 		return errors.New("no route")
 	}
-	f.bodies = append(f.bodies, body)
+	f.bodies, f.hosts = append(f.bodies, body), append(f.hosts, host)
 	return nil
 }
 

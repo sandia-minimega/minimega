@@ -73,7 +73,7 @@ id | name | status | complete (%)
 3  | web1 | active | 42.17
 ```
 
-The `status` column is `active`, `completed`, or `failed`.
+The `status` column is `copying disk`, `active`, `completed`, or `failed`.
 
 ## Restoring one VM
 
