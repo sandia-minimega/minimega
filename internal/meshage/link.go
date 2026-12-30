@@ -27,7 +27,8 @@ type Class int
 const (
 	// Control carries the mesh state, commands, and small responses.
 	Control Class = iota
-	// Bulk carries files, VM launches, and large responses.
+	// Bulk carries files, VM launches, packets of namespace captures, and
+	// large responses.
 	Bulk
 	// Log carries forwarded log lines.
 	Log
@@ -81,7 +82,7 @@ type hello struct {
 	Name      string
 	Version   string
 	MSA       time.Duration // the MSA period, which is the keepalive period of the links
-	Solicited bool          // sent by the side that accepts the connection
+	Solicited bool          // the side that accepts solicits peers, or the side that dials answers a solicitation
 	Class     Class         // sent by the side that dials the connection
 	Session   uint64        // sent by the side that dials, the same on all links of a peer
 	Instance  uint64        // the instance of the sender, new each time the process starts

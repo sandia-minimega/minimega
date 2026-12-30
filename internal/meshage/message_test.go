@@ -262,6 +262,50 @@ func TestRelayKeepsClass(t *testing.T) {
 	}
 }
 
+// TestRelayClassesDoNotWait checks that a bulk message that gets no ACK does
+// not hold up a control message from the same source to the same hop.
+func TestRelayClassesDoNotWait(t *testing.T) {
+	n := newTestNode(t, "b")
+	received := addTestClient(t, n, "c", false)
+
+	for _, class := range []Class{Bulk, Control} {
+		n.messagePump[class] <- &Message{Recipients: []string{"c"}, Source: "a", Command: MESSAGE, Body: 0, Class: class}
+
+		select {
+		case m := <-received:
+			if m.Class != class {
+				t.Fatalf("relayed class = %v, want %v", m.Class, class)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the %v message was not relayed", class)
+		}
+	}
+}
+
+// TestBroadcastClass checks that a broadcast gets the class of its body.
+func TestBroadcastClass(t *testing.T) {
+	n := newTestNode(t, "a")
+	n.Classify = classifyPrefix
+	received := addTestClient(t, n, "b", true)
+
+	n.meshLock.Lock()
+	n.effectiveNetwork["b"] = []string{"a"}
+	n.meshLock.Unlock()
+
+	if got, err := n.Broadcast("bulk:x"); err != nil || len(got) != 1 {
+		t.Fatalf("Broadcast = %v, %v, want one recipient", got, err)
+	}
+
+	select {
+	case m := <-received:
+		if m.Class != Bulk {
+			t.Errorf("broadcast class = %v, want %v", m.Class, Bulk)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the broadcast")
+	}
+}
+
 // TestQueueRunsInOrder checks that a queue calls its function in push order
 // and stops its goroutine when empty.
 func TestQueueRunsInOrder(t *testing.T) {

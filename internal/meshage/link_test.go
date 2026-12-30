@@ -548,6 +548,21 @@ func TestHandshakeDeadline(t *testing.T) {
 	}
 }
 
+// TestReadHelloProtocol checks that a hello with another protocol version
+// fails.
+func TestReadHelloProtocol(t *testing.T) {
+	for _, protocol := range []int{PROTOCOL - 1, PROTOCOL, PROTOCOL + 1} {
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(hello{Protocol: protocol, Name: "a"}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := readHello(gob.NewDecoder(&buf)); (err == nil) != (protocol == PROTOCOL) {
+			t.Errorf("readHello with protocol %d = %v, want protocol %d only", protocol, err, PROTOCOL)
+		}
+	}
+}
+
 // TestReadLinkACKedMessage closes a link after the peer got the ACK of a
 // message. The message must still reach the message pump.
 func TestReadLinkACKedMessage(t *testing.T) {
@@ -702,7 +717,7 @@ func TestDeadlineWriterSlowChunk(t *testing.T) {
 // TestRegister checks that two nodes that dial each other at the same time
 // keep the same control link: the one that the node with the lower name
 // dialed. A client from a new instance of the peer always replaces the old
-// client.
+// client. A peer in the list needs no free client slot: the degree here is 0.
 func TestRegister(t *testing.T) {
 	for _, tt := range []struct {
 		node, peer string
@@ -732,8 +747,8 @@ func TestRegister(t *testing.T) {
 		if tt.restarted {
 			c.instance = 2
 		}
-		if got := n.register(c, tt.newDialer); got != tt.want {
-			t.Errorf("%+v: register = %v", tt, got)
+		if err := n.register(c, tt.newDialer, true); (err == nil) != tt.want {
+			t.Errorf("%+v: register = %v", tt, err)
 		}
 
 		want := old

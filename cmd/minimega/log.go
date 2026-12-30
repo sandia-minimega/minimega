@@ -53,6 +53,9 @@ type meshageLogWriter struct {
 	queue   chan meshageLogMessage
 	stop    chan struct{}
 	dropped atomic.Uint64
+
+	// send sends one message to dest. Tests replace it.
+	send func(meshageLogMessage)
 }
 
 func newMeshageLogWriter(dest string) *meshageLogWriter {
@@ -64,6 +67,7 @@ func newMeshageLogWriter(dest string) *meshageLogWriter {
 		queue: make(chan meshageLogMessage, meshageLogQueue),
 		stop:  make(chan struct{}),
 	}
+	w.send = w.sendMesh
 
 	for i := 0; i < meshageLogSenders; i++ {
 		go w.sender()
@@ -145,7 +149,8 @@ func (this *meshageLogWriter) sender() {
 	}
 }
 
-func (this *meshageLogWriter) send(m meshageLogMessage) {
+// sendMesh sends m to dest over the mesh.
+func (this *meshageLogWriter) sendMesh(m meshageLogMessage) {
 	if _, ok := this.node.Mesh()[this.dest]; !ok {
 		log.Warn("log destination node not found: %s", this.dest)
 		return
