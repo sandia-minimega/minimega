@@ -365,8 +365,14 @@ Then send and run the script:
 [Download this example](cc/send.mm){ download="send.mm" }
 
 On the guest, files go to `<path>/files/`, `/tmp/miniccc/files` by default,
-under the same relative path. These rules apply to repeated and failed
-transfers:
+under the same relative path. If you need the files somewhere else on the
+client, specify a destination directory explicitly:
+
+```minimega
+cc send-to /opt/myfiles setup.bash
+```
+
+These rules apply to repeated and failed transfers:
 
 | Case | What happens |
 |---|---|
