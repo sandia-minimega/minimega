@@ -255,7 +255,7 @@ func TestFCNuke(t *testing.T) {
 	}
 	checkExited := func(op string) {
 		for _, pid := range killed {
-			if _, err := os.Stat(filepath.Join(nukeProcRoot, strconv.Itoa(pid))); err == nil {
+			if _, err := os.Stat(filepath.Join(nukeProcRoot, strconv.Itoa(pid), "stat")); err == nil {
 				t.Errorf("%v ran before the killed process %v exited", op, pid)
 			}
 		}

@@ -311,8 +311,7 @@ func TestHeartbeatDropsRefusedTags(t *testing.T) {
 // PIDs to warn about the processes that an auto-update kills.
 func TestHandshakeSendsOnlyPIDs(t *testing.T) {
 	queueState(t)
-	newProcessTable(t)
-	client.Processes[1] = &Process{PID: 1, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxHandshakeSize)}}
+	newProcessTable(t, &Process{PID: 1, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxHandshakeSize)}})
 
 	var buf bytes.Buffer
 	setEncoder(gob.NewEncoder(&buf))
@@ -330,17 +329,18 @@ func TestHandshakeSendsOnlyPIDs(t *testing.T) {
 // A heartbeat must keep the processes below the limits of the server.
 func TestHeartbeatLimitsProcesses(t *testing.T) {
 	queueState(t)
-	newProcessTable(t)
 
 	const long = 20
 	arg := strings.Repeat("x", ron.MaxMessageSize/long)
+	var procs []*Process
 	for pid := 1; pid <= ron.MaxProcesses+1; pid++ {
 		p := &Process{PID: pid, Command: []string{"sleep"}}
 		if pid <= long {
 			p.Command = append(p.Command, arg)
 		}
-		client.Processes[pid] = p
+		procs = append(procs, p)
 	}
+	newProcessTable(t, procs...)
 
 	var buf bytes.Buffer
 	setEncoder(gob.NewEncoder(&buf))
@@ -369,16 +369,17 @@ func TestHeartbeatLimitsProcesses(t *testing.T) {
 // still connect.
 func TestHandshakeLimitsLists(t *testing.T) {
 	queueState(t)
-	newProcessTable(t)
 	client.IPs, client.MACs, client.Tags = nil, nil, map[string]string{}
 	for i := 0; i <= ron.MaxListLen; i++ {
 		client.IPs = append(client.IPs, fmt.Sprintf("2001:db8:1111:2222:3333:4444:5555:%04x", i))
 		client.MACs = append(client.MACs, fmt.Sprintf("80:00:02:08:fe:80:00:00:00:00:00:00:f4:52:14:03:00:7b:%02x:%02x", i>>8, i&0xff))
 		client.Tags[fmt.Sprint(i)] = strings.Repeat("v", 1000)
 	}
+	var procs []*Process
 	for i := 0; i <= ron.MaxProcesses; i++ {
-		client.Processes[1<<30+i] = &Process{PID: 1<<30 + i, Command: []string{"sleep"}}
+		procs = append(procs, &Process{PID: 1<<30 + i, Command: []string{"sleep"}})
 	}
+	newProcessTable(t, procs...)
 
 	c := clientInfo()
 	if len(c.IPs) != ron.MaxListLen || len(c.MACs) != ron.MaxListLen || c.IPs[0] != client.IPs[0] {

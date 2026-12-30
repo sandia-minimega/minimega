@@ -1014,19 +1014,22 @@ func TestKillProcessLogsError(t *testing.T) {
 	}
 }
 
-// newProcessTable gives the test an empty process table. It takes the client
+// newProcessTable gives the test a process table with procs. It takes the client
 // lock, because timers and waiters of earlier commands can still read the
 // table.
-func newProcessTable(t *testing.T) {
+func newProcessTable(t *testing.T, procs ...*Process) {
 	t.Helper()
 
-	reset := func() {
+	reset := func(procs ...*Process) {
 		client.Lock()
 		defer client.Unlock()
 		client.Processes = make(map[int]*Process)
+		for _, p := range procs {
+			client.Processes[p.PID] = p
+		}
 	}
-	reset()
-	t.Cleanup(reset)
+	reset(procs...)
+	t.Cleanup(func() { reset() })
 }
 
 // A kill command does not wait in the queue behind a command that does not end.

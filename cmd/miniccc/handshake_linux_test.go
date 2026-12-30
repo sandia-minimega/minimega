@@ -250,8 +250,7 @@ func TestUpdateWarnsAboutProcesses(t *testing.T) {
 	defer log.DelLogger(t.Name())
 
 	NewClient()
-	newProcessTable(t)
-	client.Processes[7] = &Process{PID: 7, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxHandshakeSize)}}
+	newProcessTable(t, &Process{PID: 7, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxHandshakeSize)}})
 	client.Capabilities, client.SHA256 = []string{ron.CapAutoUpdate}, "old"
 	defer func() {
 		resetClientState()
