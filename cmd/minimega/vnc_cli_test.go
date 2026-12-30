@@ -70,8 +70,9 @@ func TestVMInfoVGA(t *testing.T) {
 }
 
 // fakeRFBServer accepts connections, completes an RFB 3.3 handshake with no
-// security on each, and then reads the client messages. It keeps the key
-// events in keys.
+// security on each, and then reads the client messages. It answers each
+// FramebufferUpdateRequest with a small update, and it keeps the key events in
+// keys.
 type fakeRFBServer struct {
 	addr string
 
@@ -81,8 +82,13 @@ type fakeRFBServer struct {
 
 func newFakeRFBServer(t *testing.T) *fakeRFBServer {
 	t.Helper()
+	return listenFakeRFB(t, "tcp", "127.0.0.1:0")
+}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+func listenFakeRFB(t *testing.T, network, address string) *fakeRFBServer {
+	t.Helper()
+
+	ln, err := net.Listen(network, address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,12 +141,29 @@ func (f *fakeRFBServer) serve(conn net.Conn) {
 			return
 		}
 
-		if k, ok := msg.(*vnc.KeyEvent); ok {
+		switch msg := msg.(type) {
+		case *vnc.KeyEvent:
 			f.mu.Lock()
-			f.keys = append(f.keys, *k)
+			f.keys = append(f.keys, *msg)
 			f.mu.Unlock()
+		case *vnc.FramebufferUpdateRequest:
+			if _, err := conn.Write(testFBUpdate()); err != nil {
+				return
+			}
 		}
 	}
+}
+
+// testFBUpdate returns a FramebufferUpdate message with one 4x3 Raw rectangle
+// of black pixels.
+func testFBUpdate() []byte {
+	b := []byte{vnc.TypeFramebufferUpdate, 0, 0, 1}
+	for _, v := range []uint16{0, 0, 4, 3} {
+		b = binary.BigEndian.AppendUint16(b, v)
+	}
+	b = binary.BigEndian.AppendUint32(b, vnc.RawEncoding)
+
+	return append(b, make([]byte, 4*3*4)...)
 }
 
 // typed returns the keys of the key press events that the server got.
@@ -310,7 +333,7 @@ func TestVNCRecordingsStopOnGuestExit(t *testing.T) {
 	if err := ns.Recorder.RecordKB("vm-0", addr, filepath.Join(dir, "1.kb")); err != nil {
 		t.Fatal(err)
 	}
-	if err := ns.Recorder.RecordFB("vm-0", addr, filepath.Join(dir, "1.fb")); err != nil {
+	if err := ns.Recorder.RecordFB("vm-0", addr, filepath.Join(dir, "1.fb"), 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -581,4 +604,215 @@ func TestVNCRecordingsStopOnRecoveredVMExit(t *testing.T) {
 	if info := ns.Recorder.Info(); len(info) != 0 {
 		t.Fatalf("recordings after the guest exit: %q", info)
 	}
+}
+
+// A client that disconnects with a key down releases the key in the kb
+// recording, as QEMU does. A continue does not press the key again.
+func TestVNCRecordKBDisconnect(t *testing.T) {
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	ns := &Namespace{Name: "test", Recorder: vnc.NewRecorder(), Player: vnc.NewPlayer("")}
+	t.Cleanup(ns.Recorder.Clear)
+
+	vm := testRunningKVM(1, "vm-0", ns.Name)
+	if err := os.MkdirAll(vm.instancePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	listenFakeRFB(t, "unix", vm.path("vnc"))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	addr := ln.Addr().String()
+
+	disconnected := make(chan struct{}, 8)
+	go vnc.Serve(ln, func(c net.Conn) {
+		vm.proxyVNC(ns, addr, c)
+		disconnected <- struct{}{}
+	})
+
+	path := filepath.Join(t.TempDir(), "vm-0.kb")
+	if err := ns.Recorder.RecordKB("vm-0", addr, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := ns.Player.Inject("vm-0", addr, "KeyEvent,true,Shift_L"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the client to disconnect")
+	}
+
+	for _, fn := range []func(string) error{ns.Recorder.PauseKB, ns.Recorder.ContinueKB, ns.Recorder.StopKB} {
+		if err := fn("vm-0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		_, event, _ := strings.Cut(line, ":")
+		got = append(got, event)
+	}
+	if want := []string{"KeyEvent,true,Shift_L", "KeyEvent,false,Shift_L"}; !slices.Equal(got, want) {
+		t.Errorf("kb lines = %q, want %q", got, want)
+	}
+}
+
+func TestVNCRecordOptions(t *testing.T) {
+	for _, tt := range []struct {
+		kind    string
+		opts    []string
+		want    int64
+		wantErr string
+	}{
+		{kind: "fb"},
+		{kind: "kb"},
+		{kind: "fb", opts: []string{"maxsize=0"}},
+		{kind: "fb", opts: []string{"maxsize=1"}, want: 1},
+		{kind: "fb", opts: []string{"maxsize=10240M"}, want: 10240 << 20},
+		{kind: "fb", opts: []string{"maxsize=1T"}, wantErr: "invalid size"},
+		{kind: "fb", opts: []string{"maxsize=-1"}, wantErr: "invalid size"},
+		{kind: "fb", opts: []string{"maxsize="}, wantErr: "needs a value"},
+		{kind: "fb", opts: []string{"foo"}, wantErr: "use key=value"},
+		{kind: "fb", opts: []string{"size=1"}, wantErr: "unknown option: size"},
+		{kind: "fb", opts: []string{"maxsize=1", "maxsize=1"}, wantErr: "more than once"},
+		{kind: "kb", opts: []string{"maxsize=1"}, wantErr: "option maxsize is not supported for kb recordings"},
+	} {
+		got, err := parseRecordOptions(tt.kind, tt.opts)
+
+		if tt.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("parseRecordOptions(%q, %q) error = %v, want %q", tt.kind, tt.opts, err, tt.wantErr)
+			}
+			continue
+		}
+		if err != nil || got != tt.want {
+			t.Errorf("parseRecordOptions(%q, %q) = %v, %v; want %v", tt.kind, tt.opts, got, err, tt.want)
+		}
+	}
+}
+
+// newVNCNamespace registers a namespace with a KVM VM for each name. The VMs
+// share one fake VNC server.
+func newVNCNamespace(t *testing.T, name string, vms ...string) *Namespace {
+	t.Helper()
+
+	host, port := splitAddr(t, newFakeRFBServer(t).addr)
+	m := map[int]VM{}
+	for i, vm := range vms {
+		m[i+1] = &KvmVM{BaseVM: &BaseVM{ID: i + 1, Name: vm, Type: KVM, Host: host}, VNCPort: port}
+	}
+	ns := &Namespace{
+		Name:     name,
+		Hosts:    map[string]bool{hostname: true},
+		Recorder: vnc.NewRecorder(),
+		Player:   vnc.NewPlayer(""),
+		VMs:      VMs{m: m},
+	}
+	addTestNamespace(t, ns)
+	t.Cleanup(ns.Recorder.Clear)
+
+	return ns
+}
+
+// vncRows returns the rows of the vnc command.
+func vncRows(t *testing.T, ns *Namespace) [][]string {
+	t.Helper()
+
+	var res [][]string
+	for _, r := range runCmdOK(t, ns, "vnc") {
+		res = append(res, r.Tabular...)
+	}
+	return res
+}
+
+// vnc record fb with maxsize lists the recording as FULL when the file reaches
+// the size, until vnc stop fb.
+func TestVNCRecordMaxSizeCLI(t *testing.T) {
+	ns := newVNCNamespace(t, "vnc-record-maxsize", "vm-0")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vm-0.fb")
+
+	rows := func() [][]string { return vncRows(t, ns) }
+
+	runCmdOK(t, ns, "vnc record fb vm-0 "+path+" maxsize=1")
+	want := [][]string{{"vm-0", "record fb", "FULL", path}}
+	waitFor(t, "the recording is FULL", func() bool { return reflect.DeepEqual(rows(), want) })
+
+	runCmdOK(t, ns, "vnc stop fb vm-0")
+	if got := rows(); len(got) != 0 {
+		t.Errorf("vnc after the stop = %q, want no row", got)
+	}
+
+	for cmd, want := range map[string]string{
+		"vnc record kb vm-0 " + filepath.Join(dir, "vm-0.kb") + " maxsize=1G": "not supported for kb recordings",
+		"vnc record fb vm-0 maxsize=1G":                                       "give the file name before the options",
+	} {
+		if got := runCmdErr(t, ns, cmd); !strings.Contains(got, want) {
+			t.Errorf("%q error = %q, want %q", cmd, got, want)
+		}
+	}
+	if got := rows(); len(got) != 0 {
+		t.Errorf("vnc after the refused commands = %q, want no row", got)
+	}
+}
+
+// vnc pause and vnc continue with kb or fb act on the recording. With only a
+// VM, they act on its playback, also for a VM with the name kb.
+func TestVNCRecordPauseCLI(t *testing.T) {
+	ns := newVNCNamespace(t, "vnc-record-pause", "vm-0", "kb")
+	dir := t.TempDir()
+
+	for _, kind := range []string{"kb", "fb"} {
+		path := filepath.Join(dir, "vm-0."+kind)
+		row := func(when string) []string {
+			t.Helper()
+
+			rows := vncRows(t, ns)
+			if len(rows) != 1 || len(rows[0]) != 4 || rows[0][0] != "vm-0" || rows[0][1] != "record "+kind || rows[0][3] != path {
+				t.Fatalf("vnc %v = %q, want the %v recording", when, rows, kind)
+			}
+			return rows[0]
+		}
+
+		runCmdOK(t, ns, "vnc record "+kind+" vm-0 "+path)
+		runCmdOK(t, ns, "vnc pause "+kind+" vm-0")
+		if got := row("in the pause")[2]; got != "PAUSED" {
+			t.Errorf("%v time in the pause = %q, want PAUSED", kind, got)
+		}
+		if got, want := runCmdErr(t, ns, "vnc pause "+kind+" vm-0"), kind+" recording for vm-0 already paused"; got != want {
+			t.Errorf("second vnc pause %v error = %q, want %q", kind, got, want)
+		}
+
+		runCmdOK(t, ns, "vnc continue "+kind+" vm-0")
+		if got := row("after the pause")[2]; !isDuration(got) {
+			t.Errorf("%v time after the pause = %q, want a duration", kind, got)
+		}
+
+		runCmdOK(t, ns, "vnc stop "+kind+" vm-0")
+		if rows := vncRows(t, ns); len(rows) != 0 {
+			t.Errorf("vnc after vnc stop %v = %q, want no row", kind, rows)
+		}
+	}
+
+	for _, cmd := range []string{"vnc pause vm-0", "vnc continue vm-0", "vnc pause kb"} {
+		if got, want := runCmdErr(t, ns, cmd), "kb playback not found"; !strings.Contains(got, want) {
+			t.Errorf("%q error = %q, want %q", cmd, got, want)
+		}
+	}
+}
+
+func isDuration(s string) bool {
+	_, err := time.ParseDuration(s)
+	return err == nil
 }

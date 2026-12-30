@@ -24,6 +24,10 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// frameInterval is the time between two images while the screen does not
+// change. transcode tells ffmpeg this rate.
+const frameInterval = 100 * time.Millisecond
+
 // playbackServer is heavily based on http.FileServer. If the requested file is
 // a directory, it will list the contents. Otherwise, it will try to stream
 // JPEG images to the client that it reads from a recording.
@@ -101,9 +105,15 @@ func dirList(w http.ResponseWriter, f http.File) {
 }
 
 // streamRecording sends the recording in f as a stream of JPEG images, with
-// the recorded delays between them. It skips the images before start. It
-// returns when the recording ends, when the client disconnects, or when ctx
-// is canceled, and it stops the reader of f before it returns.
+// the recorded delays between them. It skips the images before start. If the
+// first update after start comes frameInterval or more later, the stream begins
+// with the screen at start. If no update comes after start, the stream is one
+// image of the last screen. It returns when the recording ends, when the client
+// disconnects, or when ctx is canceled, and it stops the reader of f before it
+// returns. It repeats the last image every frameInterval while the screen does
+// not change, because ffmpeg gives each image the same time. It keeps the last
+// image until the time of an update with no rectangles, which marks the stop of
+// a recording.
 func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, start time.Duration) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -132,15 +142,75 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 
 	var (
 		canvas = image.NewRGBA(image.Rectangle{})
-		sentAt time.Duration // recording time of the last image sent
-		next   time.Time     // wall time to send the next image
-		buf    bytes.Buffer
+		buf    bytes.Buffer  // the last image
+		images int           // images sent
+		first  time.Duration // recording time of the first image
+		begin  time.Time     // wall time of the first image
 	)
+
+	// send sends the image in buf at recording time at. It returns false when
+	// the stream ends.
+	send := func(at time.Duration) bool {
+		if !sleepUntil(ctx, begin.Add(at-first)) {
+			return false
+		}
+
+		mh.Set("Content-length", fmt.Sprintf("%d", buf.Len()))
+		fm, err := m.CreatePart(mh)
+		if err != nil {
+			log.Error("unable to create multipart: %v", err)
+			return false
+		}
+		if _, err := fm.Write(buf.Bytes()); err != nil {
+			log.Error("unable to write multipart: %v", err)
+			return false
+		}
+
+		images++
+		return true
+	}
+
+	// show sends the canvas as a new image at recording time at. It returns
+	// false when the stream ends.
+	show := func(at time.Duration) bool {
+		buf.Reset()
+
+		log.Debug("writing image: %v", canvas.Bounds())
+		if err := jpeg.Encode(&buf, canvas, nil); err != nil {
+			log.Error("unable to encode jpeg: %v", err)
+			return false
+		}
+
+		if images == 0 {
+			first, begin = at, time.Now()
+		}
+		return send(at)
+	}
 
 	for update := range updates {
 		elapsed := update.Elapsed
 
-		if len(update.Rectangles) == 0 {
+		// send the screen at start before this update changes it
+		if images == 0 && !canvas.Rect.Empty() && elapsed-start >= frameInterval {
+			if !show(start) {
+				return
+			}
+		}
+
+		// repeat the last image while the screen does not change
+		if images > 0 {
+			for due := int((elapsed - first) / frameInterval); images < due; {
+				if !send(first + time.Duration(images)*frameInterval) {
+					return
+				}
+			}
+		}
+
+		// the recording stopped here, or the update is empty
+		if len(update.Rectangles) == 0 && images > 0 {
+			if !sleepUntil(ctx, begin.Add(elapsed-first)) {
+				return
+			}
 			continue
 		}
 
@@ -151,35 +221,14 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 			continue
 		}
 
-		if next.IsZero() {
-			next = time.Now()
-		} else {
-			next = next.Add(elapsed - sentAt)
-		}
-		sentAt = elapsed
-
-		if !sleepUntil(ctx, next) {
+		if !show(elapsed) {
 			return
 		}
+	}
 
-		buf.Reset()
-
-		log.Debug("writing image: %v", canvas.Bounds())
-		if err := jpeg.Encode(&buf, canvas, nil); err != nil {
-			log.Error("unable to encode jpeg: %v", err)
-			return
-		}
-
-		mh.Set("Content-length", fmt.Sprintf("%d", buf.Len()))
-		fm, err := m.CreatePart(mh)
-		if err != nil {
-			log.Error("unable to create multipart: %v", err)
-			return
-		}
-		if _, err := io.Copy(fm, &buf); err != nil {
-			log.Error("unable to write multipart: %v", err)
-			return
-		}
+	// no update follows start
+	if images == 0 && !canvas.Rect.Empty() {
+		show(0)
 	}
 }
 

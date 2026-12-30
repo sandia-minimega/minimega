@@ -19,7 +19,7 @@ func transcode(src, out string) error {
 	args = append(args, "-f")
 	args = append(args, "mjpeg")
 	args = append(args, "-r")
-	args = append(args, "10") // minimega uses 10 frames per second
+	args = append(args, "10") // rfbplay sends an image every frameInterval
 	args = append(args, "-i")
 	args = append(args, src)
 	args = append(args, out)

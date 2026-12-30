@@ -113,9 +113,17 @@ func TestReadFBRecording(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rec.Updates != 2 || rec.Pixels != 4 || rec.Colors != 4 || rec.Partial || !rec.Closed {
-			t.Errorf("chunks of %d: %+v, want 2 updates, 4 pixels, 4 colors, closed", n, rec)
+		if rec.Updates != 2 || rec.Pixels != 4 || rec.Colors != 4 || rec.Partial || !rec.Closed || rec.Stopped {
+			t.Errorf("chunks of %d: %+v, want 2 updates, 4 pixels, 4 colors, closed, not stopped", n, rec)
 		}
+	}
+
+	stopped, err := ReadFBRecording(writeFB(t, append(bytes.Clone(data), 0, 0, 0, 0), 7, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopped.Updates != 3 || !stopped.Closed || !stopped.Stopped {
+		t.Errorf("recording with a stop marker: %+v, want 3 updates, closed, stopped", stopped)
 	}
 
 	rec, err := ReadFBRecording(writeFB(t, data[:len(data)-3], 5, true))

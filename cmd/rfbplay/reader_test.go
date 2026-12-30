@@ -28,14 +28,11 @@ import (
 
 const testTimeout = 5 * time.Second
 
-// fbFrames is the number of updates that fakeFBServer sends.
-const fbFrames = 5
-
 // fakeFBServer accepts one connection, completes an RFB 3.3 handshake, and
-// answers each FramebufferUpdateRequest with a 4x3 Raw update whose pixels
-// have the value of the update number. It closes the connection after
-// fbFrames updates and then closes done.
-func fakeFBServer(t *testing.T) (string, <-chan struct{}) {
+// calls answer for each FramebufferUpdateRequest. It sends the bytes that
+// answer returns, if there are any. It closes the connection when end is true
+// or when the client closes it, and then it closes the returned channel.
+func fakeFBServer(t *testing.T, answer func(req *vnc.FramebufferUpdateRequest) (b []byte, end bool)) (string, <-chan struct{}) {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -76,28 +73,25 @@ func fakeFBServer(t *testing.T) (string, <-chan struct{}) {
 			return
 		}
 
-		for n := 1; n <= fbFrames; {
+		for {
 			m, err := vnc.ReadClientMessage(c)
 			if err != nil {
 				return
 			}
-			if _, ok := m.(*vnc.FramebufferUpdateRequest); !ok {
+			req, ok := m.(*vnc.FramebufferUpdateRequest)
+			if !ok {
 				continue
 			}
 
-			b := []byte{0, 0, 0, 1}
-			b = binary.BigEndian.AppendUint16(b, 0)
-			b = binary.BigEndian.AppendUint16(b, 0)
-			b = binary.BigEndian.AppendUint16(b, 4)
-			b = binary.BigEndian.AppendUint16(b, 3)
-			b = binary.BigEndian.AppendUint32(b, vnc.RawEncoding)
-			for i := 0; i < 4*3; i++ {
-				b = binary.LittleEndian.AppendUint32(b, uint32(n))
+			b, end := answer(req)
+			if len(b) > 0 {
+				if _, err := c.Write(b); err != nil {
+					return
+				}
 			}
-			if _, err := c.Write(b); err != nil {
+			if end {
 				return
 			}
-			n++
 		}
 	}()
 
@@ -122,11 +116,18 @@ func gzipComplete(path string) bool {
 
 // Rfbplay reads every frame of an fb recording that minimega made.
 func TestReadFBRecording(t *testing.T) {
-	addr, done := fakeFBServer(t)
+	const fbFrames = 5
+
+	// each frame has pixels with the value of the frame number
+	sent := 0
+	addr, done := fakeFBServer(t, func(*vnc.FramebufferUpdateRequest) ([]byte, bool) {
+		sent++
+		return fbUpdate(rawRect(0, 0, 4, 3, color.RGBA{0, 0, uint8(sent), 255})), sent == fbFrames
+	})
 	path := filepath.Join(t.TempDir(), "fb")
 
 	rec := vnc.NewRecorder()
-	if err := rec.RecordFB("vm", addr, path); err != nil {
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -178,6 +179,105 @@ func TestReadFBRecording(t *testing.T) {
 			}
 		case <-timeout:
 			t.Fatal("timeout reading frames")
+		}
+	}
+}
+
+// readUpdates returns the updates that path holds. The recording can be in
+// progress.
+func readUpdates(t *testing.T, path string) []*FramebufferUpdate {
+	t.Helper()
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// the file is empty until the recorder writes the first update
+	updates, err := readFile(context.Background(), f)
+	if err != nil {
+		return nil
+	}
+
+	var us []*FramebufferUpdate
+	for u := range updates {
+		us = append(us, u)
+	}
+	return us
+}
+
+// Rfbplay draws a recording that holds only the changes between two full
+// frames, also when the screen size changes.
+func TestPlayRecordedChanges(t *testing.T) {
+	const anyRequest = -1
+	red, green, blue := color.RGBA{255, 0, 0, 255}, color.RGBA{0, 255, 0, 255}, color.RGBA{0, 0, 255, 255}
+
+	// the server sends b for the first request that matches incremental
+	phases := []struct {
+		incremental int
+		b           []byte
+	}{
+		{0, fbUpdate(rawRect(0, 0, 8, 6, red))},
+		{1, fbUpdate(rawRect(3, 2, 2, 2, green))},
+		{anyRequest, fbUpdate(rectHeader(0, 0, 16, 10, DesktopSize))},
+		{0, fbUpdate(rawRect(0, 0, 16, 10, blue))},
+	}
+	phase := 0
+	addr, done := fakeFBServer(t, func(req *vnc.FramebufferUpdateRequest) ([]byte, bool) {
+		if phase == len(phases) {
+			return nil, false
+		}
+		p := phases[phase]
+		if p.incremental != anyRequest && p.incremental != int(req.Incremental) {
+			return nil, false
+		}
+		phase++
+		return p.b, false
+	})
+	path := filepath.Join(t.TempDir(), "fb")
+
+	rec := vnc.NewRecorder()
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rec.Clear)
+
+	polltest.Until(t, "4 updates in the fb file", func() bool { return len(readUpdates(t, path)) == 4 })
+	if err := rec.StopFB("vm"); err != nil {
+		t.Fatalf("StopFB: %v", err)
+	}
+	wait(t, done, "the server")
+
+	updates := readUpdates(t, path)
+	if len(updates) != 5 {
+		t.Fatalf("read %d updates, want 4 and the stop marker", len(updates))
+	}
+	if marker, last := updates[4], updates[3]; len(marker.Rectangles) != 0 || marker.Elapsed < last.Elapsed {
+		t.Errorf("last update has %d rectangles at %v, want 0 rectangles at %v or later", len(marker.Rectangles), marker.Elapsed, last.Elapsed)
+	}
+
+	small, large := image.Rect(0, 0, 8, 6), image.Rect(0, 0, 16, 10)
+	want := []struct {
+		bounds image.Rectangle
+		pixels map[image.Point]color.RGBA
+	}{
+		{small, map[image.Point]color.RGBA{{X: 0, Y: 0}: red, {X: 3, Y: 2}: red}},
+		{small, map[image.Point]color.RGBA{{X: 0, Y: 0}: red, {X: 3, Y: 2}: green}},
+		{large, map[image.Point]color.RGBA{{X: 0, Y: 0}: red, {X: 3, Y: 2}: green}},
+		{large, map[image.Point]color.RGBA{{X: 0, Y: 0}: blue, {X: 15, Y: 9}: blue}},
+		{large, map[image.Point]color.RGBA{{X: 0, Y: 0}: blue, {X: 15, Y: 9}: blue}},
+	}
+	canvas := image.NewRGBA(image.Rectangle{})
+	for i, u := range updates {
+		canvas = applyUpdate(canvas, u)
+		if canvas.Rect != want[i].bounds {
+			t.Errorf("canvas after update %d = %v, want %v", i+1, canvas.Rect, want[i].bounds)
+		}
+		for p, c := range want[i].pixels {
+			if got := canvas.RGBAAt(p.X, p.Y); got != c {
+				t.Errorf("pixel %v after update %d = %v, want %v", p, i+1, got, c)
+			}
 		}
 	}
 }

@@ -46,7 +46,7 @@ func TestFBRecordStopWaitsForReader(t *testing.T) {
 	}
 
 	rec := NewRecorder()
-	if err := rec.RecordFB("vm", addr, path); err != nil {
+	if err := rec.RecordFB("vm", addr, path, 0); err != nil {
 		t.Fatal(err)
 	}
 

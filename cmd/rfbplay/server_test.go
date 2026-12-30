@@ -321,6 +321,82 @@ func TestStreamChunkTime(t *testing.T) {
 	}
 }
 
+// While the screen does not change, the stream repeats the last image, so
+// that the number of images gives the recording time. It sends each image at
+// its time.
+func TestStreamRepeatsImage(t *testing.T) {
+	begin := time.Now()
+	got := streamFile(t,
+		chunk{0, fbUpdate(rawRect(0, 0, 4, 4, testColor(1)))},
+		chunk{300 * time.Millisecond, fbUpdate(rawRect(0, 0, 2, 2, testColor(2)))},
+	)
+
+	if d := time.Since(begin); d < 300*time.Millisecond {
+		t.Errorf("the stream took %v, want 300ms or more", d)
+	}
+	if len(got) != 4 {
+		t.Errorf("got %d images, want 4", len(got))
+	}
+}
+
+// An update with no rectangles marks the stop of a recording. The stream
+// keeps the last image until that time.
+func TestStreamStopMarker(t *testing.T) {
+	const ms = time.Millisecond
+	full := fbUpdate(rawRect(0, 0, 4, 4, testColor(1)))
+
+	begin := time.Now()
+	got := streamFile(t, chunk{0, full}, chunk{300 * ms, fbUpdate()})
+	if d := time.Since(begin); d < 300*ms {
+		t.Errorf("the stream took %v, want 300ms or more", d)
+	}
+	if len(got) != 3 {
+		t.Errorf("got %d images, want 3", len(got))
+	}
+
+	// a playback that starts after the last change shows the screen
+	if got := streamFileFrom(t, 100*ms, chunk{0, full}, chunk{200 * ms, fbUpdate()}); len(got) != 1 {
+		t.Errorf("got %d images from 100ms, want 1", len(got))
+	}
+}
+
+// A playback offset gives the screen at that time and the images after it. An
+// offset after the last change gives one image. When no screen comes before the
+// first update, the stream begins with that update.
+func TestStreamOffset(t *testing.T) {
+	const ms = time.Millisecond
+	c := testColor(1)
+	small, large := fbUpdate(rawRect(0, 0, 4, 4, c)), fbUpdate(rawRect(0, 0, 8, 8, c))
+
+	for _, tt := range []struct {
+		name         string
+		start        time.Duration
+		chunks       []chunk
+		small, large int // images of each size
+	}{
+		{"update after the offset", 500 * ms, []chunk{{0, small}, {1000 * ms, large}, {200 * ms, fbUpdate()}}, 5, 2},
+		{"marker after the offset", 500 * ms, []chunk{{0, small}, {800 * ms, fbUpdate()}}, 3, 0},
+		{"offset after the last update", time.Hour, []chunk{{0, small}, {300 * ms, large}}, 0, 1},
+		{"offset after the marker", time.Hour, []chunk{{0, large}, {300 * ms, fbUpdate()}}, 0, 1},
+		{"no screen", time.Hour, []chunk{{0, fbUpdate()}}, 0, 0},
+		{"late first update", 0, []chunk{{200 * ms, small}, {200 * ms, large}}, 2, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var want []image.Rectangle
+			for i := 0; i < tt.small+tt.large; i++ {
+				size := 4
+				if i >= tt.small {
+					size = 8
+				}
+				want = append(want, image.Rect(0, 0, size, size))
+			}
+			if got := streamFileFrom(t, tt.start, tt.chunks...); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("frames = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 // The handler returns an error for a bad file and closes the file.
 func TestStreamBadFile(t *testing.T) {
 	dir := t.TempDir()

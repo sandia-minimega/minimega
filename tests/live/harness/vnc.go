@@ -388,6 +388,7 @@ type FBRecording struct {
 	Colors  int  // distinct pixel values in Raw rectangles
 	Partial bool // the recording ends inside a message
 	Closed  bool // the gzip stream is complete, so minimega closed the file
+	Stopped bool // the last update has no rectangles, so the recording was stopped
 }
 
 // ReadFBRecording decodes the server messages in a VNC framebuffer recording:
@@ -419,6 +420,7 @@ func ReadFBRecording(path string) (FBRecording, error) {
 			rec.Updates++
 			rec.Pixels += u.Pixels
 			rec.Colors = u.Colors
+			rec.Stopped = u.Rects == 0
 		}
 	}
 

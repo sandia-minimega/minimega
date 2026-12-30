@@ -66,6 +66,7 @@ minimega[sandwich]$ shell cat /tmp/minimega/files/session.kb
 1054:KeyEvent,true,i
 ...
 1077231944:KeyEvent,true,Return
+8412:KeyEvent,false,Return
 19827:KeyEvent,false,Return
 ```
 
@@ -76,11 +77,15 @@ or a shifted symbol has `Shift_L` press and release events around it. Pointer
 events look like `PointerEvent,<buttons>,<x>,<y>`. The file is plain text, so
 you can edit it.
 
+Return has two releases because each `vnc inject` is a VNC client of its own,
+and QEMU releases every key that is down when a client disconnects.
+
 ## Record the screen and play the session back
 
-A framebuffer recording captures what the VM displays, ten frames a second,
-whether or not anyone is watching. Start one and play the keyboard recording
-into the same VM. When the playback is done, stop the framebuffer recording:
+A framebuffer recording captures what the VM displays, up to ten frames a
+second, whether or not anyone is watching. Start one and play the keyboard
+recording into the same VM. When the playback is done, stop the framebuffer
+recording:
 
 ```minimega
 minimega[sandwich]$ vnc record fb vm-right session.fb

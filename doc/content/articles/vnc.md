@@ -29,6 +29,10 @@ that connects directly to the UNIX socket of QEMU.
 When you kill or flush a VM, or when the guest shuts down, minimega stops all
 recordings of that VM and closes their files.
 
+Recording and playback work for Linux and Windows guests, and a playback types
+the expected characters only on a guest with a US keyboard layout (see
+[Keyboard layout](#keyboard-layout)).
+
 ### Keyboard and mouse
 
 ```minimega title="vnc3.mm"
@@ -79,6 +83,9 @@ minimega records each extended key event as a `KeyEvent` line with its keysym.
 The recording does not keep the scancode. minimega does not record key events
 with keysym 0.
 
+When a VNC client disconnects, QEMU releases every key that is down, and
+minimega records the release of each of these keys.
+
 A click and someone typing `foo` look like this:
 
 ```text
@@ -98,7 +105,7 @@ level, so `#: logging in` is a useful progress marker.
 
 ### Framebuffer
 
-Framebuffer recording captures what the VM displays, at ten frames per
+Framebuffer recording captures what the VM displays, at up to ten frames per
 second, without anyone connected to the console:
 
 ```minimega title="vnc1.mm"
@@ -114,12 +121,42 @@ second, without anyone connected to the console:
 [Download this example](vnc/vnc2.mm){ download="vnc2.mm" }
 
 The `stop` command ends the recording at once. The file is then a complete
-gzip stream.
+gzip stream. When you stop a running or paused recording, or when its VM exits,
+the file ends with an empty update at the stop time, or at the pause time for a
+paused recording.
+
+To limit the size of the file, add `maxsize=<size>` after the file name, in
+bytes or with a K, M, or G suffix:
+
+```minimega
+vnc record fb desktop recording.fb maxsize=1G
+```
+
+When the file reaches the limit, minimega completes the file and lists the
+recording with the time `FULL` until you stop it. The file can exceed the
+limit by one screen update.
 
 An `.fb` file is not a video. Use `rfbplay` to view or transcode it.
 
-Each update request asks for the full screen. If the guest changes its screen
-size, the recording continues at the new size.
+minimega records the full screen at the start and every ten seconds, and only
+the parts that change between them. If the guest changes its screen size, the
+recording continues at the new size.
+
+### Pausing
+
+To pause a recording and continue it in the same file, give `kb` or `fb` and
+the VM name:
+
+```minimega
+vnc pause fb desktop
+vnc continue fb desktop
+```
+
+The file does not contain the paused time. When you pause or stop a keyboard
+and mouse recording, minimega releases each key and mouse button that is down
+in the file, so that a playback leaves no key or button pressed. When you
+continue the recording, minimega presses again each key that is still down. A
+framebuffer recording continues with a full screen.
 
 ### Listing and clearing
 
@@ -132,6 +169,19 @@ host | name    | type        | time                    | filename
 mm1  | desktop | record kb   | 42.103856214s           | /tmp/minimega/files/recording.kb
 mm1  | kiosk   | playback kb | 35.991204377s remaining | /tmp/minimega/files/login.kb
 ```
+
+For a recording, the `time` column shows the recorded time without pauses, or
+one of these states:
+
+| State | Meaning |
+|---|---|
+| `PAUSED` | The recording is paused. |
+| `FULL` | The file reached its `maxsize`. |
+| `ENDED` | A framebuffer recording ended by itself: its VNC connection ended, for example because another client took exclusive access, or minimega could not read from the server or write the file. |
+
+The file of a `FULL` or `ENDED` recording is complete, unless a write to it
+failed. `vnc stop` then returns the error. Stop the recording to remove it from
+the list.
 
 ## Playback
 

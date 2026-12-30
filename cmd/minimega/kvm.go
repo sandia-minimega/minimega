@@ -848,6 +848,7 @@ func (vm *KvmVM) proxyVNC(ns *Namespace, addr string, remote net.Conn) {
 	}
 
 	vnc.Proxy(remote, local, opts)
+	ns.Recorder.Disconnect(name)
 }
 
 func (vm *KvmVM) connectVNC() error {
