@@ -6,10 +6,13 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/sys/unix"
 )
 
 // diskTInfo is the output of qemu-img info for one image.
@@ -56,7 +59,10 @@ func TestDiskCommandArgs(t *testing.T) {
 			h.write(t, "out/base", "")
 			h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), tc.format))
 
-			runCmdOK(t, h.ns, strings.ReplaceAll(tc.cmd, "DIR", h.dir))
+			// only a snapshot with no destination gives a path
+			if got := runCmdOK(t, h.ns, strings.ReplaceAll(tc.cmd, "DIR", h.dir))[0].Response; got != "" {
+				t.Errorf("response = %q, want none", got)
+			}
 
 			calls := h.calls(t)
 			if len(calls) == 0 {
@@ -87,13 +93,59 @@ func TestDiskSnapshotNoDestination(t *testing.T) {
 	}
 }
 
+// A failed snapshot gave the path of the file that it removed.
+func TestDiskSnapshotNoDestinationFails(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), "raw"))
+	h.write(t, "fail-create", "boom")
+
+	resp := runCmd(t, h.ns, "disk snapshot base")[0]
+	if !strings.Contains(resp.Error, "boom: exit status 1") || resp.Response != "" {
+		t.Errorf("response = %q, error = %q; want no response and the error of qemu-img", resp.Response, resp.Error)
+	}
+	if d := cmp.Diff([]string{"base"}, h.list(t, "base/files")); d != "" {
+		t.Errorf("files (-want +got):\n%s", d)
+	}
+}
+
+// A failed snapshot does not remove a destination that the user gave.
+func TestDiskSnapshotFailsKeepsDestination(t *testing.T) {
+	h := diskTNew(t)
+	h.write(t, "info.json", diskTInfo(h.write(t, "base/files/base", ""), "raw"))
+	h.write(t, "base/files/existing", "")
+	h.write(t, "fail-create", "boom")
+
+	if got := runCmdErr(t, h.ns, "disk snapshot base existing"); !strings.Contains(got, "boom: exit status 1") {
+		t.Errorf("error = %q, want the error of qemu-img", got)
+	}
+	if d := cmp.Diff([]string{"base", "existing"}, h.list(t, "base/files")); d != "" {
+		t.Errorf("files (-want +got):\n%s", d)
+	}
+}
+
+// disk set-backing with no backing file removed the reference and lost its data.
+func TestDiskSetBackingNeedsBase(t *testing.T) {
+	for _, cmd := range []string{"disk set-backing a", "disk set-backing a ", `disk set-backing a ""`} {
+		t.Run(cmd, func(t *testing.T) {
+			h := diskTNew(t)
+
+			if got := runCmdErr(t, h.ns, cmd); !strings.Contains(got, "set-backing requires a backing file") {
+				t.Errorf("error = %q, want a backing file error", got)
+			}
+			if got := h.calls(t); len(got) != 0 {
+				t.Errorf("calls = %q, want no call of qemu-img", got)
+			}
+		})
+	}
+}
+
 func TestDiskCommandErrors(t *testing.T) {
 	for _, tc := range []struct {
 		cmd  string
 		fail string // the subcommand of qemu-img that fails
 		want string
 	}{
-		{"disk create raw a 1G", "create", ""},
+		{"disk create raw a 1G", "create", "[image FILES/a] boom: exit status 1"},
 		{"disk commit a", "commit", "[image FILES/a] boom: exit status 1"},
 		{"disk resize a 1G", "resize", "[image FILES/a] boom: exit status 1"},
 		{"disk rebase a", "rebase", "[image FILES/a] boom: exit status 1"},
@@ -135,7 +187,10 @@ func TestDiskCommandErrors(t *testing.T) {
 		h := diskTNew(t)
 		*f_iomBase = h.dir + "/none"
 
-		runCmdErr(t, h.ns, "disk snapshot base")
+		got := runCmdErr(t, h.ns, "disk snapshot base")
+		if want := "could not create a dst image: open " + *f_iomBase + "/snapshot"; !strings.HasPrefix(got, want) || !strings.Contains(got, "no such file or directory") {
+			t.Errorf("error = %q, want it to start with %q and to give the reason", got, want)
+		}
 		if calls := h.calls(t); calls != nil {
 			t.Errorf("calls = %q, want none", calls)
 		}
@@ -164,6 +219,10 @@ cat '%s/info.json'
 		{name: "chain", cmd: "disk info top recursive", info: "[" + top + "," + base + "]", want: [][]string{topRow, baseRow}},
 		{name: "backing image gone", cmd: "disk info top recursive", info: top, chainErr: gone, want: [][]string{topRow}},
 
+		// the name of the base contains the name of the image
+		{name: "backing image with a longer name gone", cmd: "disk info top recursive", info: top, chainErr: "Could not open 'FILES/top.base'", want: [][]string{topRow}},
+		{name: "image does not open", cmd: "disk info top recursive", info: top, chainErr: "Could not open 'FILES/top'", wantErr: "Could not open 'FILES/top': exit status 1"},
+
 		{name: "other error in a chain", cmd: "disk info top recursive", info: top, chainErr: "boom", wantErr: "FILES/top] boom: exit status 1"},
 		{name: "backing image gone and bad JSON", cmd: "disk info top recursive", info: "{", chainErr: gone, wantErr: "FILES/top] unexpected end of JSON input"},
 		{name: "bad JSON", cmd: "disk info top", info: "{", wantErr: "FILES/top] unexpected end of JSON input"},
@@ -181,7 +240,7 @@ cat '%s/info.json'
 			h.write(t, "base/files/base", "")
 			h.write(t, "info.json", strings.ReplaceAll(tc.info, "FILES", h.files))
 			if tc.chainErr != "" {
-				h.write(t, "bin/qemu-img", fmt.Sprintf(failChain, tc.chainErr, h.dir))
+				h.write(t, "bin/qemu-img", fmt.Sprintf(failChain, strings.ReplaceAll(tc.chainErr, "FILES", h.files), h.dir))
 			}
 
 			if tc.wantErr != "" {
@@ -200,5 +259,66 @@ cat '%s/info.json'
 				t.Errorf("rows (-want +got):\n%s", d)
 			}
 		})
+	}
+}
+
+// inuse was true for a free image when any number in /proc/locks contained the
+// inode of the image.
+func TestDiskInfoInUseOtherLock(t *testing.T) {
+	h := diskTNew(t)
+	top := h.write(t, "base/files/top", "")
+	h.write(t, "info.json", diskTInfo(top, "qcow2"))
+
+	var stat syscall.Stat_t
+	if err := syscall.Stat(top, &stat); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.OpenFile(h.write(t, "other", ""), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	// the range of the lock starts at the inode of top
+	lock := syscall.Flock_t{Type: syscall.F_WRLCK, Start: int64(stat.Ino), Len: 1}
+	if err := syscall.FcntlFlock(other.Fd(), syscall.F_SETLK, &lock); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := runCmdOK(t, h.ns, "disk info top")[0].Tabular[0][5]; got != "false" {
+		t.Errorf("inuse = %s, want false", got)
+	}
+}
+
+func TestLockedInode(t *testing.T) {
+	const locks = `1: POSIX  ADVISORY  WRITE 1234 08:02:5678 100 5678
+2: OFDLCK ADVISORY  READ -1 103:0a:42 201 201
+2: -> OFDLCK ADVISORY  WRITE -1 103:0a:42 201 201
+3: FLOCK  ADVISORY  WRITE 77 00:2b:900 0 EOF
+`
+	for _, tc := range []struct {
+		name         string
+		major, minor uint32
+		ino          uint64
+		want         bool
+	}{
+		{"locked", 8, 2, 5678, true},
+		{"locked, numbers in hex", 0x103, 0x0a, 42, true},
+		{"other minor", 8, 3, 5678, false},
+		{"other major", 9, 2, 5678, false},
+		{"part of the inode", 8, 2, 567, false},
+		{"range of a lock", 8, 2, 100, false},
+		{"PID of a lock", 8, 2, 1234, false},
+		{"major 0", 0, 0x2b, 900, true},
+		// stat gives another device than the lock for a btrfs subvolume, and
+		// for some files of an overlayfs
+		{"major 0, other minor", 0, 0x30, 900, true},
+		{"major 0 only in the lock", 8, 2, 900, true},
+		{"major 0 only in stat", 0, 0x30, 5678, true},
+		{"major 0, other inode", 0, 0x2b, 90, false},
+	} {
+		if got := lockedInode(locks, unix.Mkdev(tc.major, tc.minor), tc.ino); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

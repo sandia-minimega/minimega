@@ -87,6 +87,11 @@ func ParseDiskConfig(spec string, snapshot bool) (*DiskConfig, error) {
 		return nil, err
 	}
 
+	// an empty path would resolve to the files directory
+	if p == "" {
+		return nil, errors.New("malformed diskspec")
+	}
+
 	log.Debug(`got path="%v", interface="%v", cache="%v"`, p, i, c)
 
 	p = checkPath(p)

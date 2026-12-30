@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sandia-minimega/minimega/v2/internal/nbd"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -65,7 +67,7 @@ func diskChainInfo(image string) ([]DiskInfo, error) {
 	if err != nil {
 		// qemu-img returns nothing if it has an error reading a backing image.
 		// Instead log error and get details for just this image
-		if strings.Contains(out, "Could not open") && !strings.Contains(out, image) {
+		if strings.Contains(out, "Could not open") && !strings.Contains(out, "'"+image+"'") {
 			log.Warn("%s", fmt.Sprintf("[image %s] returning just image details. Error getting backing image details: %v",
 				image, out))
 			single, err2 := diskInfo(image)
@@ -163,15 +165,37 @@ func checkDiskInUse(path string) (bool, error) {
 		return false, fmt.Errorf("error reading /proc/locks: %w", err)
 	}
 
-	return strings.Contains(string(locks), strconv.FormatUint(stat.Ino, 10)), nil
+	return lockedInode(string(locks), stat.Dev, stat.Ino), nil
+}
+
+// lockedInode reports whether locks, the contents of /proc/locks, has a lock on
+// inode ino of device dev.
+func lockedInode(locks string, dev, ino uint64) bool {
+	major := unix.Major(dev)
+	want := fmt.Sprintf("%02x:%02x", major, unix.Minor(dev))
+
+	for _, field := range strings.Fields(locks) {
+		// only the file field has two colons: major:minor:inode, device in hex
+		id := strings.Split(field, ":")
+		if len(id) != 3 || id[2] != strconv.FormatUint(ino, 10) {
+			continue
+		}
+
+		// btrfs and overlayfs use major 0, and stat can report a different
+		// device than the lock, so match on the inode alone
+		if id[0] == "00" || major == 0 || id[0]+":"+id[1] == want {
+			return true
+		}
+	}
+
+	return false
 }
 
 // diskCreate creates a new disk image, dst, of given size/format.
 func diskCreate(format, dst, size string) error {
 	out, err := processWrapper("qemu-img", "create", "-f", format, "--", dst, size)
 	if err != nil {
-		log.Error("diskCreate: %v", out)
-		return err
+		return fmt.Errorf("[image %s] %v: %v", dst, out, err)
 	}
 	return nil
 }
@@ -908,6 +932,22 @@ func parseInjectPairs(files []string) (map[string]string, error) {
 	}
 
 	return pairs, nil
+}
+
+// checkInjectPairs returns an error if two destinations are the same path in
+// the image, such as /a and /./a.
+func checkInjectPairs(pairs map[string]string) error {
+	seen := map[string]string{}
+
+	for _, dst := range slices.Sorted(maps.Keys(pairs)) {
+		path := filepath.Join("/", dst)
+		if first, ok := seen[path]; ok {
+			return fmt.Errorf("destination appears twice: `%v` and `%v`", first, dst)
+		}
+		seen[path] = dst
+	}
+
+	return nil
 }
 
 // parseFiles parses the files argument passed into the 'disk inject ...'

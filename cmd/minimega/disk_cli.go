@@ -159,7 +159,7 @@ Alternatively, 'set-backing' can be used to change the backing file pointer with
 
 		disk set-backing myimage.qcow2 base.qcow2
 
-The 'backing' argument can be omitted, causing all backing data to be written to 'image' making it independent.
+The 'backing' argument of 'rebase' can be omitted, causing all backing data to be written to 'image' making it independent.
 
 		disk rebase myimage.qcow2
 
@@ -253,6 +253,9 @@ func cliDiskInject(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 	if err != nil {
 		return err
 	}
+	if err := checkInjectPairs(pairs); err != nil {
+		return err
+	}
 
 	return diskInject(image, partition, pairs, options, delete, paths)
 }
@@ -292,12 +295,11 @@ func cliDiskSnapshot(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 	if dst == "" {
 		f, err := os.CreateTemp(*f_iomBase, "snapshot")
 		if err != nil {
-			return errors.New("could not create a dst image")
+			return fmt.Errorf("could not create a dst image: %w", err)
 		}
 
 		dst = f.Name()
 		f.Close()
-		resp.Response = dst
 		tmp = true
 	} else if !path.IsAbs(dst) {
 		dst = path.Join(*f_iomBase, dst)
@@ -305,12 +307,18 @@ func cliDiskSnapshot(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 
 	log.Debug("destination image: %v", dst)
 
-	err := diskSnapshot(image, dst)
-	if err != nil && tmp {
-		os.Remove(dst)
+	if err := diskSnapshot(image, dst); err != nil {
+		if tmp {
+			os.Remove(dst)
+		}
+		return err
 	}
 
-	return err
+	if tmp {
+		resp.Response = dst
+	}
+
+	return nil
 }
 
 func cliDiskInfo(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -344,13 +352,14 @@ func cliDiskInfo(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 func cliDiskRebase(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	image := getImage(c)
 
+	_, unsafe := c.BoolArgs["set-backing"]
 	backingFile, ok := c.StringArgs["backing"]
-	if !ok {
-		backingFile = ""
-	} else if !filepath.IsAbs(backingFile) {
+	if unsafe && backingFile == "" {
+		return fmt.Errorf("[image %s] set-backing requires a backing file, use `disk rebase <image>` to make the image independent", image)
+	}
+	if ok && !filepath.IsAbs(backingFile) {
 		backingFile = path.Join(*f_iomBase, backingFile)
 	}
-	_, unsafe := c.BoolArgs["set-backing"]
 	return diskRebase(image, backingFile, unsafe)
 }
 
