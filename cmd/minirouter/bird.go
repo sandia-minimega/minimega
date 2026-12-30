@@ -344,6 +344,8 @@ func (b *BGP) GenerateFilter() string {
 	return filter
 }
 
+// birdTmpl prefixes a BGP process name of at most 60 characters with "bgp-":
+// the name can be a BIRD keyword such as local, and "bgp_" starts keywords too.
 var birdTmpl = `
 # minirouter bird template
 
@@ -429,7 +431,7 @@ protocol ospf {
 {{ if ne $DOBGP 0 }}
 
 {{ range $v := .BGP }}
-protocol bgp '{{ $v.ProcessName }}' {
+protocol bgp '{{ if le (len $v.ProcessName) 60 }}bgp-{{ end }}{{ $v.ProcessName }}' {
 	import all;
 	local {{ $v.LocalIP }} as {{ $v.LocalAS }};
 	neighbor {{ $v.NeighborIP }} as {{ $v.NeighborAS }};

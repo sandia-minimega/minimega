@@ -97,6 +97,19 @@ func serve(t *testing.T) (path string, closed chan struct{}) {
 	return path, closed
 }
 
+// sendConfig sends a config to the command socket, as "minirouter -u" does.
+func sendConfig(t *testing.T, path, config string) {
+	t.Helper()
+
+	file := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(file, []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := update(path, file); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // countListener reports each connection that the server closes.
 type countListener struct {
 	net.Listener
@@ -152,18 +165,73 @@ func TestUpdate(t *testing.T) {
 // Bug: update did not return the error of the copy.
 func TestUpdateErrors(t *testing.T) {
 	newGuest(t)
-	path, _ := serve(t)
+	path, closed := serve(t)
+
+	var slept time.Duration
+	setVar(t, &updateSleep, func(d time.Duration) { slept += d })
 
 	dir := t.TempDir()
-	for _, tc := range []struct{ path, file, want string }{
-		{filepath.Join(dir, "gone"), dir, "connect: no such file or directory"},
-		{path, filepath.Join(dir, "gone"), "open " + dir + "/gone: no such file or directory"},
-		{path, dir, "read " + dir + ": is a directory"},
+	for _, tc := range []struct {
+		path, file, want string
+		connects         bool
+		wait             time.Duration
+	}{
+		{filepath.Join(dir, "gone"), dir, "connect: no such file or directory", false, 10 * time.Second},
+		{path, filepath.Join(dir, "gone"), "open " + dir + "/gone: no such file or directory", false, 0},
+		{path, dir, "read " + dir + ": is a directory", true, 0},
 	} {
+		slept = 0
 		if err := update(tc.path, tc.file); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("update(%q, %q) = %v, want %q", tc.path, tc.file, err, tc.want)
 		}
+		if slept != tc.wait {
+			t.Errorf("update(%q, %q) waited %v, want %v", tc.path, tc.file, slept, tc.wait)
+		}
+		if tc.connects {
+			polltest.Within(t, "the connection", func() { <-closed })
+		}
 	}
+}
+
+// Bug: the config was lost when "minirouter -u" ran before the daemon listened.
+func TestUpdateWaits(t *testing.T) {
+	logs := newGuest(t)
+
+	// a daemon that was killed left its socket
+	path := filepath.Join(t.TempDir(), "minirouter")
+	old, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.(*net.UnixListener).SetUnlinkOnClose(false)
+	old.Close()
+
+	// the next daemon removes it, and then listens
+	var l net.Listener
+	steps := []func(){
+		func() { os.Remove(path) },
+		func() {
+			if l, err = net.Listen("unix", path); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	setVar(t, &updateSleep, func(time.Duration) {
+		steps[0]()
+		steps = steps[1:]
+	})
+
+	sendConfig(t, path, "dnsmasq upstream 8.8.8.8\n")
+	defer l.Close()
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commandSocketHandle(conn)
+	if got := dnsmasqData.Upstream; got != "8.8.8.8" {
+		t.Errorf("upstream = %q, want 8.8.8.8", got)
+	}
+	wantLog(t, logs, "")
 }
 
 // Bug: the commands of two connections ran at the same time. When the first
@@ -177,30 +245,18 @@ func TestCommitsInOrder(t *testing.T) {
 	tool(t, "ip", "exit 0")
 	tool(t, "dhclient", "echo > "+started+"; while [ ! -e "+lease+" ]; do sleep 0.01; done")
 
-	send := func(config string) {
-		t.Helper()
-
-		file := filepath.Join(t.TempDir(), "config")
-		if err := os.WriteFile(file, []byte(config), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := update(path, file); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	// a client that sends nothing blocks no commit
 	idle, err := net.Dial("unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	send("ip add 0 dhcp\ndnsmasq flush\ndnsmasq upstream 1.1.1.1\n")
+	sendConfig(t, path, "ip add 0 dhcp\ndnsmasq flush\ndnsmasq upstream 1.1.1.1\n")
 	polltest.Until(t, "the first commit waits for its lease", func() bool {
 		_, err := os.Stat(started)
 		return err == nil
 	})
-	send("dnsmasq flush\ndnsmasq upstream 2.2.2.2\n")
+	sendConfig(t, path, "dnsmasq flush\ndnsmasq upstream 2.2.2.2\n")
 	open := 2
 	select {
 	case <-closed:

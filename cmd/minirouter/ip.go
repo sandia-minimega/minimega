@@ -20,6 +20,10 @@ const (
 	// The dhclient AppArmor profile allows only pid files of this form, and
 	// the misc/uminirouter images have no /run.
 	DHCLIENT_PID = "/var/run/dhclient.minirouter-%v.pid"
+
+	// DHCP_METRIC is the metric of a lease's default route. The routes of
+	// "router <vm> gw" and bird have a lower one, so they win.
+	DHCP_METRIC = "100"
 )
 
 var (
@@ -124,6 +128,16 @@ func handleIP(c *minicli.Command, r chan<- minicli.Responses) {
 	log.Debug("IPs: %v", IPs)
 }
 
+// usesDHCP reports if any interface gets its address from DHCP.
+func usesDHCP() bool {
+	for _, ips := range IPs {
+		if slices.Contains(ips, "dhcp") {
+			return true
+		}
+	}
+	return false
+}
+
 func ipDel(idx int, ip string) error {
 	iface := "lo"
 	if idx != -1 {
@@ -175,7 +189,7 @@ func ipAdd(idx int, ip string) error {
 		if slices.Contains(IPs[idx], ip) {
 			return nil // its dhclient runs until the next flush
 		}
-		err := exec.Command("dhclient", "-pf", fmt.Sprintf(DHCLIENT_PID, iface), iface).Run()
+		err := exec.CommandContext(running, "dhclient", "-e", "IF_METRIC="+DHCP_METRIC, "-pf", fmt.Sprintf(DHCLIENT_PID, iface), iface).Run()
 		if err != nil {
 			return err
 		}

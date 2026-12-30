@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,6 +99,8 @@ router takes a number of subcommands:
 
 	router foo route static 0.0.0.0/0 10.0.0.1 default_route
 
+  A route name may contain letters, digits, and _ . : -, up to 57 characters.
+
   OSPF routes include an area and a network index corresponding to the
   interface described in 'vm config net'. You can also specify what networks
   to advertise using the export command.
@@ -150,6 +154,12 @@ router takes a number of subcommands:
   that's on the same network as the destination. The source and destination does
   not have to include a port. To match any address, use 0.0.0.0/0, for example
   0.0.0.0/0:80.
+
+  The default action and chains apply to both IPv4 and IPv6, but a rule applies
+  only to the IP version of its addresses. Put brackets around an IPv6 address
+  that has a port, and use ::/0 to match any IPv6 address:
+
+	router foo fw accept out 0 [2001:db8::5]:443 tcp
 
   New iptables chains can also be created, providing a method for grouping rules
   together instead of adding rules at the global level. Chains are then applied
@@ -260,30 +270,56 @@ func checkUnquoted(args map[string]string) error {
 	return nil
 }
 
-// checkFwAddr returns an error for a firewall address with no address before the
-// port, or with a port that is not a number from 0 to 65535. side is "source" or
+// isIPv6Net reports if s is an IPv6 address or an IPv6 network in CIDR form.
+func isIPv6Net(s string) bool {
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Addr().Is6()
+	}
+	ip, err := netip.ParseAddr(s)
+
+	return err == nil && ip.Is6() && ip.Zone() == ""
+}
+
+// checkFwAddr checks a firewall address that has a port. side is "source" or
 // "destination".
 func checkFwAddr(side, addr string) error {
-	fields := strings.Split(addr, ":")
+	if !strings.Contains(addr, ":") || isIPv6Net(addr) { // no port
+		return nil
+	}
 
-	switch len(fields) {
-	case 1: // no port
-		return nil
-	case 2:
-		if fields[0] == "" {
-			return fmt.Errorf("fw %s %s has no address: use 0.0.0.0/0%s for any address", side, addr, addr)
-		}
-		port, err := strconv.Atoi(fields[1])
-		if err != nil {
-			return fmt.Errorf("validating fw %s port %s: %v", side, fields[1], err)
-		}
-		if port < 0 || port > 65535 {
-			return fmt.Errorf("validating fw %s port %s: must be from 0 to 65535", side, fields[1])
-		}
-		return nil
-	default:
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || strings.HasPrefix(addr, "[") != isIPv6Net(host) {
 		return fmt.Errorf("malformed fw %s %s", side, addr)
 	}
+	if host == "" {
+		return fmt.Errorf("fw %s %s has no address: use 0.0.0.0/0%s for any address", side, addr, addr)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return fmt.Errorf("validating fw %s port %s: %v", side, port, err)
+	}
+	if n < 0 || n > 65535 {
+		return fmt.Errorf("validating fw %s port %s: must be from 0 to 65535", side, port)
+	}
+
+	return nil
+}
+
+// checkFwAddrs returns an error for an invalid source or destination, or if
+// their IP versions differ. The source is optional.
+func checkFwAddrs(src, dst string) error {
+	if err := checkFwAddr("source", src); err != nil {
+		return err
+	}
+	if err := checkFwAddr("destination", dst); err != nil {
+		return err
+	}
+	// only an IPv6 address has more than one colon
+	if src != "" && (strings.Count(src, ":") > 1) != (strings.Count(dst, ":") > 1) {
+		return fmt.Errorf("fw source %s and destination %s must both be IPv4 or both be IPv6", src, dst)
+	}
+
+	return nil
 }
 
 func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -368,8 +404,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	} else if c.BoolArgs["dnsmasq"] {
 		return rtr.DnsmasqAdd(strings.Join(c.ListArgs["config"], " "))
 	} else if c.BoolArgs["gw"] {
-		rtr.Gateway(c.StringArgs["gw"])
-		return nil
+		return rtr.Gateway(c.StringArgs["gw"])
 	} else if c.BoolArgs["ra"] {
 		subnet := c.StringArgs["subnet"]
 		return rtr.RADAdd(subnet)
@@ -397,6 +432,10 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 			var ip string
 			islocal := false
 			processname := c.StringArgs["processname"]
+			// BIRD accepts 64 characters, and the guest adds "bgp-"
+			if err := checkBirdName("BGP process", processname, 60); err != nil {
+				return err
+			}
 			if c.BoolArgs["export"] {
 				if c.BoolArgs["all"] {
 					rtr.ExportBGP(processname, true, "0.0.0.0/0")
@@ -432,6 +471,13 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		}
 
 		if chain := c.StringArgs["chain"]; chain != "" {
+			switch chain {
+			case "INPUT", "FORWARD", "OUTPUT", "ESTABLISHED":
+				return fmt.Errorf("fw chain name %v is reserved: the router has a chain with this name", chain)
+			case "ACCEPT", "DROP", "REJECT", "RETURN", "QUEUE":
+				return fmt.Errorf("fw chain name %v is reserved: iptables has an action with this name", chain)
+			}
+
 			if c.BoolArgs["default"] {
 				if c.BoolArgs["accept"] {
 					return rtr.FirewallChainDefault(chain, "accept")
@@ -446,10 +492,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 
 			if c.BoolArgs["accept"] || c.BoolArgs["drop"] || c.BoolArgs["reject"] {
 				src, dst := c.StringArgs["src"], c.StringArgs["dst"]
-				if err := checkFwAddr("source", src); err != nil {
-					return err
-				}
-				if err := checkFwAddr("destination", dst); err != nil {
+				if err := checkFwAddrs(src, dst); err != nil {
 					return err
 				}
 
@@ -505,10 +548,7 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 				dst   = c.StringArgs["dst"]
 			)
 
-			if err := checkFwAddr("source", src); err != nil {
-				return err
-			}
-			if err := checkFwAddr("destination", dst); err != nil {
+			if err := checkFwAddrs(src, dst); err != nil {
 				return err
 			}
 

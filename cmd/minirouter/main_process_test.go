@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -17,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -26,6 +29,9 @@ const mainEnv = "MM_TEST_MAIN"
 
 // sysClassNetEnv has the folder that main uses in place of /sys/class/net.
 const sysClassNetEnv = "MM_TEST_SYS_CLASS_NET"
+
+// configDirEnv has the folder of the config files that main writes.
+const configDirEnv = "MM_TEST_CONFIG_DIR"
 
 // mainWait bounds the start and the end of a process that runs main.
 const mainWait = 30 * time.Second
@@ -39,6 +45,11 @@ func TestMainHelper(t *testing.T) {
 
 	if dir := os.Getenv(sysClassNetEnv); dir != "" {
 		sysClassNet = dir
+	}
+	if dir := os.Getenv(configDirEnv); dir != "" {
+		DNSMASQ_CONFIG = filepath.Join(dir, "dnsmasq.conf")
+		BIRD_CONFIG = filepath.Join(dir, "bird.conf")
+		BIRD6_CONFIG = filepath.Join(dir, "bird6.conf")
 	}
 	// main adds its own loggers
 	log.DelLogger("stderr")
@@ -181,6 +192,84 @@ func TestMainDaemon(t *testing.T) {
 	}
 }
 
+// mainRouter starts a daemon with the interface eth0. It returns the daemon and its
+// command socket.
+func mainRouter(t *testing.T) (d *mainProc, socket string) {
+	t.Helper()
+
+	t.Setenv(sysClassNetEnv, fakeSysClassNet(t, map[string]string{"eth0": "1"}))
+	t.Setenv(configDirEnv, t.TempDir())
+	dir := t.TempDir()
+	d = mainProcess(t, "-path", dir, "-miniccc", "")
+	polltest.UntilWithin(t, "the command socket works", mainWait, func() bool { return connects(dir) })
+
+	return d, filepath.Join(dir, "minirouter")
+}
+
+// Bug: the programs of a minirouter that ended stayed, and the next minirouter did
+// not replace them.
+func TestMainStopsPrograms(t *testing.T) {
+	calls := fakePrograms(t, "ip", "dhclient")
+	pids := t.TempDir()
+	programs := []string{"bird", "bird6", "dnsmasq"}
+	for _, name := range programs {
+		tool(t, name, "echo $$ > "+filepath.Join(pids, name)+"; exec /bin/sleep 60")
+	}
+	d, socket := mainRouter(t)
+
+	sendConfig(t, socket, "ip add 0 10.0.0.1/24\nip add 0 dhcp\ndnsmasq commit\nbird commit\n")
+	running := map[string]int{}
+	polltest.UntilWithin(t, "the programs run", mainWait, func() bool {
+		for _, name := range programs {
+			var pid int
+			b, _ := os.ReadFile(filepath.Join(pids, name))
+			if n, _ := fmt.Sscan(string(b), &pid); n == 1 {
+				running[name] = pid
+			}
+		}
+		return len(running) == len(programs)
+	})
+	t.Cleanup(func() {
+		if t.Failed() {
+			for _, pid := range running {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	calls()
+
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	d.wait(t, 0, "")
+	for name, pid := range running {
+		if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+			t.Errorf("%v after the end of minirouter: %v, want %v", name, err, syscall.ESRCH)
+		}
+	}
+	if d := cmp.Diff([]string{"dhclient -r -pf /var/run/dhclient.minirouter-eth0.pid eth0"}, calls()); d != "" {
+		t.Errorf("programs at the end (-want +got):\n%s", d)
+	}
+}
+
+// A dhclient that waits for a lease does not delay the end of minirouter.
+func TestMainEndsDuringDHCP(t *testing.T) {
+	fakePrograms(t, "ip")
+	started := filepath.Join(t.TempDir(), "started")
+	tool(t, "dhclient", "echo > "+started+"; exec /bin/sleep 60")
+	d, socket := mainRouter(t)
+
+	sendConfig(t, socket, "ip add 0 dhcp\n")
+	polltest.UntilWithin(t, "dhclient waits for a lease", mainWait, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	})
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	d.wait(t, 0, "signal: killed")
+}
+
 // A daemon that was killed leaves its socket. -force replaces it.
 func TestMainForce(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
@@ -221,7 +310,7 @@ func TestMainErrors(t *testing.T) {
 		want string
 	}{
 		// Bug: minirouter -u succeeded when no daemon got the config
-		{"update with no daemon", []string{"-path", dir, "-u", file}, "minirouter: connect: no such file or directory"},
+		{"update that fails", []string{"-path", dir, "-u", filepath.Join(dir, "gone")}, "gone: no such file or directory"},
 		{"base path is a file", []string{"-path", file}, "mkdir base path: mkdir " + file + ": not a directory"},
 		{"force with a folder", []string{"-path", full, "-force"}, "minirouter: directory not empty"},
 		{"path is too long", []string{"-path", filepath.Join(dir, strings.Repeat("x", 120))}, "commandSocketStart: listen unix"},

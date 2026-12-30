@@ -14,9 +14,12 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -72,6 +75,8 @@ func newGuest(t testing.TB) *syncBuffer {
 	setVar(t, &IPs, map[int][]string{})
 	setVar(t, &birdID, "9.9.9.9")
 	setVar(t, &birdData, nil)
+	setVar(t, &fwData, newFirewall())
+	setVar(t, &fwChanged, false)
 	setVar(t, &dnsmasqData, nil)
 	setVar(t, &sysClassNet, fakeSysClassNet(t, map[string]string{"lo": "772", "eth0": "1", "eth1": "1"}))
 	t.Cleanup(func() {
@@ -116,17 +121,53 @@ func commands(t rapid.TB, lines string) {
 	}
 }
 
-// fakeProgram logs its arguments. It prints FAKE_OUTPUT and fails when they
-// match the shell pattern FAKE_FAIL. A daemon then waits for its end.
+// linkedSpaces creates three network namespaces. eth0 and eth1 of the middle
+// one, 1, are linked to eth0 of 0 and of 2. enter moves the test into one.
+func linkedSpaces(t *testing.T) (enter func(i int)) {
+	t.Helper()
+
+	spaces := make([]netns.NsHandle, 3)
+	for i := range spaces {
+		testenv.NetNS(t)
+		ns, err := netns.Get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ns.Close() })
+		spaces[i] = ns
+	}
+	enter = func(i int) {
+		t.Helper()
+		if err := netns.Set(spaces[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	enter(1)
+	for name, peer := range map[string]int{"eth0": 0, "eth1": 2} {
+		link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}, PeerName: "eth0", PeerNamespace: netlink.NsFd(spaces[peer])}
+		if err := netlink.LinkAdd(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return enter
+}
+
+// fakeProgram logs its arguments and stdin. It prints FAKE_OUTPUT and fails
+// when they match the shell pattern FAKE_FAIL.
 const fakeProgram = `#!/bin/sh
-line="${0##*/} $*"
-echo "$line" >> '%v'
-case "$line" in $FAKE_FAIL) echo "${FAKE_OUTPUT-it failed}"; exit 1 ;; esac
+line="${0##*/}${*:+ $*}"
+all=$line
+while read -r l; do all="$all
+$l"; done
+echo "$all" >> '%v'
+case "$all" in $FAKE_FAIL) echo "${FAKE_OUTPUT-it failed}"; exit 1 ;; esac
 case "$line" in "dnsmasq "* | "bird "* | "bird6 "*) exec /bin/sleep 60 ;; esac
 `
 
 // fakePrograms makes these programs the only ones on PATH. The result returns
-// the command lines since the last call.
+// the command lines, and the lines of each standard input, since the last call.
 func fakePrograms(t testing.TB, names ...string) func() []string {
 	t.Helper()
 

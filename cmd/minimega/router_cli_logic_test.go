@@ -184,6 +184,9 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr interface 0 dhcp lo", "Cannot put dhcp on loopback"},
 		{"router rtr interface 0 11.0.0.1 lo", "invalid IP: 11.0.0.1"},
 		{"router rtr interface 8 11.0.0.1/32 lo", "IP 11.0.0.1/32 already exists"},
+		// Bug: the guest refused the route to a gateway that needs its interface.
+		{"router rtr gw fe80::1", "invalid gateway: fe80::1, IPv6 link-local addresses are not supported"},
+		{"router rtr gw fe80::1%eth0", "invalid gateway: fe80::1%eth0, IPv6 link-local addresses are not supported"},
 		{"router rtr rid x", "invalid routerid: x"},
 		// Bug: BIRD refused its whole config for an ID that is not IPv4.
 		{"router rtr rid 2001:db8::1", "invalid routerid: 2001:db8::1"},
@@ -208,6 +211,15 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr route static 12.0.0.0 10.0.0.7 out", "invalid network: 12.0.0.0, want a network address such as 12.0.0.0/24"},
 		{"router rtr route static 2001:db8::1/64 2001:db8::7", "invalid network: 2001:db8::1/64, want a network address such as 12.0.0.0/24"},
 		{"router rtr route static x 0", "invalid network: x, want a network address such as 12.0.0.0/24"},
+		// Bug: BIRD refused its whole config for a name with a different character, or
+		// for one that is too long.
+		{"router rtr route static 14.0.0.0/24 0 a/b", `invalid route name: "a/b": BIRD accepts letters, digits, and _ . : -, and at most 57 characters`},
+		{"router rtr route static 2001:db8::/64 2001:db8::7 a@b", `invalid route name: "a@b": BIRD accepts letters, digits, and _ . : -, and at most 57 characters`},
+		{"router rtr route static 14.0.0.0/24 0 " + rtrTLabel63[:58], `invalid route name: "` + rtrTLabel63[:58] + `": BIRD accepts letters, digits, and _ . : -, and at most 57 characters`},
+		{"router rtr route bgp a/b local 10.0.0.1 100", `invalid BGP process name: "a/b": BIRD accepts letters, digits, and _ . : -, and at most 60 characters`},
+		{"router rtr route bgp a@b rrclient", `invalid BGP process name: "a@b": BIRD accepts letters, digits, and _ . : -, and at most 60 characters`},
+		{"router rtr route bgp é export all x", `invalid BGP process name: "é": BIRD accepts letters, digits, and _ . : -, and at most 60 characters`},
+		{"router rtr route bgp " + rtrTLabel63[:61] + " neighbor 10.0.0.1 100", `invalid BGP process name: "` + rtrTLabel63[:61] + `": BIRD accepts letters, digits, and _ . : -, and at most 60 characters`},
 		{"router rtr fw accept in x 10.0.0.1 tcp", "converting fw interface index: " + notNumber},
 		{"router rtr fw accept in 3 10.0.0.1 tcp", "no such network index: 3"},
 		{"router rtr fw accept in 0 10.0.0.1:x tcp", "validating fw destination port x: " + notNumber},
@@ -228,9 +240,26 @@ func TestRouterErrors(t *testing.T) {
 		{"router rtr fw accept in 0 :80 10.0.0.2 tcp", "fw source :80 has no address: use 0.0.0.0/0:80 for any address"},
 		{"router rtr fw chain web action drop :80 tcp", "fw destination :80 has no address: use 0.0.0.0/0:80 for any address"},
 		{"router rtr fw chain web action drop :80 10.0.0.2 tcp", "fw source :80 has no address: use 0.0.0.0/0:80 for any address"},
+		{"router rtr fw accept in 0 [2001:db8::5] tcp", "malformed fw destination [2001:db8::5]"},
+		{"router rtr fw accept in 0 [10.0.0.1]:80 tcp", "malformed fw destination [10.0.0.1]:80"},
+		{"router rtr fw accept in 0 [2001:db8::5]:x tcp", "validating fw destination port x: " + notNumber},
+		{"router rtr fw accept in 0 fe80::1%eth0 10.0.0.2 tcp", "malformed fw source fe80::1%eth0"},
+		{"router rtr fw accept in 0 0.0.0.0/0 2001:db8::5 tcp", "fw source 0.0.0.0/0 and destination 2001:db8::5 must both be IPv4 or both be IPv6"},
+		{"router rtr fw chain web action drop [::/0]:80 10.0.0.2 tcp", "fw source [::/0]:80 and destination 10.0.0.2 must both be IPv4 or both be IPv6"},
 		{"router rtr fw chain web apply in x", "converting fw chain interface index: " + notNumber},
 		{"router rtr fw chain web apply in 3", "no such network index: 3"},
 		{"router rtr fw chain none apply in 0", "unknown chain none"},
+		// Bug: a chain with one of these names changed the chain that the guest has.
+		{"router rtr fw chain ESTABLISHED action drop 10.0.0.1 tcp", "fw chain name ESTABLISHED is reserved: the router has a chain with this name"},
+		{"router rtr fw chain INPUT default action drop", "fw chain name INPUT is reserved: the router has a chain with this name"},
+		{"router rtr fw chain FORWARD action drop 10.0.0.1 10.0.0.2 tcp", "fw chain name FORWARD is reserved: the router has a chain with this name"},
+		{"router rtr fw chain OUTPUT apply in 0", "fw chain name OUTPUT is reserved: the router has a chain with this name"},
+		// Bug: a chain with the name of an action clashed with it.
+		{"router rtr fw chain ACCEPT default action drop", "fw chain name ACCEPT is reserved: iptables has an action with this name"},
+		{"router rtr fw chain DROP action accept 10.0.0.1 tcp", "fw chain name DROP is reserved: iptables has an action with this name"},
+		{"router rtr fw chain REJECT action accept 10.0.0.1 10.0.0.2 tcp", "fw chain name REJECT is reserved: iptables has an action with this name"},
+		{"router rtr fw chain RETURN apply in 0", "fw chain name RETURN is reserved: iptables has an action with this name"},
+		{"router rtr fw chain QUEUE default action drop", "fw chain name QUEUE is reserved: iptables has an action with this name"},
 		{"clear router rtr interface x", notNumber},
 		{"clear router rtr interface 0 x", "invalid IP: x"},
 		{"clear router rtr interface 0 10.0.0.2/24", "no such network: 10.0.0.2/24"},
@@ -301,10 +330,18 @@ func TestRouterChoices(t *testing.T) {
 		{"log level warn", "log level warn"},
 		{"log level info", "log level info"},
 		{"log level debug", "log level debug"},
+		{"gw 2001:db8::1", "route add default gw 2001:db8::1"},
 		{"fw default drop", "fw default drop"},
 		{"fw default accept", "fw default accept"},
 		{"fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp", "fw accept in 0 10.0.0.1:0 10.0.0.2:65535 tcp"},
 		{"fw drop out 1 0.0.0.0/0:80 tcp", "fw drop out 1 0.0.0.0/0:80 tcp"},
+		// Bug: an IPv6 address was malformed
+		{"fw drop out 1 2001:db8::5 tcp", "fw drop out 1 2001:db8::5 tcp"},
+		{"fw drop out 1 2001:db8::/64 [2001:db8::5]:80 tcp", "fw drop out 1 2001:db8::/64 [2001:db8::5]:80 tcp"},
+		{"fw chain web action accept [::/0]:99 [2001:db8::/64]:80 tcp", "fw chain web action accept [::/0]:99 [2001:db8::/64]:80 tcp"},
+		{"fw chain forward default action drop", "fw chain forward default action drop"},
+		{"route static 14.0.0.0/24 0 A-1_.:" + rtrTLabel63[:51], "bird static 14.0.0.0/24 null A-1_.:" + rtrTLabel63[:51]},
+		{"route bgp " + rtrTLabel63[:60] + " rrclient", "bird bgp " + rtrTLabel63[:60] + " rrclient"},
 		{"route ospf 0 lo", "bird ospf 0 lo"},
 		{`route ospf 0 lo stub ""`, `bird ospf 0 lo "stub" ""`},
 	} {
@@ -403,6 +440,7 @@ Firewall Rules:
   (iface 0) incoming: <any> --> <any> via <any> -> web
   (iface 1) outgoing: 10.0.0.0/24 --> 10.0.0.5 via udp -> reject
   (iface 1) outgoing: 10.0.0.0/24:99 --> 10.0.0.5 via udp -> drop
+  (iface 2) outgoing: [2001:db8::/64]:99 --> [2001:db8:1::5]:80 via tcp -> accept
   (iface 2) outgoing: <any> --> <any> via <any> -> web
   Default Action: drop
 Firewall Chains:

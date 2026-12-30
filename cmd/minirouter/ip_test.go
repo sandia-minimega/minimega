@@ -36,7 +36,7 @@ func TestIPCommands(t *testing.T) {
 		{line: "ip add lo 11.0.0.1/32", want: []string{"ip link set lo up", "ip addr replace 11.0.0.1/32 dev lo"}},
 		{line: "ip add 1 10.0.1.1/24", fail: "ip link*", want: []string{"ip link set eth1 up"}, log: "exit status 1: it failed"},
 		{line: "ip add 1 10.0.1.1/24", fail: "ip addr*", want: []string{"ip link set eth1 up", "ip addr replace 10.0.1.1/24 dev eth1"}, log: "exit status 1: it failed"},
-		{line: "ip add 1 dhcp", fail: "dhclient*", want: []string{"ip link set eth1 up", "dhclient -pf /var/run/dhclient.minirouter-eth1.pid eth1"}, log: "exit status 1"},
+		{line: "ip add 1 dhcp", fail: "dhclient*", want: []string{"ip link set eth1 up", "dhclient -e IF_METRIC=100 -pf /var/run/dhclient.minirouter-eth1.pid eth1"}, log: "exit status 1"},
 		{line: "ip add lo dhcp", want: []string{"ip link set lo up"}, log: "Cannot put dhcp on Loopback interface"},
 		{line: "ip add 2 10.0.2.1/24", log: "no such network"},
 		{line: "ip add eth0 10.0.2.1/24", log: `parsing "eth0": invalid syntax`},
@@ -103,12 +103,12 @@ func TestIPDHCPRecord(t *testing.T) {
 		line string
 		want []string
 	}{
-		{"ip add 0 dhcp", []string{"ip link set eth0 up", "dhclient " + eth0}},
-		{"ip add 1 dhcp", []string{"ip link set eth1 up", "dhclient " + eth1}},
+		{"ip add 0 dhcp", []string{"ip link set eth0 up", "dhclient -e IF_METRIC=100 " + eth0}},
+		{"ip add 1 dhcp", []string{"ip link set eth1 up", "dhclient -e IF_METRIC=100 " + eth1}},
 		{"ip add 1 dhcp", []string{"ip link set eth1 up"}},
 		{"ip flush", []string{"dhclient -r " + eth0, "dhclient -r " + eth1}},
 		{"ip flush", nil},
-		{"ip add 0 dhcp", []string{"ip link set eth0 up", "dhclient " + eth0}},
+		{"ip add 0 dhcp", []string{"ip link set eth0 up", "dhclient -e IF_METRIC=100 " + eth0}},
 	} {
 		command(t, tc.line)
 		got := calls()
@@ -332,6 +332,10 @@ func TestIPDHCPOwnClient(t *testing.T) {
 	polltest.Until(t, "each interface has a dhclient", func() bool { return len(clients()) == 2 })
 	if d := cmp.Diff([][]string{{"10.0.0.10/24"}, {"10.0.1.10/24"}}, [][]string{addrs(t, "eth0"), addrs(t, "eth1")}); d != "" {
 		t.Errorf("leases (-want +got):\n%s", d)
+	}
+	// a default route of bird has the metric 0, and comes before the one of a lease
+	if got, want := program(t, "ip", "-4", "route", "show", "default"), "default via 10.0.0.1 dev eth0 metric 100"; got != want {
+		t.Errorf("default route of the lease = %q, want %q", got, want)
 	}
 
 	if err := ipDel(0, "dhcp"); err != nil {

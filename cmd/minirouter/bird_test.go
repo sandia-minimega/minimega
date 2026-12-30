@@ -18,7 +18,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/vishvananda/netlink"
-	"github.com/vishvananda/netns"
 	"pgregory.net/rapid"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
@@ -113,7 +112,7 @@ import all;
 route 14.0.0.0/24 via 10.0.0.8;
 }
 ` + fmt.Sprintf(ospf, "10.0.0.0/24") + `
-protocol bgp 'b' {
+protocol bgp 'bgp-b' {
 import all;
 local 10.0.0.1 as 100;
 neighbor 20.0.0.1 as 100;
@@ -124,7 +123,7 @@ accept;
 else reject;
 };
 }
-protocol bgp 'c' {
+protocol bgp 'bgp-c' {
 import all;
 local 10.0.0.1 as 100;
 neighbor 30.0.0.1 as 300;
@@ -168,6 +167,11 @@ func checkBird(t rapid.TB) {
 	}
 }
 
+// bgpProcess returns the commands of a BGP process.
+func bgpProcess(name string) string {
+	return fmt.Sprintf("bird bgp %v local 10.0.0.1 100\nbird bgp %v neighbor 20.0.0.1 200", name, name)
+}
+
 // BIRD accepts the config of each kind of route.
 func TestBirdAccepts(t *testing.T) {
 	testenv.RequireCommands(t, "bird", "bird6")
@@ -177,6 +181,19 @@ func TestBirdAccepts(t *testing.T) {
 		{"route name with a dash", "bird static 14.0.0.0/24 10.0.0.8 a-b\nbird static fd00:14::/64 fd00::8 a-b"},
 		{"route name that is a number", "bird static 14.0.0.0/24 10.0.0.8 100"},
 		{"longest route name", "bird static 14.0.0.0/24 10.0.0.8 " + strings.Repeat("x", 57)},
+		{"longest BGP process name", bgpProcess(strings.Repeat("x", 60))},
+		// with the prefix, this name is too long for BIRD
+		{"longest BGP process name of an older minimega", bgpProcess(strings.Repeat("x", 64))},
+		// Bug: BIRD refused its config for a BGP process with a name that BIRD uses
+		{"BGP process local", bgpProcess("local")},
+		{"BGP process filter", bgpProcess("filter")},
+		{"BGP process master", bgpProcess("master")},
+		{"BGP process kernel1", bgpProcess("kernel1")},
+		{"BGP process path", bgpProcess("path")},
+		{"BGP process origin", bgpProcess("origin")}, // bgp_origin is a keyword
+		{"BGP process with the name of a route", "bird static 14.0.0.0/24 10.0.0.8 out\n" + bgpProcess("static_out")},
+		{"BGP processes with names of BIRD", "bird static 14.0.0.0/24 10.0.0.8 out\n" +
+			bgpProcess("static_out") + "\n" + bgpProcess("local") + "\n" + bgpProcess("filter") + "\n" + bgpProcess("master") + "\n" + bgpProcess("kernel1")},
 		{"IPv6 reject route", "bird static fd00:14::/64 null out\nbird static fd00:15::/64 null null"},
 		{"BGP process with a dash", "bird bgp a-b local 10.0.0.1 100\nbird bgp a-b neighbor 20.0.0.1 200"},
 		// Bug: bird6 refused its config when an OSPF area had an IPv4 prefix
@@ -223,8 +240,7 @@ func TestBirdAcceptsRandom(t *testing.T) {
 			command(t, fmt.Sprintf("bird ospf %v filter %v", area, bits(t, rapid.Bool().Draw(t, "ipv6 prefix"))))
 			command(t, fmt.Sprintf("bird ospf %v filter %v", area, name.Draw(t, "export")))
 		}
-		// BIRD has names of its own, such as kernel1, and keywords
-		bgp := "p-" + name.Draw(t, "bgp process")
+		bgp := name.Draw(t, "bgp process")
 		command(t, fmt.Sprintf("bird bgp %v local 10.0.0.1 100", bgp))
 		command(t, fmt.Sprintf("bird bgp %v neighbor 20.0.0.1 200", bgp))
 		command(t, fmt.Sprintf("bird bgp %v filter %v", bgp, name.Draw(t, "bgp export")))
@@ -359,32 +375,7 @@ bird bgp ebgp filter tobgp
 bird routerid 3.3.3.3`, []string{"10.0.0.0/8 via 192.168.1.1", "11.0.0.0/24 via <nil>"}},
 	}
 
-	spaces := make([]netns.NsHandle, len(routers))
-	for i := range spaces {
-		testenv.NetNS(t)
-		ns, err := netns.Get()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ns.Close()
-		spaces[i] = ns
-	}
-	enter := func(i int) {
-		t.Helper()
-		if err := netns.Set(spaces[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// b has a link to eth0 of a and of c
-	enter(1)
-	for name, peer := range map[string]int{"eth0": 0, "eth1": 2} {
-		link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}, PeerName: "eth0", PeerNamespace: netlink.NsFd(spaces[peer])}
-		if err := netlink.LinkAdd(link); err != nil {
-			t.Fatal(err)
-		}
-	}
-
+	enter := linkedSpaces(t)
 	for i, r := range routers {
 		enter(i)
 		dir := t.TempDir()

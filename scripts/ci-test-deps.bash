@@ -31,7 +31,6 @@ PACKAGES=(
     isc-dhcp-client    # dhclient
     kmod               # lsmod, modprobe
     mount
-    net-tools          # route
     openssh-client     # ssh-keygen
     openvswitch-switch # ovs-vsctl
     python3
@@ -42,10 +41,10 @@ PACKAGES=(
 
 # The commands that the tests look up through the tool gate of internal/testenv.
 COMMANDS=(
-    bash bird bird6 blockdev cp cpio dhclient dnsmasq find gzip ip iptables ls
-    lsmod mkfs.ext4 mkfs.fat modprobe mount nsenter ovs-vsctl ping python3
-    qemu-img qemu-nbd qemu-system-x86_64 route sfdisk sh sleep ssh-keygen taskset
-    tc umount unshare zcat
+    bash bird bird6 blockdev cat cp cpio dhclient dnsmasq find gzip ip ip6tables
+    ip6tables-restore iptables iptables-restore ls lsmod mkfs.ext4 mkfs.fat
+    modprobe mount nsenter ovs-vsctl ping python3 qemu-img qemu-nbd
+    qemu-system-x86_64 sfdisk sh sleep ssh-keygen taskset tc umount unshare zcat
 )
 
 "${SUDO[@]}" apt-get update

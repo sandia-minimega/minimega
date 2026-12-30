@@ -69,4 +69,6 @@ func commandSocketHandle(conn net.Conn) {
 		}
 		<-r
 	}
+
+	fwCommit()
 }

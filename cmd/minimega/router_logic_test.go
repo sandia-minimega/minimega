@@ -77,6 +77,7 @@ fw default drop
 fw accept in 0 10.0.0.5:80 tcp
 fw reject out 1 10.0.0.0/24 10.0.0.5 udp
 fw drop out 1 10.0.0.0/24:99 10.0.0.5 udp
+fw accept out 2 [2001:db8::/64]:99 [2001:db8:1::5]:80 tcp
 fw chain web action accept 10.0.0.5:443 tcp
 fw chain web action drop 10.0.0.9:1 10.0.0.5:2 tcp
 fw chain web action reject 10.0.0.9 tcp
@@ -147,6 +148,7 @@ fw accept in 0 10.0.0.5:80 tcp
 fw chain web apply in 0
 fw reject out 1 10.0.0.0/24 10.0.0.5 udp
 fw drop out 1 10.0.0.0/24:99 10.0.0.5 udp
+fw accept out 2 [2001:db8::/64]:99 [2001:db8:1::5]:80 tcp
 fw chain web apply out 2`
 
 // rtrTNamespace returns a namespace with a cc server and the VM rtr, which has

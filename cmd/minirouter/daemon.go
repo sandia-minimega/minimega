@@ -6,6 +6,7 @@ package main
 
 import (
 	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -70,4 +71,21 @@ func (d *daemon) stop() {
 	d.stopped.Store(true)
 	d.cmd.Process.Kill()
 	<-d.ended
+}
+
+// stopPrograms stops the daemons that minirouter started. The next minirouter
+// would not know them, and could not start its own.
+func stopPrograms() {
+	for _, d := range []*daemon{birdDaemon, bird6Daemon, dnsmasqDaemon} {
+		d.stop()
+	}
+
+	for idx, ips := range IPs {
+		if !slices.Contains(ips, "dhcp") {
+			continue
+		}
+		if err := ipDel(idx, "dhcp"); err != nil {
+			log.Errorln(err)
+		}
+	}
 }

@@ -1298,8 +1298,14 @@ func quoteMinicli(s string) string {
 	return `"` + s + `"`
 }
 
-func (r *Router) Gateway(gw string) {
+func (r *Router) Gateway(gw string) error {
+	if ip, err := netip.ParseAddr(gw); err == nil && ip.Is6() && ip.IsLinkLocalUnicast() {
+		return fmt.Errorf("invalid gateway: %v, IPv6 link-local addresses are not supported", gw)
+	}
+
 	r.gw = gw
+
+	return nil
 }
 
 func (r *Router) GatewayDel() error {
@@ -1347,6 +1353,19 @@ func (r *Router) RADDel(subnet string) error {
 	return nil
 }
 
+// birdName matches a name with only the characters that BIRD accepts.
+var birdName = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+
+// checkBirdName returns an error for a name that would make BIRD reject its
+// whole config. kind is what the name is for, and max is its maximum length.
+func checkBirdName(kind, name string, max int) error {
+	if len(name) > max || !birdName.MatchString(name) {
+		return fmt.Errorf("invalid %v name: %q: BIRD accepts letters, digits, and _ . : -, and at most %v characters", kind, name, max)
+	}
+
+	return nil
+}
+
 // checkStaticRoute returns an error for a network or a next hop that the guest
 // would drop, or that would make BIRD reject its whole config.
 func checkStaticRoute(network, nh string) error {
@@ -1382,6 +1401,10 @@ func (r *Router) RouteStaticAdd(network, nh, name string) error {
 	}
 
 	if name != "" {
+		// BIRD accepts 64 characters, and the guest adds "static_"
+		if err := checkBirdName("route", name, 57); err != nil {
+			return err
+		}
 		if r.namedRoutes[name] == nil {
 			r.namedRoutes[name] = make(map[string]string)
 		}
