@@ -216,7 +216,7 @@ func (t *Tunnel) wasRequested(host string, port int) bool {
 // refuse answers a guest that asks the host to connect or to listen on its own.
 // It returns an error only when it cannot send its reply.
 func (t *Tunnel) refuse(m *tunnelMessage) error {
-	t.refused(fmt.Sprintf("refused tunnel message type %v for %v:%v from a guest", m.Type, m.Host, m.Port))
+	t.refused(fmt.Sprintf("refused tunnel message type %v for %.256q:%v from a guest", m.Type, m.Host, m.Port))
 
 	resp := &tunnelMessage{Type: CLOSED, TID: m.TID, Error: "refused"}
 	if m.Type == FORWARD {

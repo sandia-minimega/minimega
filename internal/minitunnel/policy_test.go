@@ -155,8 +155,8 @@ func TestRemoteRequestsRefused(t *testing.T) {
 	allowed, allowedPort := listen(t)
 	other, otherPort := listen(t)
 
-	var refused atomic.Int32
-	tun, r := startPolicyTunnel(t, Policy{OnRefuse: func(string) { refused.Add(1) }})
+	reasons := make(chan string, 8)
+	tun, r := startPolicyTunnel(t, Policy{OnRefuse: func(reason string) { reasons <- reason }})
 	r.allow(t, tun, allowedPort)
 
 	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: allowedPort})
@@ -164,26 +164,34 @@ func TestRemoteRequestsRefused(t *testing.T) {
 		t.Fatal("connect to the reverse tunnel's destination did not dial")
 	}
 
-	r.send(t, &tunnelMessage{Type: CONNECT, TID: 2, Host: "127.0.0.1", Port: otherPort})
-	if m := r.recv(t); m.Type != CLOSED || m.TID != 2 || m.Error != "refused" {
-		t.Fatalf("unexpected reply: %+v", m)
+	for _, m := range []*tunnelMessage{
+		{Type: CONNECT, TID: 2, Host: "127.0.0.1", Port: otherPort},
+		{Type: CONNECT, TID: 3, Host: "localhost", Port: allowedPort},
+		{Type: CONNECT, TID: 4, Host: strings.Repeat("x\n", 4096), Port: allowedPort},
+	} {
+		r.send(t, m)
+		if got := r.recv(t); got.Type != CLOSED || got.TID != m.TID || got.Error != "refused" {
+			t.Fatalf("unexpected reply: %+v", got)
+		}
+		if reason := <-reasons; strings.Contains(reason, "\n") || len(reason) > 1024 {
+			t.Errorf("reason has a newline or is too long: %.80q", reason)
+		}
 	}
-	if accepted(t, other, 200*time.Millisecond) {
+	if accepted(t, other, 200*time.Millisecond) || accepted(t, allowed, 200*time.Millisecond) {
 		t.Fatal("refused connect dialed")
 	}
 
 	port := freePort(t)
-	r.send(t, &tunnelMessage{Type: FORWARD, TID: 3, Source: port, Host: "127.0.0.1", Port: allowedPort})
-	if m := r.recv(t); m.TID != 3 || !m.Ack || m.Error != "refused" {
+	r.send(t, &tunnelMessage{Type: FORWARD, TID: 5, Source: port, Host: "127.0.0.1", Port: allowedPort})
+	if m := r.recv(t); m.TID != 5 || !m.Ack || m.Error != "refused" {
 		t.Fatalf("unexpected reply: %+v", m)
 	}
 	if conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err == nil {
 		conn.Close()
 		t.Fatal("refused forward is listening")
 	}
-
-	if n := refused.Load(); n != 2 {
-		t.Fatalf("OnRefuse calls = %d, want 2", n)
+	if n := len(reasons); n != 1 {
+		t.Fatalf("OnRefuse calls for the forward = %d, want 1", n)
 	}
 }
 
