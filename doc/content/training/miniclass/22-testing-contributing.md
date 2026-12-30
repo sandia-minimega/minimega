@@ -21,14 +21,14 @@ script from Chapter 3.
 
 ## How the live tests run the sandwich
 
-The script `tests/live/run.sh` builds a small guest image, starts minimega from
-a Docker image, and boots a topology of 23 VMs. It then runs the Go tests in
-`tests/live/core/`. They send commands to minimega over the command socket, as
+`tests/live/run.sh` builds a small guest image, starts minimega from a Docker
+image, and boots the topology of one test group. It then runs the Go tests of
+that group, which send commands to minimega over the command socket, as
 `minimega -e` does.
 
-One phase of these tests, `DocsScripts`, runs the chapter scripts of this course
-with `read`. Open `tests/live/core/docs_test.go` and find the list
-`docsScripts`. The sandwich is one line of that list:
+The `docs` group runs the chapter scripts of this course with `read`, in its
+`DocsScripts` phase. Open `tests/live/docs/docs_test.go` and find the
+`docsScripts` list. The sandwich is one line of it:
 
 ```go
 {path: "03-router-sandwich", want: []string{"router | RUNNING | [net_left"}},
@@ -92,7 +92,8 @@ sandwich:
 
 ```bash
 docker build -t minimega:dev -f docker/Dockerfile .
-sudo LIVE_PULL=0 LIVE_TEST_ARGS='-test.run TestLive/DocsScripts/03-router-sandwich$' \
+sudo LIVE_PULL=0 LIVE_GROUP=docs \
+  LIVE_TEST_ARGS='-test.run TestLive/DocsScripts/03-router-sandwich$' \
   tests/live/run.sh minimega:dev
 ```
 
@@ -100,9 +101,8 @@ The run ends with `PASS` or `FAIL`. The output of the script is in
 `live-artifacts/docs-03-router-sandwich.txt`. If a check fails, compare that
 file with the texts in `want`.
 
-If you have no such host, CI runs the chapter scripts for you. It does so when a
-pull request changes a `.mm` script of the documentation or a file in
-`tests/live/`, and is not a draft.
+If you have no such host, CI runs the chapter scripts for any pull request that
+is not a draft and changes a documentation script or a file in `tests/live/`.
 
 ## Test one command without a VM
 

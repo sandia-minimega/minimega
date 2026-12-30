@@ -1,26 +1,28 @@
 name: Live Tests
 
 # End-to-end tests that run a real minimega deployment from a Docker image,
-# boot a 23-VM KVM topology (tests/live/core/topology.mm), and exercise it over the
-# command socket. See tests/live/README.md.
+# boot KVM VMs and containers, and exercise it over the command socket. See
+# tests/live/README.md.
 #
-# One job runs per test group: core, containers
-# (tests/live/containers/topology.mm), which runs containers next to a KVM VM,
-# and mesh (tests/live/mesh/topology.mm), which runs containers on two nodes.
+#   prepare        builds the image (when none is given), the guest image, and
+#                  the test binaries, once for all groups
+#   live           one job per test group, a directory under tests/live
+#   package-tests  the unit and root tests of the daemons (Tier 2)
+#   finish         merges the coverage, checks the floors, and saves the guest
+#
 # The containers job also checks with tests/live/stop.sh that the containers
 # stop with minimega in Docker; the DEB Build workflow checks it for systemd.
 #
 # Called by the Docker workflow: on master with the image it just pushed, on
-# pull requests with no image, so this job builds the checked-out code from
-# docker/Dockerfile and tests it in the same job. Run by hand (Actions > Live
-# Tests > Run workflow, or `gh workflow run live.yml --ref <branch>`), it
-# builds the dispatched branch the same way, so it works on a fork without a
-# pull request. Set "image" to test an existing image instead.
+# pull requests with no image, so this workflow builds the checked-out code
+# from docker/Dockerfile. Run by hand (Actions > Live Tests > Run workflow, or
+# `gh workflow run live.yml --ref <branch>`), it builds the dispatched branch
+# the same way, so it works on a fork without a pull request. Set "image" to
+# test an existing image instead.
 #
-# When it builds the image, the core job builds minimega and miniweb with
-# coverage counters (COVERAGE=1), runs the tests of the Tier 2 packages as
-# root, and fails when a package is under its floor in
-# .github/coverage-floors-tier2.yml. The other groups use a normal build.
+# When it builds the image, minimega and miniweb have coverage counters
+# (COVERAGE=1), and the finish job fails when a daemon is under its floor in
+# .github/coverage-floors-tier2.yml.
 
 on:
   workflow_call:
@@ -37,28 +39,29 @@ on:
         required: false
         default: ""
         type: string
+      screenshots:
+        description: Make the miniweb screenshots of the documentation (in the docs group's artifact)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   packages: read
 
+env:
+  IMAGE: ${{ inputs.image || 'minimega:live' }}
+  BUILD: ${{ inputs.image == '' }}
+
 jobs:
-  live:
-    name: Live tests (${{ matrix.group }})
+  prepare:
+    name: Build the image and the guest
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        # one job per test group, a directory under tests/live
-        group: [core, containers, mesh]
-    env:
-      LIVE_GROUP: ${{ matrix.group }}
-      IMAGE: ${{ inputs.image || 'minimega:live' }}
-      BUILD: ${{ inputs.image == '' }}
-      # the coverage build and the Tier 2 gate: only the core group, and only
-      # when this job builds the image
-      COVER: ${{ inputs.image == '' && matrix.group == 'core' }}
+    timeout-minutes: 45
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+      guest-key: ${{ steps.guest.outputs.cache-primary-key }}
+      guest-hit: ${{ steps.guest.outputs.cache-hit }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -67,23 +70,45 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The docs and images groups take about 17 minutes each, so a pull request
+      # runs them only when it is not a draft and it changes a documentation
+      # script, vmbetter or its configs, or the live tests.
+      - name: Choose the test groups
+        id: groups
+        env:
+          PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          PATHS: ^(doc/content/.*\.(mm|py)$|doc/content/articles/cc\.md$|misc/vmbetter|cmd/vmbetter/|internal/(nbd|vmconfig)/|tests/live/|\.github/workflows/live\.yml$)
+        run: |
+          groups='"core","containers","mesh"'
+          if [[ "$PULL_REQUEST" != "true" ]]; then
+            groups+=',"docs","images"'
+          elif [[ "$DRAFT" == "true" ]]; then
+            echo "draft pull request: skipping the docs and images groups"
+          else
+            # assigned first, so a failed git diff fails the step
+            changed="$(git diff --name-only "$BASE" HEAD)"
+            if grep -E "$PATHS" <<< "$changed"; then
+              echo "these files need the docs and images groups"
+              groups+=',"docs","images"'
+            else
+              echo "no changed file needs the docs and images groups"
+            fi
+          fi
+          echo "groups=[${groups}]" | tee -a "$GITHUB_OUTPUT"
+
       - name: Setup Go
         uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
 
-      - name: Check host support (KVM, Open vSwitch)
+      - name: Build the test binaries
         run: |
-          # GitHub-hosted Linux runners expose /dev/kvm; make it usable and
-          # load the Open vSwitch datapath the container's ovs-ctl needs.
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-          sudo modprobe openvswitch
-          lsmod | grep -E '^(kvm|openvswitch)'
-          nproc; free -h; df -h /
+          mkdir -p "$RUNNER_TEMP/bundle/tests"
+          # each group is a package; harness is their shared code
+          go list -tags live ./tests/live/... | grep -v '/harness$' |
+            xargs go test -c -tags live -o "$RUNNER_TEMP/bundle/tests/"
 
       - name: Build container image
         if: env.BUILD == 'true'
@@ -98,11 +123,24 @@ jobs:
           # run keeps them
           build-args: |
             CHECKS=${{ github.event_name == 'pull_request' && '0' || '1' }}
-            COVERAGE=${{ env.COVER == 'true' && '1' || '0' }}
+            COVERAGE=1
 
-      - name: Use the local image
+      - name: Save the image for the test jobs
         if: env.BUILD == 'true'
-        run: echo "LIVE_PULL=0" >> "$GITHUB_ENV"
+        run: |
+          docker save "$IMAGE" | zstd -T0 -3 -o "$RUNNER_TEMP/image.tar.zst"
+          ls -lh "$RUNNER_TEMP/image.tar.zst"
+
+      - name: Upload the image
+        if: env.BUILD == 'true'
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: live-image
+          path: ${{ runner.temp }}/image.tar.zst
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
 
       - name: Log in to GitHub Container Registry
         if: env.BUILD != 'true' && startsWith(env.IMAGE, 'ghcr.io/')
@@ -112,8 +150,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The guest changes when its configuration, run.sh, or the non-test code
-      # of vmbetter, vmconfig, or nbd changes, and once a week for Debian
+      # The guest changes when its configuration, guest.sh, or the non-test
+      # code of vmbetter, vmconfig, or nbd changes, and once a week for Debian
       # updates. A cached guest gets the agents of the image under test.
       # hashFiles ignores file modes.
       - name: Compute the guest cache key
@@ -127,120 +165,116 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/live-guest
-          key: live-guest-${{ steps.guest-week.outputs.week }}-${{ steps.guest-week.outputs.modes }}-${{ hashFiles('tests/live/image/**', 'tests/live/run.sh', 'cmd/vmbetter/**', 'internal/vmconfig/**', 'internal/nbd/**', '!**/*_test.go', '!**/testdata/**') }}
+          key: live-guest-${{ steps.guest-week.outputs.week }}-${{ steps.guest-week.outputs.modes }}-${{ hashFiles('tests/live/image/**', 'tests/live/guest.sh', 'cmd/vmbetter/**', 'internal/vmconfig/**', 'internal/nbd/**', '!**/*_test.go', '!**/testdata/**') }}
 
-      - name: Use the cached guest image
-        if: steps.guest.outputs.cache-hit == 'true'
-        run: |
-          echo "LIVE_GUEST_DIR=${{ runner.temp }}/live-guest" >> "$GITHUB_ENV"
-          echo "LIVE_GUEST_AGENTS=1" >> "$GITHUB_ENV"
-
-      - name: Build test binary
-        run: go test -c -tags live -o "${{ runner.temp }}/live.test" "./tests/live/${LIVE_GROUP}"
-
-      # The documentation scripts take about 14 minutes, so a pull request
-      # runs them only when it is not a draft and it changes a script or the
-      # live tests.
-      - name: Choose the documentation scripts
-        if: github.event_name == 'pull_request'
+      - name: Build the guest image, or update its agents
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          DRAFT: ${{ github.event.pull_request.draft }}
+          MODE: ${{ steps.guest.outputs.cache-hit == 'true' && 'agents' || 'build' }}
         run: |
-          changed="$(git diff --name-only "$BASE" HEAD)"
-          if [[ "$DRAFT" == "true" ]]; then
-            echo "LIVE_DOCS_SKIP=1" >> "$GITHUB_ENV"
-            echo "the pull request is a draft, so the job skips the documentation scripts"
-          elif grep -qE '^(doc/content/.*\.mm$|tests/live/|\.github/workflows/live\.yml$)' <<< "$changed"; then
-            echo "the pull request changes a documentation script or the live tests"
-          else
-            echo "LIVE_DOCS_SKIP=1" >> "$GITHUB_ENV"
-            echo "the pull request changes no documentation script or live test, so the job skips the scripts"
-          fi
+          sudo tests/live/guest.sh "$MODE" "$IMAGE" "$RUNNER_TEMP/live-guest"
+          mkdir -p "$RUNNER_TEMP/bundle/guest"
+          cp "$RUNNER_TEMP"/live-guest/live.{kernel,initrd} "$RUNNER_TEMP/bundle/guest/"
+
+      - name: Upload the guest image and the test binaries
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: live-bundle
+          path: ${{ runner.temp }}/bundle
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  live:
+    name: Live tests (${{ matrix.group }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.prepare.outputs.groups) }}
+    env:
+      LIVE_GROUP: ${{ matrix.group }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check host support (KVM, Open vSwitch)
+        run: |
+          # GitHub-hosted Linux runners expose /dev/kvm; make it usable and
+          # load the Open vSwitch datapath the container's ovs-ctl needs.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          sudo modprobe openvswitch
+          lsmod | grep -E '^(kvm|openvswitch)'
+          nproc; free -h; df -h /
+
+      - name: Download the guest image and the test binaries
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: live-bundle
+          path: ${{ runner.temp }}/bundle
+
+      - name: Download the image
+        if: env.BUILD == 'true'
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: live-image
+          path: ${{ runner.temp }}/image
+
+      - name: Load the image
+        if: env.BUILD == 'true'
+        run: |
+          zstd -dc "$RUNNER_TEMP/image/image.tar.zst" | docker load
+          rm "$RUNNER_TEMP/image/image.tar.zst"
+          echo "LIVE_PULL=0" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        if: env.BUILD != 'true' && startsWith(env.IMAGE, 'ghcr.io/')
+        uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run live tests
         env:
+          LIVE_GUEST_DIR: ${{ runner.temp }}/bundle/guest
+          LIVE_TEST_BIN: ${{ runner.temp }}/bundle/tests/${{ matrix.group }}.test
+          LIVE_ARTIFACTS: ${{ github.workspace }}/live-artifacts
           # a coverage build writes the counters of minimega and miniweb here
-          LIVE_COVERDIR: ${{ env.COVER == 'true' && format('{0}/live-cover', runner.temp) || '' }}
+          LIVE_COVERDIR: ${{ env.BUILD == 'true' && format('{0}/live-cover', runner.temp) || '' }}
+          LIVE_SCREENSHOTS: ${{ inputs.screenshots && matrix.group == 'docs' && '1' || '0' }}
         run: |
-          docs=()
-          [[ "${LIVE_DOCS_SKIP:-}" == "1" ]] && docs=(LIVE_DOCS_DIR=)
-          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GROUP,LIVE_GUEST_DIR,LIVE_GUEST_AGENTS,LIVE_COVERDIR \
-            "${docs[@]}" \
-            LIVE_TEST_BIN="${{ runner.temp }}/live.test" \
-            LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" \
+          # artifacts do not keep file modes
+          chmod +x "$LIVE_TEST_BIN"
+          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_GROUP,LIVE_GUEST_DIR,LIVE_TEST_BIN,LIVE_ARTIFACTS,LIVE_COVERDIR,LIVE_SCREENSHOTS \
             tests/live/run.sh "$IMAGE"
 
       - name: Check that containers stop with minimega
         if: matrix.group == 'containers'
         run: |
           for mode in docker docker-host-cgroupns; do
-            sudo LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" tests/live/stop.sh "$mode" "$IMAGE"
+            sudo LIVE_ARTIFACTS="$PWD/live-artifacts" tests/live/stop.sh "$mode" "$IMAGE"
           done
 
       - name: Fix artifact permissions
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" live-artifacts "$RUNNER_TEMP/live-cover" || true
 
-      - name: Stage the guest image for the cache
-        # a manual run can test an image whose vmbetter differs from the checkout
-        if: success() && steps.guest.outputs.cache-hit != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.image != '')
-        run: |
-          mkdir -p "${{ runner.temp }}/live-guest"
-          cp live-artifacts/guest/live.kernel live-artifacts/guest/live.initrd "${{ runner.temp }}/live-guest/"
-
-      - name: Save the guest image
-        # a manual run can test an image whose vmbetter differs from the checkout
-        if: success() && steps.guest.outputs.cache-hit != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.image != '')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: ${{ runner.temp }}/live-guest
-          key: ${{ steps.guest.outputs.cache-primary-key }}
-
-      # The Tier 2 gate needs the coverage build, so it runs only in the core
-      # job, and only when this job built the image. The test tools come after
-      # the live run, because their Open vSwitch would compete with the one in
-      # the container.
-      - name: Merge the live coverage
-        if: success() && env.COVER == 'true'
-        run: |
-          mkdir -p live-coverage/counters
-          go tool covdata merge -i="$RUNNER_TEMP/live-cover" -o=live-coverage/counters
-          go tool covdata textfmt -i=live-coverage/counters -o=live-coverage/live.out \
-            -pkg=github.com/sandia-minimega/minimega/v2/cmd/minimega,github.com/sandia-minimega/minimega/v2/cmd/miniweb
-          # only the daemon runs miniweb, so its counters show that it exited
-          # and was not killed
-          grep -qE '/v2/cmd/miniweb/[^/]+\.go:.* [1-9][0-9]*$' live-coverage/live.out \
-            || { echo "::error::no live coverage for cmd/miniweb"; exit 1; }
-
-      - name: Install the test tools
-        if: success() && env.COVER == 'true'
-        run: ./scripts/ci-test-deps.bash
-
-      - name: Run the Tier 2 package tests
-        if: success() && env.COVER == 'true'
-        run: ./scripts/test-privileged.bash live-coverage/tier2.out cmd/minimega cmd/miniccc cmd/miniweb cmd/minirouter cmd/rond
-
-      - name: Check the Tier 2 coverage floors
-        if: success() && env.COVER == 'true'
-        run: |
-          {
-            echo "## Tier 2 coverage (package tests and live)"
-            echo
-            ./scripts/coverage.bash live-coverage/tier2.out live-coverage/live.out
-          } >> "$GITHUB_STEP_SUMMARY"
-          go run github.com/vladopajic/go-test-coverage/v2@v2.18.3 \
-            --config=.github/coverage-floors-tier2.yml \
-            --profile=live-coverage/tier2.out,live-coverage/live.out
-
-      - name: Upload the coverage
-        if: ${{ !cancelled() && env.COVER == 'true' }}
+      - name: Upload the coverage counters
+        if: success() && env.BUILD == 'true'
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: live-coverage
-          path: live-coverage
-          retention-days: 14
-          if-no-files-found: warn
+          name: live-cover-${{ matrix.group }}
+          path: ${{ runner.temp }}/live-cover
+          retention-days: 3
+          if-no-files-found: error
           overwrite: true
 
       - name: Upload artifacts
@@ -252,4 +286,126 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
           # a second attempt of the job replaces the artifact of the first
+          overwrite: true
+
+  package-tests:
+    name: Tier 2 package tests
+    if: inputs.image == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install the test tools
+        run: ./scripts/ci-test-deps.bash
+
+      - name: Run the Tier 2 package tests
+        run: ./scripts/test-privileged.bash tier2.out cmd/minimega cmd/miniccc cmd/miniweb cmd/minirouter cmd/rond
+
+      - name: Upload the profile
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: live-tier2-profile
+          path: tier2.out
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  finish:
+    name: Check the coverage and save the guest
+    needs: [prepare, live, package-tests]
+    # package-tests does not run for an existing image
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # a manual run can test an image whose vmbetter differs from the checkout
+    env:
+      SAVE_GUEST: ${{ needs.prepare.outputs.guest-hit != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.image != '') }}
+    steps:
+      # only a guest that passed the tests goes into the cache
+      - name: Download the guest image
+        if: env.SAVE_GUEST == 'true'
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: live-bundle
+          path: ${{ runner.temp }}/bundle
+
+      - name: Stage the guest image for the cache
+        if: env.SAVE_GUEST == 'true'
+        run: mv "$RUNNER_TEMP/bundle/guest" "$RUNNER_TEMP/live-guest"
+
+      - name: Save the guest image
+        if: env.SAVE_GUEST == 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/live-guest
+          key: ${{ needs.prepare.outputs.guest-key }}
+
+      - name: Checkout
+        if: env.BUILD == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        if: env.BUILD == 'true'
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Download the coverage counters
+        if: env.BUILD == 'true'
+        uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: live-cover-*
+          path: ${{ runner.temp }}/live-cover
+
+      - name: Download the profile of the package tests
+        if: env.BUILD == 'true'
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: live-tier2-profile
+          path: live-coverage
+
+      - name: Merge the live coverage
+        if: env.BUILD == 'true'
+        run: |
+          mkdir -p live-coverage/counters
+          dirs="$(printf '%s,' "$RUNNER_TEMP"/live-cover/live-cover-*)"
+          go tool covdata merge -i="${dirs%,}" -o=live-coverage/counters
+          go tool covdata textfmt -i=live-coverage/counters -o=live-coverage/live.out \
+            -pkg=github.com/sandia-minimega/minimega/v2/cmd/minimega,github.com/sandia-minimega/minimega/v2/cmd/miniweb
+          # only the daemon runs miniweb, so its counters show that it exited
+          # and was not killed
+          grep -qE '/v2/cmd/miniweb/[^/]+\.go:.* [1-9][0-9]*$' live-coverage/live.out \
+            || { echo "::error::no live coverage for cmd/miniweb"; exit 1; }
+
+      - name: Check the Tier 2 coverage floors
+        if: env.BUILD == 'true'
+        run: |
+          {
+            echo "## Tier 2 coverage (package tests and live)"
+            echo
+            ./scripts/coverage.bash live-coverage/tier2.out live-coverage/live.out
+          } >> "$GITHUB_STEP_SUMMARY"
+          go run github.com/vladopajic/go-test-coverage/v2@v2.18.3 \
+            --config=.github/coverage-floors-tier2.yml \
+            --profile=live-coverage/tier2.out,live-coverage/live.out
+
+      - name: Upload the coverage
+        if: ${{ !cancelled() && env.BUILD == 'true' }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: live-coverage
+          path: live-coverage
+          retention-days: 14
+          if-no-files-found: warn
           overwrite: true

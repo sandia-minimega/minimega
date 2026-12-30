@@ -7,7 +7,7 @@
 // Package mesh checks a namespace that spans two minimega nodes (see
 // topology.mm and setup.sh): scheduling onto the peer, a tar: container
 // filesystem that only the first node has, and a named pipe between guests on
-// different nodes.
+// different nodes. It also runs chapter 20 of the training course.
 package mesh
 
 import (
@@ -24,10 +24,10 @@ import (
 	"github.com/sandia-minimega/minimega/v2/tests/live/harness"
 )
 
-const head = "minimega"
+const head = "node1"
 
 var (
-	peer      = envOr("LIVE_PEER_HOST", "minimega-peer")
+	peer      = envOr("LIVE_PEER_HOST", "node2")
 	peerFiles = os.Getenv("LIVE_PEER_FILES")
 )
 
@@ -68,6 +68,8 @@ func TestLive(t *testing.T) {
 		p("PeerExtracted", testPeerExtracted, "Placement"),
 		p("Running", testRunning, "Placement"),
 		p("CCPipe", testCCPipe, "Running"),
+		p("Clusters", testClusters, "Mesh"),
+		p("ClustersClear", testClustersClear, "Clusters"),
 		p("ClearNamespace", testClearNamespace),
 	})
 }
@@ -90,11 +92,9 @@ func testMesh(t *testing.T) {
 }
 
 func testNamespace(t *testing.T) {
-	hosts := harness.MustText(t, "ns hosts")
-	for _, h := range []string{head, peer} {
-		if !strings.Contains(hosts, h) {
-			t.Errorf("ns hosts = %q, missing %v", hosts, h)
-		}
+	// the short form of node1 and node2
+	if got, want := strings.TrimSpace(harness.MustText(t, "ns hosts")), "node[1-2]"; got != want {
+		t.Errorf("ns hosts = %q, want %q", got, want)
 	}
 }
 

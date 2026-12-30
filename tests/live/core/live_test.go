@@ -143,9 +143,6 @@ func TestLive(t *testing.T) {
 		// a second mesh node pulling files with iomeshage
 		p("FileTransfer", testFileTransfer, version),
 
-		// example scripts of the documentation, in their own namespaces
-		p("DocsScripts", testDocsScripts, version),
-
 		// teardown
 		p("ClearNamespace", testClearNamespace, version),
 	})
@@ -2165,6 +2162,15 @@ echo %v | passwordify -keys passwordify.keys live-ssh.initrd live-pw.initrd`, di
 // --- teardown ----------------------------------------------------------------
 
 func testClearNamespace(t *testing.T) {
+	// a VM runs as kvm, or with LIVE_QEMU as qemu-system-x86_64
+	vmProcesses := func() string {
+		out, _ := harness.InContainer(t, "pgrep", "-c", "^(kvm|qemu)")
+		return strings.TrimSpace(out)
+	}
+	if n := vmProcesses(); n == "0" || n == "" {
+		t.Errorf("%q VM processes before the clear, want some", n)
+	}
+
 	if _, err := harness.Raw("clear namespace " + harness.Namespace); err != nil {
 		t.Fatalf("clear namespace: %v", err)
 	}
@@ -2183,9 +2189,8 @@ func testClearNamespace(t *testing.T) {
 	}
 
 	harness.Eventually(t, time.Minute, time.Second, func() error {
-		out, _ := harness.InContainer(t, "pgrep", "-c", "qemu")
-		if n := strings.TrimSpace(out); n != "0" && n != "" {
-			return fmt.Errorf("%v qemu processes still running", n)
+		if n := vmProcesses(); n != "0" {
+			return fmt.Errorf("%q VM processes still running, want 0", n)
 		}
 		out, err := harness.InContainer(t, "ovs-vsctl", "list-ports", "mega_bridge")
 		if err == nil && strings.TrimSpace(out) != "" {

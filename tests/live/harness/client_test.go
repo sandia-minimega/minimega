@@ -88,6 +88,8 @@ type mmModel struct {
 	filter, prefix string
 	commands       [][]string       // the rows of "cc commands"
 	exit           func(string) int // the exit code of a script
+	// answer, if set, answers each command line in place of run
+	answer func(string) minicli.Responses
 }
 
 // startModel starts a model and connects the harness to it until the end of the
@@ -169,7 +171,12 @@ func (m *mmModel) serve(c net.Conn) {
 		}
 		m.mu.Lock()
 		m.lines = append(m.lines, req.Command)
-		resps := m.run(strings.TrimPrefix(req.Command, "namespace live "))
+		var resps minicli.Responses
+		if m.answer != nil {
+			resps = m.answer(req.Command)
+		} else {
+			resps = m.run(strings.TrimPrefix(req.Command, "namespace live "))
+		}
 		m.mu.Unlock()
 		// one message for each host
 		for i, r := range resps {

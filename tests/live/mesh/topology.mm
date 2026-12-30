@@ -8,8 +8,8 @@
 #
 # Requirements (staged by tests/live/run.sh and tests/live/mesh/setup.sh):
 #   - live/containerfs.tar.gz in the first node's files directory (-filepath)
-#   - the first node is "minimega" and the second, already in the mesh, is
-#     "minimega-peer" (used by "ns add-hosts" and "vm config schedule")
+#   - the first node is "node1" and the second, already in the mesh, is
+#     "node2" (used by "ns add-hosts" and "vm config schedule")
 #
 # Remove everything it creates with:
 #   clear namespace live
@@ -17,17 +17,17 @@
 namespace live
 
 ns queueing true
-ns add-hosts minimega,minimega-peer
+ns add-hosts node1,node2
 
 clear vm config
 vm config filesystem tar:live/containerfs.tar.gz
 vm config init /usr/local/sbin/live-container host
 vm config memory 128
 
-vm config schedule minimega
+vm config schedule node1
 vm launch container ct-head[1-2]
 
-vm config schedule minimega-peer
+vm config schedule node2
 vm launch container ct-peer[1-2]
 
 vm launch

@@ -151,7 +151,7 @@ These checks in the Test and Live Tests workflows also fail a pull request:
 | `Check for dead code` step | A function in `cmd/` or `internal/` that no program and no test reaches | Remove the function. If an open pull request needs it, add it to `scripts/deadcode-allow.txt` with the number of that pull request. |
 | `Check for dead code` step | An entry of `scripts/deadcode-allow.txt` that is in use or gone | Remove the entry. |
 | `Check Coverage Floors` job | A library or a tool under its floor in `.github/coverage-floors.yml` | Add tests for the code that you changed. |
-| `Live tests (core)` job | A daemon under its floor in `.github/coverage-floors-tier2.yml` | Add unit, root, or live tests for the code that you changed. |
+| `Check the coverage and save the guest` job | A daemon under its floor in `.github/coverage-floors-tier2.yml` | Add unit, root, or live tests for the code that you changed. |
 
 Do not lower a floor to make a check pass. When your tests raise the coverage of
 a package, raise its floor.
