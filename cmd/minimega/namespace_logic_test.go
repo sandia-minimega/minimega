@@ -223,7 +223,7 @@ func TestSaveNameLoads(t *testing.T) {
 		for _, abs := range []bool{false, true} {
 			t.Run(fmt.Sprint(strconv.QuoteToASCII(name), " ", abs), func(t *testing.T) {
 				vm, rec := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
-				vm.Disks = DiskConfigs{{Path: "/one.qc2", Interface: "ahci"}, {Path: "/two disks.qc2", Cache: "none"}}
+				cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2", Interface: "ahci"}, DiskConfig{Path: "/two disks.qc2", Cache: "none"})
 				t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
 
 				arg, dir := name, filepath.Join(*f_iomBase, "saved", name)
@@ -285,7 +285,8 @@ func TestSaveLoadedVM(t *testing.T) {
 		t.Run(fmt.Sprint(len(disks), " disks"), func(t *testing.T) {
 			vm, _ := nsTKVM(t, ns, i, "x", VM_RUNNING, nsTBlockHandler(i))
 			t.Cleanup(func() { ns.VMs.m = map[int]VM{} })
-			vm.Disks, vm.Memory, vm.CPU = disks, 4096, "cpu1"
+			cfTSnapshots(t, vm, disks...)
+			vm.Memory, vm.CPU = 4096, "cpu1"
 
 			first := fmt.Sprint("a b", i)
 			runCmdOK(t, ns, fmt.Sprintf("ns save %q", first))
@@ -298,7 +299,8 @@ func TestSaveLoadedVM(t *testing.T) {
 				specs[j] = quoteArg(s)
 			}
 			runCmdOK(t, ns, "vm config disks "+strings.Join(specs, " "))
-			vm.MigratePath, vm.Disks = ns.vmConfig.MigratePath, ns.vmConfig.Disks
+			cfTSnapshots(t, vm, ns.vmConfig.Disks...)
+			vm.MigratePath = ns.vmConfig.MigratePath
 			if want := filepath.Join(*f_iomBase, "saved", first, "x.state"); vm.MigratePath != want || len(vm.Disks) != len(disks) {
 				t.Fatalf("the loaded VM has the state %q and the disks %v, want %q and %d disks", vm.MigratePath, vm.Disks, want, len(disks))
 			}
@@ -331,6 +333,35 @@ func TestSaveLoadedVM(t *testing.T) {
 				t.Error("the save changed the configuration of the VM")
 			}
 		})
+	}
+}
+
+// Bug: the networks of a VM with a disconnected interface did not load from the
+// script of "ns save", so the VM had no interfaces.
+func TestSaveDisconnectedLoads(t *testing.T) {
+	ns := nsTNew(t, "saved")
+	useEmptyMesh(t)
+
+	vm, _ := nsTKVM(t, ns, 1, "x", VM_RUNNING, nsTBlockHandler(1))
+	vm.Networks = NetConfigs{
+		{VLAN: DisconnectedVLAN, MAC: "00:00:00:00:00:0a", Driver: DefaultKVMDriver},
+		{Alias: "100", VLAN: 100, Bridge: DefaultBridge, MAC: "00:00:00:00:00:0b", Driver: DefaultKVMDriver},
+		{VLAN: DisconnectedVLAN, MAC: "00:00:00:00:00:0c", Driver: DefaultKVMDriver, QinQ: true},
+	}
+	runCmdOK(t, ns, "ns save one")
+
+	b, err := os.ReadFile(filepath.Join(*f_iomBase, "saved", "one", "launch.mm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "vm config networks ") {
+			runCmdOK(t, ns, line)
+		}
+	}
+	if diff := cmp.Diff(vm.Networks, ns.vmConfig.Networks); diff != "" {
+		t.Errorf("networks from the script (-want +got):\n%s", diff)
 	}
 }
 
@@ -882,6 +913,108 @@ func TestClearNamespace(t *testing.T) {
 			t.Errorf("errors in the log: %q, want none for a mirror that is gone", got)
 		}
 	})
+}
+
+// nsTKillVM is a paused container that ends in the state after, and gives err, when
+// it is killed.
+type nsTKillVM struct {
+	*ContainerVM
+	after VMState
+	err   error
+}
+
+func (v *nsTKillVM) Kill() error {
+	v.State = v.after
+	return v.err
+}
+
+func nsTAddKillVM(t *testing.T, ns *Namespace, after VMState, err error) *nsTKillVM {
+	t.Helper()
+
+	vm := &nsTKillVM{ContainerVM: nsTVM(1, ns.Name, "ct"), after: after, err: err}
+	vm.instancePath = filepath.Join(t.TempDir(), "1")
+	ns.VMs.m[1] = vm
+	return vm
+}
+
+// Bug: "clear namespace" removed a namespace with a container that refused the
+// kill, so no command could reach the container.
+func TestClearNamespaceKillRefused(t *testing.T) {
+	ns := nsTNew(t, "stuck")
+	if err := SetNamespace(ns.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := vlans.AddAlias(ns.Name, "lan", 150); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { vlans.Delete("stuck", "") })
+	vm := nsTAddKillVM(t, ns, VM_PAUSED, errors.New("unable to thaw container"))
+
+	for i := range 2 {
+		if got, want := runCmdErr(t, nil, "clear namespace stuck"), "unable to kill all VMs: unable to thaw container"; got != want {
+			t.Errorf("error = %q, want %q", got, want)
+		}
+		if got := GetNamespace(); got != ns {
+			t.Fatalf("active namespace = %v, want stuck", got)
+		}
+		if ns.FindVM("ct") == nil {
+			t.Error("the namespace lost its VM")
+		}
+		if _, err := vlans.GetVLAN("stuck", "lan"); err != nil {
+			t.Errorf("the namespace lost its VLAN: %v", err)
+		}
+		// a stopped counter gives only 0
+		if got := []int{ns.vmID.Next(), ns.counter.Next()}; !slices.Equal(got, []int{i, i}) {
+			t.Errorf("VM and capture counters = %v, want %v of each", got, i)
+		}
+	}
+
+	// the thaw works now
+	vm.after, vm.err = VM_QUIT, nil
+	runCmdOK(t, nil, "clear namespace stuck")
+	if got := ListNamespaces(); !slices.Equal(got, []string{DefaultNamespace}) {
+		t.Errorf("namespaces = %v, want only %v", got, DefaultNamespace)
+	}
+	if got := nsTActive(t); !slices.Equal(got, []string{DefaultNamespace}) {
+		t.Errorf("active namespaces = %v, want %v", got, DefaultNamespace)
+	}
+}
+
+// The kill of a VM that exits at the same time gives an error, but the VM is dead.
+func TestClearNamespaceVMExits(t *testing.T) {
+	ns := nsTNew(t, "exits")
+	nsTAddKillVM(t, ns, VM_QUIT, errors.New("invalid VM state to kill"))
+
+	runCmdOK(t, nil, "clear namespace exits")
+	if got := ListNamespaces(); slices.Contains(got, "exits") {
+		t.Errorf("namespaces = %v, want no exits", got)
+	}
+}
+
+// Bug: one namespace that could not be destroyed kept the namespaces after it.
+func TestDestroyAllNamespacesErrors(t *testing.T) {
+	nsTRegistry(t)
+	for _, name := range []string{"a", "b", "c", "d"} {
+		GetOrCreateNamespace(name)
+	}
+	nsTAddKillVM(t, GetOrCreateNamespace("a"), VM_PAUSED, errors.New("unable to thaw container"))
+	GetOrCreateNamespace("c").scheduleStats = []*scheduleStat{{state: SchedulerRunning}}
+	if err := SetNamespace("b"); err != nil {
+		t.Fatal(err)
+	}
+
+	err := DestroyNamespace(Wildcard)
+	for _, want := range []string{"namespace a: unable to kill all VMs: unable to thaw container", "namespace c: scheduler still running"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want one with %q", err, want)
+		}
+	}
+	if got, want := ListNamespaces(), []string{"a", "c", DefaultNamespace}; !slices.Equal(got, want) {
+		t.Errorf("namespaces = %v, want %v", got, want)
+	}
+	if got := nsTActive(t); !slices.Equal(got, []string{DefaultNamespace}) {
+		t.Errorf("active namespaces = %v, want %v", got, DefaultNamespace)
+	}
 }
 
 func TestDestroyUnknownNamespace(t *testing.T) {
@@ -1490,8 +1623,8 @@ func TestVMConfigSpecs(t *testing.T) {
 	}
 }
 
-// nsTBlockHandler is a QMP handler for a VM with a disk in its folder. Each
-// command in fail gets an error.
+// nsTBlockHandler is a QMP handler for a VM with the snapshots of two disks in
+// its folder. Each command in fail gets an error.
 func nsTBlockHandler(id int, fail ...string) func(map[string]interface{}) interface{} {
 	return func(cmd map[string]interface{}) interface{} {
 		name, _ := cmd["execute"].(string)
@@ -1499,10 +1632,14 @@ func nsTBlockHandler(id int, fail ...string) func(map[string]interface{}) interf
 		case slices.Contains(fail, name):
 			return map[string]interface{}{"error": map[string]interface{}{"class": "GenericError", "desc": "failed"}}
 		case name == "query-block":
-			return ret([]interface{}{map[string]interface{}{
-				"device":   "drive0",
-				"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/%d/disk0", *f_base, id)},
-			}})
+			var devs []interface{}
+			for i := range 2 {
+				devs = append(devs, map[string]interface{}{
+					"device":   fmt.Sprintf("drive%d", i),
+					"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/%d/disk-%d.qcow2", *f_base, id, i)},
+				})
+			}
+			return ret(devs)
 		case name == "query-block-jobs":
 			return ret([]interface{}{})
 		}
@@ -1513,7 +1650,7 @@ func nsTBlockHandler(id int, fail ...string) func(map[string]interface{}) interf
 func TestSave(t *testing.T) {
 	ns := nsTNew(t, "save")
 	vm, rec := nsTKVM(t, ns, 1, "vm-k", VM_RUNNING, nsTBlockHandler(1))
-	vm.Disks = DiskConfigs{{Path: "/one.qc2"}, {Path: "/two.qc2"}}
+	cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2"}, DiskConfig{Path: "/two.qc2"})
 	ns.VMs.m[2] = nsTVM(2, ns.Name, "vm-c")
 	ns.VMs.m[3] = &AndroidVM{
 		BaseVM:        &BaseVM{ID: 3, Name: "vm-a", Namespace: ns.Name, Host: hostname, Type: ANDROID, State: VM_QUIT, BaseConfig: nsTBase()},
@@ -1574,8 +1711,8 @@ func TestSave(t *testing.T) {
 				t.Errorf("the script does not launch the queued VMs:\n%s", b)
 			}
 
-			if n := len(rec.executed("drive-backup")) - backups; n != 1 {
-				t.Errorf("the save made %d disk copies, want 1", n)
+			if n := len(rec.executed("drive-backup")) - backups; n != 2 {
+				t.Errorf("the save made %d disk copies, want 2", n)
 			}
 			if n := len(rec.executed("migrate")) - migrates; n != 1 {
 				t.Errorf("the save made %d state copies, want 1", n)
@@ -1608,6 +1745,30 @@ func TestSaveNoHosts(t *testing.T) {
 type nsTCloseError struct{ io.Writer }
 
 func (nsTCloseError) Close() error { return errors.New("close failed") }
+
+// A save of a VM with "snapshot false" names the disk that it does not copy.
+func TestSaveNoSnapshot(t *testing.T) {
+	ns := nsTNew(t, "nosnap")
+	for i, name := range []string{"a", "b"} {
+		vm, _ := nsTKVM(t, ns, i+1, name, VM_PAUSED, nsTBlockHandler(i+1))
+		vm.Snapshot, vm.Disks = false, DiskConfigs{{Path: "/" + name + ".qc2"}}
+	}
+
+	resp := runCmd(t, ns, "ns save s")[0]
+	saved := filepath.Join(*f_iomBase, "saved", "s")
+	got := strings.Split(resp.Response, "\n")
+	slices.Sort(got)
+	want := []string{
+		"disk /a.qc2 of VM a is not a snapshot, so vm save does not copy it: copy it to " + saved + "/a.hdd while the VM is paused",
+		"disk /b.qc2 of VM b is not a snapshot, so vm save does not copy it: copy it to " + saved + "/b.hdd while the VM is paused",
+	}
+	if diff := cmp.Diff(want, got); diff != "" || resp.Error != "" {
+		t.Errorf("error %q, warnings (-want +got):\n%s", resp.Error, diff)
+	}
+	if b, err := os.ReadFile(filepath.Join(saved, "launch.mm")); err != nil || !strings.Contains(string(b), "vm config disks file:saved/s/a.hdd") {
+		t.Errorf("the script does not name the copy: %v\n%s", err, b)
+	}
+}
 
 func TestSaveErrors(t *testing.T) {
 	ns := nsTNew(t, "saveerr")
@@ -1647,7 +1808,7 @@ func TestSaveErrors(t *testing.T) {
 		}, "namespace save does not support VM type"},
 		{"disk copy", "disk", func(t *testing.T) {
 			vm, _ := nsTKVM(t, ns, 1, "x", VM_PAUSED, nsTBlockHandler(1, "drive-backup"))
-			vm.Disks = DiskConfigs{{Path: "/one.qc2"}}
+			cfTSnapshots(t, vm, DiskConfig{Path: "/one.qc2"})
 		}, "error in qmp SaveDisk"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1698,7 +1859,7 @@ func TestStart(t *testing.T) {
 		{"error, all", VM_ERROR, Wildcard, "", nil, 0, VM_ERROR, ""},
 		{"affinity", VM_BUILDING, "x", "exit 0", nil, 1, VM_RUNNING, ""},
 		{"affinity fails", VM_BUILDING, "x", "echo bad mask; exit 1", nil, 0, VM_BUILDING, "bad mask"},
-		{"cont fails", VM_PAUSED, "x", "", []string{"cont"}, 1, VM_ERROR, "unable to start"},
+		{"cont fails", VM_PAUSED, "x", "", []string{"cont"}, 1, VM_PAUSED, "unable to start"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns := nsTNew(t, "start")

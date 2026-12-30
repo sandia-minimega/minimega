@@ -10,9 +10,23 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// CreateBondName will return the next created tap name from the name channel
-func (b *Bridge) CreateBondName() string {
-	return <-b.bondChan
+// nextBondName returns the next generated name that no bond, tap, or trunk on
+// any bridge uses. Assumes bridgeLock is held.
+func (b *Bridge) nextBondName() string {
+	for {
+		name := <-b.bondChan
+
+		var used bool
+		for _, br := range b.bridges {
+			_, bond := br.bonds[name]
+			_, tap := br.taps[name]
+			used = used || bond || tap || br.trunks[name]
+		}
+
+		if !used {
+			return name
+		}
+	}
 }
 
 func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[string]int, vlan int) (string, error) {
@@ -20,7 +34,7 @@ func (b *Bridge) AddBond(name, mode, lacp string, fallback bool, interfaces map[
 	defer bridgeLock.Unlock()
 
 	if name == "" {
-		name = b.CreateBondName()
+		name = b.nextBondName()
 	}
 
 	log.Info("adding bond %v on bridge %v", name, b.Name)

@@ -231,6 +231,9 @@ func (n *Namespace) String() string {
 	return n.Name
 }
 
+// Destroy stops all that the namespace runs, and removes its VMs, taps, and VLANs.
+// When a VM refuses the kill, Destroy returns an error and the namespace can
+// still be used.
 func (n *Namespace) Destroy() error {
 	log.Info("destroying namespace: %v", n.Name)
 
@@ -243,8 +246,6 @@ func (n *Namespace) Destroy() error {
 		}
 	}
 
-	n.vmID.Stop()
-
 	// unmount
 	n.clearCCMount("")
 
@@ -253,7 +254,6 @@ func (n *Namespace) Destroy() error {
 	if err := n.captures.StopAll(); err != nil {
 		log.Error("unable to stop captures: %v", err)
 	}
-	n.counter.Stop()
 
 	// Stop VNC record/replay
 	n.Recorder.Clear()
@@ -265,8 +265,19 @@ func (n *Namespace) Destroy() error {
 		log.Error("unable to delete mirrors: %v", err)
 	}
 
-	// Kill and flush all the VMs
-	n.Kill(Wildcard)
+	// Kill all the VMs. Killing a VM that is already exiting also returns an
+	// error, so fail only if a VM still has a process.
+	if err := n.Kill(Wildcard); err != nil {
+		if n.hasKillable() {
+			return fmt.Errorf("unable to kill all VMs: %w", err)
+		}
+		log.Warn("killing VMs of namespace %v: %v", n.Name, err)
+	}
+
+	// a stopped counter returns only 0, so stop them once the namespace must go
+	n.vmID.Stop()
+	n.counter.Stop()
+
 	n.flushAll(n.ccServer)
 
 	// Stop ron server
@@ -1023,7 +1034,8 @@ func (n *Namespace) processVMDisks(vals []string) error {
 }
 
 // processVMNets parses a list of netspecs using processVMNet and updates the
-// active vmConfig.
+// active vmConfig. As in ReadFieldConfig, a MAC with no VLAN on the default bridge
+// is a disconnected interface.
 //
 // LOCK: The caller should call vlanUseLock.Use and end the use after it stores
 // the NetConfigs.
@@ -1047,13 +1059,18 @@ func (n *Namespace) parseVMNets(vals []string) ([]NetConfig, error) {
 			return nil, err
 		}
 
+		if nic.Alias == "" && nic.Bridge == DefaultBridge && nic.MAC != "" {
+			nic.VLAN, nic.Bridge = DisconnectedVLAN, ""
+			res = append(res, *nic)
+			continue
+		}
+
 		vlan, err := lookupVLAN(n.Name, nic.Alias)
 		if err != nil {
 			return nil, err
 		}
 
 		nic.VLAN = vlan
-		nic.Raw = spec
 		res = append(res, *nic)
 	}
 
@@ -1091,6 +1108,33 @@ func (n *Namespace) processVMNets(vals []string) error {
 	}
 
 	n.setVMNetworks(nics)
+	return nil
+}
+
+// cloneVMNets sets the networks of the active vmConfig to a copy of a VM's. It
+// looks up each VLAN again, because the VM can stop using its VLANs.
+func (n *Namespace) cloneVMNets(nics NetConfigs) error {
+	done := vlanUseLock.Use()
+	defer done()
+
+	res := NetConfigs{}
+
+	for _, nic := range nics {
+		nic = nic.config()
+
+		if nic.VLAN != DisconnectedVLAN {
+			vlan, err := lookupVLAN(n.Name, nic.Alias)
+			if err != nil {
+				return err
+			}
+
+			nic.VLAN = vlan
+		}
+
+		res = append(res, nic)
+	}
+
+	n.setVMNetworks(res)
 	return nil
 }
 
@@ -1152,8 +1196,8 @@ func checkSaveName(name string, vms []VM) error {
 // files saved. Container and Android VMs are saved as configuration only.
 // Android Emulator runtime state, AVD data changes, and guest-side network
 // configuration are not captured. If dir is not an absolute path, it will be a
-// subdirectory of iomBase.
-func (n *Namespace) Save(dir string) (err error) {
+// subdirectory of iomBase. Save calls warn for each warning of "vm save".
+func (n *Namespace) Save(dir string, warn func(string)) (err error) {
 	if err := checkSaveName(dir, globalVMs(n)); err != nil {
 		return err
 	}
@@ -1233,7 +1277,7 @@ func (n *Namespace) Save(dir string) (err error) {
 			respChan = runCommands(cmd)
 
 			// read the response and look for any errors
-			if err := consume(respChan); err != nil {
+			if err := consumeText(respChan, warn); err != nil {
 				return err
 			}
 
@@ -1345,14 +1389,20 @@ func (ns *Namespace) Start(target string) error {
 			return false, nil
 		}
 
-		if err := vm.Start(); err != nil {
-			return true, err
+		startErr := vm.Start()
+		if startErr != nil && vm.GetState() != VM_PAUSED {
+			return true, startErr
 		}
 
-		// recovery needs the configuration, and a failed launch writes none
+		// recovery needs the config, and a failed launch writes none. A PAUSED
+		// VM has a process even if the start failed.
 		if err := writeVMConfig(vm); err != nil {
 			// don't propagate this error
 			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
+		}
+
+		if startErr != nil {
+			return true, startErr
 		}
 
 		if err := vm.Connect(ns.ccServer); err != nil {
@@ -1483,11 +1533,14 @@ func SetNamespace(name string) error {
 	return nil
 }
 
+// DestroyNamespace destroys the namespace, or all namespaces for Wildcard. A
+// namespace that cannot be destroyed stays, and does not stop the others.
 func DestroyNamespace(name string) error {
 	namespaceLock.Lock()
 	defer namespaceLock.Unlock()
 
 	var found bool
+	var errs []error
 
 	for n, ns := range namespaces {
 		if n != name && name != Wildcard {
@@ -1497,7 +1550,12 @@ func DestroyNamespace(name string) error {
 		found = true
 
 		if err := ns.Destroy(); err != nil {
-			return err
+			if name != Wildcard {
+				return err
+			}
+
+			errs = append(errs, fmt.Errorf("namespace %v: %w", n, err))
+			continue
 		}
 
 		// If we're deleting the currently active namespace, we should get out of
@@ -1514,7 +1572,7 @@ func DestroyNamespace(name string) error {
 		return fmt.Errorf("unknown namespace: %v", name)
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // ListNamespaces lists all the namespaces.

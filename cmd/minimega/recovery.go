@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -232,6 +233,18 @@ func recoverVM(ns *Namespace, vm recovery.MinimegaQemuKVM) error {
 		if kvm.vncShim != nil {
 			kvm.vncShim.Close()
 		}
+
+		// RecoverVMs reports a VM saved in ERROR or QUIT as PAUSED: the
+		// matched process may not be its QEMU
+		saved, rerr := os.ReadFile(kvm.path("state"))
+		old, serr := VMStateFromString(strings.TrimSpace(string(saved)))
+		if rerr == nil && serr == nil && old&VM_KILLABLE == 0 {
+			log.Error("unable to connect QMP of vm %s (PID: %d): %v. Recovering it as %v with no process", vm.VMID, vm.PID, err, old)
+			kvm.State, kvm.Pid, kvm.VNCPort, kvm.vncShim = old, 0, 0, nil
+			addRecoveredVM(ns, kvm)
+			return nil
+		}
+
 		return fmt.Errorf("unable to connect QMP: %w", err)
 	}
 
@@ -372,6 +385,13 @@ func readSavedConfig(ns *Namespace, id string) (VMConfig, error) {
 	defer f.Close()
 
 	if err := cfg.ReadConfig(f, ns.Name); err != nil {
+		return cfg, fmt.Errorf("unable to read config: %w", err)
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return cfg, fmt.Errorf("unable to read config: %w", err)
+	}
+	if err := cfg.Networks.readGeneratedMACs(f); err != nil {
 		return cfg, fmt.Errorf("unable to read config: %w", err)
 	}
 

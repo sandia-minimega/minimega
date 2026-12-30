@@ -570,19 +570,19 @@ func TestContainerStartStopErrors(t *testing.T) {
 	if err := os.Mkdir(freezer, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fails := func(name string, run func() error, want string) {
+	fails := func(name string, run func() error, want string, state VMState) {
 		t.Helper()
 		if err := run(); err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("%v: %v, want %q", name, err, want)
 		}
-		if got := vm.GetState(); got != VM_ERROR {
-			t.Errorf("state after the %v: %v, want %v", name, got, VM_ERROR)
+		if got := vm.GetState(); got != state {
+			t.Errorf("state after the %v: %v, want %v", name, got, state)
 		}
 	}
-	fails("stop", vm.Stop, "unstoppable: freezer: ")
-	fails("second stop", vm.Stop, fmt.Sprintf("vm not running: %v", vm.ID))
+	fails("refused stop", vm.Stop, "unstoppable: freezer: ", VM_RUNNING)
 	vm.State = VM_PAUSED
-	fails("start", vm.Start, "unstartable: freezer: ")
+	fails("refused start", vm.Start, "unstartable: freezer: ", VM_PAUSED)
+	fails("stop of a paused container", vm.Stop, fmt.Sprintf("vm not running: %v", vm.ID), VM_PAUSED)
 }
 
 func TestContainerConflicts(t *testing.T) {
@@ -672,6 +672,66 @@ func TestContainerConnectErrors(t *testing.T) {
 	}
 	if err := dial(); err == nil {
 		t.Error("cc listens for a container with no backchannel")
+	}
+}
+
+// Bug: when the folder of a container went away, the next start made the folder
+// again, but cc did not listen in it.
+func TestContainerConnectFolderGone(t *testing.T) {
+	cc, err := ron.NewServer(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cc.Destroy)
+
+	vm := ctrTContainer(t, VM_RUNNING)
+	vm.Backchannel = true
+	vm.effectivePath = shortTempDir(t)
+	socket := filepath.Join(vm.effectivePath, "cc")
+	connect := func() os.FileInfo {
+		t.Helper()
+		if err := vm.Connect(cc); err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		fi, err := os.Lstat(socket)
+		if err != nil {
+			t.Fatalf("socket after the connect: %v", err)
+		}
+		c, err := net.Dial("unix", socket)
+		if err != nil {
+			t.Fatalf("dial after the connect: %v", err)
+		}
+		c.Close()
+		return fi
+	}
+
+	// a connect with the socket there keeps the socket
+	if first, second := connect(), connect(); !os.SameFile(first, second) {
+		t.Error("the second connect made a new socket")
+	}
+
+	if err := os.RemoveAll(vm.effectivePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Connect(cc); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("connect without the folder: %v, want %v", err, os.ErrNotExist)
+	}
+	if err := os.Mkdir(vm.effectivePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	connect()
+
+	// one step from the loss of the folder to the new listener, as in a start
+	if err := errors.Join(os.RemoveAll(vm.effectivePath), os.Mkdir(vm.effectivePath, 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	connect()
+
+	if err := vm.Disconnect(cc); err != nil {
+		t.Errorf("disconnect: %v", err)
+	}
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("socket after the disconnect: %v, want %v", err, os.ErrNotExist)
 	}
 }
 

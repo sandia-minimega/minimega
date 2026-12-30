@@ -641,9 +641,11 @@ func cliNamespaceSave(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	// start new ns save
-	if err := ns.Save(c.StringArgs["name"]); err != nil {
+	var warnings []string
+	if err := ns.Save(c.StringArgs["name"], func(s string) { warnings = append(warnings, s) }); err != nil {
 		resp.Error = err.Error()
 	}
+	resp.Response = strings.Join(warnings, "\n")
 
 	respChan <- minicli.Responses{resp}
 }

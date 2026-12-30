@@ -85,7 +85,7 @@ func TestVMConfigConcurrentCommands(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ct := testVM(CONTAINER, VM_QUIT).(*ContainerVM)
 			ct.ID, ct.Name = 1, "ct0"
-			ct.Networks = NetConfigs{{Raw: "100"}, {Raw: "100"}}
+			ct.Networks = NetConfigs{{Alias: "100", VLAN: 100}, {Alias: "100", VLAN: 100}}
 			ct.Bonds = BondConfigs{{Raw: "0,1,active-backup"}}
 			ns := vmcTNamespace(t, ct)
 			ns.vmConfig.QemuPath = vmcTFakeQEMU(t)
@@ -460,8 +460,9 @@ func TestVMConfigClone(t *testing.T) {
 		c.Tags["k"] = name
 		// the VLAN of a network and the text of a bond are stale
 		c.Networks = NetConfigs{
-			{VLAN: 5, Alias: "old", Raw: "100"},
-			{VLAN: 6, Alias: "old", Raw: "br1,200"},
+			{VLAN: 5, Alias: "100", Bridge: DefaultBridge, Tap: "t0", MAC: "00:00:00:00:00:01", GeneratedMAC: true, Driver: DefaultKVMDriver, IP4: "10.0.0.1", IP6: "fe80::1"},
+			{VLAN: 6, Alias: "200", Bridge: "br1", Tap: "t1", MAC: "00:00:00:00:00:02", Driver: "virtio-net-pci", QinQ: true},
+			{VLAN: DisconnectedVLAN, Alias: "gone", Bridge: "br2", Tap: "t2", MAC: "00:00:00:00:00:03", Driver: DefaultKVMDriver},
 		}
 		c.Bonds = BondConfigs{{Mode: "active-backup", LACP: "off", Fallback: true, Interfaces: []int{0, 1}, Raw: "0,1,2,balance-slb,active"}}
 		return c
@@ -520,8 +521,9 @@ func TestVMConfigClone(t *testing.T) {
 				want.Disks[i].SnapshotPath = ""
 			}
 			want.Networks = NetConfigs{
-				{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: DefaultKVMDriver, Raw: "100"},
-				{Alias: "200", VLAN: 200, Bridge: "br1", Driver: DefaultKVMDriver, Raw: "br1,200"},
+				{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: DefaultKVMDriver},
+				{Alias: "200", VLAN: 200, Bridge: "br1", MAC: "00:00:00:00:00:02", Driver: "virtio-net-pci", QinQ: true},
+				{VLAN: DisconnectedVLAN, MAC: "00:00:00:00:00:03", Driver: DefaultKVMDriver},
 			}
 			want.Bonds = BondConfigs{{Mode: "active-backup", LACP: "off", Fallback: true, Interfaces: []int{0, 1}, Raw: "0,1,active-backup,off"}}
 
@@ -915,7 +917,7 @@ func TestReadNetworksNamespaceConfig(t *testing.T) {
 	}
 
 	// without the drivers, the spec is the bridge 100 and the VLAN e1000
-	want := NetConfigs{{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: "e1000", Raw: "100,e1000"}}
+	want := NetConfigs{{Alias: "100", VLAN: 100, Bridge: DefaultBridge, Driver: "e1000"}}
 	if d := cmp.Diff(want, c.Networks); d != "" {
 		t.Errorf("networks (-want +got):\n%s", d)
 	}

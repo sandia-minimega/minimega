@@ -58,7 +58,7 @@ func TestCloneBondRecord(t *testing.T) {
 		{"name like a generated one", BondConfig{Name: "mega_bond_wan", Mode: "active-backup", LACP: "active", Fallback: true, Interfaces: []int{0, 1}}, "0,1,active-backup,mega_bond_wan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			vm := vmTKVM(t, 1, "vm0", NetConfig{Raw: "100"}, NetConfig{Raw: "100"})
+			vm := vmTKVM(t, 1, "vm0", NetConfig{Alias: "100", VLAN: 100}, NetConfig{Alias: "100", VLAN: 100})
 			vm.Bonds = BondConfigs{tc.bond.Copy()}
 			ns := vmcTNamespace(t, vm)
 
@@ -76,7 +76,7 @@ func TestCloneBondRecord(t *testing.T) {
 			}
 
 			// a failed clone must not leave a bond that a launch does not create
-			vm.Networks[0].Raw = "a,b,c,d,e,f"
+			vm.Networks[0].Alias = ""
 			runCmdErr(t, ns, "vm config clone vm0")
 			if ns.vmConfig.Bonds[0].Created {
 				t.Error("the bond of a failed clone counts as created")
@@ -166,7 +166,7 @@ func TestSavedDisconnectedNetwork(t *testing.T) {
 			if err := got.ReadConfig(strings.NewReader(string(written)), "vmc-test"); err != nil {
 				t.Fatalf("%v\nread from:\n%s", err, written)
 			}
-			if d := cmp.Diff(want, got.Networks, vmcTIgnoreRaw); d != "" {
+			if d := cmp.Diff(want, got.Networks); d != "" {
 				t.Errorf("networks (-want +got):\n%s", d)
 			}
 		})
@@ -479,6 +479,44 @@ func TestVMFileErrors(t *testing.T) {
 	// the os package refuses to remove a path that ends with a dot
 	vm.instancePath += "/."
 	wantErr(t, vm.Flush(), "invalid argument")
+}
+
+// A start that makes the missing folder of a VM removes the alias of the old
+// folder, but not an alias to the folder of another VM.
+func TestMakeInstancePathAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name, folder string
+		kept         bool
+	}{
+		{"own folder", "1", false},
+		{"folder of another VM", "2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := vmTKVM(t, 1, "vm0")
+			vmcTNamespace(t)
+			vm.State, vm.UUID, vm.instancePath = VM_ERROR, "u", filepath.Join(*f_base, "1")
+
+			alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
+			if err := os.MkdirAll(filepath.Dir(alias), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(*f_base, tc.folder)
+			if err := os.Symlink(target, alias); err != nil {
+				t.Fatal(err)
+			}
+
+			if made, err := vm.makeInstancePath(); !made || err != nil {
+				t.Fatalf("makeInstancePath() = %v, %v, want a new folder", made, err)
+			}
+			got, err := os.Readlink(alias)
+			if tc.kept && (got != target || err != nil) {
+				t.Errorf("alias %q, error %v, want %q", got, err, target)
+			}
+			if !tc.kept && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("alias %q, error %v, want no alias", got, err)
+			}
+		})
+	}
 }
 
 // vmTStuckVM is a VM that cannot leave cc.

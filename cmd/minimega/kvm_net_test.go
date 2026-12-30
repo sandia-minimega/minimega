@@ -146,6 +146,9 @@ func TestKVMAddNIC(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Errorf("error %v, want %q", err, tt.wantErr)
 				}
+				if s := vm.GetState(); s != VM_RUNNING {
+					t.Errorf("state %v, want %v", s, VM_RUNNING)
+				}
 				if len(vm.Networks) != 0 {
 					t.Errorf("NICs %+v, want none", vm.Networks)
 				}
@@ -166,8 +169,8 @@ func TestKVMAddNIC(t *testing.T) {
 				t.Fatalf("NICs %+v, want one", vm.Networks)
 			}
 			nic := vm.Networks[0]
-			if _, err := net.ParseMAC(nic.MAC); err != nil {
-				t.Error(err)
+			if _, err := net.ParseMAC(nic.MAC); err != nil || !nic.GeneratedMAC {
+				t.Errorf("MAC %q, generated %v, error %v, want a generated MAC", nic.MAC, nic.GeneratedMAC, err)
 			}
 			want := []string{
 				"netdev_add type=tap,id=" + nic.Tap + ",ifname=" + nic.Tap + ",script=no,downscript=no",

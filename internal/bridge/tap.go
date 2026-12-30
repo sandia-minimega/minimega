@@ -20,24 +20,26 @@ func (b *Bridge) CreateTapName() string {
 	return b.nextTapName()
 }
 
-// nextTapName returns the next name that no device and no tap record has.
-// NewBridges checks a name when it makes it, and a device can take the name after
-// that. The record of a recovered tap can stay when its device goes away. Assumes
-// bridgeLock is held.
 func (b *Bridge) nextTapName() string {
-	for {
-		name := <-b.tapChan
+	return nextTapName(b.tapChan, b.bridges)
+}
 
-		if _, err := os.Lstat(filepath.Join("/sys/class/net", name)); err != nil && !b.tapRecorded(name) {
+// nextTapName returns the next generated name that no device and no tap on
+// any bridge uses. Assumes bridgeLock is held.
+func nextTapName(names chan string, bridges map[string]*Bridge) string {
+	for {
+		name := <-names
+
+		if _, err := os.Lstat(filepath.Join("/sys/class/net", name)); err != nil && !tapRecorded(bridges, name) {
 			return name
 		}
 	}
 }
 
-// tapRecorded returns true when a bridge has a record of the tap. Assumes
-// bridgeLock is held.
-func (b *Bridge) tapRecorded(tap string) bool {
-	for _, br := range b.bridges {
+// tapRecorded returns true if any bridge has the tap. Assumes bridgeLock is
+// held.
+func tapRecorded(bridges map[string]*Bridge, tap string) bool {
+	for _, br := range bridges {
 		if _, ok := br.taps[tap]; ok {
 			return true
 		}
@@ -81,6 +83,31 @@ func (b *Bridge) CreateTap(tap, mac string, vlan int) (string, error) {
 				// Welp, we're boned
 				log.Error("zombie tap -- %v %v", tap, err)
 			}
+		}
+
+		return "", err
+	}
+
+	return tap, nil
+}
+
+// CreateTap creates a new tap on no bridge, for a disconnected interface. See
+// `Bridge.AddTap` to add it to a bridge.
+func (b Bridges) CreateTap() (string, error) {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	tap := nextTapName(b.tapChan, b.bridges)
+
+	log.Info("creating tap on no bridge: %v", tap)
+
+	if err := createTap(tap); err != nil {
+		return "", err
+	}
+
+	if err := upInterface(tap, false); err != nil {
+		if err := destroyTap(tap); err != nil {
+			log.Error("zombie tap -- %v %v", tap, err)
 		}
 
 		return "", err

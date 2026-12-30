@@ -69,6 +69,10 @@ operations, updating attributes, and accessing tags.
     Newly created VMs are returned in the `locked` state. This ensures that
     the only valid operation on a new VM is `Launch`.
 
+A VM in the `QUIT` or `ERROR` state has no process. Only call `setErrorf` once
+the process has exited, or hold `VM.lock` until it does. For other errors, use
+`setRecoverableErrorf`, which leaves the state unchanged.
+
 #### `meshageCommandLock`
 
 `meshageCommandLock` ensures that only one `meshageSend` operation can occur at

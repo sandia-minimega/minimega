@@ -439,7 +439,9 @@ func Shutdown(format string, args ...interface{}) {
 
 func teardown() {
 	// destroy all namespaces
-	DestroyNamespace(Wildcard)
+	if err := DestroyNamespace(Wildcard); err != nil {
+		log.Error("unable to destroy all namespaces: %v", err)
+	}
 
 	// clean-up non-namespace things
 	dnsmasqLock.Lock()

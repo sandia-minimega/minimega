@@ -135,6 +135,19 @@ func (vms *VMs) CountTypeState(t VMType, mask VMState) int {
 	return count
 }
 
+func (vms *VMs) hasKillable() bool {
+	vms.mu.Lock()
+	defer vms.mu.Unlock()
+
+	for _, vm := range vms.m {
+		if vm.GetState()&VM_KILLABLE != 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Limit is the lowest coschedule value for VMs (-1 is no limit)
 func (vms *VMs) Limit() int {
 	vms.mu.Lock()
@@ -530,22 +543,22 @@ func (vms *VMs) flushAll(cc *ron.Server) error {
 	return makeErrSlice(errs)
 }
 
-// ProcStats samples the processes of the VMs twice, with d between the samples.
-// It does not hold the lock of vms while it samples.
+// ProcStats samples the processes of the VMs twice, d apart, and returns the
+// stats ordered by VM ID. It does not hold vms.mu while it samples.
 func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 	vms.mu.Lock()
-	sampled := slices.Collect(maps.Values(vms.m))
+	sampled := slices.SortedFunc(maps.Values(vms.m), func(a, b VM) int { return a.GetID() - b.GetID() })
 	vms.mu.Unlock()
 
-	var res []*VMProcStats
+	// a VM with no statistics leaves its slot empty
+	res := make([]*VMProcStats, len(sampled))
 
 	var wg sync.WaitGroup
-	var mu sync.Mutex
 
-	for _, vm := range sampled {
+	for i, vm := range sampled {
 		wg.Add(1)
 
-		go func(vm VM) {
+		go func(i int, vm VM) {
 			defer wg.Done()
 
 			var err error
@@ -580,15 +593,13 @@ func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 				p.TxRate += nic.TxRate
 			}
 
-			mu.Lock()
-			defer mu.Unlock()
-			res = append(res, p)
-		}(vm)
+			res[i] = p
+		}(i, vm)
 	}
 
 	wg.Wait()
 
-	return res
+	return slices.DeleteFunc(res, func(p *VMProcStats) bool { return p == nil })
 }
 
 // Apply fn to VMs, wrapping apply, with proper locking. Collapses error slice

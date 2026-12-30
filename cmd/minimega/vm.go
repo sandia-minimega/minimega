@@ -229,6 +229,7 @@ func NewBaseVM(name, namespace string, config VMConfig) (*BaseVM, error) {
 			}
 
 			vm.Networks[i].MAC = mac
+			vm.Networks[i].GeneratedMAC = true
 		}
 	}
 
@@ -372,7 +373,7 @@ func (vm *BaseVM) newBond(bond *BondConfig) error {
 	vm.Bonds = append(vm.Bonds, *bond)
 
 	if err := vm.writeBonds(); err != nil {
-		return vm.setErrorf("unable to write bonds: %v", err)
+		return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 	}
 
 	return nil
@@ -511,7 +512,7 @@ func (vm *BaseVM) ClearBond(name string) error {
 		vm.Bonds = append(vm.Bonds[:i], vm.Bonds[i+1:]...)
 
 		if err := vm.writeBonds(); err != nil {
-			return vm.setErrorf("unable to write bonds: %v", err)
+			return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 		}
 
 		if len(errs) > 0 {
@@ -593,7 +594,8 @@ func (vm *BaseVM) GetPID() int {
 	return vm.Pid
 }
 
-// Kill a VM. Blocks until the VM process has terminated.
+// Kill a VM. Blocks until the VM process has terminated, or until a container
+// cannot be killed, see ContainerVM.launch.
 func (vm *BaseVM) Kill() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -605,10 +607,15 @@ func (vm *BaseVM) Kill() error {
 	// Close the channel to signal to all dependent goroutines that they should
 	// stop. Anyone blocking on the channel will unblock immediately.
 	// http://golang.org/ref/spec#Receive_operator
-	close(vm.kill)
+	kill := vm.kill
+	close(kill)
 
 	// wait until the VM is in an unkillable state (it must have been killed)
 	for vm.State&VM_KILLABLE != 0 {
+		// a container that cannot be killed makes a new channel
+		if vm.kill != kill {
+			return errors.New(vm.Tags["error"])
+		}
 		vm.cond.Wait()
 	}
 
@@ -822,24 +829,38 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 		bondErr = vm.leaveBonds(pos)
 	}
 
-	// Connect to the new bridge
-	if err := dst.AddTap(nic.Tap, nic.MAC, vlan, false); err != nil {
-		// the tap left its old bridge, so a second try must not remove it again
-		nic.Alias, nic.Bridge, nic.VLAN = "", "", DisconnectedVLAN
+	return errors.Join(vm.connectTap(dst, nic, vlan), bondErr)
+}
 
-		return errors.Join(err, bondErr)
+// connectTap puts the tap of nic, which is on no bridge, on dst and records that
+// in nic. It assumes that the VM lock is held.
+func (vm *BaseVM) connectTap(dst *bridge.Bridge, nic *NetConfig, vlan int) error {
+	// after an error, a retry must not remove the tap from its old bridge
+	nic.Alias, nic.Bridge, nic.VLAN = "", "", DisconnectedVLAN
+
+	if err := dst.AddTap(nic.Tap, nic.MAC, vlan, false); err != nil {
+		return err
 	}
 
 	dst.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
 
-	// Record updates to the VM config
-	nic.Alias = vlanAlias(vm.Namespace, vlan)
-	nic.VLAN = vlan
-	nic.Bridge = bridge
+	var err error
+	if nic.QinQ {
+		err = dst.SetTapQinQ(nic.Tap, vlan)
+	}
+	if err != nil {
+		rerr := dst.RemoveTap(nic.Tap)
+		if rerr == nil {
+			return err
+		}
 
-	// TODO: what to do with nic.Raw?
+		// the tap is still on dst, so record that for a retry to remove it
+		err = errors.Join(err, rerr)
+	}
 
-	return bondErr
+	nic.Alias, nic.Bridge, nic.VLAN = vlanAlias(vm.Namespace, vlan), dst.Name, vlan
+
+	return err
 }
 
 // vlanAlias returns the string that lookupVLAN resolves to vlan in the
@@ -885,7 +906,7 @@ func (vm *BaseVM) leaveBonds(pos int) error {
 	vm.Bonds = bonds
 
 	if err := vm.writeBonds(); err != nil {
-		return vm.setErrorf("unable to write bonds: %v", err)
+		return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 	}
 
 	return nil
@@ -925,8 +946,6 @@ func (vm *BaseVM) networkDisconnect(pos int) error {
 	nic.Alias = ""
 	nic.Bridge = ""
 	nic.VLAN = DisconnectedVLAN
-
-	// TODO: what to do with nic.Raw?
 
 	return vm.leaveBonds(pos)
 }
@@ -1045,14 +1064,23 @@ func (vm *BaseVM) setState(s VMState) {
 
 // setErrorf logs the error, updates the vm state, and records the error in the
 // vm's tags. Assumes that the caller has locked the vm. Returns the final
-// error.
+// error. Call it only when the VM has no process, or the caller holds the lock
+// until the process exits: a VM in ERROR cannot be killed.
 func (vm *BaseVM) setErrorf(format string, arg ...interface{}) error {
+	err := vm.setRecoverableErrorf(format, arg...)
+	vm.setState(VM_ERROR)
+
+	return err
+}
+
+// setRecoverableErrorf logs the error and records it in the tags. The state
+// stays, so that vm kill still works. Assumes that the caller has locked the vm.
+func (vm *BaseVM) setRecoverableErrorf(format string, arg ...interface{}) error {
 	// create the error
 	err := fmt.Errorf(format, arg...)
 
 	log.Error("vm %v: %v", vm.ID, err)
 	vm.Tags["error"] = err.Error()
-	vm.setState(VM_ERROR)
 
 	return err
 }
@@ -1120,6 +1148,36 @@ func (vm *BaseVM) path(s string) string {
 	return filepath.Join(vm.instancePath, s)
 }
 
+// makeInstancePath creates the VM's instance directory on the first launch or if
+// it is missing, and then returns true: the caller must create the alias.
+// Assumes that the caller has locked the vm.
+func (vm *BaseVM) makeInstancePath() (bool, error) {
+	if fi, err := os.Stat(vm.instancePath); err == nil && fi.IsDir() && vm.State != VM_BUILDING {
+		return false, nil
+	}
+
+	if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
+		// setErrorf writes the state in the folder, and a failed write ends
+		// minimega
+		vm.State = VM_ERROR
+		return false, vm.setRecoverableErrorf("unable to create VM dir: %v", err)
+	}
+
+	// createInstancePathAlias fails if the alias exists, so remove the one of
+	// the old directory
+	alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
+	if old, err := os.Readlink(alias); err == nil && old == vm.instancePath && vm.State != VM_BUILDING {
+		os.Remove(alias)
+	}
+
+	return true, nil
+}
+
+// ownsFile returns true if file is inside the VM's instance directory.
+func (vm *BaseVM) ownsFile(file string) bool {
+	return strings.HasPrefix(filepath.Clean(file), filepath.Clean(vm.instancePath)+"/")
+}
+
 func (vm *BaseVM) createInstancePathAlias() error {
 	// create the namespaces/<namespace> directory
 	namespaceAliasDir := filepath.Join(*f_base, "namespaces", vm.GetNamespace())
@@ -1158,6 +1216,9 @@ func writeVMConfig(vm VM) error {
 	// the buffer keeps the first write error, which WriteConfig ignores
 	w := bufio.NewWriter(f)
 	if err := vm.WriteConfig(w); err != nil {
+		return err
+	}
+	if err := NetConfigs(vm.GetNetworks()).writeGeneratedMACs(w); err != nil {
 		return err
 	}
 

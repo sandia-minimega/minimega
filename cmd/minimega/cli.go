@@ -406,10 +406,18 @@ func forward(in <-chan minicli.Responses, out chan<- minicli.Responses) {
 // consume reads all responses, returning the first error it encounters. Will
 // always drain the channel before returning.
 func consume(in <-chan minicli.Responses) error {
+	return consumeText(in, func(string) {})
+}
+
+// consumeText is consume, but also calls text with each non-empty response.
+func consumeText(in <-chan minicli.Responses, text func(string)) error {
 	var err error
 
 	for resps := range in {
 		for _, resp := range resps {
+			if resp.Response != "" {
+				text(resp.Response)
+			}
 			if resp.Error != "" && err == nil {
 				err = errors.New(resp.Error)
 			}

@@ -266,7 +266,7 @@ func TestSaveMultiDiskNames(t *testing.T) {
 			for i := 0; i < 4; i++ {
 				devs = append(devs, map[string]interface{}{
 					"device":   fmt.Sprintf("drive%d", i),
-					"inserted": map[string]interface{}{"file": fmt.Sprintf("%s/9/disk%d", *f_base, i)},
+					"inserted": map[string]interface{}{"file": fmt.Sprintf("/base/9/disk%d", i)},
 				})
 			}
 			return ret(devs)
@@ -275,10 +275,10 @@ func TestSaveMultiDiskNames(t *testing.T) {
 		}
 		return ret(map[string]interface{}{})
 	})
-	vm.ID = 9
-	vm.Disks = DiskConfigs{{}}
+	vm.instancePath = "/base/9"
+	vm.Disks = DiskConfigs{{Path: "/base/9/disk0"}, {Path: "/base/9/disk1"}, {Path: "/base/9/disk2"}, {Path: "/base/9/disk3"}}
 
-	if err := vm.Save("/out/vm.qcow2"); err != nil {
+	if err := vm.Save("/out/vm.qcow2", func(string) {}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -303,9 +303,14 @@ func TestAddNICBadBridgeLeavesNoNIC(t *testing.T) {
 		return ret("")
 	})
 
+	vm.State = VM_RUNNING
 	err := vm.AddNIC(NetConfig{Bridge: "no-such-bridge", VLAN: 100, MAC: "00:11:22:33:44:55"})
 	if err == nil {
 		t.Fatal("AddNIC on an unusable bridge succeeded")
+	}
+	// Bug: the state was ERROR, but QEMU still ran.
+	if vm.State != VM_RUNNING || vm.Tags["error"] != err.Error() {
+		t.Errorf("state %v with the tag %q, want %v with the error", vm.State, vm.Tags["error"], VM_RUNNING)
 	}
 	if len(vm.Networks) != 0 {
 		t.Errorf("failed AddNIC left %d NIC(s) recorded: %+v", len(vm.Networks), vm.Networks)

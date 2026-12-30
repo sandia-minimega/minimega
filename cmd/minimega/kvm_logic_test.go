@@ -89,13 +89,13 @@ func TestSaveJobQueryError(t *testing.T) {
 					return map[string]interface{}{"error": map[string]interface{}{"desc": "gone"}}
 				case "query-block":
 					return ret([]interface{}{map[string]interface{}{
-						"device": "ide0-hd0", "inserted": map[string]interface{}{"file": *f_base + "/9/disk-0.qcow2"}}})
+						"device": "ide0-hd0", "inserted": map[string]interface{}{"file": "/base/9/disk-0.qcow2"}}})
 				}
 				return ret(map[string]interface{}{})
 			})
-			vm.ID, vm.Disks = 9, DiskConfigs{{}}
+			vm.instancePath, vm.Disks = "/base/9", DiskConfigs{{Path: "/base/9/disk-0.qcow2"}}
 
-			if err := vm.Save("/out/vm.qcow2"); err == nil {
+			if err := vm.Save("/out/vm.qcow2", func(string) {}); err == nil {
 				t.Error("save with no answer of QEMU succeeded")
 			}
 			if n := len(rec.executed("drive-backup")); n != tt.copies {
@@ -460,11 +460,12 @@ func TestKVMCdrom(t *testing.T) {
 // the copy job.
 func TestKVMRelativeNames(t *testing.T) {
 	jobs := []interface{}{map[string]interface{}{"device": "ide0-hd0"}}
+	disk := filepath.Join(t.TempDir(), "disk-0.qcow2")
 	vm, rec := newTestKVM(t, func(cmd map[string]interface{}) interface{} {
 		switch cmd["execute"] {
 		case "query-block":
 			return ret([]interface{}{map[string]interface{}{
-				"device": "ide0-hd0", "inserted": map[string]interface{}{"file": *f_base + "/9/disk-0.qcow2"}}})
+				"device": "ide0-hd0", "inserted": map[string]interface{}{"file": disk}}})
 		case "query-block-jobs":
 			r := ret(jobs)
 			jobs = []interface{}{} // the job ends after the first query
@@ -472,9 +473,9 @@ func TestKVMRelativeNames(t *testing.T) {
 		}
 		return ret(map[string]interface{}{})
 	})
-	vm.ID, vm.Disks = 9, DiskConfigs{{}}
+	vm.instancePath, vm.Disks = filepath.Dir(disk), DiskConfigs{{Path: disk}}
 
-	if err := vm.Save("saved/a.hdd"); err != nil {
+	if err := vm.Save("saved/a.hdd", func(string) {}); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(rec.executed("query-block-jobs")); n != 2 {
@@ -545,7 +546,7 @@ func TestKVMStop(t *testing.T) {
 	refuse := true
 	vm, _ := newTestKVM(t, func(map[string]interface{}) interface{} {
 		if refuse {
-			return map[string]interface{}{"error": map[string]interface{}{}}
+			return map[string]interface{}{"error": map[string]interface{}{"class": "GenericError", "desc": "no luck"}}
 		}
 		return ret(map[string]interface{}{})
 	})
@@ -556,7 +557,7 @@ func TestKVMStop(t *testing.T) {
 	}
 
 	vm.State = VM_RUNNING
-	if err := vm.Stop(); err == nil || !strings.HasPrefix(err.Error(), "unstoppable: 3") || vm.State != VM_ERROR {
+	if err := vm.Stop(); err == nil || err.Error() != "unstoppable: 3: could not stop VM: no luck" || vm.State != VM_RUNNING {
 		t.Errorf("QEMU refuses the stop: error %v, state %v", err, vm.State)
 	}
 
@@ -566,7 +567,7 @@ func TestKVMStop(t *testing.T) {
 	}
 
 	refuse = true
-	if err := vm.Start(); err == nil || !strings.HasPrefix(err.Error(), "unable to start: ") || vm.State != VM_ERROR {
+	if err := vm.Start(); err == nil || !strings.HasPrefix(err.Error(), "unable to start: ") || vm.State != VM_PAUSED {
 		t.Errorf("QEMU refuses the start: error %v, state %v", err, vm.State)
 	}
 }

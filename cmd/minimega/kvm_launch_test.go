@@ -644,8 +644,33 @@ func TestKVMWaitForExitOfNoChild(t *testing.T) {
 	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
 		t.Errorf("signal to QEMU: %v, want no process", err)
 	}
-	if s := vm.GetState(); s&(VM_QUIT|VM_ERROR) == 0 {
-		t.Errorf("state %v, want %v or %v", s, VM_QUIT, VM_ERROR)
+	// Bug: the end of a recovered QEMU was an error of the VM.
+	if s := vm.GetState(); s != VM_QUIT || vm.Tag("error") != "" {
+		t.Errorf("state %v with the error %q, want %v with none", s, vm.Tag("error"), VM_QUIT)
+	}
+}
+
+// The error of a wait is different for a QEMU that ended before minimega found
+// it.
+func TestKVMWaitForExitOfEndedProcess(t *testing.T) {
+	vm := kvmTNew(t, "", nil)
+	vm.State = VM_RUNNING
+	vm.lock.Unlock()
+
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := os.FindProcess(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wait := make(chan bool)
+	vm.waitForExit(p, wait)
+	polltest.Within(t, "the wait", func() { <-wait })
+	if s := vm.GetState(); s != VM_QUIT || vm.Tag("error") != "" {
+		t.Errorf("state %v with the error %q, want %v with none", s, vm.Tag("error"), VM_QUIT)
 	}
 }
 

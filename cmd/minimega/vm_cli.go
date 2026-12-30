@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -229,6 +230,10 @@ have either quit or encountered an error. This will remove VMs with a state of
 "quit" or "error" from vm info. Names of VMs that have been flushed may be
 reused.
 
+A VM in the "quit" or "error" state has no running process. When a command fails
+on a running VM, the command returns an error and the state of the VM does not
+change. The exception is "vm save", which can leave the VM paused.
+
 Note running without arguments results in the same behavior as using the "all"
 target. See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
@@ -265,6 +270,8 @@ For example, to remove the drive added above, named 0:
 	vm hotplug remove foo 0
 
 To remove all hotplug devices, use ID "all" for the disk ID.
+
+Hotplugged drives are not restored when a VM that quit is started again.
 
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
@@ -448,6 +455,9 @@ status of in-flight saves by invoking 'vm save' with no arguments.
 
 Note: This will overwrite any prior saved files.
 
+Note: vm save does not copy the disks of a VM launched with 'vm config snapshot false',
+and warns about each one.
+
 Note: vm save is currently supported for KVM VMs only. Android VM save is not
 supported because Android Emulator snapshot/AVD state is managed separately
 from minimega's KVM migration state.`,
@@ -593,7 +603,6 @@ default duration is one second.
 
 Returned columns include:
 - name      : name of the VM
-- namespace : namespace of the VM (when not in a namespace)
 - virt      : virtual memory size (MB)
 - res       : resident memory size (MB)
 - shr       : shared memory size (MB)
@@ -1032,9 +1041,11 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	// Saving disk
 	disk_name := fmt.Sprintf("%s.hdd", fname)
 	log.Info("Saving disk to file %s", disk_name)
-	if err := vm.Save(disk_name); err != nil {
+	var warnings []string
+	if err := vm.Save(disk_name, func(s string) { warnings = append(warnings, s) }); err != nil {
 		return err
 	}
+	resp.Response = strings.Join(warnings, "\n")
 
 	// Saving memory/state
 	state_name := fmt.Sprintf("%s.state", fname)
@@ -1139,6 +1150,13 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		nics, err := ns.parseVMNets(c.ListArgs["netspec"])
 		if err != nil {
 			return err
+		}
+
+		// AddNIC needs a bridge for the tap
+		for _, n := range nics {
+			if n.VLAN == DisconnectedVLAN {
+				return errEmptyVLAN
+			}
 		}
 
 		// this will do the work of adding the interface to the vm
@@ -1310,6 +1328,9 @@ func cliVMTop(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		v, err := strconv.Atoi(c.StringArgs["duration"])
 		if err != nil {
 			return err
+		}
+		if v < 0 || int64(v) > math.MaxInt64/int64(time.Second) {
+			return fmt.Errorf("invalid duration: %v", v)
 		}
 
 		d = time.Duration(v) * time.Second

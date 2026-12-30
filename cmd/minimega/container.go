@@ -740,11 +740,14 @@ func (vm *ContainerVM) Start() (err error) {
 		if err := vm.launch(); err != nil {
 			return err
 		}
+
+		// the process is running: stay killable if the start below fails
+		vm.setState(VM_PAUSED)
 	}
 
 	log.Info("starting VM: %v", vm.ID)
 	if err := vm.thaw(); err != nil {
-		return vm.setErrorf("unstartable: %v", err)
+		return vm.setRecoverableErrorf("unstartable: %v", err)
 	}
 
 	vm.setState(VM_RUNNING)
@@ -766,7 +769,7 @@ func (vm *ContainerVM) Stop() error {
 
 	log.Info("stopping VM: %v", vm.ID)
 	if err := vm.freeze(); err != nil {
-		return vm.setErrorf("unstoppable: %v", err)
+		return vm.setRecoverableErrorf("unstoppable: %v", err)
 	}
 
 	vm.setState(VM_PAUSED)
@@ -855,13 +858,10 @@ func (vm *ContainerConfig) String() string {
 func (vm *ContainerVM) launch() error {
 	log.Info("launching vm: %v", vm.ID)
 
-	// If this is the first time launching the VM, do the final configuration
-	// check, create a directory for it, and setup the FS.
-	if vm.State == VM_BUILDING {
-		if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-			return vm.setErrorf("unable to create VM dir: %v", err)
-		}
-
+	// a new folder also needs the FS and the alias
+	if made, err := vm.makeInstancePath(); err != nil {
+		return err
+	} else if made {
 		if vm.Snapshot {
 			if err := vm.overlayMount(); err != nil {
 				return vm.setErrorf("overlayMount: %v", err)
@@ -1063,7 +1063,8 @@ func (vm *ContainerVM) launch() error {
 	// a relaunch replaces vm.kill
 	kill := vm.kill
 
-	go func() {
+	var waitForExit func()
+	waitForExit = func() {
 		defer vm.cond.Signal()
 
 		cgroupFreezer := vm.cgroup("freezer")
@@ -1091,6 +1092,15 @@ func (vm *ContainerVM) launch() error {
 
 			// containers cannot exit unless thawed, so thaw it if necessary
 			if err := vm.thaw(); err != nil {
+				// a process frozen by cgroup v1 ignores the kill too. It is
+				// still alive, so keep the state and wait for the next kill.
+				if vm.State != VM_RUNNING && !cgroupUnified() && !errors.Is(err, os.ErrNotExist) {
+					vm.setRecoverableErrorf("unable to thaw container: %v", err)
+					kill = make(chan bool)
+					vm.kill = kill
+					go waitForExit()
+					return
+				}
 				vm.setErrorf("unable to thaw container: %v", err)
 			}
 
@@ -1130,7 +1140,8 @@ func (vm *ContainerVM) launch() error {
 			// Set to QUIT unless we've already been put into the error state
 			vm.setState(VM_QUIT)
 		}
-	}()
+	}
+	go waitForExit()
 
 	return nil
 }
@@ -1197,15 +1208,28 @@ func containerShimReady(r io.ReadCloser) error {
 	return nil
 }
 
-// Connect listens for cc once per container. The socket outlives a restart.
+// Connect listens for cc once per container. The socket outlives a restart. If
+// the socket is gone with the container's directory, Connect listens again.
 func (vm *ContainerVM) Connect(cc *ron.Server) error {
-	if !vm.Backchannel || vm.ccListening {
+	if !vm.Backchannel {
 		return nil
 	}
 
-	cc.RegisterVM(vm)
-
 	ccPath := filepath.Join(vm.effectivePath, "cc")
+
+	if vm.ccListening {
+		if _, err := os.Lstat(ccPath); !os.IsNotExist(err) {
+			return nil
+		}
+
+		// ListenUnix rejects a path that already has a listener
+		if err := cc.CloseUnix(ccPath); err != nil {
+			log.Error("unable to close old cc socket of vm %v: %v", vm.ID, err)
+		}
+		vm.ccListening = false
+	}
+
+	cc.RegisterVM(vm)
 
 	if err := cc.ListenUnix(ccPath, vm.GetUUID()); err != nil {
 		return err
@@ -1250,9 +1274,6 @@ func (vm *ContainerVM) launchNetwork() (int, error) {
 
 	for i := range vm.Networks {
 		nic := &vm.Networks[i]
-
-		// squash driver, not used by containers
-		nic.Driver = ""
 
 		br, err := getBridge(nic.Bridge)
 		if err != nil {
@@ -1643,7 +1664,7 @@ func (vm *ContainerVM) freeze() error {
 
 func (vm *ContainerVM) thaw() error {
 	if err := cgroupFreeze(strconv.Itoa(vm.ID), false); err != nil {
-		return fmt.Errorf("freezer: %v", err)
+		return fmt.Errorf("freezer: %w", err)
 	}
 
 	return nil

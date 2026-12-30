@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -461,7 +462,8 @@ func TestAndroidExitOfOldEmulator(t *testing.T) {
 			vm.cmd, vm.State = &exec.Cmd{}, VM_RUNNING // the new emulator
 			vm.lock.Unlock()
 
-			polltest.Within(t, "the exit", func() { <-vm.waitForExit(old, logFile, console, grpc) })
+			done, _ := vm.waitForExit(old, logFile, console, grpc)
+			polltest.Within(t, "the exit", func() { <-done })
 			if got := vm.GetState(); got != VM_RUNNING || vm.Tag("error") != "" {
 				t.Errorf("state %v and error tag %q after the exit of the old emulator, want RUNNING and none", got, vm.Tag("error"))
 			}
@@ -526,6 +528,16 @@ func TestAndroidLaunchErrors(t *testing.T) {
 			err := vm.Launch()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Launch() = %v, want %q", err, tc.want)
+			}
+			// Bug: the launch did not wait for the end of the emulator. One launch
+			// shows it about 1 time in 20.
+			for i := 0; tc.name == "QMP" && i < 100; i++ {
+				if killErr := syscall.Kill(vm.Pid, 0); killErr != syscall.ESRCH {
+					t.Fatalf("signal to the emulator after %v starts: %v, want no process", i, killErr)
+				}
+				if err = vm.Start(); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("Start() = %v, want %q", err, tc.want)
+				}
 			}
 			if vm.GetState() != VM_ERROR || vm.Tag("error") != err.Error() {
 				t.Errorf("state %v and error tag %q, want ERROR and %q", vm.GetState(), vm.Tag("error"), err)
@@ -731,7 +743,7 @@ func TestAndroidAddNIC(t *testing.T) {
 			}
 
 			want := tc.nic
-			want.Tap, want.MAC, want.Driver = tap, mac, DefaultAndroidNetDriver
+			want.Tap, want.MAC, want.GeneratedMAC, want.Driver = tap, mac, true, DefaultAndroidNetDriver
 			if diff := cmp.Diff(NetConfigs{want}, vm.Networks); diff != "" {
 				t.Errorf("networks (-want +got):\n%s", diff)
 			}
@@ -778,6 +790,7 @@ func TestAndroidAddNICErrors(t *testing.T) {
 
 			kvm, f := newTestKVM(t, hmpHandler(func(string) string { return "" }))
 			vm := &AndroidVM{BaseVM: kvm.BaseVM, q: kvm.q}
+			vm.State = VM_RUNNING
 			added := tc.name == "taps file"
 			if added {
 				if err := os.Mkdir(vm.path("taps"), 0o755); err != nil {
@@ -788,7 +801,15 @@ func TestAndroidAddNICErrors(t *testing.T) {
 			if err := vm.AddNIC(tc.nic); err == nil || !strings.HasPrefix(err.Error(), tc.want) {
 				t.Errorf("AddNIC() = %v, want %q", err, tc.want)
 			}
+			// Bug: the state was ERROR, but the emulator still ran.
+			if vm.State != VM_RUNNING {
+				t.Errorf("state %v, want %v", vm.State, VM_RUNNING)
+			}
 			if added {
+				// the emulator has the interface, so the record stays
+				if len(vm.Networks) != 1 {
+					t.Errorf("networks %+v, want the new one", vm.Networks)
+				}
 				return
 			}
 			if len(vm.Networks) != 0 || len(hmpLines(f)) != 0 {
