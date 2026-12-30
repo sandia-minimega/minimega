@@ -7,7 +7,9 @@ package bridge
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
+	"strings"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -42,9 +44,28 @@ func (t *Tap) removeQos() error {
 	if t.qos == nil {
 		return nil
 	}
-	t.qos = nil
 	cmd := []string{"tc", "qdisc", "del", "dev", t.Name, "root"}
-	return t.qosCmd(cmd)
+	if err := t.qosCmd(cmd); err != nil && !isNoQdisc(err) {
+		return err
+	}
+	t.qos = nil
+	return nil
+}
+
+// isNoQdisc returns true when tc reports that the device is gone or has no
+// qdisc to delete.
+func isNoQdisc(err error) bool {
+	for _, s := range []string{
+		"Cannot find device",
+		"No such device",
+		"Cannot delete qdisc with handle of zero",
+		"No such file or directory",
+	} {
+		if strings.Contains(err.Error(), s) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *Tap) addQos(op QosOption) error {
@@ -54,8 +75,10 @@ func (t *Tap) addQos(op QosOption) error {
 		}
 	}
 
-	if t.qos == nil {
-		t.qos = &qos{}
+	old := t.qos
+	t.qos = &qos{}
+	if old != nil {
+		*t.qos = *old
 	}
 
 	// Rate and Loss/Delay are mutually exclusive... warn if we previously had
@@ -74,23 +97,36 @@ func (t *Tap) addQos(op QosOption) error {
 		}
 	}
 
+	var err error
+
 	switch op.Type {
 	case Loss:
 		t.qos.Loss = op.Value
-		return t.qosNetem()
+		err = t.qosNetem()
 	case Delay:
 		t.qos.Delay = op.Value
-		return t.qosNetem()
+		err = t.qosNetem()
 	case Rate:
 		t.qos.Rate = op.Value
-		return t.qosTbf()
+		err = t.qosTbf()
+	default:
+		return errors.New("unreachable")
 	}
 
-	return errors.New("unreachable")
+	if err != nil {
+		// Clean up. If that fails too, the device still has the old qos.
+		if err := t.removeQos(); err != nil {
+			log.Error("unable to remove qos from %v: %v", t.Name, err)
+			t.qos = old
+		}
+	}
+
+	return err
 }
 
-// parseRate returns the rate in bit/s for a rate such as 100kbit, 10mbit, or
-// 1gbit.
+var errRateOverflow = errors.New("rate overflows")
+
+// parseRate converts a rate such as 100kbit, 10mbit, or 1gbit to bit/s.
 func parseRate(s string) (int64, error) {
 	var rate int64
 	var unit string
@@ -100,28 +136,34 @@ func parseRate(s string) (int64, error) {
 			unit = s[i:]
 			break
 		}
-		rate = rate*10 + int64(c) - '0'
-		if rate < 0 {
-			return 0, errors.New("overflow")
+		digit := int64(c) - '0'
+		if rate > (math.MaxInt64-digit)/10 {
+			return 0, errRateOverflow
 		}
+		rate = rate*10 + digit
 	}
 
 	log.Debug("parsed rate: %v, unit: %v", rate, unit)
 
+	factor := int64(1)
 	switch unit {
 	case "gbit":
-		rate *= 1000
+		factor *= 1000
 		fallthrough
 	case "mbit":
-		rate *= 1000
+		factor *= 1000
 		fallthrough
 	case "kbit":
-		rate *= 1000
+		factor *= 1000
 	default:
 		return 0, errors.New("invalid rate unit")
 	}
 
-	return rate, nil
+	if rate > math.MaxInt64/factor {
+		return 0, errRateOverflow
+	}
+
+	return rate * factor, nil
 }
 
 func (t *Tap) qosTbf() error {
@@ -163,15 +205,12 @@ func (t *Tap) qosCmd(cmd []string) error {
 	log.Debug("received qos command for %v: `%v`", t.Name, cmd)
 	out, err := processWrapper(cmd...)
 	if err != nil {
-		// Clean up
 		if out != "" {
-			err = errors.New(out)
-		} else {
-			err = fmt.Errorf("tc failed: %w", err)
+			return errors.New(out)
 		}
-		t.removeQos()
+		return fmt.Errorf("tc failed: %w", err)
 	}
-	return err
+	return nil
 }
 
 func (t *Tap) getQos() []QosOption {

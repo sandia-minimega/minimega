@@ -1685,6 +1685,61 @@ func TestBridgeCaptureVLANs(t *testing.T) {
 	}
 }
 
+// The tap of a capture was in the host taps and gave the bridge VLAN 0.
+func TestCaptureTapIsNotHostTap(t *testing.T) {
+	for name, start := range map[string]func(*testing.T, *Bridge) (int, error){
+		"bridge": func(t *testing.T, b *Bridge) (int, error) {
+			return b.Capture(os.DevNull, CaptureConfig{})
+		},
+		"edge stream": func(t *testing.T, b *Bridge) (int, error) {
+			return b.StartEdgeStream(EdgeSelector{Namespace: "exp"}, CaptureConfig{}, newFailWriter(t), MirrorTags{})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useFakeCommands(t)
+			useFakeSources(t, newFakeSource())
+
+			b := testBridge()
+			b.tapChan = testTapChan()
+			b.taps = map[string]*Tap{
+				"host": {Name: "host", VLAN: 5, Host: true, Namespace: "exp"},
+				"vm":   {Name: "vm", VLAN: 7, Namespace: "exp"},
+			}
+			bs := bridgesWith(b)
+
+			check := func(vlans ...int) {
+				t.Helper()
+				if got := bs.HostTaps(); len(got) != 1 || got[0].Name != "host" {
+					t.Errorf("HostTaps() = %+v, want only host", got)
+				}
+				if got := bs.Info()[0].VLANs; !slices.Equal(got, vlans) {
+					t.Errorf("active VLANs %v, want %v", got, vlans)
+				}
+			}
+
+			id, err := start(t, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bs.FindTap("mega_tap42"); err != nil {
+				t.Errorf("FindTap of the capture tap: %v", err)
+			}
+			check(5, 7)
+
+			// a tap that a user made with no VLAN stays in the list
+			bridgeLock.Lock()
+			b.taps["host"].VLAN = 0
+			bridgeLock.Unlock()
+			check(0, 7)
+
+			if err := b.StopCapture(id); err != nil {
+				t.Fatal(err)
+			}
+			check(0, 7)
+		})
+	}
+}
+
 func TestOpenSourceMissingDevice(t *testing.T) {
 	if src, err := openSource("mmtmissing", CaptureConfig{}); err == nil {
 		src.Close()

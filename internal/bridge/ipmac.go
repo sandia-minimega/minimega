@@ -69,7 +69,12 @@ func (p *snoopParser) parse(data []byte) (string, net.IP) {
 				return p.eth.SrcMAC.String(), p.ip6.SrcIP
 			}
 		case layers.LayerTypeARP:
-			return p.eth.SrcMAC.String(), net.IP(p.arp.SourceProtAddress)
+			// an ARP probe has the sender address 0.0.0.0
+			ip := net.IP(p.arp.SourceProtAddress)
+			if ip.IsUnspecified() {
+				return "", nil
+			}
+			return p.eth.SrcMAC.String(), ip
 		}
 	}
 

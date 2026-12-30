@@ -56,9 +56,10 @@ func (b *Bridge) createCaptureTap(tap string, tags MirrorTags, mirror func(port 
 
 	b.forgetEdgePort(tap)
 	b.taps[tap] = &Tap{
-		Name:   tap,
-		Bridge: b.Name,
-		Host:   true,
+		Name:    tap,
+		Bridge:  b.Name,
+		Host:    true,
+		capture: true,
 	}
 
 	err := disableIPv6(tap)

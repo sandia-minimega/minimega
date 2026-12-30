@@ -26,10 +26,11 @@ func TestBridgesQueries(t *testing.T) {
 		"host": {Name: "host", VLAN: 30, Host: true},
 		"vm0":  {Name: "vm0", VLAN: 20, Bond: "bond0"},
 		"vm1":  {Name: "vm1", VLAN: 10, Bond: "bond0"},
-		"vm2":  {Name: "vm2", VLAN: 10},
+		"vm2":  {Name: "vm2", VLAN: 10, Bond: "bond0"},
+		"vm3":  {Name: "vm3", VLAN: 10, Bond: "bond0"},
 		"gone": {Name: "gone", VLAN: 99, Host: true, Defunct: true},
 	}
-	b0.bonds["bond0"] = map[string]int{"vm0": 20, "vm1": 10}
+	b0.bonds["bond0"] = map[string]int{"vm2": 10, "vm0": 20, "vm3": 10, "vm1": 10}
 	b1.taps["far"] = &Tap{Name: "far", VLAN: 5}
 
 	bs := bridgesWith(b0, b1)
@@ -59,11 +60,6 @@ func TestBridgesQueries(t *testing.T) {
 
 	infos := bs.Info()
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Name < infos[j].Name })
-	for _, info := range infos {
-		for _, taps := range info.Bonds {
-			sort.Strings(taps)
-		}
-	}
 	want := []BridgeInfo{
 		{
 			Name:     "b0",
@@ -72,7 +68,7 @@ func TestBridgesQueries(t *testing.T) {
 			Trunks:   []string{"eth1", "eth2", "eth3"},
 			Tunnels:  []string{"tun1", "tun2", "tun3"},
 			Mirrors:  []string{"m1", "m2", "m3"},
-			Bonds:    map[string][]string{"bond0": {"vm0", "vm1"}},
+			Bonds:    map[string][]string{"bond0": {"vm0", "vm1", "vm2", "vm3"}},
 			Config:   map[string]string{"fail-mode": "secure"},
 		},
 		{Name: "b1", VLANs: []int{5}, Bonds: map[string][]string{}, Config: map[string]string{}},
