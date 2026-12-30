@@ -272,9 +272,12 @@ func (n *Namespace) Destroy() error {
 	// Stop ron server
 	n.ccServer.Destroy()
 
-	// Delete any Taps associated with the namespace. hostTapDelete reaps them
-	// and the VM taps in one pass.
-	if err := hostTapDelete(n, Wildcard); err != nil {
+	// Delete any Taps associated with the namespace, then destroy them and
+	// the VM taps in one pass of the reaper
+	err := n.destroyTaps()
+	reapTaps()
+	writeHostTaps()
+	if err != nil {
 		return err
 	}
 
@@ -285,6 +288,36 @@ func (n *Namespace) Destroy() error {
 	n.ccServer.Destroy()
 
 	return nil
+}
+
+// tapNames returns the namespace's host taps and every other tap recorded for
+// it, such as the tap of a VM that recovery skipped. Names can repeat.
+func (n *Namespace) tapNames() []string {
+	return append(slices.Collect(maps.Keys(n.Taps)), bridges.NamespaceTaps(n.Name)...)
+}
+
+// destroyTaps marks the taps of the namespace as defunct.
+func (n *Namespace) destroyTaps() error {
+	// try every tap, so that one error does not keep the others
+	var errs []error
+
+	for _, t := range n.tapNames() {
+		tap, err := bridges.FindTap(t)
+		if err != nil {
+			// tap went away with its bridge, nothing left to delete
+			continue
+		}
+
+		br, err := getBridge(tap.Bridge)
+		if err == nil {
+			err = br.DestroyTap(tap.Name)
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // Queue handles storing the current VM config to the namespace's queued VMs so
@@ -1314,6 +1347,12 @@ func (ns *Namespace) Start(target string) error {
 
 		if err := vm.Start(); err != nil {
 			return true, err
+		}
+
+		// recovery needs the configuration, and a failed launch writes none
+		if err := writeVMConfig(vm); err != nil {
+			// don't propagate this error
+			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 		}
 
 		if err := vm.Connect(ns.ccServer); err != nil {

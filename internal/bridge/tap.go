@@ -14,19 +14,36 @@ import (
 
 // CreateTapName will return the next created tap name from the name channel
 func (b *Bridge) CreateTapName() string {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
 	return b.nextTapName()
 }
 
-// nextTapName returns the next name that no device has. NewBridges checks a
-// name when it makes it, and a device can take the name after that.
+// nextTapName returns the next name that no device and no tap record has.
+// NewBridges checks a name when it makes it, and a device can take the name after
+// that. The record of a recovered tap can stay when its device goes away. Assumes
+// bridgeLock is held.
 func (b *Bridge) nextTapName() string {
 	for {
 		name := <-b.tapChan
 
-		if _, err := os.Lstat(filepath.Join("/sys/class/net", name)); err != nil {
+		if _, err := os.Lstat(filepath.Join("/sys/class/net", name)); err != nil && !b.tapRecorded(name) {
 			return name
 		}
 	}
+}
+
+// tapRecorded returns true when a bridge has a record of the tap. Assumes
+// bridgeLock is held.
+func (b *Bridge) tapRecorded(tap string) bool {
+	for _, br := range b.bridges {
+		if _, ok := br.taps[tap]; ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // CreateTap creates a new tap and adds it to the bridge. mac is the MAC

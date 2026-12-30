@@ -63,6 +63,7 @@ func vmcTStates(t *testing.T) (*Namespace, *vmcTCalls) {
 	for i, state := range []VMState{VM_BUILDING, VM_RUNNING, VM_PAUSED, VM_QUIT, VM_ERROR} {
 		vm := testVM(KVM, state).(*KvmVM)
 		vm.ID, vm.Name = i+1, strings.ToLower(state.String())
+		vm.instancePath = t.TempDir() // a start writes the configuration
 		vms = append(vms, &vmcTVM{KvmVM: vm, rec: rec})
 	}
 

@@ -108,6 +108,7 @@ func (b Bridges) newBridge(name string) error {
 
 	br := &Bridge{
 		Name:         name,
+		bridges:      b.bridges,
 		reaper:       systemReaper{},
 		taps:         make(map[string]*Tap),
 		trunks:       make(map[string]bool),
@@ -405,6 +406,25 @@ func (b Bridges) ReapTaps() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// NamespaceTaps returns the names of the non-defunct taps that the namespace
+// owns.
+func (b Bridges) NamespaceTaps(namespace string) []string {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	var res []string
+
+	for _, br := range b.bridges {
+		for _, tap := range br.taps {
+			if tap.Namespace == namespace && !tap.Defunct {
+				res = append(res, tap.Name)
+			}
+		}
+	}
+
+	return res
 }
 
 // FindTap finds a non-defunct Tap with the specified name. This is

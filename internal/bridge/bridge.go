@@ -30,6 +30,10 @@ type Bridge struct {
 	Name     string
 	preExist bool
 
+	// bridges is a reference to the bridges from the Bridges struct that this
+	// Bridge was created on.
+	bridges map[string]*Bridge
+
 	// mirrors records the mirror tap names used by captures
 	mirrors map[string]bool
 

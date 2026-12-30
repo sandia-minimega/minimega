@@ -124,7 +124,7 @@ func (vm *AndroidConfig) String() string {
 }
 
 func androidConfiguredAny() bool {
-	for _, ns := range namespaces {
+	for _, ns := range allNamespaces() {
 		if androidConfigured(ns.activeVMConfig().AndroidConfig) {
 			return true
 		}

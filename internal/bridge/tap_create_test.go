@@ -154,6 +154,26 @@ func TestTapNameSkipsDevice(t *testing.T) {
 	}
 }
 
+// The name of a recovered tap whose device went away broke the create of a tap.
+func TestTapNameSkipsRecord(t *testing.T) {
+	b0, b1 := newTestBridge(&fakeReaper{}), newTestBridge(&fakeReaper{})
+	b0.Name, b1.Name = "b0", "b1"
+	b0.bridges = bridgesWith(b0, b1).bridges
+	b0.tapChan = make(chan string, 3)
+
+	for name, b := range map[string]*Bridge{"mmtrec0": b0, "mmtrec1": b1} {
+		if err := b.RecoverTap(name, "", 5, false); err != nil {
+			t.Fatal(err)
+		}
+		b0.tapChan <- name
+	}
+	b0.tapChan <- "mega_tap42"
+
+	if got := b0.CreateTapName(); got != "mega_tap42" {
+		t.Errorf("CreateTapName() = %q, want mega_tap42", got)
+	}
+}
+
 // CreateTap makes a real device, so it is not in TestTapNameSkipsDevice.
 func TestCreateTapSkipsDevice(t *testing.T) {
 	testenv.NetNS(t)

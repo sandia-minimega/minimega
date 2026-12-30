@@ -8,11 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
@@ -195,6 +199,65 @@ func TestDial(t *testing.T) {
 			}
 			tt.check(t, f, err)
 		})
+	}
+}
+
+// Bug: a peer that did not answer blocked the handshake forever.
+func TestDialDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		greeting string
+	}{
+		{"no greeting", ""},
+		{"no capabilities reply", defaultGreeting + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := net.Listen("unix", filepath.Join(t.TempDir(), "qmp"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+
+			dialed := make(chan error, 1)
+			go func() {
+				_, err := DialDeadline(l.Addr().String(), time.Now().Add(100*time.Millisecond))
+				dialed <- err
+			}()
+
+			c, err := l.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err := io.WriteString(c, tc.greeting); err != nil {
+				t.Fatal(err)
+			}
+
+			polltest.Within(t, "DialDeadline", func() {
+				if err := <-dialed; !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Errorf("DialDeadline() = %v, want %v", err, os.ErrDeadlineExceeded)
+				}
+			})
+		})
+	}
+}
+
+func TestDialDeadlineEndsWithHandshake(t *testing.T) {
+	f := newFake(t, fakeConfig{})
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	q, err := DialDeadline(f.path, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		f.hangup()
+		drain(&q)
+	})
+
+	polltest.Until(t, "the deadline is over", func() bool { return time.Now().After(deadline) })
+	if err := q.Start(); err != nil {
+		t.Errorf("Start() after the deadline = %v", err)
 	}
 }
 
