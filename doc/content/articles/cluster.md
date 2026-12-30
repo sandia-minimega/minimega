@@ -40,17 +40,17 @@ flowchart LR
 
 ### Links between two nodes
 
-Two connected nodes have three TCP connections, called links: a control link, a bulk link, and a log link.
+Two connected nodes hold three TCP connections, called links, so a file transfer or a burst of log lines does not hold up commands:
 
 | Link | What it carries |
 |---|---|
-| Control | The mesh state, commands, and small responses. |
+| Control | Mesh state, commands, and small responses. |
 | Bulk | Files, VM launches, large responses, and the packets of namespace captures. |
-| Log | The log lines that a node sends with `-headnode` or `log mesh`. |
+| Log | Log lines sent with `-headnode` or `log mesh`. |
 
-When the bulk or log link is down, its messages use the control link. A link can send up to 64 messages before it gets their acknowledgments. A link closes when a message has no acknowledgment and the link received nothing for two MSA periods (`-msa`). The default is 20 seconds. When two nodes use different MSA periods, their links use the longer period.
+If the bulk or log link is down, its messages go over the control link instead. A link closes when it hears nothing from the peer for two MSA periods (the longer one, if the nodes differ), which is 20 seconds with the default `-msa`.
 
-All nodes in a mesh must use the same version of the meshage handshake. A node with an older version cannot connect.
+All nodes in a mesh must use the same version of the mesh handshake. A node that runs an older minimega, from before the three links, cannot connect at all, so upgrade every host together.
 
 ## Preparing the hosts
 

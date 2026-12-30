@@ -16,20 +16,17 @@ import (
 
 const (
 	deadlineMultiplier = 2
-
-	// maxRedialWait is the longest wait before a node dials a bulk or log
-	// link again.
-	maxRedialWait = 30 * time.Second
+	maxRedialWait      = 30 * time.Second
 )
 
-// client is a peer. The control link carries the mesh state and decides if
-// the peer is connected. The other links carry their class of traffic, and
-// the control link carries it when they are down.
+// client is a peer. The control link carries the mesh state and decides
+// whether the peer is connected. The other links carry their own class of
+// traffic, which falls back to the control link when they are down.
 type client struct {
 	name     string
 	addr     string // address that this node dialed, empty if the peer dialed
-	session  uint64 // the same on all links of the peer
-	instance uint64 // the instance of the peer, from its hello
+	session  uint64 // the same on all links to the peer
+	instance uint64 // from the peer's hello
 
 	lock  sync.Mutex
 	links [numClasses]*link
@@ -49,8 +46,6 @@ func newClient(name, addr string, session, instance uint64, control *link) *clie
 	return c
 }
 
-// link returns the link for class, or the control link when that link is
-// down.
 func (c *client) link(class Class) *link {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -64,7 +59,7 @@ func (c *client) link(class Class) *link {
 	return c.links[Control]
 }
 
-// setLink replaces the link for class and closes the old link.
+// setLink replaces the link for class and closes the old one.
 func (c *client) setLink(class Class, l *link) {
 	c.lock.Lock()
 	old := c.links[class]
@@ -72,11 +67,10 @@ func (c *client) setLink(class Class, l *link) {
 	c.lock.Unlock()
 
 	if old != nil && old != l {
-		old.close(errors.New("replaced"))
+		old.close(errors.New("link replaced"))
 	}
 }
 
-// clearLink removes l, if it is still the link for its class.
 func (c *client) clearLink(l *link) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -86,7 +80,6 @@ func (c *client) clearLink(l *link) {
 	}
 }
 
-// close closes all the links of the client.
 func (c *client) close(err error) {
 	c.lock.Lock()
 	links := c.links
@@ -99,7 +92,6 @@ func (c *client) close(err error) {
 	}
 }
 
-// connected returns the classes that have a link that is up.
 func (c *client) connected() []Class {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -127,13 +119,11 @@ func (n *Node) clientSend(host string, m *Message) error {
 	return c.link(m.Class).send(m)
 }
 
-// readLink reads the messages of l until the link closes. It returns the
-// error that closed the link.
 func (n *Node) readLink(c *client, l *link) error {
 	for {
 		var m Message
 
-		// The progressReader of the link sets the read deadline.
+		// the link's progressReader sets the read deadline
 		if err := l.dec.Decode(&m); err != nil {
 			l.close(err)
 			return err
@@ -154,16 +144,15 @@ func (n *Node) readLink(c *client, l *link) error {
 			return err
 		}
 
-		// The peer can have the ACK, so the message must not be lost when
-		// the link closes. The message handler does not wait for a link.
+		// The peer may already have the ACK, so the message must not be lost
+		// if the link closes. The message handler never waits on a link.
 		n.messagePump[l.class] <- &m
 	}
 }
 
-// linkTimeout returns the read deadline of a link to a peer with the MSA
-// period peer, which is also how long a message can wait for its ACK while the
-// link receives nothing. Each side sends a keepalive on an idle link each of
-// its own MSA periods, so the link closes after two missed keepalives of the
+// linkTimeout returns the read and ACK timeout for a link to a peer whose MSA
+// period is peer. Each side sends a keepalive on an idle link once per MSA
+// period of its own, so the link closes after two missed keepalives from the
 // side with the longer period.
 func (n *Node) linkTimeout(peer time.Duration) func() time.Duration {
 	return func() time.Duration {
@@ -204,8 +193,8 @@ func (n *Node) clientHandler(c *client) {
 	n.MSA()
 }
 
-// keepLink dials the link for class to the peer, and dials it again each time
-// it closes, until the control link closes.
+// keepLink dials the link for class to the peer and redials it whenever it
+// closes, until the control link closes.
 func (n *Node) keepLink(c *client, class Class) {
 	wait := time.Second
 
@@ -217,7 +206,7 @@ func (n *Node) keepLink(c *client, class Class) {
 			err = n.readLink(c, l)
 			c.clearLink(l)
 
-			// the peer can close a link at once, for example for a wrong session
+			// the peer can close a link right away, e.g. for a wrong session
 			if time.Since(start) > maxRedialWait {
 				wait = time.Second
 			}
@@ -229,7 +218,7 @@ func (n *Node) keepLink(c *client, class Class) {
 		default:
 		}
 
-		log.Warn("%v link to %v: %v, dialing again in %v", class, c.name, err, wait)
+		log.Warn("%v link to %v: %v, redialing in %v", class, c.name, err, wait)
 
 		select {
 		case <-c.done:
@@ -267,8 +256,8 @@ func (n *Node) Hangup(host string) error {
 		return err
 	}
 
-	// Close the control link first, so that the other links see that the
-	// client is gone and do not dial again.
+	// close the control link first, so the other links see that the client
+	// is gone and do not redial
 	c.lock.Lock()
 	l := c.links[Control]
 	c.lock.Unlock()

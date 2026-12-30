@@ -67,7 +67,7 @@ type Node struct {
 	routes           map[string]string         // one-hop routes for every node on the network, including this node
 	receive          [numClasses]chan *Message // incoming messages for this node, by class
 	clients          map[string]*client        // list of clients to this node
-	dialing          map[string]bool           // peers with a control dial after the hello, guarded by clientLock
+	dialing          map[string]bool           // peers with a control dial in progress, guarded by clientLock
 	broadcastIP      net.IP                    // IP to broadcast on (UDP only)
 	port             int                       // port to operate on, uses both tcp and udp
 	timeout          time.Duration             // timeout for the dial, the handshake, and each write
@@ -91,19 +91,19 @@ type Node struct {
 	relays    map[relayKey]*queue // forwards messages for other nodes, in arrival order per source, next hop, and class
 	relayLock sync.Mutex
 
-	// Classify returns the class of a message body that this node sends.
-	// Without it, all messages use the control link. Set it before the
-	// first message.
+	// Classify returns the class for a message body that this node sends.
+	// If it is nil, every message uses the control link. Set it before
+	// sending the first message.
 	Classify func(body interface{}) Class
 
-	// resolve returns the address to dial for a host. Tests replace it.
+	// Tests replace resolve.
 	resolve func(host string) string
 }
 
 type relayKey struct {
 	source string // node that sent the message
 	hop    string // client the message is relayed to
-	class  Class  // class of the message, so that classes do not wait for each other
+	class  Class  // class of the message
 }
 
 func init() {
@@ -112,8 +112,8 @@ func init() {
 
 // NewNode returns a new node with a given name, degree, and MSA period in
 // seconds. If degree is non-zero, the node will automatically begin
-// broadcasting for connections. A program reads the incoming messages of each
-// class from Messages.
+// broadcasting for connections. Incoming messages are read from Messages, one
+// channel per class.
 func NewNode(name string, namespace string, degree, msaTimeout uint, broadcastIP net.IP, port int, version string) *Node {
 	n := newNode(name, namespace, degree, msaTimeout, broadcastIP, port, version)
 
@@ -168,13 +168,13 @@ func newNode(name string, namespace string, degree, msaTimeout uint, broadcastIP
 	return n
 }
 
-// Messages returns the channel of incoming messages of class for this node.
-// A program must read the channels of all classes.
+// Messages returns the channel of incoming messages of the given class for
+// this node. A program must read the channels of every class.
 func (n *Node) Messages(class Class) <-chan *Message {
 	return n.receive[class]
 }
 
-// Links returns the classes of the links that are up to each client.
+// Links returns, for each client, the classes whose link is up.
 func (n *Node) Links() map[string][]Class {
 	n.clientLock.Lock()
 	clients := make([]*client, 0, len(n.clients))
@@ -221,10 +221,10 @@ func (n *Node) numClients() uint {
 	return uint(len(n.clients))
 }
 
-// reserveDial returns true and reserves peer for a control dial when the node
-// has no client for peer and does not dial it. A second dial would replace
-// the client of the first, and the peer could keep the other link. Release
-// the reservation with releaseDial after register.
+// reserveDial returns false if the node already has a client for peer or is
+// dialing it: a second dial would replace the client of the first, and the peer
+// could keep the other link. Release the reservation with releaseDial after
+// register.
 func (n *Node) reserveDial(peer string) bool {
 	n.clientLock.Lock()
 	defer n.clientLock.Unlock()
@@ -303,8 +303,8 @@ func (n *Node) connectionListener() {
 }
 
 // newConnection processes a new incoming connection from another node. It
-// processes the handshake, and then adds the client to the client list or
-// adds the link to an existing client.
+// does the handshake, then adds the client to the client list or adds the link
+// to an existing client.
 func (n *Node) newConnection(conn net.Conn) {
 	log.Debug("newConnection: %v", conn.RemoteAddr().String())
 
@@ -319,15 +319,12 @@ func (n *Node) newConnection(conn net.Conn) {
 	// the handshake involves the following:
 	// 1.  We send our hello: our name, our solicitation status, and our version
 	// 2a. If the connection is solicited but we're all full, the remote node simply hangs up
-	// 2b. Otherwise, the remote node responds with its hello: its name, the
-	//     class of the link, the session of the client, and if it answers our
-	//     solicitation
+	// 2b. Otherwise, the remote node responds with its hello
 	// 3.  For a control link, add the client to our client list and broadcast
 	//     a MSA announcing the new connection. The remote node does the same.
-	//     If the link answers our solicitation and other nodes connected
-	//     during the handshake, we can be full: then we do not add the client.
-	// 4.  For another class, add the link to the client of the same session.
-	// 5.  We send an accept or a reject. The remote node adds the link only
+	// 4.  For any other class, add the link to the client with the same
+	//     session.
+	// 5.  We send an accept or a reject. The remote node only adds the link
 	//     after an accept.
 	err := enc.Encode(hello{Protocol: PROTOCOL, Name: n.name, Solicited: solicited, Version: n.version, MSA: n.GetMSATimeout(), Instance: n.instance})
 	if err != nil {
@@ -361,7 +358,7 @@ func (n *Node) newConnection(conn net.Conn) {
 		c, err := n.getClient(h.Name)
 		if err != nil || c.session != h.Session {
 			log.Debug("%v link from %v: no client with session %v", h.Class, h.Name, h.Session)
-			reject(l, "it has no client with the session of the link")
+			reject(l, "it has no client with that session")
 			return
 		}
 
@@ -388,7 +385,7 @@ func (n *Node) newConnection(conn net.Conn) {
 		return
 	}
 
-	// the writer starts after the accept, and clientHandler removes c when the accept fails
+	// the writer starts after the accept, and clientHandler removes c if the accept fails
 	if err := enc.Encode(accept{}); err != nil {
 		log.Error("newConnection accept from %v: %v", h.Name, err)
 		l.close(err)
@@ -398,7 +395,7 @@ func (n *Node) newConnection(conn net.Conn) {
 	go n.clientHandler(c)
 }
 
-// reject sends a reject on l, which has no writer, and closes l.
+// reject sends a reject on l, which has no writer yet, and closes it.
 func reject(l *link, reason string) {
 	if err := l.enc.Encode(accept{Reject: reason}); err != nil {
 		log.Debug("reject %v link: %v", l.class, err)
@@ -406,21 +403,20 @@ func reject(l *link, reason string) {
 	l.close(errors.New("rejected"))
 }
 
-// The reasons that a node gives to a peer when it rejects a control link.
+// The reasons a node gives a peer for rejecting a control link.
 var (
 	errKeepLink  = errors.New("it keeps its existing control link")
 	errDegreeMet = errors.New("it has enough peers")
 )
 
-// register adds c to the client list. When the list has a client for the same
-// peer, for example because both nodes dialed each other at the same time,
-// both nodes keep the control link that the node with the lower name dialed.
-// A new link from the same node replaces the old link. A client from a new
-// instance of the peer, which restarted, replaces the old client.
+// register adds c to the client list. If the list already has a client for
+// the peer, e.g. because both nodes dialed each other at once, both nodes keep
+// the control link dialed by the node with the lower name. A new link from the
+// same dialer replaces the old one, and so does a client from a restarted peer.
 //
-// solicited is true when the peer answers a solicitation of this node. A new
-// peer is then added only below the degree, so that parallel handshakes do not
-// go over it.
+// solicited is true when the peer is answering a solicitation from this node.
+// A new peer is then only added while the node is below its degree, so
+// parallel handshakes cannot push it over.
 func (n *Node) register(c *client, dialer string, solicited bool) error {
 	n.clientLock.Lock()
 	old := n.clients[c.name]
@@ -443,7 +439,7 @@ func (n *Node) register(c *client, dialer string, solicited bool) error {
 	n.clientLock.Unlock()
 
 	if old != nil {
-		old.close(errors.New("replaced"))
+		old.close(errors.New("link replaced"))
 	}
 
 	return nil
@@ -571,11 +567,12 @@ func (n *Node) dial(host string, solicited bool) error {
 			return hello{}, nil
 		}
 
-		// A session is never 0, so the reply is never empty.
+		// a session is never 0, so the reply is never the empty hello
 		return hello{Class: Control, Session: rand.Uint64() | 1, Solicited: solicited}, nil
 	})
 	if err != nil {
-		// a peer that is connected or is this node is not a dial failure
+		// already connected, dialing ourselves, and a reject are not dial
+		// failures
 		if solicited && !errors.Is(err, errAlreadyConnected) && !errors.Is(err, errDialSelf) && !errors.Is(err, errRejected) {
 			log.Error("dial %v: %v", host, err)
 		}
@@ -599,7 +596,6 @@ func (n *Node) dial(host string, solicited bool) error {
 	return nil
 }
 
-// dialLink dials the link for class to the peer of c and adds it to c.
 func (n *Node) dialLink(c *client, class Class) (*link, error) {
 	conn, _, err := n.handshake(c.addr, func(h hello) (hello, error) {
 		if h.Name != c.name {
@@ -638,8 +634,9 @@ type dialed struct {
 	timeout func() time.Duration // the read and ACK timeout of the link
 }
 
-// handshakeTimeout returns the read timeout of a handshake that starts now.
-// The handshake must end before n.timeout, also when the peer sends slowly.
+// handshakeTimeout returns the read timeout for a handshake that starts now.
+// The whole handshake must finish within n.timeout, even if the peer sends
+// slowly.
 func (n *Node) handshakeTimeout() func() time.Duration {
 	deadline := time.Now().Add(n.timeout)
 
@@ -648,9 +645,9 @@ func (n *Node) handshakeTimeout() func() time.Duration {
 	}
 }
 
-// handshake dials addr, reads the hello of the peer, sends the hello that
-// reply returns, and waits for the peer to accept the link. If reply returns
-// an empty hello, handshake hangs up and returns a nil connection.
+// handshake dials addr, reads the peer's hello, sends the hello that reply
+// returns, and waits for the peer to accept the link. If reply returns an
+// empty hello, handshake hangs up and returns a nil connection.
 func (n *Node) handshake(addr string, reply func(hello) (hello, error)) (*dialed, hello, error) {
 	conn, err := net.DialTimeout("tcp", addr, n.timeout)
 	if err != nil {

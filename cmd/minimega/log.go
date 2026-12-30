@@ -16,11 +16,11 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// mesh node we are currently logging to, guarded by meshLogLock
+// mesh node we are currently logging to
 var logMeshNode string
 
-// meshLogLock guards logMeshNode and meshLogWriter, because CLI commands can
-// run at the same time.
+// meshLogLock guards logMeshNode and meshLogWriter, since CLI commands can run
+// concurrently.
 var meshLogLock sync.Mutex
 
 // Message is a log message that can be sent over the minimega mesh to another
@@ -34,17 +34,14 @@ type meshageLogMessage struct {
 }
 
 const (
-	// meshageLogQueue is the number of log lines that wait to go to the mesh.
-	// When the queue is full, new lines are dropped.
+	// meshageLogQueue is how many log lines can wait to be sent over the mesh.
 	meshageLogQueue = 4096
 
-	// meshageLogSenders is the number of log lines that go to the mesh at the
-	// same time.
 	meshageLogSenders = 4
 )
 
-// meshLogWriter is the writer of the "meshage" logger, nil when mesh logging
-// is disabled. It is guarded by meshLogLock.
+// meshLogWriter is the writer behind the "meshage" logger, or nil when mesh
+// logging is disabled.
 var meshLogWriter *meshageLogWriter
 
 type meshageLogWriter struct {
@@ -54,7 +51,7 @@ type meshageLogWriter struct {
 	stop    chan struct{}
 	dropped atomic.Uint64
 
-	// send sends one message to dest. Tests replace it.
+	// Tests replace send.
 	send func(meshageLogMessage)
 }
 
@@ -83,8 +80,8 @@ func (this *meshageLogWriter) Write(p []byte) (n int, err error) {
 }
 
 // log queues a log message for the specified host on the minimega mesh. No
-// response is expected, thus this is non-blocking. When the queue is full, the
-// message is dropped. Any errors sending logs over the mesh are silently
+// response is expected, thus this is non-blocking. The message is dropped if
+// the queue is full. Any errors sending logs over the mesh are silently
 // ignored.
 func (this *meshageLogWriter) log(l []byte) {
 	var (
@@ -124,8 +121,6 @@ func (this *meshageLogWriter) log(l []byte) {
 	}
 }
 
-// sender sends the queued log messages. Before the next message, it sends the
-// number of messages that were dropped.
 func (this *meshageLogWriter) sender() {
 	for {
 		var m meshageLogMessage
@@ -141,7 +136,7 @@ func (this *meshageLogWriter) sender() {
 				TID:   rand.Int63(),
 				From:  hostname,
 				Level: log.WARN,
-				Log:   fmt.Sprintf("%s WARN log.go: dropped %d log lines because the mesh did not send them fast enough", time.Now().Format("2006/01/02 15:04:05"), n),
+				Log:   fmt.Sprintf("%s WARN log.go: dropped %d log lines, mesh could not keep up", time.Now().Format("2006/01/02 15:04:05"), n),
 			})
 		}
 
@@ -149,7 +144,6 @@ func (this *meshageLogWriter) sender() {
 	}
 }
 
-// sendMesh sends m to dest over the mesh.
 func (this *meshageLogWriter) sendMesh(m meshageLogMessage) {
 	if _, ok := this.node.Mesh()[this.dest]; !ok {
 		log.Warn("log destination node not found: %s", this.dest)
@@ -159,7 +153,6 @@ func (this *meshageLogWriter) sendMesh(m meshageLogMessage) {
 	this.node.Set([]string{this.dest}, m)
 }
 
-// getLogMeshNode returns the mesh node we are currently logging to.
 func getLogMeshNode() string {
 	meshLogLock.Lock()
 	defer meshLogLock.Unlock()
@@ -167,7 +160,6 @@ func getLogMeshNode() string {
 	return logMeshNode
 }
 
-// stopMeshageLogging disables mesh logging.
 func stopMeshageLogging() {
 	meshLogLock.Lock()
 	defer meshLogLock.Unlock()
@@ -175,8 +167,7 @@ func stopMeshageLogging() {
 	stopMeshageLoggingLocked()
 }
 
-// stopMeshageLoggingLocked disables mesh logging. The caller holds
-// meshLogLock.
+// The caller must hold meshLogLock.
 func stopMeshageLoggingLocked() {
 	log.DelLogger("meshage")
 
@@ -215,7 +206,7 @@ func setupMeshageLogging(node string) error {
 	meshLogLock.Lock()
 	defer meshLogLock.Unlock()
 
-	// stop the writer of an earlier setup, so that only one writer runs
+	// stop any earlier writer so only one runs
 	stopMeshageLoggingLocked()
 
 	meshLogWriter = newMeshageLogWriter(node)
