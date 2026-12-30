@@ -7,37 +7,40 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/sandia-minimega/minimega/v2/internal/nbd"
 	"github.com/sandia-minimega/minimega/v2/internal/vmconfig"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// Tests replace these nbd functions.
 var (
-	kernelName string
-	initrdName string
-
-	// The functions of the nbd package. Tests replace them.
 	nbdModprobe   = nbd.Modprobe
 	nbdConnect    = nbd.ConnectImageContext
 	nbdDisconnect = nbd.DisconnectDevice
 )
+
+// rootMode is the mode of / of each image and of the build directory, whose
+// parent is 0700: host users must not run the setuid programs in it.
+const rootMode = 0755
 
 // BuildRootFS generates simple rootfs a from the stage 1 directory.
 func BuildRootFS(buildPath string, c vmconfig.Config) error {
 	targetName := rootFSName(c)
 	log.Debugln("using target name:", targetName)
 
-	err := os.Mkdir(targetName, 0666)
+	err := os.Mkdir(targetName, 0700)
 	if err != nil {
 		return err
 	}
 
-	return job{program: "cp", args: []string{"-r", "-v", buildPath + "/.", targetName}, out: log.DEBUG, err: log.ERROR}.run()
+	return copyDisk(buildPath, targetName)
 }
 
 // BuildISO generates a bootable ISO from the stage 1 directory.
@@ -68,24 +71,16 @@ func BuildISO(buildPath string, c vmconfig.Config) (err error) {
 	}
 
 	// Get the kernel path we'll be using
-	matches, err := filepath.Glob(buildPath + "/boot/vmlinu*")
+	kernel, err := bootFile(buildPath, "vmlinu*")
 	if err != nil {
-		return err
+		return fmt.Errorf("couldn't find kernel: %w", err)
 	}
-	if len(matches) == 0 {
-		return errors.New("couldn't find kernel")
-	}
-	kernel := matches[0]
 
 	// Get the initrd path
-	matches, err = filepath.Glob(buildPath + "/boot/initrd*")
+	initrd, err := bootFile(buildPath, "initrd*")
 	if err != nil {
-		return err
+		return fmt.Errorf("couldn't find initrd: %w", err)
 	}
-	if len(matches) == 0 {
-		return errors.New("couldn't find initrd")
-	}
-	initrd := matches[0]
 
 	log.Debugln("copy kernel")
 	// Copy the kernel and initrd into the appropriate places
@@ -98,7 +93,7 @@ func BuildISO(buildPath string, c vmconfig.Config) (err error) {
 
 	log.Debugln("copy isolinux")
 	// Copy over the ISOLINUX stuff
-	matches, err = filepath.Glob(*f_isolinux + "/*")
+	matches, err := filepath.Glob(*f_isolinux + "/*")
 	if err != nil {
 		return err
 	}
@@ -110,7 +105,7 @@ func BuildISO(buildPath string, c vmconfig.Config) (err error) {
 
 	log.Debugln("make squashfs")
 	// Now compress the chroot
-	squashfs := job{program: "mksquashfs", args: []string{buildPath, liveDir + "filesystem.squashfs", "-e", "boot"}, out: log.DEBUG, err: log.INFO}
+	squashfs := job{program: "mksquashfs", args: []string{buildPath, liveDir + "filesystem.squashfs", "-root-mode", fmt.Sprintf("%04o", rootMode), "-e", "boot"}, out: log.DEBUG, err: log.INFO}
 	if err := squashfs.run(); err != nil {
 		return err
 	}
@@ -120,7 +115,7 @@ func BuildISO(buildPath string, c vmconfig.Config) (err error) {
 	//genisoimage -rational-rock -volid "Minimega" -cache-inodes -joliet -full-iso9660-filenames -b isolinux/isolinux.bin -c isolinux/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table -output ../minimega.iso .
 	genisoimage := job{
 		program: "genisoimage",
-		args:    []string{"-rational-rock", "-volid", "\"Minimega\"", "-cache-inodes", "-joliet", "-full-iso9660-filenames", "-b", "isolinux/isolinux.bin", "-c", "isolinux/boot.cat", "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", "-output", targetName + ".iso", tdir + "/image"},
+		args:    []string{"-rational-rock", "-volid", "Minimega", "-cache-inodes", "-joliet", "-full-iso9660-filenames", "-b", "isolinux/isolinux.bin", "-c", "isolinux/boot.cat", "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", "-output", targetName + ".iso", tdir + "/image"},
 		out:     log.INFO,
 		err:     log.ERROR,
 	}
@@ -132,12 +127,30 @@ func copyFile(src, dst string) error {
 	return job{program: "cp", args: []string{src, dst}, out: log.DEBUG, err: log.INFO}.run()
 }
 
-// initrdScript packs the folder $1 to the initrd $2, and copies its kernel to $3.
-// With more than one kernel, it takes the first one, as BuildISO does. On Ubuntu,
-// that is the link to the newest one.
+// bootFile returns the path of the first file in /boot of the image that
+// matches pattern. On Ubuntu, the first kernel is the symlink to the newest.
+func bootFile(path, pattern string) (string, error) {
+	matches, err := fs.Glob(os.DirFS(path), "boot/"+pattern)
+	if err != nil {
+		return "", err
+	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("no boot/%v in the image", pattern)
+	}
+
+	return filepath.Join(path, matches[0]), nil
+}
+
+// initrdScript packs the directory $1 into the initrd $2, and copies its first
+// kernel to $3. It sets the mode in the archive's first header, that of the
+// directory itself, to $4 (8 hex digits).
 const initrdScript = `set -euo pipefail
 cd -- "$1"
-find . -print0 | cpio --quiet --null -ov --format=newc | gzip -9 > "$2"
+find . -print0 | cpio --quiet --null -ov --format=newc | {
+	read -rN 22 header
+	printf %s "${header:0:14}$4"
+	cat
+} | gzip -9 > "$2"
 kernels=(boot/vmlinu*)
 cp "${kernels[0]}" "$3"
 `
@@ -168,7 +181,7 @@ func BuildTargets(buildPath string, c vmconfig.Config) error {
 	// the cpio command outputs regular stuff to stderr, so i have a hack to push all output to the INFO level, instead of INFO/ERROR
 	return job{
 		program: "bash",
-		args:    []string{"-c", initrdScript, "vmbetter", buildPath, initrd, kernel},
+		args:    []string{"-c", initrdScript, "vmbetter", buildPath, initrd, kernel, fmt.Sprintf("%08X", syscall.S_IFDIR|rootMode)},
 		name:    "cpio",
 		out:     log.DEBUG,
 		err:     log.DEBUG,
@@ -230,13 +243,20 @@ func writeDisk(buildPath, image string) (err error) {
 	}
 	defer func() { err = errors.Join(err, nbdDisconnect(dev)) }()
 
+	// the kernel finds the filesystem by UUID, whatever the disk type
+	b, err := os.ReadFile("/proc/sys/kernel/random/uuid")
+	if err != nil {
+		return err
+	}
+	uuid := strings.TrimSpace(string(b))
+
 	if err := partitionDisk(dev); err != nil {
 		return err
 	}
-	if err := formatDisk(dev + "p1"); err != nil {
+	if err := formatDisk(dev+"p1", uuid); err != nil {
 		return err
 	}
-	if err := fillDisk(buildPath, dev+"p1"); err != nil {
+	if err := fillDisk(buildPath, dev+"p1", uuid); err != nil {
 		return err
 	}
 
@@ -244,8 +264,8 @@ func writeDisk(buildPath, image string) (err error) {
 }
 
 // fillDisk copies the files of buildPath to the filesystem on dev, and installs
-// extlinux in it.
-func fillDisk(buildPath, dev string) (err error) {
+// extlinux in it. uuid is the UUID of the filesystem.
+func fillDisk(buildPath, dev, uuid string) (err error) {
 	mountPath, err := mountDisk(dev)
 	if err != nil {
 		return err
@@ -264,7 +284,7 @@ func fillDisk(buildPath, dev string) (err error) {
 		return err
 	}
 
-	return extlinux(mountPath)
+	return extlinux(mountPath, uuid)
 }
 
 // createDisk creates a target disk image using qemu-img. Size specifies the
@@ -280,10 +300,10 @@ func partitionDisk(dev string) error {
 	return job{program: "sfdisk", args: []string{dev}, stdin: ",,,*\n", out: log.INFO, err: log.INFO}.run()
 }
 
-// formatDis formats a partition with the default linux filesystem type.
-func formatDisk(dev string) error {
+// formatDisk formats a partition with the default linux filesystem type.
+func formatDisk(dev, uuid string) error {
 	// make an ext3 filesystem
-	return job{program: "mkfs", args: []string{dev}, out: log.INFO, err: log.INFO}.run()
+	return job{program: "mkfs", args: []string{"-U", uuid, dev}, out: log.INFO, err: log.INFO}.run()
 }
 
 // mountDisk mounts a partition to a temporary directory. If successful,
@@ -295,22 +315,28 @@ func mountDisk(dev string) (string, error) {
 		return "", fmt.Errorf("cannot create temporary directory: %w", err)
 	}
 	log.Debugln("using mount path:", mountPath)
-	mount := job{program: "mount", args: []string{dev, mountPath}, out: log.INFO, err: log.ERROR}
+	mount := job{program: "mount", args: []string{"-o", "nosuid,nodev", dev, mountPath}, out: log.INFO, err: log.ERROR}
 	if err := mount.run(); err != nil {
 		return "", errors.Join(err, os.Remove(mountPath))
 	}
 	return mountPath, nil
 }
 
-// copyDisk recursively copies files from src to dst using cp.
+// copyDisk recursively copies files from src to dst using cp. dst becomes the
+// root directory of an image.
 func copyDisk(src, dst string) error {
-	return job{program: "cp", args: []string{"-a", "-v", src + "/.", dst}, out: log.DEBUG, err: log.ERROR}.run()
+	cp := job{program: "cp", args: []string{"-a", "-v", src + "/.", dst}, out: log.DEBUG, err: log.ERROR}
+	if err := cp.run(); err != nil {
+		return err
+	}
+
+	return os.Chmod(dst, rootMode)
 }
 
 // extlinux installs the SYSLINUX bootloader using extlinux. Path should be the
-// root directory for the filesystem. extlinux also writes out a
-// minimega-specific configuration file for SYSLINUX.
-func extlinux(path string) error {
+// root directory for the filesystem, and uuid its UUID. extlinux also writes out
+// a minimega-specific configuration file for SYSLINUX.
+func extlinux(path, uuid string) error {
 	// install extlinux
 	install := job{program: "extlinux", args: []string{"--install", filepath.Join(path, "boot")}, out: log.INFO, err: log.INFO}
 	if err := install.run(); err != nil {
@@ -319,17 +345,16 @@ func extlinux(path string) error {
 
 	// write out the bootloader config, but first figure out the kernel and
 	// initrd files in /boot
-	if err := filepath.Walk(filepath.Join(path, "boot"), kernelWalker); err != nil {
-		return err
+	kernel, err := bootFile(path, "vmlinu*")
+	if err != nil {
+		return fmt.Errorf("couldn't find kernel: %w", err)
 	}
-	if kernelName == "" {
-		return fmt.Errorf("could not find kernel name")
-	}
-	if initrdName == "" {
-		return fmt.Errorf("could not find initrd name")
+	initrd, err := bootFile(path, "initrd*")
+	if err != nil {
+		return fmt.Errorf("couldn't find initrd: %w", err)
 	}
 
-	extlinuxConfig := fmt.Sprintf("DEFAULT minimegalinux\nLABEL minimegalinux\nSAY booting minimegalinux\nLINUX /boot/%v\nAPPEND root=/dev/sda1\nINITRD /boot/%v", kernelName, initrdName)
+	extlinuxConfig := fmt.Sprintf("DEFAULT minimegalinux\nLABEL minimegalinux\nSAY booting minimegalinux\nLINUX /boot/%v\nAPPEND root=UUID=%v\nINITRD /boot/%v", filepath.Base(kernel), uuid, filepath.Base(initrd))
 
 	return ioutil.WriteFile(filepath.Join(path, "/boot/extlinux.conf"), []byte(extlinuxConfig), os.FileMode(0660))
 }
@@ -344,17 +369,4 @@ func umountDisk(path string) error {
 func extlinuxMBR(dev, mbr string) error {
 	args := []string{"if=" + mbr, "conv=notrunc", "bs=440", "count=1", "of=" + dev}
 	return job{program: "dd", args: args, out: log.INFO, err: log.INFO}.run()
-}
-
-func kernelWalker(path string, info os.FileInfo, err error) error {
-	if err != nil {
-		return err
-	}
-	if strings.Contains(info.Name(), "vmlinuz") {
-		kernelName = info.Name()
-	}
-	if strings.Contains(info.Name(), "initrd") {
-		initrdName = info.Name()
-	}
-	return nil
 }

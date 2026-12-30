@@ -121,9 +121,9 @@ func newSignalTest(t *testing.T) (dir string, calls func() []string) {
 	writeFile(t, filepath.Join(dir, "stage1", "tmp", "f"), "", 0o644)
 
 	return dir, fakePrograms(t, map[string]string{
-		"mount": "", "umount": "", "bash": "", "find": "", "cpio": "", "gzip": "", "cp": "",
+		"mount": "", "umount": "", "bash": "", "find": "", "cpio": "", "cat": "", "gzip": "", "cp": "",
 		"chroot": `trap ': > ended; exit 1' TERM; : > ready
-			i=0; while [ ! -e end ] && [ $i -lt 1000 ]; do /bin/sleep 0.02; i=$((i+1)); echo line >&2; done`,
+			i=0; while [ ! -e end ] && [ $i -lt 1000 ]; do /bin/sleep 0.02; i=$((i+1)); echo line >&2; done; echo complete >&2`,
 	})
 }
 
@@ -230,7 +230,7 @@ func TestMainIgnoredSignals(t *testing.T) {
 		}
 	}
 	writeFile(t, filepath.Join(dir, "end"), "", 0o644)
-	p.wait(t, 0, "not found") // the programs of the other outputs
+	p.wait(t, 0, "complete")
 
 	got := calls()
 	if want := "bash -c set -euo pipefail"; got[len(got)-1] != want {

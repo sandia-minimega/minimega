@@ -32,7 +32,7 @@ func TestMainBusyDev(t *testing.T) {
 		want   string // in the list of /dev after vmbetter
 	}{
 		{"process", `cd "$1/dev" && { /bin/sleep 60 >/dev/null 2>&1 & echo $! > "$OLDPWD/pid"; }`, "/dev is still in use", "/dev:\nnull\nsentinel\n"},
-		{"mount of the host", `/bin/mkdir /dev/new && mount -t tmpfs none /dev/new && : > /dev/new/f`, "not found", "/dev/new:\nf\n"},
+		{"mount of the host", `/bin/mkdir /dev/new && mount -t tmpfs none /dev/new && : > /dev/new/f`, "", "/dev/new:\nf\n"},
 	}
 
 	path := os.Getenv("PATH")
@@ -92,7 +92,7 @@ func TestMainStages(t *testing.T) {
 		t.Helper()
 		p := mainProcess(t, dir, args...)
 		p.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS}
-		p.end(t, 0, "not found") // the programs of -iso and -disk
+		p.end(t, 0, "")
 		if left, err := filepath.Glob(filepath.Join(dir, "vmbetter_*")); len(left) != 0 || err != nil {
 			t.Errorf("temporary files: %v, %v, want none", left, err)
 		}

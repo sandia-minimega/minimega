@@ -40,14 +40,13 @@ var externalProcesses = map[string]string{
 	"genisoimage": "genisoimage",
 }
 
-// check for the presence of each of the external processes we may call,
-// and error if any aren't in our path
+// log the presence of each of the external processes we may call. check returns
+// an error for the ones that the build needs
 func externalCheck() {
 	for _, i := range externalProcesses {
 		path, err := exec.LookPath(i)
 		if err != nil {
-			e := fmt.Sprintf("%v not found", i)
-			log.Errorln(e)
+			log.Info("%v not found", i)
 		} else {
 			log.Info("%v found at: %v", i, path)
 		}

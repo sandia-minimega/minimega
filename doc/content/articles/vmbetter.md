@@ -70,8 +70,8 @@ contain a normal init system. This is why `minimal_ubuntu.conf` installs the
     A source build (`scripts/build.bash` or `scripts/all.bash`) puts vmbetter
     in `bin/vmbetter`.
 
-vmbetter must run as root. At start-up, it looks for every external tool and
-logs the ones that it cannot find. On Debian or Ubuntu, run:
+vmbetter must run as root. It fails before the build starts if a tool that the
+build needs is missing. On Debian or Ubuntu, run:
 
 ```bash
 sudo apt install debootstrap extlinux syslinux-common squashfs-tools genisoimage qemu-utils
@@ -228,14 +228,20 @@ example with `minimal_ubuntu.conf`.
    the end of stage one.
 4. vmbetter runs each `postbuild` script in a chroot, parents first.
 5. vmbetter produces the target, as the table shows, and removes the temporary
-   build directory.
+   build directory, even when the build fails. To examine a failed build, run
+   it again with `-noclean`.
 
 | Target | Packaging |
 |---|---|
 | Kernel and initrd | Packs the tree with `cpio` and `gzip` and copies `/boot/vmlinu*` out. |
-| Disk | Creates the image with `qemu-img`, attaches it with `qemu-nbd`, writes one bootable ext3 partition, copies the tree in, and installs `extlinux` with a `root=/dev/sda1` entry and the MBR. |
+| Disk | Creates the image with `qemu-img`, attaches it with `qemu-nbd`, writes one bootable ext3 partition, copies the tree in, and installs `extlinux` with a `root=UUID=<uuid>` entry and the MBR. |
 | ISO | Squashes the tree with `mksquashfs` and runs `genisoimage` with the isolinux files. |
 | Rootfs | Copies the tree to `<name>_rootfs/`. |
+
+!!! warning
+    A `<name>_rootfs/` directory contains the setuid programs of the image, such
+    as `su`, and any local user of the host can run them. On a shared host,
+    build in a directory that only root can open.
 
 ### Multi-stage builds
 
@@ -247,6 +253,9 @@ it in two. `-1` performs debootstrap and the overlays and leaves the tree in
 sudo bin/vmbetter -1 -branch bookworm misc/vmbetter_configs/miniccc.conf
 ls miniccc_stage1
 ```
+
+As with a `<name>_rootfs/` directory, any local user of the host can run the
+setuid programs in it.
 
 Enter the tree with `chroot`, make your changes, and leave:
 

@@ -17,17 +17,19 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/nbd"
 	"github.com/sandia-minimega/minimega/v2/internal/vmconfig"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // buildPrograms are fakes of all programs of a build. The build directory of
 // debootstrap is a copy of the folder stage1.
 var buildPrograms = map[string]string{
 	"debootstrap": `/bin/cp -r stage1/. "$4"`,
-	"cp":          `/bin/cp "$@" 2>/dev/null; exit 0`, // a normal user cannot write to a folder with mode 0644
+	"cp":          `exec /bin/cp "$@"`,
 	"bash":        `exec /bin/bash "$@"`,
 	"find":        `exec /usr/bin/find "$@"`,
 	"cpio":        `exec /bin/cat`,
 	"gzip":        `exec /bin/cat`,
+	"cat":         `exec /bin/cat`,
 	"qemu-img":    `: > "$4"`,
 	"sfdisk":      `exec /bin/cat`,
 	"chroot":      "", "dd": "", "extlinux": "", "genisoimage": "", "lsmod": "", "mkfs.ext3": "",
@@ -135,6 +137,10 @@ func TestRunChecks(t *testing.T) {
 		want    string
 	}{
 		{"-1 and -2", map[string]string{"1": "true", "2": "stage1"}, "", "-1 cannot be used with -2"},
+		// Bug: vmbetter made only the first one of them, with no error.
+		{"-disk and -iso", map[string]string{"disk": "true", "iso": "true"}, "", "use only one of -disk, -iso, and -rootfs"},
+		{"-disk and -rootfs", map[string]string{"disk": "true", "rootfs": "true"}, "", "use only one of -disk, -iso, and -rootfs"},
+		{"-iso and -rootfs", map[string]string{"iso": "true", "rootfs": "true", "1": "true"}, "", "use only one of -disk, -iso, and -rootfs"},
 		{"no folder of -2", map[string]string{"2": "none"}, "", "stat none/.: no such file or directory"},
 		{"file for -2", map[string]string{"2": "vm.conf"}, "", "stat vm.conf/.: not a directory"},
 		{"format", map[string]string{"disk": "true", "format": "vdi"}, "", "unknown disk format: vdi"},
@@ -183,6 +189,25 @@ func TestRunChecks(t *testing.T) {
 				t.Errorf("temporary files: %v, %v, want none", got, err)
 			}
 		})
+	}
+}
+
+// Bug: each build logged an error for each program that it does not use.
+func TestExternalCheck(t *testing.T) {
+	fakePrograms(t, map[string]string{"cp": ""})
+	logged := captureLog(t, log.INFO)
+
+	externalCheck()
+
+	got := logged()
+	slices.Sort(got)
+	if len(got) != len(externalProcesses) {
+		t.Errorf("%d lines, want %d: %q", len(got), len(externalProcesses), got)
+	}
+	for _, line := range got {
+		if !strings.HasPrefix(line, "INFO external.go:") {
+			t.Errorf("line %q, want the level INFO", line)
+		}
 	}
 }
 

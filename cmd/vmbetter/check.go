@@ -101,7 +101,7 @@ func neededPrograms(c vmconfig.Config) []string {
 		case *f_rootfs:
 			programs = append(programs, "cp")
 		default:
-			programs = append(programs, "bash", "find", "cpio", "gzip", "cp")
+			programs = append(programs, "bash", "find", "cpio", "cat", "gzip", "cp")
 		}
 	}
 	slices.Sort(programs)

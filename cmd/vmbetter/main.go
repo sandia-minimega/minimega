@@ -15,6 +15,7 @@ import (
 	"io/ioutil"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -88,12 +89,15 @@ func main() {
 }
 
 // run builds the targets of configfile.
-func run(configfile string) error {
+func run(configfile string) (err error) {
 	externalCheck()
 
 	// stage 1 and stage 2 flags are mutually exclusive
 	if *f_stage1 && *f_stage2 != "" {
 		return errors.New("-1 cannot be used with -2")
+	}
+	if *f_disk && *f_iso || *f_disk && *f_rootfs || *f_iso && *f_rootfs {
+		return errors.New("use only one of -disk, -iso, and -rootfs")
 	}
 
 	// find any other dependent configs and get an ordered list of those
@@ -117,14 +121,28 @@ func run(configfile string) error {
 		config.Packages = append(config.Packages, "live-boot")
 	}
 
-	var buildPath string
+	var tempPath, buildPath string
 
 	// stage 1
 	if *f_stage2 == "" {
-		// create a build path
-		buildPath, err = ioutil.TempDir("", "vmbetter_build_")
+		// create a build path. Only root can open its parent; the build path
+		// itself is open, for programs in the chroot that do not run as root.
+		tempPath, err = ioutil.TempDir("", "vmbetter_build_")
 		if err != nil {
 			return fmt.Errorf("cannot create temporary directory: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				cleanUp(tempPath)
+			}
+		}()
+		buildPath = filepath.Join(tempPath, "root")
+		if err = os.Mkdir(buildPath, rootMode); err != nil {
+			return err
+		}
+		// os.Mkdir is subject to the umask
+		if err = os.Chmod(buildPath, rootMode); err != nil {
+			return err
 		}
 		log.Debugln("using build path:", buildPath)
 
@@ -150,13 +168,17 @@ func run(configfile string) error {
 			stage1Target := stage1Name(config)
 			log.Infoln("writing stage 1 target", stage1Target)
 
-			err = os.Mkdir(stage1Target, 0666)
+			err = os.Mkdir(stage1Target, rootMode)
 			if err != nil {
 				return err
 			}
 
-			cp := job{program: "cp", args: []string{"-r", "-v", buildPath + "/.", stage1Target}, out: log.INFO, err: log.ERROR}
+			cp := job{program: "cp", args: []string{"-a", "-v", buildPath + "/.", stage1Target}, out: log.INFO, err: log.ERROR}
 			if err := cp.run(); err != nil {
+				return err
+			}
+			// cp copies the mode of buildPath
+			if err := os.Chmod(stage1Target, rootMode); err != nil {
 				return err
 			}
 		}
@@ -189,15 +211,22 @@ func run(configfile string) error {
 		}
 	}
 
-	// cleanup?
-	if !*f_noclean && *f_stage2 == "" {
-		fmt.Println("cleaning up")
-		err = removeBuild(buildPath)
-		if err != nil {
-			log.Errorln(err)
-		}
+	if *f_stage2 == "" {
+		cleanUp(tempPath)
 	}
 	fmt.Println("done")
 
 	return nil
+}
+
+// cleanUp removes the build directory, unless -noclean is set.
+func cleanUp(tempPath string) {
+	if *f_noclean {
+		return
+	}
+
+	fmt.Println("cleaning up")
+	if err := removeBuild(tempPath); err != nil {
+		log.Errorln(err)
+	}
 }

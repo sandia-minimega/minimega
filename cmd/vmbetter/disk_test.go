@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -70,8 +71,6 @@ func newDiskTest(t *testing.T, fail string) *diskTest {
 func fakeNBD(t *testing.T) {
 	t.Helper()
 
-	setFlag(t, &kernelName, "")
-	setFlag(t, &initrdName, "")
 	setFlag(t, &nbdModprobe, func() error { return exec.Command("modprobe", "nbd").Run() })
 	setFlag(t, &nbdConnect, func(_ context.Context, image string) (string, error) {
 		return "DEV", exec.Command("qemu-nbd", "-c", image).Run()
@@ -85,7 +84,7 @@ func (d *diskTest) programs(t *testing.T) []string {
 
 	var lines []string
 	for _, line := range d.calls() {
-		line = strings.ReplaceAll(line, d.build, "BUILD")
+		line = uuidForm.ReplaceAllString(strings.ReplaceAll(line, d.build, "BUILD"), "UUID")
 		words := strings.Split(line, " ")
 		for i, w := range words {
 			if _, name, ok := strings.Cut(w, d.dir+"/vmbetter_mount_"); ok {
@@ -115,6 +114,11 @@ func (d *diskTest) files(t *testing.T) []string {
 	return names
 }
 
+// uuidForm is the form of the UUID of a filesystem.
+var uuidForm = regexp.MustCompile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+// Bug: the kernel looked for its root filesystem on /dev/sda1, so an image did not
+// boot from a virtio disk, which is /dev/vda.
 func TestBuildDisk(t *testing.T) {
 	d := newDiskTest(t, "")
 
@@ -127,8 +131,8 @@ func TestBuildDisk(t *testing.T) {
 		"qemu-img create -f qcow2 vm.qcow2.tmp 1G",
 		"qemu-nbd -c vm.qcow2.tmp",
 		"sfdisk DEV",
-		"mkfs.ext3 DEVp1",
-		"mount DEVp1 MNT",
+		"mkfs.ext3 -U UUID DEVp1",
+		"mount -o nosuid,nodev DEVp1 MNT",
 		"cp -a -v BUILD/. MNT",
 		"extlinux --install MNT/boot",
 		"umount MNT",
@@ -144,8 +148,9 @@ func TestBuildDisk(t *testing.T) {
 	if got := readFile(t, "partitions"); got != ",,,*\n" {
 		t.Errorf("input of sfdisk = %q, want one partition that can boot", got)
 	}
-	const config = "DEFAULT minimegalinux\nLABEL minimegalinux\nSAY booting minimegalinux\n" +
-		"LINUX /boot/vmlinuz-6.1\nAPPEND root=/dev/sda1\nINITRD /boot/initrd.img-6.1"
+	uuid := uuidForm.FindString(strings.Join(d.calls(), "\n"))
+	config := "DEFAULT minimegalinux\nLABEL minimegalinux\nSAY booting minimegalinux\n" +
+		"LINUX /boot/vmlinuz-6.1\nAPPEND root=UUID=" + uuid + "\nINITRD /boot/initrd.img-6.1"
 	if diff := cmp.Diff(config, readFile(t, "disk/boot/extlinux.conf")); diff != "" {
 		t.Errorf("extlinux.conf (-want +got):\n%s", diff)
 	}
@@ -162,8 +167,8 @@ func TestBuildDiskCleanup(t *testing.T) {
 		{"qemu-img *", []string{"qemu-img create -f qcow2 vm.qcow2.tmp 1G"}},
 		{"qemu-nbd -c *", []string{"qemu-nbd -c vm.qcow2.tmp"}},
 		{"sfdisk *", []string{"sfdisk DEV", "qemu-nbd -d DEV"}},
-		{"mkfs.ext3 *", []string{"mkfs.ext3 DEVp1", "qemu-nbd -d DEV"}},
-		{"mount *", []string{"mount DEVp1 MNT", "qemu-nbd -d DEV"}},
+		{"mkfs.ext3 *", []string{"mkfs.ext3 -U UUID DEVp1", "qemu-nbd -d DEV"}},
+		{"mount *", []string{"mount -o nosuid,nodev DEVp1 MNT", "qemu-nbd -d DEV"}},
 		{"cp *", []string{"cp -a -v BUILD/. MNT", "umount MNT", "qemu-nbd -d DEV"}},
 		{"extlinux *", []string{"extlinux --install MNT/boot", "umount MNT", "qemu-nbd -d DEV"}},
 		{"umount [!-]*", []string{"umount MNT", "umount -l MNT", "qemu-nbd -d DEV"}},
@@ -213,17 +218,24 @@ func TestBuildDiskSignal(t *testing.T) {
 	}
 }
 
-// Bug: vmbetter panicked when it could not read a folder in /boot.
+// Bug: a disk image booted the last kernel in /boot, such as vmlinuz.old, and the
+// other outputs took the first one.
 func TestExtlinuxBootFiles(t *testing.T) {
+	two := []string{"boot/vmlinuz-6.8", "boot/vmlinuz-6.9", "boot/initrd.img-6.8", "boot/initrd.img-6.9"}
 	tests := []struct {
 		name  string
 		files []string
-		want  string
+		links map[string]string
+		want  string // the error, or the files in extlinux.conf
 	}{
-		{"no folder", nil, "no such file or directory"},
-		{"no kernel", []string{"boot/initrd.img-6.1"}, "could not find kernel name"},
-		{"no initrd", []string{"boot/vmlinuz-6.1"}, "could not find initrd name"},
-		{"kernel and initrd", []string{"boot/vmlinuz-6.1", "boot/initrd.img-6.1"}, ""},
+		{"no folder", nil, nil, "couldn't find kernel: no boot/vmlinu* in the image"},
+		{"no kernel", two[2:], nil, "couldn't find kernel: no boot/vmlinu* in the image"},
+		{"no initrd", two[:2], nil, "couldn't find initrd: no boot/initrd* in the image"},
+		{"two kernels", two, nil, "LINUX /boot/vmlinuz-6.8 INITRD /boot/initrd.img-6.8"},
+		{"links of Ubuntu", two, map[string]string{
+			"boot/vmlinuz": "vmlinuz-6.9", "boot/vmlinuz.old": "vmlinuz-6.8",
+			"boot/initrd.img": "initrd.img-6.9", "boot/initrd.img.old": "initrd.img-6.8",
+		}, "LINUX /boot/vmlinuz INITRD /boot/initrd.img"},
 	}
 
 	for _, tt := range tests {
@@ -233,13 +245,19 @@ func TestExtlinuxBootFiles(t *testing.T) {
 			for _, name := range tt.files {
 				writeFile(t, filepath.Join(dir, name), "", 0o644)
 			}
+			for name, target := range tt.links {
+				linkFile(t, target, filepath.Join(dir, name))
+			}
 
 			var got string
-			if err := extlinux(dir); err != nil {
+			if err := extlinux(dir, "UUID"); err != nil {
 				got = err.Error()
+			} else {
+				lines := strings.Split(readFile(t, filepath.Join(dir, "boot", "extlinux.conf")), "\n")
+				got = lines[3] + " " + lines[5]
 			}
-			if !strings.Contains(got, tt.want) || tt.want == "" && got != "" {
-				t.Errorf("error %q, want %q", got, tt.want)
+			if got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
 	}

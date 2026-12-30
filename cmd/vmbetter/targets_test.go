@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,18 +20,26 @@ import (
 )
 
 // initrdPrograms are the programs that pack an initrd.
-var initrdPrograms = []string{"bash", "cp", "cpio", "find", "gzip"}
+var initrdPrograms = []string{"bash", "cp", "cat", "cpio", "find", "gzip"}
+
+// cpio returns the output of cpio with args for an initrd.
+func cpio(t *testing.T, initrd string, args ...string) string {
+	t.Helper()
+
+	args = append([]string{"-c", `set -o pipefail; gzip -dc "$0" | cpio --quiet "$@"`, initrd}, args...)
+	out, err := exec.Command("bash", args...).Output()
+	if err != nil {
+		t.Fatalf("%v is not an initrd: %v", initrd, err)
+	}
+
+	return string(out)
+}
 
 // packed returns the names in an initrd, in order.
 func packed(t *testing.T, initrd string) []string {
 	t.Helper()
 
-	cmd := exec.Command("bash", "-c", `set -o pipefail; gzip -dc "$1" | cpio -t --quiet`, "bash", initrd)
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("%v is not an initrd: %v", initrd, err)
-	}
-	names := strings.Fields(string(out))
+	names := strings.Fields(cpio(t, initrd, "-t"))
 	slices.Sort(names)
 
 	return names
@@ -38,15 +47,18 @@ func packed(t *testing.T, initrd string) []string {
 
 // Bug: the shell read the paths as part of its script, so a space or a
 // semicolon in one of them broke the build or ran a command.
+//
+// Bug: / of the image had the mode 0700 of the build directory.
 func TestBuildTargets(t *testing.T) {
 	testenv.RequireCommands(t, initrdPrograms...)
 
 	const odd = "a b;$(touch ran)'\""
 	build, dir := filepath.Join(t.TempDir(), "-"+odd), filepath.Join(t.TempDir(), odd)
 	writeFile(t, filepath.Join(build, "boot", "vmlinuz-6.1"), "kernel", 0o644)
-	writeFile(t, filepath.Join(build, "etc", "f"), "", 0o644)
+	const binary = "\xff\x00070701\n070701\n\xc3"
+	writeFile(t, filepath.Join(build, "etc", "f"), binary, 0o640)
 	tmp := t.TempDir()
-	if err := os.Mkdir(dir, 0o755); err != nil {
+	if err := errors.Join(os.Mkdir(dir, 0o755), os.Chmod(build, 0o700)); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
@@ -72,6 +84,15 @@ func TestBuildTargets(t *testing.T) {
 			if diff := cmp.Diff(want, packed(t, tt.want+".initrd")); diff != "" {
 				t.Errorf("initrd (-want +got):\n%s", diff)
 			}
+
+			if got := cpio(t, tt.want+".initrd", "-i", "--to-stdout", "etc/f"); got != binary {
+				t.Errorf("file of the image = %q, want %q", got, binary)
+			}
+			for name, want := range map[string]string{".": "drwxr-xr-x ", "etc/f": "-rw-r----- "} {
+				if got := cpio(t, tt.want+".initrd", "-tv", name); !strings.HasPrefix(got, want) {
+					t.Errorf("mode of %v: %q, want %q", name, got, want)
+				}
+			}
 		})
 	}
 
@@ -91,7 +112,7 @@ func TestBuildTargetsErrors(t *testing.T) {
 	testenv.RequireCommands(t, initrdPrograms...)
 
 	path := os.Getenv("PATH")
-	for _, name := range []string{"cd", "find", "cpio", "gzip", "cp"} {
+	for _, name := range []string{"cd", "find", "cpio", "cat", "gzip", "cp"} {
 		t.Run(name, func(t *testing.T) {
 			build, dir := t.TempDir(), t.TempDir()
 			writeFile(t, filepath.Join(build, "boot", "vmlinuz"), "kernel", 0o644)
@@ -182,7 +203,7 @@ func newISOTest(t *testing.T, fail string) (build string, calls func() []string)
 	const failing = `case "${0##*/} $*" in $FAIL) echo "no luck" >&2; exit 3 ;; esac` + "\n"
 	return build, fakePrograms(t, map[string]string{
 		"cp":         failing + `/bin/cp "$@"`,
-		"mksquashfs": failing + `echo "$1 $3 $4" > "$2"`,
+		"mksquashfs": failing + `folder=$1 out=$2; shift 2; echo "$folder $*" > "$out"`,
 		"genisoimage": failing + `while [ "$1" != -output ]; do shift; done
 			/bin/cp -r "$3" "$2"`,
 	})
@@ -234,8 +255,8 @@ func TestBuildISOCleanup(t *testing.T) {
 		{"cp */isolinux.cfg *", "cp: exit status 3: no luck"},
 		{"mksquashfs *", "mksquashfs: exit status 3: no luck"},
 		{"genisoimage *", "genisoimage: exit status 3: no luck"},
-		{"no kernel", "couldn't find kernel"},
-		{"no initrd", "couldn't find initrd"},
+		{"no kernel", "couldn't find kernel: no boot/vmlinu* in the image"},
+		{"no initrd", "couldn't find initrd: no boot/initrd* in the image"},
 	}
 
 	for _, tt := range tests {
@@ -263,6 +284,7 @@ func TestBuildISOCleanup(t *testing.T) {
 	}
 }
 
+// Bug: the volume ID of an ISO had double quotes in it.
 func TestBuildISO(t *testing.T) {
 	build, calls := newISOTest(t, "")
 
@@ -271,7 +293,7 @@ func TestBuildISO(t *testing.T) {
 	}
 
 	got := calls()
-	const options = `genisoimage -rational-rock -volid "Minimega" -cache-inodes -joliet -full-iso9660-filenames ` +
+	const options = "genisoimage -rational-rock -volid Minimega -cache-inodes -joliet -full-iso9660-filenames " +
 		"-b isolinux/isolinux.bin -c isolinux/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table -output vm.iso "
 	if last := got[len(got)-1]; !strings.HasPrefix(last, options) {
 		t.Errorf("last program %q, want %q", last, options)
@@ -279,7 +301,7 @@ func TestBuildISO(t *testing.T) {
 	for name, want := range map[string]string{
 		"live/vmlinuz":             "vmlinuz-6.1",
 		"live/initrd":              "initrd.img-6.1",
-		"live/filesystem.squashfs": build + " -e boot\n",
+		"live/filesystem.squashfs": build + " -root-mode 0755 -e boot\n",
 		"isolinux/isolinux.bin":    "isolinux.bin",
 		"isolinux/isolinux.cfg":    "isolinux.cfg",
 	} {
