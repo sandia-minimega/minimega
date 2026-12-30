@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -37,6 +38,8 @@ type Tunnel struct {
 	dec   *gob.Decoder
 	quit  chan bool // tell the message pump to quit
 	chans chans
+
+	dial func(network, address string) (net.Conn, error)
 
 	lastFID  atomic.Int64 // last forward ID, IDs start at 1
 	forwards map[int]*forward
@@ -101,6 +104,7 @@ func ListenAndServe(transport io.ReadWriteCloser) error {
 		dec:   dec,
 		quit:  make(chan bool),
 		chans: makeChans(),
+		dial:  netDial,
 
 		forwards: make(map[int]*forward),
 	}
@@ -119,6 +123,7 @@ func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 		dec:   gob.NewDecoder(transport),
 		quit:  make(chan bool),
 		chans: makeChans(),
+		dial:  netDial,
 
 		forwards:  make(map[int]*forward),
 		dialed:    true,
@@ -170,7 +175,7 @@ func (t *Tunnel) Reverse(source int, host string, dest int) error {
 	// create a temporary TID registration in order to get an ACK back
 	TID := rand.Int()
 	in := t.chans.add(TID)
-	defer t.chans.remove(TID)
+	defer t.chans.remove(TID, in)
 
 	// the peer may connect before its answer arrives
 	t.reverseLock.Lock()
@@ -256,14 +261,28 @@ func (t *Tunnel) createTunnel(conn net.Conn, host string, dest int) {
 }
 
 func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
-	defer t.chans.remove(TID)
+	reg := t.chans.attach(TID, in, conn)
+	if reg == nil {
+		conn.Close()
+		return
+	}
 
-	// stops the writer when we return, remove() does not close in
-	done := make(chan struct{})
-	defer close(done)
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		tcp.SetWriteBuffer(writeBuffer)
+	}
+
+	// done stops the writer when we return, remove() does not close in
+	done, closed := make(chan struct{}), make(chan struct{})
+	defer func() {
+		close(done)
+		// conn is open until the writer ends, so it keeps its ID
+		<-closed
+		t.chans.remove(TID, in)
+	}()
 
 	// begin forwarding until an error occurs
 	go func() {
+		defer close(closed)
 		defer conn.Close()
 
 		for {
@@ -292,6 +311,13 @@ func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
 				break
 			}
 
+			reg.take()
+			select {
+			case <-t.quit:
+				// dropAll set a deadline: extend it while conn still drains
+				conn.SetWriteDeadline(time.Now().Add(t.chans.stall))
+			default:
+			}
 			if _, err := conn.Write(m.Data); err != nil {
 				log.Errorln(err)
 				conn.Close()

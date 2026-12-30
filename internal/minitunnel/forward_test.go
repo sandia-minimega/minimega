@@ -44,10 +44,13 @@ func TestForwardIDs(t *testing.T) {
 // race on the forward table or a forward's connections.
 func TestCloseForwardConcurrent(t *testing.T) {
 	g, h := pipe(t)
-	goListenAndServe(g)
+	errChan := goListenAndServe(g)
 
 	tun, err := Dial(h)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errChan; err != nil {
 		t.Fatal(err)
 	}
 
