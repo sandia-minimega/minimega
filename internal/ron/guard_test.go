@@ -374,8 +374,14 @@ func TestDialSerialRejectsOtherUUID(t *testing.T) {
 	}
 	defer conn.Close()
 
-	if _, _, err := handshake(t, conn, uuidB); err == nil {
-		t.Fatal("serial handshake with another VM's UUID succeeded")
+	// The next dial also closes the connection in s.conns. Take it out, so that
+	// only the end of the failed handshake can close it.
+	s.connsLock.Lock()
+	delete(s.conns, path)
+	s.connsLock.Unlock()
+
+	if _, _, err := handshake(t, conn, uuidB); err != io.EOF {
+		t.Fatalf("serial handshake with another VM's UUID = %v, want EOF from a closed connection", err)
 	}
 	if s.HasClient(uuidA) || s.HasClient(uuidB) {
 		t.Fatal("refused client was registered")
@@ -434,12 +440,10 @@ func TestMalformedMessagesCloseConnection(t *testing.T) {
 		"tag with NUL":        {Type: MESSAGE_CLIENT, Client: &Client{Tags: map[string]string{"k": "v\x00"}}},
 		"long hostname":       {Type: MESSAGE_CLIENT, Client: &Client{Hostname: strings.Repeat("h", 1000)}},
 		"control character":   {Type: MESSAGE_CLIENT, Client: &Client{IPs: []string{"10.0.0.1\n"}}},
-		"pipe with slash":     {Type: MESSAGE_PIPE, Pipe: "other//pipe", PipeMode: PIPE_NEW_WRITER},
 		"pipe mode":           {Type: MESSAGE_PIPE, Pipe: "pipe", PipeMode: 42},
 		"unknown type":        {Type: 42},
 		"negative offset":     {Type: MESSAGE_FILE, File: &File{ID: 1, Name: "x", Data: []byte("a"), Offset: -1}},
 		"big chunk":           {Type: MESSAGE_FILE, File: &File{ID: 1, Name: "x", Data: make([]byte, MaxFileChunk+1)}},
-		"big file":            {Type: MESSAGE_FILE, File: &File{ID: 1, Name: "x", Data: []byte("a"), Offset: MaxUploadFileSize}},
 		"upload with dotdot":  {Type: MESSAGE_FILE, File: &File{ID: 1, Name: "../x", Data: []byte("a"), EOF: true}},
 		"absolute upload":     {Type: MESSAGE_FILE, File: &File{ID: 1, Name: abs, Data: []byte("a"), EOF: true}},
 	}
@@ -563,6 +567,11 @@ func TestFileRequestConfined(t *testing.T) {
 		if data, errMsg := requestFile(t, a, name); errMsg == "" || data != "" {
 			t.Fatalf("request %q was not refused: %q", name, data)
 		}
+	}
+
+	// the error must not name the files directory of the host
+	if _, errMsg := requestFile(t, a, "missing"); errMsg != "no such file or directory" {
+		t.Fatalf("error for a missing file = %q", errMsg)
 	}
 
 	if !s.HasClient(uuidA) {
@@ -816,13 +825,13 @@ func TestOversizeHandshakeRefused(t *testing.T) {
 	mustDial(t, s, pathA, "", uuidA)
 }
 
-// TestHandshakeTags checks that HandshakeTags keeps the tags that the server
+// TestFitTags checks that FitTags keeps the tags that the server
 // accepts and leaves out the others.
-func TestHandshakeTags(t *testing.T) {
+func TestFitTags(t *testing.T) {
 	big := strings.Repeat("v", maxTagValueLen)
 
 	many := map[string]string{}
-	for i := 0; i <= maxListLen; i++ {
+	for i := 0; i <= MaxListLen; i++ {
 		many[fmt.Sprintf("%04d", i)] = "v"
 	}
 
@@ -836,11 +845,11 @@ func TestHandshakeTags(t *testing.T) {
 		{"value at the limit", map[string]string{"a": big}, 1},
 		{"value over the limit", map[string]string{"a": big + "v", "b": "1"}, 1},
 		{"newline in the key", map[string]string{"a\n": "1", "b": "1"}, 1},
-		{"too many", many, maxListLen},
+		{"too many", many, MaxListLen},
 		{"too large together", map[string]string{"a": big, "b": big, "c": big, "d": big, "e": "1"}, 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := HandshakeTags(tt.tags)
+			got := FitTags(tt.tags)
 			if len(got) != tt.want {
 				t.Errorf("got %d tags, want %d", len(got), tt.want)
 			}
@@ -1069,9 +1078,9 @@ func TestVMTagLimits(t *testing.T) {
 		s.clientLock.Unlock()
 	})
 
-	for i := 0; i <= MaxVMTags/maxListLen; i++ {
+	for i := 0; i <= MaxVMTags/MaxListLen; i++ {
 		tags := map[string]string{}
-		for j := 0; j < maxListLen; j++ {
+		for j := 0; j < MaxListLen; j++ {
 			tags[fmt.Sprintf("%d-%d", i, j)] = "v"
 		}
 		s.updateClient(&Client{UUID: uuidA, Tags: tags})
@@ -1130,7 +1139,7 @@ func TestValidateClientUpdateFields(t *testing.T) {
 	for name, cl := range map[string]*Client{
 		"long sha256":       {SHA256: strings.Repeat("a", maxFieldLen+1)},
 		"long capability":   {Capabilities: []string{strings.Repeat("a", maxFieldLen+1)}},
-		"many capabilities": {Capabilities: make([]string, maxListLen+1)},
+		"many capabilities": {Capabilities: make([]string, MaxListLen+1)},
 	} {
 		if err := validateClient(cl); err == nil {
 			t.Errorf("%v: validateClient = nil, want an error", name)

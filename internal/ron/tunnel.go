@@ -221,8 +221,11 @@ func reverse(tunnel *minitunnel.Tunnel, source int, host string, dest int, timeo
 }
 
 // Trunk reads data from remote, constructs a *Message, and sends it using fn.
-// Returns the first error.
+// It stops at the first error and closes remote, or the other end of remote
+// would wait for ever for Trunk to read.
 func Trunk(remote io.ReadCloser, uuid string, fn func(*Message) error) {
+	defer remote.Close()
+
 	var n int
 	var err error
 

@@ -84,6 +84,15 @@ const (
 	// MaxBoundConns is the maximum number of open connections on one listener
 	// that ListenUnixBound creates.
 	MaxBoundConns = 4
+
+	// MaxListLen is the maximum number of IPs, of MACs, of capabilities, and
+	// of tags in one message from a client.
+	MaxListLen = 1024
+
+	// MaxProcesses and MaxResponses are the maximum number of processes and
+	// of command responses in one message from a client.
+	MaxProcesses = 4096
+	MaxResponses = 4096
 )
 
 // cc policies, returned by the optional CCPolicy method of a VM.
@@ -96,14 +105,15 @@ const (
 	maxNameLen     = 4096
 	maxFieldLen    = 256
 	maxTagValueLen = 64 << 10
-	maxListLen     = 1024
-	maxProcesses   = 4096
-	maxResponses   = 4096
 	maxErrorLog    = 256
 
-	// maxHandshakeTags is the maximum total size of the tag keys and values
-	// in a handshake. The rest of MaxHandshakeSize is for the other fields.
-	maxHandshakeTags = MaxHandshakeSize / 2
+	// maxTagBytes is the maximum total size of the tag keys and values that
+	// FitTags returns. The rest of MaxHandshakeSize is for the other fields.
+	maxTagBytes = MaxHandshakeSize / 2
+
+	// maxRefusedFiles is the maximum number of refused files that the server
+	// names in the response to one command.
+	maxRefusedFiles = 16
 
 	refuseLogInterval = time.Minute
 )
@@ -305,29 +315,37 @@ func validToken(u string) bool {
 }
 
 func validFileName(name string) bool {
-	return len(name) <= maxNameLen && !strings.ContainsRune(name, 0) && filepath.IsLocal(name)
+	return len(name) <= maxNameLen && !strings.ContainsRune(name, 0) && filepath.IsLocal(name) && filepath.Clean(name) != "."
 }
 
-func validPipeName(name string) bool {
+// ValidPipeName reports whether the server accepts name as the name of a pipe
+// from a client.
+func ValidPipeName(name string) bool {
 	return name != "" && validField(name, maxFieldLen) && !strings.Contains(name, "/")
 }
 
-// HandshakeTags returns the tags that a client can send in its handshake. The
-// server refuses a handshake with a tag that it does not accept, or with more
-// tags than fit. The client keeps its tags after a refused handshake, so
-// without this limit it could never connect again.
-func HandshakeTags(tags map[string]string) map[string]string {
+// ValidTag reports whether the server accepts the tag from a client.
+func ValidTag(k, v string) bool {
+	return validField(k, maxFieldLen) && validValue(v, maxTagValueLen)
+}
+
+// FitTags returns the tags that a client can send in one message, also in its
+// handshake. The server closes the connection for a tag that it does not
+// accept, or for more tags than fit. The client keeps its tags after a refused
+// handshake, so without this limit it could never connect again. The result
+// has at least one tag if one of the tags is valid.
+func FitTags(tags map[string]string) map[string]string {
 	res := make(map[string]string)
 
 	size := 0
 	for _, k := range slices.Sorted(maps.Keys(tags)) {
 		v := tags[k]
-		if !validField(k, maxFieldLen) || !validValue(v, maxTagValueLen) {
+		if !ValidTag(k, v) {
 			continue
 		}
 
 		n := len(k) + len(v)
-		if len(res) == maxListLen || size+n > maxHandshakeTags {
+		if len(res) == MaxListLen || size+n > maxTagBytes {
 			continue
 		}
 		size += n
@@ -355,7 +373,7 @@ func validateClient(cl *Client) error {
 		}
 	}
 
-	if len(cl.IPs) > maxListLen || len(cl.MACs) > maxListLen {
+	if len(cl.IPs) > MaxListLen || len(cl.MACs) > MaxListLen {
 		return invalidf("%d IPs and %d MACs", len(cl.IPs), len(cl.MACs))
 	}
 	for _, v := range append(append([]string{}, cl.IPs...), cl.MACs...) {
@@ -364,7 +382,7 @@ func validateClient(cl *Client) error {
 		}
 	}
 
-	if len(cl.Capabilities) > maxListLen {
+	if len(cl.Capabilities) > MaxListLen {
 		return invalidf("%d capabilities", len(cl.Capabilities))
 	}
 	for _, v := range cl.Capabilities {
@@ -373,7 +391,7 @@ func validateClient(cl *Client) error {
 		}
 	}
 
-	if len(cl.Processes) > maxProcesses {
+	if len(cl.Processes) > MaxProcesses {
 		return invalidf("%d processes", len(cl.Processes))
 	}
 	for pid, p := range cl.Processes {
@@ -382,16 +400,16 @@ func validateClient(cl *Client) error {
 		}
 	}
 
-	if len(cl.Tags) > maxListLen {
+	if len(cl.Tags) > MaxListLen {
 		return invalidf("%d tags", len(cl.Tags))
 	}
 	for k, v := range cl.Tags {
-		if !validField(k, maxFieldLen) || !validValue(v, maxTagValueLen) {
+		if !ValidTag(k, v) {
 			return invalidf("tag %q", truncate(k, maxErrorLog))
 		}
 	}
 
-	if len(cl.Responses) > maxResponses {
+	if len(cl.Responses) > MaxResponses {
 		return invalidf("%d responses", len(cl.Responses))
 	}
 	for _, r := range cl.Responses {

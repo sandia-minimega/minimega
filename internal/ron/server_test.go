@@ -398,7 +398,12 @@ func TestGuestFileRequestCannotFollowLinkOutOfFilesDir(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for link, target := range map[string]string{"link": outside, "filelink": filepath.Join(outside, "secret"), "inlink": "real"} {
+	for link, target := range map[string]string{
+		"link":     outside,
+		"filelink": filepath.Join(outside, "secret"),
+		"inlink":   "real",
+		"abslink":  filepath.Join(base, "real"),
+	} {
 		if err := os.Symlink(target, filepath.Join(base, link)); err != nil {
 			testenv.Skipf(t, "symlinks unsupported: %v", err)
 		}
@@ -406,7 +411,7 @@ func TestGuestFileRequestCannotFollowLinkOutOfFilesDir(t *testing.T) {
 
 	// the server drops a guest whose request fails, so ask on a fresh server
 	// each time; "" means the request must not return any data
-	for name, want := range map[string]string{"link/secret": "", "filelink": "", "inlink": "inside-data"} {
+	for name, want := range map[string]string{"link/secret": "", "filelink": "", "inlink": "inside-data", "abslink": "inside-data"} {
 		func() {
 			s := newResponseDirServer(t, base, "ns")
 			s.UseVMs = false
@@ -428,6 +433,9 @@ func TestGuestFileRequestCannotFollowLinkOutOfFilesDir(t *testing.T) {
 				}
 				if m.File != nil {
 					got += string(m.File.Data)
+					if m.Error != "" || m.File.EOF {
+						break
+					}
 				}
 			}
 			if got != want {

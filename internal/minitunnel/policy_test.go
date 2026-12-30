@@ -6,12 +6,17 @@ package minitunnel
 
 import (
 	"encoding/gob"
+	"io"
 	"net"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.uber.org/goleak"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 type fakeRemote struct {
@@ -238,5 +243,152 @@ func TestMaxMessageEndsTunnel(t *testing.T) {
 	case <-tun.quit:
 	case <-time.After(5 * time.Second):
 		t.Fatal("oversize message did not end the tunnel")
+	}
+}
+
+// The limit applies to each message, not to all messages of the tunnel.
+func TestMaxMessageAllowsManyMessages(t *testing.T) {
+	ln, port := listen(t)
+
+	_, r := startPolicyTunnel(t, Policy{MaxMessage: 1024})
+
+	for i := 0; i < 8; i++ {
+		r.send(t, &tunnelMessage{Type: DATA, TID: 99, Data: make([]byte, 512)})
+	}
+	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: port})
+	if !accepted(t, ln, 5*time.Second) {
+		t.Fatal("the tunnel ended after messages below the limit")
+	}
+}
+
+// A CONNECT that fails must give its stream back.
+func TestPolicyFailedConnectFreesStream(t *testing.T) {
+	ln, port := listen(t)
+
+	_, r := startPolicyTunnel(t, Policy{MaxStreams: 1})
+
+	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: freePort(t)})
+	if m := r.recv(t); m.Type != CLOSED || m.TID != 1 || m.Error == "" {
+		t.Fatalf("reply to a CONNECT that fails = %+v", m)
+	}
+
+	r.send(t, &tunnelMessage{Type: CONNECT, TID: 2, Host: "127.0.0.1", Port: port})
+	if !accepted(t, ln, 5*time.Second) {
+		t.Fatal("CONNECT after a failed one did not dial")
+	}
+}
+
+// The local end of a forward must close a connection above the stream limit.
+func TestPolicyMaxStreamsForward(t *testing.T) {
+	var refused atomic.Int32
+	tun, r := startPolicyTunnel(t, Policy{
+		MaxStreams: 1,
+		OnRefuse:   func(string) { refused.Add(1) },
+	})
+
+	port := freePort(t)
+	if err := tun.Forward(port, "127.0.0.1", 80); err != nil {
+		t.Fatal(err)
+	}
+
+	dial := func() net.Conn {
+		conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		return conn
+	}
+
+	dial()
+	if m := r.recv(t); m.Type != CONNECT {
+		t.Fatalf("message for the first connection = %+v, want CONNECT", m)
+	}
+
+	if _, err := dial().Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("read on the second connection = %v, want EOF", err)
+	}
+	if n := refused.Load(); n != 1 {
+		t.Fatalf("OnRefuse calls = %d, want 1", n)
+	}
+}
+
+// A panic while the tunnel handles a message must end the tunnel, not the
+// process.
+func TestDispatchPanicEndsTunnel(t *testing.T) {
+	tun, r := startPolicyTunnel(t, Policy{
+		AllowConnect: func(string, int) bool { panic("boom") },
+	})
+
+	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: 80})
+
+	select {
+	case <-tun.quit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tunnel did not end after a panic")
+	}
+}
+
+// Close must end the mux and the streams of a tunnel with a peer that does not
+// read. The mux then waits for that stream and does not read the transport.
+func TestCloseEndsStalledStream(t *testing.T) {
+	old := drainTimeout.Swap(int64(50 * time.Millisecond))
+	defer drainTimeout.Store(old)
+
+	for _, name := range []string{"connect", "forward"} {
+		t.Run(name, func(t *testing.T) {
+			ignore := goleak.IgnoreCurrent()
+
+			tun, r := startPolicyTunnel(t, Policy{})
+
+			// peer is the end that does not read
+			var peer net.Conn
+			tid := 1
+			if name == "connect" {
+				ln, port := listen(t)
+				r.send(t, &tunnelMessage{Type: CONNECT, TID: tid, Host: "127.0.0.1", Port: port})
+
+				var err error
+				if peer, err = ln.Accept(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				port := freePort(t)
+				if err := tun.Forward(port, "127.0.0.1", 80); err != nil {
+					t.Fatal(err)
+				}
+
+				var err error
+				if peer, err = net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err != nil {
+					t.Fatal(err)
+				}
+				tid = r.recv(t).TID
+			}
+			defer peer.Close()
+			peer.(*net.TCPConn).SetReadBuffer(4096)
+
+			// larger than the socket buffers, so the write to peer blocks
+			r.send(t, &tunnelMessage{Type: DATA, TID: tid, Data: make([]byte, 8<<20)})
+
+			// fill the queue of the stream, until the mux reads no more
+			sent := make(chan struct{})
+			go func() {
+				defer close(sent)
+				for r.enc.Encode(&tunnelMessage{Type: DATA, TID: tid, Data: []byte("x")}) == nil {
+				}
+			}()
+			polltest.Until(t, "the queue of the stream is full", func() bool {
+				tun.chans.Lock()
+				defer tun.chans.Unlock()
+				c := tun.chans.chans[tid].c
+				return len(c) == cap(c)
+			})
+
+			tun.Close()
+			<-sent
+
+			goleak.VerifyNone(t, ignore)
+		})
 	}
 }

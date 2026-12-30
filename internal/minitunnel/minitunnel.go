@@ -15,11 +15,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 const BufferSize = 32768
+
+// drainTimeout is how long a stream can write its queued data after the tunnel
+// ended. Tests change it while streams of other tests can still end, so it is
+// atomic.
+var drainTimeout atomic.Int64
 
 // tunnel message types
 const (
@@ -133,6 +139,8 @@ type tunnelMessage struct {
 }
 
 func init() {
+	drainTimeout.Store(int64(5 * time.Second))
+
 	gob.Register(tunnelMessage{})
 }
 
@@ -231,6 +239,16 @@ func DialWithPolicy(transport io.ReadWriteCloser, p Policy) (*Tunnel, error) {
 	go t.mux()
 
 	return t, nil
+}
+
+// Close ends the tunnel, its forwards, and its streams. The end of the
+// transport alone does not end a tunnel that has a stalled stream or a
+// destination that does not answer: the mux waits for it and does not read the
+// transport.
+func (t *Tunnel) Close() error {
+	t.chans.stop()
+
+	return t.transport.Close()
 }
 
 // Forward a local port to a remote host and destination port
@@ -356,8 +374,19 @@ func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
 	done := make(chan struct{})
 	defer close(done)
 
+	// a peer that does not read must not hold the writer after the tunnel ends
+	written := make(chan struct{})
+	go func() {
+		select {
+		case <-t.quit:
+			conn.SetWriteDeadline(time.Now().Add(time.Duration(drainTimeout.Load())))
+		case <-written:
+		}
+	}()
+
 	// begin forwarding until an error occurs
 	go func() {
+		defer close(written)
 		defer conn.Close()
 
 		for {

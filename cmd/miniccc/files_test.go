@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -362,9 +363,31 @@ func TestRecvFilesAfterConnectionLost(t *testing.T) {
 func TestSendFilesReportsUnreadableFile(t *testing.T) {
 	setupFiles(t)
 
-	err := sendFiles(1, []string{t.TempDir()})
+	err := sendFiles(1, []string{t.TempDir()}, newSession(nil))
 	if err == nil || !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("sendFiles of a directory = %v, want an error", err)
+	}
+}
+
+// The files of a command must not go to the next connection, which can be for
+// another VM.
+func TestSendFilesStopsAfterConnectionLost(t *testing.T) {
+	setupFiles(t)
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf)) // the writer of the next connection
+
+	file := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(file, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newSession(nil)
+	s.close()
+	if err := sendFiles(1, []string{file}, s); !errors.Is(err, errNotConnected) {
+		t.Errorf("sendFiles after the connection was lost = %v, want %v", err, errNotConnected)
+	}
+	if buf.Len() != 0 {
+		t.Error("the file went out on the next connection")
 	}
 }
 

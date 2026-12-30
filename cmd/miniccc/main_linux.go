@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"syscall"
 
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/version"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -58,9 +59,8 @@ func main() {
 
 	log.Init()
 
-	// init client
-	NewClient()
-
+	// These modes only talk to the miniccc that runs, so they need no UUID. A
+	// guest without DMI has none.
 	if *f_pipe != "" {
 		pipeHandler(*f_pipe)
 		return
@@ -73,6 +73,9 @@ func main() {
 
 		return
 	}
+
+	// init client
+	NewClient()
 
 	// attempt to set up the base path
 	if err := os.MkdirAll(*f_path, os.FileMode(0777)); err != nil {
@@ -156,6 +159,10 @@ func updateTag() error {
 
 	k := args[0]
 	v := args[1]
+
+	if !ron.ValidTag(k, v) {
+		return fmt.Errorf("invalid tag %.64q: the key or the value is too long or has invalid characters", k)
+	}
 
 	conn, err := net.Dial("unix", host)
 	if err != nil {

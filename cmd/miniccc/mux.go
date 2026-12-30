@@ -63,7 +63,7 @@ func mux(s *session) {
 		switch m.Type {
 		case ron.MESSAGE_CLIENT:
 			// ACK of the handshake
-			uuid := ackHandshake(m.Client)
+			uuid := ackHandshake(m.Client, s)
 			if !tunnelStarted {
 				go ron.Trunk(remote, uuid, sendMessage)
 				tunnelStarted = true

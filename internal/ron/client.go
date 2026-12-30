@@ -112,6 +112,11 @@ type client struct {
 	// in progress, by the path of the final file. Only clientHandler uses it.
 	recvTmps map[string]string
 
+	// refused holds the reasons for the files that the server refused, by the
+	// ID of the command, until the response to the command arrives. Only
+	// clientHandler uses it.
+	refused map[int][]string
+
 	// reverse tunnel destinations that the operator created for this client
 	reverseLock sync.Mutex
 	reverses    map[string]int
@@ -126,8 +131,9 @@ type client struct {
 	ufsListener net.Listener
 	ufsConn     net.Conn
 
-	// used to stop the server --> client heartbeat Goroutine, and to cancel
-	// a pipe write blocked in pipeHandler, when the client is dropped
+	// used to stop the server --> client heartbeat Goroutine, to cancel a
+	// pipe write blocked in pipeHandler, and to close the tunnel, when the
+	// client is dropped
 	cancelHeartbeat chan struct{}
 
 	// updating is true while the server holds commands for the client during
@@ -189,9 +195,9 @@ func (c *client) decode(m *Message) error {
 }
 
 // closeConn closes the connection and the heartbeat of the client. Closing
-// the heartbeat also releases a PIPE_DATA write blocked in pipeHandler. It is
-// safe to call more than once, and it does not wait for pipeLock, so the
-// caller can hold Server.clientLock.
+// the heartbeat also releases a PIPE_DATA write blocked in pipeHandler, and a
+// tunnel write blocked in handleMessage. It is safe to call more than once, and
+// it does not wait for pipeLock, so the caller can hold Server.clientLock.
 func (c *client) closeConn() {
 	c.shutdownOnce.Do(func() {
 		c.conn.Close()
@@ -339,10 +345,12 @@ func (c *client) closePipes() {
 }
 
 // pipeHandler handles a pipe message from the client. It returns an error
-// only for a malformed message.
+// only for a malformed message. A refused name is not an error: the client
+// sends its pipes and runs its commands again on each new connection.
 func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) error {
-	if !validPipeName(m.Pipe) {
-		return invalidf("pipe name %q", truncate(m.Pipe, maxErrorLog))
+	if !ValidPipeName(m.Pipe) {
+		warnLimited(c.uuid+":pipe", "cc client %v: refused pipe name %q", c.uuid, truncate(m.Pipe, maxErrorLog))
+		return nil
 	}
 	if m.PipeMode < PIPE_NEW_READER || m.PipeMode > PIPE_DATA {
 		return invalidf("pipe mode %v", m.PipeMode)

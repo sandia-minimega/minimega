@@ -59,6 +59,10 @@ type session struct {
 
 	files chan *ron.Message
 
+	// uuid is the UUID of the client on this connection, guarded by
+	// client.Lock. It is empty before the ack of the handshake.
+	uuid string
+
 	// mu guards pending. pending holds the commands that did not start, in
 	// order. queue signals ready when it adds one.
 	//
@@ -216,6 +220,15 @@ func (s *session) takeCommands(old *session) {
 	s.queue(taken...)
 }
 
+// forget drops the commands that did not start.
+func (s *session) forget() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.pending = nil
+	s.resent = nil
+}
+
 // resentCopies returns the IDs of the commands that are copies of the
 // commands in s.resent. The server sends the commands that it sends again in
 // the first command message on a new connection, so resentCopies forgets
@@ -312,8 +325,9 @@ func resolveClientUUID(configured string, discover func() string) string {
 // ackHandshake returns the client UUID after the server acknowledged the
 // handshake. A client that claimed no UUID takes the one in the ack. That UUID
 // can change between connections, for example when a VM snapshot is restored
-// into another VM.
-func ackHandshake(ack *ron.Client) string {
+// into another VM. The queued state then belongs to the other VM: the commands
+// of this one can have the same IDs. ackHandshake drops that state.
+func ackHandshake(ack *ron.Client, s *session) string {
 	client.Lock()
 	defer client.Unlock()
 
@@ -322,9 +336,14 @@ func ackHandshake(ack *ron.Client) string {
 			log.Debug("adopted host-bound UUID: %v", ack.UUID)
 		} else {
 			log.Info("cc channel now bound to %v", ack.UUID)
+
+			client.Responses = nil
+			clear(client.Tags)
+			s.forget()
 		}
 		client.UUID = ack.UUID
 	}
+	s.uuid = client.UUID
 
 	return client.UUID
 }
@@ -440,12 +459,18 @@ func sendOn(done <-chan struct{}, m *ron.Message) error {
 }
 
 // appendResponse allows a client to post a *Response to a given command. The
-// response will be queued until the next heartbeat.
-func appendResponse(r *ron.Response) {
+// response will be queued until the next heartbeat. s is the session that ran
+// the command. If the client has another UUID now, the response is dropped.
+func appendResponse(r *ron.Response, s *session) {
 	log.Debug("response: %v", r.ID)
 
 	client.Lock()
 	defer client.Unlock()
+
+	if s.uuid != "" && s.uuid != client.UUID {
+		log.Info("dropped response %v: the command ran for %v", r.ID, s.uuid)
+		return
+	}
 
 	client.LastCommandID = r.ID
 	client.Responses = append(client.Responses, r)

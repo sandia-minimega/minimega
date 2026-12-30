@@ -730,6 +730,19 @@ func TestFailResponseKeepsStderr(t *testing.T) {
 	}
 }
 
+// The errors of many files must not make a response that the server refuses.
+func TestFailResponseLimitsError(t *testing.T) {
+	r := &ron.Response{}
+	failResponse(r, errors.New(strings.Repeat("e", ron.MaxMessageSize)))
+
+	if n := len(r.Stderr); n < maxOutput || n > maxOutput+100 {
+		t.Fatalf("stderr has %d bytes, want about %d", n, maxOutput)
+	}
+	if !strings.Contains(r.Stderr[maxOutput:], "truncated") {
+		t.Fatalf("stderr ends with %q, want a note", r.Stderr[maxOutput:])
+	}
+}
+
 // A command with no file trouble runs and reports its exit code.
 func TestProcessCommandRunsCommand(t *testing.T) {
 	resetResponses(t)

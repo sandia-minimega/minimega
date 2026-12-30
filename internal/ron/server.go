@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -237,8 +239,18 @@ func (s *Server) Destroy() {
 	}
 
 	// close the accepted connections and wait for their handlers, so that no
-	// handshake can add a client after the wait below
+	// handshake can add a client after the wait below. A handler that waits
+	// for a tunnel or a pipe needs shutdown: it does not see that its
+	// connection closed.
 	s.closeAccepted("")
+
+	s.clientLock.Lock()
+	clients := slices.Collect(maps.Values(s.clients))
+	s.clientLock.Unlock()
+	for _, c := range clients {
+		c.shutdown()
+	}
+
 	s.acceptWG.Wait()
 
 	// close channel for responses, killing responseHandler. Have to wait until
@@ -1258,14 +1270,13 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 
 	update := s.updateFileFor(m.Client)
 
-	if err := s.addClient(c, &m, update); err != nil {
+	ack := m
+	ack.Client, err = s.addClient(c, &m, update)
+	if err != nil {
 		return nil, err
 	}
 
 	// addClient holds writeMu, so that the reply is the first message.
-	// Send a copy, because route can change the fields of c.Client.
-	ack, cl := m, *m.Client
-	ack.Client = &cl
 	err = c.encodeWithin(&ack, s.handshakeWriteLimit())
 	c.writeMu.Unlock()
 	if err != nil {
@@ -1307,19 +1318,20 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 // addClient adds c, with the handshake message m, to the client list, and
 // starts the auto-update of the client when update is the path of a binary. On
 // success, it returns with c.writeMu held, so that the update starts after the
-// reply to the handshake.
-func (s *Server) addClient(c *client, m *Message, update string) error {
+// reply to the handshake. It returns a copy of the client for that reply,
+// because route can change c.Client as soon as c is in the list.
+func (s *Server) addClient(c *client, m *Message, update string) (*Client, error) {
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
 
 	// Destroy waits for the clients to go. A handshake that ends after
 	// Destroy started must not add a client.
 	if s.destroyed() {
-		return errors.New("server is destroyed")
+		return nil, errors.New("server is destroyed")
 	}
 
 	if _, ok := s.clients[m.Client.UUID]; ok {
-		return fmt.Errorf("client %v already exists!", m.Client.UUID)
+		return nil, fmt.Errorf("client %v already exists!", m.Client.UUID)
 	}
 
 	var namespace string
@@ -1333,12 +1345,12 @@ func (s *Server) addClient(c *client, m *Message, update string) error {
 			c.mangled = true
 		}
 		if !ok {
-			return fmt.Errorf("unregistered client %v", truncate(m.Client.UUID, maxErrorLog))
+			return nil, fmt.Errorf("unregistered client %v", truncate(m.Client.UUID, maxErrorLog))
 		}
 		// the client registers under the unmangled UUID, so check that one
 		if c.mangled {
 			if _, ok := s.clients[unmangle(m.Client.UUID)]; ok {
-				return fmt.Errorf("client %v already exists!", unmangle(m.Client.UUID))
+				return nil, fmt.Errorf("client %v already exists!", unmangle(m.Client.UUID))
 			}
 		}
 
@@ -1356,6 +1368,7 @@ func (s *Server) addClient(c *client, m *Message, update string) error {
 	log.Debug("new client: %v", m.Client)
 
 	c.checkin = time.Now()
+	reply := *c.Client
 
 	c.writeMu.Lock()
 	s.clients[c.UUID] = c
@@ -1365,7 +1378,7 @@ func (s *Server) addClient(c *client, m *Message, update string) error {
 		s.startUpdate(c, update)
 	}
 
-	return nil
+	return &reply, nil
 }
 
 var errUUIDMismatch = errors.New("client UUID does not match the channel")
@@ -1419,6 +1432,13 @@ func (s *Server) clientHandler(c *client) {
 	defer local.Close()
 	defer remote.Close()
 
+	// This handler can wait for ever in a write to remote, and then it does not
+	// see that c.conn closed. closeConn closes cancelHeartbeat in all cases.
+	go func() {
+		<-c.cancelHeartbeat
+		remote.Close()
+	}()
+
 	go Trunk(remote, c.uuid, c.sendMessage)
 
 	go func() {
@@ -1429,10 +1449,13 @@ func (s *Server) clientHandler(c *client) {
 		}
 
 		s.clientLock.Lock()
-		defer s.clientLock.Unlock()
+		c.tunnel = tunnel
+		s.clientLock.Unlock()
 
 		log.Debug("minitunnel created for %v", c.uuid)
-		c.tunnel = tunnel
+
+		<-c.cancelHeartbeat
+		tunnel.Close()
 	}()
 
 	// send the commands to our new client
@@ -1440,8 +1463,8 @@ func (s *Server) clientHandler(c *client) {
 
 	// A transfer that the client does not finish leaves its temporary file.
 	defer func() {
-		for fpath, tmp := range c.recvTmps {
-			os.Remove(filepath.Join(filepath.Dir(fpath), tmp))
+		for fpath := range c.recvTmps {
+			c.dropUpload(fpath)
 		}
 	}()
 
@@ -1465,6 +1488,17 @@ func (s *Server) clientHandler(c *client) {
 
 	if errors.Is(err, errInvalidMessage) || errors.Is(err, errMessageTooLarge) {
 		warnLimited(c.uuid+":invalid", "closing cc client %v: %v", c.uuid, err)
+		return
+	}
+
+	// The tunnel ended. This is an OK error if closeConn closed it.
+	if errors.Is(err, io.ErrClosedPipe) {
+		select {
+		case <-c.cancelHeartbeat:
+			log.Debugln(err)
+		default:
+			warnLimited(c.uuid+":tunnelend", "closing cc client %v: its tunnel ended", c.uuid)
+		}
 		return
 	}
 
@@ -1523,6 +1557,10 @@ func (s *Server) handleMessage(c *client, m *Message, remote net.Conn) error {
 		// the UUID names folders on the host: take the one from the
 		// handshake, not what the guest says now
 		m.Client.UUID = c.uuid
+
+		for _, r := range m.Client.Responses {
+			c.reportRefused(r)
+		}
 
 		var n int64
 		if c.limit != nil {
@@ -1677,23 +1715,37 @@ func (s *Server) sendFile(c *client, req *File) error {
 	}
 	inFiles := func(p string) bool { return inFilesDir(s.path, root, p) }
 
-	// open through the files dir as a root, so that a link that changes
-	// after the checks above cannot lead outside it
+	// open the resolved path through the files dir as a root, so that a link
+	// that changes after the checks above cannot lead outside it. A root
+	// refuses each link with an absolute target.
+	open := func(fpath string) (*os.File, error) {
+		real, err := filepath.EvalSymlinks(fpath)
+		if err != nil {
+			// the guest gets this error, so leave out the host path
+			var pe *fs.PathError
+			if errors.As(err, &pe) {
+				err = pe.Err
+			}
+			return nil, err
+		}
+		name, err := filepath.Rel(root, real)
+		if err != nil {
+			return nil, err
+		}
+		r, err := os.OpenRoot(root)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		return r.Open(name)
+	}
+
 	send := func(dir, fpath string) error {
 		rel, err := filepath.Rel(dir, fpath)
 		if err != nil {
 			return refuse()
 		}
-		name, err := filepath.Rel(s.path, fpath)
-		if err != nil {
-			return refuse()
-		}
-		r, err := os.OpenRoot(s.path)
-		if err != nil {
-			return sendFileError(0, rel, err, c.sendMessage)
-		}
-		defer r.Close()
-		f, err := r.Open(name)
+		f, err := open(fpath)
 		if err != nil {
 			log.Error("cannot open file %v: %v", fpath, err)
 			return sendFileError(0, rel, err, c.sendMessage)
@@ -1741,6 +1793,55 @@ func sameFile(f *os.File, size int64, hash string) bool {
 	return hex.EncodeToString(h.Sum(nil)) == hash
 }
 
+// dropUpload removes the temporary file of an unfinished upload to fpath.
+func (c *client) dropUpload(fpath string) {
+	if tmp, ok := c.recvTmps[fpath]; ok {
+		os.Remove(filepath.Join(filepath.Dir(fpath), tmp))
+		delete(c.recvTmps, fpath)
+	}
+}
+
+// refuseFile drops the file of f and keeps the reason for the response to its
+// command. The caller drops the other parts of the file and must not close the
+// connection: the server sends the command again on each new connection, so the
+// client would send the file again for ever.
+func (s *Server) refuseFile(c *client, f *File, reason string) {
+	name := truncate(f.Name, maxErrorLog)
+	warnLimited(c.uuid+":upload", "cc client %v: refused file %q: %v", c.uuid, name, reason)
+
+	c.dropUpload(filepath.Join(s.responsePath(&f.ID), c.uuid, f.Name))
+
+	reasons := c.refused[f.ID]
+	msg := fmt.Sprintf("minimega refused file %q: %v", name, reason)
+	if len(reasons) == maxRefusedFiles {
+		msg = "minimega refused more files"
+	}
+	if len(reasons) > maxRefusedFiles || slices.Contains(reasons, msg) {
+		return
+	}
+
+	if c.refused == nil {
+		c.refused = make(map[int][]string)
+	}
+	c.refused[f.ID] = append(reasons, msg)
+}
+
+// reportRefused adds the files that the server refused for the command of r to
+// r, and makes r a failure, as miniccc does for a file that it cannot send.
+func (c *client) reportRefused(r *Response) {
+	reasons := c.refused[r.ID]
+	if len(reasons) == 0 {
+		return
+	}
+	delete(c.refused, r.ID)
+
+	if r.Stderr != "" {
+		r.Stderr += "\n"
+	}
+	r.Stderr += strings.Join(reasons, "\n")
+	r.ExitCode, r.RecordExitCode = -1, true
+}
+
 // recvFile writes one part of a file that the client sent. The file must stay
 // inside the response directory of its command and client.
 func (s *Server) recvFile(c *client, f *File) error {
@@ -1749,7 +1850,7 @@ func (s *Server) recvFile(c *client, f *File) error {
 		return invalidf("file name %q", truncate(f.Name, maxErrorLog))
 	}
 
-	if f.ID < 0 || f.Offset < 0 || len(f.Data) > MaxFileChunk || f.Offset > MaxUploadFileSize-int64(len(f.Data)) {
+	if f.ID < 0 || f.Offset < 0 || len(f.Data) > MaxFileChunk {
 		return invalidf("file %q: command %v, offset %v, %v bytes", truncate(f.Name, maxErrorLog), f.ID, f.Offset, len(f.Data))
 	}
 
@@ -1758,17 +1859,22 @@ func (s *Server) recvFile(c *client, f *File) error {
 		return nil
 	}
 
+	if f.Offset > MaxUploadFileSize-int64(len(f.Data)) {
+		s.refuseFile(c, f, fmt.Sprintf("larger than %d bytes", int64(MaxUploadFileSize)))
+		return nil
+	}
+
 	if f.Offset == 0 {
 		entries := 1 + int64(strings.Count(filepath.ToSlash(filepath.Clean(f.Name)), "/"))
 		if !s.chargeEntries(c.uuid, entries) {
-			warnLimited(c.uuid+":upload", "cc client %v: refused file %q: more than %d files and directories in one hour", c.uuid, truncate(f.Name, maxErrorLog), MaxUploadEntriesPerHour)
-			return invalidf("upload limit")
+			s.refuseFile(c, f, fmt.Sprintf("more than %d files and directories in one hour", MaxUploadEntriesPerHour))
+			return nil
 		}
 	}
 
 	if !s.chargeUpload(c.uuid, int64(len(f.Data))) {
-		warnLimited(c.uuid+":upload", "cc client %v: refused file %q: more than %d bytes in one hour", c.uuid, truncate(f.Name, maxErrorLog), int64(MaxUploadPerHour))
-		return invalidf("upload limit")
+		s.refuseFile(c, f, fmt.Sprintf("more than %d bytes in one hour", int64(MaxUploadPerHour)))
+		return nil
 	}
 
 	if err := s.makeResponseDir(); err != nil {
@@ -2064,11 +2170,18 @@ func (s *Server) handleResponses(cin *Client) {
 			continue
 		}
 
-		if s.chargeUpload(cin.UUID, int64(len(v.Stdout)+len(v.Stderr))) {
-			s.writeResponse(cin.UUID, v)
-		} else {
+		if !s.chargeUpload(cin.UUID, int64(len(v.Stdout)+len(v.Stderr))) {
 			warnLimited(cin.UUID+":upload", "cc client %v: dropped response %v: more than %d bytes in one hour", cin.UUID, v.ID, int64(MaxUploadPerHour))
+
+			// each command has at most one such text, so it needs no charge
+			v = &Response{
+				ID:             v.ID,
+				Stderr:         fmt.Sprintf("minimega dropped the output: more than %d bytes in one hour", int64(MaxUploadPerHour)),
+				ExitCode:       v.ExitCode,
+				RecordExitCode: v.RecordExitCode,
+			}
 		}
+		s.writeResponse(cin.UUID, v)
 
 		// count the response only once its files can be read, since cc
 		// users poll the count and then read the files
