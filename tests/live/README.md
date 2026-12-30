@@ -203,14 +203,10 @@ without them, `cc/mounts.mm` fails.
 
 ### Examples that need an experiment
 
-The examples of `cc.md` and `vnc.md` launch no VMs. `topology.mm` launches the
-VMs that they name: `desktop`, `kiosk`, `client0`, `server`, `webserver`, and
-`workstation`. The test runs the commands of an example one at a time in the
-namespace `live`, as a reader types them. It runs a command that only shows
-state, such as `cc responses`, again until the clients have answered. It checks
-the effect of the other commands in the guest, on the host, or in the files that
-they write. A new `.mm` file in `articles/cc` or `articles/vnc` needs an entry in
-`fragments_test.go`, or its phase fails.
+The examples of `cc.md` and `vnc.md` launch no VMs, so `topology.mm` launches
+the ones that they name, and the test runs the commands of each example in the
+namespace `live`. A new `.mm` file in `articles/cc` or `articles/vnc` needs an
+entry in `fragments_test.go`, or its phase fails.
 
 - Each example of `cc.md` starts with no commands and no responses, because the
   examples name command IDs.

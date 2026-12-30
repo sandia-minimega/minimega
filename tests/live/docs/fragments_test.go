@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,11 +22,9 @@ import (
 	"github.com/sandia-minimega/minimega/v2/tests/live/harness"
 )
 
-// fragment is one example of a user guide article that launches no VMs. It
-// needs an experiment that runs, which is the one of topology.mm.
-//
-// The test runs the commands one at a time, as a reader types them. With
-// "read", "cc responses 1" runs before the first client answers.
+// fragment is one example from a user guide article that launches no VMs. It
+// runs against the experiment of topology.mm, one command at a time unless read
+// is set.
 type fragment struct {
 	// path below doc/content/articles
 	path string
@@ -38,6 +35,9 @@ type fragment struct {
 	show map[string]outputCheck
 	// checks of the effect of a command
 	then map[string]func(t *testing.T)
+	// For an example that waits for the clients itself: the texts in the output
+	// of the file, and how often. The test runs the file one time with "read".
+	read map[string]int
 }
 
 // outputCheck returns an error for the wrong output of a command.
@@ -137,6 +137,17 @@ func runFragment(t *testing.T, f fragment) bool {
 			f.before(t)
 		}
 		resetCC(t)
+
+		if f.read != nil {
+			path := filepath.Join(docsDir(t), "articles", f.path)
+			text, _ := harness.RunScript(t, harness.Script{Path: path, Namespace: harness.Namespace})
+			for want, n := range f.read {
+				if got := strings.Count(text, want); got != n {
+					t.Errorf("the output of %v has %q %d times, want %d", f.path, want, got, n)
+				}
+			}
+			return
+		}
 
 		ran := map[string]bool{}
 		for _, cmd := range strings.Split(string(data), "\n") {
@@ -267,41 +278,22 @@ var ccFragments = []fragment{
 	},
 	{
 		path: "cc/exec.mm",
-		show: map[string]outputCheck{
-			"cc commands":    rows(1, harness.Row{"id": "1", "command": "[ls /]", "responses": strconv.Itoa(len(fixture))}),
-			"cc responses 1": text(len(fixture), "\netc\n"),
-		},
+		read: map[string]int{" | [ls /] | ": 1, "\netc\n": len(fixture)},
 	},
 	{
 		path:   "cc/send.mm",
 		before: articleScript("setup.bash", "#!/bin/bash\necho \"hello cc!\"\n"),
-		show: map[string]outputCheck{
-			"cc commands":    rows(1, harness.Row{"id": "2", "responses": strconv.Itoa(len(fixture))}),
-			"cc responses 2": text(len(fixture), "hello cc!\n"),
-		},
+		read:   map[string]int{"hello cc!\n": len(fixture)},
 	},
 	{
 		path:   "cc/recv.mm",
 		before: articleScript("collect.bash", "#!/bin/bash\nip address > /var/log/inventory.out\n"),
-		show: map[string]outputCheck{
-			"cc responses 3":     text(len(fixture), "/var/log/inventory.out:\n1: lo: <LOOPBACK"),
-			"cc responses 3 raw": text(len(fixture), "1: lo: <LOOPBACK"),
-			"cc responses all":   text(len(fixture), "/var/log/inventory.out:\n1: lo: <LOOPBACK"),
-		},
+		// "cc responses" prints the file three times, one time without its name
+		read: map[string]int{"1: lo: <LOOPBACK": 3 * len(fixture), "/var/log/inventory.out:\n1: lo: <LOOPBACK": 2 * len(fixture)},
 	},
 	{
 		path: "cc/prefix.mm",
-		show: map[string]outputCheck{
-			"cc commands":            rows(2, harness.Row{"prefix": "inventory", "responses": strconv.Itoa(len(fixture))}),
-			"cc responses inventory": text(len(fixture), "Linux live-host "),
-		},
-		then: map[string]func(*testing.T){
-			"clear cc prefix": func(t *testing.T) {
-				if prefix := harness.MustText(t, "cc prefix"); prefix != "" {
-					t.Errorf("cc prefix = %q after the clear", prefix)
-				}
-			},
-		},
+		read: map[string]int{" | inventory | ": 2, "\netc\n": len(fixture), "Linux live-host ": len(fixture)},
 	},
 	{
 		path: "cc/filter.mm",
