@@ -14,7 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -45,6 +47,14 @@ func main() {
 
 	log.Init()
 
+	// register CLI handlers
+	for i := range cliHandlers {
+		err := minicli.Register(&cliHandlers[i])
+		if err != nil {
+			log.Fatal("invalid handler, `%v` -- %v", cliHandlers[i].HelpShort, err)
+		}
+	}
+
 	if *f_e {
 		rond, err := Dial(filepath.Join(*f_path, "rond"))
 		if err != nil {
@@ -52,20 +62,16 @@ func main() {
 		}
 		rond.Pager = minipager.DefaultPager
 
-		// TODO: Need to escape?
-		cmd := strings.Join(flag.Args(), " ")
+		cmd := joinArgs(flag.Args())
 		log.Info("got command: `%v`", cmd)
 
-		rond.RunAndPrint(cmd, false)
-		return
-	}
-
-	// register CLI handlers
-	for i := range cliHandlers {
-		err := minicli.Register(&cliHandlers[i])
-		if err != nil {
-			log.Fatal("invalid handler, `%v` -- %v", cliHandlers[i].HelpShort, err)
+		err = rond.RunAndPrint(cmd, false)
+		if errors.Is(err, errDisconnect) && !endsRond(cmd) {
+			log.Fatalln(err)
+		} else if errors.Is(err, errCommand) {
+			os.Exit(1)
 		}
+		return
 	}
 
 	var err error
@@ -89,6 +95,43 @@ func main() {
 	} else {
 		localREPL()
 	}
+}
+
+// endsRond reports whether line is a command that stops rond without a response.
+func endsRond(line string) bool {
+	cmd, err := minicli.Compile(line)
+	if err != nil {
+		return false
+	}
+
+	for ; cmd != nil; cmd = cmd.Subcommand {
+		if cmd.Pattern() == "quit" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// argEscaper writes only the escapes that minicli reads.
+var argEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", `\r`, "\n", `\n`, "\t", `\t`)
+
+// joinArgs returns the command for the arguments of -e. A single argument is
+// the whole command. Otherwise it quotes each one that has a space.
+func joinArgs(args []string) string {
+	if len(args) == 1 {
+		return args[0]
+	}
+
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		if strings.ContainsFunc(arg, unicode.IsSpace) {
+			arg = `"` + argEscaper.Replace(arg) + `"`
+		}
+		quoted[i] = arg
+	}
+
+	return strings.Join(quoted, " ")
 }
 
 // prompter is the part of liner.State that repl uses.
@@ -152,7 +195,7 @@ func repl(input prompter) {
 }
 
 func commandSocket() {
-	l, err := net.Listen("unix", filepath.Join(*f_path, "rond"))
+	l, err := commandSocketListen(filepath.Join(*f_path, "rond"))
 	if err != nil {
 		log.Fatal("commandSocket: %v", err)
 	}
@@ -160,7 +203,35 @@ func commandSocket() {
 	commandSocketAccept(l)
 }
 
-// acceptRetryDelay is the pause after a failed accept.
+// commandSocketListen listens on the socket path. rond does not remove its
+// socket on exit, so this removes a stale one that refuses connections.
+func commandSocketListen(path string) (net.Listener, error) {
+	l, err := net.Listen("unix", path)
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		return l, err
+	}
+
+	// a connection to a file that is not a socket is refused too
+	if fi, statErr := os.Lstat(path); statErr != nil || fi.Mode().Type() != os.ModeSocket {
+		return nil, err
+	}
+
+	conn, dialErr := net.Dial("unix", path)
+	if dialErr == nil {
+		conn.Close()
+	}
+	if !errors.Is(dialErr, syscall.ECONNREFUSED) {
+		return nil, err
+	}
+
+	log.Info("removing stale socket %v", path)
+	if err := os.Remove(path); err != nil {
+		return nil, err
+	}
+
+	return net.Listen("unix", path)
+}
+
 var acceptRetryDelay = time.Second
 
 // commandSocketAccept handles each client of l until l closes.
@@ -223,6 +294,12 @@ func commandSocketHandle(c net.Conn) {
 		if err == nil {
 			err = sendLocalResp(enc, prev, false)
 		}
+	}
+
+	if err == io.EOF {
+		// the client exited after its last command
+		log.Debug("client disconnected: %v", err)
+		return
 	}
 
 	log.Errorln(err)

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"go.uber.org/goleak"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -37,6 +38,32 @@ func TestMain(m *testing.M) {
 	}
 
 	goleak.VerifyTestMain(m)
+}
+
+// Bug: rond -e split an argument with a space into two.
+func TestJoinArgs(t *testing.T) {
+	// one argument is a whole command
+	for _, args := range [][]string{nil, {""}, {`exec echo "a b"`}, {"commands"}} {
+		if got, want := joinArgs(args), strings.Join(args, ""); got != want {
+			t.Errorf("joinArgs(%q) = %q, want %q", args, got, want)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"exec", "a"},
+		{"exec", "echo", "a b", "c"},
+		{"exec", "sh", "-c", `echo "a\b" 'c'`},
+		// minicli does not read each escape of strconv.Quote
+		{"exec", "tab\tnew\nline\r", "a\u00a0b\x07"},
+	} {
+		line := joinArgs(args)
+		c, err := minicli.Compile(line)
+		if err != nil {
+			t.Errorf("joinArgs(%q) = %q: %v", args, line, err)
+		} else if diff := cmp.Diff(args[1:], c.ListArgs["command"]); diff != "" {
+			t.Errorf("joinArgs(%q) = %q (-want +got):\n%v", args, line, diff)
+		}
+	}
 }
 
 // failingPrompter fails the given count of prompts and then gives io.EOF.

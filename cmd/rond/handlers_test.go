@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -388,6 +389,66 @@ func TestClientsAndResponses(t *testing.T) {
 	}
 	if resp = runCLIOK(t, "responses"); len(resp.Tabular) != 4 {
 		t.Errorf("responses = %q, want 4 rows", resp.Tabular)
+	}
+}
+
+// Bug: responses gave an error when one command had no response, or when a client
+// sent a file in a folder.
+func TestResponsesFolders(t *testing.T) {
+	newRond(t)
+	runCLIOK(t, "exec a")
+	runCLIOK(t, "recv /etc/hosts")
+	for name, data := range map[string]string{"u1/etc/hosts": "localhost", "u1/etc/a/b": "deep", "u1/exitcode": "0", "u2/etc/hosts": ""} {
+		write(t, filepath.Join(ron.RESPONSE_PATH, "2", name), data)
+	}
+	if err := os.Mkdir(filepath.Join(*f_path, ron.RESPONSE_PATH, "2", "u2", "empty"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	want := [][]string{{"2", "u1", "etc/a/b", "deep"}, {"2", "u1", "etc/hosts", "localhost"}, {"2", "u1", "exitcode", "0"}, {"2", "u2", "etc/hosts", ""}}
+	for _, line := range []string{"responses", "responses 2"} {
+		resp := runCLI(t, line)
+		if resp.Error != "" {
+			t.Errorf("%v: %v", line, resp.Error)
+		} else if diff := cmp.Diff(want, resp.Tabular); diff != "" {
+			t.Errorf("%v (-want +got):\n%v", line, diff)
+		}
+	}
+}
+
+// Bug: the rows of commands and responses had a random order.
+func TestOrder(t *testing.T) {
+	newRond(t)
+
+	var want []string
+	for i := 1; i <= 12; i++ {
+		id := strconv.Itoa(i)
+		want = append(want, id)
+		runCLIOK(t, "exec a")
+		write(t, filepath.Join(ron.RESPONSE_PATH, id, "u1", "stdout"), id)
+	}
+
+	for _, line := range []string{"commands", "responses"} {
+		var got []string
+		for _, row := range runCLIOK(t, line).Tabular {
+			got = append(got, row[0])
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("IDs of %v (-want +got):\n%v", line, diff)
+		}
+	}
+}
+
+// Bug: after clear commands, the new command 1 showed the output of the old one.
+func TestResponsesAfterClear(t *testing.T) {
+	newRond(t)
+	runCLIOK(t, "exec a")
+	write(t, ron.RESPONSE_PATH+"/1/u1/stdout", "old")
+
+	runCLIOK(t, "clear commands")
+	runCLIOK(t, "exec b")
+	if got := runCLIOK(t, "responses").Tabular; len(got) != 0 {
+		t.Errorf("responses of the new command = %q, want none", got)
 	}
 }
 

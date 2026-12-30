@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -113,9 +114,20 @@ func (c *Conn) Run(cmd string) chan *Response {
 	return out
 }
 
-// Run a command and print the response.
-func (c *Conn) RunAndPrint(cmd string, page bool) {
+var (
+	errCommand    = errors.New("command returned an error")
+	errDisconnect = errors.New("server disconnected")
+)
+
+// Run a command and print the response. Returns errCommand if it printed an
+// error, or errDisconnect if the last response did not arrive.
+func (c *Conn) RunAndPrint(cmd string, page bool) error {
+	var res error
+	done := cmd == "" // Run sends nothing for an empty command
+
 	for resp := range c.Run(cmd) {
+		done = !resp.More
+
 		if page && c.Pager != nil {
 			c.Pager.Page(resp.Rendered)
 		} else if resp.Rendered != "" {
@@ -124,6 +136,12 @@ func (c *Conn) RunAndPrint(cmd string, page bool) {
 
 		if err := resp.Resp.Error(); err != "" {
 			fmt.Fprintln(os.Stderr, err)
+			res = errCommand
 		}
 	}
+
+	if !done {
+		return errDisconnect
+	}
+	return res
 }

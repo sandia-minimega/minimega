@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"io/ioutil"
 	"maps"
 	"os"
@@ -259,12 +260,7 @@ Send one or more files. Supports globs such as:
 
 			commands := rond.GetCommands()
 
-			var ids []int
-			for id := range commands {
-				ids = append(ids, id)
-			}
-
-			for _, id := range ids {
+			for _, id := range slices.Sorted(maps.Keys(commands)) {
 				v := commands[id]
 
 				row := []string{
@@ -362,9 +358,7 @@ Send one or more files. Supports globs such as:
 
 				ids = append(ids, id)
 			} else {
-				for id := range rond.GetCommands() {
-					ids = append(ids, id)
-				}
+				ids = slices.Sorted(maps.Keys(rond.GetCommands()))
 			}
 
 			// top level directory for responses
@@ -376,22 +370,29 @@ Send one or more files. Supports globs such as:
 
 				// should contain directory for each UUID
 				uuids, err := ioutil.ReadDir(dir)
-				if err != nil {
+				if errors.Is(err, fs.ErrNotExist) && c.StringArgs["id"] == "" {
+					// no client has responded to this command
+					continue
+				} else if err != nil {
 					return err
 				}
 
 				for _, uuid := range uuids {
 					dir := filepath.Join(dir, uuid.Name())
 
-					// should contain output files
-					files, err := ioutil.ReadDir(dir)
-					if err != nil {
-						return err
-					}
+					// read each output file and add a row for it. A file that
+					// the client sent can be in a subdirectory.
+					err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+						if err != nil || d.IsDir() {
+							return err
+						}
 
-					// read each output file and add a row for it
-					for _, f := range files {
-						data, err := ioutil.ReadFile(filepath.Join(dir, f.Name()))
+						name, err := filepath.Rel(dir, path)
+						if err != nil {
+							return err
+						}
+
+						data, err := ioutil.ReadFile(path)
 						if err != nil {
 							return err
 						}
@@ -399,11 +400,15 @@ Send one or more files. Supports globs such as:
 						row := []string{
 							strconv.Itoa(id),
 							uuid.Name(),
-							f.Name(),
+							name,
 							string(data),
 						}
 
 						resp.Tabular = append(resp.Tabular, row)
+						return nil
+					})
+					if err != nil {
+						return err
 					}
 				}
 			}

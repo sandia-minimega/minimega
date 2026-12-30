@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,13 +150,10 @@ func TestMainErrors(t *testing.T) {
 	}
 }
 
-// TestMainDaemon runs the server and its clients.
-func TestMainDaemon(t *testing.T) {
-	host, err := os.Hostname()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
+// startDaemon starts a rond with a command socket in dir, and waits until it answers.
+func startDaemon(t *testing.T, dir string) *process {
+	t.Helper()
+
 	d := startRond(t, "1", "", "-path", dir, "-nostdin")
 	polltest.UntilWithin(t, "the command socket", mainWait, func() bool {
 		select {
@@ -163,23 +161,43 @@ func TestMainDaemon(t *testing.T) {
 			t.Fatalf("rond ended with %v:\n%v", d.cmd.ProcessState, d.stderr.String())
 		default:
 		}
-		_, err := os.Stat(filepath.Join(dir, "rond"))
-		return err == nil
+		c, err := Dial(filepath.Join(dir, "rond"))
+		if err != nil {
+			return false
+		}
+		c.conn.Close()
+		return true
 	})
+
+	return d
+}
+
+// TestMainDaemon runs the server and its clients.
+func TestMainDaemon(t *testing.T) {
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	d := startDaemon(t, dir)
 
 	for _, tc := range []struct {
 		args           []string
 		stdout, stderr string // a part of stdout, and all of stderr
+		status         int
 	}{
-		{[]string{"exec", "true"}, "", ""},
-		{[]string{"commands"}, "| [true] ", ""},
-		{[]string{"filter", "x"}, "", "Error (" + host + "): malformed id=value pair: x\n"},
-		{[]string{"nosuch"}, "", "Error (" + host + "): invalid command: `nosuch`\n"},
-		{[]string{"quit"}, "", ""},
+		{[]string{"exec", "true"}, "", "", 0},
+		{[]string{"commands"}, "| [true] ", "", 0},
+		{[]string{""}, "", "", 0},
+		// Bug: -e ended with status 0 after an error
+		{[]string{"filter", "x"}, "", "Error (" + host + "): malformed id=value pair: x\n", 1},
+		{[]string{"nosuch"}, "", "Error (" + host + "): invalid command: `nosuch`\n", 1},
+		// quit gives no response
+		{[]string{"quit"}, "", "", 0},
 	} {
 		p := startRond(t, "1", "", append([]string{"-path", dir, "-e"}, tc.args...)...)
-		if got := p.wait(t); got != 0 {
-			t.Errorf("-e %q: exit status %v, want 0", tc.args, got)
+		if got := p.wait(t); got != tc.status {
+			t.Errorf("-e %q: exit status %v, want %v", tc.args, got, tc.status)
 		}
 		if got := p.stdout.String(); !strings.Contains(got, tc.stdout) || tc.stdout == "" && got != "" {
 			t.Errorf("-e %q printed %q, want %q", tc.args, got, tc.stdout)
@@ -191,6 +209,66 @@ func TestMainDaemon(t *testing.T) {
 
 	if got := d.wait(t); got != 0 {
 		t.Errorf("exit status %v after quit, want 0", got)
+	}
+
+	// Bug: quit leaves the socket, so the next start failed
+	d = startDaemon(t, dir)
+	p := startRond(t, "1", "", "-path", dir, "-e", "commands")
+	if got := p.wait(t); got != 0 || p.stderr.String() != "" {
+		t.Errorf("-e commands after a second start: exit status %v, stderr %q", got, p.stderr.String())
+	}
+
+	// Bug: -e split "a  b" into two arguments, and commands listed [echo a b]
+	startRond(t, "1", "", "-path", dir, "-e", "exec", "echo", "a  b").wait(t)
+	p = startRond(t, "1", "", "-path", dir, "-e", "commands")
+	p.wait(t)
+	if got, want := p.stdout.String(), "| [echo a  b] "; !strings.Contains(got, want) {
+		t.Errorf("commands after an argument with spaces = %q, want %q", got, want)
+	}
+
+	d.cmd.Process.Kill()
+	d.wait(t)
+	startDaemon(t, dir)
+}
+
+// Bug: -e ended with status 0 when rond went away before the response.
+func TestMainDisconnect(t *testing.T) {
+	dir := t.TempDir()
+	l, err := net.Listen("unix", filepath.Join(dir, "rond"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.(*net.UnixListener).SetDeadline(time.Now().Add(mainWait))
+
+	more := `{"Resp":[{"Host":"h","Response":"one"}],"Rendered":"h: one","More":true}`
+	for _, tc := range []struct {
+		command, reply string
+		status         int
+		stderr         string // a part, or "" for none
+	}{
+		{"commands", "", 1, "server disconnected"},
+		{"commands", more, 1, "server disconnected"},
+		{"commands", "x", 1, "server disconnected"},
+		{"quit", "", 0, ""},
+		{"q", "", 0, ""},
+		{".record false quit", "", 0, ""},
+	} {
+		p := startRond(t, "1", "", "-path", dir, "-e", tc.command)
+		conn, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Read(make([]byte, 64))
+		conn.Write([]byte(tc.reply))
+		conn.Close()
+
+		if got := p.wait(t); got != tc.status {
+			t.Errorf("-e %v, reply %q: exit status %v, want %v", tc.command, tc.reply, got, tc.status)
+		}
+		if got := p.stderr.String(); !strings.Contains(got, tc.stderr) || tc.stderr == "" && got != "" {
+			t.Errorf("-e %v, reply %q: stderr = %q, want %q", tc.command, tc.reply, got, tc.stderr)
+		}
 	}
 }
 
