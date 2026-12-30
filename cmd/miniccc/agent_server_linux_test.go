@@ -6,7 +6,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -199,15 +201,23 @@ func TestAgentWithServer(t *testing.T) {
 	t.Run("pipes", func(t *testing.T) {
 		out := s.plumber.NewReader("out")
 		defer out.Close()
-		id := s.NewCommand(&ron.Command{Command: []string{"head", "-n", "1"}, Stdin: "in", Stdout: "out"})
-		polltest.Until(t, "the command reads the pipe", func() bool {
-			for _, p := range s.plumber.Pipes() {
-				if p.Name() == "in" && p.NumReaders() == 1 {
-					return true
+		// want waits until each pipe has these readers and writers
+		want := func(when string, counts map[string][2]int) {
+			t.Helper()
+
+			polltest.Until(t, fmt.Sprintf("the readers and writers are %v %s", counts, when), func() bool {
+				got := map[string][2]int{}
+				for _, p := range s.plumber.Pipes() {
+					got[p.Name()] = [2]int{p.NumReaders(), p.NumWriters()}
 				}
-			}
-			return false
-		})
+				return maps.Equal(got, counts)
+			})
+		}
+
+		// cat goes on when head ends
+		s.do(t, &ron.Command{Command: []string{"cat"}, Stdin: "in2", Stdout: "out2", Background: true})
+		id := s.NewCommand(&ron.Command{Command: []string{"head", "-n", "1"}, Stdin: "in", Stdout: "out"})
+		want("while both commands run", map[string][2]int{"in": {1, 0}, "out": {1, 1}, "in2": {1, 0}, "out2": {0, 1}})
 		s.plumber.Write("in", "line\n")
 		select {
 		case got := <-out.C:
@@ -218,6 +228,12 @@ func TestAgentWithServer(t *testing.T) {
 			t.Error("no output in the pipe")
 		}
 		polltest.Until(t, "the command has a response", func() bool { return len(s.GetCommand(id).CheckedIn) == 1 })
+		if resps, err := s.GetClientResponses(&id); err != nil || len(resps) != 1 || resps[0].Stdout != "" {
+			t.Errorf("responses = %+v, %v, want one with no stdout", resps, err)
+		}
+		want("after head ends", map[string][2]int{"in": {0, 0}, "out": {1, 0}, "in2": {1, 0}, "out2": {0, 1}})
+		s.do(t, &ron.Command{KillAll: "cat"})
+		want("after cat ends", map[string][2]int{"in": {0, 0}, "out": {1, 0}, "in2": {0, 0}, "out2": {0, 0}})
 	})
 
 	t.Run("mount", func(t *testing.T) {

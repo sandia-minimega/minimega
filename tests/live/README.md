@@ -270,8 +270,11 @@ container from the same image (`minimega-peer`, with its own base directory
 into `live/containerfs.tar.gz` on the first node only. `topology.mm` then
 launches four containers with `vm config filesystem tar:live/containerfs.tar.gz`,
 two scheduled on each node, and `mesh_test.go` checks the mesh, the placement,
-that the peer fetched and extracted the tarball itself, and that every
-container runs. The group launches no KVM VMs, but `run.sh` still builds the
+that the peer fetched and extracted the tarball itself, that every
+container runs, that a container on the first node gets the lines that a
+container on the peer writes to a named pipe (one time and in order), and that
+`clear namespace` removes the namespace on both nodes.
+The group launches no KVM VMs, but `run.sh` still builds the
 guest image (the containers' filesystem comes from its initramfs), and the host
 must support minimega containers.
 

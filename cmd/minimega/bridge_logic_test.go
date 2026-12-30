@@ -997,6 +997,45 @@ func TestTapMirrorCommands(t *testing.T) {
 	mirrors("clear with no name")
 }
 
+// VMs on two hosts give one error for each of the two, and a host without a VM of
+// the command gives none.
+func TestTapMirrorOnHosts(t *testing.T) {
+	ns := nsTNew(t, "mirrorhosts")
+	net := meshTStart(t)
+	for i, host := range []string{"kn1", "kn2", "kn3"} {
+		vm := nsTVM(1, ns.Name, fmt.Sprint("vm", i+1))
+		vm.Networks = NetConfigs{{VLAN: 101, Bridge: "lo", Tap: fmt.Sprint("t", i)}}
+		meshTHost(t, net, ns, host).VMs.m[1] = vm
+	}
+
+	const notColocated = "vms are not colocated or invalid vm name: "
+	for cmd, want := range map[string][]string{
+		"tap mirror vm1 0 vm2 0": {"kn1||" + notColocated + "vm2", "kn2||" + notColocated + "vm1"},
+		// only the host with the VM answers
+		"clear tap mirror vm1 0": {"kn1||not a valid mirror"},
+	} {
+		if diff := cmp.Diff(want, meshTRows(runCmd(t, ns, cmd))); diff != "" {
+			t.Errorf("responses to %q (-want +got):\n%s", cmd, diff)
+		}
+	}
+}
+
+// The mirror of two VMs of one host succeeds, with no error from the other hosts.
+func TestTapMirrorOnOneOfHosts(t *testing.T) {
+	nsTRegistry(t)
+	_, ns := netTBridge(t, 2)
+	ns.VMs.m[2] = vmTKVM(t, 2, "vm1", NetConfig{VLAN: 101, Bridge: "lo", Tap: "vmt1"})
+	net := meshTStart(t)
+	meshTHost(t, net, ns, "kn1").VMs.m[3] = vmTKVM(t, 3, "vm2", NetConfig{VLAN: 101, Bridge: "lo"})
+
+	if diff := cmp.Diff([]string{hostname + "||"}, meshTRows(runCmd(t, ns, "tap mirror vm0 0 vm1 0"))); diff != "" {
+		t.Errorf("responses (-want +got):\n%s", diff)
+	}
+	if got := ns.listNames(ns.Mirrors); !slices.Equal(got, []string{"vmt1"}) {
+		t.Errorf("mirrors of the namespace %v, want vmt1", got)
+	}
+}
+
 func TestBridgeSubcommands(t *testing.T) {
 	o, ns := netTBridge(t, 2)
 	runCmdOK(t, ns, "vm net bond vm0 0,1 active-backup active name b0")

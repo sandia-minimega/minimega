@@ -630,6 +630,35 @@ func TestGetMarkerName(t *testing.T) {
 	}
 }
 
+// A file stays on its node until another node gets it, also when that node looks
+// for it.
+func TestFileStays(t *testing.T) {
+	net := meshtest.New()
+	a, b, c := join(t, net, "a"), join(t, net, "b"), join(t, net, "c")
+	for name, iom := range map[string]*IOMeshage{"f": b, "g": b, "h": c} {
+		mustWrite(t, filepath.Join(iom.base, name), []byte(name))
+	}
+
+	check := func(when string, wantA map[string]string) {
+		t.Helper()
+
+		waitTransfers(t, a)
+		want := []map[string]string{wantA, {"f": "-rw-r--r-- f", "g": "-rw-r--r-- g"}, {"h": "-rw-r--r-- h"}}
+		if diff := cmp.Diff(want, []map[string]string{tree(t, a.base), tree(t, b.base), tree(t, c.base)}); diff != "" {
+			t.Errorf("files of a, b, and c %s (-want +got):\n%v", when, diff)
+		}
+	}
+
+	if diff := cmp.Diff([]string{"f"}, a.Info("f")); diff != "" {
+		t.Errorf("matches (-want +got):\n%v", diff)
+	}
+	check("before a get", map[string]string{".": "directory"})
+	if err := getAndWait(t, a, "f"); err != nil {
+		t.Fatal(err)
+	}
+	check("after a got f", map[string]string{"f": "-rw-r--r-- f"})
+}
+
 // A glob gets each file that matches on any node, one time.
 func TestGetGlob(t *testing.T) {
 	net := meshtest.New()

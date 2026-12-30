@@ -1196,6 +1196,56 @@ func TestScheduleColocateLaunched(t *testing.T) {
 	}
 }
 
+// Each VM goes to the host of "ns schedule mv" or to the host of the VM that it is
+// colocated with, and the names are unique across the hosts.
+func TestScheduleOnHosts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmds []string
+		want map[string][]string // the VMs of each host
+	}{
+		{"moved", []string{
+			"ns queueing true",
+			"vm config schedule kn1", "vm launch kvm aa,bb",
+			"vm config schedule localhost", "vm launch kvm cc",
+			"ns schedule dry-run", "ns schedule mv aa kn2", "ns schedule",
+		}, map[string][]string{"this": {"cc"}, "kn1": {"bb"}, "kn2": {"aa"}}},
+		{"colocated with a launched VM", []string{
+			"vm config schedule kn2", "vm launch kvm aa",
+			"clear vm config schedule", "vm config colocate aa", "vm launch kvm bb",
+			"vm config colocate bb", "vm launch kvm cc",
+		}, map[string][]string{"this": nil, "kn1": nil, "kn2": {"aa", "bb", "cc"}}},
+		{"generated names", []string{
+			"vm config schedule kn1", "vm launch kvm 2",
+			"vm config schedule kn2", "vm launch kvm 2",
+		}, map[string][]string{"this": nil, "kn1": {"vm-0", "vm-1"}, "kn2": {"vm-2", "vm-3"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := nsTNew(t, "schedulehosts")
+			net := meshTStart(t)
+			hosts := map[string]*Namespace{"this": ns, "kn1": meshTHost(t, net, ns, "kn1"), "kn2": meshTHost(t, net, ns, "kn2")}
+
+			// the VMs stay in the namespace, in the error state
+			ns.vmConfig.QemuPath = "/no/such/qemu"
+			for _, cmd := range tc.cmds {
+				runCmdOK(t, ns, cmd)
+			}
+
+			got := map[string][]string{}
+			for host, ns := range hosts {
+				got[host] = nil
+				for _, vm := range ns.VMs.m {
+					got[host] = append(got[host], vm.GetName())
+				}
+				slices.Sort(got[host])
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("VMs of each host (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // Two launches at the same time launched each queued VM two times.
 func TestScheduleTwoAtOnce(t *testing.T) {
 	ns := nsTNew(t, "two")

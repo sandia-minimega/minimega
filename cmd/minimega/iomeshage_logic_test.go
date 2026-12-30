@@ -25,6 +25,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/meshtest"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // meshTQemuImg puts a fake qemu-img first on PATH. The image with the base name
@@ -184,6 +185,42 @@ func TestFileCommands(t *testing.T) {
 	}
 	if len(parts) != 2 || strings.Join(parts, "") != big {
 		t.Errorf("the stream has %d parts, want 2 parts with the text of the file", len(parts))
+	}
+}
+
+// TestMeshSendFileArgument checks that the node that gets a command, and not the
+// one that sends it, fetches the file of a "file:" argument.
+func TestMeshSendFileArgument(t *testing.T) {
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-file-argument")
+	meshTQemuImg(t, nil)
+	owner := meshTFilePeer(t, net, "kn2")
+	for _, name := range []string{"f", "g"} {
+		cliTWrite(t, owner, name, "from kn2")
+	}
+
+	var sent meshageCommand
+	meshTPeer(t, net, "kn1", func(m *meshage.Message) interface{} {
+		c, ok := m.Body.(meshageCommand)
+		if !ok {
+			return nil
+		}
+		sent = c
+		return meshageResponse{TID: c.TID, Response: minicli.Response{Host: "kn1"}}
+	})
+	runCmdOK(t, ns, "mesh send kn1 echo file:f")
+	if files := cliTDir(t, *f_iomBase); len(files) != 0 || sent.Original != "echo file:f" {
+		t.Errorf("the sender has the files %q and sent %q, want no file and the command as typed", files, sent.Original)
+	}
+
+	// now this node is the one that gets the command
+	net.Leave("kn1")
+	if got, want := meshageExec(sent), filepath.Join(*f_iomBase, "f"); got.Error != "" || got.Response.Response != want {
+		t.Errorf("response %q, error %q; want %q", got.Response.Response, got.Error, want)
+	}
+	meshTWaitFile(t, "f", "from kn2")
+	if diff := cmp.Diff([]string{"f"}, cliTDir(t, *f_iomBase)); diff != "" {
+		t.Errorf("files after the command (-want +got):\n%s", diff)
 	}
 }
 

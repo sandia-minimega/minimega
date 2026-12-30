@@ -162,6 +162,53 @@ func TestVMCommandTargets(t *testing.T) {
 	}
 }
 
+// "vm stop", "vm kill", and "vm flush" reach the VMs of each host, and a host
+// without the VM of a stop or a kill gives no error.
+func TestVMCommandsOnHosts(t *testing.T) {
+	for _, tc := range []struct {
+		cmd   string
+		resps []string
+		calls map[string][]string // of each host
+		stay  []int               // on each host
+	}{
+		{"vm stop run1", []string{"kn1||"}, map[string][]string{"kn1": {"stop run1"}}, []int{1, 2}},
+		{"vm kill run2", []string{"kn2||"}, map[string][]string{"kn2": {"kill run2"}}, []int{1, 2}},
+		{"vm stop all", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"stop run1"}, "kn2": {"stop run2"}}, []int{1, 2}},
+		{"vm kill run[1-2]", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"kill run1"}, "kn2": {"kill run2"}}, []int{1, 2}},
+		{"vm flush", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"flush quit1"}, "kn2": {"flush quit2"}}, []int{1}},
+		{"vm kill nosuch", []string{"me||vm not found: nosuch"}, nil, []int{1, 2}},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			meshTHostname(t, "me")
+			ns := nsTNew(t, "vmhosts")
+			ns.setHosts(map[string]bool{}) // this node has no VM
+			net := meshTStart(t)
+
+			hosts, recs := map[string]*Namespace{}, map[string]*vmcTCalls{}
+			for i, host := range []string{"kn1", "kn2"} {
+				hosts[host], recs[host] = meshTHost(t, net, ns, host), &vmcTCalls{}
+				for j, state := range []VMState{VM_RUNNING, VM_QUIT} {
+					vm := testVM(KVM, state).(*KvmVM)
+					vm.ID, vm.Name = j+1, fmt.Sprintf("%v%d", []string{"run", "quit"}[j], i+1)
+					hosts[host].VMs.m[vm.ID] = &vmcTVM{KvmVM: vm, rec: recs[host]}
+				}
+			}
+
+			if diff := cmp.Diff(tc.resps, meshTRows(runCmd(t, ns, tc.cmd))); diff != "" {
+				t.Errorf("responses (-want +got):\n%s", diff)
+			}
+			for host, rec := range recs {
+				if diff := cmp.Diff(tc.calls[host], rec.calls); diff != "" {
+					t.Errorf("calls to the VMs of %v (-want +got):\n%s", host, diff)
+				}
+				if diff := cmp.Diff(tc.stay, vmcTIDs(hosts[host])); diff != "" {
+					t.Errorf("VMs that stay on %v (-want +got):\n%s", host, diff)
+				}
+			}
+		})
+	}
+}
+
 // "vm info", "vm start all", "vm kill all", and "vm flush" see and change only
 // the VMs of their namespace, also when another one has VMs with the same names.
 func TestVMCommandsOwnNamespace(t *testing.T) {

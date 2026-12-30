@@ -136,7 +136,8 @@ func TestScheduleErrors(t *testing.T) {
 	}{
 		{"no hosts", nil, []*QueuedVMs{nsTQueued("", "", -1, "a")}, "no hosts to schedule VMs on"},
 		{"unknown pin", nsTTwoHosts(), []*QueuedVMs{nsTQueued("h9", "", -1, "a")}, "VM scheduled on unknown host: `h9`"},
-		{"colocated with each other", nsTTwoHosts(), []*QueuedVMs{nsTQueued("", "b", -1, "a"), nsTQueued("", "a", -1, "b")}, "a, b"},
+		{"colocated with each other", nsTTwoHosts(), []*QueuedVMs{nsTQueued("", "b", -1, "a"), nsTQueued("", "a", -1, "b")}, "nonexistent colocate VMs: [a, b]"},
+		{"colocated with no VM", nsTTwoHosts(), []*QueuedVMs{nsTQueued("", "", -1, "a"), nsTQueued("", "foo", -1, "b")}, "nonexistent colocate VMs: [foo]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := schedule(tc.queue, tc.hosts, cpuCommit)

@@ -505,6 +505,28 @@ func TestPipelineOverNodes(t *testing.T) {
 	}
 	expect(t, numbers(values), d)
 
+	// a node that receives the values counts them, as the node that writes does
+	for _, tt := range []struct {
+		node             string
+		p                *Plumber
+		pipe             string
+		readers, writers int
+	}{
+		{"a", a, "foo", 0, 0},
+		{"b", b, "foo", 1, 0},
+		{"b", b, "bar", 0, 1},
+		{"c", c, "bar", 1, 0},
+	} {
+		pp := named(tt.p, tt.pipe)
+		// a node counts a value after it sent the value to the other nodes
+		polltest.Until(t, fmt.Sprintf("pipe %v on %v counts each value", tt.pipe, tt.node), func() bool { return pp.NumMessages() >= values })
+		got := fmt.Sprintf("readers=%v writers=%v messages=%v last=%q", pp.NumReaders(), pp.NumWriters(), pp.NumMessages(), pp.Last())
+		want := fmt.Sprintf(`readers=%v writers=%v messages=%v last="19\n"`, tt.readers, tt.writers, values)
+		if got != want {
+			t.Errorf("pipe %v on %v: %v, want %v", tt.pipe, tt.node, got, want)
+		}
+	}
+
 	if err := b.PipelineDeleteAll(); err != nil {
 		t.Fatalf("PipelineDeleteAll returned error: %v", err)
 	}

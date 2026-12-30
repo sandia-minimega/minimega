@@ -243,20 +243,25 @@ func TestNestedCommandLimits(t *testing.T) {
 	cliTFresh(t)
 	ns := cliTNamespace(t, "nested-limits")
 
-	for _, line := range []string{"read f", "mesh send x version", "ns run version"} {
-		resp := meshageExec(meshageCommand{Command: minicli.Command{Original: line, Source: SourceMeshage, Namespace: ns.Name}, TID: 7})
-		if want := "cannot run `" + line + "` via meshage"; resp.Error != want || resp.TID != 7 {
-			t.Errorf("mesh %q: error %q, TID %d; want %q, 7", line, resp.Error, resp.TID, want)
-		}
-	}
+	// the second host is not this node
+	for _, host := range []string{hostname, "kn1"} {
+		ns.setHosts(map[string]bool{host: true})
 
-	for _, line := range []string{
-		"read f", "mesh send x version", "ns run version", "vm launch",
-		"rea f", "mesh sen x version", "ns ru version", "vm laun",
-	} {
-		want := "|cannot run `" + line + "` using `ns run`"
-		if diff := cmp.Diff([]string{want}, cliTFlat(runCmd(t, ns, "ns run "+line))); diff != "" {
-			t.Errorf("ns run %q: responses (-want +got):\n%s", line, diff)
+		for _, line := range []string{"read f", "mesh send x version", "ns run version"} {
+			resp := meshageExec(meshageCommand{Command: minicli.Command{Original: line, Source: SourceMeshage, Namespace: ns.Name}, TID: 7})
+			if want := "cannot run `" + line + "` via meshage"; resp.Error != want || resp.TID != 7 {
+				t.Errorf("host %v: mesh %q: error %q, TID %d; want %q, 7", host, line, resp.Error, resp.TID, want)
+			}
+		}
+
+		for _, line := range []string{
+			"read f", "mesh send x version", "ns run version", "vm launch",
+			"rea f", "mesh sen x version", "ns ru version", "vm laun",
+		} {
+			want := "|cannot run `" + line + "` using `ns run`"
+			if diff := cmp.Diff([]string{want}, cliTFlat(runCmd(t, ns, "ns run "+line))); diff != "" {
+				t.Errorf("host %v: ns run %q: responses (-want +got):\n%s", host, line, diff)
+			}
 		}
 	}
 }
@@ -701,6 +706,55 @@ func TestClearAllGoesToMesh(t *testing.T) {
 
 	meshageCommandLock.Unlock()
 	polltest.Within(t, "clear all to end", func() { <-done })
+}
+
+// TestClearAllFromMesh checks that a node that gets "mesh send all clear all"
+// clears its namespaces, VLANs, and pipes, and sends the command to no node.
+func TestClearAllFromMesh(t *testing.T) {
+	nsTRegistry(t)
+	net := meshTStart(t)
+	meshTTimeout(t, 50*time.Millisecond) // the peers do not answer
+
+	kn1, kn2 := net.Join("kn1", nil), net.Join("kn2", nil)
+	runCmd(t, GetOrCreateNamespace(DefaultNamespace), "mesh send all clear all")
+	got := (<-kn1.Receive()).Body.(meshageCommand)
+	<-kn2.Receive()
+
+	for i, name := range []string{"clear-a", "clear-b"} {
+		GetOrCreateNamespace(name)
+		if err := vlans.AddAlias(name, "foo", 107+i); err != nil {
+			t.Fatal(err)
+		}
+		plumber.Mode(name+"//p", miniplumber.MODE_RND)
+	}
+	if _, err := kn1.Set([]string{hostname}, got); err != nil {
+		t.Fatal(err)
+	}
+
+	var answer *meshageResponse
+	polltest.Within(t, "the answer to clear all", func() {
+		for answer == nil {
+			switch body := (<-kn1.Receive()).Body.(type) {
+			case meshageResponse:
+				answer = &body
+			case meshageCommand:
+				t.Errorf("the node sent %q", body.Original)
+			}
+		}
+	})
+	if answer.Error != "" || answer.TID != got.TID {
+		t.Errorf("answer = %+v, want no error and the TID %d", answer, got.TID)
+	}
+	if n := len(kn2.Receive()); n != 0 {
+		t.Errorf("the node sent %d messages to the other peer, want none", n)
+	}
+
+	if diff := cmp.Diff([]string{DefaultNamespace}, ListNamespaces()); diff != "" {
+		t.Errorf("namespaces (-want +got):\n%s", diff)
+	}
+	if rows, pipes := vlans.Tabular(""), plumber.Pipes(); len(rows) != 0 || len(pipes) != 0 {
+		t.Errorf("%d VLANs and %d pipes, want none", len(rows), len(pipes))
+	}
 }
 
 func TestHistoryCommands(t *testing.T) {

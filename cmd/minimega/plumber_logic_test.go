@@ -147,6 +147,38 @@ func TestPipeCommands(t *testing.T) {
 	run("clear pipe")
 }
 
+// "pipe" lists the pipes of each host of the namespace.
+func TestPipeOnHosts(t *testing.T) {
+	ns := nsTNew(t, "pipehosts")
+	net := meshTStart(t)
+	meshTHost(t, net, ns, "kn1")
+	meshTHost(t, net, ns, "kn2")
+
+	runCmdOK(t, ns, "pipe p mode random")
+	plumber.Write("on-kn1//q", "hello")
+	polltest.Until(t, "the value is in the pipe", func() bool {
+		return slices.ContainsFunc(plumber.Pipes(), func(p *miniplumber.Pipe) bool { return p.NumMessages() == 1 })
+	})
+
+	var got []string
+	for _, r := range runCmdOK(t, ns, "pipe") {
+		for _, row := range r.Tabular {
+			got = append(got, r.Host+" "+strings.Join(row, "|"))
+		}
+	}
+	slices.Sort(got)
+	want := []string{
+		hostname + " pipehosts//p|random|0|0|0||",
+		"kn1 on-kn1//p|random|0|0|0||",
+		"kn1 on-kn1//q|all|0|0|1||hello",
+		"kn2 on-kn2//p|random|0|0|0||",
+	}
+	slices.Sort(want)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("pipes of each host (-want +got):\n%s", diff)
+	}
+}
+
 func TestPipeToPeer(t *testing.T) {
 	net := meshTStart(t)
 	ns := cliTNamespace(t, "mesh-pipe-peer")

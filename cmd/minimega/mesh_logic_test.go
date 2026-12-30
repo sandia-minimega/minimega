@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -155,6 +156,48 @@ func meshTRemote(name string) func(m *meshage.Message) interface{} {
 
 		return resp
 	}
+}
+
+// meshTHost adds the host name to the mesh and to ns. Its commands and launches
+// for ns run in the returned namespace. The test needs its own registry.
+func meshTHost(t *testing.T, net *meshtest.Net, ns *Namespace, name string) *Namespace {
+	t.Helper()
+
+	on, remote := GetOrCreateNamespace("on-"+name), meshTRemote(name)
+	meshTPeer(t, net, name, func(m *meshage.Message) interface{} {
+		switch body := m.Body.(type) {
+		case meshageCommand:
+			body.Original = strings.Replace(body.Original, ns.Name, on.Name, 1)
+			m.Body = body
+
+			resp := remote(m).(meshageResponse)
+			switch data := resp.Data.(type) {
+			case *HostStats:
+				data.Name = name
+			case []VM:
+				for _, vm := range data {
+					switch vm := vm.(type) {
+					case *KvmVM:
+						vm.Host = name
+					case *ContainerVM:
+						vm.Host = name
+					}
+				}
+			}
+			return resp
+		case meshageVMLaunch:
+			body.Namespace = on.Name
+			m.Body = body
+			return meshageVMReply(m)
+		}
+		return nil
+	})
+
+	hosts := maps.Clone(ns.hostSet())
+	hosts[name] = true
+	ns.setHosts(hosts)
+
+	return on
 }
 
 // meshTTimeout sets the mesh timeout until the test ends.

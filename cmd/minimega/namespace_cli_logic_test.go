@@ -217,6 +217,31 @@ func TestNamespaceHosts(t *testing.T) {
 	}
 }
 
+// A new namespace has each peer and not this node. A range adds each of its
+// hosts, and "ns hosts" prints ranges.
+func TestNamespaceHostRanges(t *testing.T) {
+	meshTHostname(t, "mm4")
+	nsTRegistry(t)
+	net := meshTStart(t)
+	for _, name := range []string{"mm1", "mm2", "mm3"} {
+		net.Join(name, nil)
+	}
+	ns := GetOrCreateNamespace("ranges")
+
+	for _, tc := range []struct{ cmd, want string }{
+		{"ns hosts", "mm[1-3]"},
+		{"ns del-hosts mm2", "mm[1,3]"},
+		{"ns del-hosts all", ""},
+		{"ns add-hosts mm[1-2]", "mm[1-2]"},
+		{"ns add-hosts localhost", "mm[1-2,4]"},
+	} {
+		runCmdOK(t, ns, tc.cmd)
+		if got := runCmdOK(t, ns, "ns hosts")[0].Response; got != tc.want {
+			t.Errorf("hosts after %q = %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+}
+
 func TestAddHostsList(t *testing.T) {
 	setTestHostname()
 	peers := map[string]bool{"p1": true, "p2": true}

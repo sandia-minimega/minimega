@@ -5,8 +5,6 @@
 package main
 
 import (
-	"bytes"
-	"encoding/gob"
 	"encoding/json"
 	"net"
 	"os"
@@ -25,7 +23,6 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/qmp"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
-	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
@@ -599,25 +596,21 @@ func TestCloneMACAfterRecovery(t *testing.T) {
 	}
 }
 
-// The clone gets a VM of another host in a gob message.
+// The clone finds a VM on another host, and gets it in a gob message.
 func TestCloneRemoteMAC(t *testing.T) {
 	ns := nsTNew(t, "clone")
-	remote := vmTKVM(t, 1, "vm0", NetConfig{Alias: "100", VLAN: 100, MAC: "00:00:00:00:00:0a", GeneratedMAC: true},
-		NetConfig{Alias: "100", VLAN: 100, MAC: "00:00:00:00:00:0b"})
-
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(&minicli.Response{Data: []VM{remote.Copy()}}); err != nil {
-		t.Fatal(err)
+	net := meshTStart(t)
+	for i, mac := range []string{"00:00:00:00:00:0b", "00:00:00:00:00:0c"} {
+		host := meshTHost(t, net, ns, "kn"+strconv.Itoa(i))
+		host.VMs.m[1] = vmTKVM(t, 1, "vm"+strconv.Itoa(i), NetConfig{Alias: "100", VLAN: 100, MAC: "00:00:00:00:00:0a", GeneratedMAC: true},
+			NetConfig{Alias: "100", VLAN: 100, MAC: mac})
 	}
-	var resp minicli.Response
-	if err := gob.NewDecoder(&buf).Decode(&resp); err != nil {
-		t.Fatal(err)
-	}
-	ns.VMs.m[1] = resp.Data.([]VM)[0]
 
-	runCmdOK(t, ns, "vm config clone vm0")
-	if d := cmp.Diff([]string{"", "00:00:00:00:00:0b"}, cfTMACs(ns.vmConfig.Networks)); d != "" {
-		t.Errorf("MACs of the clone (-want +got):\n%s", d)
+	for name, mac := range map[string]string{"vm0": "00:00:00:00:00:0b", "vm1": "00:00:00:00:00:0c"} {
+		runCmdOK(t, ns, "vm config clone "+name)
+		if d := cmp.Diff([]string{"", mac}, cfTMACs(ns.vmConfig.Networks)); d != "" {
+			t.Errorf("MACs of the clone of %v (-want +got):\n%s", name, d)
+		}
 	}
 }
 
