@@ -1,9 +1,11 @@
 package gonetflow
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -92,7 +94,7 @@ func TestRawPacketsNotAliased(t *testing.T) {
 
 // A socket writer that stops draining its queue must not block RemoveWriter.
 func TestStalledWriterDoesNotBlockRemove(t *testing.T) {
-	nf, port, err := NewNetflow()
+	nf, _, err := NewNetflow()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,17 +103,10 @@ func TestStalledWriterDoesNotBlockRemove(t *testing.T) {
 	stalled, other := net.Pipe()
 	defer stalled.Close()
 	defer other.Close()
-	nf.registerWriter("stalled", &writer{c: make(chan *Packet), out: stalled}) // never read
-
-	c, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
+	if err := nf.registerWriter("stalled", &writer{c: make(chan *Packet), out: stalled}); err != nil { // never read
 		t.Fatal(err)
 	}
-	defer c.Close()
-	for i := 0; i < 3; i++ {
-		c.Write(testPacket(1))
-	}
-	time.Sleep(100 * time.Millisecond) // let the reader pick them up
+	sendPackets(t, nf, testPacket(1), testPacket(2), testPacket(3))
 
 	done := make(chan error)
 	go func() { done <- nf.RemoveWriter("stalled") }()
@@ -123,4 +118,26 @@ func TestStalledWriterDoesNotBlockRemove(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RemoveWriter blocked by a stalled writer")
 	}
+}
+
+// A packet has all of its records or is refused, and the text has one line for each record.
+func FuzzProcess(f *testing.F) {
+	f.Add(testPacket(1))
+	f.Add(flowPacket())
+	f.Add(testPacket(1)[:NETFLOW_HEADER_LEN])
+	nf := new(Netflow)
+	b := make([]byte, UDP_BUFFER_DEPTH)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		n := copy(b, data)
+		p, err := nf.process(n, b)
+		if err != nil {
+			return
+		}
+		if len(p.Records) != p.Header.Count || !bytes.Equal(p.Raw, data) {
+			t.Errorf("%d records, want %d; %d bytes, want %d", len(p.Records), p.Header.Count, len(p.Raw), len(data))
+		}
+		if got := strings.Count(p.GoString(), "\n"); got != p.Header.Count {
+			t.Errorf("%d lines, want %d", got, p.Header.Count)
+		}
+	})
 }

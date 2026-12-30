@@ -461,7 +461,12 @@ func TestReaderSkipsBadPackets(t *testing.T) {
 	defer c.Close()
 	version9 := testPacket(1)
 	version9[1] = 9
-	for _, bad := range [][]byte{{0}, version9, testPacket(1)[:NETFLOW_HEADER_LEN+1]} {
+	// Bug: these two went into the file, and a reader that trusts the header then lost the rest.
+	version261 := testPacket(1)
+	version261[0] = 1
+	count2 := testPacket(1)
+	count2[3] = 2
+	for _, bad := range [][]byte{{0}, version9, testPacket(1)[:NETFLOW_HEADER_LEN+1], version261, count2} {
 		if _, err := c.Write(bad); err != nil {
 			t.Fatal(err)
 		}
@@ -567,5 +572,26 @@ func TestFileWriterRelease(t *testing.T) {
 				t.Error("release of a writer that did not start")
 			}
 		})
+	}
+}
+
+// Bug: a collector that did not answer stopped minimega for about two minutes.
+func TestSocketWriterDialLimit(t *testing.T) {
+	old := dialLimit
+	dialLimit = 1
+	t.Cleanup(func() { dialLimit = old })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nf := newTestNetflow(t)
+	if err := nf.NewSocketWriter("tcp", ln.Addr().String(), RAW); !os.IsTimeout(err) {
+		t.Errorf("NewSocketWriter = %v, want a timeout", err)
+	}
+	if nf.HasWriter() {
+		t.Error("a writer with no connection is left")
 	}
 }

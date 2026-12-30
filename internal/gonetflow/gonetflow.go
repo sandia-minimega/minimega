@@ -5,7 +5,6 @@
 package gonetflow
 
 import (
-	"bytes"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -15,15 +14,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"text/tabwriter"
 	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 const (
-	TCP                = 6
-	UDP                = 17
 	NETFLOW_HEADER_LEN = 24
 	NETFLOW_RECORD_LEN = 48
 	BUFFER_DEPTH       = 1024
@@ -38,16 +34,11 @@ const (
 )
 
 type Netflow struct {
-	port          int
-	conn          *net.UDPConn
-	mu            sync.Mutex // guards writers and stopped; held while sending (non-blocking) so a channel is never closed mid-send
-	writers       map[string]*writer
-	stopped       bool // set by Stop
-	statFlows     uint64
-	statBytes     uint64
-	statPackets   uint64
-	statNFBytes   uint64
-	statNFRecords uint64
+	port    int
+	conn    *net.UDPConn
+	mu      sync.Mutex // guards writers and stopped; held while sending (non-blocking) so a channel is never closed mid-send
+	writers map[string]*writer
+	stopped bool // set by Stop
 }
 
 // ErrNoWriter is returned when the named writer does not exist.
@@ -60,7 +51,10 @@ var errStopped = errors.New("netflow object is stopped")
 // FIFO or socket that nobody reads cannot block it forever. Tests replace it.
 var closeLimit = 5 * time.Second
 
-// output is the file or the connection of a writer.
+// dialLimit is the dial timeout of a socket writer. Tests replace it.
+var dialLimit = 10 * time.Second
+
+// output is the file or connection of a writer.
 type output interface {
 	io.WriteCloser
 	SetWriteDeadline(time.Time) error
@@ -198,28 +192,6 @@ func (nf *Netflow) Stop() error {
 	return errors.Join(errs...)
 }
 
-// Date flow start          Duration Proto      Src IP Addr:Port           Dst IP Addr:Port   Out Pkt   In Pkt Out Byte  In Byte Flows
-// Summary: total flows: 290, total bytes: 24.5 G, total packets: 17.1 M, avg bps: 1493, avg pps: 0, avg bpp: 1436
-// Time window: 2014-04-20 16:43:25 - 2010-04-13 01:09:07
-// Total flows processed: 290, Blocks skipped: 0, Bytes read: 15108
-// Sys: 0.000s flows/second: 0.0        Wall: 0.000s flows/second: 665137.6
-
-func (nf *Netflow) GetStats() string {
-	log.Debugln("GetStats")
-
-	var o bytes.Buffer
-	w := new(tabwriter.Writer)
-	w.Init(&o, 5, 0, 1, ' ', 0)
-	fmt.Fprintln(&o, "Netflow summary:")
-	fmt.Fprintf(w, "\tTotal flows:\t%v\n", nf.statFlows)
-	fmt.Fprintf(w, "\tTotal bytes:\t%v\n", nf.statBytes)
-	fmt.Fprintf(w, "\tTotal packets:\t%v\n", nf.statPackets)
-	fmt.Fprintf(w, "\tTotal netflow monitor bytes:\t%v\n", nf.statNFBytes)
-	fmt.Fprintf(w, "\tTotal netflow monitor records:\t%v\n", nf.statNFRecords)
-	w.Flush()
-	return o.String()
-}
-
 func (nf *Netflow) NewSocketWriter(network string, server string, mode Mode) error {
 	log.Debugln("NewSocketWriter")
 	name := fmt.Sprintf("%v:%v", network, server)
@@ -227,7 +199,7 @@ func (nf *Netflow) NewSocketWriter(network string, server string, mode Mode) err
 		return writerExists(name)
 	}
 
-	conn, err := net.Dial(network, server)
+	conn, err := net.DialTimeout(network, server, dialLimit)
 	if err != nil {
 		return err
 	}
@@ -425,16 +397,20 @@ func (nf *Netflow) reader() {
 }
 
 func (nf *Netflow) process(n int, b []byte) (*Packet, error) {
-	if int(b[1]) != 5 {
-		return nil, fmt.Errorf("invalid netflow record version %v", int(b[1]))
+	h := DecodeHeader(b)
+	if h.Version != 5 {
+		return nil, fmt.Errorf("invalid netflow record version %v", h.Version)
 	}
 	if (n-NETFLOW_HEADER_LEN)%NETFLOW_RECORD_LEN != 0 {
 		return nil, fmt.Errorf("invalid packet size %v", n)
 	}
 	numRecords := (n - NETFLOW_HEADER_LEN) / NETFLOW_RECORD_LEN
+	if h.Count != numRecords {
+		return nil, fmt.Errorf("invalid netflow record count %v in a packet with %v records", h.Count, numRecords)
+	}
 
 	p := &Packet{
-		Header: DecodeHeader(b),
+		Header: h,
 		Raw:    append([]byte(nil), b[:n]...), // reader reuses b
 	}
 
@@ -444,14 +420,7 @@ func (nf *Netflow) process(n int, b []byte) (*Packet, error) {
 
 		r := DecodeRecord(c)
 		p.Records = append(p.Records, r)
-
-		nf.statBytes += uint64(r.NumOctets)
-		nf.statPackets += uint64(r.NumPackets)
 	}
-
-	nf.statFlows += uint64(p.Header.Count)
-	nf.statNFBytes += uint64(n)
-	nf.statNFRecords += uint64(len(p.Records))
 
 	return p, nil
 }
