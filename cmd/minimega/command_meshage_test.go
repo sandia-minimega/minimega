@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -19,5 +20,43 @@ func TestMeshageExecRepliesOnInvalid(t *testing.T) {
 		if resp.TID != 42 || resp.Error == "" {
 			t.Errorf("%s: want error response for TID 42, got %#v", name, resp)
 		}
+	}
+}
+
+// A command with no response, and an empty command line, ended the remote with a panic.
+func TestMeshageExecNoResponse(t *testing.T) {
+	setTestHostname()
+
+	for _, tc := range []struct {
+		name string
+		line string
+		want string
+	}{
+		{"empty batch", ".filter host=nomatch echo x", "no response to command from mesh: `.filter host=nomatch echo x`"},
+		{"no batch", ".csv true .filter host=nomatch echo x", "no response to command from mesh: `.csv true .filter host=nomatch echo x`"},
+		{"comment", "# x", "no response to command from mesh: `# x`"},
+		{"empty line", "", "invalid command from mesh: ``"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := meshageExec(meshageCommand{Command: minicli.Command{Original: tc.line}, TID: 42})
+			if resp.TID != 42 || resp.Host != hostname || resp.Error != tc.want {
+				t.Errorf("got TID %d, host %q, and error %q, want 42, %q, and %q", resp.TID, resp.Host, resp.Error, hostname, tc.want)
+			}
+		})
+	}
+}
+
+// The response of a failed preprocessor had no host, so the source of the command did not find it.
+func TestMeshageExecPreprocessError(t *testing.T) {
+	setTestHostname()
+
+	orig := minicli.Preprocessor
+	t.Cleanup(func() { minicli.Preprocessor = orig })
+
+	minicli.Preprocessor = func(*minicli.Command) error { return errors.New("no such file") }
+
+	resp := meshageExec(meshageCommand{Command: minicli.Command{Original: "echo x", Preprocess: true}, TID: 42})
+	if resp.TID != 42 || resp.Host != hostname || resp.Error != "no such file" {
+		t.Errorf("got TID %d, host %q, and error %q, want 42, %q, and %q", resp.TID, resp.Host, resp.Error, hostname, "no such file")
 	}
 }
