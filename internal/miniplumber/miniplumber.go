@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -50,9 +51,12 @@ var queryTimeout = TIMEOUT
 // been deleted, and possibly made again under the same name.
 var errPipeReplaced = errors.New("pipe was deleted or replaced")
 
-// errPipelineDeleted reports the delete of a pipeline that waits for a reader
-// of its FIFO.
-var errPipelineDeleted = errors.New("pipeline was deleted")
+// errStageStopped reports that a stage was stopped before its FIFO had a reader.
+var errStageStopped = errors.New("pipeline stage was stopped")
+
+// errOpenField reports a quoted field that has no end, or that ends inside its
+// first word.
+var errOpenField = errors.New("a quoted field does not end at the end of a word")
 
 const (
 	MESSAGE_FORWARD = iota
@@ -127,17 +131,21 @@ type Reader struct {
 type pipeline struct {
 	name       string
 	production []string
-	done       chan bool
-	canceler   sync.Once
+	stages     []*stage // one for each element of production
+}
 
-	// deleted closes when the user deletes the pipeline. done also closes when
-	// a stage ends, and then the file terminal must still open and write.
-	deleted chan struct{}
-	deleter sync.Once
+// stage is a running element of a pipeline. When it ends, the stages before
+// it stop and the stages after it finish their input.
+type stage struct {
+	prev *stage // nil for the first stage
 
-	// wg tracks terminal I/O and processes that must finish before the
-	// pipeline is removed
-	wg sync.WaitGroup
+	// stop is closed when the stage must end at once: the pipeline is deleted,
+	// or nothing reads its output any more
+	stop    chan struct{}
+	stopper sync.Once
+
+	ended chan struct{}
+	ender sync.Once
 }
 
 type Message struct {
@@ -311,7 +319,7 @@ func (p *Plumber) forwardMessage(pipe string, pp *Pipe, data string, r, skip int
 				continue
 			}
 
-			d, err := pp.via(data)
+			d, err := pp.via(withNewline(data))
 			if err != nil {
 				return nil, false, err
 			}
@@ -476,7 +484,13 @@ func (p *Plumber) sendReaders(m *Message) {
 	}
 }
 
+// Plumb starts a pipeline of the elements in production. A FIFO is opened in
+// the background, so its error is only logged.
 func (p *Plumber) Plumb(production ...string) error {
+	if len(production) == 0 {
+		return errors.New("a pipeline needs an element")
+	}
+
 	for i, element := range production {
 		if strings.HasPrefix(element, "file://") {
 			if i == 0 {
@@ -485,13 +499,12 @@ func (p *Plumber) Plumb(production ...string) error {
 			if i != len(production)-1 {
 				return fmt.Errorf("file terminal must be the final pipeline element: %v", element)
 			}
-		} else if len(fieldsQuoteEscape("\"", element)) == 0 {
+		} else if f, err := fieldsQuoteEscape("\"", element); err != nil {
+			return fmt.Errorf("invalid pipeline element: %q: %w", element, err)
+		} else if len(f) == 0 {
 			return fmt.Errorf("invalid pipeline element: %q", element)
 		}
 	}
-
-	p.lock.Lock()
-	defer p.lock.Unlock()
 
 	// pipelines are unique by their string name, which may be an issue
 	// down the road
@@ -499,21 +512,31 @@ func (p *Plumber) Plumb(production ...string) error {
 
 	log.Debug("got production: %v", name)
 
+	// the stages must exist before the pipeline can be found and deleted
+	pl := newPipeline(name, production)
+
+	p.lock.Lock()
 	if _, ok := p.pipelines[name]; ok {
+		p.lock.Unlock()
 		return fmt.Errorf("pipeline already exists: %v", production)
 	}
+	p.pipelines[name] = pl
+	p.lock.Unlock()
 
-	// done must exist before the pipeline can be found and deleted
-	p.pipelines[name] = &pipeline{
-		name:       name,
-		production: production,
-		done:       make(chan bool),
-		deleted:    make(chan struct{}),
+	if err := p.startPipeline(pl); err != nil {
+		pl.delete()
+		p.removePipeline(pl)
+		return err
 	}
 
-	go p.startPipeline(p.pipelines[name])
-
 	return nil
+}
+
+func (p *Plumber) removePipeline(pl *pipeline) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	delete(p.pipelines, pl.name)
 }
 
 func (p *Plumber) Via(pipe string, command []string) {
@@ -704,20 +727,31 @@ func (p *Plumber) deleteAfterWrites(pipe string, pp *Pipe) bool {
 	return true
 }
 
+// PipeDeleteAll deletes every pipe that it can, and returns the error of the
+// first pipe, in name order, that it cannot delete.
 func (p *Plumber) PipeDeleteAll() error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	for pipe, pp := range p.pipes {
+	var pipes []string
+	for pipe := range p.pipes {
+		pipes = append(pipes, pipe)
+	}
+	sort.Strings(pipes)
+
+	var first error
+	for _, pipe := range pipes {
+		pp := p.pipes[pipe]
+
 		pp.lock.Lock()
 		err := p.deletePipe(pipe, pp)
 		pp.lock.Unlock()
 
-		if err != nil {
-			return err
+		if first == nil {
+			first = err
 		}
 	}
-	return nil
+	return first
 }
 
 func (p *Plumber) Pipes() []*Pipe {
@@ -1146,145 +1180,170 @@ func (p *Plumber) writeNoForward(pipe string, data map[int64]string, skip int64)
 	}
 }
 
-// started in a goroutine, don't assume the lock is held
-func (p *Plumber) startPipeline(pl *pipeline) {
-	var b <-chan string
+// startPipeline starts the elements of pl. The plumber lock must not be held.
+func (p *Plumber) startPipeline(pl *pipeline) error {
+	// Each link connects an element to the output of the element before it. The
+	// links run after the starts, so a start error leaves no new pipe behind.
+	var links []func(in <-chan string) <-chan string
+
 	for i, e := range pl.production {
 		log.Debug("starting pipeline production element: %v", e)
+
+		s, first, last := pl.stages[i], i == 0, i == len(pl.production)-1
 
 		// looks like a file terminal
 		if strings.HasPrefix(e, "file://") {
 			path := strings.TrimPrefix(e, "file://")
-			b = pl.fileTerminal(path, b)
+			f, err := openTerminal(path)
+			if err != nil {
+				return err
+			}
+			links = append(links, func(in <-chan string) <-chan string {
+				go s.fileTerminal(path, f, in)
+				return nil
+			})
 			continue
 		}
 
 		// start a process if it looks like a process, otherwise create
 		// a pipe
-		f := fieldsQuoteEscape("\"", e)
+		f, _ := fieldsQuoteEscape("\"", e) // Plumb rejected an error
 		process, err := exec.LookPath(f[0])
 		if err == nil {
 			f[0] = process
 
 			// don't write data on stdout/err if this is the last stage
-			var write bool
-			if i != len(pl.production)-1 {
-				write = true
-			}
-
-			b, err = pl.exec(f, b, write)
+			stdin, out, err := s.exec(f, !first, !last)
 			if err != nil {
-				pl.cancel()
-				log.Errorln(err)
-				break
+				return err
 			}
+			links = append(links, func(in <-chan string) <-chan string {
+				if in != nil {
+					go s.feed(stdin, in)
+				}
+				return out
+			})
 			continue
 		}
 
 		// looks like a named pipe
-		var in *Reader
+		links = append(links, func(in <-chan string) <-chan string {
+			var r *Reader
+			var out <-chan string
 
-		// don't produce output if this is the final stage
-		if i != len(pl.production)-1 {
-			in = p.NewReader(e)
-		}
+			// don't produce output if this is the final stage
+			if !last {
+				r = p.NewReader(e)
+				out = r.C
+			}
 
-		var out chan<- string
+			var w chan<- string
+			var delivered <-chan struct{}
 
-		// don't produce input if this is the first stage
-		if i != 0 {
-			out = p.NewWriter(e)
-		}
-		b = pl.pipe(in, out, b)
+			// don't produce input if this is the first stage
+			if !first {
+				w, delivered = p.NewWriterDone(e)
+			}
+			go s.pipe(r, w, delivered, in)
+			return out
+		})
 	}
 
-	// start after the loop so that every pl.wg.Add happens before pl.wg.Wait
-	go func() {
-		<-pl.done
-		pl.wg.Wait()
+	var b <-chan string
+	for _, link := range links {
+		b = link(b)
+	}
 
-		p.lock.Lock()
-		delete(p.pipelines, pl.name)
-		p.lock.Unlock()
+	go func() {
+		for _, s := range pl.stages {
+			<-s.ended
+		}
+
+		p.removePipeline(pl)
 	}()
+
+	return nil
 }
 
-func (pl *pipeline) exec(production []string, in <-chan string, write bool) (<-chan string, error) {
-	log.Debug("exec: %v, %v", production, write)
+func newPipeline(name string, production []string) *pipeline {
+	pl := &pipeline{name: name, production: production}
 
-	var out chan string
+	var prev *stage
+	for range production {
+		prev = &stage{prev: prev, stop: make(chan struct{}), ended: make(chan struct{})}
+		pl.stages = append(pl.stages, prev)
+	}
+
+	return pl
+}
+
+func (pl *pipeline) delete() {
+	log.Debug("closing pipeline: %v", pl.name)
+
+	for _, s := range pl.stages {
+		s.cancel()
+	}
+}
+
+func (s *stage) cancel() {
+	if s != nil {
+		s.stopper.Do(func() { close(s.stop) })
+	}
+}
+
+func (s *stage) end() {
+	s.ender.Do(func() { close(s.ended) })
+	s.prev.cancel()
+}
+
+// logError logs an I/O error, unless stopping the stage caused it
+func (s *stage) logError(err error) {
+	select {
+	case <-s.stop:
+		return
+	default:
+	}
+
+	if !errors.Is(err, os.ErrClosed) {
+		log.Errorln(err)
+	}
+}
+
+// exec starts a process. It returns the stdin of the process if read is set,
+// and the lines of its stdout if write is set.
+func (s *stage) exec(production []string, read, write bool) (io.WriteCloser, <-chan string, error) {
+	log.Debug("exec: %v, %v", production, write)
 
 	cmd := &exec.Cmd{
 		Path: production[0],
 		Args: production,
 	}
 
-	if in != nil {
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, err
+	var stdin io.WriteCloser
+	var stdout io.ReadCloser
+	var err error
+
+	if read {
+		if stdin, err = cmd.StdinPipe(); err != nil {
+			return nil, nil, err
 		}
-
-		go func() {
-			defer pl.cancel()
-
-			for {
-				select {
-				case v, ok := <-in:
-					if !ok {
-						// the upstream reader was closed
-						return
-					}
-					_, err := stdin.Write([]byte(v))
-					if err != nil {
-						log.Errorln(err)
-						return
-					}
-				case <-pl.done:
-					return
-				}
-			}
-		}()
 	}
-
 	if write {
-		out = make(chan string)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, err
+		if stdout, err = cmd.StdoutPipe(); err != nil {
+			return nil, nil, err
 		}
-
-		go func() {
-			defer pl.cancel()
-
-			scanner := bufio.NewScanner(stdout)
-			buf := make([]byte, 0, TOKEN_MAX)
-			scanner.Buffer(buf, TOKEN_MAX)
-			for scanner.Scan() {
-				select {
-				case out <- scanner.Text() + "\n":
-				case <-pl.done:
-					return
-				}
-				log.Debug("exec got: %v", scanner.Text())
-			}
-			if err := scanner.Err(); err != nil {
-				select {
-				case <-pl.done:
-					// stdout was closed under us when the
-					// pipeline was torn down
-				default:
-					log.Errorln(err)
-				}
-				return
-			}
-		}()
 	}
-
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+
+	// command is running
+
 	go func() {
 		r := bufio.NewReader(stderr)
 		for {
@@ -1298,157 +1357,202 @@ func (pl *pipeline) exec(production []string, in <-chan string, write bool) (<-c
 		}
 	}()
 
-	err = cmd.Start()
-	if err != nil {
-		return nil, err
+	var out chan string
+	scanned := make(chan struct{})
+	if write {
+		out = make(chan string)
+		go func() {
+			defer close(scanned)
+			s.scan(stdout, out)
+		}()
+	} else {
+		close(scanned)
 	}
 
-	// command is running
-
-	pl.wg.Add(1)
+	reaped := make(chan struct{})
 	go func() {
-		defer pl.wg.Done()
-
-		// reap the process when it exits. cmd.Wait would also close the pipes
-		// that the goroutines above still read.
+		// reap the process when it exits. cmd.Wait would also close stdout,
+		// which can still have output.
 		cmd.Process.Wait()
+		close(reaped)
+
+		// a child of the process can still have its stdin or stdout open
+		if read {
+			stdin.Close()
+		}
+		s.prev.cancel()
+		<-scanned
+		s.end()
 	}()
 
 	go func() {
-		<-pl.done
-		cmd.Process.Kill()
-	}()
+		select {
+		case <-s.ended:
+		case <-s.stop:
+			cmd.Process.Kill()
+			<-reaped
+			s.end()
 
-	return out, nil
-}
-
-func (pl *pipeline) pipe(pin *Reader, pout chan<- string, in <-chan string) <-chan string {
-	log.Debug("pipe")
-
-	if in != nil {
-		go func() {
-			defer close(pout)
-			defer pl.cancel()
-
-			for {
-				select {
-				case v, ok := <-in:
-					if !ok {
-						// the upstream reader was closed; don't
-						// write its zero value downstream
-						return
-					}
-					select {
-					case pout <- v:
-					case <-pl.done:
-						return
-					}
-					log.Debug("pipe got: %v", v)
-				case <-pl.done:
-					return
-				}
+			// unblock a read or write that a child of the process holds open
+			if read {
+				stdin.Close()
 			}
-		}()
-	}
-
-	if pin != nil {
-		go func() {
-			defer pin.Close()
-			defer pl.cancel()
-			select {
-			case <-pl.done:
-			case <-pin.Done:
-			}
-		}()
-		return pin.C
-	}
-
-	return nil
-}
-
-func (pl *pipeline) cancel() {
-	pl.canceler.Do(func() {
-		log.Debug("closing pipeline: %v", pl.name)
-		close(pl.done)
-	})
-}
-
-// delete cancels the pipeline and ends a file write that is in progress
-func (pl *pipeline) delete() {
-	pl.deleter.Do(func() {
-		close(pl.deleted)
-	})
-	pl.cancel()
-}
-
-// fileTerminal writes all incoming data to the file at path. If the file
-// exists it is appended to; otherwise it is created. The returned channel is
-// always nil because a file terminal consumes data and produces no output.
-func (pl *pipeline) fileTerminal(path string, in <-chan string) <-chan string {
-	log.Debug("fileTerminal: %v", path)
-
-	f, err := openTerminal(path, pl.deleted)
-	if errors.Is(err, errPipelineDeleted) {
-		return nil
-	} else if err != nil {
-		pl.cancel()
-		log.Errorln(err)
-		return nil
-	}
-
-	pl.wg.Add(1)
-	go func() {
-		defer pl.wg.Done()
-		defer pl.cancel()
-		defer f.Close()
-
-		ended := make(chan struct{})
-		defer close(ended)
-		go func() {
-			select {
-			case <-pl.deleted:
-				// ends a write to a FIFO whose reader does not read. A
-				// regular file has no deadline and needs none.
-				f.SetWriteDeadline(time.Now())
-			case <-ended:
-			}
-		}()
-
-		for {
-			select {
-			case v, ok := <-in:
-				if !ok {
-					return
-				}
-				if _, err := f.WriteString(v); errors.Is(err, os.ErrDeadlineExceeded) {
-					log.Debug("dropping value for deleted pipeline %v", pl.name)
-					return
-				} else if err != nil {
-					log.Errorln(err)
-					return
-				}
-			case <-pl.done:
-				return
+			if write {
+				stdout.Close()
 			}
 		}
 	}()
 
-	return nil
+	return stdin, out, nil
 }
 
-// openTerminal opens the file of a file terminal
-func openTerminal(path string, deleted <-chan struct{}) (*os.File, error) {
+func (s *stage) feed(stdin io.WriteCloser, in <-chan string) {
+	defer stdin.Close()
+
+	for v := range in {
+		if _, err := io.WriteString(stdin, v); err != nil {
+			s.logError(err)
+			// the process can go on without more input
+			s.prev.cancel()
+			return
+		}
+	}
+}
+
+func (s *stage) scan(stdout io.ReadCloser, out chan<- string) {
+	defer close(out)
+	defer stdout.Close()
+
+	scanner := bufio.NewScanner(stdout)
+	buf := make([]byte, 0, TOKEN_MAX)
+	scanner.Buffer(buf, TOKEN_MAX)
+	for scanner.Scan() {
+		select {
+		case out <- scanner.Text() + "\n":
+		case <-s.stop:
+			return
+		}
+		log.Debug("exec got: %v", scanner.Text())
+	}
+	if err := scanner.Err(); err != nil {
+		s.logError(err)
+		s.cancel()
+	}
+}
+
+// pipe writes in to a named pipe with w, then closes r, the pipe's reader for
+// the next stage. The first stage has no w, and the last has no r.
+func (s *stage) pipe(r *Reader, w chan<- string, delivered <-chan struct{}, in <-chan string) {
+	log.Debug("pipe")
+
+	defer s.end()
+
+	var closed <-chan struct{}
+	if r != nil {
+		defer r.Close()
+		closed = r.Done
+	}
+
+	if w == nil {
+		select {
+		case <-closed:
+		case <-s.stop:
+		}
+		return
+	}
+
+	s.copy(w, in)
+	close(w)
+
+	// r must get the last value before it closes. This does not wait for a via
+	// on another node, so r can lose the values that such a via returns.
+	select {
+	case <-delivered:
+	case <-s.stop:
+	}
+}
+
+func (s *stage) copy(out chan<- string, in <-chan string) {
+	for {
+		select {
+		case v, ok := <-in:
+			if !ok {
+				return
+			}
+			select {
+			case out <- v:
+			case <-s.stop:
+				return
+			}
+			log.Debug("pipe got: %v", v)
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+// fileTerminal writes all incoming data to f. If f is nil, path is a FIFO,
+// which fileTerminal opens first.
+func (s *stage) fileTerminal(path string, f *os.File, in <-chan string) {
+	log.Debug("fileTerminal: %v", path)
+
+	defer s.end()
+
+	if f == nil {
+		var err error
+		f, err = openFIFO(path, s.stop)
+		if errors.Is(err, errStageStopped) {
+			return
+		} else if err != nil {
+			log.Errorln(err)
+			return
+		}
+	}
+	defer f.Close()
+
+	returned := make(chan struct{})
+	defer close(returned)
+	go func() {
+		select {
+		case <-s.stop:
+			// unblock a write to an unread FIFO; no-op on a regular file
+			f.SetWriteDeadline(time.Now())
+		case <-returned:
+		}
+	}()
+
+	for {
+		select {
+		case v, ok := <-in:
+			if !ok {
+				return
+			}
+			if _, err := f.WriteString(v); errors.Is(err, os.ErrDeadlineExceeded) {
+				log.Debug("dropping value for deleted file terminal %v", path)
+				return
+			} else if err != nil {
+				log.Errorln(err)
+				return
+			}
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+// openTerminal opens a file terminal to append. It returns nil for a FIFO,
+// whose open blocks until it has a reader.
+func openTerminal(path string) (*os.File, error) {
 	if fi, err := os.Stat(path); err == nil && fi.Mode()&os.ModeNamedPipe != 0 {
-		return openFIFO(path, deleted)
+		return nil, nil
 	}
 
 	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 }
 
-// openFIFO opens a FIFO for writing. The open of a FIFO blocks until the FIFO
-// has a reader, so openFIFO polls it, to return errPipelineDeleted when
-// deleted closes.
-func openFIFO(path string, deleted <-chan struct{}) (*os.File, error) {
+// openFIFO opens a FIFO for writing. It polls until the FIFO has a reader, and
+// returns errStageStopped if stop is closed first.
+func openFIFO(path string, stop <-chan struct{}) (*os.File, error) {
 	for {
 		// no O_CREATE: a FIFO that goes away must not become a regular file
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
@@ -1457,8 +1561,8 @@ func openFIFO(path string, deleted <-chan struct{}) (*os.File, error) {
 		}
 
 		select {
-		case <-deleted:
-			return nil, errPipelineDeleted
+		case <-stop:
+			return nil, errStageStopped
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -1558,6 +1662,15 @@ func (p *Pipe) via(value string) (string, error) {
 	return stdout.String(), nil
 }
 
+// messages must end in a newline, because things like scanners depend
+// on them. Add a newline if it doesn't already exist.
+func withNewline(value string) string {
+	if !strings.HasSuffix(value, "\n") {
+		value += "\n"
+	}
+	return value
+}
+
 // write sends a value to the pipe's readers on this host: to all of them if r
 // is SCHEDULE_ALL, else to the reader with ID r. The reader with ID skip, if
 // any, doesn't get it. Don't assume the plumber lock is held.
@@ -1578,11 +1691,7 @@ func (p *Pipe) write(value string, r, skip int64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	// messages must end in a newline, because things like scanners depend
-	// on them. Add a newline if it doesn't already exist.
-	if !strings.HasSuffix(value, "\n") {
-		value += "\n"
-	}
+	value = withNewline(value)
 
 	if r == SCHEDULE_ALL {
 		p.last = value
@@ -1625,7 +1734,9 @@ func (p *Pipe) write(value string, r, skip int64) {
 //
 //	Example: a b "c d"
 //	will return: ["a", "b", "c d"]
-func fieldsQuoteEscape(c string, input string) []string {
+//
+// With errOpenField, it returns the fields before the quote.
+func fieldsQuoteEscape(c string, input string) ([]string, error) {
 	log.Debug("fieldsQuoteEscape splitting on %v: %v", c, input)
 	f := strings.Fields(input)
 	var ret []string
@@ -1643,18 +1754,23 @@ func fieldsQuoteEscape(c string, input string) []string {
 			}
 		} else if strings.Contains(v, c) {
 			temp = trimQuote(c, v)
-			if strings.HasSuffix(v, c) {
+			if strings.Count(v, c)%2 != 0 {
+				trace = true
+			} else if strings.HasSuffix(v, c) {
 				// special case, single word like 'foo'
 				ret = append(ret, temp)
 			} else {
-				trace = true
+				return ret, errOpenField
 			}
 		} else {
 			ret = append(ret, v)
 		}
 	}
 	log.Debug("generated: %#v", ret)
-	return ret
+	if trace {
+		return ret, errOpenField
+	}
+	return ret, nil
 }
 
 func trimQuote(c string, input string) string {

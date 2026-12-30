@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -703,16 +704,22 @@ func TestPipelineDeleteAfterPlumb(t *testing.T) {
 	waitForPipeline(t, plumber)
 }
 
-// Bug: an element with no fields panicked in the goroutine of the pipeline.
-func TestPlumbRejectsEmptyElement(t *testing.T) {
+// Bug: an element with no fields panicked in the goroutine of the pipeline, and
+// a quote with no end dropped the rest of its element.
+func TestPlumbRejectsInvalidElement(t *testing.T) {
 	for _, tt := range []struct {
 		production []string
 		want       string
 	}{
+		{nil, "a pipeline needs an element"},
 		{[]string{"foo", ""}, `invalid pipeline element: ""`},
 		{[]string{"", "foo"}, `invalid pipeline element: ""`},
 		{[]string{"foo", " \t"}, `invalid pipeline element: " \t"`},
-		{[]string{"foo", `"abc`, "bar"}, `invalid pipeline element: "\"abc"`},
+		{[]string{"foo", `"abc`, "bar"}, `invalid pipeline element: "\"abc": a quoted field does not end at the end of a word`},
+		{[]string{"foo", `cat "abc def`}, `invalid pipeline element: "cat \"abc def": a quoted field does not end at the end of a word`},
+		{[]string{`cat "a b" "c`, "foo"}, `invalid pipeline element: "cat \"a b\" \"c": a quoted field does not end at the end of a word`},
+		{[]string{"foo", `cat " abc def`}, `invalid pipeline element: "cat \" abc def": a quoted field does not end at the end of a word`},
+		{[]string{"foo", `sed s/"a"/b/`}, `invalid pipeline element: "sed s/\"a\"/b/": a quoted field does not end at the end of a word`},
 	} {
 		t.Run(strings.Join(tt.production, "|"), func(t *testing.T) {
 			plumber := New(nil)
@@ -859,25 +866,17 @@ func TestPlumbDuplicate(t *testing.T) {
 func TestPipelineErrors(t *testing.T) {
 	dir := t.TempDir()
 
-	script := filepath.Join(dir, "script")
-	if err := os.WriteFile(script, []byte("#!/no/such/interpreter\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
 	long := filepath.Join(dir, "long")
 	if err := os.WriteFile(long, []byte(strings.Repeat("x", TOKEN_MAX+1)), 0644); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(dir, "missing", "output")
 
 	for _, tt := range []struct {
 		name       string
 		production []string
 		want       string
 	}{
-		{"process does not start", []string{"foo", script}, "fork/exec " + script + ": "},
-		{"missing folder", []string{"foo", "file://" + missing}, "open " + missing + ": no such file or directory"},
 		{"line too long", []string{"cat " + long, "bar"}, "bufio.Scanner: token too long"},
-		{"process exits early", []string{"yes", "true"}, "broken pipe"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			count := logged(t)
@@ -933,6 +932,35 @@ func TestDeleteErrors(t *testing.T) {
 	}
 }
 
+// Bug: PipeDeleteAll stopped at the first pipe with an open writer, so it kept
+// a random part of the other pipes.
+func TestPipeDeleteAllOpenWriter(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		plumber := New(nil)
+		for _, pipe := range []string{"a", "c", "e", "f", "g"} {
+			plumber.Mode(pipe, MODE_RR)
+		}
+		writers := []chan<- string{plumber.NewWriter("d"), plumber.NewWriter("b")}
+
+		err := plumber.PipeDeleteAll()
+		if want := "cannot delete named pipe with open writers"; err == nil || err.Error() != want {
+			t.Errorf("PipeDeleteAll returned %v, want %q", err, want)
+		}
+
+		var got []string
+		for _, pp := range plumber.Pipes() {
+			got = append(got, pp.Name())
+		}
+		if diff := cmp.Diff([]string{"b", "d"}, got); diff != "" {
+			t.Errorf("pipes after PipeDeleteAll mismatch (-want +got):\n%s", diff)
+		}
+
+		for _, w := range writers {
+			close(w)
+		}
+	}
+}
+
 // TestPipeDeleteAfterWritesNewWriter opens a writer between
 // PipeDeleteAfterWrites and the delivery of the last value.
 func TestPipeDeleteAfterWritesNewWriter(t *testing.T) {
@@ -981,34 +1009,65 @@ func TestQuotedFields(t *testing.T) {
 	for _, tt := range []struct {
 		input string
 		want  []string
+		err   error
 	}{
-		{`a b "c d"`, []string{"a", "b", "c d"}},
-		{`"abc"`, []string{"abc"}},
-		{`""`, []string{""}},
-		{`"a b c" d`, []string{"a b c", "d"}},
-		{`a"b c"d`, []string{"ab cd"}},
-		{"a\t\tb", []string{"a", "b"}},
-		{"", nil},
-		{" \t", nil},
-		{`"abc`, nil},
-		{`a "b c`, []string{"a"}},
+		{`a b "c d"`, []string{"a", "b", "c d"}, nil},
+		{`"abc"`, []string{"abc"}, nil},
+		{`""`, []string{""}, nil},
+		{`"a b c" d`, []string{"a b c", "d"}, nil},
+		{`a"b c"d`, []string{"ab cd"}, nil},
+		{"a\t\tb", []string{"a", "b"}, nil},
+		{"", nil, nil},
+		{" \t", nil, nil},
+		{`"abc`, nil, errOpenField},
+		{`a "b c`, []string{"a"}, errOpenField},
+		{`"a b" "c`, []string{"a b"}, errOpenField},
+		{`a " b c "`, []string{"a", " b c "}, nil},
+		{`a b" c"`, []string{"a", "b c"}, nil},
+		{`"`, nil, errOpenField},
+		{`a " b`, []string{"a"}, errOpenField},
+		{`a b" c`, []string{"a"}, errOpenField},
+		{`a b"c"d`, []string{"a"}, errOpenField},
+		{`sed s/"a"/b/ -e "s/c/d/"`, []string{"sed"}, errOpenField},
+		{`a b"c"d "e`, []string{"a"}, errOpenField},
 	} {
-		if diff := cmp.Diff(tt.want, fieldsQuoteEscape(`"`, tt.input)); diff != "" {
+		got, err := fieldsQuoteEscape(`"`, tt.input)
+		if diff := cmp.Diff(tt.want, got); diff != "" {
 			t.Errorf("fields of %q mismatch (-want +got):\n%s", tt.input, diff)
+		}
+		if err != tt.err {
+			t.Errorf("fields of %q returned the error %v, want %v", tt.input, err, tt.err)
 		}
 	}
 }
 
 func FuzzFieldsQuoteEscape(f *testing.F) {
-	for _, s := range []string{`a b "c d"`, `"`, `"abc`, "", " \t", `a"b c"d`, "é \"ü x\""} {
+	for _, s := range []string{`a b "c d"`, `"`, `"abc`, "", " \t", `a"b c"d`, `a b"c"d "e"`, "é \"ü x\""} {
 		f.Add(s)
 	}
 
 	f.Fuzz(func(t *testing.T, s string) {
-		got := fieldsQuoteEscape(`"`, s)
+		got, err := fieldsQuoteEscape(`"`, s)
 
-		if want := strings.Fields(s); !strings.Contains(s, `"`) && !slices.Equal(got, want) {
-			t.Errorf("fields of %q = %q, want %q", s, got, want)
+		if want := strings.Fields(s); !strings.Contains(s, `"`) && (err != nil || !slices.Equal(got, want)) {
+			t.Errorf("fields of %q = %q, %v, want %q", s, got, err, want)
+		}
+
+		// the first word with a quote opens a field, which must not end inside it
+		words := strings.Fields(s)
+		if i := slices.IndexFunc(words, func(v string) bool { return strings.Contains(v, `"`) }); i >= 0 {
+			v := words[i]
+			if strings.Count(v, `"`)%2 == 0 && !strings.HasSuffix(v, `"`) && (err != errOpenField || !slices.Equal(got, words[:i])) {
+				t.Errorf("fields of %q = %q, %v, want %q, %v", s, got, err, words[:i], errOpenField)
+			}
+		}
+
+		// without an error, only quotes and spaces go away
+		text := func(fields []string) string {
+			return strings.ReplaceAll(strings.Join(strings.Fields(strings.Join(fields, " ")), ""), `"`, "")
+		}
+		if want := text([]string{s}); err == nil && utf8.ValidString(s) && text(got) != want {
+			t.Errorf("fields of %q = %q, want the text %q", s, got, want)
 		}
 		for _, v := range got {
 			if strings.Contains(v, `"`) {

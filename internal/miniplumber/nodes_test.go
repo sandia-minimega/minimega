@@ -344,6 +344,40 @@ func TestViaOverNodes(t *testing.T) {
 	expect(t, []string{"b\n", "l\n", "a\n", "k\n"}, onA, onB)
 }
 
+// Bug: a via got a value without its newline for a reader on another node.
+func TestViaInput(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		mode int
+		each int // the least number of values for each reader
+	}{
+		{"all", MODE_ALL, 2},
+		{"round-robin", MODE_RR, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			net := meshtest.New()
+			a, b := join(net, "a"), join(net, "b")
+			a.Mode("foo", tt.mode)
+			a.Via("foo", []string{"wc", "-l"})
+			readers := []*drained{drain(t, a, "foo"), drain(t, b, "foo")}
+
+			for _, v := range []string{"x", "x\n"} {
+				a.Write("foo", v)
+			}
+			idle(t, a, "foo")
+
+			for i, d := range readers {
+				polltest.Until(t, fmt.Sprintf("reader %d has its values", i), func() bool { return len(d.lines()) >= tt.each })
+				for _, v := range d.lines() {
+					if strings.TrimSpace(v) != "1" {
+						t.Errorf("the via counted %q newlines for reader %d, want 1", v, i)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestViaFails(t *testing.T) {
 	commands := []struct {
 		command []string
