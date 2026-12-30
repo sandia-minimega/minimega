@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/meshage"
+	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
 // meshTBadVM is a container that does not know its IP address.
@@ -49,6 +50,8 @@ func TestViz(t *testing.T) {
 	add(3, "paused", VM_PAUSED, NetConfig{VLAN: 101, IP4: "10.0.0.3"})
 	add(4, "quit", VM_QUIT)
 	add(5, "error", VM_ERROR)
+	// Bug: a node -1 joined all the disconnected interfaces
+	add(7, "unplugged", VM_RUNNING, NetConfig{VLAN: DisconnectedVLAN})
 	vms[6] = meshTBadVM{add(6, "bad", VM_RUNNING, NetConfig{VLAN: 103})}
 	ns.VMs = VMs{m: vms}
 
@@ -85,6 +88,7 @@ func TestViz(t *testing.T) {
 		`"me:running:2:[10.0.0.2, ]:[fe80::2, ]" -- 101`,
 		`"me:running:2:[10.0.0.2, ]:[fe80::2, ]" -- 102`,
 		`"me:running:2:[10.0.0.2, ]:[fe80::2, ]" [style=filled, color=green];`,
+		`"me:unplugged:7:[]:[]" [style=filled, color=green];`,
 		"101;",
 		"102;",
 		"104;",
@@ -100,4 +104,43 @@ func TestViz(t *testing.T) {
 	if got, want := runCmdErr(t, ns, "viz /nonexistent/x"), "open /nonexistent/x: no such file or directory"; got != want {
 		t.Errorf("viz to a bad path: error %q, want %q", got, want)
 	}
+}
+
+// Bug: viz only logged the error of a host, and succeeded with a file that has
+// no VMs of the host.
+func TestVizHostError(t *testing.T) {
+	meshTHostname(t, "me")
+	net := meshTStart(t)
+	ns := cliTNamespace(t, "mesh-viz-error")
+	ns.VMs = VMs{m: map[int]VM{1: nsTVM(1, ns.Name, "local")}}
+	for _, resp := range []minicli.Response{{Host: "kn1", Error: "broken"}, {Host: "kn4", Data: "no VMs"}} {
+		meshTPeer(t, net, resp.Host, func(m *meshage.Message) interface{} {
+			return meshageResponse{TID: m.Body.(meshageCommand).TID, Response: resp}
+		})
+	}
+
+	path := filepath.Join(t.TempDir(), "viz.dot")
+	check := func(when, want string, hosts ...string) {
+		t.Helper()
+
+		set := map[string]bool{"me": true}
+		for _, host := range hosts {
+			set[host] = true
+		}
+		ns.setHosts(set)
+		if got := runCmdErr(t, ns, "viz "+path); got != want {
+			t.Errorf("%s: error = %q, want %q", when, got, want)
+		}
+		if b, err := os.ReadFile(path); err != nil || !strings.Contains(string(b), `"me:local:1:`) || !strings.HasSuffix(string(b), "}") {
+			t.Errorf("%s: the file = %q, %v; want the graph with the VM of this host", when, b, err)
+		}
+	}
+
+	check("error of a host", "no VMs from kn1: broken", "kn1")
+	check("other data from a host", "unknown data field in `vm info` from kn4", "kn4")
+	// Bug: the mesh skips such a host, so it gave no error
+	check("hosts with no route", "no VMs from kn1: broken\nno VMs from kn2\nno VMs from kn3", "kn3", "kn2", "kn1")
+	// Bug: the error was "no VMs from me", but only the VMs of the others are missing
+	net.SetHook(func(_, to string, _ interface{}) (bool, error) { return false, errors.New("no ACK from " + to) })
+	check("failed send", "no ACK from kn1\nno VMs from kn1\nno VMs from kn2", "kn1", "kn2")
 }

@@ -208,9 +208,9 @@ clear plumb minimega//foo sed -u s/foo/moo/ minimega//bar
 clear plumb
 ```
 
-`clear plumb` with a pipeline removes that pipeline, which you must write
-exactly as `plumb` lists it. With no arguments, `clear plumb` removes all
-pipelines.
+`clear plumb` with a pipeline removes that pipeline, which you write as `plumb`
+lists it or as you gave it to `plumb`. With no arguments, `clear plumb` removes
+all pipelines.
 
 !!! warning "Unguarded loops"
     A pipeline whose output reaches its own input forwards the same message

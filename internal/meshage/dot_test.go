@@ -15,20 +15,21 @@ import (
 func TestDotEmpty(t *testing.T) {
 	n := testNode(t, "a")
 
-	want := "graph a {\nsize=\"8,11\";\noverlap=false;\nLegend [shape=box, shape=plaintext, label=\"total=0\"];\n}"
+	want := "graph \"a\" {\nsize=\"8,11\";\noverlap=false;\nLegend [shape=box, shape=plaintext, label=\"total=0\"];\n}"
 	if got := n.Dot(); got != want {
 		t.Errorf("Dot() = %q, want %q", got, want)
 	}
 }
 
+// Bug: the names had no quotes, and graphviz refuses a name such as compute-1.
 func TestDotListsEachEdgeOnce(t *testing.T) {
-	n := testNode(t, "a")
-	n.effectiveNetwork = mesh{"a": {"b", "c"}, "b": {"a", "c"}, "c": {"a", "b"}}
+	n := testNode(t, "a-1")
+	n.effectiveNetwork = mesh{"a-1": {"b.lan", "c"}, "b.lan": {"a-1", "c"}, "c": {"a-1", "b.lan"}}
 
 	lines := strings.Split(n.Dot(), "\n")
 
 	header := []string{
-		"graph a {",
+		`graph "a-1" {`,
 		"size=\"8,11\";",
 		"overlap=false;",
 		"Legend [shape=box, shape=plaintext, label=\"total=3\"];",
@@ -52,7 +53,7 @@ func TestDotListsEachEdgeOnce(t *testing.T) {
 		case strings.Contains(line, " -- "):
 			ends := strings.Split(line, " -- ")
 			sort.Strings(ends)
-			edges = append(edges, strings.Join(ends, "-"))
+			edges = append(edges, strings.Join(ends, " -- "))
 		default:
 			nodes = append(nodes, line)
 		}
@@ -61,14 +62,14 @@ func TestDotListsEachEdgeOnce(t *testing.T) {
 	sort.Strings(edges)
 
 	wantNodes := []string{
-		"a [style=filled, color=red];",
-		"b [style=filled, color=green];",
-		"c [style=filled, color=green];",
+		`"a-1" [style=filled, color=red];`,
+		`"b.lan" [style=filled, color=green];`,
+		`"c" [style=filled, color=green];`,
 	}
 	if diff := cmp.Diff(wantNodes, nodes); diff != "" {
 		t.Errorf("node lines (-want +got):\n%s", diff)
 	}
-	if diff := cmp.Diff([]string{"a-b", "a-c", "b-c"}, edges); diff != "" {
+	if diff := cmp.Diff([]string{`"a-1" -- "b.lan"`, `"a-1" -- "c"`, `"b.lan" -- "c"`}, edges); diff != "" {
 		t.Errorf("edges (-want +got):\n%s", diff)
 	}
 	if empty != 3 {

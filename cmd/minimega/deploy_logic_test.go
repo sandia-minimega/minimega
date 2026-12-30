@@ -23,15 +23,10 @@ func meshTDeploySettings(t *testing.T) {
 	t.Cleanup(func() { deployFlags, deployStdout, deployStderr = flags, stdout, stderr })
 }
 
-// meshTDeploy puts a fake scp, ssh, and sudo first on PATH. It returns the folder
-// that is the remote host, which has a space in its name:
-//   - log has a line for each call of the three tools
-//   - args has the arguments of the minimega that started, one on each line
-//   - starts has a line for each minimega that started
-//   - with a file broken, minimega cannot run, and with a file nosudo, sudo
-//     needs a password
-//
-// scp fails for the host bad.
+// meshTDeploy puts a fake scp, ssh, and sudo first on PATH. It returns the
+// directory that acts as the remote host, where the fakes record their calls.
+// The files broken and nosudo there make minimega and sudo fail, and scp fails
+// for the host bad.
 func meshTDeploy(t *testing.T) string {
 	t.Helper()
 	meshTDeploySettings(t)
@@ -51,11 +46,14 @@ echo to stdout
 echo to stderr >&2
 printf '%s\n' "$@" > "$MESHT/args.tmp" && mv "$MESHT/args.tmp" "$MESHT/args"
 `)
-	nsTTool(t, "scp", `for last; do :; done
+	nsTTool(t, "scp", `echo "scp $*" >> "$MESHT/commands"
+for last; do :; done
 echo "scp ${last%%:*}" >> "$MESHT/log"
 case $last in bad:*) echo "no route to bad"; exit 1 ;; esac
 cp "$MESHT/minimega" "${last#*:}" && chmod +x "${last#*:}"`)
-	nsTTool(t, "ssh", `echo "ssh $3" >> "$MESHT/log"
+	nsTTool(t, "ssh", `echo "ssh $*" >> "$MESHT/commands"
+while [ "$1" = -o ]; do shift 2; done
+echo "ssh $1" >> "$MESHT/log"
 for last; do :; done
 case $last in "sh -c "*) ;; *) echo "the login shell is not sh" >&2; exit 1 ;; esac
 exec sh -c "$last"`)
@@ -126,6 +124,10 @@ func TestDeployLaunchErrors(t *testing.T) {
 			if !strings.Contains(got, tc.want) || strings.Count(got, "exit status") > 1 {
 				t.Errorf("error = %q, want one error with %q", got, tc.want)
 			}
+			// Bug: the error did not name the host
+			if tc.log != nil && !strings.HasPrefix(got, "h1: exit status ") {
+				t.Errorf("error = %q, want it to start with the host", got)
+			}
 			if diff := cmp.Diff(tc.log, meshTLines(dir, "log")); diff != "" {
 				t.Errorf("calls (-want +got):\n%s", diff)
 			}
@@ -141,7 +143,7 @@ func TestDeployLaunchErrors(t *testing.T) {
 		runCmdOK(t, ns, "deploy flags -level=debug")
 
 		got := runCmd(t, ns, "deploy launch bad,h1")[0].Error
-		if want := "exit status 1: no route to bad\n"; got != want {
+		if want := "bad: exit status 1: no route to bad\n"; got != want {
 			t.Errorf("error = %q, want %q", got, want)
 		}
 		if diff := cmp.Diff([]string{"scp bad", "scp h1", "ssh h1"}, meshTLines(dir, "log")); diff != "" {
@@ -151,6 +153,28 @@ func TestDeployLaunchErrors(t *testing.T) {
 			t.Errorf("arguments of minimega (-want +got):\n%s", diff)
 		}
 	})
+}
+
+// Bug: scp and ssh waited with no limit for a host that did not answer.
+func TestDeployLaunchTimeLimit(t *testing.T) {
+	dir := meshTDeploy(t)
+	ns := cliTNamespace(t, "deploy-limit")
+	runCmdOK(t, ns, "deploy flags -level=debug")
+
+	runCmdOK(t, ns, "deploy launch h1")
+	meshTArgs(t, dir)
+
+	cmds := meshTLines(dir, "commands")
+	if len(cmds) != 2 {
+		t.Fatalf("calls = %q, want one of scp and one of ssh", cmds)
+	}
+	for _, cmd := range cmds {
+		for _, option := range []string{" -o ConnectTimeout=30 ", " -o ServerAliveInterval=15 "} {
+			if !strings.Contains(cmd, option) {
+				t.Errorf("%q does not have the option%s", cmd, option)
+			}
+		}
+	}
 }
 
 // Bug: the default flags had no quotes for the shell, so a value with a space or
@@ -206,8 +230,9 @@ func TestDeployLaunchOutput(t *testing.T) {
 		// the shell of the remote host reads these
 		{"~/tilde", `'"` + dir + `/quoted err"'`,
 			map[string][]string{"tilde": {"to stdout"}, "quoted err": {"to stderr"}}},
-		// Bug: a space after "2>" made this a syntax error
+		// Bug: a space after ">" or "2>" made these a syntax error
 		{"~/both", "&1", map[string][]string{"both": {"to stdout", "to stderr"}}},
+		{">~/append", "&1", map[string][]string{"append": {"to stdout", "to stderr"}}},
 	} {
 		runCmdOK(t, ns, "deploy stdout "+tc.stdout)
 		runCmdOK(t, ns, "deploy stderr "+tc.stderr)
@@ -241,12 +266,80 @@ func TestDeployOutput(t *testing.T) {
 	}
 }
 
+// Bug: with sudo, the login user opened the output files, so the example of the
+// help, /var/log/minimega.out, failed.
+func TestDeployLaunchSudoOutput(t *testing.T) {
+	dir := meshTDeploy(t)
+	t.Setenv("HOME", dir)
+	t.Setenv("TEXT", "$HOME") // minimega reads $TEXT, and a shell reads the $HOME in it
+	for _, name := range []string{"var", "home of root/root"} {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// only a command in sudo sees the folder root, and it has another HOME. The
+	// sudo rule is the one of the help.
+	nsTTool(t, "sudo", `[ "$1 $2" = "nohup sh" ] || { echo "sudo: a password is required" >&2; exit 1; }
+mv "$MESHT/var" "$MESHT/root"
+HOME="$MESHT/home of root" "$@"
+code=$?
+mv "$MESHT/root" "$MESHT/var"
+exit $code`)
+	ns := cliTNamespace(t, "deploy-sudo-output")
+	runCmdOK(t, ns, `deploy flags -base=/q "-level='a b'"`)
+
+	for _, tc := range []struct {
+		stdout, stderr string
+		want           map[string][]string // the last output of each file
+	}{
+		{`"` + dir + `/root/my out"`, `"` + dir + `/root/my err"`,
+			map[string][]string{"my out": {"to stdout"}, "my err": {"to stderr"}}},
+		{"~/root/both", "&1", map[string][]string{"both": {"to stdout", "to stderr"}}},
+		{"$HOME/root/out", `'>"` + dir + `/root/my err"'`,
+			map[string][]string{"out": {"to stdout"}, "my err": {"to stderr", "to stderr"}}},
+		// the shell of the login user reads "~" and "$HOME"
+		{"~/root/tilde", "~/root/err", map[string][]string{"tilde": {"to stdout"}, "err": {"to stderr"}}},
+		{"$TEXT/root/home", "$TEXT/root/err2", map[string][]string{"home": {"to stdout"}, "err2": {"to stderr"}}},
+		// Bug: the shell of root read them after ">"
+		{"~/root/out", ">~/root/err", map[string][]string{"err": {"to stderr", "to stderr"}}},
+		{"~/root/out", ">$TEXT/root/err2", map[string][]string{"err2": {"to stderr", "to stderr"}}},
+		// a path with a space
+		{"~/root/out", ">$HOME/root/err", map[string][]string{"err": {"to stderr", "to stderr", "to stderr"}}},
+		{"~/root/out", `'>> "` + dir + `/root/my err"'`,
+			map[string][]string{"my err": {"to stderr", "to stderr", "to stderr"}}},
+		// Bug: the login user emptied the file, and the launch failed
+		{">~/root/both", "&1", map[string][]string{"both": {"to stdout", "to stderr", "to stdout", "to stderr"}}},
+		// only one of the two settings
+		{"~/root/one", "", map[string][]string{"one": {"to stdout"}}},
+		{"", "~/root/one", map[string][]string{"one": {"to stderr"}}},
+	} {
+		deployStdout, deployStderr = "", ""
+		runCmdOK(t, ns, "deploy stdout "+tc.stdout)
+		runCmdOK(t, ns, "deploy stderr "+tc.stderr)
+
+		runCmdOK(t, ns, "deploy launch h1 u sudo")
+		if diff := cmp.Diff([]string{"-base=/q", "-level=a b", "-nostdin=true"}, meshTArgs(t, dir)); diff != "" {
+			t.Errorf("arguments of minimega (-want +got):\n%s", diff)
+		}
+		for name, want := range tc.want {
+			if diff := cmp.Diff(want, meshTLines(dir, "var/"+name)); diff != "" {
+				t.Errorf("stdout %s, stderr %s: file %q (-want +got):\n%s", tc.stdout, tc.stderr, name, diff)
+			}
+		}
+	}
+
+	cliTWrite(t, dir, "broken", "")
+	if got := runCmdErr(t, ns, "deploy launch h1 u sudo"); !strings.Contains(got, "no libpcap") {
+		t.Errorf("a minimega that cannot run: error = %q, want the error of minimega", got)
+	}
+}
+
 // Bug: a check with "sudo minimega" refused a user whose sudo rule allows only
-// nohup, although the launch uses only that.
+// nohup, although the launch uses only that. The rule can also have the path.
 func TestDeployLaunchSudoNohup(t *testing.T) {
 	dir := meshTDeploy(t)
 	nsTTool(t, "sudo", `[ "$1" = -b ] && shift
-[ "$1" = nohup ] || { echo "sudo: a password is required" >&2; exit 1; }
+case "$1 $2" in "nohup $MESHT"/minimega_deploy_*) ;; *) echo "sudo: a password is required" >&2; exit 1 ;; esac
 exec "$@"`)
 	ns := cliTNamespace(t, "deploy-nohup")
 	runCmdOK(t, ns, "deploy flags -level=debug")

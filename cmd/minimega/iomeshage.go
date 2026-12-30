@@ -7,7 +7,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +49,8 @@ Files can be deleted with the delete command:
 
 	file delete /foo
 
-If a directory is given, the directory will be recursively deleted.
+If a directory is given, the directory will be recursively deleted. Deleting
+"/" removes all files.
 
 Files are transferred using the get command. When a get command is issued, the
 node will begin searching for a file matching the path and name within the mesh.
@@ -219,6 +222,14 @@ func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 		// try to fetch backing image too
 		file := filepath.Clean(info.BackingFile)
 
+		if outsideFiles(file) {
+			if _, err := os.Stat(file); err == nil {
+				// QEMU opens this path, and the mesh serves only the files directory
+				log.Info("not fetching backing image %v, it is outside of %v", file, *f_iomBase)
+				return dst, nil
+			}
+		}
+
 		if !strings.HasPrefix(file, *f_iomBase) {
 			file = filepath.Join(filepath.Dir(dst), file)
 		}
@@ -236,6 +247,16 @@ func iomFetch(file, updatee string, seen map[string]bool) (string, error) {
 	}
 
 	return dst, nil
+}
+
+// outsideFiles returns true for an absolute path that is not below f_iomBase.
+func outsideFiles(path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+
+	rel, err := filepath.Rel(*f_iomBase, path)
+	return err != nil || !filepath.IsLocal(rel)
 }
 
 // iomRel returns file relative to f_iomBase, with no leading slash, the form
@@ -344,15 +365,9 @@ func iomCompleter(last string) []string {
 		}
 
 		paths := strings.Split(dir, string(filepath.Separator))
-		found := false
-		for _, d := range finalMatches {
-			if d == paths[0]+string(filepath.Separator) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			finalMatches = append(finalMatches, IOM_HELPER_MATCH+filepath.Join(drel, paths[0])+string(filepath.Separator))
+		match := IOM_HELPER_MATCH + filepath.Join(drel, paths[0]) + string(filepath.Separator)
+		if !slices.Contains(finalMatches, match) {
+			finalMatches = append(finalMatches, match)
 		}
 	}
 
@@ -361,7 +376,6 @@ func iomCompleter(last string) []string {
 
 // a simple longest common prefix function
 func lcp(s []string) string {
-	var lcp string
 	var p int
 
 	if len(s) == 0 {
@@ -372,17 +386,16 @@ func lcp(s []string) string {
 		var c byte
 		for _, v := range s {
 			if len(v) <= p {
-				return lcp
+				return s[0][:p]
 			}
 			if c == 0 {
 				c = v[p]
 				continue
 			}
 			if c != v[p] {
-				return lcp
+				return s[0][:p]
 			}
 		}
-		lcp += string(s[0][p])
 		p++
 	}
 }

@@ -160,6 +160,7 @@ func TestFileCommands(t *testing.T) {
 		"file stream missing": "stream missing: file not found",
 		"file get missing":    "get missing: file not found",
 		"file delete [":       "syntax error in pattern",
+		`file delete ""`:      "empty file name",
 	} {
 		if got := runCmdErr(t, ns, cmd); got != want {
 			t.Errorf("%q: error %q, want %q", cmd, got, want)
@@ -297,6 +298,44 @@ func TestIOMHelperBackingImage(t *testing.T) {
 	}
 }
 
+// Bug: on a mesh, minimega looked for an absolute backing image outside of the
+// files folder below the files folder, and the launch failed.
+func TestIOMHelperOutsideBackingImage(t *testing.T) {
+	net := meshTStart(t)
+	remote := meshTFilePeer(t, net, "kn1")
+	dir := t.TempDir()
+	outside, missing := cliTWrite(t, dir, "b.img", "outside"), filepath.Join(dir, "none.img")
+	meshTQemuImg(t, map[string]string{"a.img": outside, "bad.img": missing})
+	for _, name := range []string{"a.img", "bad.img"} {
+		cliTWrite(t, remote, name, "data")
+	}
+
+	want := filepath.Join(*f_iomBase, "a.img")
+	if got, err := iomHelper("a.img", ""); err != nil || got != want {
+		t.Errorf("iomHelper = %q, %v; want %q", got, err, want)
+	}
+
+	// a backing image that this node does not have is still an error
+	const wantErr = "failed to fetch backing image "
+	if got, err := iomHelper("bad.img", ""); err == nil || !strings.HasPrefix(err.Error(), wantErr) {
+		t.Errorf("iomHelper = %q, %v; want the error %q", got, err, wantErr)
+	}
+}
+
+// TestOutsideFiles checks which backing images the mesh does not serve.
+func TestOutsideFiles(t *testing.T) {
+	for path, want := range map[string]bool{
+		"d/b.img":                false,
+		*f_iomBase + "/d/b.img":  false,
+		*f_iomBase + "2/d/b.img": true, // it starts with the text of the files folder
+		filepath.Dir(*f_iomBase): true,
+	} {
+		if got := outsideFiles(path); got != want {
+			t.Errorf("outsideFiles(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
 // TestIOMHelperTransfers checks that iomHelper waits for a transfer that runs
 // already, and that it returns the error of a transfer that fails.
 func TestIOMHelperTransfers(t *testing.T) {
@@ -392,6 +431,12 @@ func TestIOMCompleter(t *testing.T) {
 		{"file in a complete folder", []string{"d/x", "top"}, "file:d/", []string{"file:d/x"}},
 		{"folder in a complete folder", []string{"d/e/y", "d/x"}, "file:d/", []string{"file:d/e/", "file:d/x"}},
 		{"name with a star", []string{"a*b", "ac"}, "file:a", []string{"file:ac"}},
+		// Bug: lcp made a rune of each byte
+		{"folder name that is not ASCII", []string{"\u00e9t\u00e9/x"}, "file:", []string{"file:\u00e9t\u00e9/", "file:\u00e9t\u00e9/0"}},
+		{"names with the same first byte", []string{"d/\u00e8", "d/\u00e9"}, "file:d/", []string{"file:d/\u00e8", "file:d/\u00e9"}},
+		// Bug: a folder was there one time for each file in it
+		{"two files in a folder", []string{"d/x", "d/y", "top"}, "file:", []string{"file:d/", "file:top"}},
+		{"two files in a folder in a complete folder", []string{"d/e/x", "d/e/y", "d/x"}, "file:d/", []string{"file:d/e/", "file:d/x"}},
 		{"no match", []string{"one"}, "file:x", nil},
 		{"other prefix", []string{"one"}, "one", nil},
 	} {

@@ -40,6 +40,9 @@ providing a username. If using a different username, you can optionally specify
 the use of sudo when launching minimega (you typically need to run minimega as
 root).
 
+deploy fails for a host that does not answer within 30 seconds when connecting,
+or for about 45 seconds afterwards.
+
 In order to override the flags passed to remote minimega instances, provide
 flags with 'deploy flags'. For example:
 
@@ -50,7 +53,10 @@ To customize stdout and stderr, use 'deploy stdout' and 'deploy stderr':
 	deploy stdout /var/log/minimega.out
 	deploy stderr /var/log/minimega.err
 
-By default, stdout and stderr are written to /dev/null.
+By default, stdout and stderr are written to /dev/null. With sudo, root opens
+the files that you set, so the sudo rule must allow "nohup sh". Use a directory
+that only root can write to, or a user can make root overwrite a file through a
+symlink.
 	`,
 		Patterns: []string{
 			"deploy <launch,> <hosts>",
@@ -81,6 +87,14 @@ var (
 	deployStdout string
 	deployStderr string
 )
+
+// deploySSHOptions are passed to scp and ssh. An unresponsive host fails after
+// 30 seconds when connecting, or 45 seconds (three intervals) once connected.
+var deploySSHOptions = []string{
+	"-o", "StrictHostKeyChecking=no",
+	"-o", "ConnectTimeout=30",
+	"-o", "ServerAliveInterval=15",
+}
 
 func cliDeploy(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	hosts := c.StringArgs["hosts"]
@@ -153,7 +167,8 @@ func deployCopy(hosts []string, user, remotePath string) ([]string, []error) {
 	log.Debug("minimega binary: %v", minimegaBinary)
 
 	for _, host := range hosts {
-		command := []string{"scp", "-B", "-o", "StrictHostKeyChecking=no", minimegaBinary}
+		command := append([]string{"scp", "-B"}, deploySSHOptions...)
+		command = append(command, minimegaBinary)
 		if user != "" {
 			command = append(command, fmt.Sprintf("%v@%v:%v", user, host, remotePath))
 		} else {
@@ -163,7 +178,7 @@ func deployCopy(hosts []string, user, remotePath string) ([]string, []error) {
 
 		out, err := processWrapper(command...)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			errs = append(errs, fmt.Errorf("%v: %v: %v", host, err, out))
 			continue
 		}
 		copied = append(copied, host)
@@ -180,7 +195,7 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 	minimegaCommand := deployCommand(remotePath, sudo)
 
 	for _, host := range hosts {
-		command := []string{"ssh", "-o", "StrictHostKeyChecking=no"}
+		command := append([]string{"ssh"}, deploySSHOptions...)
 		if user != "" {
 			command = append(command, fmt.Sprintf("%v@%v", user, host))
 		} else {
@@ -191,7 +206,7 @@ func deployRun(hosts []string, user, remotePath string, sudo bool) []error {
 
 		out, err := processWrapper(command...)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%v: %v", err, out))
+			errs = append(errs, fmt.Errorf("%v: %v: %v", host, err, out))
 		}
 	}
 
@@ -209,22 +224,52 @@ func deployCommand(remotePath string, sudo bool) string {
 	deployLock.Unlock()
 
 	minimega := qmp.ShellQuote(remotePath)
+	if sudo && (stdout != "" || stderr != "") {
+		return "sh -c " + qmp.ShellQuote(deploySudoScript(minimega, stdout, stderr, flags))
+	}
+
 	check, start := minimega, "nohup "+minimega
 	if sudo {
 		// the user's sudo rule may allow only nohup
 		check, start = "sudo "+start, "sudo -b "+start
 	}
 
-	// no space after "2>", so that stderr can be "&1"
-	script := fmt.Sprintf("%v -version > /dev/null && exec > %v 2>%v && { %v %v & }",
+	// no space after ">", so that stdout can be ">file", and stderr "&1"
+	script := fmt.Sprintf("%v -version > /dev/null && exec >%v 2>%v && { %v %v & }",
 		check, deployOutput(stdout), deployOutput(stderr), start, flags)
 
 	// the login shell may use a different syntax
 	return "sh -c " + qmp.ShellQuote(script)
 }
 
-// deployOutput returns the text for a redirect to path, which the user gave as
-// the shell reads it. A space with no quote ends the path, so quote that one.
+// deploySudoScript returns the script that opens the output files as root. The
+// login user's shell expands the paths, so "~" is that user's home directory.
+func deploySudoScript(minimega, stdout, stderr, flags string) string {
+	outFile, outTo := deployRootOutput(stdout, `"$o"`)
+	errFile, errTo := deployRootOutput(stderr, `"$e"`)
+	if strings.HasPrefix(errFile, "&") {
+		// "&1" is not a path
+		errFile, errTo = "", errFile
+	}
+
+	root := `m=$1 o=$2 e=$3; shift 3; "$m" -version > /dev/null && exec >` + outTo + ` 2>` + errTo + ` && { "$m" "$@" & }`
+
+	return fmt.Sprintf(`o=%v e=%v; sudo nohup sh -c %v sh %v "$o" "$e" %v`,
+		outFile, errFile, qmp.ShellQuote(root), minimega, flags)
+}
+
+// deployRootOutput returns the path for the login user's shell to expand, and
+// the target of root's redirect to name. A setting of ">file" appends.
+func deployRootOutput(setting, name string) (path, redirect string) {
+	if strings.HasPrefix(setting, ">") {
+		return deployOutput(strings.TrimLeft(setting, "> \t")), ">" + name
+	}
+
+	return deployOutput(setting), name
+}
+
+// deployOutput returns the redirect target for path, which is shell text from
+// the user. It quotes a path that has a space and no quoting of its own.
 func deployOutput(path string) string {
 	if path == "" {
 		return "/dev/null"

@@ -19,6 +19,7 @@ import (
 )
 
 func TestPlumbCommands(t *testing.T) {
+	testenv.RequireCommands(t, "tr")
 	meshTStart(t)
 	ns, other := cliTNamespace(t, "mesh-plumb"), cliTNamespace(t, "plumb-other")
 
@@ -49,6 +50,21 @@ func TestPlumbCommands(t *testing.T) {
 	}
 	runCmdOK(t, ns, "clear plumb "+first)
 	check("after the clear of one", second)
+
+	// Bug: clear plumb did not add the namespace to the pipes, as plumb does.
+	// The text that plumb lists has no quotes, and it still works.
+	const third = "mesh-plumb//mesh-a tr a b mesh-plumb//mesh-b"
+	for _, name := range []string{`mesh-a "tr a b" mesh-b`, third} {
+		runCmdOK(t, ns, `plumb mesh-a "tr a b" mesh-b`)
+		check("after a new start", third, second)
+		runCmdOK(t, ns, "clear plumb "+name)
+		check("after the clear of "+name, second)
+	}
+	if got, want := runCmdErr(t, ns, "clear plumb mesh-a mesh-b"), "no such pipeline: [mesh-a mesh-b]"; got != want {
+		t.Errorf("clear of a pipeline of another namespace: error %q, want %q", got, want)
+	}
+	check("after the clear that failed", second)
+
 	runCmdOK(t, ns, "clear plumb")
 	check("after the clear")
 }

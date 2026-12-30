@@ -79,7 +79,11 @@ Note that this does not cancel the outstanding command - the node receiving the
 command may still complete - but rather this node will stop waiting on a
 response.
 
-By default, the mesh timeout is 0 which disables timeouts.`,
+By default, the mesh timeout is 0 which disables timeouts. Regardless of the
+timeout, a command returns an error for a node that leaves the mesh for one
+minute, or for five times the -msa flag if that is longer. If minimega restarts
+on a node and rejoins the mesh within that time, only a mesh timeout ends the
+wait.`,
 		Patterns: []string{
 			"mesh timeout [timeout]",
 		},

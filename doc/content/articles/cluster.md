@@ -145,7 +145,12 @@ deploy stderr /var/log/minimega.err
 
 On each node, `sh` reads the text of `deploy flags`, `deploy stdout`, and `deploy stderr`. A variable that only `bash` sets, such as `$HOSTNAME`, can be empty there.
 
-`deploy launch` gives an error when the binary cannot run on a node, when `sudo` needs a password, or when an output file cannot be opened. `deploy launch` does not see a minimega that ends later.
+If you launch with `sudo` and set `deploy stdout` or `deploy stderr`, root opens those files, so the sudo rule on each node must allow `nohup sh`.
+
+!!! warning
+    With `sudo`, put the output files in a directory that only root can write to. Elsewhere, a local user can make root overwrite a file through a symlink.
+
+`deploy launch` fails for a node when the binary cannot run there, when `sudo` asks for a password, when an output file cannot be opened, or when the node does not answer for 30 to 45 seconds. It does not notice a minimega that exits later.
 
 See [`deploy`](../reference/minimega.md#deploy) for the other forms.
 
@@ -189,10 +194,10 @@ The other [`mesh` commands](../reference/minimega.md#mesh-commands) are for runn
 | `mesh degree [n]` | Read or change the degree at runtime. |
 | `mesh dial <host>` | Connect to a node directly, to join hosts that cannot hear each other's broadcasts. A dialed connection ignores contexts, so `mesh dial` can also splice two meshes together. |
 | `mesh hangup <host>` | Drop a connection. |
-| `mesh timeout [seconds]` | Set the time that a command sent over the mesh waits for its responses. `0`, the default, waits forever. |
+| `mesh timeout [seconds]` | Set how long a command waits for the next response from a node. `0`, the default, sets no limit. |
 | `mesh send <hosts> <command>` | Run a command on other nodes and print their responses here. |
 
-Each node waits up to 10 seconds for the next node to confirm a message.
+Even with no timeout, a command stops waiting for a node that leaves the mesh for one minute (or five times `-msa`, if that is longer), and reports `left the mesh before it answered` for that node. If minimega restarts on the node and rejoins the mesh sooner, only a `mesh timeout` ends the wait.
 
 For `mesh send`, the hosts can be a name, a range, a list, or `all` for every node but this one:
 
@@ -223,7 +228,7 @@ Compare `mesh status` on the missing host and on a good host. `context` and `por
 
 If `mesh dial` fails, check name resolution and the TCP port. If a node is in the mesh but never receives VMs, the node is not in the namespace (see `ns hosts`).
 
-Two hosts with the same hostname behave as one node, so fix the names. If the `mesh status` of one host shows a `size` of 1 while every other host shows 10, that instance probably started with a different context or before its network was up. Restart it.
+Two hosts with the same hostname behave as one node, so fix the names. If the `mesh status` of one host shows a `size` of 1 while every other host shows 10, that instance probably started with a different context. Fix the context and restart it. An instance that started before its network was up keeps broadcasting, and joins within about 2 minutes of the network coming up.
 
 ## See also
 
