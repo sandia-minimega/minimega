@@ -103,10 +103,9 @@ vm-right | []
 ```
 
 A longer ping, `ping -c 20 10.0.1.10`, now reports roughly a quarter of the
-replies missing. `rate` uses a different queue and cannot coexist with the other
-two: `qos add vm-left 0 rate 1 mbit` replaces the delay and loss, with a warning
-in the log. If you add loss or delay again, minimega removes the rate. Clear one
-interface or all of them:
+replies missing. `rate` combines with the other two: `qos add vm-left 0 rate 1
+mbit` keeps the delay and the loss, and one `netem` queue applies all three.
+Clear one interface or all of them:
 
 ```minimega
 minimega[sandwich]$ clear qos vm-left all

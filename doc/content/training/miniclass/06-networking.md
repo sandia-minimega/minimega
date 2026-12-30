@@ -301,9 +301,8 @@ describes `vm net add`.
 
 `qos add` shapes traffic on one VM interface with `tc` on the host side of
 the tap. `loss` is a percentage, so the first command drops one packet in four
-of the traffic that `vm-left` receives. `delay` adds latency and combines with
-loss. `rate` caps bandwidth and replaces both, because the two use different
-queueing disciplines:
+of the traffic that `vm-left` receives. `delay` adds latency, and `rate` caps
+bandwidth. All three combine:
 
 ```minimega
 qos add vm-left 0 loss 25
