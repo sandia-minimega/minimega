@@ -33,8 +33,8 @@ type Message struct {
 	ID           uint64      // sequence ID, uses lollipop sequence numbering
 	Command      int         // mesh state announcement, message
 	Body         interface{} // message body
-	Class        Class       // class of the message, the same on each hop
-	Seq          uint64      // sequence number on one link, for the ACK
+	Class        Class       // traffic class, the same on every hop
+	Seq          uint64      // per-link sequence number, for the ACK
 }
 
 func (m *Message) String() string {
@@ -167,7 +167,6 @@ func (n *Node) Set(recipients []string, body interface{}) ([]string, error) {
 	return n.Send(m)
 }
 
-// classify returns the class of body.
 func (n *Node) classify(body interface{}) Class {
 	if n.Classify == nil {
 		return Control
@@ -214,9 +213,9 @@ func (n *Node) BroadcastRecipients() []string {
 	return recipients
 }
 
-// messageHandler accepts messages from the links of class of all connected
-// clients and forwards them to the appropriate handlers, and to the receiver
-// channel should the message be intended for this node.
+// messageHandler accepts messages from every connected client's link for class
+// and forwards them to the appropriate handlers, and to the receiver channel
+// should the message be intended for this node.
 func (n *Node) messageHandler(class Class) {
 	for {
 		m := <-n.messagePump[class]
@@ -297,7 +296,7 @@ floodLoop:
 	}
 }
 
-// class returns the class of m, or Control when a peer sent an invalid class.
+// class returns the class of m, or Control if a peer sent an invalid one.
 func (m *Message) class() Class {
 	if !m.Class.valid() {
 		return Control

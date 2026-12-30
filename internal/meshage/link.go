@@ -19,16 +19,15 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// Class is the type of traffic that a message carries. A node has one link
-// for each class to each peer, so that one type of traffic does not wait for
-// another.
+// Class is the kind of traffic a message carries. A node has one link per
+// class to each peer, so one kind of traffic never waits behind another.
 type Class int
 
 const (
 	// Control carries the mesh state, commands, and small responses.
 	Control Class = iota
-	// Bulk carries files, VM launches, packets of namespace captures, and
-	// large responses.
+	// Bulk carries files, VM launches, namespace capture packets, and large
+	// responses.
 	Bulk
 	// Log carries forwarded log lines.
 	Log
@@ -54,20 +53,17 @@ func (c Class) valid() bool {
 }
 
 const (
-	// WINDOW is the maximum number of messages on a link that wait for an
-	// ACK.
+	// WINDOW is the most messages a link can have waiting for an ACK.
 	WINDOW = 64
 
-	// PROTOCOL is the version of the link handshake. Peers must use the same
-	// version.
+	// PROTOCOL is the version of the link handshake. Both peers must use the
+	// same version.
 	PROTOCOL = 2
 )
 
-// writeChunk is the size of one write. Each write gets its own deadline.
 const writeChunk = 64 << 10
 
-// ackBurst is the maximum number of ACKs that the writer sends before a
-// waiting message. It is one window of the peer.
+// ackBurst is the most ACKs the writer sends ahead of a waiting message.
 const ackBurst = WINDOW
 
 var (
@@ -81,21 +77,21 @@ type hello struct {
 	Protocol  int
 	Name      string
 	Version   string
-	MSA       time.Duration // the MSA period, which is the keepalive period of the links
-	Solicited bool          // the side that accepts solicits peers, or the side that dials answers a solicitation
-	Class     Class         // sent by the side that dials the connection
-	Session   uint64        // sent by the side that dials, the same on all links of a peer
-	Instance  uint64        // the instance of the sender, new each time the process starts
+	MSA       time.Duration // MSA period, also the keepalive period of the links
+	Solicited bool          // the acceptor is soliciting peers, or the dialer is answering a solicitation
+	Class     Class         // set by the dialer
+	Session   uint64        // set by the dialer, the same on all links to a peer
+	Instance  uint64        // identifies the sender's process, new on every start
 }
 
-// accept is the last value of a handshake. The side that accepts the
-// connection sends it after it adds the link, or with Reject when it does not.
+// accept ends the handshake. The acceptor sends it once it has added the
+// link, or with Reject set if it refuses the link.
 type accept struct {
 	Reject string
 }
 
-// readHello decodes the hello of the peer. A peer that runs an older version
-// of meshage sends a string first, which gob cannot decode into a hello.
+// readHello decodes the peer's hello. A peer running an older meshage sends a
+// string first, which gob cannot decode into a hello.
 func readHello(dec *gob.Decoder) (hello, error) {
 	var h hello
 	if err := dec.Decode(&h); err != nil {
@@ -114,9 +110,9 @@ func readHello(dec *gob.Decoder) (hello, error) {
 	return h, nil
 }
 
-// deadlineWriter writes in chunks and sets the write deadline before each
-// chunk, so that a large message fails only when the connection stops. A
-// write that times out after it wrote part of a chunk continues.
+// deadlineWriter writes in chunks with a new write deadline for each one, so
+// a large message only fails when the connection stalls. A write that times
+// out partway through a chunk keeps going.
 type deadlineWriter struct {
 	conn    net.Conn
 	timeout time.Duration
@@ -141,16 +137,15 @@ func (w *deadlineWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// progressReader sets the read deadline before each read, so that a large
-// message fails only when the connection stops. It records the time of the
-// last read that got data.
+// progressReader sets a new read deadline before each read, like
+// deadlineWriter, and records when it last got data.
 type progressReader struct {
 	conn net.Conn
 
-	// timeout returns the read deadline. Set it before the first read.
+	// Set timeout before the first read.
 	timeout func() time.Duration
 
-	last atomic.Pointer[time.Time] // the last read that got data
+	last atomic.Pointer[time.Time] // time of the last read that got data
 }
 
 func (r *progressReader) Read(p []byte) (int, error) {
@@ -167,7 +162,6 @@ func (r *progressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// lastRead returns the time of the last read that got data, or the zero time.
 func (r *progressReader) lastRead() time.Time {
 	if t := r.last.Load(); t != nil {
 		return *t
@@ -176,18 +170,16 @@ func (r *progressReader) lastRead() time.Time {
 	return time.Time{}
 }
 
-// pending is a message that waits for its ACK.
 type pending struct {
 	m     *Message
 	errc  chan error
 	timer *time.Timer
 }
 
-// link is one connection to a peer. Senders queue their messages and a
-// writer goroutine encodes them, so that up to WINDOW messages wait for an
-// ACK at the same time. The reader of the link queues the ACKs for the
-// writer, so it does not wait for a write to finish. The owner of the link
-// starts the writer after the handshake.
+// link is one connection to a peer. Senders queue their messages and a writer
+// goroutine encodes them, so up to WINDOW messages can be waiting for an ACK
+// at once. The link's reader hands ACKs to the writer too, so it never blocks
+// on a write. The owner of the link starts the writer after the handshake.
 type link struct {
 	class Class
 	conn  net.Conn
@@ -195,15 +187,13 @@ type link struct {
 	dec   *gob.Decoder
 	in    *progressReader // the reader of dec
 
-	// timeout returns how long a message can wait for its ACK while the link
-	// receives nothing.
+	// how long a message can wait for its ACK while the link receives nothing
 	timeout func() time.Duration
 
-	// keepalive returns how long the link can be idle before the writer
-	// sends a keepalive.
+	// how long the link can be idle before the writer sends a keepalive
 	keepalive func() time.Duration
 
-	slots chan struct{} // one for each message that a sender queued
+	slots chan struct{} // one per message that a sender has queued
 	out   chan *pending
 	acks  chan uint64
 	done  chan struct{}
@@ -215,9 +205,7 @@ type link struct {
 	err     error
 	once    sync.Once
 
-	// Tests set these hooks. ackedHook runs in acked after it releases mu,
-	// writerHook runs in writer after it takes a message, and timeoutHook
-	// runs in ackTimeout before it closes the link.
+	// Hooks for tests.
 	ackedHook   func()
 	writerHook  func()
 	timeoutHook func()
@@ -242,7 +230,7 @@ func newLink(class Class, conn net.Conn, enc *gob.Encoder, dec *gob.Decoder, in 
 	return l
 }
 
-// send queues m and waits for the ACK of the peer.
+// send queues m and waits for the peer's ACK.
 func (l *link) send(m *Message) error {
 	select {
 	case l.slots <- struct{}{}:
@@ -273,11 +261,9 @@ func (l *link) send(m *Message) error {
 	}
 }
 
-// writer encodes the queued ACKs and messages. ACKs go first, so that the
-// peer does not wait for them behind a large message, but a waiting message
-// goes after at most ackBurst ACKs. When the link is idle, the writer sends an
-// ACK with sequence number 0 as a keepalive, so that the peer can use a read
-// deadline on each link.
+// writer sends ACKs first so the peer does not wait for them behind a large
+// message. On an idle link it sends an ACK with sequence number 0 as a
+// keepalive, which lets the peer put a read deadline on every link.
 func (l *link) writer() {
 	idle := time.NewTimer(l.keepalive())
 	defer idle.Stop()
@@ -331,8 +317,8 @@ func (l *link) writer() {
 			return
 		}
 
-		// Copy the message, because a flood sends the same message on more
-		// than one link.
+		// copy the message, since a flood sends the same one on several
+		// links
 		m := *p.m
 
 		if l.writerHook != nil {
@@ -367,8 +353,6 @@ func (l *link) writer() {
 	}
 }
 
-// writeQueuedACKs writes at most limit ACKs from the queue, and does not wait
-// for more.
 func (l *link) writeQueuedACKs(limit int) error {
 	for i := 0; i < limit; i++ {
 		select {
@@ -384,9 +368,9 @@ func (l *link) writeQueuedACKs(limit int) error {
 	return nil
 }
 
-// ackTimeout closes the link when the message seq has no ACK and the link
-// received nothing for l.timeout(). The peer sends its ACKs between messages, so
-// a link that receives a large message waits longer for an ACK.
+// ackTimeout closes the link if message seq has no ACK and the link has
+// received nothing for l.timeout(). The peer sends ACKs between messages, so a
+// link that is receiving a large message waits longer for its ACK.
 func (l *link) ackTimeout(seq uint64) {
 	l.mu.Lock()
 	// the ACK can arrive at the same time as the timeout
@@ -400,7 +384,7 @@ func (l *link) ackTimeout(seq uint64) {
 		l.mu.Unlock()
 		return
 	}
-	// take p, so that an ACK after this point does not complete it
+	// take p so a late ACK does not complete it
 	delete(l.waiting, seq)
 	p.timer.Stop()
 	l.mu.Unlock()
@@ -414,14 +398,13 @@ func (l *link) ackTimeout(seq uint64) {
 	p.errc <- err
 }
 
-// write encodes m. The encoder of a link writes through a deadlineWriter.
+// The link's encoder writes through a deadlineWriter.
 func (l *link) write(m *Message) error {
 	return l.enc.Encode(m)
 }
 
-// acked completes the message with the sequence number seq. It sends the
-// result while it holds mu, so that a close after the ACK cannot fail the
-// message.
+// acked completes message seq. The result is sent while holding mu, so a close
+// right after the ACK cannot fail the message.
 func (l *link) acked(seq uint64) {
 	l.mu.Lock()
 	p, ok := l.waiting[seq]
@@ -443,8 +426,8 @@ func (l *link) acked(seq uint64) {
 	}
 }
 
-// ack queues an ACK for the message with the sequence number seq. The peer
-// has at most WINDOW messages that wait for an ACK, so the queue has space.
+// ack queues an ACK for message seq. The peer has at most WINDOW messages
+// waiting for an ACK, so the queue always has room.
 func (l *link) ack(seq uint64) error {
 	select {
 	case l.acks <- seq:
@@ -454,7 +437,7 @@ func (l *link) ack(seq uint64) error {
 	}
 }
 
-// close closes the link and completes all the messages that wait for an ACK
+// close closes the link and fails every message still waiting for an ACK
 // with err.
 func (l *link) close(err error) {
 	l.once.Do(func() {
