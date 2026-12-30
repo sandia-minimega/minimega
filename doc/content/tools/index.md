@@ -72,8 +72,8 @@ cross-compiles `miniccc` and `protonuke` for Windows.
 | `pyapigen` | Generates the Python bindings, `lib/minimega.py`, from `minimega -cli`. | `pyapigen [-out minimega.py] <path/to/minimega>` | Run by `scripts/build.bash` and `scripts/doc.bash`. See [Python API](../articles/python.md). |
 | `vmconfiger` | Generates `cmd/minimega/vmconfiger_cli.go`, the `vm config` handlers, from the Go configuration structs. | `-type BaseConfig,KVMConfig,ContainerConfig,AndroidConfig` | Run through `go generate` in `cmd/minimega`. Never edit the output by hand. |
 
-`cmd/plumbing/` holds four small helper commands (`count`, `delay`, `execf`,
-and `normal`) used with the [plumbing](../articles/plumbing.md) API. `scripts/build.bash`
+`cmd/plumbing/` holds three small helper commands (`count`, `delay`, and
+`normal`) used with the [plumbing](../articles/plumbing.md) API. `scripts/build.bash`
 builds them along with the rest of `cmd/`.
 
 ## See also
