@@ -41,6 +41,10 @@ const (
 
 	// How long to sleep before retrying when all nbd devices are in use.
 	retryDelay = 10 * time.Second
+
+	// How long to sleep before retrying when qemu-nbd fails. The qemu-nbd of a
+	// device that was just disconnected can still have the image locked.
+	connectDelay = time.Second
 )
 
 func Modprobe() error {
@@ -123,8 +127,8 @@ func ConnectImage(image string) (string, error) {
 	return ConnectImageContext(context.Background(), image)
 }
 
-// ConnectImageContext is like ConnectImage, but stops waiting for a free device
-// when ctx is done.
+// ConnectImageContext is like ConnectImage, but stops waiting to retry when ctx
+// is done.
 func ConnectImageContext(ctx context.Context, image string) (string, error) {
 	return connectImage(ctx, image, false)
 }
@@ -158,10 +162,8 @@ func connectImage(ctx context.Context, image string, readOnly bool) (string, err
 
 			log.Debug("all nbds in use, sleeping before retrying")
 
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-after(retryDelay):
+			if err := sleep(ctx, retryDelay); err != nil {
+				return "", err
 			}
 
 			continue
@@ -183,16 +185,36 @@ func connectImage(ctx context.Context, image string, readOnly bool) (string, err
 			return nbdPath, nil
 		}
 
-		// The device was likely claimed since the check; try the next one.
+		// The device was likely claimed since the check, or the image is still
+		// locked; try again.
 		if strings.TrimSpace(out) == "" {
 			err = fmt.Errorf("unable to connect to nbd: %w", cerr)
 		} else {
 			err = fmt.Errorf("unable to connect to nbd: %v", out)
 		}
+
+		if i == maxConnectRetries-1 {
+			break
+		}
+
 		log.Debug("nbd connect failed, retrying: %v", err)
+
+		if err := sleep(ctx, connectDelay); err != nil {
+			return "", err
+		}
 	}
 
 	return "", err
+}
+
+// sleep waits for d, or until ctx is done and returns its error.
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-after(d):
+		return nil
+	}
 }
 
 // DisconnectDevice disconnects a given NBD using qemu-nbd.

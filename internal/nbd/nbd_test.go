@@ -608,6 +608,30 @@ func TestConnectImage(t *testing.T) {
 				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
 				{"qemu-nbd", "-c", "<dev>/nbd1", "img"},
 			},
+			sleeps: []time.Duration{time.Second},
+		},
+		{
+			// Bug: connectImage did not wait for the last qemu-nbd to unlock the image.
+			name: "image unlocked after a wait",
+			setup: func(t *testing.T, e *fakeEnv) {
+				e.addDev(t, "nbd0")
+
+				locked := true
+				e.slept = func() { locked = false }
+				e.run = func([]string) (string, error) {
+					if locked {
+						return `Failed to get shared "write" lock`, errFake
+					}
+
+					return "", nil
+				}
+			},
+			wantDev: "nbd0",
+			wantArgs: [][]string{
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
+			},
+			sleeps: []time.Duration{time.Second},
 		},
 		{
 			name: "qemu-nbd always fails",
@@ -620,6 +644,7 @@ func TestConnectImage(t *testing.T) {
 				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
 				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
 			},
+			sleeps:  []time.Duration{time.Second, time.Second},
 			wantErr: "unable to connect to nbd: busy",
 		},
 		{
@@ -634,6 +659,7 @@ func TestConnectImage(t *testing.T) {
 				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
 				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
 			},
+			sleeps:  []time.Duration{time.Second, time.Second},
 			wantErr: "unable to connect to nbd: fake failure",
 			wantIs:  errFake,
 		},
@@ -648,6 +674,7 @@ func TestConnectImage(t *testing.T) {
 				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
 				{"qemu-nbd", "-c", "<dev>/nbd0", "img"},
 			},
+			sleeps:  []time.Duration{time.Second, time.Second},
 			wantErr: "unable to connect to nbd: fake failure",
 			wantIs:  errFake,
 		},
@@ -729,22 +756,36 @@ func TestConnectImage(t *testing.T) {
 	}
 }
 
-// The end of the context ends the wait for a free device.
+// The end of the context ends the wait before a retry.
 func TestConnectImageContext(t *testing.T) {
-	e := newEnv(t)
-	ctx, stop := context.WithCancel(t.Context())
-	after = func(time.Duration) <-chan time.Time {
-		stop()
-		return nil // the wait has no end of its own
-	}
+	for _, tt := range []struct {
+		name  string
+		devs  []string
+		calls int
+	}{
+		{name: "no free device"},
+		{name: "qemu-nbd fails", devs: []string{"nbd0"}, calls: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.addDev(t, tt.devs...)
+			e.run = func([]string) (string, error) { return "busy", errFake }
 
-	var err error
-	polltest.Within(t, "ConnectImageContext", func() { _, err = ConnectImageContext(ctx, "img") })
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("ConnectImageContext() error = %v, want %v", err, context.Canceled)
-	}
-	if calls, _ := e.recorded(); len(calls) != 0 {
-		t.Errorf("ConnectImageContext() ran %q", calls)
+			ctx, stop := context.WithCancel(t.Context())
+			after = func(time.Duration) <-chan time.Time {
+				stop()
+				return nil // the wait has no end of its own
+			}
+
+			var err error
+			polltest.Within(t, "ConnectImageContext", func() { _, err = ConnectImageContext(ctx, "img") })
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("ConnectImageContext() error = %v, want %v", err, context.Canceled)
+			}
+			if calls, _ := e.recorded(); len(calls) != tt.calls {
+				t.Errorf("ConnectImageContext() ran %q, want %d commands", calls, tt.calls)
+			}
+		})
 	}
 }
 
