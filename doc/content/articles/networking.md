@@ -148,6 +148,10 @@ min  | max  | next
 1500 | 1600 | 1500
 ```
 
+The global range can overlap the range of a namespace, because minimega skips those tags when it allocates from the global range.
+
+Do not use a number as an alias. minimega always reads a number as a VLAN, so after `vlans add 200 300`, `200` still means VLAN 200.
+
 minimega blacklists any VLAN that you give as a plain integer, and never allocates that tag to an alias. `vlans blacklist <vlan>` does the same by hand.
 
 To remove one VLAN from the blacklist, use the `clear vlans blacklist` API with the VLAN ID:
@@ -166,10 +170,10 @@ minimega[dev2]$ ns del-hosts node5
 
 The command cannot stop commands on other hosts. A host can connect a VM to the VLAN after it returns its VMs. While the command runs, do not use the VLAN on other hosts.
 
-`clear vlans` forgets the aliases of the current namespace. In a namespace other than the default, `clear vlans` also forgets the range. `clear vlans <prefix>` forgets only the aliases that start with the prefix.
+`clear vlans` forgets the aliases and the range of the current namespace. In the default namespace, the global range returns to `-vlanrange`. `clear vlans <prefix>` forgets only the aliases that start with the prefix.
 
 !!! warning
-    `clear vlans all` wipes every alias, range and blacklist entry in every namespace on this node. The command does not run on other hosts, and it does not check whether a VM uses a VLAN. Kill the VMs first. If you clear an alias that VMs still use, its tag becomes available for an unrelated second allocation.
+    `clear vlans all` wipes every alias, range and blacklist entry in every namespace on this node, and the global range returns to `-vlanrange`. The command does not run on other hosts, and it does not check whether a VM uses a VLAN. Kill the VMs first. If you clear an alias that VMs still use, its tag becomes available for an unrelated second allocation.
 
 ## Host taps
 
@@ -288,7 +292,7 @@ The Open vSwitch tools work directly on the same bridge (see the [Open vSwitch d
 
 ```minimega
 qos add client[1-3] 0 loss 5          # drop 5% of packets
-qos add client[1-3] 0 delay 100ms     # add 100 ms of latency (no unit means ms)
+qos add client[1-3] 0 delay 100ms     # add 100 ms of latency (ns, us, ms, or s; no unit means ms)
 qos add wan 1 rate 10 mbit            # cap at 10 Mbit/s; kbit, mbit or gbit
 clear qos wan 1                       # one interface
 clear qos client[1-3] all             # every interface of the VM

@@ -12,13 +12,7 @@ import (
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m,
-		// TestHandleMessagesSurvivesUnknownTID starts handleMessages, which has no stop
+		// a plumber with a mesh starts handleMessages, which has no stop
 		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/miniplumber.(*Plumber).handleMessages"),
-		// the tests of a replaced pipe start a real mesh node, which has no stop
-		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).connectionListener"),
-		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).broadcastListener"),
-		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).messageHandler"),
-		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).periodicMSA"),
-		goleak.IgnoreAnyFunction("github.com/sandia-minimega/minimega/v2/internal/meshage.(*Node).periodicEffectiveNetwork"),
 	)
 }

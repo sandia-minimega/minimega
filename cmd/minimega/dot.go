@@ -13,12 +13,6 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-type dotVM struct {
-	Vlans []string
-	State string
-	Text  string
-}
-
 var stateToColor = map[VMState]string{
 	VM_BUILDING: "yellow",
 	VM_RUNNING:  "green",

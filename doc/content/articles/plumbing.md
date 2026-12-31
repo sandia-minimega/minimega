@@ -194,8 +194,13 @@ plumb a b
 plumb a c
 ```
 
-A pipeline runs until one of its stages closes. To stop it, clear the first
-pipe, which sends end of file down the chain, or remove the pipeline directly:
+A pipeline runs until its last stage ends. When a stage ends, minimega stops
+the stages before it, and the stages after it get end of file and finish their
+work. A pipe in the middle with a via on another node is the exception: the
+later stages lose the values that the via has not returned yet.
+
+To stop a pipeline, clear the first pipe, which sends end of file down the
+chain, or remove the pipeline directly, which stops every stage at once:
 
 ```minimega
 clear pipe foo

@@ -111,6 +111,7 @@ type client struct {
 
 	ufsListener net.Listener
 	ufsConn     net.Conn
+	ufsDone     chan struct{} // closed when the ufsListener goroutine ends
 
 	// used to stop the server --> client heartbeat Goroutine, and to cancel
 	// a pipe write blocked in pipeHandler, when the client is dropped
@@ -234,14 +235,14 @@ func (c *Client) matchesIP(f *Filter) bool {
 }
 
 // matchesMAC tests whether the MAC specified in the filter matches at least
-// one of the client's MACs.
+// one of the client's MACs, ignoring case.
 func (c *Client) matchesMAC(f *Filter) bool {
 	if f.MAC == "" {
 		return true
 	}
 
 	for _, mac := range c.MACs {
-		if f.MAC == mac {
+		if strings.EqualFold(f.MAC, mac) {
 			return true
 		}
 

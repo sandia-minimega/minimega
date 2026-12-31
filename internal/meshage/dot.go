@@ -10,6 +10,9 @@ import (
 
 // Dot returns a graphviz 'dotfile' string representing the topology known to the node.
 func (n *Node) Dot() string {
+	n.meshLock.Lock()
+	defer n.meshLock.Unlock()
+
 	var ret string
 
 	ret = fmt.Sprintf("graph %s {\n", n.name)

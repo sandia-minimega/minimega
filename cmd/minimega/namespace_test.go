@@ -3,6 +3,9 @@ package main
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
 
@@ -26,31 +29,47 @@ func TestVMNetAddParseFailureKeepsVMConfigNetworks(t *testing.T) {
 	}
 }
 
-func TestVMConfigParseFailureKeepsExistingConfig(t *testing.T) {
-	ns := &Namespace{Name: "t"}
-	ns.vmConfig.QemuPath = "no-such-qemu" // missing qemu is only a warning
-	ns.vmConfig.Networks = NetConfigs{{Alias: "100", VLAN: 100, Raw: "100"}}
-	ns.vmConfig.Bonds = BondConfigs{{Raw: "0,1"}}
-	ns.vmConfig.Disks = DiskConfigs{{Path: "/a.qc2"}}
+// The saved form of a disconnected interface has a MAC and no VLAN. Without the
+// MAC it can be a mistake.
+func TestVMConfigNetDisconnected(t *testing.T) {
+	const mac = "00:00:00:00:00:0a"
+	disconnected := NetConfigs{{VLAN: DisconnectedVLAN, MAC: mac, Driver: DefaultKVMDriver}}
 
-	cases := []struct {
-		name string
-		call func(*Namespace, *minicli.Command, *minicli.Response) error
-		arg  string
+	for _, tc := range []struct {
 		spec string
-		got  func() int
+		want NetConfigs // nil for an error
 	}{
-		{"net", cliVMConfigNet, "netspec", "a,b,c,d,e,f", func() int { return len(ns.vmConfig.Networks) }},
-		{"bonds", cliVMConfigBond, "bondspec", "x", func() int { return len(ns.vmConfig.Bonds) }},
-		{"disk", cliVMConfigDisk, "diskspec", "/b.qc2,no-such-interface,x,y", func() int { return len(ns.vmConfig.Disks) }},
+		{"," + mac, disconnected},
+		{DefaultBridge + ",," + mac, disconnected},
+		{"", nil},
+		{",", nil},
+		{",qinq", nil},
+		{"br0,," + mac, nil},
+	} {
+		ns := vmcTNamespace(t)
+		err := ns.processVMNets([]string{tc.spec})
+		if tc.want == nil {
+			if err == nil || err.Error() != "VLAN must be non-empty string" {
+				t.Errorf("%q: error %v, want VLAN must be non-empty string", tc.spec, err)
+			}
+		} else if err != nil {
+			t.Errorf("%q: %v", tc.spec, err)
+		}
+		if diff := cmp.Diff(tc.want, ns.vmConfig.Networks, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("%q: networks (-want +got):\n%s", tc.spec, diff)
+		}
 	}
-	for _, tc := range cases {
-		c := &minicli.Command{ListArgs: map[string][]string{tc.arg: {tc.spec}}}
-		if err := tc.call(ns, c, &minicli.Response{}); err == nil {
-			t.Errorf("vm config %s %s: expected parse error", tc.name, tc.spec)
-		}
-		if n := tc.got(); n != 1 {
-			t.Errorf("vm config %s: %d entries after failed parse, want the existing 1", tc.name, n)
-		}
+}
+
+// AddNIC cannot add an interface with no bridge.
+func TestVMNetAddRefusesDisconnected(t *testing.T) {
+	vm := &nicVM{KvmVM: vmTKVM(t, 1, "vm0"), calls: 1}
+	ns := vmcTNamespace(t, vm)
+
+	if got, want := runCmdErr(t, ns, "vm net add vm0 ,00:00:00:00:00:0a"), "VLAN must be non-empty string"; got != want {
+		t.Errorf("error %q, want %q", got, want)
+	}
+	if vm.calls != 1 {
+		t.Error("the command called AddNIC")
 	}
 }

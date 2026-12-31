@@ -160,7 +160,7 @@ func (t *Tunnel) Forward(source int, host string, dest int) error {
 		return err
 	}
 
-	go t.forward(ln, source, host, dest)
+	go t.forward(t.newForward(ln, source, host, dest))
 	return nil
 }
 
@@ -202,9 +202,7 @@ func (t *Tunnel) Reverse(source int, host string, dest int) error {
 }
 
 // listen on source port and start new remote connections for every Accept()
-func (t *Tunnel) forward(ln net.Listener, source int, host string, dest int) {
-	f := t.newForward(ln, source, host, dest)
-
+func (t *Tunnel) forward(f *forward) {
 	t.sendLock.Lock()
 	t.forwards[f.fid] = f
 	t.sendLock.Unlock()
@@ -219,7 +217,7 @@ func (t *Tunnel) forward(ln net.Listener, source int, host string, dest int) {
 	}()
 
 	for {
-		conn, err := ln.Accept()
+		conn, err := f.listener.Accept()
 		if err != nil {
 			if !strings.Contains(err.Error(), "use of closed network connection") {
 				log.Errorln(err)
@@ -229,7 +227,7 @@ func (t *Tunnel) forward(ln net.Listener, source int, host string, dest int) {
 		}
 
 		if f.addConnection(conn) {
-			go t.createTunnel(conn, host, dest)
+			go t.createTunnel(conn, f.host, f.dst)
 		}
 	}
 }

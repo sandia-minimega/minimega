@@ -7,6 +7,8 @@ package bridge
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +29,10 @@ var bridgeLock sync.Mutex
 type Bridge struct {
 	Name     string
 	preExist bool
+
+	// bridges is a reference to the bridges from the Bridges struct that this
+	// Bridge was created on.
+	bridges map[string]*Bridge
 
 	// mirrors records the mirror tap names used by captures
 	mirrors map[string]bool
@@ -57,9 +63,21 @@ type Bridge struct {
 
 	nf *gonetflow.Netflow
 
+	// netflowErr is the error from closing the netflow files during destroy.
+	// It is reported, but the bridge is still destroyed.
+	netflowErr error
+
 	// tapChan is a reference to the tapChan from the Bridges struct that
 	// this Bridge was created on.
 	tapChan chan string
+
+	// leftMirrors records the mirrors that Open vSwitch failed to remove.
+	// reapTaps retries them.
+	leftMirrors map[string]bool
+
+	// tapMirrors records the source and owner of each tap mirror by its output
+	// tap. An entry is only valid while the output tap is in mirrors.
+	tapMirrors map[string]tapMirror
 
 	// bondChan is a reference to the bondChan from the Bridges struct that
 	// this Bridge was created on.
@@ -146,7 +164,6 @@ type Tap struct {
 	VLAN      int    // VLAN ID for the tap
 	MAC       string // MAC address
 	Host      bool   // Set when created as a host tap (and, thus, promiscuous)
-	Container bool   // Set when created via CreateContainerTap
 	Bond      string // Bond that the tap belongs to
 	Defunct   bool   // Set when Tap should be reaped
 	Namespace string // Namespace that owns the tap, if known
@@ -154,11 +171,14 @@ type Tap struct {
 
 	portReaped bool // Set when reapTaps removed the OVS port
 	deleteLink bool // Set when reapTaps must destroy the device
+	capture    bool // Set when created by a capture for its mirror
 
 	IP4 string // Snooped IPv4 address
 	IP6 string // Snooped IPv6 address
 
 	*qos // Quality-of-service constraints
+
+	qosUnknown bool // Set when the device may have a qdisc not recorded in qos
 
 	stats []tapStat
 }
@@ -189,9 +209,7 @@ func (b *Bridge) destroy() error {
 
 	// mirror rows stay in OVSDB on a pre-existing bridge unless we remove them
 	for m := range b.mirrors {
-		if err := b.destroyMirror(m); err != nil {
-			log.Info("could not destroy mirror: %v", err)
-		}
+		b.dropMirror(m)
 	}
 
 	// first get all of the taps off of this bridge and destroy them
@@ -228,8 +246,10 @@ func (b *Bridge) finishDestroy() error {
 	}
 
 	if b.nf != nil {
-		if err := b.destroyNetflow(); err != nil {
+		if err := b.destroyNetflow(); b.nf != nil {
 			errs = append(errs, err)
+		} else {
+			b.netflowErr = err
 		}
 	}
 
@@ -240,6 +260,10 @@ func (b *Bridge) finishDestroy() error {
 
 	// don't destroy the bridge if it existed before we started
 	if b.preExist {
+		if len(b.leftMirrors) > 0 {
+			errs = append(errs, fmt.Errorf("unable to remove mirrors of %v", slices.Sorted(maps.Keys(b.leftMirrors))))
+		}
+
 		return errors.Join(errs...)
 	}
 
@@ -253,7 +277,10 @@ func (b *Bridge) finishDestroy() error {
 		// del-br removed every port and the netflow of the bridge
 		clear(b.trunks)
 		clear(b.tunnels)
-		b.nf = nil
+		if b.nf != nil {
+			b.netflowErr = b.nf.Stop()
+			b.nf = nil
+		}
 
 		for _, tap := range b.taps {
 			tap.portReaped = true
@@ -297,6 +324,10 @@ func (b *Bridge) ReapTaps() error {
 // until both its port and its device are removed.
 func (b *Bridge) reapTaps() error {
 	log.Debug("reaping taps on bridge: %v", b.Name)
+
+	for m := range b.leftMirrors {
+		b.dropMirror(m)
+	}
 
 	var ports, links []string
 

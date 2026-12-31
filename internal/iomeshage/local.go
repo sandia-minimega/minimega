@@ -5,12 +5,14 @@
 package iomeshage
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -66,12 +68,18 @@ func (iom *IOMeshage) Rel(info FileInfo) string {
 // List files and directories on the local node. List on a file returns the
 // info for that file only. List on a directory returns the contents of that
 // directory. Supports expanding globs. When recursive is true, reports all
-// files and directories below the specified path(s).
+// files and directories below the specified path(s). A symlink to a directory
+// is followed only if path names it, and never back to a parent directory when
+// recursive is true.
 func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
-	glob, err := filepath.Glob(iom.cleanPath(path))
+	pattern := iom.cleanPath(path)
+	glob, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, err
 	}
+
+	// the only match is the file that the caller named
+	exact := len(glob) == 1 && glob[0] == pattern
 
 	var res []FileInfo
 
@@ -82,7 +90,10 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 		}
 
 		info, err := os.Stat(f)
-		if err != nil {
+		if !exact && (os.IsNotExist(err) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR)) {
+			log.Info("skipping broken symlink: %v", f)
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 
@@ -108,9 +119,17 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 			continue
 		}
 
-		// recurse on a directory
-		err = filepath.Walk(f, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
+		// Recurse on a directory. The trailing slash makes Walk follow f if it
+		// is a symlink. Walk does not follow the symlinks below f.
+		root := f + string(filepath.Separator)
+		if iom.leadsBack(f) {
+			root = f
+		}
+		err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if errors.Is(err, os.ErrNotExist) && path != root {
+				// removed during the walk, such as a transfer that finished
+				return nil
+			} else if err != nil {
 				return err
 			}
 
@@ -134,6 +153,34 @@ func (iom *IOMeshage) List(path string, recurse bool) ([]FileInfo, error) {
 	}
 
 	return res, nil
+}
+
+// leadsBack reports whether f is a symlink to a directory above it. A node
+// that followed it would request the files below it forever.
+func (iom *IOMeshage) leadsBack(f string) bool {
+	if f == iom.base || !isLink(f) {
+		return false
+	}
+
+	target, err := filepath.EvalSymlinks(f)
+	if err != nil {
+		return true
+	}
+
+	for dir := filepath.Dir(f); ; dir = filepath.Dir(dir) {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return true
+		}
+		if rel, err := filepath.Rel(target, resolved); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+
+		// a base directory whose name is a pattern can match another directory
+		if dir == iom.base || dir == filepath.Dir(dir) {
+			return false
+		}
+	}
 }
 
 // Delete a file or directory on the local node. Supports Globs.
