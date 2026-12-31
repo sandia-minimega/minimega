@@ -265,6 +265,37 @@ func TestFCInjectInto(t *testing.T) {
 		t.Errorf("sbin/init = %q, %v, want init", data, err)
 	}
 
+	// A link in the middle of a path is followed in the same way, also before a
+	// directory that the guest does not have yet, and inside a directory to
+	// inject.
+	fcWriteFile(t, filepath.Join(files, "tree", "bin", "new"), []byte("file"))
+	if err := os.MkdirAll(filepath.Join(mnt, "opt", "tree"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/srv", filepath.Join(mnt, "opt", "tree", "bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fcInjectInto(mnt, []FCInject{
+		{Src: "f", Dst: "/abssbin/new"},
+		{Src: "f", Dst: "/chain/deep/er/new"},
+		{Src: "tree", Dst: "/opt"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"usr/sbin/new", "usr/sbin/deep/er/new", "srv/new"} {
+		if data, err := os.ReadFile(filepath.Join(mnt, p)); err != nil || string(data) != "file" {
+			t.Errorf("%v = %q, %v, want file", p, data, err)
+		}
+	}
+	if err := fcInjectInto(mnt, []FCInject{{Delete: true, Dst: "/abssbin/new"}, {Delete: true, Dst: "/chain/deep"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"usr/sbin/new", "usr/sbin/deep"} {
+		if _, err := os.Lstat(filepath.Join(mnt, p)); !os.IsNotExist(err) {
+			t.Errorf("%v was not deleted: %v", p, err)
+		}
+	}
+
 	// abs links to a directory of the host, which the guest does not have.
 	// loop has no target. Both are replaced.
 	if err := os.Symlink("loop", filepath.Join(mnt, "loop")); err != nil {

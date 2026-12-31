@@ -235,6 +235,10 @@ func fcInjectInto(dir string, injects []FCInject) error {
 			return err
 		}
 
+		if rel, err = fcRootResolveParent(root, rel); err != nil {
+			return fmt.Errorf("%v: %v", i.Dst, err)
+		}
+
 		if i.Delete {
 			if _, err := root.Lstat(rel); errors.Is(err, os.ErrNotExist) {
 				log.Warn("inject: path does not exist to delete: %v", i.Dst)
@@ -276,6 +280,25 @@ func fcInjectCopy(root *os.Root, src, rel string) error {
 	}
 
 	return fcRootCopy(root, src, rel, fi)
+}
+
+// fcRootResolveParent returns rel with the symlinks in its parent directories
+// resolved. os.Root refuses absolute links, such as /var/run to /run.
+func fcRootResolveParent(root *os.Root, rel string) (string, error) {
+	parent := filepath.Dir(rel)
+	if parent == "." {
+		return rel, nil
+	}
+
+	dir, err := fcRootResolve(root, parent)
+	if errors.Is(err, os.ErrNotExist) {
+		dir, err = fcRootResolveParent(root, parent)
+	}
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join(dir, filepath.Base(rel)), nil
 }
 
 // fcRootResolve returns rel with its symlinks resolved. It follows each link
@@ -347,6 +370,9 @@ func fcRootCopy(root *os.Root, src, rel string, fi os.FileInfo) error {
 	case fi.IsDir():
 		if err := root.Mkdir(rel, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
+		}
+		if p, err := fcRootResolve(root, rel); err == nil {
+			rel = p
 		}
 
 		d, err := root.Open(rel)
