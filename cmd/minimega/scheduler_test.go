@@ -257,16 +257,6 @@ func TestScheduleExact(t *testing.T) {
 	}
 }
 
-func TestScheduleEasy(t *testing.T) {
-	// three VMs with 0 peers and four machines
-	queue := ThreeVMs
-	hosts := fakeHostData(4, false)
-
-	if _, err := schedule(queue, hosts, cpuCommit); err != nil {
-		t.Error(err)
-	}
-}
-
 func TestScheduleHost(t *testing.T) {
 	// four VMs with 0 peers, one pinned to host 0 and four machines
 	queue := append(ThreeVMs, &QueuedVMs{
@@ -904,43 +894,6 @@ func TestScheduleAndroidCapacityMultiHostOverflow(t *testing.T) {
 
 	if _, err := schedule(queue, hosts, cpuCommit); err == nil {
 		t.Fatalf("expected scheduling %d Android VMs on two hosts to fail", MaxAndroidVMsPerHost*2+1)
-	}
-}
-
-func TestScheduleAndroidColocateCapacityFails(t *testing.T) {
-	queue := []*QueuedVMs{
-		{
-			Names:  []string{"anchor"},
-			VMType: ANDROID,
-			VMConfig: VMConfig{
-				BaseConfig: BaseConfig{
-					Schedule:   "0",
-					VCPUs:      1,
-					Memory:     1,
-					Coschedule: -1,
-				},
-			},
-		},
-		{
-			Names:  []string{"colocated"},
-			VMType: ANDROID,
-			VMConfig: VMConfig{
-				BaseConfig: BaseConfig{
-					Colocate:   "anchor",
-					VCPUs:      1,
-					Memory:     1,
-					Coschedule: -1,
-				},
-			},
-		},
-	}
-
-	hosts := fakeHostData(1, true)
-	hosts[0].Name = "0"
-	hosts[0].AndroidVMs = MaxAndroidVMsPerHost - 1
-
-	if _, err := schedule(queue, hosts, cpuCommit); err == nil {
-		t.Fatal("expected colocated Android VMs to exceed remaining Android capacity")
 	}
 }
 

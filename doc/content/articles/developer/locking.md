@@ -69,6 +69,10 @@ operations, updating attributes, and accessing tags.
     Newly created VMs are returned in the `locked` state. This ensures that
     the only valid operation on a new VM is `Launch`.
 
+A VM in the `QUIT` or `ERROR` state has no process. Only call `setErrorf` once
+the process has exited, or hold `VM.lock` until it does. For other errors, use
+`setRecoverableErrorf`, which leaves the state unchanged.
+
 #### `meshageCommandLock`
 
 `meshageCommandLock` ensures that only one `meshageSend` operation can occur at
@@ -90,23 +94,76 @@ do not use this lock to synchronize access to the underlying Namespace structs
 
 #### `vlanUseLock`
 
-`vlanUseLock` lets `clear vlans blacklist` wait for commands that looked up a
-VLAN before the VLAN was held. It is not a mutex. A command that looks up a
-VLAN and then stores it in a VM, a VM configuration, or a host tap calls
-`vlanUseLock.Use` before the lookup. The command ends the use after it stores
-the VLAN. `clear vlans blacklist` calls `vlanUseLock.Wait`, which waits only for
-the uses that started before it. Other commands do not wait for `Wait`. Call
-`Use` before `vmLock`. Do not hold a lock or a use while you call `Wait`.
+`vlanUseLock` (not a mutex) lets `clear vlans blacklist` wait for commands that
+looked up a VLAN before it was held. A command that stores a looked-up VLAN in
+a VM, VM configuration, or host tap calls `vlanUseLock.Use` before the lookup
+(and before `vmLock`) and ends the use once it is stored. `vlanUseLock.Wait`
+waits only for earlier uses and blocks no other command. Do not hold a lock or
+a use while calling `Wait`.
 
 #### `Namespace.configLock`
 
-`Namespace.configLock` protects the hosts, the saved VM configurations, the VM
-queue, and the launching VMs of a namespace. It also protects the writes that
-replace the VM configuration, its `BaseConfig`, or its `Networks`. Hold it to
+`Namespace.configLock` protects the VM configuration, the saved VM
+configurations, the VM queue, the launching VMs, the scheduler assignment, the
+bridges, and the settings for queueing and load of a namespace. Hold it to
 read these fields from a different goroutine. `clear vlans blacklist` holds it
-to read these fields from all namespaces. It is one of the other locks: acquire
-it after `VM.lock`. Do not acquire other minimega locks or send commands while
-you hold it.
+to read the VM configurations and the queues of all namespaces. It is one of the
+other locks: acquire it after `VM.lock`. Do not acquire other minimega locks,
+apart from `hostsMu`, or send commands while you hold it. `ns add-hosts` and
+`ns del-hosts` are the exception: they hold it while they acquire the locks of
+the namespace captures and send commands to the hosts.
+
+#### Other `Namespace` locks
+
+Do not acquire other minimega locks while holding one of these.
+
+- `hostsMu` protects the hosts. Read them with `hostSet` and replace them with
+  `setHosts`. A map of hosts does not change after `setHosts` stores it. You can
+  acquire this lock while you hold `configLock`.
+- `statsMu` protects the status of the scheduler. The removal of a namespace
+  acquires it while it holds `namespaceLock`.
+- `affinityMu` protects the settings and the CPU sets of `optimize affinity`.
+- `captures.mu` protects the list of the captures and the settings for new
+  captures. Do not hold it while you stop a capture or make its row, because
+  both acquire the locks of the bridge.
+- `tapMu` protects the names of the host taps and of the mirrors. Use them only
+  with `addName`, `delName`, `hasName`, and `listNames`.
+
+Do not acquire other minimega locks while you hold one of them.
+
+`scheduleMu` is not a small lock. `Schedule` holds it from the copy of the VM
+queue until the VMs leave the queue, so that two launches do not launch the same
+VMs. A dry run holds it until it stores the assignment. When the queue or the
+hosts change before that, the dry run makes a new assignment. A `vm launch` that
+fails holds it while it removes its VMs from the queue. The launch of the VMs
+runs without it. While `Schedule` holds it, `host` and `vm info` run on the
+hosts of the namespace. These commands acquire other locks, such as
+`namespaceLock` and `vmLock`. Do not hold a lock when you call `Schedule`, and
+do not call `Schedule` from a command that it runs.
+
+`launchEnded` is a condition variable of `configLock`, not a lock of its own. A
+different launch can take the VMs of a `vm launch` command from the queue. The
+command then calls `waitLaunch`, which waits on `launchEnded` until that launch
+ends. Do not hold a lock when you call `waitLaunch`, and do not call it from a
+launch.
+
+#### `netflowLock`
+
+`netflowLock` protects the netflow timeout and serializes the captures that
+create or destroy netflow objects. Acquire it before the locks of the `bridge`
+and `gonetflow` packages. Never acquire `namespaceLock` while holding it:
+removing a namespace acquires them in the other order. Do not hold it while a
+netflow writer opens or closes its output, which can take minutes.
+
+Destroying a bridge destroys its netflow object without `netflowLock`. A writer
+that opens its output during that time does not start.
+
+#### `stateMu`
+
+`stateMu` serializes writes of the `vlans`, `taps`, and `bridges` state files.
+Under it, acquire only the bridge and VLAN locks that the file contents need.
+`writeState` may be called with `namespaceLock` or `VM.lock` held, but not
+`tapMu`.
 
 ### Hierarchy of locks
 

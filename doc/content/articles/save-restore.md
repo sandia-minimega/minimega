@@ -25,7 +25,8 @@ images instead, see [Disk images and the disk API](disk-images.md).
 - `<name>.hdd`: the snapshot overlay of the first disk at the moment of the
   save. It still depends on the original backing image. Additional disks get a
   numeric suffix, for example `<name>.hdd.1`. A VM with `snapshot false`, or
-  with no disk at all, gets no `.hdd` file.
+  with no disk at all, gets no `.hdd` file. With `snapshot false`, a warning
+  names the path to copy the disk to while the VM is paused.
 - `<name>.state`: the memory and device state of the VM.
 
 A state file only works with the disk that was saved with it. Saving pauses the
@@ -124,7 +125,8 @@ calls `vm save` for each KVM VM, and writes everything to one directory:
 <filepath>/saved/<name>/launch.mm
 ```
 
-The directory must not already exist. In a cluster, each host saves its own VMs
+The directory must not already exist. If `ns save` fails, minimega deletes the
+directory on the local node. In a cluster, each host saves its own VMs
 into its own files directory. `launch.mm` names the files with the `file:`
 prefix, so any host can fetch them from the host that holds them (see
 [File management](file.md)). If `<name>` is an absolute path, minimega uses it

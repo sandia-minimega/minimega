@@ -419,8 +419,8 @@ func TestTapDeleteAfterBridgeDestroy(t *testing.T) {
 	}
 }
 
-// Removing the output tap of a mirror, as "vm net disconnect" does, leaves the
-// mirror on its bridge, so clearing the mirrors must still delete it.
+// Removing the output tap of a mirror also removes the mirror. After an error
+// the mirror stays on its bridge, and clearing the mirrors tries again.
 func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -449,11 +449,10 @@ func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 			}
 			ns.Mirrors[tap] = true
 
+			t.Setenv("FAKE_TOOLS_FAIL", tt.fail)
 			if err := br.RemoveTap(tap); err != nil {
 				t.Fatal(err)
 			}
-
-			t.Setenv("FAKE_TOOLS_FAIL", tt.fail)
 			err = mirrorDelete(ns, Wildcard)
 
 			if want := "get mirror mirror-" + tap + " "; !strings.Contains(calls(), want) {
@@ -484,5 +483,57 @@ func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 				t.Errorf("mirror %v left on the bridge", tap)
 			}
 		})
+	}
+}
+
+// The bonds of a bridge were in a different order in each call.
+func TestBridgeBondsSorted(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl")
+
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	const name = "mmbonds_br"
+	t.Cleanup(func() {
+		if _, ok := bridges.Lookup(name); !ok {
+			return
+		}
+		if err := bridges.DestroyBridge(name); err != nil {
+			t.Errorf("destroy %v: %v", name, err)
+		}
+	})
+
+	br, err := bridges.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var bonds []string
+	for i := range 9 {
+		bond := fmt.Sprintf("mega_bond%d", i)
+		if err := br.RecoverBond(bond, map[string]int{}); err != nil {
+			t.Fatal(err)
+		}
+		bonds = append(bonds, bond+" ()")
+	}
+	want := fmt.Sprintf("%v", bonds)
+
+	c := &minicli.Command{StringArgs: map[string]string{"bridge": name}}
+	for range 10 {
+		resp := &minicli.Response{}
+		if err := cliBridge(&Namespace{Name: "ns"}, c, resp); err != nil {
+			t.Fatal(err)
+		}
+
+		var got string
+		for _, row := range resp.Tabular {
+			if row[0] == name {
+				got = row[5]
+			}
+		}
+		if got != want {
+			t.Fatalf("bonds of %v: %v, want %v", name, got, want)
+		}
 	}
 }

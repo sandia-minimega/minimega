@@ -217,9 +217,10 @@ the next start means that the socket is there. Start with one of these flags:
 - `-force` removes the socket and starts clean. It ignores the old state.
 
 Under systemd, set `MM_RECOVER=true` in `/etc/minimega/minimega.conf` for one
-restart. Then turn it off again, because a recovery that finds inconsistent
-state fails the start. The packaged file also sets `MM_FORCE=true`, and
-recovery still runs with both set. minimega recovers only KVM VMs.
+restart. Then turn it off again. The packaged file also sets `MM_FORCE=true`,
+and recovery still runs with both set. minimega recovers only KVM VMs. It logs
+and skips a VM that it cannot recover, and the process of that VM may still be
+running.
 
 If neither flag leaves a usable host, run `nuke`, as
 [chapter 9](09-save-replay-cleanup.md) describes. It kills what is left and
