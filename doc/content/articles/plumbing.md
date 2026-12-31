@@ -194,8 +194,13 @@ plumb a b
 plumb a c
 ```
 
-A pipeline runs until one of its stages closes. To stop it, clear the first
-pipe, which sends end of file down the chain, or remove the pipeline directly:
+A pipeline runs until its last stage ends. When a stage ends, minimega stops
+the stages before it, and the stages after it get end of file and finish their
+work. A pipe in the middle with a via on another node is the exception: the
+later stages lose the values that the via has not returned yet.
+
+To stop a pipeline, clear the first pipe, which sends end of file down the
+chain, or remove the pipeline directly, which stops every stage at once:
 
 ```minimega
 clear pipe foo
@@ -203,9 +208,9 @@ clear plumb minimega//foo sed -u s/foo/moo/ minimega//bar
 clear plumb
 ```
 
-`clear plumb` with a pipeline removes that pipeline, which you must write
-exactly as `plumb` lists it. With no arguments, `clear plumb` removes all
-pipelines.
+`clear plumb` with a pipeline removes that pipeline, which you write as `plumb`
+lists it or as you gave it to `plumb`. With no arguments, `clear plumb` removes
+all pipelines.
 
 !!! warning "Unguarded loops"
     A pipeline whose output reaches its own input forwards the same message

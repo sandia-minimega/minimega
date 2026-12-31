@@ -72,13 +72,13 @@ func newVNCTestServer(t *testing.T) (*httptest.Server, *sync.Map) {
 	}
 
 	var queries sync.Map
-	runTabularFunc = func(cmd *Command) []map[string]string {
+	runTabularFunc = func(cmd *Command) ([]map[string]string, error) {
 		queries.Store(cmd.Namespace+" "+strings.Join(cmd.Filters, " "), true)
-		return []map[string]string{{
+		return fakeVM(map[string]string{
 			"host":     "127.0.0.1",
 			"type":     "kvm",
 			"vnc_port": strconv.Itoa(port),
-		}}
+		})(cmd)
 	}
 
 	mux = http.NewServeMux()

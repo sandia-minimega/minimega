@@ -309,8 +309,6 @@ lib/minimega.py
 doc/content/reference/minimega.md
 doc/content/reference/minirouter.md
 
-*.got
-
 # Debian and RPM packaging temp files
 *.deb
 *.changes

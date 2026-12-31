@@ -120,7 +120,8 @@ The second argument is either a count or a name expression:
 
 Names can contain letters, digits, hyphens, underscores, and dots. A name cannot
 be an integer or the reserved word `all`, and it must be unique within the
-namespace across every host.
+namespace across every host. A container whose name is longer than 64
+characters needs a shorter `vm config hostname`.
 
 !!! warning "Use valid host names"
     A name must also be a valid host name of 2 to 253 characters: labels of

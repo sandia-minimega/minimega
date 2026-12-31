@@ -5,10 +5,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -149,6 +151,9 @@ example, to create a vxlan tunnel to another bridge with IP 10.0.0.1:
 
 	bridge tunnel vxlan mega_bridge 10.0.0.1
 
+'bridge trunk', 'bridge tunnel', and 'bridge config' create the bridge if it
+does not exist.
+
 To list the Open vSwitch mirrors on the bridges of this host, use 'bridge
 mirrors'. The list includes mirrors that minimega did not make, with the kind
 external. Open vSwitch applies at most 32 mirrors on a bridge. Tap mirrors and
@@ -201,7 +206,19 @@ func cliTap(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	return nil
 }
 
+// tapCreates holds the names of host taps whose "tap create" is still running:
+// the command deletes its tap by name on error, so no other may take the name.
+var tapCreates sync.Map
+
 func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	name := c.StringArgs["tap"]
+	if name != "" {
+		if _, ok := tapCreates.LoadOrStore(name, true); ok {
+			return fmt.Errorf("tap %v: an earlier \"tap create\" is still running", name)
+		}
+		defer tapCreates.Delete(name)
+	}
+
 	// Use the VLAN until the bridge stores the tap, see vlanUseLock
 	done := vlanUseLock.Use()
 	defer done()
@@ -213,10 +230,17 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	tap, err := hostTapCreate(ns.Name, b, c.StringArgs["tap"], vlan)
+	tap, err := hostTapCreate(ns.Name, b, name, vlan)
 	if err != nil {
 		return err
 	}
+	if name == "" {
+		tapCreates.Store(tap, true)
+		defer tapCreates.Delete(tap)
+	}
+
+	// add the name now, so that "clear tap" finds the tap while dhclient runs
+	ns.addName(ns.Taps, tap)
 
 	// The bridge lists the tap in HostTaps now, so do not wait for dhclient
 	done()
@@ -242,6 +266,11 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 	}
 
 	if err != nil {
+		if !ns.liveTap(tap) {
+			// another command deleted the tap
+			return err
+		}
+
 		// One of the above cases failed, try to clean up the tap
 		br, cerr := getBridge(b)
 		if cerr == nil {
@@ -251,14 +280,12 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 			// Welp, we're boned
 			log.Error("zombie host tap -- %v %v", tap, cerr)
 		}
-		writeHostTaps()
+		ns.delName(ns.Taps, tap)
+		writeState("taps", hostTapInfo)
 
 		// report why the tap was removed, not the result of the cleanup
 		return err
 	}
-
-	// need lock?
-	ns.Taps[tap] = true
 
 	resp.Response = tap
 
@@ -266,7 +293,7 @@ func cliTapCreate(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 }
 
 func cliTapMirror(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	br, err := getBridge(c.StringArgs["bridge"])
+	br, err := findBridge(c.StringArgs["bridge"])
 	if err != nil {
 		return err
 	}
@@ -278,8 +305,7 @@ func cliTapMirror(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	// need lock?
-	ns.Mirrors[dst] = true
+	ns.addName(ns.Mirrors, dst)
 
 	return nil
 }
@@ -321,17 +347,21 @@ func cliTapMirrorVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return fmt.Errorf("interfaces on different bridges: %v and %v", n1.Bridge, n2.Bridge)
 	}
 
-	br, err := getBridge(n1.Bridge)
+	br, err := findBridge(n1.Bridge)
 	if err != nil {
 		return err
+	}
+
+	// CreateMirror treats an empty name as the whole bridge
+	if n1.Tap == "" {
+		return errors.New("source tap is not on bridge")
 	}
 
 	if err := br.CreateMirror(n1.Tap, n2.Tap, ns.Name); err != nil {
 		return err
 	}
 
-	// need lock?
-	ns.Mirrors[n2.Tap] = true
+	ns.addName(ns.Mirrors, n2.Tap)
 
 	return nil
 }
@@ -346,12 +376,9 @@ func cliTapClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		return cliTapClearMirror(ns, c, resp)
 	}
 
-	// must be "clear tap", still need to clear mirrors
-	if err := mirrorDelete(ns, Wildcard); err != nil {
-		return err
-	}
-
-	return hostTapDelete(ns, Wildcard)
+	// must be "clear tap", still need to clear mirrors. Delete the taps even if
+	// a mirror fails.
+	return errors.Join(mirrorDelete(ns, Wildcard), hostTapDelete(ns, Wildcard))
 }
 
 func cliTapClearMirror(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -391,9 +418,17 @@ func cliBridge(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 
 	// Get the specified bridge. If we're listing the bridges, we'll get the
 	// default bridge which should be fine.
-	br, err := getBridge(c.StringArgs["bridge"])
+	get := getBridge
+	if c.BoolArgs["destroy"] || c.BoolArgs["notrunk"] || c.BoolArgs["notunnel"] {
+		get = findBridge
+	}
+
+	br, err := get(c.StringArgs["bridge"])
 	if err != nil {
-		return err
+		// DestroyBridge also finishes an earlier destroy that failed
+		if _, ok := bridges.Lookup(c.StringArgs["bridge"]); !ok || !c.BoolArgs["destroy"] {
+			return err
+		}
 	}
 
 	if c.BoolArgs["trunk"] {
@@ -412,7 +447,13 @@ func cliBridge(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	} else if c.BoolArgs["config"] {
 		return br.Config(c.StringArgs["config"])
 	} else if c.BoolArgs["destroy"] {
-		return bridges.DestroyBridge(c.StringArgs["bridge"])
+		err := bridges.DestroyBridge(c.StringArgs["bridge"])
+
+		// the taps can be gone even if the destroy failed
+		writeState("bridges", bridgeInfo)
+		writeState("taps", hostTapInfo)
+
+		return err
 	}
 
 	// Must want to list bridges
@@ -432,6 +473,8 @@ func cliBridge(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		for k, v := range info.Bonds {
 			bonds = append(bonds, fmt.Sprintf("%s (%s)", k, strings.Join(v, " ")))
 		}
+
+		sort.Strings(bonds)
 
 		row := []string{
 			info.Name,
@@ -456,8 +499,7 @@ func cliTapSuggest(ns *Namespace, prefix string) []string {
 		res = append(res, Wildcard)
 	}
 
-	// TODO: need lock?
-	for tap := range ns.Taps {
+	for _, tap := range ns.listNames(ns.Taps) {
 		if strings.HasPrefix(tap, prefix) {
 			res = append(res, tap)
 		}

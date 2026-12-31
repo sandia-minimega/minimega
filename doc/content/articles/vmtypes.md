@@ -98,6 +98,20 @@ taps. Then it starts QEMU and connects to its QMP socket. If the connection
 fails, the VM enters `ERROR` with the output of QEMU in the `error` tag.
 Otherwise, the VM stays in `BUILDING` until you `vm start` it.
 
+### When QEMU does not answer
+
+minimega waits up to 1 minute for QEMU to answer most commands, and up to 10
+minutes for a start, a stop, a save, and most `vm qmp` commands. Then the
+command fails with `QEMU did not answer`, and a start or a stop leaves the state
+of the VM unchanged.
+
+QEMU can still run the command later. Until it answers, other commands that
+need QEMU fail with `QEMU is busy`. Once it answers, repeat the start or the
+stop to correct the state. `vm kill` ends a VM that does not answer.
+
+A launch, a memory dump, and an HMP command through `vm qmp` have no limit, and
+`vm kill` waits for them.
+
 ### QMP access
 
 `vm qmp <name> '<json>'` sends any QMP command to a VM's monitor and returns the
@@ -211,6 +225,11 @@ vm config qemu-append -semihosting -semihosting-config enable=on,target=native
 not an external runtime. Each container gets its own PID, network, mount, and
 IPC namespaces, a chroot into a root filesystem, cgroup limits, and a reduced
 set of root capabilities.
+
+!!! warning "A container isolates less than a KVM VM"
+    A container shares the kernel of the host and has no user namespace, and
+    its root user keeps capabilities such as `CAP_NET_ADMIN`, `CAP_MKNOD`, and
+    `CAP_DAC_READ_SEARCH`. Use a KVM VM for code that you do not trust.
 
 A container needs at least a root filesystem (`vm config filesystem`) with the
 usual top-level directories (for example `/dev`, `/proc`, and `/sys`). It also
@@ -331,8 +350,10 @@ the container and then waits, frozen through its cgroup, with the VM in
 `BUILDING`. `vm start` thaws the cgroup, and the shim execs `init`. `vm stop`
 freezes the whole container again.
 
-Each container exposes a console on a local TCP port (the `console_port` column
-of `vm info`), which miniweb uses for its browser terminal. A miniccc client
+Each container exposes a console on a TCP port of its host (the `console_port`
+column of `vm info`), which miniweb uses for its browser terminal. The port
+listens on all addresses of the host and needs no login (see
+[Security considerations](security.md#vm-consoles)). A miniccc client
 inside a container talks to minimega over a Unix socket (`cc` in the container's
 root). See [Command and Control (cc)](cc.md).
 

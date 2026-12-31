@@ -97,6 +97,7 @@ all three where a path differs.
     ```bash
     docker pull ghcr.io/sandia-minimega/minimega:latest
     docker run -d --name minimega --privileged --cap-add ALL --network host \
+      --stop-timeout 60 \
       -v /dev:/dev -v /lib/modules:/lib/modules:ro -v /tmp/minimega:/tmp/minimega \
       ghcr.io/sandia-minimega/minimega:latest
     ```

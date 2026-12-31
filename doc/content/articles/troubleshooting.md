@@ -41,8 +41,8 @@ the `-base` value usually does not match the base directory of the daemon.
 - Check that the disk is not full. `-level debug` on a busy host writes a lot
   of data, and `log level error` at runtime turns it down.
 - Read the log around the crash. If you started minimega with `-panic`, it
-  dumps goroutine stacks when it stops on SIGINT or SIGTERM, but not on `quit`.
-  A bug report needs those stacks.
+  dumps goroutine stacks when it stops on SIGINT, SIGTERM, or SIGHUP, but not on
+  `quit`. A bug report needs those stacks.
 - Restart with `-recover` to pick up VMs that are still running.
 - If the host is in a bad state, use `nuke`. It kills every QEMU and container
   that minimega started, removes its taps and bridges, deletes the base
@@ -136,8 +136,8 @@ other server is most often a system-wide `dnsmasq` or the one that
 NetworkManager starts. Find the owner with `ss -ulpn 'sport = :53'`. The stub
 of systemd-resolved listens only on `127.0.0.53` and usually coexists.
 
-`dnsmasq start` still succeeds. After dnsmasq exits, minimega logs its error
-message at the default error level.
+`dnsmasq start` then returns the error message of dnsmasq. If dnsmasq exits
+later, minimega logs its error message at the default error level.
 
 ### The mesh does not form
 

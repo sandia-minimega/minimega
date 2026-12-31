@@ -289,11 +289,11 @@ of the description, down to a single entry:
 - `clear router router dhcp 10.0.1.0 static 00:00:00:00:02:01`
 - `clear router router2 route ospf 0`
 
-`clear router router2` empties the description of one router, except its
-gateway, upstream DNS server, and log level, and `clear router` forgets every
-router in the namespace. Clearing edits only the description. To make the
-router match, commit the change, or, as chapter 9 shows, tear the namespace
-down and rebuild it from a script.
+`clear router router2` empties the description of one router and resets its
+log level to `error`, and `clear router` forgets every router in the
+namespace. Clearing edits only the description. To make the router match,
+commit the change, or, as chapter 9 shows, tear the namespace down and rebuild
+it from a script.
 
 ## The script
 

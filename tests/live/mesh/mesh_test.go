@@ -5,25 +5,29 @@
 //go:build live
 
 // Package mesh checks a namespace that spans two minimega nodes (see
-// topology.mm and setup.sh): scheduling onto the peer and a tar: container
-// filesystem that only the first node has.
+// topology.mm and setup.sh): scheduling onto the peer, a tar: container
+// filesystem that only the first node has, and a named pipe between guests on
+// different nodes. It also runs chapter 20 of the training course.
 package mesh
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/sandia-minimega/minimega/v2/tests/live/harness"
 )
 
-const head = "minimega"
+const head = "node1"
 
 var (
-	peer      = envOr("LIVE_PEER_HOST", "minimega-peer")
+	peer      = envOr("LIVE_PEER_HOST", "node2")
 	peerFiles = os.Getenv("LIVE_PEER_FILES")
 )
 
@@ -63,6 +67,9 @@ func TestLive(t *testing.T) {
 		p("Placement", testPlacement, "Namespace"),
 		p("PeerExtracted", testPeerExtracted, "Placement"),
 		p("Running", testRunning, "Placement"),
+		p("CCPipe", testCCPipe, "Running"),
+		p("Clusters", testClusters, "Mesh"),
+		p("ClustersClear", testClustersClear, "Clusters"),
 		p("ClearNamespace", testClearNamespace),
 	})
 }
@@ -85,11 +92,9 @@ func testMesh(t *testing.T) {
 }
 
 func testNamespace(t *testing.T) {
-	hosts := harness.MustText(t, "ns hosts")
-	for _, h := range []string{head, peer} {
-		if !strings.Contains(hosts, h) {
-			t.Errorf("ns hosts = %q, missing %v", hosts, h)
-		}
+	// the short form of node1 and node2
+	if got, want := strings.TrimSpace(harness.MustText(t, "ns hosts")), "node[1-2]"; got != want {
+		t.Errorf("ns hosts = %q, want %q", got, want)
 	}
 }
 
@@ -164,23 +169,85 @@ func testRunning(t *testing.T) {
 	})
 }
 
+// testCCPipe checks that a guest on the first node gets each line that a guest
+// on the peer writes to a named pipe, one time and in order.
+func testCCPipe(t *testing.T) {
+	const (
+		pipe   = "live-mesh"
+		reader = "ct-head1"
+		writer = "ct-peer1"
+		count  = 1000
+		out    = "/tmp/live-mesh.txt"
+	)
+
+	// this ends the reader, so that the test can run again on the same VMs
+	t.Cleanup(func() { harness.Run("clear pipe " + pipe) })
+
+	// These wait for no response (0): a client answers with its next heartbeat,
+	// and the harness reads only the responses on the first node.
+	harness.CCRun(t, "name="+reader, fmt.Sprintf(`background stdin=%v sh -c "cat > %v"`, pipe, out), 0, time.Minute)
+
+	// a pipe drops a line that has no reader
+	harness.Eventually(t, time.Minute, time.Second, func() error {
+		rows := harness.MustTable(t, "pipe")
+		for _, r := range rows {
+			if r["host"] == head && r["name"] == harness.Namespace+"//"+pipe && r["readers"] == "1" {
+				return nil
+			}
+		}
+		return fmt.Errorf("pipe = %v, want one reader of %v on %v", rows, pipe, head)
+	})
+
+	harness.CCRun(t, "name="+writer, fmt.Sprintf("exec stdout=%v seq %d", pipe, count), 0, time.Minute)
+
+	// wait up to one minute in the guest for the lines, and print what is there
+	text := harness.CCOK(t, reader, fmt.Sprintf("for i in $(seq 300); do test $(wc -l < %[1]v) -ge %[2]d && break; sleep 0.2; done; cat %[1]v", out, count))
+
+	var want []string
+	for i := 1; i <= count; i++ {
+		want = append(want, strconv.Itoa(i))
+	}
+	if diff := cmp.Diff(want, strings.Fields(text)); diff != "" {
+		t.Errorf("lines on %v (-want +got):\n%s", reader, diff)
+	}
+}
+
 func testClearNamespace(t *testing.T) {
+	// namespaceOn tells for each node if it has the namespace. A node that does
+	// not answer, for example because it left the mesh, is not in the result.
+	namespaceOn := func() (map[string]bool, error) {
+		on := map[string]bool{}
+		for _, cmd := range []string{"namespace", "mesh send all namespace"} {
+			resps, err := harness.Raw(cmd)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range harness.ToRows(resps) {
+				on[r["host"]] = on[r["host"]] || r["namespace"] == harness.Namespace
+			}
+		}
+		return on, nil
+	}
+
+	on, err := namespaceOn()
+	if err != nil {
+		t.Error(err)
+	} else if diff := cmp.Diff(map[string]bool{head: true, peer: true}, on); diff != "" {
+		t.Errorf("nodes with namespace %v before the clear (-want +got):\n%s", harness.Namespace, diff)
+	}
+
 	if _, err := harness.Raw("clear namespace " + harness.Namespace); err != nil {
 		t.Fatalf("clear namespace: %v", err)
 	}
 
 	// clearing the namespace on the first node clears it on the peer too
 	harness.Eventually(t, time.Minute, 2*time.Second, func() error {
-		for _, cmd := range []string{"namespace", "mesh send all namespace"} {
-			resps, err := harness.Raw(cmd)
-			if err != nil {
-				return err
-			}
-			for _, r := range harness.ToRows(resps) {
-				if r["namespace"] == harness.Namespace {
-					return fmt.Errorf("namespace %v still exists on %v", harness.Namespace, r["host"])
-				}
-			}
+		on, err := namespaceOn()
+		if err != nil {
+			return err
+		}
+		if diff := cmp.Diff(map[string]bool{head: false, peer: false}, on); diff != "" {
+			return fmt.Errorf("nodes with namespace %v (-want +got):\n%s", harness.Namespace, diff)
 		}
 		return nil
 	})

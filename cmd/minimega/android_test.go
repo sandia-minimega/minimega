@@ -301,7 +301,10 @@ func TestAndroidEmulatorArgs(t *testing.T) {
 
 	vm.ConsolePort = 5554
 
-	args := vm.emulatorArgs("/tmp/android-emulator.log")
+	args, err := vm.emulatorArgs("/tmp/android-emulator.log")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	wantPrefix := []string{
 		"-avd", "Pixel_9a",
@@ -350,7 +353,10 @@ func TestAndroidEmulatorArgsAddsGRPCWhenPortSet(t *testing.T) {
 	vm.ConsolePort = 5554
 	vm.GRPCPort = 8554
 
-	args := vm.emulatorArgs("/tmp/android-emulator.log")
+	args, err := vm.emulatorArgs("/tmp/android-emulator.log")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if !containsArgPair(args, "-grpc", "8554") {
 		t.Fatalf("expected -grpc 8554 in args: %#v", args)
@@ -368,7 +374,10 @@ func TestAndroidEmulatorArgsNoGRPCWhenPortZero(t *testing.T) {
 
 	vm.ConsolePort = 5554
 
-	args := vm.emulatorArgs("/tmp/android-emulator.log")
+	args, err := vm.emulatorArgs("/tmp/android-emulator.log")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if containsArg(args, "-grpc") {
 		t.Fatalf("did not expect -grpc in args before launch: %#v", args)
@@ -630,35 +639,6 @@ func TestAndroidConfigString(t *testing.T) {
 	}
 }
 
-func TestConflictsKVMDisks(t *testing.T) {
-	cfg := testAndroidConfig()
-	vm, err := NewAndroid("phone0", DefaultNamespace, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vm.lock.Unlock()
-
-	vm.Disks = DiskConfigs{{Path: "/tmp/disk.qcow2"}}
-	vm.Snapshot = false
-	if err := vm.conflictsKVMDisks(DiskConfigs{}, false); err != nil {
-		t.Fatalf("no disks should not conflict: %v", err)
-	}
-
-	vm.Snapshot = true
-	if err := vm.conflictsKVMDisks(DiskConfigs{{Path: "/tmp/disk.qcow2"}}, true); err != nil {
-		t.Fatalf("both snapshot should not conflict: %v", err)
-	}
-
-	vm.Snapshot = false
-	if err := vm.conflictsKVMDisks(DiskConfigs{{Path: "/tmp/disk.qcow2"}}, true); err == nil {
-		t.Fatal("same path without both snapshot should conflict")
-	}
-
-	if err := vm.conflictsKVMDisks(DiskConfigs{{Path: "/tmp/other.qcow2"}}, false); err != nil {
-		t.Fatalf("different paths should not conflict: %v", err)
-	}
-}
-
 func TestValidateAndroidLaunchConfigNoAVD(t *testing.T) {
 	err := validateAndroidLaunchConfig(AndroidConfig{})
 	if err == nil {
@@ -764,7 +744,11 @@ fi
 	if vm.Disks[0].SnapshotPath == "" {
 		t.Fatal("relaunch skipped the disk snapshot")
 	}
-	for _, a := range vm.androidQEMUArgs() {
+	args, err := vm.androidQEMUArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range args {
 		if strings.Contains(a, base) {
 			t.Fatalf("qemu args reference base image %q: %v", base, a)
 		}

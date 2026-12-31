@@ -8,13 +8,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // rawUpdate returns a FramebufferUpdate with one Raw rectangle of the given
@@ -69,6 +73,11 @@ func TestVNCClient(t *testing.T) {
 	}
 	if u.Rects != 2 || u.Pixels != 2 || u.Colors != 2 || u.CutTexts != 2 {
 		t.Errorf("update = %+v, want 2 rectangles, 2 pixels, 2 colors, 2 cut texts", u)
+	}
+	// Bug: only a websocket had a time limit.
+	polltest.Within(t, "ReadUpdate", func() { _, err = v.ReadUpdate(10 * time.Millisecond) })
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("no update: %v, want %v", err, os.ErrDeadlineExceeded)
 	}
 	b := <-got
 	if string(b[:12]) != "RFB 003.008\n" || b[12] != 0 || b[16] != 32 || b[19] != 1 {
@@ -150,5 +159,28 @@ func TestKBFile(t *testing.T) {
 	}
 	if _, err := KBFile("A", time.Millisecond); err == nil {
 		t.Error("upper case: want an error")
+	}
+}
+
+// Bug: a negative chunk length was a panic, and a wrong rectangle header asked for 17 GB.
+func TestReadFBRecordingErrors(t *testing.T) {
+	big := append([]byte{0, 0, 0, 1}, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0)
+	for name, tc := range map[string]struct{ data, want string }{
+		"negative length": {"0 -1\r\nx\r\n", "chunk with no data"},
+		"no length":       {"0 0\r\n\r\n", "chunk with no data"},
+		"no header":       {"x\r\n", "chunk header"},
+		"large rectangle": {fmt.Sprintf("0 %d\r\n%s\r\n", len(big), big), "rectangle 0 has 65535x65535 pixels"},
+	} {
+		var b bytes.Buffer
+		z := gzip.NewWriter(&b)
+		io.WriteString(z, tc.data)
+		z.Close()
+		path := filepath.Join(t.TempDir(), "x.fb")
+		if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if rec, err := ReadFBRecording(path); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %+v, %v, want %q", name, rec, err, tc.want)
+		}
 	}
 }

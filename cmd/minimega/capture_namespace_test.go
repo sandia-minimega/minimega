@@ -27,6 +27,7 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/pcapfile"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 
 	"github.com/gopacket/gopacket/pcapgo"
 )
@@ -67,6 +68,10 @@ func TestParseNSCaptureOptions(t *testing.T) {
 		{"maxsize=1T"},
 		{"colour=blue"},
 		{"vlans=0"},
+		{"novalue"},
+		{"=blue"},
+		{"snaplen=99", "snaplen=99"},
+		{"format=pcapng", "attribute=vm"},
 	} {
 		if _, err := parseNSCaptureOptions(ns, opts, false); err == nil {
 			t.Errorf("options %q did not fail", opts)
@@ -196,23 +201,6 @@ func TestPortTableVMIface(t *testing.T) {
 	}
 }
 
-func TestNSCapturePatterns(t *testing.T) {
-	for in, want := range map[string]string{
-		"capture pcap namespace":                     "",
-		"capture pcap namespace exp/files/a.pcap":    "exp/files/a.pcap",
-		"capture pcap delete namespace all":          "",
-		`capture pcap namespace a.pcap filter="tcp"`: "a.pcap",
-	} {
-		c, err := minicli.Compile(in)
-		if err != nil || c == nil {
-			t.Fatalf("Compile(%q): %v", in, err)
-		}
-		if c.StringArgs["filename"] != want {
-			t.Errorf("%q: filename %q", in, c.StringArgs["filename"])
-		}
-	}
-}
-
 // TestNSCaptureInProcess runs a capture with this node as head and member:
 // member streams send through the local sender, the head merges and stops.
 func TestNSCaptureInProcess(t *testing.T) {
@@ -277,7 +265,7 @@ func TestNSCaptureInProcess(t *testing.T) {
 		return hc.sum.Packets == 100
 	})
 
-	rows := nsCaptureStopHead(ns, "1", 10*time.Second)
+	rows, _ := nsCaptureStopHead(ns, "1", 10*time.Second)
 	if len(rows) != 3 || rows[0][3] != "stopped" || rows[0][5] != "100" {
 		t.Fatalf("final rows %q", rows)
 	}
@@ -294,6 +282,11 @@ func TestNSCaptureInProcess(t *testing.T) {
 	case <-m.done:
 	case <-time.After(5 * time.Second):
 		t.Error("member did not stop on OpStop")
+	}
+	for br, s := range m.streams {
+		if err := s.stream.Close(); err != nil {
+			t.Errorf("stream of %v after a normal stop: %v", br, err)
+		}
 	}
 
 	data, err := os.ReadFile(path)
@@ -440,7 +433,7 @@ func TestNSCaptureStopHeadParallel(t *testing.T) {
 	}
 
 	start := time.Now()
-	rows := nsCaptureStopHead(ns, Wildcard, 300*time.Millisecond)
+	rows, _ := nsCaptureStopHead(ns, Wildcard, 300*time.Millisecond)
 	if d := time.Since(start); d > 600*time.Millisecond {
 		t.Errorf("stop of 3 captures took %v, want about 300ms", d)
 	}
@@ -512,9 +505,10 @@ type flakySender struct {
 	mu     sync.Mutex
 	fails  int
 	bodies []interface{}
+	hosts  []string // of each body
 }
 
-func (f *flakySender) Send(_ string, body interface{}) error {
+func (f *flakySender) Send(host string, body interface{}) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -522,7 +516,7 @@ func (f *flakySender) Send(_ string, body interface{}) error {
 		f.fails--
 		return errors.New("no route")
 	}
-	f.bodies = append(f.bodies, body)
+	f.bodies, f.hosts = append(f.bodies, body), append(f.hosts, host)
 	return nil
 }
 
@@ -541,6 +535,7 @@ func TestNSCaptureMemberFinalRetry(t *testing.T) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	stopTestMember(t, m)
 	m.requestStop("")
 
 	select {
@@ -774,7 +769,7 @@ func TestNSCaptureDelHosts(t *testing.T) {
 	}
 
 	del("ghost")
-	rows := nsCaptureStopHead(ns.Name, "1", 3*time.Second)
+	rows, _ := nsCaptureStopHead(ns.Name, "1", 3*time.Second)
 	if len(rows) == 0 || rows[0][3] != nscapture.StateStopped {
 		t.Errorf("final rows %q, want a stopped capture", rows)
 	}
@@ -817,6 +812,35 @@ func headBatch(hc *headCapture, gen, seq uint64, through time.Time, times ...tim
 	}
 
 	return b
+}
+
+// TestNSCaptureLogsID checks that the warning about malformed batches has the
+// id of the capture.
+func TestNSCaptureLogsID(t *testing.T) {
+	ring := log.NewRing(256)
+	log.AddLogRing(t.Name(), ring, log.WARN)
+	t.Cleanup(func() { log.DelLogger(t.Name()) })
+
+	setTestHostname()
+	ns := "nscapture-logs-id"
+	hc := newTestHead(t, ns, 4, []string{hostname})
+
+	now := time.Now()
+	b := headBatch(hc, 0, 1, now, now)
+	b.Data = b.Data[:20]
+	hc.inbox <- b
+	endTestHead(hc, hostname)
+	hc.signalStop()
+	select {
+	case <-hc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the capture did not stop")
+	}
+
+	want := "namespace capture 4 of " + ns + ": malformed or skipped batches of " + hostname + "/br_a: 1"
+	if got := strings.Join(ring.Dump(), ""); !strings.Contains(got, want) {
+		t.Errorf("warnings in the log: %q, want %q", got, want)
+	}
 }
 
 // TestNSCaptureReAddHost checks that a host that ns del-hosts removed and ns
@@ -891,7 +915,7 @@ func TestNSCaptureReAddHost(t *testing.T) {
 		t.Errorf("streams %q, want %q", streams, want)
 	}
 
-	rows := nsCaptureStopHead(ns, "1", 5*time.Second)
+	rows, _ := nsCaptureStopHead(ns, "1", 5*time.Second)
 	if len(rows) < 2 || rows[0][3] != nscapture.StateStopped || rows[0][5] != "2" || rows[1][3] != nscapture.StateStopped {
 		t.Errorf("final rows %q, want a stopped capture and stream with 2 packets", rows)
 	}
@@ -965,6 +989,7 @@ func TestNSCaptureMemberStopUnreachableHead(t *testing.T) {
 	old := nsCaptureSender
 	nsCaptureSender = sender
 	t.Cleanup(func() { nsCaptureSender = old })
+	var m *memberCapture
 	// let the retry loop of the final batch succeed, so that its goroutine ends
 	t.Cleanup(func() {
 		sender.mu.Lock()
@@ -976,9 +1001,10 @@ func TestNSCaptureMemberStopUnreachableHead(t *testing.T) {
 			defer sender.mu.Unlock()
 			return len(sender.bodies) > 0
 		})
+		m.wait()
 	})
 
-	m := &memberCapture{
+	m = &memberCapture{
 		key:     memberKey{ns: "nscapture-unreachable", head: "gone", id: 1, token: 5},
 		opts:    nsCaptureOptions{token: 5},
 		streams: map[string]*memberStream{},
@@ -1034,6 +1060,7 @@ func TestNSCaptureShutdownFailedStream(t *testing.T) {
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
 	}
+	stopTestMember(t, m)
 	m.requestStop("")
 	<-m.done
 
@@ -1141,7 +1168,7 @@ func TestNSCaptureStopKeepsTail(t *testing.T) {
 		}
 	}
 
-	rows := nsCaptureStopHead(hc.ns, "1", 10*time.Second)
+	rows, _ := nsCaptureStopHead(hc.ns, "1", 10*time.Second)
 	if len(rows) == 0 || rows[0][3] != nscapture.StateStopped || rows[0][5] != "100" {
 		t.Fatalf("final rows %q, want 100 packets", rows)
 	}

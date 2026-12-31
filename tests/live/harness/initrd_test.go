@@ -11,7 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
@@ -85,5 +88,64 @@ func TestInitrdWithFile(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(out, "etc", "live.role"))
 	if err != nil || string(data) != "router\n" {
 		t.Errorf("unpacked file = %q, %v", data, err)
+	}
+}
+
+// TestStageCourseImages checks the names and the content of the images of the
+// course, and that the end of the test removes them.
+func TestStageCourseImages(t *testing.T) {
+	old := MMFiles
+	t.Cleanup(func() { MMFiles = old })
+	MMFiles = t.TempDir()
+
+	live := filepath.Join(MMFiles, "live")
+	if err := os.Mkdir(live, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"kernel", "initrd"} {
+		if err := os.WriteFile(filepath.Join(live, "live."+name), []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stage", func(t *testing.T) {
+		StageCourseImages(t)
+
+		got := map[string]string{}
+		for _, name := range []string{"miniccc.kernel", "miniccc.initrd", "minirouter.kernel", "minirouter.initrd"} {
+			data, err := os.ReadFile(filepath.Join(MMFiles, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got[name] = string(data)
+		}
+
+		// only the router has a second archive, at the next multiple of 4 bytes
+		second, ok := strings.CutPrefix(got["minirouter.initrd"], "initrd\x00\x00")
+		if !ok {
+			t.Fatalf("minirouter.initrd = %q, want the initrd and one more archive", got["minirouter.initrd"])
+		}
+		zr, err := gzip.NewReader(strings.NewReader(second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		role, err := io.ReadAll(zr)
+		if want := cpioArchive("etc/live.role", []byte("router\n")); err != nil || !bytes.Equal(role, want) {
+			t.Errorf("the second archive of minirouter.initrd is %q, %v, want %q", role, err, want)
+		}
+		delete(got, "minirouter.initrd")
+
+		want := map[string]string{"miniccc.kernel": "kernel", "miniccc.initrd": "initrd", "minirouter.kernel": "kernel"}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("images of the course (-want +got):\n%s", diff)
+		}
+	})
+
+	entries, err := os.ReadDir(MMFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "live" {
+		t.Errorf("files after the test = %v, want only the folder live", entries)
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	"github.com/sandia-minimega/minimega/v2/pkg/miniclient"
@@ -124,13 +123,20 @@ Pipes in other namespaces can be referenced with the syntax <namespace>//<pipe>.
 	},
 }
 
-func plumberStart(node *meshage.Node) {
+func plumberStart(node meshNode) {
 	plumber = miniplumber.New(node)
 }
 
 func cliPlumbLocal(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	args := append([]string{c.StringArgs["src"]}, c.ListArgs["dst"]...)
+	args := fqnsPipeline(ns, append([]string{c.StringArgs["src"]}, c.ListArgs["dst"]...))
 
+	log.Debug("got plumber production: %v", args)
+
+	return plumber.Plumb(args...)
+}
+
+// fqnsPipeline adds the namespace to each pipe of a pipeline, in place.
+func fqnsPipeline(ns *Namespace, args []string) []string {
 	for i, e := range args {
 		// file:// terminals are passed through as-is
 		if strings.HasPrefix(e, "file://") {
@@ -141,17 +147,18 @@ func cliPlumbLocal(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		// format AND doesn't exist in the path, then it must be a pipe
 		// in this namespace.
 		if fqnsPipe(ns, e) != e {
-			f := fieldsQuoteEscape("\"", e)
-			_, err := exec.LookPath(f[0])
+			f, err := miniplumber.Fields(e)
+			if err != nil || len(f) == 0 {
+				continue // Plumb rejects it
+			}
+			_, err = exec.LookPath(f[0])
 			if err != nil {
 				args[i] = fqnsPipe(ns, e)
 			}
 		}
 	}
 
-	log.Debug("got plumber production: %v", args)
-
-	return plumber.Plumb(args...)
+	return args
 }
 
 func cliPlumbBroadcast(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -174,7 +181,12 @@ func cliPlumbBroadcast(ns *Namespace, c *minicli.Command, resp *minicli.Response
 // TODO: only clear pipelines in this namespace
 func cliPlumbClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if pipeline, ok := c.ListArgs["pipeline"]; ok {
-		return plumber.PipelineDelete(pipeline...)
+		// first try the text that plumb lists, which has no quotes
+		err := plumber.PipelineDelete(pipeline...)
+		if err != nil && plumber.PipelineDelete(fqnsPipeline(ns, pipeline)...) == nil {
+			return nil
+		}
+		return err
 	} else {
 		return plumber.PipelineDeleteAll()
 	}
@@ -239,19 +251,10 @@ func cliPipeClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 	pipe = fqnsPipe(ns, pipe)
 
 	if c.BoolArgs["mode"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Mode(pipe, miniplumber.MODE_ALL)
 	} else if c.BoolArgs["log"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Log(pipe, false)
 	} else if c.BoolArgs["via"] {
-		if !ok {
-			return fmt.Errorf("no such pipe: %v", pipe)
-		}
 		plumber.Via(pipe, []string{})
 	} else {
 		if ok {

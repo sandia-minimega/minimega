@@ -5,10 +5,13 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -48,7 +51,7 @@ var (
 	f_report        = flag.Duration("report", time.Duration(10*time.Second), "time between reports, set to 0 to disable")
 	f_httpTLSCert   = flag.String("httptlscert", "", "file containing public certificate for TLS")
 	f_httpTLSKey    = flag.String("httptlskey", "", "file containing private key for TLS")
-	f_tlsVersion    = flag.String("tlsversion", "", "Select a TLS version for the client: tls1.0, tls1.1, tls1.2")
+	f_tlsVersion    = flag.String("tlsversion", "", "Select a TLS version for the client: tls1.0, tls1.1, tls1.2, tls1.3")
 
 	// See main for registering with flag
 	f_httpImageSize = DefaultFileSize
@@ -57,6 +60,19 @@ var (
 	hosts map[string]string
 	keys  []string
 )
+
+// tlsVersions maps the values of -tlsversion. 0 means no limit.
+var tlsVersions = map[string]uint16{
+	"":       0,
+	"tls1.0": tls.VersionTLS10,
+	"tls1.1": tls.VersionTLS11,
+	"tls1.2": tls.VersionTLS12,
+	"tls1.3": tls.VersionTLS13,
+}
+
+// stopWait is how long main gives the services to stop. A DNS query can take
+// 2 seconds.
+var stopWait = 3 * time.Second
 
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage: %s [flags] target(s)\n", os.Args[0])
@@ -79,9 +95,12 @@ func main() {
 	flag.Parse()
 
 	sig := make(chan os.Signal, 1024)
-	signal.Notify(sig, syscall.SIGINT)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
 	log.Init()
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
 
 	dns := false
 	if *f_dns || *f_dnsv4 || *f_dnsv6 {
@@ -99,9 +118,16 @@ func main() {
 		log.Fatalln("must provide both TLS cert & private key")
 	}
 
+	if _, ok := tlsVersions[*f_tlsVersion]; !ok {
+		log.Fatal("unknown TLS version %v", *f_tlsVersion)
+	}
+
 	// make sure mean and variance are > 0
 	if *f_mean < 0 || *f_stddev < 0 || *f_min < 0 || *f_max < 0 {
 		log.Fatalln("mean, standard deviation, min, and max must be > 0")
+	}
+	if *f_report < 0 {
+		log.Fatalln("time between reports must be >= 0")
 	}
 
 	var err error
@@ -122,7 +148,7 @@ func main() {
 		log.Debugln("disabling reports")
 	} else {
 		log.Debug("enabling reports every %v", *f_report)
-		go report(*f_report)
+		go report(ctx, *f_report)
 	}
 
 	var protocol string
@@ -136,62 +162,89 @@ func main() {
 		log.Fatalln("you must enable at least one of IPv4 or IPv6")
 	}
 
+	var services sync.WaitGroup
+	run := func(service func(ctx context.Context, protocol string)) {
+		services.Add(1)
+		go func() {
+			defer services.Done()
+			service(ctx, protocol)
+		}()
+	}
+
 	// start services
 	if dns {
 		if *f_serve {
-			go dnsServer()
+			run(dnsServer)
 		} else {
-			go dnsClient()
+			run(dnsClient)
 		}
 	}
 	if *f_http {
 		if *f_serve {
-			go httpServer(protocol)
+			run(httpServer)
 		} else {
-			go httpClient(protocol)
+			run(httpClient)
 		}
 	}
 	if *f_https {
 		if *f_serve {
-			go httpTLSServer(protocol)
+			run(httpTLSServer)
 		} else {
-			go httpTLSClient(protocol)
+			run(httpTLSClient)
 		}
 	}
 	if *f_irc {
 		if *f_serve {
-			go ircServer()
+			run(ircServer)
 		} else {
-			go ircClient()
+			run(ircClient)
 		}
 	}
 	if *f_ftp {
 		if *f_serve {
-			go ftpServer()
+			// the FTPS server uses the same port and also serves FTP clients
+			if !*f_ftps {
+				run(ftpServer)
+			}
 		} else {
-			go ftpClient()
+			run(ftpClient)
 		}
 	}
 	if *f_ftps {
 		if *f_serve {
-			go ftpsServer()
+			run(ftpsServer)
 		} else {
-			go ftpsClient()
+			run(ftpsClient)
 		}
 	}
 	if *f_ssh {
 		if *f_serve {
-			go sshServer(protocol)
+			run(sshServer)
 		} else {
-			go sshClient(protocol)
+			run(sshClient)
 		}
 	}
 	if *f_smtp {
 		if *f_serve {
-			go smtpServer(protocol)
+			run(smtpServer)
 		} else {
-			go smtpClient(protocol)
+			run(smtpClient)
 		}
 	}
+
 	<-sig
+	stop()
+
+	stopped := make(chan struct{})
+	go func() {
+		services.Wait()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-sig:
+	case <-time.After(stopWait):
+		log.Warn("some services did not stop within %v", stopWait)
+	}
 }

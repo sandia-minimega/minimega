@@ -180,7 +180,7 @@ minimega condenses those names back to `node[01-10]`.
 | `clear log` | resets logging |
 | `clear history` | empties the history |
 | `clear namespace <name>` | destroys a namespace |
-| `clear all` | destroys every namespace and its VMs, stops every dnsmasq server, and clears VLAN settings, pipes, plumbing, deploy flags, and the history |
+| `clear all` | destroys every namespace and its VMs on every node in the mesh, stops every dnsmasq server, and clears VLAN settings, pipes, plumbing, deploy flags, and the history |
 
 ## Command files
 
@@ -245,8 +245,11 @@ sudo minimega -namespace lab -e vm start all
 
 If arguments contain spaces or characters that the shell expands, quote them
 for the shell. `-e` joins its arguments with the quoting that minimega
-expects. A command file cannot express loops and branching, so put those in a
-shell script that calls `-e` repeatedly:
+expects. A single argument is a whole command, as in `-e "$line"`. The exit
+status is 0 even when the command returns an error, and 1 when minimega ends
+before it answers, except after `quit` or `nuke`. A command file cannot
+express loops and branching, so put those in a shell script that calls `-e`
+repeatedly:
 
 ```bash
 #!/bin/bash

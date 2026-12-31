@@ -100,7 +100,10 @@ func TestDiskFileArgs(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.cmd, func(t *testing.T) {
-			options, files := diskFileArgs(minicli.MustCompile(c.cmd))
+			options, files, err := diskFileArgs(minicli.MustCompile(c.cmd))
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			if !reflect.DeepEqual(options, c.wantOptions) {
 				t.Errorf("options = %#v, want %#v", options, c.wantOptions)

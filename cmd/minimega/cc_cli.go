@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -34,11 +36,31 @@ type ccMount struct {
 	Path string
 }
 
+// matches reports whether s, the argument of "clear cc mount", selects m, the
+// mount of the VM with the given UUID. An empty s selects every mount.
+func (m ccMount) matches(uuid, s string) bool {
+	return s == "" || s == uuid || s == m.Name || s == m.Path
+}
+
+// ccStart is a "cc mount" that is still in progress.
+type ccStart struct {
+	// ccMount is the record that the mount will get. Its Addr has only the host.
+	ccMount
+
+	serves  bool // a clear can end the UFS session, guarded by ccMu
+	stopped bool // a clear ended the mount, guarded by ccMu
+
+	done chan struct{} // closed when the command ends
+}
+
+var errCCMountStopped = errors.New("mount cleared before it was ready")
+
 func init() {
 	// for serializing Data across the mesh
 	gob.Register([]ron.Command{})
 	gob.Register([]ron.ClientInfo{})
 	gob.Register([]ron.ClientResponse{})
+	gob.Register(map[string][]string{})
 }
 
 var ccCLIHandlers = []minicli.Handler{
@@ -103,16 +125,18 @@ stderr. A background command that the limit stops returns no note. For example:
 Responses are organized in a structure within <filepath>/miniccc_responses, and
 include subdirectories for each client response named by the client's UUID.
 Responses can also be displayed on the command line with the 'responses'
-command.
+command. Command IDs restart after "clear cc commands", and a new command
+deletes any old responses with its ID.
 
 Responses to executed commands (not backgrounded) will include the command's
-exit code, which can be displayed with the 'exitcode' command. An updated
-miniccc handles file transfer errors as follows. If a file transfer fails, the
-response has the error in stderr and the exit code is -1. A command whose
-'send' files did not arrive does not run. This applies only to the command that
-has both the executable and the 'send' files. A separate later 'cc exec' is not
-held back, and it can use an old copy of the file. An older miniccc only logs
-the error and does not hold the command back.
+exit code, which can be displayed with the 'exitcode' command. A background
+command records no exit code, but one that cannot start has the exit code -1 and
+the error in stderr. An updated miniccc handles file transfer errors as follows.
+If a file transfer fails, the response has the error in stderr and the exit code
+is -1. A command whose 'send' files did not arrive does not run. This applies
+only to the command that has both the executable and the 'send' files. A separate
+later 'cc exec' is not held back, and it can use an old copy of the file. An
+older miniccc only logs the error and does not hold the command back.
 
 If a 'send' file exists on the client, an updated client sends its size and
 SHA-256 hash. An updated server sends the file only if the server copy differs.
@@ -129,6 +153,10 @@ Users can also filter by VM tags. For example, to filter on VMs that have the
 tag with key foo and value bar set:
 
 	cc filter tag=foo:bar
+
+Without a value, the filter matches VMs that have the tag with any value:
+
+	cc filter tag=foo
 
 If users wish, they may drop the tag= prefix and key=value pairs will be
 treated as tags:
@@ -148,6 +176,7 @@ filesystem is mounted to the local machine at the provided path. "cc mount"
 without arguments displays the existing mounts. Users can use "clear cc mount"
 to unmount the filesystem of one or all VMs. This should be done before killing
 or stopping the VM ("clear namespace <name>" will handle this automatically).
+"clear cc mount" also ends a "cc mount" that is still in progress.
 
 "cc tunnel" allows users to tunnel TCP connections to a local port through a VM
 to a remote port. The local port will be created on the minimega cluster host
@@ -282,16 +311,11 @@ func wrapCCCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	}
 }
 
-// ccCLIWrapper returns rtunnel for "cc rtunnel", vmTarget for "cc rtunnel
-// list" with a VM name or UUID, and broadcast for the other cc subcommands.
-// vmTarget ignores the "vm not found" errors from the hosts that do not run
-// the VM.
+// ccCLIWrapper returns rtunnel for "cc rtunnel", vmTarget for a cc subcommand
+// with a VM name or UUID, and broadcast for the other cc subcommands. vmTarget
+// ignores the "vm not found" errors from the hosts that do not run the VM.
 func ccCLIWrapper(c *minicli.Command, broadcast, vmTarget, rtunnel minicli.CLIFunc) minicli.CLIFunc {
-	if !c.BoolArgs["rtunnel"] {
-		return broadcast
-	}
-
-	if !c.BoolArgs["list"] {
+	if c.BoolArgs["rtunnel"] && !c.BoolArgs["list"] {
 		return rtunnel
 	}
 
@@ -307,7 +331,7 @@ func ccCLIWrapper(c *minicli.Command, broadcast, vmTarget, rtunnel minicli.CLIFu
 func wrapCCRTunnelCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	localFunc := wrapSimpleCLI(fn)
 
-	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+	return requireHosts(func(c *minicli.Command, respChan chan<- minicli.Responses) {
 		ns := resolveNamespace(c)
 
 		// See note in wrapBroadcastCLI.
@@ -323,7 +347,7 @@ func wrapCCRTunnelCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 		}
 
 		respChan <- mergeCCRTunnelResponses(res)
-	}
+	})
 }
 
 // mergeCCRTunnelResponses removes the responses from hosts that have no
@@ -416,6 +440,11 @@ const (
 // "cc auto-update" succeeds on all hosts, it records the setting for hosts
 // added later.
 func cliCCBroadcast(c *minicli.Command, respChan chan<- minicli.Responses) {
+	if ccPosts(c) {
+		requireHosts(wrapBroadcastCLI(cliCC))(c, respChan)
+		return
+	}
+
 	if c.Source != "" || !c.BoolArgs["auto-update"] || !(c.BoolArgs["true"] || c.BoolArgs["false"]) {
 		wrapBroadcastCLI(cliCC)(c, respChan)
 		return
@@ -441,6 +470,21 @@ func cliCCBroadcast(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	respChan <- res
+}
+
+// ccPosts reports whether the cc command c posts a command to the clients.
+func ccPosts(c *minicli.Command) bool {
+	if c.BoolArgs["process"] {
+		return !c.BoolArgs["list"]
+	}
+
+	for _, k := range []string{"send", "recv", "exec", "exec-once", "background", "background-once", "log", "test-conn"} {
+		if c.BoolArgs[k] {
+			return true
+		}
+	}
+
+	return false
 }
 
 func cliCCAutoUpdate(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -538,7 +582,9 @@ func cliCCTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 		for _, name := range names {
 			forwards, err := ns.ccServer.ListForwards(vms[name])
-			if err != nil {
+			if v == Wildcard && errors.Is(err, ron.ErrNoTunnel) {
+				continue
+			} else if err != nil {
 				return err
 			}
 
@@ -550,14 +596,16 @@ func cliCCTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			sort.Ints(ids)
 
 			for _, id := range ids {
-				tokens := strings.Split(forwards[id], ":")
+				// source:host:destination, where an IPv6 host has colons too
+				src, dst, _ := strings.Cut(forwards[id], ":")
+				i := strings.LastIndex(dst, ":")
 
 				resp.Tabular = append(resp.Tabular, []string{
 					name,
 					strconv.Itoa(id),
-					tokens[0],
-					tokens[1],
-					tokens[2],
+					src,
+					dst[:i],
+					dst[i+1:],
 				})
 			}
 		}
@@ -614,7 +662,7 @@ func ccTunnelVMs(ns *Namespace, v string) ([]string, map[string]string, error) {
 			return nil, nil, vmNotFound(v)
 		}
 
-		vms[v] = vm.GetUUID()
+		vms[vm.GetName()] = vm.GetUUID()
 	}
 
 	var names []string
@@ -643,7 +691,7 @@ func cliCCRTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return fmt.Errorf("non-integer dst: %v : %v", c.StringArgs["dst"], err)
 	}
 
-	return ns.ccServer.Reverse(ns.ccFilter, src, c.StringArgs["host"], dst)
+	return ns.ccServer.Reverse(ns.getCCFilter(), src, c.StringArgs["host"], dst)
 }
 
 // rtunnel list
@@ -720,38 +768,44 @@ func cliCCResponses(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 	}
 
 	// must be searching for a prefix
-	var match bool
 	data := []ron.ClientResponse{}
+	var match bool
+	var noResponses error // of the first command, when no command has a response
 
-	for _, c := range ns.ccServer.GetCommands() {
-		if c.Prefix == s {
-			s, err := ns.ccServer.GetResponse(c.ID, raw)
-			if err != nil {
-				return err
-			}
-
-			d, err := ns.ccServer.GetClientResponses(&c.ID)
-			if err != nil {
-				return err
-			}
-
-			resp.Response += s + "\n"
-			data = append(data, d...)
-
-			match = true
+	commands := ns.ccServer.GetCommands()
+	for _, id := range slices.Sorted(maps.Keys(commands)) {
+		if commands[id].Prefix != s {
+			continue
 		}
+
+		r, err := ns.ccServer.GetResponse(id, raw)
+		if errors.Is(err, ron.ErrNoResponses) {
+			if noResponses == nil {
+				noResponses = err
+			}
+			continue
+		} else if err != nil {
+			return err
+		}
+
+		d, err := ns.ccServer.GetClientResponses(&id)
+		if err != nil {
+			return err
+		}
+
+		resp.Response += r + "\n"
+		data = append(data, d...)
+
+		match = true
 	}
 
 	if !match {
+		if noResponses != nil {
+			return noResponses
+		}
 		return fmt.Errorf("no such prefix: `%v`", s)
 	}
 
-	sort.Slice(data, func(i, j int) bool {
-		if data[i].ID != data[j].ID {
-			return data[i].ID < data[j].ID
-		}
-		return data[i].UUID < data[j].UUID
-	})
 	resp.Data = data
 
 	return nil
@@ -765,12 +819,16 @@ func cliCCExitCode(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 	}
 
 	vm := c.StringArgs["vm"]
-	if lookup := ns.VMs.FindVM(vm); lookup != nil {
+	lookup := ns.VMs.FindVM(vm)
+	if lookup != nil {
 		vm = lookup.GetUUID()
 	}
 
 	code, err := ns.ccServer.GetExitCode(id, vm)
-	if err != nil {
+	if lookup == nil && errors.Is(err, ron.ErrUnknownClient) {
+		// not on this host, see ccCLIWrapper
+		return vmNotFound(vm)
+	} else if err != nil {
 		return fmt.Errorf("unable to get exit code: %w", err)
 	}
 
@@ -781,86 +839,111 @@ func cliCCExitCode(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 // prefix
 func cliCCPrefix(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if prefix, ok := c.StringArgs["prefix"]; ok {
-		ns.ccPrefix = prefix
+		ns.setCCPrefix(prefix)
 		return nil
 	}
 
-	resp.Response = ns.ccPrefix
+	resp.Response = ns.getCCPrefix()
 	return nil
+}
+
+// parseCCFilter builds a filter from args, the id=value pairs of "cc filter".
+func parseCCFilter(args []string) (*ron.Filter, error) {
+	filter := &ron.Filter{}
+	// anyVal means that the filter gave no value for the key
+	setTag := func(key, val string, anyVal bool) error {
+		if _, ok := filter.Tags[key]; ok && filter.HasTags[key] != anyVal {
+			// a guest can set the tag, so it must not replace the value
+			return fmt.Errorf("filter has tag=%v and also a value for %v", key, key)
+		}
+		if filter.Tags == nil {
+			filter.Tags = make(map[string]string)
+		}
+		filter.Tags[key] = val
+		if anyVal {
+			if filter.HasTags == nil {
+				filter.HasTags = make(map[string]bool)
+			}
+			filter.HasTags[key] = true
+		}
+		return nil
+	}
+
+	for _, v := range args {
+		parts := strings.SplitN(v, "=", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("malformed id=value pair: %v", v)
+		}
+
+		switch strings.ToLower(parts[0]) {
+		case "uuid":
+			filter.UUID = strings.ToLower(parts[1])
+		case "hostname":
+			filter.Hostname = parts[1]
+		case "arch":
+			filter.Arch = parts[1]
+		case "os":
+			filter.OS = parts[1]
+		case "ip":
+			filter.IP = parts[1]
+
+			// the two forms that ron compares with the IPs of a client
+			_, _, err := net.ParseCIDR(filter.IP)
+			if filter.IP != "" && err != nil && net.ParseIP(filter.IP) == nil {
+				return nil, fmt.Errorf("invalid IP or CIDR: `%v`", filter.IP)
+			}
+		case "mac":
+			filter.MAC = parts[1]
+		case "tag":
+			// Explicit filter on a tag: `tag=foo=bar`, `tag=foo:bar`, or
+			// `tag=foo` for any value. `=` takes precedence.
+			key, val, ok := strings.Cut(parts[1], "=")
+			if !ok {
+				key, val, ok = strings.Cut(parts[1], ":")
+			}
+			if err := setTag(key, val, !ok); err != nil {
+				return nil, err
+			}
+		default:
+			// Implicit filter on a tag or `vm info` field
+			if err := setTag(parts[0], parts[1], false); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return filter, nil
 }
 
 // filter
 func cliCCFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	if len(c.ListArgs["filter"]) > 0 {
-		filter := &ron.Filter{}
-
-		// Process the id=value pairs
-		for _, v := range c.ListArgs["filter"] {
-			parts := strings.SplitN(v, "=", 2)
-			if len(parts) != 2 {
-				return fmt.Errorf("malformed id=value pair: %v", v)
-			}
-
-			switch strings.ToLower(parts[0]) {
-			case "uuid":
-				filter.UUID = strings.ToLower(parts[1])
-			case "hostname":
-				filter.Hostname = parts[1]
-			case "arch":
-				filter.Arch = parts[1]
-			case "os":
-				filter.OS = parts[1]
-			case "ip":
-				filter.IP = parts[1]
-			case "mac":
-				filter.MAC = parts[1]
-			case "tag":
-				// Explicit filter on tag
-				parts = parts[1:]
-				fallthrough
-			default:
-				// Implicit filter on a tag or `vm info` field
-				if filter.Tags == nil {
-					filter.Tags = make(map[string]string)
-				}
-
-				// Split on `=` or `:` -- who cares if they did `tag=foo=bar`,
-				// `tag=foo:bar` or `foo=bar`. `=` takes precedence.
-				if strings.Contains(parts[0], "=") {
-					parts = strings.SplitN(parts[0], "=", 2)
-				} else if strings.Contains(parts[0], ":") {
-					parts = strings.SplitN(parts[0], ":", 2)
-				}
-
-				if len(parts) == 1 {
-					filter.Tags[parts[0]] = ""
-				} else if len(parts) == 2 {
-					filter.Tags[parts[0]] = parts[1]
-				}
-			}
+	if args := c.ListArgs["filter"]; len(args) > 0 {
+		filter, err := parseCCFilter(args)
+		if err != nil {
+			return err
 		}
 
-		ns.ccFilter = filter
+		ns.setCCFilter(filter)
 		return nil
 	}
 
 	// Summary of current filter
-	if ns.ccFilter != nil {
+	if filter := ns.getCCFilter(); filter != nil {
 		resp.Header = []string{"uuid", "hostname", "arch", "os", "ip", "mac", "tags"}
 		row := []string{
-			ns.ccFilter.UUID,
-			ns.ccFilter.Hostname,
-			ns.ccFilter.Arch,
-			ns.ccFilter.OS,
-			fmt.Sprintf("%v", ns.ccFilter.IP),
-			fmt.Sprintf("%v", ns.ccFilter.MAC),
+			filter.UUID,
+			filter.Hostname,
+			filter.Arch,
+			filter.OS,
+			fmt.Sprintf("%v", filter.IP),
+			fmt.Sprintf("%v", filter.MAC),
 		}
 
 		// encode the tags using JSON
-		tags, err := json.Marshal(ns.ccFilter.Tags)
+		tags, err := json.Marshal(filter.Tags)
 		if err != nil {
 			log.Warn("Unable to json marshal tags: %v", err)
-		} else if ns.ccFilter.Tags == nil {
+		} else if filter.Tags == nil {
 			tags = []byte("{}")
 		}
 		row = append(row, string(tags))
@@ -870,6 +953,9 @@ func cliCCFilter(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	return nil
 }
+
+// ccSendFetch is a variable so that tests can replace the mesh.
+var ccSendFetch = iomHelper
 
 // send
 func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -881,29 +967,18 @@ func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 		// Strip base path from the file if it's present since the base path gets
 		// prepended to the relative path somewhere along the way.
-		if strings.HasPrefix(file, *f_iomBase) {
-			rel, err := filepath.Rel(*f_iomBase, file)
-			if err != nil {
-				return err
-			}
-
+		if rel, err := filepath.Rel(*f_iomBase, file); err == nil && filepath.IsLocal(rel) {
 			file = rel
 		}
 
-		_, err := iomHelper(file, c.Source)
+		get := func(file string) error {
+			_, err := ccSendFetch(file, c.Source)
+			return err
+		}
+
+		file, err := fetchCCSendFile(ns.Name, file, get)
 		if err != nil {
-			// There's no namespace directory created for the default namespace.
-			if ns.Name == DefaultNamespace {
-				return fmt.Errorf("unable to get file %s via the mesh: %w", original, err)
-			}
-
-			file = filepath.Join(ns.Name, file)
-
-			// Try again, but this time with the namespace directory prepended.
-			_, err := iomHelper(file, c.Source)
-			if err != nil {
-				return fmt.Errorf("unable to get file %s via the mesh: %w", original, err)
-			}
+			return fmt.Errorf("unable to get file %s via the mesh: %w", original, err)
 		}
 
 		files[i] = file
@@ -916,6 +991,34 @@ func cliCCFileSend(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 	resp.Data = ns.NewCommand(cmd)
 	return nil
+}
+
+// fetchCCSendFile fetches a file for "cc send" with get, falling back to the
+// namespace directory. It returns the name that it fetched.
+func fetchCCSendFile(namespace, file string, get func(string) error) (string, error) {
+	err := get(file)
+	if err == nil {
+		return file, nil
+	}
+
+	// There's no namespace directory created for the default namespace.
+	if namespace == DefaultNamespace {
+		return "", err
+	}
+
+	// Try again, but this time with the namespace directory prepended.
+	nsFile := filepath.Join(namespace, file)
+	err2 := get(nsFile)
+	if err2 == nil {
+		return nsFile, nil
+	}
+
+	// ErrNotFound can also be about one file in a directory, so compare the text
+	if err.Error() == fmt.Sprintf("get %v: %v", filepath.Clean(file), iomeshage.ErrNotFound) {
+		return "", err2
+	}
+
+	return "", errors.Join(err, err2)
 }
 
 // recv
@@ -969,7 +1072,7 @@ func cliCCProcessKill(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 
 	// kill single process
 	pid, err := strconv.Atoi(c.StringArgs["pid"])
-	if err != nil {
+	if err != nil || pid == 0 || pid < -1 {
 		return fmt.Errorf("invalid PID: `%v`", c.StringArgs["pid"])
 	}
 
@@ -980,6 +1083,10 @@ func cliCCProcessKill(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 }
 
 func cliCCProcessKillAll(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	if c.StringArgs["name"] == "" {
+		return errors.New("empty process name")
+	}
+
 	cmd := &ron.Command{
 		KillAll: c.StringArgs["name"],
 	}
@@ -1223,8 +1330,7 @@ func cliCCDelete(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		return ns.ccServer.DeleteCommands(s)
 	} else if c.BoolArgs["response"] {
 		if s == Wildcard {
-			ns.ccServer.ClearResponses()
-			return nil
+			return clearCCResponses(ns)
 		} else if v, err := strconv.Atoi(s); err == nil {
 			return ns.ccServer.DeleteResponse(v)
 		}
@@ -1233,6 +1339,16 @@ func cliCCDelete(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 	}
 
 	return unreachable()
+}
+
+// clearCCResponses deletes the responses. A response that arrives during the
+// delete can remain, so a directory that is not empty is not an error.
+func clearCCResponses(ns *Namespace) error {
+	if err := ns.ccServer.ClearResponses(); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+
+	return nil
 }
 
 func cliCCListen(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -1259,8 +1375,13 @@ func cliCCTestConn(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		scheme = "udp"
 	}
 
+	host := c.StringArgs["ip"]
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]" // an IPv6 address
+	}
+
 	test := ron.ConnTest{
-		Endpoint: fmt.Sprintf("%s://%s:%s", scheme, c.StringArgs["ip"], c.StringArgs["port"]),
+		Endpoint: fmt.Sprintf("%s://%s:%s", scheme, host, c.StringArgs["port"]),
 		Wait:     wait,
 	}
 
@@ -1271,6 +1392,11 @@ func cliCCTestConn(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		if err != nil {
 			return fmt.Errorf("unable to decode base64 packet string: %v", err)
 		}
+	}
+
+	// without a packet, the client waits for a response that never comes
+	if scheme == "udp" && len(test.Packet) == 0 {
+		return errors.New("a udp test needs a base64 udp packet")
 	}
 
 	cmd := &ron.Command{ConnTest: &test}
@@ -1290,7 +1416,7 @@ func cliCCMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 		resp.Header = []string{"name", "uuid", "addr", "path"}
 
-		for uuid, mnt := range ns.ccMounts {
+		for uuid, mnt := range ns.listCCMounts() {
 			resp.Tabular = append(resp.Tabular, []string{
 				mnt.Name,
 				uuid,
@@ -1317,7 +1443,7 @@ func cliCCMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	// if local node is not in namespace, append local response too
-	if !ns.Hosts[hostname] {
+	if !ns.hostSet()[hostname] {
 		res = append(res, makeResponse())
 	}
 
@@ -1331,8 +1457,33 @@ func cliCCMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 // enough that the allocation cannot fail when host memory is fragmented.
 const ccMountMsize = 32768
 
+// The parts of "cc mount" that need a kernel or a peer are variables so that
+// tests can replace them.
+var (
+	ccMountSyscall = syscall.Mount
+	ccMountSend    = meshageSend
+)
+
 func ccMountOpts(port int) string {
 	return fmt.Sprintf("trans=tcp,port=%v,version=9p2000,msize=%v", port, ccMountMsize)
+}
+
+// ccMountEndLimit is how long "clear namespace" waits for the mesh, and for a
+// host to end a UFS session, which can take 30 s if the guest does not read.
+var ccMountEndLimit = time.Minute
+
+// ccMountShutdownLimit is how long "quit" and "nuke" wait for the other hosts
+// to end their UFS sessions, for all mounts together.
+var ccMountShutdownLimit = 5 * time.Second
+
+// ccMountCommand returns the command that starts the UFS session of a VM on
+// its host.
+func ccMountCommand(ns *Namespace, uuid string) *minicli.Command {
+	cmd := minicli.MustCompilef("namespace %v cc mount %v", ns.Name, uuid)
+	cmd.SetSource(ns.Name)
+	cmd.SetRecord(false)
+
+	return cmd
 }
 
 func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
@@ -1388,93 +1539,66 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 		return
 	}
 
-	if vm.GetHost() == hostname {
-		// VM is running locally
-		if mnt, ok := ns.ccMounts[vm.GetUUID()]; ok {
-			resp.Error = fmt.Sprintf("already connected to %v", mnt.Addr)
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		// Start UFS
-		port, err := ns.ccServer.ListenUFS(vm.GetUUID())
-		if err != nil {
-			resp.Error = err.Error()
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		log.Debug("ufs for %v started on %v", vm.GetUUID(), port)
-
-		mnt := ccMount{
-			Name: vm.GetName(),
-			Addr: fmt.Sprintf("%v:%v", vm.GetHost(), port),
-			Path: path,
-		}
-
-		if path == "" {
-			ns.ccMounts[vm.GetUUID()] = mnt
-
-			resp.Response = strconv.Itoa(port)
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		log.Info("mount for %v from :%v to %v", vm.GetUUID(), port, path)
-
-		// do the mount
-		opts := ccMountOpts(port)
-
-		if err := syscall.Mount("127.0.0.1", path, "9p", 0, opts); err != nil {
-			if err := ns.ccServer.DisconnectUFS(vm.GetUUID()); err != nil {
-				// zombie UFS
-				log.Error("unable to disconnect ufs for %v: %v", vm.GetUUID(), err)
-			}
-			resp.Error = err.Error()
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		ns.ccMounts[vm.GetUUID()] = mnt
-
-		respChan <- minicli.Responses{resp}
-		return
-	}
-
-	if mnt, ok := ns.ccMounts[vm.GetUUID()]; ok {
-		resp.Error = fmt.Sprintf("already connected to %v", mnt.Addr)
-
-		respChan <- minicli.Responses{resp}
-		return
-	}
-
-	// VM is running on a remote host
-	cmd := minicli.MustCompilef("namespace %v cc mount %v", ns.Name, vm.GetUUID())
-	cmd.SetSource(ns.Name)
-	cmd.SetRecord(false)
-
-	respChan2, err := meshageSend(cmd, vm.GetHost())
-	if err != nil {
+	if err := mountCC(ns, vm, path, resp); err != nil {
 		resp.Error = err.Error()
+	}
 
-		respChan <- minicli.Responses{resp}
-		return
+	respChan <- minicli.Responses{resp}
+}
+
+// mountCC mounts the filesystem of vm at path. Without a path, it only starts
+// the UFS session and writes its port to resp.
+func mountCC(ns *Namespace, vm VM, path string, resp *minicli.Response) error {
+	uuid := vm.GetUUID()
+
+	start, err := ns.startCCMount(uuid, ccMount{Name: vm.GetName(), Addr: vm.GetHost(), Path: path})
+	if err != nil {
+		return err
+	}
+	defer ns.endCCStart(uuid, start)
+
+	if vm.GetHost() != hostname {
+		return mountRemoteCC(ns, uuid, start)
+	}
+
+	// Start UFS
+	port, err := ns.ccServer.ListenUFS(uuid)
+	if err != nil {
+		return err
+	}
+
+	log.Debug("ufs for %v started on %v", uuid, port)
+
+	err = ns.finishCCMount(uuid, start, "127.0.0.1", port, func() { ns.endUFS(uuid) })
+	if err == nil && path == "" {
+		resp.Response = strconv.Itoa(port)
+	}
+
+	return err
+}
+
+// mountRemoteCC performs the mount of start for a VM on another host.
+func mountRemoteCC(ns *Namespace, uuid string, start *ccStart) error {
+	host := start.Addr
+
+	respChan, err := ccMountSend(ccMountCommand(ns, uuid), host)
+	if err != nil {
+		return err
 	}
 
 	var port int
 
-	for resps := range respChan2 {
+	for resps := range respChan {
 		for _, resp := range resps {
 			// error from previous response... there should only be one
 			if err != nil {
 				continue
 			}
 
-			if resp.Error != "" {
+			if meshageNoAnswer(resp.Error) {
+				// this does not stop the command on the host
+				err = fmt.Errorf("%v: %v can still start the session, run `clear cc mount %v` to end it", resp.Error, host, quoteArg(start.Name))
+			} else if resp.Error != "" {
 				err = errors.New(resp.Error)
 			} else {
 				port, err = strconv.Atoi(resp.Response)
@@ -1483,43 +1607,379 @@ func cliCCMountUUID(c *minicli.Command, respChan chan<- minicli.Responses) {
 	}
 
 	if err != nil {
-		resp.Error = err.Error()
+		return err
 	} else if port == 0 {
-		resp.Error = "unable to find UFS port"
-	} else {
-		log.Info("remote mount for %v from %v:%v to %v", vm.GetUUID(), vm.GetHost(), port, path)
+		return errors.New("unable to find UFS port")
+	}
 
-		addr, err := net.ResolveIPAddr("ip", vm.GetHost())
-		if err != nil {
-			resp.Error = err.Error()
-
-			respChan <- minicli.Responses{resp}
-			return
-		}
-
-		log.Info("resolved host %v to %v", vm.GetHost(), addr)
-
-		// do the (remote) mount
-		opts := ccMountOpts(port)
-
-		if err := syscall.Mount(addr.IP.String(), path, "9p", 0, opts); err != nil {
-			resp.Error = err.Error()
-		} else {
-			ns.ccMounts[vm.GetUUID()] = ccMount{
-				Name: vm.GetName(),
-				Addr: fmt.Sprintf("%v:%v", vm.GetHost(), port),
-				Path: path,
-			}
+	// the VM's host holds the session, and would reject the next mount
+	disconnect := func() {
+		cmds := namespaceHostCommands(ns, []string{host}, minicli.MustCompile("clear cc mount "+quoteArg(uuid)))
+		if err := consume(runCommands(cmds...)); err != nil {
+			log.Error("unable to disconnect ufs for %v on %v: %v", uuid, host, err)
 		}
 	}
 
-	respChan <- minicli.Responses{resp}
-	return
+	addr, err := net.ResolveIPAddr("ip", host)
+	if err != nil {
+		disconnect()
+		return err
+	}
+
+	log.Info("resolved host %v to %v", host, addr)
+
+	// do the (remote) mount
+	return ns.finishCCMount(uuid, start, addr.IP.String(), port, disconnect)
+}
+
+// endUFS ends the UFS session of a VM, if there is one.
+func (ns *Namespace) endUFS(uuid string) {
+	if err := ns.ccServer.DisconnectUFS(uuid); err != nil {
+		// the client left, or another command ended the session
+		log.Debug("no ufs session for %v: %v", uuid, err)
+	}
+}
+
+// finishCCMount mounts the UFS session, if start has a path, and records the
+// mount. It holds no lock during the mount: the guest may never answer.
+func (ns *Namespace) finishCCMount(uuid string, start *ccStart, addr string, port int, disconnect func()) error {
+	var err error
+	var mounted bool
+
+	if start.Path != "" && ns.serveCCMount(start) {
+		log.Info("mount for %v from %v:%v to %v", uuid, start.Addr, port, start.Path)
+
+		err = ccMountSyscall(addr, start.Path, "9p", 0, ccMountOpts(port))
+		mounted = err == nil
+	}
+
+	if err = ns.addCCMount(uuid, start, port, err); err == nil {
+		return nil
+	}
+
+	disconnect()
+	if mounted {
+		detachCCMount(start.Path)
+	}
+
+	return err
+}
+
+// getCCFilter returns the filter for new commands. A filter does not change
+// after setCCFilter stores it.
+func (ns *Namespace) getCCFilter() *ron.Filter {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	return ns.ccFilter
+}
+
+func (ns *Namespace) setCCFilter(f *ron.Filter) {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	ns.ccFilter = f
+}
+
+func (ns *Namespace) getCCPrefix() string {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	return ns.ccPrefix
+}
+
+func (ns *Namespace) setCCPrefix(prefix string) {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	ns.ccPrefix = prefix
+}
+
+// listCCMounts returns a copy of the mounts.
+func (ns *Namespace) listCCMounts() map[string]ccMount {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	// the race detector does not see a read in maps.Clone
+	mounts := make(map[string]ccMount, len(ns.ccMounts))
+	maps.Copy(mounts, ns.ccMounts)
+
+	return mounts
+}
+
+// listCCSessions is listCCMounts plus the starting mounts. stopped includes
+// those that a clear ended: the VM's host may have missed that clear.
+func (ns *Namespace) listCCSessions(stopped bool) map[string]ccMount {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	// one lock for both, because addCCMount moves a mount between them
+	mounts := make(map[string]ccMount, len(ns.ccMounts)+len(ns.ccStarts))
+	maps.Copy(mounts, ns.ccMounts)
+	for uuid, start := range ns.ccStarts {
+		if stopped || !start.stopped {
+			mounts[uuid] = start.ccMount
+		}
+	}
+
+	return mounts
+}
+
+// addCCMount records the mount of start, which finished with err, and returns
+// the error for the command.
+func (ns *Namespace) addCCMount(uuid string, start *ccStart, port int, err error) error {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	delete(ns.ccStarts, uuid)
+	if start.stopped {
+		return errCCMountStopped
+	} else if err != nil {
+		return err
+	}
+
+	mnt := start.ccMount
+	mnt.Addr = fmt.Sprintf("%v:%v", start.Addr, port)
+	ns.ccMounts[uuid] = mnt
+
+	return nil
+}
+
+func (ns *Namespace) delCCMount(uuid string) {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	delete(ns.ccMounts, uuid)
+}
+
+// startCCMount allows one "cc mount" at a time for a VM, and none during a
+// clear. Call endCCStart afterwards, before the response.
+func (ns *Namespace) startCCMount(uuid string, mnt ccMount) (*ccStart, error) {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	if mnt, ok := ns.ccMounts[uuid]; ok {
+		return nil, fmt.Errorf("already connected to %v", mnt.Addr)
+	}
+	if ns.ccBusy[uuid] > 0 {
+		return nil, fmt.Errorf("another command mounts or unmounts the filesystem of vm %v", uuid)
+	}
+
+	start := &ccStart{ccMount: mnt, done: make(chan struct{})}
+	ns.ccBusy[uuid]++
+	ns.ccStarts[uuid] = start
+
+	return start, nil
+}
+
+// serveCCMount returns false if a clear ended the mount of start. Otherwise a
+// later clear can end the UFS session, if it is on this host.
+func (ns *Namespace) serveCCMount(start *ccStart) bool {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	start.serves = start.Addr == hostname
+	return !start.stopped
+}
+
+// markCCStarts marks each "cc mount" that s selects as stopped. It returns the
+// ones whose UFS session the caller must end, each with a claim to release
+// with endCCMount. The others end their own session.
+func (ns *Namespace) markCCStarts(s string) map[string]*ccStart {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	res := map[string]*ccStart{}
+	for uuid, start := range ns.ccStarts {
+		if !start.matches(uuid, s) {
+			continue
+		}
+
+		start.stopped = true
+		if start.serves {
+			ns.ccBusy[uuid]++
+			res[uuid] = start
+		}
+	}
+
+	return res
+}
+
+// endCCStart ends the claim of startCCMount.
+func (ns *Namespace) endCCStart(uuid string, start *ccStart) {
+	ns.ccMu.Lock()
+	delete(ns.ccStarts, uuid)
+	ns.ccMu.Unlock()
+
+	ns.endCCMount(uuid)
+	close(start.done)
+}
+
+// startCCUnmount returns false if mnt is no longer the mount of the VM: two
+// clears can race for one mount. Call endCCMount afterwards.
+func (ns *Namespace) startCCUnmount(uuid string, mnt ccMount) bool {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	if ns.ccMounts[uuid] != mnt {
+		return false
+	}
+
+	ns.ccBusy[uuid]++
+	return true
+}
+
+// endCCMount ends the claim of startCCUnmount or markCCStarts.
+func (ns *Namespace) endCCMount(uuid string) {
+	ns.ccMu.Lock()
+	defer ns.ccMu.Unlock()
+
+	ns.ccBusy[uuid]--
+	if ns.ccBusy[uuid] <= 0 {
+		delete(ns.ccBusy, uuid)
+	}
+}
+
+// ccMountsByPath returns the UUIDs of the VMs, by host, whose mount
+// clearCCMount(id) removed by path: the VM's host does not know the path, so it
+// needs a clear with the UUID. mounts is listCCSessions(true) before the clear.
+func (ns *Namespace) ccMountsByPath(id string, mounts map[string]ccMount) map[string][]string {
+	res := map[string][]string{}
+	left := ns.listCCSessions(false)
+	for uuid, mnt := range mounts {
+		host, _, _ := strings.Cut(mnt.Addr, ":")
+		if _, ok := left[uuid]; ok || host == hostname || !mnt.matches(uuid, id) {
+			continue
+		}
+		if !(ccMount{Name: mnt.Name}).matches(uuid, id) {
+			res[host] = append(res[host], uuid)
+		}
+	}
+
+	return res
+}
+
+// clearCCMountCommands builds the fan out of c after clearCCMount(id), with
+// mounts as in ccMountsByPath. The host of a VM whose unmount failed must keep
+// its connection: instead of c, it gets rest and a clear of each gone mount.
+func clearCCMountCommands(ns *Namespace, c *minicli.Command, id string, mounts map[string]ccMount, rest ...string) []*minicli.Command {
+	busy := map[string]bool{}
+	gone := map[string][]string{}
+	byPath := ns.ccMountsByPath(id, mounts)
+	left := ns.listCCSessions(false)
+	for uuid, mnt := range mounts {
+		if !mnt.matches(uuid, id) {
+			continue
+		}
+
+		host, _, _ := strings.Cut(mnt.Addr, ":")
+		if _, ok := left[uuid]; !ok {
+			gone[host] = append(gone[host], "clear cc mount "+uuid)
+		} else if host != hostname {
+			busy[host] = true
+		}
+	}
+
+	var hosts []string
+	var cmds []*minicli.Command
+	for host := range ns.hostSet() {
+		var lines []string
+		if busy[host] {
+			lines = slices.Concat(rest, gone[host])
+		} else {
+			hosts = append(hosts, host)
+			if len(byPath[host]) > 0 {
+				lines = gone[host]
+			}
+		}
+
+		for _, line := range lines {
+			cmds = append(cmds, namespaceHostCommands(ns, []string{host}, minicli.MustCompile(line))...)
+		}
+	}
+
+	return append(namespaceHostCommands(ns, hosts, c), cmds...)
+}
+
+// endRemoteCCMounts ends the UFS session of each mount of a VM on another host,
+// so that the unmount in Destroy cannot block on the guest. limit bounds the
+// wait for the mesh, and for each host.
+//
+// LOCK: The caller must not hold namespaceLock, because this waits for the hosts.
+func (ns *Namespace) endRemoteCCMounts(limit time.Duration) {
+	ns.ccMu.Lock()
+	starts := slices.Collect(maps.Values(ns.ccStarts))
+	ns.ccMu.Unlock()
+	mounts := ns.listCCSessions(true)
+	ns.stopCCStarts("")
+
+	silent := map[string]bool{}
+	for uuid, mnt := range mounts {
+		host, _, _ := strings.Cut(mnt.Addr, ":")
+		if host == hostname || silent[host] {
+			continue
+		}
+
+		cmd := minicli.MustCompilef("namespace %q clear cc mount %v", ns.Name, quoteArg(uuid))
+		cmd.SetSource(ns.Name)
+		cmd.SetRecord(false)
+
+		respChan, err := meshageSendWithin(cmd, host, limit)
+		if err == nil {
+			err = consume(respChan)
+		}
+		if err != nil {
+			log.Error("unable to end the cc mount of %v on %v: %v", mnt.Name, host, err)
+			silent[host] = meshageNoAnswer(err.Error())
+		}
+		if errors.Is(err, errMeshageBusy) {
+			return
+		}
+	}
+
+	// Wait for the starts: each clears its session again when it ends, which
+	// would recreate the namespace on a host that already cleared it.
+	expired := time.After(limit)
+	for _, start := range starts {
+		select {
+		case <-start.done:
+		case <-expired:
+			return
+		}
+	}
+}
+
+// endAllRemoteCCMounts runs endRemoteCCMounts for each namespace that Destroy
+// does not refuse, and returns within ccMountShutdownLimit.
+func endAllRemoteCCMounts() {
+	end := time.Now().Add(ccMountShutdownLimit)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		for _, ns := range allNamespaces() {
+			left := time.Until(end)
+			if left <= 0 {
+				return
+			}
+			if !ns.schedulerRuns() {
+				ns.endRemoteCCMounts(left)
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(ccMountShutdownLimit):
+		log.Warn("unable to end all remote cc mounts within %v", ccMountShutdownLimit)
+	}
 }
 
 func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	// local behavior, see cli.go
 	if c.Source != "" {
+		var errs []error
+
 		for what := range ccCliSubHandlers {
 			// We only want to clear something if it was specified on the
 			// command line or if we're clearing everything (nothing was
@@ -1529,13 +1989,15 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 
 				switch what {
 				case "filter":
-					ns.ccFilter = nil
+					ns.setCCFilter(nil)
 				case "commands":
 					ns.ccServer.ClearCommands()
 				case "responses":
-					ns.ccServer.ClearResponses()
+					if err := clearCCResponses(ns); err != nil {
+						errs = append(errs, err)
+					}
 				case "prefix":
-					ns.ccPrefix = ""
+					ns.setCCPrefix("")
 				}
 			}
 		}
@@ -1543,23 +2005,30 @@ func cliCCClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		if len(c.BoolArgs) == 0 {
 			// clear mounts too (not a sub handler)
 			if err := ns.clearCCMount(""); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 
-		return nil
+		return errors.Join(errs...)
 	}
 
-	// local clean up
-	if len(c.BoolArgs) == 0 {
-		// clear mounts too (not a sub handler)
-		if err := ns.clearCCMount(""); err != nil {
-			return err
-		}
+	if len(c.BoolArgs) != 0 {
+		return consume(runCommands(namespaceCommands(ns, c)...))
 	}
 
-	// fan out behavior
-	return consume(runCommands(namespaceCommands(ns, c)...))
+	// local clean up, clear mounts too (not a sub handler)
+	mounts := ns.listCCSessions(true)
+	mountErr := ns.clearCCMount("")
+
+	// fan out behavior, also after a failed unmount
+	cmds := clearCCMountCommands(ns, c, "", mounts,
+		"clear cc commands", "clear cc filter", "clear cc prefix", "clear cc responses")
+	err := consume(runCommands(cmds...))
+	if mountErr != nil {
+		return mountErr
+	}
+
+	return err
 }
 
 func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
@@ -1569,18 +2038,57 @@ func cliCCClearMount(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	id := c.StringArgs["uuid"]
 
-	if err := ns.clearCCMount(id); err != nil {
-		resp.Error = err.Error()
+	mounts := ns.listCCSessions(true)
+	err := ns.clearCCMount(id)
 
-		respChan <- minicli.Responses{resp}
-		return
+	if c.Source != "" {
+		// The user's host sends the clears. A "mesh send" from here can deadlock:
+		// it needs meshageCommandLock, and other hosts wait for resp.
+		if byPath := ns.ccMountsByPath(id, mounts); len(byPath) > 0 {
+			resp.Data = byPath
+		}
+	} else {
+		var clears []*minicli.Command
+
+		cmds := clearCCMountCommands(ns, c, id, mounts)
+		sent := map[string]bool{}
+		for _, cmd := range cmds {
+			sent[cmd.Original] = true
+		}
+
+		// the other hosts clear their mounts even after a failed unmount
+		for resps := range runCommands(cmds...) {
+			for _, resp := range resps {
+				if resp.Error != "" && err == nil {
+					err = errors.New(resp.Error)
+				}
+
+				byPath, _ := resp.Data.(map[string][]string)
+				for host, uuids := range byPath {
+					if _, ok := ns.hostSet()[host]; !ok {
+						log.Error("%v gave mounts for %q, which is not in namespace %v", resp.Host, host, ns.Name)
+						continue
+					}
+
+					for _, uuid := range uuids {
+						// this host can report a mount that cmds already covers
+						for _, cmd := range namespaceHostCommands(ns, []string{host}, minicli.MustCompile("clear cc mount "+quoteArg(uuid))) {
+							if !sent[cmd.Original] {
+								clears = append(clears, cmd)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if err2 := consume(runCommands(clears...)); err == nil {
+			err = err2
+		}
 	}
 
-	if c.Source == "" {
-		err := consume(runCommands(namespaceCommands(ns, c)...))
-		if err != nil {
-			resp.Error = err.Error()
-		}
+	if err != nil {
+		resp.Error = err.Error()
 	}
 
 	respChan <- minicli.Responses{resp}

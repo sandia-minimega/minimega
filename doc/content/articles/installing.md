@@ -53,7 +53,7 @@ Both packages install the same tree:
 
 | Path | Contents |
 |---|---|
-| `/opt/minimega/bin/` | every built tool: `minimega`, `miniweb`, `miniccc`, `minirouter`, `vmbetter`, `protonuke`, `minitest`, `vncdrone`, `rfbplay` and the rest, plus `miniccc.exe` and `protonuke.exe` for Windows guests |
+| `/opt/minimega/bin/` | every built tool: `minimega`, `miniweb`, `miniccc`, `minirouter`, `vmbetter`, `protonuke`, `vncdrone`, `rfbplay` and the rest, plus `miniccc.exe` and `protonuke.exe` for Windows guests |
 | `/usr/bin/minimega`, `/usr/bin/miniweb`, `/usr/bin/protonuke` | symlinks into `/opt/minimega/bin` |
 | `/opt/minimega/misc/daemon/` | `minimega.service`, `minimega.conf` and the legacy `minimega.init` |
 | `/etc/minimega/minimega.conf` | symlink to `/opt/minimega/misc/daemon/minimega.conf`, the environment file the service reads |

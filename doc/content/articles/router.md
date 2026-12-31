@@ -30,10 +30,12 @@ sequenceDiagram
 | Function | Program minirouter drives |
 |---|---|
 | Interface addresses, loopbacks | `ip`, `dhclient` |
-| Default gateway | `route` |
+| Default gateway | `ip` |
 | DHCP, DNS, router advertisements | `dnsmasq` |
 | Static routes, OSPF, BGP | `bird` and `bird6` ([BIRD 1.x](https://bird.network.cz/?get_doc&v=16&f=bird.html)) |
-| Firewall | `iptables` |
+| Firewall | `iptables` and `ip6tables` |
+
+When minirouter stops, DHCP, DNS and dynamic routing stop with it, and an interface that uses DHCP loses its IPv4 addresses. Commit again after minirouter restarts.
 
 Delivery is asynchronous, so a commit does nothing until the VM runs with miniccc connected, and changes take a few seconds to arrive. `router <vm>` with no subcommand prints the description that minimega holds and the log lines that the router sent back.
 
@@ -44,14 +46,14 @@ The flags of minirouter all have default values:
 | `-path` | The socket directory. |
 | `-miniccc` | The miniccc binary that minirouter calls to send logs and tags back (`/miniccc`). |
 | `-force` | If a stale socket exists, start anyway. |
-| `-u <file>` | Push a configuration file into a running instance. |
+| `-u <file>` | Push a configuration file into a running instance. Waits up to 10 seconds for the instance to start. |
 | `-cli` | Print the command grammar. |
 
 The [minirouter reference](../reference/minirouter.md) lists that grammar, which a committed file contains.
 
 ## Getting a minirouter image
 
-minirouter runs as a container, as a KVM guest, or on any Linux system that has miniccc plus `ip`, `dhclient`, `dnsmasq`, `bird`, `bird6` and `iptables` installed. These programs must not already be running. Containers are the usual choice, because they start instantly and route much faster than an emulated NIC in a KVM guest.
+minirouter runs as a container, as a KVM guest, or on any Linux system that has miniccc plus `ip`, `dhclient`, `dnsmasq`, `bird`, `bird6`, `iptables` and `ip6tables` installed. These programs must not already be running. Containers are the usual choice, because they start instantly and route much faster than an emulated NIC in a KVM guest.
 
 ### Container root filesystem
 
@@ -94,7 +96,7 @@ router r0 dhcp 10.0.0.0 range 10.0.0.100 10.0.0.200
 router r0 commit
 ```
 
-Each commit sends the complete description, so a change to a running router is another commit. To see what the router is doing, run `router r0 log level debug` before the next commit. `router r0 rid 10.0.0.1` sets the router ID that OSPF and BGP use.
+Each commit sends the complete description, so a change to a running router is another commit. A router VM that reboots gets its last commit again. A commit that changes any address removes and re-adds all of them, and an interface that uses DHCP gets a new lease. To see what the router is doing, run `router r0 log level debug` before the next commit. `router r0 rid 10.0.0.1` sets the router ID that OSPF and BGP use.
 
 ### Interfaces
 
@@ -108,13 +110,13 @@ router r0 interface 1 192.168.1.1/24
 router r0 interface 1 2001:db8:1::1/64
 ```
 
-The `lo` keyword puts the address on the loopback interface instead, and the index is then only a label:
+The `lo` keyword puts the address on the loopback interface instead, and the index is then only a label. Give each loopback address its own index:
 
 ```minimega
 router r0 interface 2 10.255.0.1/32 lo
 ```
 
-`router r0 gw <ip>` sets a default gateway. `router r0 upstream <ip>` sets the DNS server that the resolver of the router forwards to.
+`router r0 gw <ip>` sets a default gateway, which cannot be an IPv6 link-local address. Without a gateway or a static route to `0.0.0.0/0`, a router that uses DHCP falls back to the gateway of its lease. `router r0 upstream <ip>` sets the DNS server that the resolver of the router forwards to.
 
 ### DHCP
 
@@ -174,7 +176,7 @@ router r0 route static 0.0.0.0/0 10.0.0.254
 router r0 route static 2001:db8:2::/64 2001:db8::2
 ```
 
-A third argument names the route, so that OSPF and BGP export filters can refer to it. To define a named prefix only to advertise it, use `0` as the next hop, as in `router r0 route static 10.0.0.0/24 0 lan-routes`.
+A third argument names the route, so that OSPF and BGP export filters can refer to it. A name has up to 57 characters: letters, digits, `_`, `.`, `:` and `-`. To define a named IPv4 prefix only to advertise it, use `0` as the next hop, as in `router r0 route static 10.0.0.0/24 0 lan_routes`.
 
 ### OSPF
 
@@ -191,8 +193,8 @@ To advertise a prefix without running OSPF on the interface that carries it, or 
 
 ```minimega
 router r0 route ospf 0 export 10.0.0.0/24
-router r0 route static 0.0.0.0/0 10.0.0.254 default-route
-router r0 route ospf 0 export default-route
+router r0 route static 0.0.0.0/0 10.0.0.254 default_route
+router r0 route ospf 0 export default_route
 ```
 
 #### Link cost and other interface options
@@ -208,18 +210,18 @@ router routerA commit
 
 ### BGP
 
-A BGP session is a named process with a local address and AS, a neighbor address and AS, and an export policy. `export all all` re-advertises the routes that the router learned over BGP, and `export filter <name>` advertises only a named static route. `rrclient` marks the neighbor as a route-reflector client:
+A BGP session is a named process with a local address and AS, a neighbor address and AS, and an export policy. The process name follows the rules for a route name, with up to 60 characters, and `birdc` shows it with a `bgp-` prefix, such as `bgp-to_r2`. `export all all` re-advertises the routes that the router learned over BGP, and `export filter <name>` advertises only a named static route. `rrclient` marks the neighbor as a route-reflector client:
 
 ```minimega
-router r1 route static 10.0.0.0/24 0 r1-lan
-router r1 route bgp to-r2 local 10.0.0.1 100
-router r1 route bgp to-r2 neighbor 10.0.1.1 200
-router r1 route bgp to-r2 export filter r1-lan
+router r1 route static 10.0.0.0/24 0 r1_lan
+router r1 route bgp to_r2 local 10.0.0.1 100
+router r1 route bgp to_r2 neighbor 10.0.1.1 200
+router r1 route bgp to_r2 export filter r1_lan
 
-router r2 route bgp to-r1 local 10.0.1.1 200
-router r2 route bgp to-r1 neighbor 10.0.0.1 100
-router r2 route bgp to-r1 export all all
-router r2 route bgp to-r1 rrclient
+router r2 route bgp to_r1 local 10.0.1.1 200
+router r2 route bgp to_r1 neighbor 10.0.0.1 100
+router r2 route bgp to_r1 export all all
+router r2 route bgp to_r1 rrclient
 ```
 
 !!! note "`export all` takes a trailing token"
@@ -229,18 +231,24 @@ router r2 route bgp to-r1 rrclient
 
 ### Firewall
 
-The `fw` subcommands generate iptables rules on the router.
+The `fw` subcommands generate iptables rules on the router. Each commit replaces the whole rule set at once. If `iptables` rejects a rule, the router logs it and loads the others.
 
 !!! warning "Firewall rules need a KVM router"
     The `fw` rules work only on KVM routers, because a container cannot load netfilter modules of its own. The stock `misc/vmbetter_configs/minirouter.conf` installs `iptables`. When the router applies the commit, every `fw` rule fails on a custom image without `iptables`.
 
-Set the default policy for forwarded traffic, then allow or deny flows for each interface. `in` and `out` are relative to the interface at the given index, so traffic toward a host on the network of interface 0 needs an `out` rule on interface 0. The endpoint is an address with an optional `:port`, and you can omit the source:
+Set the default policy for forwarded traffic, then allow or deny flows for each interface. `in` and `out` are relative to the interface at the given index, so traffic toward a host on the network of interface 0 needs an `out` rule on interface 0. The endpoint is an address with an optional `:port`, and you can omit the source. Put an IPv6 address that has a port in brackets:
 
 ```minimega
 router fw0 fw default drop
 router fw0 fw accept out 0 192.168.0.5:80 tcp
 router fw0 fw accept in 1 192.168.0.0/24 0.0.0.0/0 udp
+router fw0 fw accept out 0 [2001:db8::5]:80 tcp
 ```
+
+The default policy and the chains apply to IPv4 and IPv6. A rule applies only to the IP version of its addresses, so `0.0.0.0/0` matches every IPv4 address and `::/0` every IPv6 address. The router always forwards the replies to TCP, UDP and ICMP traffic that it accepted, and the ICMP errors for it. Replies of other protocols need their own rule. The rules do not filter the traffic of the router itself, such as neighbor discovery, router advertisements and OSPF.
+
+!!! warning
+    A router image with an older minirouter filters only IPv4. It forwards all IPv6 traffic, even with `fw default drop`, and logs an error for each rule with an IPv6 address.
 
 Chains group rules so that you can apply them to more than one interface:
 
@@ -254,7 +262,7 @@ router fw0 fw chain allow-http apply out 0
 
 Most subcommands have a `clear router <vm> ...` counterpart that removes that piece of the description, for example `clear router r0 dhcp 192.168.1.0` or `clear router r0 fw`. [`clear router`](../reference/minimega.md#clear-router) lists all of them.
 
-`clear router r0` clears everything except the gateway, the upstream DNS server, and the log level. To clear the first two, run `clear router r0 gw` and `clear router r0 upstream`. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
+`clear router r0` clears everything and resets the log level to `error`. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
 
 ## A first router
 
@@ -360,6 +368,8 @@ After you commit every router, every client can reach every other client. If a r
 Before a commit can reach the router, `vm info` must show `cc_active` true for the router VM. If it does not, the image does not start miniccc or the serial channel is missing (see [Command and Control (cc)](cc.md)).
 
 A router that accepts addresses but does not forward has forwarding turned off: you did not pass the `preinit` to the busybox container, or the init of the KVM image did not set `net.ipv4.ip_forward`.
+
+The log at the end of the `router r0` output shows the errors of the router VM, such as the configuration line that bird or dnsmasq rejects.
 
 If routes never appear, check that `bird` and `bird6` exist in the image, and that no other instance of them or of dnsmasq was already running when minirouter started.
 

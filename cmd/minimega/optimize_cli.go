@@ -42,6 +42,8 @@ To enable/disable CPU affinity support for VMs in the namespace:
 
 	optimize affinity [true,false]
 
+If affinity cannot be set for a VM, it is cleared for all VMs and disabled.
+
 To set a CPU set filter for the affinity scheduler, for example (to use only
 CPUs 1, 2-20):
 
@@ -114,7 +116,7 @@ func cliOptimize(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		row = append(row, "disabled")
 	}
 
-	if ns.affinityEnabled {
+	if ns.affinityOn() {
 		row = append(row, "enabled")
 	} else {
 		row = append(row, "disabled")
@@ -161,7 +163,7 @@ func cliOptimizeAffinity(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 			return fmt.Errorf("cannot expand CPU range: %v", err)
 		}
 
-		ns.affinityFilter = cpus
+		ns.setAffinityFilter(cpus)
 
 		return ns.enableAffinity()
 	case c.BoolArgs["true"]:
@@ -172,6 +174,9 @@ func cliOptimizeAffinity(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 
 	// Must want to print affinity status
 	resp.Header = []string{"cpu", "pids"}
+
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
 
 	var cpus []string
 	for k, _ := range ns.affinityCPUSets {
@@ -194,12 +199,14 @@ func cliOptimizeAffinity(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 func cliOptimizeClear(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	switch {
 	case c.BoolArgs["filter"]:
-		ns.affinityFilter = nil
-		if ns.affinityEnabled {
+		ns.setAffinityFilter(nil)
+		if ns.affinityOn() {
 			return ns.enableAffinity()
 		}
 	case c.BoolArgs["affinity"]:
-		ns.disableAffinity()
+		if ns.affinityOn() {
+			return ns.disableAffinity()
+		}
 	case c.BoolArgs["hugepages"]:
 		ns.hugepagesMountPath = ""
 	case c.BoolArgs["ksm"]:
@@ -212,8 +219,10 @@ func cliOptimizeClear(ns *Namespace, c *minicli.Command, resp *minicli.Response)
 		}
 
 		ns.hugepagesMountPath = ""
-		ns.affinityFilter = nil
-		ns.disableAffinity()
+		ns.setAffinityFilter(nil)
+		if ns.affinityOn() {
+			return ns.disableAffinity()
+		}
 	}
 
 	return nil

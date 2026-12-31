@@ -28,6 +28,8 @@ func TestIOMRel(t *testing.T) {
 		{"/../blocker/disk.img", "blocker/disk.img", "/srv/files/blocker/disk.img"},
 		{"/srv/files/blocker/disk.img", "blocker/disk.img", "/srv/files/blocker/disk.img"},
 		{"blocker/disk.img", "blocker/disk.img", "/srv/files/blocker/disk.img"},
+		// Bug: a folder that starts with the text of the files folder gave "../files2"
+		{"/srv/files2/disk.img", "srv/files2/disk.img", "/srv/files/srv/files2/disk.img"},
 		{"/blocker/*.img", "blocker/*.img", "/srv/files/blocker/*.img"},
 		{"/srv/files", ".", "/srv/files"},
 		{"/srv/files/", ".", "/srv/files"},

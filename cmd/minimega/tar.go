@@ -98,7 +98,7 @@ func tarSource(dir string) string {
 // fetchTarball returns a tarball's local path, fetching it via iomeshage if it
 // is relative or in the iomeshage directory.
 func fetchTarball(path, updatee string) (string, error) {
-	if !filepath.IsAbs(path) || strings.HasPrefix(path, *f_iomBase) {
+	if !filepath.IsAbs(path) || inFiles(path) {
 		return iomHelper(path, updatee)
 	}
 
@@ -116,7 +116,8 @@ func isDir(path string) bool {
 // whether this call extracted it. If done is not nil, untar calls it with the
 // result before another call to untar can use the directory.
 func untar(tarball string, done func(dst string, extracted bool)) (dst string, extracted bool, err error) {
-	cmd := exec.Command("tar", "-tf", tarball)
+	// without the literal style, tar escapes names such as "tép" or `a\b`
+	cmd := exec.Command("tar", "--quoting-style=literal", "-tf", tarball)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 

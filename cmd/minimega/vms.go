@@ -7,7 +7,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,10 @@ type VMs struct {
 	// stopVNC, if set, stops the VNC recordings, playback, and pastes of the
 	// named VM. A KVM VM calls it when QEMU exits.
 	stopVNC func(name string)
+
+	// dropPID, if set, is called with the PID of a VM whose process exited. The
+	// VM lock is held.
+	dropPID func(pid int)
 }
 
 // vmApplyFunc is passed into VMs.apply
@@ -100,7 +106,7 @@ func (q *QueuedVMs) GetFiles(updatee string) error {
 	}
 
 	for _, f := range files {
-		if strings.HasPrefix(f, *f_iomBase) {
+		if inFiles(f) {
 			if _, err := getFile(f, updatee); err != nil {
 				return err
 			}
@@ -131,6 +137,19 @@ func (vms *VMs) CountTypeState(t VMType, mask VMState) int {
 	}
 
 	return count
+}
+
+func (vms *VMs) hasKillable() bool {
+	vms.mu.Lock()
+	defer vms.mu.Unlock()
+
+	for _, vm := range vms.m {
+		if vm.GetState()&VM_KILLABLE != 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Limit is the lowest coschedule value for VMs (-1 is no limit)
@@ -215,9 +234,15 @@ func (vms *VMs) FindVM(s string) VM {
 	return vms.findVM(s)
 }
 
+// parseVMID parses a VM ID. Only the canonical form is an ID: 007 is a name.
+func parseVMID(s string) (id int, ok bool) {
+	id, err := strconv.Atoi(s)
+	return id, err == nil && strconv.Itoa(id) == s
+}
+
 // findVM assumes vms.mu is held.
 func (vms *VMs) findVM(s string) VM {
-	if id, err := strconv.Atoi(s); err == nil {
+	if id, ok := parseVMID(s); ok {
 		if vm, ok := vms.m[id]; ok {
 			return vm
 		}
@@ -233,28 +258,6 @@ func (vms *VMs) findVM(s string) VM {
 	}
 
 	return nil
-}
-
-// FindContainerVM finds a VM based on its ID, name, or UUID.
-func (vms *VMs) FindContainerVM(s string) (*ContainerVM, error) {
-	vms.mu.Lock()
-	defer vms.mu.Unlock()
-
-	return vms.findContainerVM(s)
-}
-
-// findContainerVM assumes vms.mu is held.
-func (vms *VMs) findContainerVM(s string) (*ContainerVM, error) {
-	vm := vms.findVM(s)
-	if vm == nil {
-		return nil, vmNotFound(s)
-	}
-
-	if vm, ok := vm.(*ContainerVM); ok {
-		return vm, nil
-	}
-
-	return nil, vmNotContainer(s)
 }
 
 // FindKvmVM finds a VM based on its ID, name, or UUID.
@@ -394,11 +397,17 @@ func (vms *VMs) Kill(target string) error {
 	})
 }
 
-// hookExit makes a KVM VM stop its VNC recordings, playback, and pastes when
-// QEMU exits. Call it for each VM that Launch creates or recovery finds.
+// hookExit makes a VM drop its PID, and a KVM VM stop its VNC work, when its
+// process exits. Call it for each VM that Launch creates or recovery finds.
 func (vms *VMs) hookExit(vm VM) {
-	if kvm, ok := vm.(*KvmVM); ok {
-		kvm.onExit = &exitHook{fn: vms.stopVNC}
+	switch vm := vm.(type) {
+	case *KvmVM:
+		vm.onExit = &exitHook{fn: vms.stopVNC}
+		vm.onEnd = vms.dropPID
+	case *ContainerVM:
+		vm.onEnd = vms.dropPID
+	case *AndroidVM:
+		vm.onEnd = vms.dropPID
 	}
 }
 
@@ -418,12 +427,30 @@ func (vms *VMs) stopFlushedVNC(vm VM) {
 }
 
 // Flush VMs matching target. Flush destroys the taps of the VMs before it
-// returns.
+// returns. A VM that cannot be flushed is kept.
 func (vms *VMs) Flush(target string, cc *ron.Server) error {
+	err := vms.flush(target, cc, false)
+
+	// destroy the taps of all the flushed VMs in one pass of the reaper
+	reapTaps()
+
+	return err
+}
+
+// FlushAll is Flush for all VMs in the QUIT or ERROR state.
+func (vms *VMs) FlushAll(cc *ron.Server) error {
+	return vms.Flush(Wildcard, cc)
+}
+
+// flush deletes VMs like Flush but leaves their taps for the reaper. With
+// force, it also flushes a VM that fails to disconnect from cc.
+func (vms *VMs) flush(target string, cc *ron.Server, force bool) error {
+	vms.mu.Lock()
+	defer vms.mu.Unlock()
+
 	var mapLock sync.Mutex
 	var flushed []int
 
-	vms.mu.Lock()
 	errs := vms.apply(target, func(vm VM, _ bool) (bool, error) {
 		if vm.GetState()&(VM_QUIT|VM_ERROR) == 0 {
 			return false, nil
@@ -433,7 +460,9 @@ func (vms *VMs) Flush(target string, cc *ron.Server) error {
 
 		if err := vm.Disconnect(cc); err != nil {
 			log.Error("unable to disconnect to cc for vm %v: %v", vm.GetID(), err)
-			return true, err
+			if !force {
+				return true, err
+			}
 		}
 
 		if err := vm.Flush(); err != nil {
@@ -455,79 +484,26 @@ func (vms *VMs) Flush(target string, cc *ron.Server) error {
 	for _, id := range flushed {
 		delete(vms.m, id)
 	}
-	vms.mu.Unlock()
-
-	// destroy the taps of all the flushed VMs in one pass of the reaper
-	reapTaps()
 
 	return makeErrSlice(errs)
 }
 
-// FlushAll deletes VMs that are in the QUIT or ERROR state, disconnecting them
-// from the provided ron.Server first. FlushAll destroys the taps of the VMs
-// before it returns.
-func (vms *VMs) FlushAll(cc *ron.Server) error {
-	vms.flushAll(cc)
-
-	// destroy the taps of all the flushed VMs in one pass of the reaper
-	reapTaps()
-
-	return nil
-}
-
-// flushAll deletes VMs like FlushAll but leaves their taps for the reaper.
-func (vms *VMs) flushAll(cc *ron.Server) {
-	vms.mu.Lock()
-	defer vms.mu.Unlock()
-
-	var wg sync.WaitGroup
-	var mapLock sync.Mutex
-	var flushed []int
-
-	for i, vm := range vms.m {
-		if vm.GetState()&(VM_QUIT|VM_ERROR) != 0 {
-			wg.Add(1)
-
-			go func(i int, vm VM) {
-				log.Info("deleting VM: %v", i)
-
-				if err := vm.Disconnect(cc); err != nil {
-					log.Error("unable to disconnect to cc for vm %v: %v", vm.GetID(), err)
-				}
-
-				if err := vm.Flush(); err != nil {
-					log.Error("clogged vm %v: %v", vm.GetID(), err)
-				}
-
-				vms.stopFlushedVNC(vm)
-
-				mapLock.Lock()
-				defer mapLock.Unlock()
-				flushed = append(flushed, i)
-				wg.Done()
-			}(i, vm)
-		}
-	}
-	wg.Wait()
-
-	for _, i := range flushed {
-		delete(vms.m, i)
-	}
-}
-
+// ProcStats samples the processes of the VMs twice, d apart, and returns the
+// stats ordered by VM ID. It does not hold vms.mu while it samples.
 func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 	vms.mu.Lock()
-	defer vms.mu.Unlock()
+	sampled := slices.SortedFunc(maps.Values(vms.m), func(a, b VM) int { return a.GetID() - b.GetID() })
+	vms.mu.Unlock()
 
-	var res []*VMProcStats
+	// a VM with no statistics leaves its slot empty
+	res := make([]*VMProcStats, len(sampled))
 
 	var wg sync.WaitGroup
-	var mu sync.Mutex
 
-	for _, vm := range vms.m {
+	for i, vm := range sampled {
 		wg.Add(1)
 
-		go func(vm VM) {
+		go func(i int, vm VM) {
 			defer wg.Done()
 
 			var err error
@@ -550,22 +526,25 @@ func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 				return
 			}
 
-			// Update dynamic fields before querying info
+			// Update dynamic fields before querying info. A launch reads the
+			// networks of the VMs under vms.mu only.
+			vms.mu.Lock()
 			vm.UpdateNetworks()
-			for _, nic := range vm.GetNetworks() {
+			nics := vm.GetNetworks()
+			vms.mu.Unlock()
+
+			for _, nic := range nics {
 				p.RxRate += nic.RxRate
 				p.TxRate += nic.TxRate
 			}
 
-			mu.Lock()
-			defer mu.Unlock()
-			res = append(res, p)
-		}(vm)
+			res[i] = p
+		}(i, vm)
 	}
 
 	wg.Wait()
 
-	return res
+	return slices.DeleteFunc(res, func(p *VMProcStats) bool { return p == nil })
 }
 
 // Apply fn to VMs, wrapping apply, with proper locking. Collapses error slice
@@ -604,9 +583,11 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 	if err != nil {
 		return []error{err}
 	}
+	if len(vals) == 0 {
+		return []error{vmNotFound(target)}
+	}
 	for _, v := range vals {
-		id, err := strconv.Atoi(v)
-		if err == nil {
+		if id, ok := parseVMID(v); ok {
 			ids[id] = true
 		} else {
 			names[v] = true
@@ -688,39 +669,67 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 func meshageVMLauncher() {
 	for m := range meshageVMLaunchChan {
 		go func(m *meshage.Message) {
-			cmd := m.Body.(meshageVMLaunch)
+			msg := meshageVMReply(m)
 
-			ns := GetOrCreateNamespace(cmd.Namespace)
-
-			errs := []string{}
-			for _, err := range ns.Launch(cmd.From, cmd.QueuedVMs) {
-				errs = append(errs, err.Error())
-			}
-
-			to := []string{m.Source}
-			msg := meshageVMResponse{Errors: errs, TID: cmd.TID}
-
-			if _, err := meshageNode.Set(to, msg); err != nil {
+			if _, err := meshageNode.Set([]string{m.Source}, msg); err != nil {
 				log.Errorln(err)
 			}
 		}(m)
 	}
 }
 
+// meshageVMReply launches the VMs of m and returns the reply for its sender.
+func meshageVMReply(m *meshage.Message) meshageVMResponse {
+	cmd := m.Body.(meshageVMLaunch)
+
+	ns := GetOrCreateNamespace(cmd.Namespace)
+
+	errs := []string{}
+	for _, err := range ns.Launch(cmd.From, cmd.QueuedVMs) {
+		errs = append(errs, err.Error())
+	}
+
+	return meshageVMResponse{Errors: errs, TID: cmd.TID}
+}
+
 // globalVMs gets the VMs from all hosts in the mesh, filtered to the current
 // namespace, if applicable. The keys of the returned map do not match the VM's
 // ID.
 func globalVMs(ns *Namespace) []VM {
+	vms, errs := globalVMsErrs(ns)
+	for _, err := range errs {
+		log.Errorln(err)
+	}
+
+	return vms
+}
+
+// globalVMsErrs is globalVMs, but returns the error for each host that did not
+// report its VMs instead of logging it.
+func globalVMsErrs(ns *Namespace) ([]VM, []error) {
+	hosts := ns.hostSlice()
+
 	// run `vm info` across the namespace
-	cmds := namespaceCommands(ns, minicli.MustCompile("vm info"))
+	cmds := namespaceHostCommands(ns, hosts, minicli.MustCompile("vm info"))
 
 	// Collected VMs
 	vms := []VM{}
+	var errs []error
+
+	responded := map[string]bool{}
 
 	for resps := range runCommands(cmds...) {
 		for _, resp := range resps {
+			// a failed mesh send is reported with this node as host
+			if resp.Error != "" && resp.Host == hostname {
+				errs = append(errs, errors.New(strings.TrimSpace(resp.Error)))
+				continue
+			}
+
+			responded[resp.Host] = true
+
 			if resp.Error != "" {
-				log.Errorln(resp.Error)
+				errs = append(errs, fmt.Errorf("no VMs from %v: %v", resp.Host, resp.Error))
 				continue
 			}
 
@@ -729,13 +738,25 @@ func globalVMs(ns *Namespace) []VM {
 					vms = append(vms, vm)
 				}
 			} else {
-				log.Error("unknown data field in `vm info` from %v", resp.Host)
+				errs = append(errs, fmt.Errorf("unknown data field in `vm info` from %v", resp.Host))
 			}
 		}
 	}
 
-	return vms
+	// the mesh skips a host with no route
+	slices.Sort(hosts)
+	for _, host := range hosts {
+		if !responded[host] {
+			errs = append(errs, fmt.Errorf("no VMs from %v", host))
+		}
+	}
+
+	return vms, errs
 }
+
+// maxLaunchVMs is the most VMs that one launch can create. The ranges package
+// has the same limit for a list of names.
+const maxLaunchVMs = 1 << 20
 
 // expandVMNames takes a VM name, range, or count and expands it into a list of
 // names of VMs that should be launched. Does several sanity checks on the
@@ -748,8 +769,13 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 	count, err := strconv.ParseInt(arg, 10, 32)
 	if err != nil {
 		names, err = ranges.SplitList(arg)
+		if err == nil && slices.Contains(names, "") {
+			err = fmt.Errorf("invalid list of vm names `%v`: a name is empty", arg)
+		}
 	} else if count <= 0 {
 		err = errors.New("invalid number of vms (must be > 0)")
+	} else if count > maxLaunchVMs {
+		err = fmt.Errorf("invalid number of vms (must be <= %v)", maxLaunchVMs)
 	} else {
 		names = make([]string, count)
 	}
@@ -760,6 +786,15 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 
 	if len(names) == 0 {
 		return nil, nil, errors.New("no VMs to launch")
+	}
+
+	// positions of the names that share a key, and so are one name for DNS
+	same := map[string][]int{}
+	for i, name := range names {
+		if name != "" {
+			key := vmNameKey(name)
+			same[key] = append(same[key], i)
+		}
 	}
 
 	for i, name := range names {
@@ -777,8 +812,9 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 
 		// Check for conflicts within the provided names. Don't conflict with
 		// ourselves or if the name is unspecified.
-		for j, name2 := range names {
-			if i == j || name == "" || vmNameKey(name) != vmNameKey(name2) {
+		for _, j := range same[vmNameKey(name)] {
+			name2 := names[j]
+			if i == j {
 				continue
 			}
 

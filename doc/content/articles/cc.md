@@ -59,10 +59,13 @@ miniccc is a single static binary for Linux and Windows:
 | `-family tcp\|unix` | Dial family for `-parent` (default `tcp`). |
 | `-path <dir>` | Where miniccc keeps its state, received files and, on Linux, its PID file (default `/tmp/miniccc`). |
 | `-uuid <uuid>` | Override the UUID that the client reports. |
-| `-pipe <name>` | Attach standard input and output to a minimega named pipe, then exit (Linux only). |
+| `-pipe <name>` | Attach standard input and output to a minimega named pipe, then exit. A Windows guest needs Windows 10 version 1803 or later. |
 | `-tag <key> <value>` | Set a VM tag through a running miniccc, then exit (Linux only). |
 | `-level`, `-logfile`, `-v` | Logging, as for every minimega tool. |
 | `-version` | Print the version and exit. |
+
+On Windows, any local user of the guest can use `-pipe`, and can set VM tags
+through the same socket.
 
 ### Serial (KVM guests)
 
@@ -72,8 +75,8 @@ The stock miniccc image starts the agent from its init script:
 /miniccc -v=false -serial /dev/virtio-ports/cc -logfile /miniccc.log &
 ```
 
-If miniccc cannot connect, it tries again every 15 seconds for up to two hours,
-and then it exits with an error.
+If miniccc cannot connect, it tries again every 15 seconds for two hours, and
+then every minute.
 
 ### UNIX socket (containers)
 
@@ -142,7 +145,7 @@ serves that binary.
 | Turn updates on | Enable this per namespace with `cc auto-update true`. |
 | Turn updates off | Disable it with `cc auto-update false`. |
 | Show the setting | Run `cc auto-update` to show the current setting. |
-| Change the binaries | One host has the binaries, and the other hosts in the namespace have copies. To change the binaries, first remove the old copies from the files directory on the other hosts. Then run `cc auto-update true` again. |
+| Change the binaries | One host has the binaries, and the other hosts in the namespace have copies. A host keeps its copy of a binary unless `-headnode` and `-hashfiles` are both set. To change the binaries, first remove the old copies from the files directory on the other hosts. Then run `cc auto-update true` again. |
 | Keep a fixed version in a VM | To keep a fixed miniccc version in a VM, mount the folder that contains the miniccc binary as read-only. The client then does not have the `auto-update` capability. |
 
 Only a client that has the `auto-update` capability can update. The
@@ -197,7 +200,8 @@ The examples assume an empty command list. Otherwise, use the ids that
 
 `cc background` starts a program and does not wait for it to exit. Background
 commands record no exit code, and miniccc does not keep their output unless you
-connect it to a [pipe](#plumbing).
+connect it to a [pipe](#plumbing). One that fails to start records the exit
+code `-1` and the error in `stderr`.
 
 ### Once-only commands
 
@@ -325,8 +329,8 @@ by default:
 ```
 
 The directory has the files `stdout` and `stderr`. An empty file is not
-written. The directory also has the file `exitcode` for a foreground command
-or a failed file transfer.
+written. The directory also has the file `exitcode` for a foreground command,
+a background command that did not start, or a failed file transfer.
 
 `cc exitcode <id> <vm>` prints the exit status on one client. A status of `-1`
 means one of these:
@@ -363,6 +367,11 @@ Then send and run the script:
 ```
 
 [Download this example](cc/send.mm){ download="send.mm" }
+
+!!! warning "Guests can read the files directory"
+    Through miniccc, a guest can request any file under the files directory of
+    minimega, not only the files that you send. That includes the command
+    responses of other VMs. Keep nothing there that a guest must not read.
 
 On the guest, files go to `<path>/files/`, `/tmp/miniccc/files` by default,
 under the same relative path. These rules apply to repeated and failed
@@ -403,7 +412,10 @@ mount point must already exist, and minimega must run as root.
 
 [Download this example](cc/mounts.mm){ download="mounts.mm" }
 
-Unmount before you kill or stop the VM.
+Unmount before you kill or stop the VM. `clear cc mount` fails on a mount that
+is in use and keeps it, but `clear namespace <name>` removes it anyway. A VM can
+have one mount at a time. `clear cc mount` also ends a `cc mount` that hangs,
+for example because the guest does not answer.
 
 ## Prefixes
 

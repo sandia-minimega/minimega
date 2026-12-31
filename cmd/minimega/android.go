@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -39,9 +40,12 @@ const (
 	// Android Emulator's QEMU backend does not support minimega's KVM default
 	// e1000 NIC. Use virtio-net-pci for Android tap-backed NICs.
 	DefaultAndroidNetDriver = "virtio-net-pci"
+)
 
-	AndroidQMPConnectRetry = 300
-	AndroidQMPConnectDelay = 100
+// QMP connection retries. These are variables so that tests can replace them.
+var (
+	androidQMPConnectRetry = 300
+	androidQMPConnectDelay = 100 * time.Millisecond
 )
 
 type AndroidVM struct {
@@ -97,10 +101,6 @@ func NewAndroid(name, namespace string, config VMConfig) (*AndroidVM, error) {
 	return vm, nil
 }
 
-func (vm *AndroidVM) Config() *BaseConfig {
-	return &vm.BaseConfig
-}
-
 func (vm *AndroidVM) Copy() VM {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -122,18 +122,6 @@ func (vm *AndroidVM) Launch() error {
 	defer vm.lock.Unlock()
 
 	return vm.launch()
-}
-
-// setRecoverableErrorf records an Android runtime error without changing the VM
-// state. This is used for errors where the emulator process may still be alive,
-// so the VM should remain in a killable state.
-func (vm *AndroidVM) setRecoverableErrorf(format string, args ...interface{}) error {
-	err := fmt.Errorf(format, args...)
-
-	log.Error("android vm %v: %v", vm.ID, err)
-	vm.Tags["error"] = err.Error()
-
-	return err
 }
 
 func (vm *AndroidVM) Recover(id string, pid int) error {
@@ -162,6 +150,9 @@ func (vm *AndroidVM) Start() error {
 		if err := vm.launch(); err != nil {
 			return err
 		}
+
+		// the process is running: stay killable if the start below fails
+		vm.setState(VM_PAUSED)
 	}
 
 	log.Info("starting android VM: %v", vm.ID)
@@ -197,8 +188,13 @@ func (vm *AndroidVM) Stop() error {
 func (vm *AndroidVM) Flush() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
+	defer vm.forgetBonds() // even if a tap fails
 
-	for _, net := range vm.Networks {
+	// keep going after a failure so no bond is left with only some of its taps
+	var failed error
+	for i := range vm.Networks {
+		net := &vm.Networks[i]
+
 		// Android VMs can enter ERROR before taps are created. Nothing to clean
 		// up in that case.
 		if net.Tap == "" {
@@ -210,26 +206,25 @@ func (vm *AndroidVM) Flush() error {
 			if err := bridge.DestroyTap(net.Tap); err != nil {
 				log.Error("leaked android tap %v: %v", net.Tap, err)
 			}
-
-			continue
-		}
-
-		br, err := getBridge(net.Bridge)
-		if err != nil {
+		} else if br, err := tapBridge(net.Bridge); err != nil {
 			// Be defensive during cleanup. If bridge lookup fails, still try to
 			// destroy the tap directly.
 			log.Warn("unable to get bridge %v while flushing android tap %v: %v", net.Bridge, net.Tap, err)
 
 			if err2 := bridge.DestroyTap(net.Tap); err2 != nil {
-				return fmt.Errorf("unable to clean android tap %v: bridge lookup failed: %v; direct destroy failed: %v", net.Tap, err, err2)
+				failed = cmp.Or(failed, fmt.Errorf("unable to clean android tap %v: bridge lookup failed: %v; direct destroy failed: %v", net.Tap, err, err2))
+				continue
 			}
-
-			continue
+		} else if br != nil {
+			if err := br.DestroyTap(net.Tap); err != nil {
+				log.Error("leaked android tap %v: %v", net.Tap, err)
+			}
 		}
 
-		if err := br.DestroyTap(net.Tap); err != nil {
-			log.Error("leaked android tap %v: %v", net.Tap, err)
-		}
+		net.Tap = ""
+	}
+	if failed != nil {
+		return failed
 	}
 
 	return vm.BaseVM.Flush()
@@ -331,16 +326,17 @@ func (vm *AndroidVM) Disconnect(cc *ron.Server) error {
 }
 
 func (vm *AndroidVM) ProcStats() (map[int]*ProcStats, error) {
-	if vm.Pid <= 0 {
+	pid := vm.GetPID()
+	if pid <= 0 {
 		return nil, errors.New("android VM has no PID")
 	}
 
-	p, err := GetProcStats(vm.Pid)
+	p, err := GetProcStats(pid)
 	if err != nil {
 		return nil, err
 	}
 
-	return map[int]*ProcStats{vm.Pid: p}, nil
+	return map[int]*ProcStats{pid: p}, nil
 }
 
 func (vm *AndroidVM) WriteConfig(w io.Writer) error {
@@ -360,9 +356,12 @@ func (vm *AndroidVM) WriteConfig(w io.Writer) error {
 func (vm *AndroidVM) launch() error {
 	log.Info("launching android vm: %v", vm.ID)
 
-	if vm.State == VM_BUILDING {
-		if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
-			return fmt.Errorf("unable to create VM dir: %v", err)
+	if made, err := vm.makeInstancePath(); err != nil {
+		return err
+	} else if made {
+		// the snapshots were in the old directory
+		for i := range vm.Disks {
+			vm.Disks[i].SnapshotPath = ""
 		}
 
 		if err := vm.createInstancePathAlias(); err != nil {
@@ -370,7 +369,7 @@ func (vm *AndroidVM) launch() error {
 		}
 	}
 
-	mustWrite(vm.path("name"), vm.Name)
+	saveFile(vm.path("name"), vm.Name)
 
 	// From this point forward, vm.setErrorf() is safe because the instance
 	// directory exists and the state file can be written.
@@ -381,12 +380,6 @@ func (vm *AndroidVM) launch() error {
 	emulator, err := findAndroidTool(vm.EmulatorPath, "emulator")
 	if err != nil {
 		return vm.setErrorf("android emulator not found: %v", err)
-	}
-
-	// adb is not strictly required to exec the emulator, but validating it here
-	// catches common broken Android runtime configurations early.
-	if _, err := findAndroidTool(vm.ADBPath, "adb"); err != nil {
-		return vm.setErrorf("android adb not found: %v", err)
 	}
 
 	// Android reuses KVMConfig/qemuArgs for backend QEMU arguments, so apply
@@ -434,15 +427,20 @@ func (vm *AndroidVM) launch() error {
 	vm.GRPCPort = grpcPort
 
 	logFilePath := vm.path("android-emulator.log")
+	args, err := vm.emulatorArgs(logFilePath)
+	if err != nil {
+		releaseAndroidGRPCPort(grpcPort)
+		releaseAndroidPortPair(console)
+		return vm.setErrorf("%v", err)
+	}
+	log.Debug("android emulator args for vm %v: %#v", vm.ID, args)
+
 	logFile, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		releaseAndroidGRPCPort(grpcPort)
 		releaseAndroidPortPair(console)
 		return vm.setErrorf("unable to open android emulator log: %v", err)
 	}
-
-	args := vm.emulatorArgs(logFilePath)
-	log.Debug("android emulator args for vm %v: %#v", vm.ID, args)
 
 	cmd := &exec.Cmd{
 		Path:   emulator,
@@ -464,21 +462,23 @@ func (vm *AndroidVM) launch() error {
 
 	log.Info("android vm %v has pid %v", vm.ID, vm.Pid)
 
-	waitChan := vm.waitForExit(cmd, logFile, console, grpcPort)
+	waitChan, exited := vm.waitForExit(cmd, logFile, console, grpcPort)
 
-	if err := vm.connectQMP(); err != nil {
+	if err := vm.connectQMP(exited); err != nil {
 		cmd.Process.Kill()
+		// wait for the emulator to exit, or a new start could share its disks
+		<-exited
 		return vm.setErrorf("unable to connect to android QMP socket: %v", err)
 	}
 
-	go vm.qmpLogger()
+	go vm.qmpLogger(vm.q)
 
 	vm.waitToKill(cmd, waitChan)
 
 	return nil
 }
 
-func (vm *AndroidVM) emulatorArgs(logFilePath string) []string {
+func (vm *AndroidVM) emulatorArgs(logFilePath string) ([]string, error) {
 	args := []string{
 		"-avd", vm.AVDName,
 		"-port", strconv.Itoa(vm.ConsolePort),
@@ -499,16 +499,19 @@ func (vm *AndroidVM) emulatorArgs(logFilePath string) []string {
 
 	args = append(args, vm.ExtraArgs...)
 
-	qemuArgs := vm.androidQEMUArgs()
+	qemuArgs, err := vm.androidQEMUArgs()
+	if err != nil {
+		return nil, err
+	}
 	if len(qemuArgs) > 0 {
 		args = append(args, "-qemu")
 		args = append(args, qemuArgs...)
 	}
 
-	return args
+	return args, nil
 }
 
-func (vm *AndroidVM) androidQEMUArgs() []string {
+func (vm *AndroidVM) androidQEMUArgs() ([]string, error) {
 	vmConfig := VMConfig{
 		BaseConfig:    vm.BaseConfig,
 		KVMConfig:     vm.KVMConfig,
@@ -516,7 +519,10 @@ func (vm *AndroidVM) androidQEMUArgs() []string {
 	}
 
 	args := vmConfig.qemuArgs(vm.ID, vm.instancePath)
-	args = vmConfig.applyQemuOverrides(args)
+	args, err := vmConfig.applyQemuOverrides(args)
+	if err != nil {
+		return nil, err
+	}
 
 	log.Debug("android backend qemu args before filter for vm %v: %#v", vm.ID, args)
 
@@ -524,7 +530,7 @@ func (vm *AndroidVM) androidQEMUArgs() []string {
 
 	log.Debug("android backend qemu args after filter for vm %v: %#v", vm.ID, args)
 
-	return args
+	return args, nil
 }
 
 // filterAndroidQEMUArgs implements important argument filtering.
@@ -582,10 +588,11 @@ func (vm *AndroidVM) androidEnv() []string {
 	return env
 }
 
-func (vm *AndroidVM) connectQMP() (err error) {
-	delay := AndroidQMPConnectDelay * time.Millisecond
+// connectQMP dials the emulator's QMP socket, giving up once exited is closed.
+func (vm *AndroidVM) connectQMP(exited <-chan struct{}) (err error) {
+	delay := androidQMPConnectDelay
 
-	for count := 0; count < AndroidQMPConnectRetry; count++ {
+	for count := 0; count < androidQMPConnectRetry; count++ {
 		vm.q, err = qmp.Dial(vm.path("qmp"))
 		if err == nil {
 			log.Debug("android qmp dial to %v successful", vm.ID)
@@ -593,14 +600,21 @@ func (vm *AndroidVM) connectQMP() (err error) {
 		}
 
 		log.Debug("android qmp dial to %v: %v, redialing in %v", vm.ID, err, delay)
-		time.Sleep(delay)
+
+		select {
+		case <-exited:
+			return errors.New("android emulator exited before its QMP socket was ready")
+		case <-time.After(delay):
+		}
 	}
 
 	return errors.New("android qmp timeout")
 }
 
-func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, grpcPort int) chan struct{} {
-	done := make(chan struct{})
+// waitForExit closes exited when cmd exits, and done after it has updated the
+// VM state under the VM lock. A caller holding the lock must wait on exited.
+func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, grpcPort int) (done, exited chan struct{}) {
+	done, exited = make(chan struct{}), make(chan struct{})
 
 	go func() {
 		defer close(done)
@@ -609,9 +623,15 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 		defer releaseAndroidGRPCPort(grpcPort)
 
 		err := cmd.Wait()
+		close(exited)
 
 		vm.lock.Lock()
 		defer vm.lock.Unlock()
+
+		// after a relaunch, the state belongs to the new emulator
+		if vm.cmd != cmd {
+			return
+		}
 
 		// Check if the process quit for some reason other than being killed.
 		if err != nil && err.Error() != "signal: killed" {
@@ -621,17 +641,20 @@ func (vm *AndroidVM) waitForExit(cmd *exec.Cmd, logFile *os.File, consolePort, g
 		}
 	}()
 
-	return done
+	return done, exited
 }
 
 func (vm *AndroidVM) waitToKill(cmd *exec.Cmd, done chan struct{}) {
+	// a relaunch replaces vm.kill
+	kill := vm.kill
+
 	go func() {
 		defer vm.cond.Signal()
 
 		select {
 		case <-done:
 			log.Info("android VM %v exited", vm.ID)
-		case <-vm.kill:
+		case <-kill:
 			log.Info("killing android VM %v", vm.ID)
 
 			if cmd.Process != nil {
@@ -643,8 +666,9 @@ func (vm *AndroidVM) waitToKill(cmd *exec.Cmd, done chan struct{}) {
 	}()
 }
 
-func (vm *AndroidVM) qmpLogger() {
-	for v := vm.q.Message(); v != nil; v = vm.q.Message() {
+// qmpLogger logs messages from q rather than vm.q, which a relaunch replaces.
+func (vm *AndroidVM) qmpLogger(q qmp.Conn) {
+	for v := q.Message(); v != nil; v = q.Message() {
 		log.Info("Android VM %v received asynchronous QMP message: %v", vm.ID, v)
 	}
 }
@@ -758,16 +782,21 @@ func tcpPortAvailable(port int) bool {
 func (vm *AndroidVM) createTapName(bridge string) (string, error) {
 	br, err := getBridge(bridge)
 	if err != nil {
-		return "", vm.setErrorf("unable to get bridge %v: %v", bridge, err)
+		return "", vm.setRecoverableErrorf("unable to get bridge %v: %v", bridge, err)
 	}
 
 	return br.CreateTapName(), nil
 }
 
 func (vm *AndroidVM) addTap(name, bridge, mac string, vlan int, qinq bool) (string, error) {
+	if vlan == DisconnectedVLAN {
+		// "vm net connect" adds the tap to a bridge
+		return bridges.CreateTap()
+	}
+
 	br, err := getBridge(bridge)
 	if err != nil {
-		return name, vm.setErrorf("unable to get bridge %v: %v", bridge, err)
+		return name, fmt.Errorf("unable to get bridge %v: %v", bridge, err)
 	}
 
 	tap, err := br.CreateTap(name, mac, vlan)
@@ -848,7 +877,7 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 			return err
 		}
 
-		nic.MAC = mac
+		nic.MAC, nic.GeneratedMAC = mac, true
 	}
 
 	// Android Emulator's backend QEMU does not support minimega's default
@@ -865,7 +894,7 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 	}
 
 	if _, err := vm.addTap(nic.Tap, nic.Bridge, nic.MAC, nic.VLAN, nic.QinQ); err != nil {
-		return vm.setErrorf("unable to add android tap %v: %v", nic.Tap, err)
+		return vm.setRecoverableErrorf("unable to add android tap %v: %v", nic.Tap, err)
 	}
 
 	cleanupTap := func() {
@@ -896,7 +925,19 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 		}
 	}
 
+	// the emulator may still use the tap after a timeout, so keep it recorded
+	keep := func() {
+		vm.Networks = append(vm.Networks, nic)
+		if err := vm.writeTaps(); err != nil {
+			log.Error("unable to write android taps: %v", err)
+		}
+	}
+
 	r, err := vm.q.NetDevAdd("tap", nic.Tap, nic.Tap)
+	if errors.Is(err, qmp.ErrTimeout) {
+		keep()
+		return err
+	}
 	if err != nil {
 		cleanupTap()
 		return err
@@ -911,6 +952,10 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 	// devices. qemuArgs creates pci.1 for minimega devices, so hot-add Android
 	// NICs there as well.
 	r, err = vm.q.NicAdd(nic.Tap, nic.Tap, "pci.1", nic.Driver, nic.MAC)
+	if errors.Is(err, qmp.ErrTimeout) {
+		keep()
+		return err
+	}
 	if err != nil {
 		cleanupNetdev()
 		cleanupTap()
@@ -926,7 +971,7 @@ func (vm *AndroidVM) AddNIC(nic NetConfig) error {
 	vm.Networks = append(vm.Networks, nic)
 
 	if err := vm.writeTaps(); err != nil {
-		return vm.setErrorf("unable to write android taps: %v", err)
+		return vm.setRecoverableErrorf("unable to write android taps: %v", err)
 	}
 
 	return nil

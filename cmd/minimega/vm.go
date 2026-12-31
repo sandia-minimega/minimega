@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +43,6 @@ type VM interface {
 	GetNamespace() string // GetNamespace returns the VM's namespace name
 	GetHost() string      // GetHost returns the hostname that the VM is running on
 	GetState() VMState
-	GetLaunchTime() time.Time // GetLaunchTime returns the time when the VM was launched
 	GetType() VMType
 	GetInstancePath() string
 	GetUUID() string
@@ -85,6 +86,10 @@ type VM interface {
 
 	UpdateNetworks()
 
+	// updateVLANAliases replaces the alias of each network whose alias no
+	// longer resolves to its VLAN. It returns true if it replaced one.
+	updateVLANAliases() bool
+
 	// NetworkConnect updates the VM's config to reflect that it has been
 	// connected to the specified VLAN and Bridge.
 	NetworkConnect(int, int, string) error
@@ -94,7 +99,6 @@ type VM interface {
 	NetworkDisconnect(int) error
 
 	// Qos functions
-	GetQos() [][]bridge.QosOption
 	UpdateQos(uint, bridge.QosOption) error
 	ClearQos(uint) error
 	ClearAllQos() error
@@ -131,10 +135,18 @@ type BaseVM struct {
 	// client lock, so the write must not wait for a VM operation.
 	ccLock sync.Mutex
 
+	// saveLock serializes "vm save" for this VM. Acquire it before lock.
+	saveLock sync.Mutex
+	saving   bool // "vm save" is copying the disks, see KvmVM.checkSaving
+
 	lock sync.Mutex // synchronizes changes to this VM
 	cond *sync.Cond
 
 	kill chan bool // channel to signal the vm to shut down
+
+	// onEnd, if set, is called with the PID of the VM when its process exits.
+	// The VM lock is held.
+	onEnd func(pid int)
 
 	instancePath string
 }
@@ -229,6 +241,7 @@ func NewBaseVM(name, namespace string, config VMConfig) (*BaseVM, error) {
 			}
 
 			vm.Networks[i].MAC = mac
+			vm.Networks[i].GeneratedMAC = true
 		}
 	}
 
@@ -326,7 +339,7 @@ func (vm *BaseVM) GetNetwork(i int) (NetConfig, error) {
 }
 
 func (vm *BaseVM) getNetwork(i int) (NetConfig, error) {
-	if len(vm.Networks) <= i {
+	if i < 0 || len(vm.Networks) <= i {
 		return NetConfig{}, fmt.Errorf("no such interface %v for %v", i, vm.Name)
 	}
 
@@ -359,6 +372,12 @@ func (vm *BaseVM) AddBond(bond *BondConfig) error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	return vm.newBond(bond)
+}
+
+// newBond creates bond on its bridge and records it. It assumes that the VM
+// lock is held.
+func (vm *BaseVM) newBond(bond *BondConfig) error {
 	if err := vm.addBond(bond); err != nil {
 		return err
 	}
@@ -366,13 +385,30 @@ func (vm *BaseVM) AddBond(bond *BondConfig) error {
 	vm.Bonds = append(vm.Bonds, *bond)
 
 	if err := vm.writeBonds(); err != nil {
-		return vm.setErrorf("unable to write bonds: %v", err)
+		return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 	}
 
 	return nil
 }
 
-func (vm *BaseVM) addBond(bond *BondConfig) error {
+// setBonds replaces the recorded bonds without touching a bridge. On error, the
+// VM keeps its old bonds. It assumes that the VM lock is held.
+func (vm *BaseVM) setBonds(bonds BondConfigs) error {
+	old := vm.Bonds
+	vm.Bonds = bonds
+
+	// no setErrorf: the VM is unchanged, and may have no directory
+	if err := vm.writeBonds(); err != nil {
+		vm.Bonds = old
+		return fmt.Errorf("unable to write bonds: %v", err)
+	}
+
+	return nil
+}
+
+// bondTaps sets the bridge, VLAN, and QinQ of bond from its interfaces, and
+// returns the VLAN of each tap. It assumes that the VM lock is held.
+func (vm *BaseVM) bondTaps(bond *BondConfig) (map[string]int, error) {
 	ifaceMap := make(map[string]int) // name --> VLAN mapping
 
 	bond.VLAN = -1
@@ -380,13 +416,13 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 	for _, idx := range bond.Interfaces {
 		cfg, err := vm.getNetwork(idx)
 		if err != nil {
-			return fmt.Errorf("interface %d not found for vm %s", idx, vm.Name)
+			return nil, fmt.Errorf("interface %d not found for vm %s", idx, vm.Name)
 		}
 
 		if bond.Bridge == "" {
 			bond.Bridge = cfg.Bridge
 		} else if cfg.Bridge != bond.Bridge {
-			return fmt.Errorf("interfaces being bonded are not on the same bridge")
+			return nil, fmt.Errorf("interfaces being bonded are not on the same bridge")
 		}
 
 		if bond.VLAN < 0 {
@@ -399,23 +435,78 @@ func (vm *BaseVM) addBond(bond *BondConfig) error {
 		ifaceMap[cfg.Tap] = cfg.VLAN
 	}
 
-	br, err := getBridge(bond.Bridge)
+	return ifaceMap, nil
+}
+
+func (vm *BaseVM) addBond(bond *BondConfig) error {
+	ifaceMap, err := vm.bondTaps(bond)
+	if err != nil {
+		return err
+	}
+	if _, ok := ifaceMap[""]; ok {
+		return fmt.Errorf("an interface of the bond has no tap, start vm %s first", vm.Name)
+	}
+
+	br, err := getExistingBridge(bond.Bridge)
 	if err != nil {
 		return err
 	}
 
-	bond.Name, err = br.AddBond(bond.Name, bond.Mode, bond.LACP, bond.Fallback, ifaceMap, bond.VLAN)
+	// keep the generated name only on success, so each retry gets a new one
+	name, err := br.AddBond(bond.Name, bond.Mode, bond.LACP, bond.Fallback, ifaceMap, bond.VLAN)
 	if err != nil {
 		return err
 	}
 
 	if bond.QinQ {
-		br.SetTapQinQ(bond.Name, bond.VLAN)
+		if err := br.SetTapQinQ(name, bond.VLAN); err != nil {
+			// "vm net bond" does not record this bond, so nothing else would delete it
+			if err := br.DeleteBond(name); err != nil {
+				log.Error("unable to delete bond %v: %v", name, err)
+			} else {
+				for _, err := range vm.restoreQinQ(br, *bond) {
+					log.Error("unable to restore QinQ after deleting bond %v: %v", name, err)
+				}
+			}
+
+			return err
+		}
 	}
 
-	bond.Created = true
+	bond.Name, bond.Created = name, true
 
 	return nil
+}
+
+// forgetBonds resets each bond whose taps a flush destroyed, so that the next
+// start creates it again. It assumes that the VM lock is held.
+func (vm *BaseVM) forgetBonds() {
+	for i, bond := range vm.Bonds {
+		if !slices.ContainsFunc(bond.Interfaces, func(idx int) bool {
+			nic, err := vm.getNetwork(idx)
+			return err == nil && nic.Tap != ""
+		}) {
+			vm.Bonds[i] = bond.config()
+		}
+	}
+}
+
+// restoreQinQ sets QinQ again on the taps of a bond that DeleteBond removed,
+// which puts them back as normal ports. It assumes that the VM lock is held.
+func (vm *BaseVM) restoreQinQ(br *bridge.Bridge, bond BondConfig) []string {
+	var errs []string
+
+	for _, idx := range bond.Interfaces {
+		cfg, _ := vm.getNetwork(idx)
+
+		if cfg.QinQ {
+			if err := br.SetTapQinQ(cfg.Tap, cfg.VLAN); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+	}
+
+	return errs
 }
 
 func (vm *BaseVM) ClearBond(name string) error {
@@ -431,32 +522,26 @@ func (vm *BaseVM) ClearBond(name string) error {
 			continue
 		}
 
-		br, err := getBridge(bond.Bridge)
+		br, err := vm.bondBridge(bond)
 		if err != nil {
 			return err
+		}
+
+		if br == nil {
+			return vm.setBonds(slices.Delete(slices.Clone(vm.Bonds), i, i+1))
 		}
 
 		if err := br.DeleteBond(name); err != nil {
 			return err
 		}
 
-		var errs []string
-
-		for _, idx := range bond.Interfaces {
-			cfg, _ := vm.getNetwork(idx)
-
-			if cfg.QinQ {
-				if err := br.SetTapQinQ(cfg.Tap, cfg.VLAN); err != nil {
-					errs = append(errs, err.Error())
-				}
-			}
-		}
+		errs := vm.restoreQinQ(br, bond)
 
 		// Delete bond even if setting QinQ for any of the taps failed above.
 		vm.Bonds = append(vm.Bonds[:i], vm.Bonds[i+1:]...)
 
 		if err := vm.writeBonds(); err != nil {
-			return vm.setErrorf("unable to write bonds: %v", err)
+			return vm.setRecoverableErrorf("unable to write bonds: %v", err)
 		}
 
 		if len(errs) > 0 {
@@ -467,6 +552,33 @@ func (vm *BaseVM) ClearBond(name string) error {
 	}
 
 	return fmt.Errorf("bond %s doesn't exist on VM %s", name, vm.Name)
+}
+
+// bondBridge returns the bridge that has the bond with one of the VM's taps,
+// or nil for a bond that is only recorded. It assumes that the VM lock is held.
+func (vm *BaseVM) bondBridge(bond BondConfig) (*bridge.Bridge, error) {
+	if bond.Bridge == "" {
+		return nil, nil // a launch sets the bridge
+	}
+
+	br, err := tapBridge(bond.Bridge)
+	if br == nil {
+		return nil, err
+	}
+
+	for _, info := range bridges.Info() {
+		if info.Name != br.Name {
+			continue
+		}
+
+		for _, idx := range bond.Interfaces {
+			if cfg, err := vm.getNetwork(idx); err == nil && slices.Contains(info.Bonds[bond.Name], cfg.Tap) {
+				return br, nil
+			}
+		}
+	}
+
+	return nil, nil
 }
 
 func (vm *BaseVM) GetHost() string {
@@ -482,13 +594,6 @@ func (vm *BaseVM) GetState() VMState {
 	defer vm.lock.Unlock()
 
 	return vm.State
-}
-
-func (vm *BaseVM) GetLaunchTime() time.Time {
-	vm.lock.Lock()
-	defer vm.lock.Unlock()
-
-	return vm.LaunchTime
 }
 
 func (vm *BaseVM) GetType() VMType {
@@ -512,10 +617,14 @@ func (vm *BaseVM) GetCoschedule() int {
 }
 
 func (vm *BaseVM) GetPID() int {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
 	return vm.Pid
 }
 
-// Kill a VM. Blocks until the VM process has terminated.
+// Kill a VM. Blocks until the VM process has terminated, or until a container
+// cannot be killed, see ContainerVM.launch.
 func (vm *BaseVM) Kill() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
@@ -527,10 +636,15 @@ func (vm *BaseVM) Kill() error {
 	// Close the channel to signal to all dependent goroutines that they should
 	// stop. Anyone blocking on the channel will unblock immediately.
 	// http://golang.org/ref/spec#Receive_operator
-	close(vm.kill)
+	kill := vm.kill
+	close(kill)
 
 	// wait until the VM is in an unkillable state (it must have been killed)
 	for vm.State&VM_KILLABLE != 0 {
+		// a container that cannot be killed makes a new channel
+		if vm.kill != kill {
+			return errors.New(vm.Tags["error"])
+		}
 		vm.cond.Wait()
 	}
 
@@ -627,33 +741,47 @@ func (vm *BaseVM) UpdateQos(tap uint, op bridge.QosOption) error {
 		return fmt.Errorf("invalid tap index specified: %d", tap)
 	}
 
-	bName := vm.Networks[tap].Bridge
-	tapName := vm.Networks[tap].Tap
+	nc := vm.Networks[tap]
 
-	br, err := getBridge(bName)
+	// a disconnected interface has no bridge
+	if nc.VLAN == DisconnectedVLAN {
+		return fmt.Errorf("tap %s not found", nc.Tap)
+	}
+
+	br, err := getExistingBridge(nc.Bridge)
 	if err != nil {
 		return err
 	}
-	return br.UpdateQos(tapName, op)
+	return br.UpdateQos(nc.Tap, op)
 }
 
 func (vm *BaseVM) ClearAllQos() error {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	var errs []error
+
 	for _, nc := range vm.Networks {
-		b, err := getBridge(nc.Bridge)
+		if nc.VLAN == DisconnectedVLAN {
+			// the next connect would restore the QoS
+			bridges.RemoveKeptQos(nc.Tap)
+			continue
+		}
+
+		b, err := getExistingBridge(nc.Bridge)
 		if err != nil {
 			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		err = b.RemoveQos(nc.Tap)
 		if err != nil {
 			log.Error("failed to remove qos from vm %s", vm.GetName())
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+
+	return makeErrSlice(errs)
 }
 
 func (vm *BaseVM) ClearQos(tap uint) error {
@@ -664,33 +792,21 @@ func (vm *BaseVM) ClearQos(tap uint) error {
 		return fmt.Errorf("invalid tap index specified: %d", tap)
 	}
 	nc := vm.Networks[tap]
-	b, err := getBridge(nc.Bridge)
+
+	if nc.VLAN == DisconnectedVLAN {
+		// the next connect would restore the QoS
+		if bridges.RemoveKeptQos(nc.Tap) {
+			return nil
+		}
+		return fmt.Errorf("tap %s not found", nc.Tap)
+	}
+
+	b, err := getExistingBridge(nc.Bridge)
 	if err != nil {
 		return err
 	}
 
 	return b.RemoveQos(nc.Tap)
-}
-
-func (vm *BaseVM) GetQos() [][]bridge.QosOption {
-	vm.lock.Lock()
-	defer vm.lock.Unlock()
-
-	var res [][]bridge.QosOption
-
-	for _, nc := range vm.Networks {
-		b, err := getBridge(nc.Bridge)
-		if err != nil {
-			log.Error("failed to get bridge %s for vm %s", nc.Bridge, vm.GetName())
-			continue
-		}
-
-		q := b.GetQos(nc.Tap)
-		if q != nil {
-			res = append(res, q)
-		}
-	}
-	return res
 }
 
 // SetCCActive records whether a miniccc client is connected. It does not take
@@ -720,7 +836,7 @@ func (vm *BaseVM) NetworkConnect(pos, vlan int, bridge string) error {
 
 // networkConnect assumes that the VM lock is held.
 func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, VM only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -738,6 +854,12 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 
 	log.Info("moving network connection: %v %v %v:%v -> %v:%v", vm.ID, pos, nic.Bridge, nic.VLAN, bridge, vlan)
 
+	// Do this before getBridge, which would recreate a bridge that is gone.
+	src, err := nicBridge(nic)
+	if err != nil {
+		return err
+	}
+
 	// Do this before disconnecting from the old bridge in case the new one was
 	// mistyped or invalid.
 	dst, err := getBridge(bridge)
@@ -745,38 +867,106 @@ func (vm *BaseVM) networkConnect(pos, vlan int, bridge string) error {
 		return err
 	}
 
-	// Disconnect from the old bridge, if we were connected
-	if nic.VLAN != DisconnectedVLAN {
-		src, err := getBridge(nic.Bridge)
-		if err != nil {
-			return err
-		}
+	var bondErr error
 
+	// Disconnect from the old bridge, if we were connected
+	if src != nil {
 		if err := src.RemoveTap(nic.Tap); err != nil {
 			return err
 		}
+
+		bondErr = vm.leaveBonds(pos)
 	}
 
-	// Connect to the new bridge
+	return errors.Join(vm.connectTap(dst, nic, vlan), bondErr)
+}
+
+// nicBridge returns the bridge that has the tap of nic, or nil if the interface
+// is disconnected.
+func nicBridge(nic *NetConfig) (*bridge.Bridge, error) {
+	if nic.VLAN == DisconnectedVLAN {
+		return nil, nil
+	}
+
+	return getExistingBridge(nic.Bridge)
+}
+
+// connectTap adds the tap of nic, which must not be on a bridge, to dst and
+// records that in nic. It assumes that the VM lock is held.
+func (vm *BaseVM) connectTap(dst *bridge.Bridge, nic *NetConfig, vlan int) error {
+	// after an error, a retry must not remove the tap from its old bridge
+	nic.Alias, nic.Bridge, nic.VLAN = "", "", DisconnectedVLAN
+
 	if err := dst.AddTap(nic.Tap, nic.MAC, vlan, false); err != nil {
 		return err
 	}
 
 	dst.SetTapOwner(nic.Tap, vm.Namespace, vm.Name)
 
-	// Record updates to the VM config
-	nic.Alias = ""
-	if alias, err := vlans.GetAlias(vlan); err == nil {
-		if alias.Namespace != vm.Namespace {
-			nic.Alias = alias.String()
-		} else {
-			nic.Alias = alias.Value
-		}
+	var err error
+	if nic.QinQ {
+		err = dst.SetTapQinQ(nic.Tap, vlan)
 	}
-	nic.VLAN = vlan
-	nic.Bridge = bridge
+	if err != nil {
+		rerr := dst.RemoveTap(nic.Tap)
+		if rerr == nil {
+			return err
+		}
 
-	// TODO: what to do with nic.Raw?
+		// the tap is still on dst, so record that for a retry to remove it
+		err = errors.Join(err, rerr)
+	}
+
+	nic.Alias, nic.Bridge, nic.VLAN = vlanAlias(vm.Namespace, vlan), dst.Name, vlan
+
+	return errors.Join(err, dst.RestoreQos(nic.Tap))
+}
+
+// vlanAlias returns the string that lookupVLAN resolves to vlan in the
+// namespace: the alias, or the VLAN number if it has no alias.
+func vlanAlias(namespace string, vlan int) string {
+	alias, err := vlans.GetAlias(vlan)
+	if err != nil || alias == (vlans.Alias{Value: vlans.BlacklistedVLAN}) {
+		return strconv.Itoa(vlan)
+	}
+
+	if alias.Namespace != namespace {
+		return alias.String()
+	}
+
+	return alias.Value
+}
+
+// leaveBonds removes the interface at pos from the VM's bonds, as RemoveTap
+// does on the bridge. It assumes that the VM lock is held.
+func (vm *BaseVM) leaveBonds(pos int) error {
+	var bonds BondConfigs
+	var changed bool
+
+	for _, bond := range vm.Bonds {
+		if bond.Contains(pos) {
+			changed = true
+
+			// the VMs of one vm net bond command share the slice
+			bond = bond.Copy()
+			bond.Interfaces = slices.DeleteFunc(bond.Interfaces, func(idx int) bool { return idx == pos })
+			if len(bond.Interfaces) == 0 {
+				continue
+			}
+		}
+
+		bonds = append(bonds, bond)
+	}
+
+	if !changed {
+		return nil
+	}
+
+	vm.Bonds = bonds
+
+	if err := vm.writeBonds(); err != nil {
+		return vm.setRecoverableErrorf("unable to write bonds: %v", err)
+	}
 
 	return nil
 }
@@ -790,7 +980,7 @@ func (vm *BaseVM) NetworkDisconnect(pos int) error {
 
 // networkDisconnect assumes that the VM lock is held.
 func (vm *BaseVM) networkDisconnect(pos int) error {
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, VM only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -803,7 +993,7 @@ func (vm *BaseVM) networkDisconnect(pos int) error {
 
 	log.Debug("disconnect network connection: %v %v %v", vm.ID, pos, nic)
 
-	br, err := getBridge(nic.Bridge)
+	br, err := getExistingBridge(nic.Bridge)
 	if err != nil {
 		return err
 	}
@@ -816,9 +1006,7 @@ func (vm *BaseVM) networkDisconnect(pos int) error {
 	nic.Bridge = ""
 	nic.VLAN = DisconnectedVLAN
 
-	// TODO: what to do with nic.Raw?
-
-	return nil
+	return vm.leaveBonds(pos)
 }
 
 // info returns information about the VM for the provided field.
@@ -928,21 +1116,35 @@ func (vm *BaseVM) Info(field string) (string, error) {
 // caller has locked the vm.
 func (vm *BaseVM) setState(s VMState) {
 	log.Debug("updating vm %v state: %v -> %v", vm.ID, vm.State, s)
+	ended := vm.State&VM_KILLABLE != 0 && s&VM_KILLABLE == 0
 	vm.State = s
 
-	mustWrite(vm.path("state"), s.String())
+	if ended && vm.onEnd != nil {
+		vm.onEnd(vm.Pid)
+	}
+
+	saveFile(vm.path("state"), s.String())
 }
 
 // setErrorf logs the error, updates the vm state, and records the error in the
 // vm's tags. Assumes that the caller has locked the vm. Returns the final
-// error.
+// error. Call it only when the VM has no process, or the caller holds the lock
+// until the process exits: a VM in ERROR cannot be killed.
 func (vm *BaseVM) setErrorf(format string, arg ...interface{}) error {
+	err := vm.setRecoverableErrorf(format, arg...)
+	vm.setState(VM_ERROR)
+
+	return err
+}
+
+// setRecoverableErrorf logs the error and records it in the tags. The state
+// stays, so that vm kill still works. Assumes that the caller has locked the vm.
+func (vm *BaseVM) setRecoverableErrorf(format string, arg ...interface{}) error {
 	// create the error
 	err := fmt.Errorf(format, arg...)
 
 	log.Error("vm %v: %v", vm.ID, err)
 	vm.Tags["error"] = err.Error()
-	vm.setState(VM_ERROR)
 
 	return err
 }
@@ -1010,6 +1212,35 @@ func (vm *BaseVM) path(s string) string {
 	return filepath.Join(vm.instancePath, s)
 }
 
+// makeInstancePath creates the VM's instance directory on the first launch or if
+// it is missing, and then returns true: the caller must create the alias.
+// Assumes that the caller has locked the vm.
+func (vm *BaseVM) makeInstancePath() (bool, error) {
+	if fi, err := os.Stat(vm.instancePath); err == nil && fi.IsDir() && vm.State != VM_BUILDING {
+		return false, nil
+	}
+
+	if err := os.MkdirAll(vm.instancePath, os.FileMode(0700)); err != nil {
+		// setErrorf would also write the state to the missing directory
+		vm.State = VM_ERROR
+		return false, vm.setRecoverableErrorf("unable to create VM dir: %v", err)
+	}
+
+	// createInstancePathAlias fails if the alias exists, so remove the one of
+	// the old directory
+	alias := filepath.Join(*f_base, "namespaces", vm.Namespace, vm.UUID)
+	if old, err := os.Readlink(alias); err == nil && old == vm.instancePath && vm.State != VM_BUILDING {
+		os.Remove(alias)
+	}
+
+	return true, nil
+}
+
+// ownsFile returns true if file is inside the VM's instance directory.
+func (vm *BaseVM) ownsFile(file string) bool {
+	return strings.HasPrefix(filepath.Clean(file), filepath.Clean(vm.instancePath)+"/")
+}
+
 func (vm *BaseVM) createInstancePathAlias() error {
 	// create the namespaces/<namespace> directory
 	namespaceAliasDir := filepath.Join(*f_base, "namespaces", vm.GetNamespace())
@@ -1034,6 +1265,12 @@ func (vm *BaseVM) createInstancePathAlias() error {
 func writeVMConfig(vm VM) error {
 	log.Info("writing vm config")
 
+	// the alias of a VM's VLAN may be gone by the time it starts
+	vm.updateVLANAliases()
+
+	// cc or the VM's exit may change the tags concurrently
+	vm = vm.Copy()
+
 	name := filepath.Join(vm.GetInstancePath(), "config")
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
 
@@ -1042,7 +1279,16 @@ func writeVMConfig(vm VM) error {
 	}
 	defer f.Close()
 
-	return vm.WriteConfig(f)
+	// the buffer keeps the first write error, which WriteConfig ignores
+	w := bufio.NewWriter(f)
+	if err := vm.WriteConfig(w); err != nil {
+		return err
+	}
+	if err := NetConfigs(vm.GetNetworks()).writeGeneratedMACs(w); err != nil {
+		return err
+	}
+
+	return w.Flush()
 }
 
 func vmNotFound(name string) error {
@@ -1055,10 +1301,6 @@ func vmNotRunning(name string) error {
 
 func vmNotKVM(name string) error {
 	return fmt.Errorf("vm not KVM: %v", name)
-}
-
-func vmNotContainer(name string) error {
-	return fmt.Errorf("vm not container: %v", name)
 }
 
 func isVMNotFound(err string) bool {

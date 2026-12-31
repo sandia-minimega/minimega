@@ -92,14 +92,16 @@ your own files the same way, create a directory under `-root`.
 | `/graph` | Interactive graph of VMs and the VLANs that join them. |
 | `/files/` | Listing from `ns run file list`. Append a subdirectory, for example `/files/images/`. Requesting a single file downloads it through `file stream`. There is no upload. |
 | `/namespaces` | Every namespace, with links to its VM and VLAN pages. When `-namespace` is set, miniweb answers 501. |
-| `/minibuilder` | Diagram editor for sketching topologies. `/minibuilder/save` returns the drawing as an XML download. |
+| `/minibuilder` | Diagram editor for sketching topologies. `/minibuilder/save` returns the drawing as an XML download. There is no image export: `/minibuilder/export` answers 501. |
 | `/console` | Web terminal attached to minimega. Requires `-console`. |
 | `/command`, `/commands` | JSON command API. Require `-console`. |
 
 JSON endpoints feed the tables, and you can also call them from scripts:
 `/vms/info.json`, `/vms/top.json`, `/hosts.json`, `/vlans.json`,
 `/namespaces.json`, and `/files.json?path=<dir>`. Each returns a list of
-objects, one per row, keyed by column name plus `host`.
+objects, one per row, keyed by column name plus `host`. If minimega does not
+answer, or returns an error and no rows, the endpoint answers 502 with the error
+text.
 
 ### The VM table
 
@@ -158,12 +160,15 @@ namespace's own pages:
 | `/vm/<name>/android/api/v1/emulator/status` | GET | Emulator status. |
 | `/vm/<name>/android/api/v1/emulator/gps`, `.../rotation` | POST | Set the GPS fix or the device orientation. |
 
+If minimega does not answer, each of these routes answers 502.
+
 ## Connecting to VMs
 
 For a KVM VM, the connect page loads noVNC. A container gets an xterm.js
 terminal on its console port. minimega keeps a small scrollback buffer for each
 container console. Several viewers can share the buffer, so a newly opened
-terminal shows recent output instead of a blank screen.
+terminal shows recent output instead of a blank screen. A viewer that does not
+read for 10 seconds blocks the others, so minimega disconnects it.
 
 An Android VM gets a console that streams emulator frames over
 `/vm/<name>/android/display/ws`. The console also drives input, GPS, and

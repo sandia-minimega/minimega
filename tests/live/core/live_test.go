@@ -135,15 +135,13 @@ func TestLive(t *testing.T) {
 		p("Save", testSave, cc),
 		p("VMNameRules", testVMNameRules, inv),
 		p("KillFlushRelaunch", testKillFlushRelaunch, cc),
+		p("RouterReboot", testRouterReboot, network),
 
 		// tools shipped in the image
 		p("Passwordify", testPasswordify, cc),
 
 		// a second mesh node pulling files with iomeshage
 		p("FileTransfer", testFileTransfer, version),
-
-		// example scripts of the documentation, in their own namespaces
-		p("DocsScripts", testDocsScripts, version),
 
 		// teardown
 		p("ClearNamespace", testClearNamespace, version),
@@ -1463,6 +1461,21 @@ func testRouterInterfaces(t *testing.T) {
 	}
 }
 
+// Bug: a commit that changed no address did not have the addresses, and a router
+// that rebooted after it had none.
+func testRouterReboot(t *testing.T) {
+	boot := strings.TrimSpace(harness.CCOK(t, "rtr-ab", "cat /proc/sys/kernel/random/boot_id"))
+
+	harness.MustRun(t, "router rtr-ab commit")
+	harness.MustRun(t, `vm qmp rtr-ab '{ "execute": "system_reset" }'`)
+	harness.CCEventually(t, "rtr-ab", "! grep "+boot+" /proc/sys/kernel/random/boot_id", harness.SettleTimeout)
+
+	for i, ip := range []string{"10.10.1.1", "10.10.2.1"} {
+		harness.CCEventually(t, "rtr-ab", fmt.Sprintf("ip -4 -o addr show dev eth%d | grep -q ' %s/'", i, ip), time.Minute)
+	}
+	harness.CCEventually(t, "rtr-ab", "ip route | grep -q '10.10.4.0/24 via 10.10.2.2'", harness.SettleTimeout)
+}
+
 // --- networking --------------------------------------------------------------
 
 func ipOf(t *testing.T, vm string) string {
@@ -2149,6 +2162,15 @@ echo %v | passwordify -keys passwordify.keys live-ssh.initrd live-pw.initrd`, di
 // --- teardown ----------------------------------------------------------------
 
 func testClearNamespace(t *testing.T) {
+	// a VM runs as kvm, or with LIVE_QEMU as qemu-system-x86_64
+	vmProcesses := func() string {
+		out, _ := harness.InContainer(t, "pgrep", "-c", "^(kvm|qemu)")
+		return strings.TrimSpace(out)
+	}
+	if n := vmProcesses(); n == "0" || n == "" {
+		t.Errorf("%q VM processes before the clear, want some", n)
+	}
+
 	if _, err := harness.Raw("clear namespace " + harness.Namespace); err != nil {
 		t.Fatalf("clear namespace: %v", err)
 	}
@@ -2167,9 +2189,8 @@ func testClearNamespace(t *testing.T) {
 	}
 
 	harness.Eventually(t, time.Minute, time.Second, func() error {
-		out, _ := harness.InContainer(t, "pgrep", "-c", "qemu")
-		if n := strings.TrimSpace(out); n != "0" && n != "" {
-			return fmt.Errorf("%v qemu processes still running", n)
+		if n := vmProcesses(); n != "0" {
+			return fmt.Errorf("%q VM processes still running, want 0", n)
 		}
 		out, err := harness.InContainer(t, "ovs-vsctl", "list-ports", "mega_bridge")
 		if err == nil && strings.TrimSpace(out) != "" {

@@ -38,6 +38,7 @@ workflows:
     '.github/workflows/live.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
+        - 'actions/download-artifact@v8.0.1'
         - 'actions/setup-go@v7.0.0'
         - 'actions/upload-artifact@v7.0.1'
         - 'docker/build-push-action@v7.3.0'

@@ -11,8 +11,5 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m,
-		// init starts interfaceStats, which loops for the life of the process
-		goleak.IgnoreCurrent(),
-	)
+	goleak.VerifyTestMain(m)
 }

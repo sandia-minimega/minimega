@@ -58,7 +58,7 @@ you edit. Use only plain `KEY=value` lines in it.
 | `MM_LOGLEVEL` | `-level` | `error` | log level |
 | `MM_LOGFILE` | `-logfile` | `/var/log/minimega.log` | log file |
 | `MM_CGROUP` | `-cgroup` | `/sys/fs/cgroup` | cgroup mount for containers |
-| `MM_PANIC` | `-panic` | `false` | panic on SIGINT or SIGTERM to dump stack traces |
+| `MM_PANIC` | `-panic` | `false` | panic on SIGINT, SIGTERM, or SIGHUP to dump stack traces |
 | `MM_ABSSNAPSHOT` | `-abssnapshot` | `false` | absolute backing-file paths in snapshots |
 
 Only the legacy init script uses `MINIMEGA_DIR` from the same file.
@@ -81,9 +81,9 @@ The unit also does the following:
 - `Restart=on-success`: systemd restarts the daemon after a clean exit, which
   includes `quit`, but not after a crash (non-zero exit). See
   [Stopping](#stopping).
-- `KillMode=control-group` and `TimeoutStopSec=5`: `systemctl stop` sends
-  SIGTERM, and minimega tears down its VMs, taps and dnsmasq instances. Five
-  seconds later, systemd kills anything that is still alive in the cgroup.
+- `KillMode=control-group` and `TimeoutStopSec=60`: `systemctl stop` sends
+  SIGTERM, and minimega tears down its VMs, taps and dnsmasq instances. After 60
+  seconds, systemd kills anything that is still alive in the cgroup.
 - `Delegate=yes`: on cgroup v2, minimega creates the cgroups of containers below
   the cgroup of the service, so systemd stops the containers with the service,
   also after a crash. See [VM types](vmtypes.md#cgroup-v2).
@@ -138,12 +138,12 @@ run `minimega -e read /path/to/script.mm` (see
 | `-port` | `9000` | mesh port (TCP for connections, UDP for discovery) |
 | `-broadcast` | `255.255.255.255` | broadcast address for discovery |
 | `-msa` | `10` | mesh state announcement period in seconds |
-| `-headnode` | | mesh node to send all logs to and fetch all files from |
+| `-headnode` | | mesh node to send all logs to and, with `-hashfiles`, to fetch files from |
 | `-vlanrange` | `101-4096` | VLAN range allocated to namespaces |
 | `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers |
 | `-hashfiles` | `false` | hash files served by the file API |
 | `-abssnapshot` | `false` | write absolute paths to backing images into snapshots |
-| `-panic` | `false` | panic on SIGINT (Ctrl-C) or SIGTERM, for stack traces |
+| `-panic` | `false` | panic on SIGINT (Ctrl-C), SIGTERM, or SIGHUP, for stack traces |
 | `-level` | `error` | log level: `debug`, `info`, `warn`, `error`, `fatal` |
 | `-logfile` | | file to log to. minimega creates the parent directories |
 | `-v`, `-verbose` | `true` | log to stderr |
@@ -216,8 +216,11 @@ of the daemon, so a host process can take part in a pipeline (see
 ## Recovering from a previous instance
 
 If the base directory is left over from a crash and you want a clean slate,
-start with `-force`. minimega then removes the stale socket and ignores the old
-state. If the previous daemon died but its QEMU processes still run and you
+start with `-force`. minimega then removes the stale socket and the leftovers
+of dead containers, and ignores the rest of the old state. Containers and QEMU
+processes that are still running stay, and
+[`nuke`](../reference/minimega.md#nuke) ends them (see [Stopping](#stopping)).
+If the previous daemon died but its QEMU processes still run and you
 want them back, start with `-recover` instead. After the mesh comes up,
 recovery does the following:
 
@@ -230,16 +233,18 @@ recovery does the following:
   process is gone comes back as `QUIT`.
 - It reattaches the taps and bonds of the VM to their bridges.
 
-Recovery handles only KVM VMs. It skips Android VMs with a warning and does not
-adopt containers.
+Recovery handles only KVM VMs. It skips containers, Android VMs, and any saved
+state that it cannot use, and logs the reason for each. The directory of a
+skipped VM stays in the base directory.
 
 The daemon attempts recovery whenever `-recover` is set, with or without
 `-force`. Both flags remove a stale socket, and `-force -recover` then adopts
 what it finds.
 
 !!! warning
-    Do not enable `MM_RECOVER` permanently in `minimega.conf`. If the saved
-    state is inconsistent, recovery fails the start.
+    Do not enable `MM_RECOVER` permanently in `minimega.conf`. The daemon starts
+    even when recovery skips damaged state, and the processes of the skipped VMs
+    can still run.
 
 ## Shell completion
 
@@ -279,11 +284,11 @@ that you set at the prompt, but nothing for a file that `-logfile` set.
 size prints them, which is useful on a daemon that has no log file.
 
 `log mesh <node>` forwards logs to another node in the cluster (the `-headnode`
-flag sets this at startup). `clear log` turns off the file, stderr, mesh, and
-syslog outputs, including those that the startup flags set, and resets the
-level to the startup value. `clear log file`, `clear log stderr`, and the other
-forms act on one setting. Of these, only `clear log level` returns to the
-startup value.
+flag sets this at startup). `clear log` turns off the file, mesh, and syslog
+outputs, including those that the startup flags set, and resets the level and
+the stderr output to the startup values. `clear log file`, `clear log stderr`,
+and the other forms act on one setting. Of these, only `clear log level` and
+`clear log stderr` return to the startup value.
 
 Under systemd, the log file is `/var/log/minimega.log`, and stderr output goes
 to the journal (`journalctl -u minimega`). If something does not work as you
@@ -293,8 +298,13 @@ expect, set `MM_LOGLEVEL="info"` first.
 
 To stop the daemon, use `quit` at the prompt or `minimega -e quit`. When you are
 attached, enter `quit` twice. `quit 30` stops the daemon after thirty seconds,
-which is useful to tell a whole mesh to exit. Ctrl-C on an interactive instance
-and SIGTERM do the same.
+which is useful to tell a whole mesh to exit. Ctrl-C on an interactive instance,
+SIGTERM, and SIGHUP do the same, so closing the terminal stops a daemon that
+you did not start with `nohup`.
+
+A signal during startup takes effect when startup completes. A second SIGINT or
+SIGTERM during startup ends the daemon at once, and VMs, taps, and bridges can
+stay behind.
 
 Shutdown destroys every namespace: it kills all VMs, stops every dnsmasq
 instance, and removes host taps and the bridges that minimega created. It also
@@ -317,7 +327,9 @@ it deletes the whole base directory and exits.
 `clear all` is the gentler option for a daemon that is still healthy. It runs a
 fixed list of commands (`clear deploy flags`, `dnsmasq kill all`,
 `clear namespace all`, `clear vlans all`, `clear plumb`, `clear pipe` and
-`clear history`) and leaves the process running.
+`clear history`) and leaves the process running. Of these, only
+`clear namespace all` also runs on every other node in the mesh (see
+[Namespaces](namespaces.md#the-namespace-command)).
 
 ## See also
 

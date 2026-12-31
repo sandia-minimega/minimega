@@ -52,25 +52,23 @@ func connectWsHandler(vmType, host string, port int) func(*websocket.Conn) {
 // consoleWsHandler returns a function to service a websocket for the given pty
 func consoleWsHandler(tty *os.File, pid int) func(*websocket.Conn) {
 	return func(ws *websocket.Conn) {
-		defer func() {
-			tty.Close()
-		}()
-
 		// attached: cancel the reaper for never-attached consoles. The reaper
 		// may have closed this pty and reaped the child after consoleHandler
 		// looked it up, in which case pid may be reused: check that this pty
-		// is still the registered one before touching the process.
+		// is still the registered one before touching the process. Another
+		// websocket may have attached too, and then the pty is not ours.
 		ptyMu.Lock()
-		if ptys[pid] != tty {
+		reaper, waiting := ptyReapers[pid]
+		if ptys[pid] != tty || !waiting {
 			ptyMu.Unlock()
-			log.Warn("console %v was reaped before attach", pid)
+			log.Warn("console %v was reaped or already attached", pid)
 			return
 		}
-		if t, ok := ptyReapers[pid]; ok {
-			t.Stop()
-			delete(ptyReapers, pid)
-		}
+		reaper.Stop()
+		delete(ptyReapers, pid)
 		ptyMu.Unlock()
+
+		defer tty.Close()
 
 		proc, err := os.FindProcess(pid)
 		if err != nil {

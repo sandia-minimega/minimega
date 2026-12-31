@@ -6,6 +6,7 @@ package main
 
 import (
 	"os"
+	"strings"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 )
@@ -45,6 +46,19 @@ the minimega command line and then saving them for later use.`,
 		},
 		Call: wrapSimpleCLI(cliWrite),
 	},
+}
+
+// staysOutOfHistory returns true for a command that sets its own Record to false
+// when it runs, with or without a namespace prefix.
+func staysOutOfHistory(c *minicli.Command) bool {
+	switch {
+	case strings.HasPrefix(c.Pattern(), ".record "):
+		return !c.BoolArgs["true"]
+	case c.Pattern() == "namespace <name> (command)":
+		return staysOutOfHistory(c.Subcommand)
+	}
+
+	return c.Pattern() == "clear history"
 }
 
 func cliHistory(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
