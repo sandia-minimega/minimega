@@ -7,7 +7,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -215,9 +217,15 @@ func (vms *VMs) FindVM(s string) VM {
 	return vms.findVM(s)
 }
 
+// parseVMID parses a VM ID. Only the canonical form is an ID: 007 is a name.
+func parseVMID(s string) (id int, ok bool) {
+	id, err := strconv.Atoi(s)
+	return id, err == nil && strconv.Itoa(id) == s
+}
+
 // findVM assumes vms.mu is held.
 func (vms *VMs) findVM(s string) VM {
-	if id, err := strconv.Atoi(s); err == nil {
+	if id, ok := parseVMID(s); ok {
 		if vm, ok := vms.m[id]; ok {
 			return vm
 		}
@@ -467,22 +475,23 @@ func (vms *VMs) Flush(target string, cc *ron.Server) error {
 // from the provided ron.Server first. FlushAll destroys the taps of the VMs
 // before it returns.
 func (vms *VMs) FlushAll(cc *ron.Server) error {
-	vms.flushAll(cc)
+	err := vms.flushAll(cc)
 
 	// destroy the taps of all the flushed VMs in one pass of the reaper
 	reapTaps()
 
-	return nil
+	return err
 }
 
 // flushAll deletes VMs like FlushAll but leaves their taps for the reaper.
-func (vms *VMs) flushAll(cc *ron.Server) {
+func (vms *VMs) flushAll(cc *ron.Server) error {
 	vms.mu.Lock()
 	defer vms.mu.Unlock()
 
 	var wg sync.WaitGroup
 	var mapLock sync.Mutex
 	var flushed []int
+	var errs []error
 
 	for i, vm := range vms.m {
 		if vm.GetState()&(VM_QUIT|VM_ERROR) != 0 {
@@ -495,7 +504,8 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 					log.Error("unable to disconnect to cc for vm %v: %v", vm.GetID(), err)
 				}
 
-				if err := vm.Flush(); err != nil {
+				err := vm.Flush()
+				if err != nil {
 					log.Error("clogged vm %v: %v", vm.GetID(), err)
 				}
 
@@ -504,6 +514,9 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 				mapLock.Lock()
 				defer mapLock.Unlock()
 				flushed = append(flushed, i)
+				if err != nil {
+					errs = append(errs, err)
+				}
 				wg.Done()
 			}(i, vm)
 		}
@@ -513,18 +526,23 @@ func (vms *VMs) flushAll(cc *ron.Server) {
 	for _, i := range flushed {
 		delete(vms.m, i)
 	}
+
+	return makeErrSlice(errs)
 }
 
+// ProcStats samples the processes of the VMs twice, with d between the samples.
+// It does not hold the lock of vms while it samples.
 func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 	vms.mu.Lock()
-	defer vms.mu.Unlock()
+	sampled := slices.Collect(maps.Values(vms.m))
+	vms.mu.Unlock()
 
 	var res []*VMProcStats
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
-	for _, vm := range vms.m {
+	for _, vm := range sampled {
 		wg.Add(1)
 
 		go func(vm VM) {
@@ -550,9 +568,14 @@ func (vms *VMs) ProcStats(d time.Duration) []*VMProcStats {
 				return
 			}
 
-			// Update dynamic fields before querying info
+			// Update dynamic fields before querying info. A launch reads the
+			// networks of the VMs under vms.mu only.
+			vms.mu.Lock()
 			vm.UpdateNetworks()
-			for _, nic := range vm.GetNetworks() {
+			nics := vm.GetNetworks()
+			vms.mu.Unlock()
+
+			for _, nic := range nics {
 				p.RxRate += nic.RxRate
 				p.TxRate += nic.TxRate
 			}
@@ -604,9 +627,11 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 	if err != nil {
 		return []error{err}
 	}
+	if len(vals) == 0 {
+		return []error{vmNotFound(target)}
+	}
 	for _, v := range vals {
-		id, err := strconv.Atoi(v)
-		if err == nil {
+		if id, ok := parseVMID(v); ok {
 			ids[id] = true
 		} else {
 			names[v] = true
@@ -688,23 +713,27 @@ func (vms *VMs) apply(target string, fn vmApplyFunc) []error {
 func meshageVMLauncher() {
 	for m := range meshageVMLaunchChan {
 		go func(m *meshage.Message) {
-			cmd := m.Body.(meshageVMLaunch)
+			msg := meshageVMReply(m)
 
-			ns := GetOrCreateNamespace(cmd.Namespace)
-
-			errs := []string{}
-			for _, err := range ns.Launch(cmd.From, cmd.QueuedVMs) {
-				errs = append(errs, err.Error())
-			}
-
-			to := []string{m.Source}
-			msg := meshageVMResponse{Errors: errs, TID: cmd.TID}
-
-			if _, err := meshageNode.Set(to, msg); err != nil {
+			if _, err := meshageNode.Set([]string{m.Source}, msg); err != nil {
 				log.Errorln(err)
 			}
 		}(m)
 	}
+}
+
+// meshageVMReply launches the VMs of m and returns the reply for its sender.
+func meshageVMReply(m *meshage.Message) meshageVMResponse {
+	cmd := m.Body.(meshageVMLaunch)
+
+	ns := GetOrCreateNamespace(cmd.Namespace)
+
+	errs := []string{}
+	for _, err := range ns.Launch(cmd.From, cmd.QueuedVMs) {
+		errs = append(errs, err.Error())
+	}
+
+	return meshageVMResponse{Errors: errs, TID: cmd.TID}
 }
 
 // globalVMs gets the VMs from all hosts in the mesh, filtered to the current
@@ -737,6 +766,10 @@ func globalVMs(ns *Namespace) []VM {
 	return vms
 }
 
+// maxLaunchVMs is the most VMs that one launch can create. The ranges package
+// has the same limit for a list of names.
+const maxLaunchVMs = 1 << 20
+
 // expandVMNames takes a VM name, range, or count and expands it into a list of
 // names of VMs that should be launched. Does several sanity checks on the
 // names to make sure that they aren't reserved words. It also returns a
@@ -750,6 +783,8 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 		names, err = ranges.SplitList(arg)
 	} else if count <= 0 {
 		err = errors.New("invalid number of vms (must be > 0)")
+	} else if count > maxLaunchVMs {
+		err = fmt.Errorf("invalid number of vms (must be <= %v)", maxLaunchVMs)
 	} else {
 		names = make([]string, count)
 	}
@@ -760,6 +795,15 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 
 	if len(names) == 0 {
 		return nil, nil, errors.New("no VMs to launch")
+	}
+
+	// positions of the names that share a key, and so are one name for DNS
+	same := map[string][]int{}
+	for i, name := range names {
+		if name != "" {
+			key := vmNameKey(name)
+			same[key] = append(same[key], i)
+		}
 	}
 
 	for i, name := range names {
@@ -777,8 +821,9 @@ func expandLaunchNames(arg string) ([]string, []string, error) {
 
 		// Check for conflicts within the provided names. Don't conflict with
 		// ourselves or if the name is unspecified.
-		for j, name2 := range names {
-			if i == j || name == "" || vmNameKey(name) != vmNameKey(name2) {
+		for _, j := range same[vmNameKey(name)] {
+			name2 := names[j]
+			if i == j {
 				continue
 			}
 

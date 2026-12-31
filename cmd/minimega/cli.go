@@ -14,9 +14,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
@@ -163,13 +165,26 @@ func wrapBroadcastCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	}
 }
 
+// requireHosts wraps fn to return an error in a namespace with no hosts, where
+// a command that fans out would do nothing.
+func requireHosts(fn minicli.CLIFunc) minicli.CLIFunc {
+	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+		if c.Source == "" && len(resolveNamespace(c).hostSet()) == 0 {
+			respChan <- errResp(errors.New("namespace has no hosts"))
+			return
+		}
+
+		fn(c, respChan)
+	}
+}
+
 // wrapVMTargetCLI is a namespace-aware wrapper for VM commands that target one
 // or more VMs. This is used by commands like `vm start` and `vm kill`.
 func wrapVMTargetCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	// for the `local` behavior
 	localFunc := wrapSimpleCLI(fn)
 
-	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+	return requireHosts(func(c *minicli.Command, respChan chan<- minicli.Responses) {
 		ns := resolveNamespace(c)
 
 		// See note in wrapBroadcastCLI.
@@ -203,7 +218,7 @@ func wrapVMTargetCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 		}
 
 		respChan <- res
-	}
+	})
 }
 
 func wrapSuggest(fn wrappedSuggestFunc) minicli.SuggestFunc {
@@ -265,24 +280,16 @@ func envCompleter(s string) []string {
 	return res
 }
 
-// fileCompleter
+// fileCompleter completes the last part of path, with the directory as typed.
 func fileCompleter(path string) []string {
 	var res []string
 
-	var dir, prefix string
+	dir, prefix := filepath.Split(path)
 
-	if strings.HasSuffix(path, string(os.PathSeparator)) {
-		dir = path
-		prefix = ""
-	} else {
-		dir = filepath.Dir(path)
-		prefix = filepath.Base(path)
-	}
-
-	files, _ := ioutil.ReadDir(dir)
+	files, _ := ioutil.ReadDir(filepath.Clean(dir))
 	for _, f := range files {
 		if strings.HasPrefix(f.Name(), prefix) {
-			name := filepath.Join(dir, f.Name())
+			name := dir + f.Name()
 
 			if f.IsDir() {
 				name += string(os.PathSeparator)
@@ -295,23 +302,57 @@ func fileCompleter(path string) []string {
 	return res
 }
 
+// lastTerm returns the offset and the value of the term at the end of line, as
+// minicli reads it. ok is false if line ends between terms.
+func lastTerm(line string) (start int, term string, ok bool) {
+	var b strings.Builder
+	var quote rune
+	var escaped bool
+
+	for i, r := range line {
+		if quote == 0 && !escaped && unicode.IsSpace(r) {
+			b.Reset()
+			ok = false
+			continue
+		}
+
+		if !ok {
+			start, ok = i, true
+		}
+
+		switch {
+		case escaped:
+			if i := strings.IndexRune("rnt", r); i >= 0 {
+				r = rune("\r\n\t"[i])
+			}
+			b.WriteRune(r)
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		default:
+			b.WriteRune(r)
+		}
+	}
+
+	return start, b.String(), ok
+}
+
 func cliCompleter(line string) []string {
-	prep := func(s []string) []string {
+	// prep creates new results that are line + suggestion + whitespace
+	prep := func(line string, s []string, quote func(string) string) []string {
 		if len(s) == 0 {
 			return s
 		}
 
 		sort.Strings(s)
 
-		// remove the last term from the line
-		line := strings.TrimRightFunc(line, func(r rune) bool {
-			return !unicode.IsSpace(r)
-		})
-
-		// create new result that is line + suggestion + whitespace
 		r := make([]string, len(s))
 		for i := range s {
-			r[i] = line + s[i]
+			r[i] = line + quote(s[i])
 			if !strings.HasSuffix(s[i], string(os.PathSeparator)) {
 				r[i] += " "
 			}
@@ -319,34 +360,40 @@ func cliCompleter(line string) []string {
 
 		return r
 	}
+	asIs := func(s string) string { return s }
 
 	// completing commands has the highest priority
 	suggest := minicli.Suggest(line)
 	if len(suggest) > 0 {
-		return prep(suggest)
+		// remove the last term from the line
+		line := strings.TrimRightFunc(line, func(r rune) bool {
+			return !unicode.IsSpace(r)
+		})
+
+		return prep(line, suggest, asIs)
 	}
 
-	// completing partial word
-	if !strings.HasSuffix(line, " ") {
-		f := strings.Fields(line)
-
-		if len(f) > 0 {
-			last := f[len(f)-1]
-
-			suggest = append(suggest, envCompleter(last)...)
-			suggest = append(suggest, iomCompleter(last)...)
-			suggest = append(suggest, fileCompleter(last)...)
+	start, last, ok := lastTerm(line)
+	if ok && last != "" {
+		// completing partial word
+		suggest = append(suggest, envCompleter(last)...)
+		suggest = append(suggest, iomCompleter(last)...)
+		suggest = append(suggest, fileCompleter(last)...)
+	} else {
+		// last resort, complete files from the files directory
+		if !ok {
+			start = len(line)
 		}
-
-		return prep(suggest)
+		suggest = append(suggest, fileCompleter(filepath.Clean(*f_iomBase)+string(os.PathSeparator))...)
 	}
 
-	// last resort, complete files from current directory
-	if len(suggest) == 0 {
-		suggest = append(suggest, fileCompleter(*f_iomBase)...)
+	// The prompt shows the common prefix of the results, so quote all or none.
+	quote := asIs
+	if line[start:] != last || slices.ContainsFunc(suggest, func(s string) bool { return quoteArg(s) != s }) {
+		quote = forceQuoteArg
 	}
 
-	return prep(suggest)
+	return prep(line[:start], suggest, quote)
 }
 
 // forward receives minicli.Responses from in and forwards them to out.
@@ -387,7 +434,7 @@ func runCommands(cmd ...*minicli.Command) <-chan minicli.Responses {
 // source set to the namespace name, and be record false.
 func namespaceCommands(ns *Namespace, cmd *minicli.Command) []*minicli.Command {
 	var hosts []string
-	for host := range ns.Hosts {
+	for host := range ns.hostSet() {
 		hosts = append(hosts, host)
 	}
 
@@ -431,13 +478,26 @@ func namespaceHostCommands(ns *Namespace, hosts []string, cmd *minicli.Command) 
 	return cmds
 }
 
+// prompter is the part of liner.State that cliLocal uses.
+type prompter interface {
+	Prompt(string) (string, error)
+	AppendHistory(string)
+	SetCtrlCAborts(bool)
+	SetTabCompletionStyle(liner.TabStyle)
+	SetCompleter(liner.Completer)
+}
+
+// promptRetryDelay is the pause after a failed read of the command line.
+var promptRetryDelay = time.Second
+
 // local command line interface, wrapping readline
-func cliLocal(input *liner.State) {
+func cliLocal(input prompter) {
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
 	input.SetCompleter(cliCompleter)
 
 	tty := minipager.IsTerminal()
+	failed := false
 
 	for {
 		ns := GetNamespace()
@@ -449,6 +509,15 @@ func cliLocal(input *liner.State) {
 			continue
 		} else if err == io.EOF {
 			break
+		} else if err != nil {
+			// under nohup, reads of stdin always fail, so log only once
+			if !failed {
+				log.Error("unable to read the command line: %v", err)
+				failed = true
+			}
+
+			time.Sleep(promptRetryDelay)
+			continue
 		}
 
 		line = strings.TrimSpace(line)
@@ -506,38 +575,54 @@ func cliLocal(input *liner.State) {
 	}
 }
 
+// downloadPath picks the destination for the download of u, the way iomHelper
+// maps a path under f_iomBase, so the cache lookup and the download agree.
+func downloadPath(u *url.URL) string {
+	rel := filepath.Clean(u.Path)
+	if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
+		if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
+			rel = r
+		}
+	}
+
+	// rel is cleaned from a rooted path, so ".." cannot climb out of
+	// f_iomBase here.
+	return filepath.Join(*f_iomBase, rel)
+}
+
 // cliPreprocess performs expansion on a single string and returns the update
 // string or an error.
 func cliPreprocess(v string) (string, error) {
 	// expand any ${var} or $var env variables
 	v = os.ExpandEnv(v)
 
-	if u, err := url.Parse(v); err == nil {
+	u, err := url.Parse(v)
+	for _, scheme := range []string{"file", "tar"} {
+		// a file name, such as a#b or /a/100%.tar, is not a URL
+		if n := len(scheme); len(v) > n && v[n] == ':' && strings.EqualFold(v[:n], scheme) {
+			u, err = &url.URL{Scheme: scheme}, nil
+		}
+	}
+
+	if err == nil {
 		switch u.Scheme {
 		case "file":
-			// iomeshage files are opaque ("file:name"). Leave "file://path",
-			// such as a plumber file terminal, to the command.
-			if u.Opaque == "" {
+			// iomeshage files have a relative name ("file:name"). Leave
+			// "file://path", such as a plumber file terminal, to the command.
+			name := v[len("file:"):]
+			if name == "" || name[0] == '/' {
 				return v, nil
 			}
 
 			log.Debug("file preprocessor")
-			return iomHelper(u.Opaque, "")
+			return iomHelper(name, "")
 		case "http", "https":
 			log.Debug("http/s preprocessor")
 
-			// Pick the destination once, the way iomHelper maps a path under
-			// f_iomBase, so the cache lookup and the download agree.
-			rel := filepath.Clean(u.Path)
-			if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
-				if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
-					rel = r
-				}
+			dst := downloadPath(u)
+			if dst == filepath.Clean(*f_iomBase) {
+				return "", fmt.Errorf("unable to download %v: URL has no file name", v)
 			}
-
-			// rel is cleaned from a rooted path, so ".." cannot climb out of
-			// f_iomBase here.
-			dst := filepath.Join(*f_iomBase, rel)
 
 			// Check if we've already downloaded the file. On a single node,
 			// iomHelper succeeds whether or not the file exists.

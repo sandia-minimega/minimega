@@ -46,6 +46,7 @@ func (b *Bridge) NewNetflow(timeout int) (*gonetflow.Netflow, error) {
 	}
 
 	if _, err := ovsCmdWrapper(args); err != nil {
+		nf.Stop()
 		return nil, fmt.Errorf("enable netflow failed: %v", err)
 	}
 
@@ -81,8 +82,6 @@ func (b *Bridge) destroyNetflow() error {
 		return ErrNoNetflow
 	}
 
-	b.nf.Stop()
-
 	// disconnect openvswitch from netflow object
 	args := []string{
 		"clear",
@@ -95,6 +94,7 @@ func (b *Bridge) destroyNetflow() error {
 		return fmt.Errorf("destroy netflow failed: %v", err)
 	}
 
+	b.nf.Stop()
 	b.nf = nil
 
 	return nil

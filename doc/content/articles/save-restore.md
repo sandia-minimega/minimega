@@ -124,7 +124,8 @@ calls `vm save` for each KVM VM, and writes everything to one directory:
 <filepath>/saved/<name>/launch.mm
 ```
 
-The directory must not already exist. In a cluster, each host saves its own VMs
+The directory must not already exist. If `ns save` fails, minimega deletes the
+directory on the local node. In a cluster, each host saves its own VMs
 into its own files directory. `launch.mm` names the files with the `file:`
 prefix, so any host can fetch them from the host that holds them (see
 [File management](file.md)). If `<name>` is an absolute path, minimega uses it

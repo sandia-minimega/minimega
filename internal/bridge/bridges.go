@@ -108,6 +108,7 @@ func (b Bridges) newBridge(name string) error {
 
 	br := &Bridge{
 		Name:         name,
+		bridges:      b.bridges,
 		reaper:       systemReaper{},
 		taps:         make(map[string]*Tap),
 		trunks:       make(map[string]bool),
@@ -256,7 +257,8 @@ func (b Bridges) GetExisting(name string) (*Bridge, error) {
 	return b.Get(name)
 }
 
-// HostTaps returns a list of taps that are marked as host taps.
+// HostTaps returns a list of taps that are marked as host taps, excluding
+// those created by captures.
 func (b Bridges) HostTaps() []Tap {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -265,7 +267,7 @@ func (b Bridges) HostTaps() []Tap {
 
 	for _, br := range b.bridges {
 		for _, tap := range br.taps {
-			if tap.Host && !tap.Defunct {
+			if tap.Host && !tap.capture && !tap.Defunct {
 				res = append(res, *tap)
 			}
 		}
@@ -310,7 +312,7 @@ func (b Bridges) Info() []BridgeInfo {
 		// Populate VLANs
 		vlans := map[int]bool{}
 		for _, tap := range br.taps {
-			if !tap.Defunct {
+			if !tap.capture && !tap.Defunct {
 				vlans[tap.VLAN] = true
 			}
 		}
@@ -327,6 +329,7 @@ func (b Bridges) Info() []BridgeInfo {
 			for i := range v {
 				ifaces = append(ifaces, i)
 			}
+			sort.Strings(ifaces)
 
 			info.Bonds[k] = ifaces
 		}
@@ -403,6 +406,25 @@ func (b Bridges) ReapTaps() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// NamespaceTaps returns the names of the non-defunct taps that the namespace
+// owns.
+func (b Bridges) NamespaceTaps(namespace string) []string {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	var res []string
+
+	for _, br := range b.bridges {
+		for _, tap := range br.taps {
+			if tap.Namespace == namespace && !tap.Defunct {
+				res = append(res, tap.Name)
+			}
+		}
+	}
+
+	return res
 }
 
 // FindTap finds a non-defunct Tap with the specified name. This is

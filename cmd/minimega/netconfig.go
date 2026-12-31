@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -184,7 +185,7 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 			return nil, errors.New("malformed netspec")
 		}
 	case 4:
-		if isQinQ(f[3]) && isMAC(f[1]) {
+		if isQinQ(f[3]) && isMAC(f[1]) && isDriver(f[2]) {
 			// vlan, mac, driver, qinq
 			v, m, d, q = f[0], f[1], f[2], true
 		} else if isQinQ(f[3]) && isMAC(f[2]) {
@@ -233,6 +234,11 @@ func ParseNetConfig(spec string, nics map[string]bool) (*NetConfig, error) {
 func (c NetConfig) String() string {
 	parts := []string{}
 
+	if c.VLAN == DisconnectedVLAN {
+		// a disconnected interface has no bridge or alias
+		c.Bridge, c.Alias = "", ""
+	}
+
 	if c.Bridge != "" && c.Bridge != DefaultBridge {
 		parts = append(parts, c.Bridge)
 	}
@@ -266,7 +272,7 @@ func (c NetConfigs) String() string {
 
 func (c NetConfigs) WriteConfig(w io.Writer) error {
 	if len(c) > 0 {
-		_, err := fmt.Fprintf(w, "vm config networks %v\n", c)
+		_, err := fmt.Fprintf(w, "vm config networks %v\n", quoteArgs(c))
 		return err
 	}
 
@@ -289,6 +295,10 @@ type BondConfig struct {
 	// Created is true after the bond is added to its bridge. It is exported so
 	// that the VMs in mesh responses keep it.
 	Created bool `json:"-"`
+
+	// saved is the position in the saved config, counting the bonds that the
+	// reader skipped. Only recovery uses it.
+	saved int
 }
 
 type BondConfigs []BondConfig
@@ -300,6 +310,29 @@ func (old BondConfig) Copy() BondConfig {
 	// deep copy slices
 	cfg.Interfaces = make([]int, len(old.Interfaces))
 	copy(cfg.Interfaces, old.Interfaces)
+
+	return cfg
+}
+
+// config returns the bond as configured, without the state that a launch or
+// "vm net bond" sets, so that another VM can create the same bond.
+func (old BondConfig) config() BondConfig {
+	cfg := old.Copy()
+
+	// a generated name is mega_bond and a number
+	if n, ok := strings.CutPrefix(cfg.Name, "mega_bond"); ok {
+		if _, err := strconv.ParseUint(n, 10, 64); err == nil {
+			cfg.Name = ""
+		}
+	}
+
+	// QinQ may come from an interface, so take it from the raw spec
+	if raw, err := ParseBondConfig(old.Raw); err == nil {
+		cfg.QinQ = raw.QinQ
+	}
+
+	cfg.Bridge, cfg.VLAN, cfg.Created, cfg.saved = "", 0, false, 0
+	cfg.Raw = cfg.String()
 
 	return cfg
 }
@@ -327,7 +360,8 @@ func (b BondConfig) String() string {
 
 	if !b.Fallback {
 		parts = append(parts, b.LACP, "no-lacp-fallback")
-	} else if b.LACP != defaultLACP {
+	} else if b.LACP != defaultLACP || len(b.Interfaces) == 1 {
+		// ParseBondConfig wants three fields, also for one interface
 		parts = append(parts, b.LACP)
 	}
 
@@ -354,7 +388,7 @@ func (b BondConfigs) String() string {
 
 func (b BondConfigs) WriteConfig(w io.Writer) error {
 	if len(b) > 0 {
-		_, err := fmt.Fprintf(w, "vm config bonds %v\n", b)
+		_, err := fmt.Fprintf(w, "vm config bonds %v\n", quoteArgs(b))
 		return err
 	}
 
@@ -444,7 +478,7 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 		}
 	}
 
-	if ifaces == nil {
+	if len(ifaces) == 0 {
 		return nil, errors.New("malformed bondspec")
 	}
 
@@ -462,6 +496,10 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	if len(rest) > 0 {
 		n, rest = rest[0], rest[1:]
+
+		if isNoFallback(n) {
+			return nil, errors.New("no-lacp-fallback must follow the LACP mode in bondspec")
+		}
 	}
 
 	if len(rest) > 0 {
@@ -477,8 +515,12 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	for i, iface := range ifaces {
 		idx, err := strconv.Atoi(iface)
-		if err != nil {
+		if err != nil || idx < 0 {
 			return nil, fmt.Errorf("invalid interface index %s provided in bondspec", iface)
+		}
+
+		if slices.Contains(indexes[:i], idx) {
+			return nil, fmt.Errorf("interface index %d appears twice in bondspec", idx)
 		}
 
 		indexes[i] = idx
@@ -486,6 +528,10 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	if l == "" {
 		l = defaultLACP
+	}
+
+	if b == "balance-tcp" && l == "off" {
+		return nil, errors.New("LACP mode must be set to active or passive for balance-tcp bond mode")
 	}
 
 	return &BondConfig{

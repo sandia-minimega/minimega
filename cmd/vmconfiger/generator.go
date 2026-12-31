@@ -33,6 +33,9 @@ type Field struct {
 	Validate   string   // name of function to validate argument
 	Suggest    string   // name of function to use for Suggest
 
+	// run Validate before taking configLock, for a check that runs a program
+	ValidateUnlocked bool
+
 	Path   bool // if filepath should be checked
 	Signed bool // for int64 vs uint64
 }
@@ -235,6 +238,8 @@ func (g *Generator) handleNode(node ast.Node) bool {
 					Doc:        doc,
 					Signed:     signed,
 					Path:       pathCheck,
+
+					ValidateUnlocked: tag.Get("validate-unlocked") == "true",
 				}
 
 				log.Info("field: %#v", f)

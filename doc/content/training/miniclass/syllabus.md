@@ -176,8 +176,9 @@ chapter on separate hosts. Two taps with `10.0.0.0/24` addresses on one host
 leave the routing table of the host ambiguous.
 
 !!! warning
-    `nuke`, `clear namespace all`, and `clear all` act on the whole host and
-    end the lab of everyone. Say so before Chapter 9.
+    `nuke` acts on the whole host, and `clear namespace all` and `clear all`
+    act on every host in the mesh. Each one ends the lab of everyone. Say so
+    before Chapter 9.
 
 On a shared cluster, minimega allocates VLAN aliases mesh-wide from the
 `-vlanrange` pool (`MM_VLANRANGE`, `101-4096` by default). If the cluster
