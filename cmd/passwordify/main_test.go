@@ -5,11 +5,16 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
 )
@@ -55,6 +60,8 @@ func openRoot(t *testing.T, dir string) *os.Root {
 // TestImageSymlinksStayInImage checks that absolute symlinks in the image are
 // not followed to the host, where passwordify runs as root.
 func TestImageSymlinksStayInImage(t *testing.T) {
+	testenv.RequireCommands(t, "ssh-keygen")
+
 	host := t.TempDir()
 	hostConfig := filepath.Join(host, "sshd_config")
 	if err := os.WriteFile(hostConfig, []byte("PermitEmptyPasswords yes\n"), 0644); err != nil {
@@ -85,10 +92,8 @@ func TestImageSymlinksStayInImage(t *testing.T) {
 	if err := installKeys(openRoot(t, dir), keys); err == nil {
 		t.Error("installKeys followed a symlink out of the image")
 	}
-	if _, err := exec.LookPath("ssh-keygen"); err == nil {
-		if err := addPasswordless(openRoot(t, dir)); err == nil {
-			t.Error("addPasswordless followed a symlink out of the image")
-		}
+	if err := addPasswordless(openRoot(t, dir)); err == nil {
+		t.Error("addPasswordless followed a symlink out of the image")
 	}
 
 	if b, err := os.ReadFile(hostConfig); err != nil || string(b) != "PermitEmptyPasswords yes\n" {
@@ -259,6 +264,37 @@ func TestAddPasswordless(t *testing.T) {
 	}
 }
 
+// Bug: the generated key went on the last line of a key file with no newline at its end, so
+// that sshd did not accept it.
+func TestAddPasswordlessKeepsLines(t *testing.T) {
+	testenv.RequireCommands(t, "ssh-keygen")
+
+	keys := filepath.Join(t.TempDir(), "keys")
+	dir := t.TempDir()
+	for _, tc := range []struct{ keys, want string }{
+		{"ssh-ed25519 AAAA user", "ssh-ed25519 AAAA user\n"},
+		{"ssh-ed25519 AAAA user\n", "ssh-ed25519 AAAA user\n"},
+		{"", ""},
+	} {
+		if err := os.WriteFile(keys, []byte(tc.keys), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := installKeys(openRoot(t, dir), keys); err != nil {
+			t.Fatal(err)
+		}
+		if err := addPasswordless(openRoot(t, dir)); err != nil {
+			t.Fatal(err)
+		}
+		pub, err := os.ReadFile(filepath.Join(dir, "root/.ssh/id_rsa.pub"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "root/.ssh/authorized_keys")); err != nil || string(got) != tc.want+string(pub) {
+			t.Errorf("keys %q: authorized_keys = %q, %v, want %q and the generated key", tc.keys, got, err, tc.want)
+		}
+	}
+}
+
 func TestUnpackRepack(t *testing.T) {
 	testenv.RequireCommands(t, "bash", "cpio", "gzip", "zcat", "find")
 
@@ -308,4 +344,149 @@ func TestUnpackRepack(t *testing.T) {
 	if err := repack(src, filepath.Join(dst, "missing", "out")); err == nil {
 		t.Error("repack into a missing directory did not fail")
 	}
+}
+
+// tempFolder makes a new folder the one for temporary files and returns it.
+func tempFolder(t *testing.T) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	return dir
+}
+
+// wantEmpty fails the test when dir has files.
+func wantEmpty(t *testing.T, dir string) {
+	t.Helper()
+
+	if left, err := os.ReadDir(dir); err != nil || len(left) > 0 {
+		t.Errorf("files that stay in the temporary folder: %v, %v", left, err)
+	}
+}
+
+// Bug: when a program went away after the check at the start, passwordify ended without the
+// removal of the unpacked image.
+func TestPasswordifyMissingProgram(t *testing.T) {
+	testenv.RequireCommands(t, "bash", "cpio", "zcat")
+	fakeChroot(t)
+
+	for _, name := range []string{"chroot", "ssh-keygen"} {
+		t.Run(name, func(t *testing.T) {
+			externalProcesses[name] = "no-such-" + name
+			t.Cleanup(func() { externalProcesses[name] = name })
+
+			tmp := tempFolder(t)
+			out := filepath.Join(t.TempDir(), "out")
+			err := passwordify(writeArchive(t, cpioEntry("etc", "", 0o40755)), out, "secret", "", true)
+			if err == nil || !strings.Contains(err.Error(), `exec: "no-such-`+name+`": executable file not found`) {
+				t.Errorf("passwordify = %v, want an error for the missing program", err)
+			}
+			wantEmpty(t, tmp)
+		})
+	}
+}
+
+// cpioEntry returns an entry of a newc archive.
+func cpioEntry(name, data string, mode uint32) []byte {
+	b := []byte("070701")
+	for _, v := range []uint32{1, mode, 0, 0, 1, 2, uint32(len(data)), 0, 0, 0, 0, uint32(len(name) + 1), 0} {
+		b = fmt.Appendf(b, "%08X", v)
+	}
+	b = append(append(b, name...), 0)
+	b = append(b, make([]byte, -len(b)&3)...)
+	b = append(b, data...)
+	return append(b, make([]byte, -len(b)&3)...)
+}
+
+// writeArchive writes a gzipped newc archive and returns its path.
+func writeArchive(t *testing.T, entries ...[]byte) string {
+	t.Helper()
+
+	var b bytes.Buffer
+	z := gzip.NewWriter(&b)
+	z.Write(bytes.Join(entries, nil))
+	z.Write(cpioEntry("TRAILER!!!", "", 0))
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "image.gz")
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Bug: an image with an absolute name, a name with "..", or a file below a symlink replaced
+// files of the host, as root.
+func TestUnpackStaysInDir(t *testing.T) {
+	testenv.RequireCommands(t, "bash", "cpio", "zcat")
+
+	host := t.TempDir()
+	victim := filepath.Join(host, "victim")
+	base := t.TempDir()
+	dir := filepath.Join(base, "image")
+	const file, symlink = 0o100644, 0o120777
+
+	for name, tc := range map[string]struct {
+		entries [][]byte
+		want    string // the file in the image, or "" for an error
+	}{
+		"absolute name": {[][]byte{cpioEntry(victim, "new", file)}, victim},
+		"dot dot":       {[][]byte{cpioEntry("../victim", "new", file)}, "victim"},
+		"symlink":       {[][]byte{cpioEntry("link", host, symlink), cpioEntry("link/victim", "new", file)}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := time.Unix(1, 0) // cpio replaces only a file that is older than the one in the archive
+			for _, path := range []string{victim, filepath.Join(base, "victim")} {
+				if err := errors.Join(os.WriteFile(path, []byte("host"), 0o644), os.Chtimes(path, old, old)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := errors.Join(os.RemoveAll(dir), os.Mkdir(dir, 0o755)); err != nil {
+				t.Fatal(err)
+			}
+			archive := writeArchive(t, tc.entries...)
+
+			if err := unpack(archive, dir); (err != nil) != (tc.want == "") {
+				if version, _ := exec.Command("cpio", "--version").Output(); err == nil && strings.Contains(string(version), " 2.13") {
+					testenv.Skipf(t, "cpio 2.13 follows a link of the archive")
+				}
+				t.Errorf("unpack: %v", err)
+			}
+			for _, path := range []string{victim, filepath.Join(base, "victim")} {
+				if got, err := os.ReadFile(path); err != nil || string(got) != "host" {
+					t.Errorf("%v = %q, %v, want the file of the host", path, got, err)
+				}
+			}
+			if tc.want == "" {
+				return
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, tc.want)); err != nil || string(got) != "new" {
+				t.Errorf("the file in the image = %q, %v, want new", got, err)
+			}
+		})
+	}
+}
+
+// The result is stable, and only the lines with the option change.
+func FuzzRewriteSSHDConfig(f *testing.F) {
+	f.Add("UsePAM yes\n\tPermitEmptyPasswords = \"yes\"\r\n#PermitEmptyPasswords yes")
+	f.Fuzz(func(t *testing.T, config string) {
+		out, changed := rewriteSSHDConfig(config)
+		if changed == (out == config) && !strings.Contains(config, "PermitEmptyPasswords no") {
+			t.Errorf("changed = %v, %q to %q", changed, config, out)
+		}
+		if again, changed := rewriteSSHDConfig(out); changed || again != out {
+			t.Errorf("the second run changed %q to %q", out, again)
+		}
+		in, lines := strings.SplitAfter(config, "\n"), strings.SplitAfter(out, "\n")
+		if len(in) != len(lines) {
+			t.Fatalf("%d lines, want %d", len(lines), len(in))
+		}
+		for i, line := range lines {
+			if line != in[i] && strings.TrimSpace(line) != "PermitEmptyPasswords no" {
+				t.Errorf("line %q is now %q", in[i], line)
+			}
+		}
+	})
 }

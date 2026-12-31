@@ -153,8 +153,8 @@ phases (screenshots, QMP, serial, ...) still run.
 | Boot | all 23 VMs `RUNNING`, 22 miniccc clients, `cc_active` true for exactly the VMs in `cc clients`, every expected address learned from tap snooping |
 | Command and control | `cc exec` (one, all, tag and column filters), `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel`, `cc rtunnel`, named pipe ordering (`pipe` and `miniccc -pipe` into a VM reader), pipes from a guest (`miniccc -pipe` both ways, `cc exec stdout=<pipe>`) |
 | Guest view of config | SMBIOS serial from `qemu-append`, VM UUID, disk sizes per interface, snapshot isolation, Q35 vs i440FX, xHCI, SMP, NIC driver and MAC, dual-homed addressing, router addresses on the right NIC despite GRE fallback devices |
-| Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), `tap create`/`tap delete` with addresses and a failing address, QoS delay and loss, `capture pcap` |
-| VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp`, `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
+| Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), `tap create`/`tap delete` with addresses and a failing address, QoS delay and loss, `capture pcap`, addresses and OSPF routes of a router that rebooted |
+| VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp` (also before `vm start`), `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
 | Tools | `passwordify` on the guest initrd: a VM booted from it accepts the new root password and has the installed keys |
 | VNC | the RFB handshake and a frame through miniweb and the VNC shim, `vnc record fb` decoded, keys typed on the `host-d3` console with QEMU extended key events, `vnc record kb` + `vnc play`, paste as keys, `vnc type`, `vnc inject` (key and `LoadFile`, with and without a playback), `vm kill` while recording and playing (entries stop, files close) |
 | File transfer | a second minimega node in its own network namespace joins the mesh: `vm launch` pulls the guest kernel and initrd over iomeshage, `mesh send <peer> file get` of a file that fits once but not twice arrives intact, and one larger than the disk fails with a no space error and leaves nothing behind |
@@ -238,7 +238,9 @@ freezer state) and checks the device filter from inside the containers.
 | Devices | the default devices work, and a block device node that the container creates cannot be opened |
 | Host integration | `vm config volume` in both directions, `vm config fifos`, `preinit` (IP forwarding on the router) |
 | Networking | ping on a LAN, ping across the router between containers and the KVM VM, HTTP to protonuke in a container |
-| VM operations | `vm top`, `vm stop/start`, `vm kill` + `vm start`, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
+| Command and control | named pipes between two containers (`cc background stdin= stdout=`), `cc send` and `cc recv` of a file that is larger than the memory of the container |
+| KVM VMs | `vm cdrom change/eject`, `vnc play` with `WaitForIt`, `vm net add` with a ping over the new NIC, `ns save` |
+| VM operations | `vm top`, `vm stop/start`, `vm kill` + `vm start` of a container and of the KVM VM with their miniccc clients, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
 | Teardown | `clear namespace` removes VMs, processes, OVS ports, overlay mounts, network namespaces, and cgroups |
 
 ### Containers stop with minimega
@@ -333,7 +335,7 @@ also measures coverage:
    the container with `docker stop`, so that both processes exit and write
    their counters.
 3. The job runs the unit tests of the daemons (`cmd/minimega`, `cmd/miniccc`,
-   `cmd/miniweb`, and `cmd/minirouter`) as root.
+   `cmd/miniweb`, `cmd/minirouter`, and `cmd/rond`) as root.
 4. It merges both profiles. If a daemon is under its floor in
    `.github/coverage-floors-tier2.yml`, the job fails.
 

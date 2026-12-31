@@ -10,18 +10,47 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	. "github.com/sandia-minimega/minimega/v2/internal/minitunnel"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
-// Closing forwards while other forwards register and clients connect must not
-// race on the forward table or a forward's connections.
-func TestCloseForwardConcurrent(t *testing.T) {
+// Bug: a forward got its ID in a goroutine, so the IDs were not in the order of the calls.
+func TestForwardIDs(t *testing.T) {
 	g, h := pipe(t)
 	goListenAndServe(g)
 
 	tun, err := Dial(h)
 	if err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 200
+	want := make(map[int]string)
+	for i := 1; i <= n; i++ {
+		if err := tun.Forward(0, "127.0.0.1", i); err != nil {
+			t.Fatal(err)
+		}
+		want[i] = fmt.Sprintf("0:127.0.0.1:%d", i)
+	}
+	polltest.Until(t, "all forwards", func() bool { return len(tun.ListForwards()) == n })
+	if diff := cmp.Diff(want, tun.ListForwards()); diff != "" {
+		t.Errorf("forwards by ID (-want +got):\n%s", diff)
+	}
+}
+
+// Closing forwards while other forwards register and clients connect must not
+// race on the forward table or a forward's connections.
+func TestCloseForwardConcurrent(t *testing.T) {
+	g, h := pipe(t)
+	errChan := goListenAndServe(g)
+
+	tun, err := Dial(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errChan; err != nil {
 		t.Fatal(err)
 	}
 

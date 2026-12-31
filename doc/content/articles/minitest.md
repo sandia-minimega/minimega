@@ -33,7 +33,8 @@ from the same base directory (`/tmp/minimega` by default).
 !!! warning "Tests clear the running minimega"
     After every test, minitest runs the `epilog` of the test directory.
     `tests/epilog` contains `clear all`, `clear plumb`, and `clear pipe`. A run
-    against a daemon that holds an experiment destroys its VMs and namespaces.
+    against a daemon that holds an experiment destroys its VMs and namespaces,
+    also on the other nodes of its mesh.
 
 ```bash
 sudo ./bin/minitest -dir tests -run '^vm_uuid$'
@@ -100,8 +101,9 @@ tests:
   `.annotate false` and `clear history`, so that host names do not appear in
   the output and each test starts with an empty history.
 - `epilog` runs after every test. `tests/epilog` contains `clear all`,
-  `clear plumb`, and `clear pipe`, which reset the local instance without a
-  restart. Some state survives, for example the VM ID counter, so tests must
+  `clear plumb`, and `clear pipe`, which reset the instance without a
+  restart. `clear all` also destroys every namespace on every node in the mesh.
+  Some state survives, for example the VM ID counter, so tests must
   not depend on it.
 - `enter` runs once before the first test in the directory, and `exit` runs
   once after the last. Their transcripts go to `enter.got` and `exit.got`, and
@@ -110,7 +112,7 @@ tests:
 
 ## Images
 
-Several tests launch VMs from files under `$images`. minimega expands
+The distributed tests launch VMs from files under `$images`. minimega expands
 environment variables in command arguments, so set `images` in the environment
 of the minimega daemon, not of minitest:
 
@@ -122,9 +124,6 @@ The tests use these names:
 
 | File | Built from |
 |---|---|
-| `$images/minicccfs` | `misc/vmbetter_configs/miniccc_container.conf` (container filesystem) |
-| `$images/minirouterfs` | `misc/vmbetter_configs/minirouter_container.conf` (container filesystem) |
-| `$images/miniccc.kernel`, `$images/miniccc.initrd` | `misc/vmbetter_configs/miniccc.conf` |
 | `$images/miniception.kernel`, `$images/miniception.initrd` | `misc/vmbetter_configs/miniception.conf` |
 | `$images/uminicccfs.tar.gz`, `$images/uminirouterfs` | `misc/uminiccc/build.bash` and `misc/uminirouter/build.bash` (busybox-based container filesystems) |
 
@@ -134,8 +133,7 @@ See [Building images with vmbetter](vmbetter.md) for the vmbetter builds.
 
 VM IDs, UUIDs, tap names, uptime, and host names change from run to run, so a
 test that prints all of `vm info` never matches twice. Use `.columns` and
-`.filter` to keep only the fields that the test is about, as
-`tests/vm_lifecycle` and `tests/taps_lifecycle` do:
+`.filter` to keep only the fields that the test is about:
 
 ```minimega
 vm launch kvm foo[0-2]

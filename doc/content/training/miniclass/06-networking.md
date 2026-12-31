@@ -254,8 +254,8 @@ DHCP options to a running instance.
 [DHCP and DNS from the host](../../articles/networking.md#dhcp-and-dns-from-the-host)
 has the full walk-through.
 
-If `dnsmasq start` appears to succeed and the instance is gone a moment
-later, another DNS server on the host owns port 53.
+If `dnsmasq start` fails with an `Address already in use` error, another DNS
+server on the host owns port 53.
 [Chapter 10](10-troubleshooting.md) shows how to find it.
 
 ## Unplugging a running VM

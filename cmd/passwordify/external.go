@@ -39,12 +39,3 @@ func externalCheck(passwordless bool) error {
 	}
 	return errors.Join(errs...)
 }
-
-func process(p string) string {
-	path, err := exec.LookPath(externalProcesses[p])
-	if err != nil {
-		log.Fatalln(err)
-		return ""
-	}
-	return path
-}

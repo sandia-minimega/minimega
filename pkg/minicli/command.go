@@ -40,6 +40,9 @@ type Command struct {
 	// exact tracks whether the command was formed from prefixes or not, can be
 	// used to break ties if there is ambiguity.
 	exact bool
+
+	// pattern that the command matched
+	pattern string
 }
 
 func newCommand(call CLIFunc) *Command {
@@ -86,4 +89,10 @@ func (c *Command) SetPreprocess(v bool) {
 	if c.Subcommand != nil {
 		c.Subcommand.SetPreprocess(v)
 	}
+}
+
+// Pattern returns the pattern that the command matched, such as "ns run
+// (command)". It is empty for a command that Compile did not make.
+func (c *Command) Pattern() string {
+	return c.pattern
 }

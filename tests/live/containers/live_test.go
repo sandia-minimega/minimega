@@ -7,8 +7,13 @@
 package containers
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math/rand/v2"
 	"os"
 	"path"
 	"path/filepath"
@@ -75,17 +80,27 @@ func TestLive(t *testing.T) {
 		p("Devices", testDevices, cc),
 		p("Volume", testVolume, cc),
 		p("Fifo", testFifo, cc),
+		p("CCPipeChain", testCCPipeChain, cc),
 
 		// networking
 		p("PingSameLAN", testPingSameLAN, network),
 		p("PingAcrossRouter", testPingAcrossRouter, network),
 		p("HTTPProtonuke", testHTTPProtonuke, network),
 
+		// features of KVM VMs that need no large topology: this group takes
+		// much less time than the core group
+		p("Cdrom", testCdrom, cc),
+		p("VNCWaitForIt", testVNCWaitForIt, cc),
+		p("NetAdd", testNetAdd, network),
+		p("NamespaceSave", testNamespaceSave, version),
+
 		// VM operations
 		p("Top", testTop, inv),
 		p("StopStart", testStopStart, cc),
 		p("KillRestart", testKillRestart, network),
 		p("KillFlushRelaunch", testKillFlushRelaunch, network),
+		// in the container of KillFlushRelaunch, which has the most memory
+		p("CCLargeFile", testCCLargeFile, []string{"KillFlushRelaunch"}),
 
 		// teardown
 		p("ClearNamespace", testClearNamespace, version),
@@ -585,6 +600,48 @@ func testFifo(t *testing.T) {
 	})
 }
 
+// testCCPipeChain connects two containers with named pipes: a command in one
+// writes to a pipe, and cat in the other copies that pipe to a second pipe.
+func testCCPipeChain(t *testing.T) {
+	const in, out, text = "live-chain-in", "live-chain-out", "live chain"
+
+	pipe := func(name string) harness.Row {
+		for _, r := range harness.MustTable(t, "pipe") {
+			if r["name"] == harness.Namespace+"//"+name {
+				return r
+			}
+		}
+		return nil
+	}
+
+	t.Cleanup(func() {
+		// without its input, cat ends and closes the second pipe
+		for _, name := range []string{in, out} {
+			harness.Eventually(t, 30*time.Second, time.Second, func() error {
+				_, err := harness.Run("clear pipe " + name)
+				return err
+			})
+		}
+	})
+	harness.CCRun(t, "name=ctr-b1", "background stdin="+in+" stdout="+out+" cat", 1, time.Minute)
+
+	// a pipe drops a line that has no reader
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
+		if r := pipe(in); r["readers"] != "1" {
+			return fmt.Errorf("pipe %v = %v, want one reader", in, r)
+		}
+		return nil
+	})
+
+	harness.CCRun(t, "name=ctr-a1", "exec stdout="+in+" echo "+text, 1, time.Minute)
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
+		if r := pipe(out); r["previous"] != text || r["count"] != "1" {
+			return fmt.Errorf("pipe %v = %v, want the line %q one time", out, r, text)
+		}
+		return nil
+	})
+}
+
 // --- networking --------------------------------------------------------------
 
 func ipOf(t *testing.T, vm string) string {
@@ -705,38 +762,80 @@ func gone(t *testing.T, unified bool, id, pid string) error {
 	return nil
 }
 
-// testKillRestart kills a container and starts it again, which launches a new
-// init process in a new cgroup on the overlay that the container had.
+// ccCount returns the number of clients that "cc" counts.
+func ccCount(t *testing.T) int {
+	t.Helper()
+	rows := harness.MustTable(t, "cc")
+	if len(rows) != 1 {
+		t.Fatalf("cc = %v, want one row", rows)
+	}
+	n, err := strconv.Atoi(rows[0]["clients"])
+	if err != nil {
+		t.Fatalf("cc = %v: %v", rows, err)
+	}
+	return n
+}
+
+// testKillRestart kills a container and the KVM VM and starts both again. cc
+// counts each client once, and the container keeps its overlay.
 func testKillRestart(t *testing.T) {
+	names := []string{"ctr-a2", "kvm-b1"}
 	unified := cgroupUnified(t)
-	before := harness.VMInfo(t)["ctr-a2"]
+	old := harness.VMInfo(t)
+	before := old["ctr-a2"]
 
 	harness.CCOK(t, "ctr-a2", "echo kept > /root/restart-check")
+	clients := ccCount(t)
 
-	harness.MustRun(t, "vm kill ctr-a2")
+	harness.MustRun(t, "vm kill "+strings.Join(names, ","))
 	harness.Eventually(t, 30*time.Second, time.Second, func() error {
-		if s := harness.VMInfo(t)["ctr-a2"]["state"]; s != "QUIT" {
-			return fmt.Errorf("state = %v", s)
+		vms := harness.VMInfo(t)
+		for _, name := range names {
+			if s := vms[name]["state"]; s != "QUIT" {
+				return fmt.Errorf("%v state = %v", name, s)
+			}
 		}
 		return gone(t, unified, before["id"], before["pid"])
 	})
-
-	harness.MustRun(t, "vm start ctr-a2")
-	harness.Eventually(t, 2*time.Minute, 3*time.Second, func() error {
-		r := harness.VMInfo(t)["ctr-a2"]
-		if r["state"] != "RUNNING" || r["cc_active"] != "true" {
-			return fmt.Errorf("ctr-a2 state=%v cc=%v tags=%v", r["state"], r["cc_active"], r["tags"])
+	// a client that only goes silent stays for 30 s
+	harness.Eventually(t, 15*time.Second, time.Second, func() error {
+		vms := harness.VMInfo(t)
+		for _, name := range names {
+			if a := vms[name]["cc_active"]; a != "false" {
+				return fmt.Errorf("%v cc_active = %v after the kill", name, a)
+			}
 		}
-		if r["pid"] == before["pid"] {
-			return fmt.Errorf("ctr-a2 still has pid %v", r["pid"])
+		if n, want := ccCount(t), clients-len(names); n != want {
+			return fmt.Errorf("cc counts %d clients after the kill, want %d", n, want)
 		}
 		return nil
 	})
 
-	after := harness.VMInfo(t)["ctr-a2"]
-	if after["id"] != before["id"] || after["uuid"] != before["uuid"] {
-		t.Errorf("restart changed the VM: id %v -> %v, uuid %v -> %v", before["id"], after["id"], before["uuid"], after["uuid"])
+	harness.MustRun(t, "vm start "+strings.Join(names, ","))
+	harness.Eventually(t, 3*time.Minute, 3*time.Second, func() error {
+		vms := harness.VMInfo(t)
+		for _, name := range names {
+			r := vms[name]
+			if r["state"] != "RUNNING" || r["cc_active"] != "true" {
+				return fmt.Errorf("%v state=%v cc=%v tags=%v", name, r["state"], r["cc_active"], r["tags"])
+			}
+			if r["pid"] == old[name]["pid"] {
+				return fmt.Errorf("%v still has pid %v", name, r["pid"])
+			}
+		}
+		if n := ccCount(t); n != clients {
+			return fmt.Errorf("cc counts %d clients after the start, want %d", n, clients)
+		}
+		return nil
+	})
+
+	vms := harness.VMInfo(t)
+	for _, name := range names {
+		if o, n := old[name], vms[name]; n["id"] != o["id"] || n["uuid"] != o["uuid"] {
+			t.Errorf("restart changed %v: id %v -> %v, uuid %v -> %v", name, o["id"], n["id"], o["uuid"], n["uuid"])
+		}
 	}
+	after := vms["ctr-a2"]
 	if procs := strings.Fields(readCgroup(t, unified, after["id"], "freezer", "cgroup.procs")); !slices.Contains(procs, after["pid"]) {
 		t.Errorf("cgroup.procs = %v, want it to contain pid %v", procs, after["pid"])
 	}
@@ -745,7 +844,12 @@ func testKillRestart(t *testing.T) {
 	}
 	checkCapabilities(t, "ctr-a2")
 	harness.CCEventually(t, "ctr-a2", "ping -c 2 -W 2 10.20.1.1", 2*time.Minute)
+	harness.CCEventually(t, "kvm-b1", "ping -c 2 -W 2 10.20.2.11", 2*time.Minute)
 }
+
+// relaunchMemory is the memory in MB of ctr-a4. testCCLargeFile needs this
+// much: miniccc queues up to 100 MiB of a file, and grows to twice that.
+const relaunchMemory = 512
 
 func testKillFlushRelaunch(t *testing.T) {
 	unified := cgroupUnified(t)
@@ -773,7 +877,7 @@ func testKillFlushRelaunch(t *testing.T) {
 
 	// relaunch through the queue from a clone of a running container's config
 	harness.MustRun(t, "vm config clone ctr-a2")
-	harness.MustRun(t, "vm config memory 160")
+	harness.MustRun(t, fmt.Sprintf("vm config memory %d", relaunchMemory))
 	harness.MustRun(t, "vm launch container ctr-a4")
 	harness.MustRun(t, "vm launch")
 	harness.MustRun(t, "vm start ctr-a4")
@@ -796,12 +900,272 @@ func testKillFlushRelaunch(t *testing.T) {
 	if r["type"] != "container" || !strings.Contains(r["tags"], `"lan":"a"`) {
 		t.Errorf("ctr-a4 did not inherit ctr-a2's config: type=%v tags=%v", r["type"], r["tags"])
 	}
-	file, want := "memory.limit_in_bytes", strconv.Itoa(160<<20)
+	file, want := "memory.limit_in_bytes", strconv.Itoa(relaunchMemory<<20)
 	if unified {
 		file = "memory.max"
 	}
 	if got := readCgroup(t, unified, r["id"], "memory", file); got != want {
 		t.Errorf("ctr-a4 %v = %v, want %v", file, got, want)
+	}
+}
+
+// sha256Sum returns the hex sha256 of what it reads from r.
+func sha256Sum(r io.Reader) (string, error) {
+	h := sha256.New()
+	_, err := io.Copy(h, r)
+	return hex.EncodeToString(h.Sum(nil)), err
+}
+
+// testCCLargeFile sends a file that is larger than the memory of the container
+// to it, and receives the file back.
+func testCCLargeFile(t *testing.T) {
+	const vm = "ctr-a4"
+	const size = (relaunchMemory + 32) << 20
+
+	// with swap, the container has more memory than its limit
+	if cgroupUnified(t) {
+		swap := path.Join(cgroupDirs(true, harness.VMInfo(t)[vm]["id"])["memory"], "memory.swap.max")
+		if out, err := harness.InContainer(t, "sh", "-c", "echo 0 > "+swap); err != nil {
+			t.Fatalf("turn off the swap of %v: %v: %s", vm, err, out)
+		}
+	}
+
+	src, _ := harness.Artifact(t, "large.bin")
+	t.Cleanup(func() { os.Remove(src) })
+	f, err := os.Create(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	want, err := sha256Sum(io.TeeReader(io.LimitReader(rand.NewChaCha8([32]byte{}), size), f))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := harness.Namespace + "/artifacts/large.bin"
+	guest := "/tmp/miniccc/files/" + name
+	res, _ := harness.CCRun(t, "name="+vm, "send "+name, 1, 3*time.Minute)
+	if e := res[vm].Stderr; e != "" {
+		t.Fatalf("cc send: %v", e)
+	}
+	if got := strings.Fields(harness.CCOK(t, vm, "sha256sum < "+guest)); len(got) == 0 || got[0] != want {
+		t.Errorf("sha256 in the container = %v, want %v", got, want)
+	}
+
+	// run.sh copies the responses to the artifacts, also those of a failed cc recv
+	responses := filepath.Join(harness.MMFiles, harness.Namespace, "miniccc_responses")
+	uuid := harness.VMInfo(t)[vm]["uuid"]
+	t.Cleanup(func() {
+		dirs, _ := filepath.Glob(filepath.Join(responses, "*", uuid, path.Dir(guest))) // only a bad pattern is an error
+		for _, dir := range dirs {
+			os.RemoveAll(dir)
+		}
+	})
+	res, id := harness.CCRun(t, "name="+vm, "recv "+guest, 1, 3*time.Minute)
+	if e := res[vm].Stderr; e != "" {
+		t.Fatalf("cc recv: %v", e)
+	}
+	back, err := os.Open(filepath.Join(responses, strconv.Itoa(id), uuid, guest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back.Close()
+	if got, err := sha256Sum(back); err != nil || got != want {
+		t.Errorf("sha256 of the received file = %v, %v, want %v", got, err, want)
+	}
+
+	harness.CCRun(t, "name="+vm, "exec rm "+guest, 0, time.Minute)
+}
+
+// --- KVM VMs -----------------------------------------------------------------
+
+// testCdrom changes and ejects the disc of a VM that runs. The guest reads each
+// new disc, and finds no disc after the eject.
+func testCdrom(t *testing.T) {
+	const vm = "kvm-b1"
+	disc := func() string { return harness.VMInfo(t)[vm]["cdrom"] }
+	t.Cleanup(func() {
+		if disc() != "" {
+			harness.Run("vm cdrom eject " + vm + " force")
+		}
+	})
+
+	for _, name := range []string{"live-cd-one", "live-cd-two"} {
+		// a CD has sectors of 2048 bytes
+		data := make([]byte, 32*2048)
+		copy(data, name)
+		// vm cdrom does not look for a relative path in the files directory
+		iso := filepath.Join(harness.MMFiles, "live", name+".iso")
+		if err := os.WriteFile(iso, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		harness.MustRun(t, "vm cdrom change "+vm+" "+iso)
+		if got := disc(); got != iso {
+			t.Errorf("cdrom = %q, want %q", got, iso)
+		}
+		harness.CCEventually(t, vm, "dd if=/dev/sr0 bs=2048 count=1 2>/dev/null | grep -q "+name, time.Minute)
+	}
+
+	harness.MustRun(t, "vm cdrom eject "+vm)
+	if got := disc(); got != "" {
+		t.Errorf("cdrom after the eject = %q", got)
+	}
+	harness.CCEventually(t, vm, "! dd if=/dev/sr0 of=/dev/null bs=2048 count=1 2>/dev/null", time.Minute)
+}
+
+// testVNCWaitForIt checks that a WaitForIt line goes to the next line while
+// its template is on the screen, and ends the playback at the timeout if not.
+func testVNCWaitForIt(t *testing.T) {
+	const vm = "kvm-b1"
+	const next = "3600s:KeyEvent,false,Shift_L" // holds the playback
+
+	console := func(text string) {
+		harness.CCOK(t, vm, "printf '"+text+"' > /dev/tty1")
+	}
+	play := func(timeout, template string) {
+		kb := "0:WaitForIt," + timeout + "," + template + "\n" + next + "\n"
+		if err := os.WriteFile(filepath.Join(harness.MMFiles, "live", "wait-for-it.kb"), []byte(kb), 0644); err != nil {
+			t.Fatal(err)
+		}
+		harness.MustRun(t, "vnc play "+vm+" live/wait-for-it.kb")
+	}
+	t.Cleanup(func() { harness.Run("clear vnc") })
+
+	// only a word in reverse video, and no cursor. Dark text on a light box
+	// does not match an empty screen.
+	console(`\033[2J\033[?25l\033[5;10H\033[7mLIVE\033[0m`)
+	host, path := harness.Artifact(t, "wait-for-it.png")
+	harness.MustRun(t, "vm screenshot "+vm+" file "+path)
+	harness.Keep(t, host)
+	shot, err := os.ReadFile(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	word, err := harness.CropPNG(shot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := base64.StdEncoding.EncodeToString(word)
+
+	play("1h", template)
+	harness.Eventually(t, time.Minute, time.Second, func() error {
+		// an error here means that the playback ended
+		if rows := harness.MustTable(t, "vnc getstep "+vm); len(rows) != 1 || rows[0]["step"] != next {
+			return fmt.Errorf("the playback still waits for the word: %v", rows)
+		}
+		return nil
+	})
+	harness.MustRun(t, "vnc stop "+vm)
+
+	// clear the screen and show the cursor again
+	console(`\033[2J\033[H\033[?25h`)
+	play("2s", template)
+	harness.Eventually(t, time.Minute, time.Second, func() error {
+		if rows := harness.MustTable(t, "vnc"); len(rows) != 0 {
+			return fmt.Errorf("the playback did not end at the timeout: %v", rows)
+		}
+		return nil
+	})
+}
+
+// testNetAdd checks that the guest reaches ctr-b1 over a NIC that was added
+// while the VM ran.
+func testNetAdd(t *testing.T) {
+	const vm = "kvm-nic"
+	t.Cleanup(func() {
+		harness.Run("ns flush")
+		harness.Run("clear vm config")
+		harness.Run("vm kill " + vm)
+		harness.Eventually(t, 30*time.Second, time.Second, func() error {
+			if r, ok := harness.VMInfo(t)[vm]; ok && r["state"] != "QUIT" && r["state"] != "ERROR" {
+				return fmt.Errorf("%v state = %v", vm, r["state"])
+			}
+			return nil
+		})
+		harness.Run("vm flush " + vm)
+	})
+
+	harness.MustRun(t, "vm config clone kvm-b1")
+	harness.MustRun(t, "vm config net lan-a")
+	harness.MustRun(t, "vm config append live.role=host live.dhcp=0 live.hostname="+vm)
+	harness.MustRun(t, "vm launch kvm "+vm)
+	harness.MustRun(t, "vm launch")
+	harness.MustRun(t, "vm start "+vm)
+	harness.Eventually(t, 3*time.Minute, time.Second, func() error {
+		if r := harness.VMInfo(t)[vm]; r["cc_active"] != "true" {
+			return fmt.Errorf("%v state=%v cc=%v", vm, r["state"], r["cc_active"])
+		}
+		return nil
+	})
+
+	harness.MustRun(t, "vm net add "+vm+" lan-b")
+	r := harness.VMInfo(t)[vm]
+	vlans, macs := harness.List(r["vlan"]), harness.List(r["mac"])
+	if len(vlans) != 2 || !strings.HasPrefix(vlans[1], "lan-b (") || len(macs) != 2 {
+		t.Fatalf("vlan = %v, mac = %v, want a second NIC on lan-b", r["vlan"], r["mac"])
+	}
+	harness.CCEventually(t, vm, "grep -qx "+macs[1]+" /sys/class/net/eth1/address && ip link set eth1 up && "+
+		"ip addr replace 10.20.2.200/24 dev eth1 && ping -c 2 -W 2 10.20.2.11", 2*time.Minute)
+}
+
+// testNamespaceSave saves a namespace of its own, because ns save pauses every
+// VM of the namespace.
+func testNamespaceSave(t *testing.T) {
+	const ns, vm = "live-save", "save-vm"
+	dir := filepath.Join(harness.MMFiles, "saved", ns)
+	run := func(cmd string) []harness.Row {
+		t.Helper()
+		resps, err := harness.Raw("namespace " + ns + " " + cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return harness.ToRows(resps)
+	}
+	t.Cleanup(func() {
+		harness.Raw("clear namespace " + ns)
+		os.RemoveAll(dir)
+	})
+
+	run("disk create qcow2 live/ns-save.qcow2 64M")
+	// the settings that run.sh adds to the topology
+	for field, env := range map[string]string{"qemu": "LIVE_QEMU", "cpu": "LIVE_CPU"} {
+		if v := os.Getenv(env); v != "" {
+			run("vm config " + field + " " + v)
+		}
+	}
+	run("vm config memory 128")
+	run("vm config disks live/ns-save.qcow2")
+	run("vm launch kvm " + vm)
+	run("vm start " + vm)
+
+	run("ns save " + ns)
+	harness.Eventually(t, 2*time.Minute, 500*time.Millisecond, func() error {
+		if rows := run("ns save"); len(rows) != 1 || rows[0]["completed"] != "1" || rows[0]["total"] != "1" {
+			return fmt.Errorf("ns save = %v, want 1 of 1 completed", rows)
+		}
+		return nil
+	})
+
+	listed := map[string]bool{}
+	for _, r := range run("file list saved/" + ns) {
+		listed[strings.TrimPrefix(r["name"], "/")] = true
+	}
+	script, err := os.ReadFile(filepath.Join(dir, "launch.mm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{".state", ".hdd"} {
+		if fi, err := os.Stat(filepath.Join(dir, vm+ext)); err != nil || fi.Size() == 0 {
+			t.Errorf("saved %v file = %v, %v, want a file with data", ext, fi, err)
+		}
+		name := "saved/" + ns + "/" + vm + ext
+		if !listed[name] {
+			t.Errorf("file list lacks %v: %v", name, listed)
+		}
+		if !strings.Contains(string(script), "file:"+name) {
+			t.Errorf("launch.mm does not name %v:\n%s", name, script)
+		}
 	}
 }
 

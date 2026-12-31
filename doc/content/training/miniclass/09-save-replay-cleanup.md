@@ -249,8 +249,9 @@ clear namespace sandwich
 `clear namespace <name>` kills the VMs of the namespace, stops its captures,
 and deletes its VLAN aliases, host taps, and mounts, on every host in a
 cluster. If you give no name, `clear namespace` only switches you back to the
-default namespace. `clear all` runs every `clear` handler on the local
-instance, which is as close to a reset as you get without restarting.
+default namespace. `clear all` is as close to a reset as you get without
+restarting. It also destroys every namespace on every node in the mesh,
+including the VMs of other users.
 
 If the daemon itself crashed and left QEMU processes, taps, or bridges
 behind, start a new daemon with `-force` and run `nuke`. `nuke` kills the QEMU

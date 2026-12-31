@@ -101,7 +101,7 @@ file later, each block explains itself.
 !!! warning "minitest clears the daemon"
     After each test, minitest runs `clear all` from `tests/epilog` on the
     daemon that it connects to. The run therefore destroys every VM and
-    namespace of that daemon.
+    namespace of that daemon and of the other nodes in its mesh.
 
 Start minimega from the same checkout with `images` in its environment, or
 set `images` at the prompt with `.env images /tmp/minimega/files`, which
@@ -188,9 +188,8 @@ The suite follows a few rules, and this test followed them:
 - Never accept a `.got` file that you did not read. The `.want` file is the
   claim that your test makes about minimega.
 
-`tests/vm_lifecycle` and `tests/taps_lifecycle` are the models in the
-repository for VM and tap tests. `tests/router` covers the whole router
-API, including the DHCP and DNS listings above.
+The Go tests in `cmd/minimega` and `tests/live` cover the router API, including
+the DHCP and DNS listings above.
 
 ## Contributing
 

@@ -370,6 +370,27 @@ func (mm *Conn) Error() error {
 	return mm.err
 }
 
+// isQuit returns true if line is a form of quit, such as ".record false quit".
+// namespace is true if the line gets a namespace prefix: no alias expands then.
+func isQuit(line string, namespace bool) bool {
+	cmd, err := minicli.Compile(line)
+	if err != nil {
+		// phenix registers no minimega commands, so quit does not compile
+		// there. In minimega, the line can start with an alias ("q one two").
+		_, err := minicli.Compile("quit")
+
+		return (namespace || err != nil) && strings.HasPrefix("quit", strings.Fields(line)[0])
+	}
+
+	for ; cmd != nil && !strings.HasPrefix(cmd.Pattern(), "mesh send"); cmd = cmd.Subcommand {
+		if strings.HasPrefix(cmd.Pattern(), "quit") {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Attach creates a CLI interface to the dialed minimega instance
 func (mm *Conn) Attach(namespace string) {
 	fmt.Println("CAUTION: calling 'quit' will cause the minimega daemon to exit")
@@ -381,13 +402,23 @@ func (mm *Conn) Attach(namespace string) {
 
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
-	input.SetCompleter(mm.Suggest)
 
 	prompt := fmt.Sprintf("minimega:%v$ ", mm.url)
 
+	var prefix string // prepended to each line sent to minimega
 	if namespace != "" {
 		prompt = fmt.Sprintf("minimega:%v[%v]$ ", mm.url, namespace)
+		prefix = fmt.Sprintf("namespace %q ", namespace)
 	}
+
+	input.SetCompleter(func(line string) []string {
+		res := mm.Suggest(prefix + line)
+		for i := range res {
+			res[i] = strings.TrimPrefix(res[i], prefix)
+		}
+
+		return res
+	})
 
 	var quit bool
 	for {
@@ -395,6 +426,9 @@ func (mm *Conn) Attach(namespace string) {
 		if err == liner.ErrPromptAborted {
 			continue
 		} else if err == io.EOF {
+			break
+		} else if err != nil {
+			log.Errorln(err)
 			break
 		}
 
@@ -409,11 +443,16 @@ func (mm *Conn) Attach(namespace string) {
 
 		input.AppendHistory(line)
 
+		// a comment after "namespace x" would select x for all clients
+		if prefix != "" && strings.HasPrefix(line, minicli.CommentLeader) {
+			continue
+		}
+
 		// HAX: Shortcut some commands without sending them to minimega
 		if line == "disconnect" {
 			log.Debugln("disconnecting")
 			return
-		} else if line == "quit" && !quit {
+		} else if isQuit(line, namespace != "") && !quit {
 			fmt.Println("CAUTION: calling 'quit' will cause the minimega daemon to exit")
 			fmt.Println("If you really want to stop the minimega daemon, enter 'quit' again")
 			quit = true
@@ -422,11 +461,7 @@ func (mm *Conn) Attach(namespace string) {
 
 		quit = false
 
-		if namespace != "" {
-			line = fmt.Sprintf("namespace %q %v", namespace, line)
-		}
-
-		mm.RunAndPrint(line, true)
+		mm.RunAndPrint(prefix+line, true)
 
 		if err := mm.Error(); err != nil {
 			log.Errorln(err)

@@ -5,10 +5,12 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -58,6 +60,10 @@ var (
 	keys  []string
 )
 
+// stopWait limits the time that main gives the services to stop. A DNS query can
+// take 2 seconds.
+var stopWait = 3 * time.Second
+
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage: %s [flags] target(s)\n", os.Args[0])
 	flag.PrintDefaults()
@@ -83,6 +89,9 @@ func main() {
 
 	log.Init()
 
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+
 	dns := false
 	if *f_dns || *f_dnsv4 || *f_dnsv6 {
 		dns = true
@@ -103,6 +112,9 @@ func main() {
 	if *f_mean < 0 || *f_stddev < 0 || *f_min < 0 || *f_max < 0 {
 		log.Fatalln("mean, standard deviation, min, and max must be > 0")
 	}
+	if *f_report < 0 {
+		log.Fatalln("time between reports must be >= 0")
+	}
 
 	var err error
 	hosts, err = parseHosts(flag.Args())
@@ -122,7 +134,7 @@ func main() {
 		log.Debugln("disabling reports")
 	} else {
 		log.Debug("enabling reports every %v", *f_report)
-		go report(*f_report)
+		go report(ctx, *f_report)
 	}
 
 	var protocol string
@@ -136,62 +148,89 @@ func main() {
 		log.Fatalln("you must enable at least one of IPv4 or IPv6")
 	}
 
+	var services sync.WaitGroup
+	run := func(service func(ctx context.Context, protocol string)) {
+		services.Add(1)
+		go func() {
+			defer services.Done()
+			service(ctx, protocol)
+		}()
+	}
+
 	// start services
 	if dns {
 		if *f_serve {
-			go dnsServer()
+			run(dnsServer)
 		} else {
-			go dnsClient()
+			run(dnsClient)
 		}
 	}
 	if *f_http {
 		if *f_serve {
-			go httpServer(protocol)
+			run(httpServer)
 		} else {
-			go httpClient(protocol)
+			run(httpClient)
 		}
 	}
 	if *f_https {
 		if *f_serve {
-			go httpTLSServer(protocol)
+			run(httpTLSServer)
 		} else {
-			go httpTLSClient(protocol)
+			run(httpTLSClient)
 		}
 	}
 	if *f_irc {
 		if *f_serve {
-			go ircServer()
+			run(ircServer)
 		} else {
-			go ircClient()
+			run(ircClient)
 		}
 	}
 	if *f_ftp {
 		if *f_serve {
-			go ftpServer()
+			// the FTPS server uses the same port and also serves FTP clients
+			if !*f_ftps {
+				run(ftpServer)
+			}
 		} else {
-			go ftpClient()
+			run(ftpClient)
 		}
 	}
 	if *f_ftps {
 		if *f_serve {
-			go ftpsServer()
+			run(ftpsServer)
 		} else {
-			go ftpsClient()
+			run(ftpsClient)
 		}
 	}
 	if *f_ssh {
 		if *f_serve {
-			go sshServer(protocol)
+			run(sshServer)
 		} else {
-			go sshClient(protocol)
+			run(sshClient)
 		}
 	}
 	if *f_smtp {
 		if *f_serve {
-			go smtpServer(protocol)
+			run(smtpServer)
 		} else {
-			go smtpClient(protocol)
+			run(smtpClient)
 		}
 	}
+
 	<-sig
+	stop()
+
+	stopped := make(chan struct{})
+	go func() {
+		services.Wait()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-sig:
+	case <-time.After(stopWait):
+		log.Warn("some services did not stop within %v", stopWait)
+	}
 }

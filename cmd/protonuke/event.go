@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"math/rand"
 	"time"
 
@@ -34,7 +35,9 @@ func Milliseconds(t time.Duration) float64 {
 	return float64(msec) + float64(nsec)*(1e-9*1000)
 }
 
-func (e *EventTicker) Tick() {
+// Tick waits for a random time or until ctx is done, and reports whether ctx is
+// not done.
+func (e *EventTicker) Tick(ctx context.Context) bool {
 	s := rand.NewSource(time.Now().UnixNano())
 	r := rand.New(s)
 	t := time.Duration(int64(r.NormFloat64()*Milliseconds(e.stddev)+Milliseconds(e.mean)) * int64(time.Millisecond))
@@ -48,7 +51,7 @@ func (e *EventTicker) Tick() {
 
 	log.Debug("tick time %v", t)
 
-	time.Sleep(time.Duration(t))
+	return sleep(ctx, t)
 }
 
 // randomHost returns a host and the original specified text from the user

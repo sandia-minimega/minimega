@@ -6,6 +6,7 @@ import (
 	"io/ioutil"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -15,6 +16,10 @@ import (
 
 const (
 	INTERFACE_STATS_PERIOD = time.Second
+
+	// The dhclient AppArmor profile allows only pid files of this form, and
+	// the misc/uminirouter images have no /run.
+	DHCLIENT_PID = "/var/run/dhclient.minirouter-%v.pid"
 )
 
 var (
@@ -29,7 +34,6 @@ func init() {
 		},
 		Call: handleIP,
 	})
-	go interfaceStats()
 }
 
 func interfaceStats() {
@@ -37,40 +41,50 @@ func interfaceStats() {
 		return
 	}
 	for {
-		dirs, err := ioutil.ReadDir("/sys/class/net")
-		if err != nil {
+		if err := tagInterfaceStats(); err != nil {
 			log.Errorln(err)
 			return
 		}
-
-		for _, n := range dirs {
-			f := n.Name()
-			if f == "lo" {
-				continue
-			}
-			rx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/rx_bytes"))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-			tx, err := ioutil.ReadFile(filepath.Join("/sys/class/net", f, "statistics/tx_bytes"))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-			err = tag("minirouter_"+f+"_rx_bytes", string(rx))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-			err = tag("minirouter_"+f+"_tx_bytes", string(tx))
-			if err != nil {
-				log.Errorln(err)
-				continue
-			}
-		}
 		time.Sleep(INTERFACE_STATS_PERIOD)
 	}
+}
+
+// tagInterfaceStats sends the byte counters of each interface to minimega.
+func tagInterfaceStats() error {
+	dirs, err := ioutil.ReadDir(sysClassNet)
+	if err != nil {
+		return err
+	}
+
+	for _, n := range dirs {
+		f := n.Name()
+		// the bonding module adds a file, bonding_masters
+		if f == "lo" || n.Mode().IsRegular() {
+			continue
+		}
+		rx, err := ioutil.ReadFile(filepath.Join(sysClassNet, f, "statistics/rx_bytes"))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+		tx, err := ioutil.ReadFile(filepath.Join(sysClassNet, f, "statistics/tx_bytes"))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+		err = tag("minirouter_"+f+"_rx_bytes", string(rx))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+		err = tag("minirouter_"+f+"_tx_bytes", string(tx))
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+	}
+
+	return nil
 }
 
 func handleIP(c *minicli.Command, r chan<- minicli.Responses) {
@@ -121,20 +135,17 @@ func ipDel(idx int, ip string) error {
 		}
 	}
 
-	// TODO: Need to send release ip reservation to dhcp server
+	cmd := exec.Command("ip", "addr", "del", ip, "dev", iface)
 	if ip == "dhcp" {
-		out, err := exec.Command("dhclient", "-r", iface).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("%v: %v", err, string(out))
-		}
-		return nil
+		// release the lease and stop only this interface's dhclient
+		cmd = exec.Command("dhclient", "-r", "-pf", fmt.Sprintf(DHCLIENT_PID, iface), iface)
 	}
-	out, err := exec.Command("ip", "addr", "del", ip, "dev", iface).CombinedOutput()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, string(out))
 	}
 
-	IPs[idx] = IPs[idx][:len(IPs[idx])-1]
+	IPs[idx] = slices.DeleteFunc(IPs[idx], func(v string) bool { return v == ip })
 	if len(IPs[idx]) == 0 {
 		delete(IPs, idx)
 	}
@@ -161,14 +172,27 @@ func ipAdd(idx int, ip string) error {
 		if iface == "lo" {
 			return errors.New("Cannot put dhcp on Loopback interface")
 		}
-		return exec.Command("dhclient", iface).Run()
+		if slices.Contains(IPs[idx], ip) {
+			return nil // its dhclient runs until the next flush
+		}
+		err := exec.Command("dhclient", "-pf", fmt.Sprintf(DHCLIENT_PID, iface), iface).Run()
+		if err != nil {
+			return err
+		}
+	} else {
+		// every commit sends all addresses: replace keeps one that is already set
+		out, err = exec.Command("ip", "addr", "replace", ip, "dev", iface).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%v: %v", err, string(out))
+		}
 	}
 
-	out, err = exec.Command("ip", "addr", "add", ip, "dev", iface).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %v", err, string(out))
+	if ip == "dhcp" {
+		// a flush runs from the end, and the release of a lease must come
+		// last: it also removes the other IPv4 addresses of the interface
+		IPs[idx] = slices.Insert(IPs[idx], 0, ip)
+	} else if !slices.Contains(IPs[idx], ip) {
+		IPs[idx] = append(IPs[idx], ip)
 	}
-
-	IPs[idx] = append(IPs[idx], ip)
 	return nil
 }

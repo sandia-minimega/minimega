@@ -5,7 +5,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/ziutek/telnet"
 )
@@ -20,11 +22,15 @@ type TrippLitePDU struct {
 	c        *telnet.Conn
 }
 
+// Timeout of each read and write: the card can be slow to answer. Tests
+// shorten it.
+var trippLiteLimit = time.Minute
+
 // Create a new instance. The port should point to the device's telnet
 // CLI port, which appears to usually be 5214.
 func NewTrippLitePDU(host, port, username, password string) (PDU, error) {
 	var tp TrippLitePDU
-	conn, err := telnet.Dial("tcp", host+":"+port)
+	conn, err := dialPDU(host, port)
 	if err != nil {
 		return tp, err
 	}
@@ -34,100 +40,75 @@ func NewTrippLitePDU(host, port, username, password string) (PDU, error) {
 	return tp, err
 }
 
+// read reads until token. It also answers the telnet options of the PDU.
+func (p TrippLitePDU) read(token string) error {
+	p.c.SetDeadline(time.Now().Add(trippLiteLimit))
+	_, err := p.c.ReadUntil(token)
+	return err
+}
+
+func (p TrippLitePDU) write(line string) error {
+	p.c.SetWriteDeadline(time.Now().Add(trippLiteLimit))
+	_, err := p.c.Write([]byte(line + "\r\n"))
+	return err
+}
+
 // Convenience function, log in.
 func (p TrippLitePDU) login() error {
 	// wait for login prompt
-	_, err := p.c.ReadUntil("login: ")
-	if err != nil {
+	if err := p.read("login: "); err != nil {
 		return err
 	}
-	cmd := fmt.Sprintf("%s\r\n", p.username)
-	_, err = p.c.Write([]byte(cmd))
-	if err != nil {
+	if err := p.write(p.username); err != nil {
 		return err
 	}
-	_, err = p.c.ReadUntil("Password: ")
-	if err != nil {
+	if err := p.read("Password: "); err != nil {
 		return err
 	}
-	cmd = fmt.Sprintf("%s\r\n", p.password)
-	_, err = p.c.Write([]byte(cmd))
-	if err != nil {
-		return err
-	}
-	return nil
+	return p.write(p.password)
 }
 
 // Convenience function, log out.
 func (p TrippLitePDU) logout() error {
 	// send a blank line to make sure we get a prompt
-	_, err := p.c.Write([]byte("\r\n"))
-	if err != nil {
+	if err := p.write(""); err != nil {
 		return err
 	}
-	_, err = p.c.ReadUntil("$> ")
-	if err != nil {
+	if err := p.read("$> "); err != nil {
 		return err
 	}
-	_, err = p.c.Write([]byte("exit\r\n"))
-	if err != nil {
-		return err
-	}
-	return nil
+	return p.write("exit")
 }
 
-// Log in, say "loadctl on -o <port> --force" for every port
+// Log in, say "loadctl <action> -o <port> --force" for every port
 // the user specified, and log out.
+func (p TrippLitePDU) loadctl(action string, ports map[string]string) error {
+	defer p.c.Close()
+
+	if err := p.login(); err != nil {
+		return err
+	}
+	for _, port := range ports {
+		if err := p.read("$> "); err != nil {
+			return err
+		}
+		if err := p.write(fmt.Sprintf("loadctl %s -o %s --force", action, port)); err != nil {
+			return err
+		}
+	}
+	return p.logout()
+}
+
 func (p TrippLitePDU) On(ports map[string]string) error {
-	p.login()
-	for _, port := range ports {
-		_, err := p.c.ReadUntil("$> ")
-		if err != nil {
-			return err
-		}
-		_, err = p.c.Write([]byte(fmt.Sprintf("loadctl on -o %s --force\r\n", port)))
-		if err != nil {
-			return err
-		}
-	}
-	p.logout()
-	return nil
+	return p.loadctl("on", ports)
 }
 
-// Log in, say "loadctl off -o <port> --force" for every port
-// the user specified, and log out.
 func (p TrippLitePDU) Off(ports map[string]string) error {
-	p.login()
-	for _, port := range ports {
-		_, err := p.c.ReadUntil("$> ")
-		if err != nil {
-			return err
-		}
-		_, err = p.c.Write([]byte(fmt.Sprintf("loadctl off -o %s --force\r\n", port)))
-		if err != nil {
-			return err
-		}
-	}
-	p.logout()
-	return nil
+	return p.loadctl("off", ports)
 }
 
-// Log in, say "loadctl cycle -o <port> --force" for every port
-// the user specified, and log out.
 func (p TrippLitePDU) Cycle(ports map[string]string) error {
-	p.login()
-	for _, port := range ports {
-		_, err := p.c.ReadUntil("$> ")
-		if err != nil {
-			return err
-		}
-		_, err = p.c.Write([]byte(fmt.Sprintf("loadctl cycle -o %s --force\r\n", port)))
-		if err != nil {
-			return err
-		}
-	}
-	p.logout()
-	return nil
+	return p.loadctl("cycle", ports)
 }
 
 // This isn't done yet because I don't want to parse that crap yet.
@@ -135,35 +116,7 @@ func (p TrippLitePDU) Cycle(ports map[string]string) error {
 // look for the lines corresponding to the listed nodes. Print only
 // those lines.
 func (p TrippLitePDU) Status(ports map[string]string) error {
-	fmt.Println("not yet implemented")
-	return nil
-	// doesn't work right
-	/*
-		p.login()
-		_, err := p.c.ReadUntil("$> ")
-		if err != nil {
-			return err
-		}
-		_, err = p.c.Write([]byte("loadctl status -o\r\n"))
-		if err != nil {
-			return err
-		}
-		result, err := p.c.ReadUntil("$> ")
-		if err != nil {
-			return err
-		}
-		fmt.Println(string(result))
-		p.logout()
-		return nil
-	*/
-}
+	defer p.c.Close()
 
-func (p TrippLitePDU) Temp() error {
-	//noop
-	return nil
-}
-
-func (p TrippLitePDU) Info() error {
-	//noop
-	return nil
+	return errors.New("the status of a Tripp Lite PDU is not yet implemented")
 }
