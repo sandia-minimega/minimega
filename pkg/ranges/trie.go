@@ -41,47 +41,6 @@ func (t *trieNode) add(s []rune) {
 	t.Children[s[0]].add(s[1:])
 }
 
-// Strings returns the unique strings stored in the trie
-func (t *trieNode) Strings() []string {
-	res := []string{}
-
-	if t.Terminal {
-		res = append(res, "")
-	}
-
-	for k, child := range t.Children {
-		for _, suffix := range child.Strings() {
-			res = append(res, fmt.Sprintf("%c%s", k, suffix))
-		}
-	}
-
-	return res
-}
-
-// AlphaPrefixes find alphabetical prefixes among the unique strings stored in
-// the trie.
-func (t *trieNode) AlphaPrefixes() []string {
-	var numericChild bool
-
-	res := []string{}
-
-	for k, child := range t.Children {
-		if unicode.IsLetter(k) {
-			for _, suffix := range child.AlphaPrefixes() {
-				res = append(res, fmt.Sprintf("%c%s", k, suffix))
-			}
-		} else {
-			numericChild = true
-		}
-	}
-
-	if t.Terminal || numericChild {
-		res = append(res, "")
-	}
-
-	return res
-}
-
 // Flatten returns a compact representation of the trie with numbers replaced
 // with range notations
 func (t *trieNode) Flatten() []string {

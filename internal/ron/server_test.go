@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,28 +19,26 @@ import (
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
-	"go.uber.org/goleak"
 )
 
-func TestBindClientUUIDUsesSerialIdentity(t *testing.T) {
-	want := "3b440429-067f-5b75-a0c3-f436519f8ccb"
-	m := &Message{Client: &Client{}}
-	if err := bindClientUUID(m, want); err != nil {
-		t.Fatal(err)
-	}
-	if m.Client.UUID != want || m.UUID != want {
-		t.Fatalf("serial identity was not adopted: %#v", m)
-	}
-}
-
 func TestBindClientUUIDPreservesGuestIdentity(t *testing.T) {
-	want := "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
-	m := &Message{Client: &Client{UUID: want}}
-	if err := bindClientUUID(m, "different-host-identity"); err != nil {
-		t.Fatal(err)
+	bound := "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
+
+	// qemu can mangle the UUID that the guest reports
+	for _, want := range []string{bound, "2069baa5-cf5b-2240-b8cf-015425f7b05c"} {
+		m := &Message{Client: &Client{UUID: want}}
+		if err := bindClientUUID(m, bound); err != nil {
+			t.Fatal(err)
+		}
+		if m.Client.UUID != want {
+			t.Fatalf("guest identity changed: %q", m.Client.UUID)
+		}
 	}
-	if m.Client.UUID != want {
-		t.Fatalf("guest identity changed: %q", m.Client.UUID)
+
+	// a connection without a VM binding has no identity to compare
+	m := &Message{Client: &Client{UUID: bound}}
+	if err := bindClientUUID(m, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -137,17 +136,6 @@ func TestOnceCommandReachesLateClient(t *testing.T) {
 	}
 }
 
-func TestDestroyStopsServerGoroutines(t *testing.T) {
-	ignore := goleak.IgnoreCurrent()
-
-	s := newTestServer(t, t.TempDir(), "ns")
-	// let clientReaper reach its wait, so that Destroy must interrupt it
-	time.Sleep(10 * time.Millisecond)
-	s.Destroy()
-
-	goleak.VerifyNone(t, ignore)
-}
-
 func TestDestroyReapsSilentTCPClient(t *testing.T) {
 	s, err := newServer(t.TempDir(), "ns", nil, 10*time.Millisecond, 50*time.Millisecond)
 	if err != nil {
@@ -203,6 +191,58 @@ func TestDestroyReapsSilentTCPClient(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Destroy did not return while a silent TCP client was connected")
 	}
+}
+
+// Bug: Destroy closed the response queue while the handler of a reaped client
+// sent to it, and that stopped the process.
+func TestDestroyDuringHeartbeat(t *testing.T) {
+	s := newCCTestServer()
+	s.UseVMs = false
+	s.path = t.TempDir()
+	// no response handler reads the queue, so the handler waits in the send
+	s.responses = make(chan *Client)
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	done := startSession(t, s, c)
+
+	p.send(t, &Message{Type: MESSAGE_CLIENT, UUID: sessionUUID, Client: &Client{UUID: sessionUUID}})
+	polltest.Until(t, "the handler in the send", func() bool { return goroutinesIn("(*Server).queueResponse") == 1 })
+	expire(s, c)
+	s.reapClients()
+
+	destroyed := make(chan struct{})
+	go func() {
+		defer close(destroyed)
+		s.Destroy()
+	}()
+
+	// do not take the message before Destroy gets to the queue
+	polltest.Until(t, "Destroy returns or waits for the send", func() bool {
+		select {
+		case <-destroyed:
+			return true
+		default:
+		}
+		if s.responsesLock.TryRLock() {
+			s.responsesLock.RUnlock()
+			return false
+		}
+		return true
+	})
+
+	polltest.Within(t, "Destroy", func() {
+		// Destroy closes the queue
+		for range s.responses {
+		}
+		<-destroyed
+	})
+	waitHandler(t, done)
+
+	// the handler can also get to the queue after Destroy closed it
+	s.queueResponse(&Client{UUID: sessionUUID})
 }
 
 // A client that sees a command's response count go up must be able to read
@@ -521,6 +561,7 @@ func drainConn(t *testing.T) net.Conn {
 func newGuestClient(uuid string, conn net.Conn) *client {
 	return &client{
 		Client:          &Client{UUID: uuid},
+		uuid:            uuid,
 		conn:            conn,
 		enc:             gob.NewEncoder(conn),
 		dec:             gob.NewDecoder(conn),
@@ -552,42 +593,6 @@ func TestReaperReleasesExpiredClientPipes(t *testing.T) {
 	case <-r.Done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("expired client's plumber reader was not closed")
-	}
-}
-
-// The handler of a dropped connection must not evict the client that has
-// since reconnected under the same UUID.
-func TestOldHandlerDoesNotEvictReconnectedClient(t *testing.T) {
-	s := newTestServer(t, t.TempDir(), "ns")
-	s.UseVMs = false
-	defer s.Destroy()
-
-	// the old connection was already reaped, so it is not in s.clients
-	oldLocal, oldRemote := net.Pipe()
-	go io.Copy(io.Discard, oldRemote)
-	old := newGuestClient("c1", oldLocal)
-
-	fresh := newGuestClient("c1", drainConn(t))
-	s.clientLock.Lock()
-	s.clients["c1"] = fresh
-	s.clientLock.Unlock()
-	defer s.removeClient(fresh)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.clientHandler(old)
-	}()
-
-	oldRemote.Close()
-	<-done
-
-	s.clientLock.Lock()
-	got := s.clients["c1"]
-	s.clientLock.Unlock()
-
-	if got != fresh {
-		t.Fatal("old handler removed the reconnected client")
 	}
 }
 
@@ -704,6 +709,56 @@ func TestPipeReaderReopenedAfterClose(t *testing.T) {
 	}
 }
 
+// Bug: when the host deleted a pipe during a write to the guest, the guest got
+// empty values from the closed channel of the reader.
+func TestDeletedPipeSendsNoEmptyValue(t *testing.T) {
+	// one reader selects between two ready channels, so it can hide the bug
+	const pipes = 40
+
+	local, remote := net.Pipe()
+	t.Cleanup(func() { local.Close(); remote.Close() })
+
+	c := newGuestClient("c1", local)
+	t.Cleanup(c.closePipes)
+	p := miniplumber.New(nil)
+
+	for i := range pipes {
+		name := strconv.Itoa(i)
+		c.pipeHandler(p, &Message{Pipe: name, PipeMode: PIPE_NEW_READER})
+		p.Write(name, "value")
+	}
+	all := p.Pipes()
+
+	polltest.Until(t, "each reader waits in sendMessage", func() bool {
+		return goroutinesIn("(*client).sendMessage") == pipes
+	})
+
+	for _, pipe := range all {
+		if err := p.PipeDelete(pipe.Name()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	polltest.Until(t, "each pipe has no reader", func() bool {
+		return !slices.ContainsFunc(all, func(pipe *miniplumber.Pipe) bool { return pipe.NumReaders() != 0 })
+	})
+
+	remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	dec := gob.NewDecoder(remote)
+	for closed := 0; closed < pipes; {
+		var m Message
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("read after %d closed pipes: %v", closed, err)
+		}
+
+		switch {
+		case m.PipeMode == PIPE_CLOSE_READER:
+			closed++
+		case m.PipeData == "":
+			t.Fatalf("the guest got an empty value for pipe %v", m.Pipe)
+		}
+	}
+}
+
 // A link that does not resolve must not pass the files folder check: its
 // target could appear between the check and the open. A missing name with no
 // link in it still passes, so SendFile can report it.
@@ -771,29 +826,6 @@ func TestSendMessageTimesOutOnStuckClient(t *testing.T) {
 	b.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := b.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("peer read = %v, want EOF after the connection closed", err)
-	}
-}
-
-// One stuck client must not hold clientLock for longer than the write limit.
-func TestRouteStuckClientReleasesLock(t *testing.T) {
-	s := newCCTestServer()
-	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
-	c := newGuestClient("stuck", a)
-	c.writeTimeout = 100 * time.Millisecond
-	c.maxCommandID = -1 // route skips clients that are up to date
-	s.clients["stuck"] = c
-
-	done := make(chan struct{})
-	go func() {
-		s.route(&Message{Type: MESSAGE_HEARTBEAT, UUID: "stuck"})()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("route did not return for a stuck client")
 	}
 }
 

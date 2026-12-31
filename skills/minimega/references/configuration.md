@@ -44,6 +44,10 @@ startup, although the usage line shows `[file]...`. Run one after startup with
   path becomes `<base>/files`. A `MM_FILEPATH` value counts as `-filepath`.
 - `-recover=true` runs recovery with or without `-force`. A `-h` text that
   says "only if -force is not set" is wrong.
+- `-recover` skips each container, each Android VM, and a VM that it cannot
+  recover. The log has the reason. The folder of the VM stays in the base
+  directory, and its process can still run. Its network interfaces go when its
+  namespace is cleared or minimega stops.
 - `-degree 0` stops this node from soliciting peers. It still joins when other
   nodes solicit.
 - `minimega -cli` prints the runtime commands as JSON. `minimega -completion

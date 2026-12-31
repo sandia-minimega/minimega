@@ -142,7 +142,7 @@ serves that binary.
 | Turn updates on | Enable this per namespace with `cc auto-update true`. |
 | Turn updates off | Disable it with `cc auto-update false`. |
 | Show the setting | Run `cc auto-update` to show the current setting. |
-| Change the binaries | One host has the binaries, and the other hosts in the namespace have copies. To change the binaries, first remove the old copies from the files directory on the other hosts. Then run `cc auto-update true` again. |
+| Change the binaries | One host has the binaries, and the other hosts in the namespace have copies. A host keeps its copy of a binary unless `-headnode` and `-hashfiles` are both set. To change the binaries, first remove the old copies from the files directory on the other hosts. Then run `cc auto-update true` again. |
 | Keep a fixed version in a VM | To keep a fixed miniccc version in a VM, mount the folder that contains the miniccc binary as read-only. The client then does not have the `auto-update` capability. |
 
 Only a client that has the `auto-update` capability can update. The
@@ -364,6 +364,11 @@ Then send and run the script:
 
 [Download this example](cc/send.mm){ download="send.mm" }
 
+!!! warning "Guests can read the files directory"
+    Through miniccc, a guest can request any file under the files directory of
+    minimega, not only the files that you send. That includes the command
+    responses of other VMs. Keep nothing there that a guest must not read.
+
 On the guest, files go to `<path>/files/`, `/tmp/miniccc/files` by default,
 under the same relative path. These rules apply to repeated and failed
 transfers:
@@ -403,7 +408,9 @@ mount point must already exist, and minimega must run as root.
 
 [Download this example](cc/mounts.mm){ download="mounts.mm" }
 
-Unmount before you kill or stop the VM.
+Unmount before you kill or stop the VM. If an unmount fails, for example because
+the mount is in use, `clear cc mount` returns an error and keeps the mount in the
+list.
 
 ## Prefixes
 
