@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestFCMemoryRegions checks the layout against Firecracker v1.17.0.
@@ -138,6 +140,9 @@ func TestFCMemoryDump(t *testing.T) {
 	}
 	waitFCState(t, vm, VM_RUNNING)
 
+	umask := unix.Umask(0027)
+	t.Cleanup(func() { unix.Umask(umask) })
+
 	// elf from a running VM: pause, snapshot, resume.
 	before := len(f.requests(1))
 	if err := vm.MemoryDump(dst, "elf"); err != nil {
@@ -195,6 +200,12 @@ func TestFCMemoryDump(t *testing.T) {
 	}
 	if data, err := os.ReadFile(raw); err != nil || !bytes.Equal(data, mem) {
 		t.Errorf("raw dump = %d bytes, %v", len(data), err)
+	}
+
+	for _, p := range []string{dst, raw, raw + ".json"} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0640 {
+			t.Errorf("%v: %v, %v, want mode 0640", p, fi, err)
+		}
 	}
 
 	data, err := os.ReadFile(raw + ".json")

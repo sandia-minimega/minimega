@@ -21,6 +21,7 @@ import (
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	"golang.org/x/sys/unix"
 )
 
 var fcTestHost = fcSnapshotHost{
@@ -201,6 +202,9 @@ func TestFCSave(t *testing.T) {
 	ns := &Namespace{Name: DefaultNamespace}
 	ns.VMs.m = map[int]VM{vm.ID: vm}
 
+	umask := unix.Umask(0027)
+	t.Cleanup(func() { unix.Umask(umask) })
+
 	before := len(f.requests(1))
 	cmd := &minicli.Command{StringArgs: map[string]string{"vm": "fc1", "filename": dst}, BoolArgs: map[string]bool{}}
 	if err := cliVMSave(ns, cmd, &minicli.Response{}); err != nil {
@@ -235,8 +239,8 @@ func TestFCSave(t *testing.T) {
 		}
 	}
 	for _, ext := range []string{".state", ".mem", ".hdd", ".json"} {
-		if fi, err := os.Stat(dst + ext); err != nil || fi.Mode().Perm() != 0600 {
-			t.Errorf("%v: %v, %v, want mode 0600", dst+ext, fi, err)
+		if fi, err := os.Stat(dst + ext); err != nil || fi.Mode().Perm() != 0640 {
+			t.Errorf("%v: %v, %v, want mode 0640", dst+ext, fi, err)
 		}
 	}
 
@@ -822,8 +826,7 @@ func TestFCRestore(t *testing.T) {
 	}
 
 	prefix := filepath.Join(f.dir, "snap", "fc1")
-	fcWriteFile(t, prefix+".state", []byte("state"))
-	fcWriteFile(t, prefix+".mem", []byte("mem"))
+	fcTestSnapFiles(t, filepath.Dir(prefix), filepath.Base(prefix))
 	fcWriteFile(t, prefix+".hdd", make([]byte, 4096))
 	scratch := bytes.Repeat([]byte("s"), 1<<20)
 	fcWriteFile(t, prefix+".scratch", scratch)
@@ -1178,13 +1181,17 @@ func TestFCRestoreLock(t *testing.T) {
 	}
 }
 
-// fcTestSnapFiles writes the state and memory files of snapshot name in dir.
+// fcTestSnapFiles writes the state and memory files of snapshot name in dir,
+// with mode 0600.
 func fcTestSnapFiles(t *testing.T, dir, name string) *fcRestore {
 	t.Helper()
 
 	prefix := filepath.Join(dir, name)
-	fcWriteFile(t, prefix+".state", []byte("state"))
-	fcWriteFile(t, prefix+".mem", []byte("mem"))
+	for suffix, data := range map[string]string{".state": "state", ".mem": "mem"} {
+		if err := os.Chmod(fcWriteFile(t, prefix+suffix, []byte(data)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	return &fcRestore{prefix: prefix, state: prefix + ".state", mem: prefix + ".mem"}
 }
@@ -1282,11 +1289,17 @@ func TestFCSnapGroups(t *testing.T) {
 		t.Errorf("the two restores of a have the same uid %v", fcVMUID(vms[0].ID))
 	}
 
-	// Another snapshot gets the next gid.
+	// Another snapshot gets the next gid. The group can read it, whatever its
+	// mode is, and the mode comes back after the last flush.
+	for _, p := range []string{b.state, b.mem} {
+		if err := os.Chmod(p, 0604); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if gid := grant(2, b); gid != 199998 {
 		t.Errorf("restore of b: gid %v, want 199998", gid)
 	}
-	check(b, [2]int{os.Geteuid(), 199998}, 0640)
+	check(b, [2]int{os.Geteuid(), 199998}, 0644)
 
 	// a keeps its group until the last restore of a is flushed.
 	vms[0].revokeSnapshotRead()
@@ -1305,17 +1318,65 @@ func TestFCSnapGroups(t *testing.T) {
 		t.Errorf("restore of d: gid %v, want 199996 below the reserved 199997", gid)
 	}
 
+	// A vm save replaces d, and no restore uses the new files. The flush leaves
+	// them alone, so owner still gives the group of the old ones.
+	for _, p := range []string{d.state, d.mem} {
+		tmp := fcWriteFile(t, p+".new", []byte("new"))
+		if err := os.Chmod(tmp, 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for _, vm := range vms {
 		vm.revokeSnapshotRead()
 	}
-	for _, r := range []*fcRestore{b, c, d} {
-		check(r, root, 0600)
-	}
+	check(b, root, 0604)
+	check(c, root, 0600)
+	check(d, [2]int{os.Geteuid(), 199996}, 0640)
 	if n := len(fcSnapGroups.m); n != 0 {
 		t.Errorf("%d snapshot groups after the flushes, want 0", n)
 	}
 	if got := cmds.get(); len(got) != 0 {
 		t.Errorf("commands = %q, want none", got)
+	}
+}
+
+// Two restores can name a save by different paths, and a link in the path of
+// the first one can go away before the second.
+func TestFCSnapGroupThroughLink(t *testing.T) {
+	setFCSnapGroupSeams(t, nil)
+	dir := t.TempDir()
+	r := fcTestSnapFiles(t, filepath.Join(dir, "v1"), "a")
+
+	link := filepath.Join(dir, "latest")
+	if err := os.Symlink("v1", link); err != nil {
+		t.Fatal(err)
+	}
+	prefix := filepath.Join(link, "a")
+
+	vm1 := &FirecrackerVM{BaseVM: &BaseVM{ID: 1}}
+	vm2 := &FirecrackerVM{BaseVM: &BaseVM{ID: 2}}
+
+	gid1, err := vm1.grantSnapshotRead(&fcRestore{prefix: prefix, state: prefix + ".state", mem: prefix + ".mem"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if gid2, err := vm2.grantSnapshotRead(r); err != nil || gid2 != gid1 {
+		t.Fatalf("restore by the real path = gid %v, %v, want %v", gid2, err, gid1)
+	}
+
+	vm1.revokeSnapshotRead()
+	vm2.revokeSnapshotRead()
+	for _, p := range []string{r.state, r.mem} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0600 {
+			t.Errorf("%v after the flushes = %v, %v, want mode 0600", p, fi, err)
+		}
 	}
 }
 

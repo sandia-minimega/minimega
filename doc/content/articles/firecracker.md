@@ -66,9 +66,8 @@ needs:
   device-mapper snapshots and for `vm config firecracker-inject`.
 - `setfacl`, for disks with `vm config snapshot false`.
 
-minimega runs the jailer as root, so the group and other users must not be able
-to write to the binaries, the Firecracker directory, any of their parent
-directories, or `/var/run/netns`. A launch fails if they can.
+minimega runs the jailer as root, so only let users that you trust write to the
+binaries and to the Firecracker directory.
 
 The minimega Docker image already includes Firecracker and the jailer. The
 [Docker guide](https://github.com/sandia-minimega/minimega/blob/master/docker/README.md#firecracker-vms)
@@ -452,8 +451,9 @@ although Linux 5.18 and later guests use VMGenID to reseed their random number
 generator after a restore.
 
 While VMs use a save, `<filename>.state` and `<filename>.mem` belong to
-`root:<gid>` with mode `0640`, where `<gid>` is the gid that those VMs share.
-They go back to `root:root` and `0600` when the last of the VMs is flushed.
+`root:<gid>`, where `<gid>` is the gid that those VMs share, and that group can
+read them. They go back to `root:root` and their old mode when the last of the
+VMs is flushed.
 
 ## Unsupported features
 

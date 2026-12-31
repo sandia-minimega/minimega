@@ -45,9 +45,6 @@ var fcRunVersion = func(path string) (string, error) {
 	return string(out), err
 }
 
-// Tests replace fcPermStat.
-var fcPermStat = os.Stat
-
 // Tests replace these.
 var (
 	fcPasswdPath = "/etc/passwd"
@@ -77,13 +74,11 @@ func (v fcVersion) Less(o fcVersion) bool {
 	return v.Patch < o.Patch
 }
 
-// fcBinaryInfo describes a Firecracker or jailer binary. Unsafe is the result
-// of fcUnsafePerms.
+// fcBinaryInfo describes a Firecracker or jailer binary.
 type fcBinaryInfo struct {
 	Path    string
 	Version fcVersion
 	Static  bool
-	Unsafe  []string
 	Err     error
 }
 
@@ -120,7 +115,6 @@ type fcDirInfo struct {
 	NoExec     bool
 	Reflink    bool
 	ReflinkErr error
-	Unsafe     []string
 	Err        error
 }
 
@@ -132,7 +126,7 @@ type fcDirEntry struct {
 
 // Tests replace fcProbeDirFn.
 var fcProbeDirFn = func(dir string) fcDirInfo {
-	return fcProbeDir(dir, unix.Statfs, os.Stat)
+	return fcProbeDir(dir, unix.Statfs)
 }
 
 // Problems returns the reasons that the directory cannot hold jails.
@@ -147,7 +141,7 @@ func (d fcDirInfo) Problems() []string {
 	if d.NoExec {
 		res = append(res, fmt.Sprintf("%v is on a noexec mount", d.Path))
 	}
-	return append(res, d.Unsafe...)
+	return res
 }
 
 var (
@@ -286,27 +280,6 @@ func elfIsStatic(r io.ReaderAt) (bool, error) {
 	return len(libs) == 0, nil
 }
 
-// fcUnsafePerms returns a problem for each of path and its parent directories
-// that the group or others can write to.
-func fcUnsafePerms(path string, stat func(string) (os.FileInfo, error)) []string {
-	var res []string
-
-	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
-		fi, err := stat(p)
-		if err != nil {
-			res = append(res, fmt.Sprintf("unable to check permissions of %v: %v", p, err))
-		} else if fi.Mode().Perm()&0o022 != 0 {
-			res = append(res, fmt.Sprintf("%v is writable by group or others (mode %v)", p, fi.Mode().Perm()))
-		}
-
-		if p == filepath.Dir(p) {
-			break
-		}
-	}
-
-	return res
-}
-
 func fcResolve(path string) string {
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
@@ -341,7 +314,7 @@ func fcBinary(name string) fcBinaryInfo {
 	}
 
 	e.info = fcProbeBinary(path, resolved)
-	e.ok = ok && e.info.Err == nil && len(e.info.Unsafe) == 0
+	e.ok = ok && e.info.Err == nil
 	e.stamp = stamp
 
 	return e.info
@@ -373,8 +346,6 @@ func fcProbeBinary(path, resolved string) fcBinaryInfo {
 		return info
 	}
 
-	info.Unsafe = fcUnsafePerms(resolved, fcPermStat)
-
 	return info
 }
 
@@ -393,9 +364,6 @@ func fcCheckBinaries(fcPath, jailerPath string) (fc, jailer fcBinaryInfo, err er
 		if !fc.Static {
 			errs = append(errs, fmt.Errorf("firecracker %v is not statically linked; the jailer needs a static binary", fc.Path))
 		}
-		for _, u := range fc.Unsafe {
-			errs = append(errs, fmt.Errorf("firecracker: %v", u))
-		}
 	}
 
 	if jailer.Err != nil {
@@ -403,9 +371,6 @@ func fcCheckBinaries(fcPath, jailerPath string) (fc, jailer fcBinaryInfo, err er
 	} else {
 		if fc.Err == nil && jailer.Version != fc.Version {
 			errs = append(errs, fmt.Errorf("jailer %v is %v, but firecracker %v is %v; they must be the same version", jailer.Path, jailer.Version, fc.Path, fc.Version))
-		}
-		for _, u := range jailer.Unsafe {
-			errs = append(errs, fmt.Errorf("jailer: %v", u))
 		}
 	}
 
@@ -445,10 +410,10 @@ func fcCheckDir(dir string) fcDirInfo {
 	return e.info
 }
 
-func fcProbeDir(dir string, statfs func(string, *unix.Statfs_t) error, stat func(string) (os.FileInfo, error)) fcDirInfo {
+func fcProbeDir(dir string, statfs func(string, *unix.Statfs_t) error) fcDirInfo {
 	info := fcDirInfo{Path: dir}
 
-	fi, err := stat(dir)
+	fi, err := os.Stat(dir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			info.Err = err
@@ -468,11 +433,6 @@ func fcProbeDir(dir string, statfs func(string, *unix.Statfs_t) error, stat func
 		info.FSType = fcFSTypeName(int64(st.Type))
 		info.NoDev = st.Flags&unix.ST_NODEV != 0
 		info.NoExec = st.Flags&unix.ST_NOEXEC != 0
-	}
-
-	info.Unsafe = fcUnsafePerms(fcResolve(dir), stat)
-	if _, err := stat(fcNetnsDir); err == nil {
-		info.Unsafe = append(info.Unsafe, fcUnsafePerms(fcResolve(fcNetnsDir), stat)...)
 	}
 
 	info.Reflink, info.ReflinkErr = fcProbeReflink(dir)

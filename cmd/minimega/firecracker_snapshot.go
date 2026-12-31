@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -787,7 +788,7 @@ func fcWriteSaveTemps(s *fcSave, suffix string, tmps *[]string) error {
 			err = fcChown(tmp, os.Geteuid(), os.Getegid())
 		}
 		if err == nil {
-			err = os.Chmod(tmp, 0600)
+			err = os.Chmod(tmp, fcOutputMode())
 		}
 		if err == nil {
 			err = fcSyncPath(tmp)
@@ -958,8 +959,24 @@ func fcSyncPath(p string) error {
 	return f.Close()
 }
 
+// fcOutputMode returns 0666 minus the umask, the mode of a new file, for the
+// files that a command writes for the user.
+func fcOutputMode() os.FileMode {
+	// syscall.Umask can only read the umask by changing it
+	data, _ := os.ReadFile("/proc/self/status")
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "Umask:"); ok {
+			if mask, err := strconv.ParseUint(strings.TrimSpace(v), 8, 32); err == nil {
+				return 0666 &^ os.FileMode(mask)
+			}
+		}
+	}
+
+	return 0644
+}
+
 func fcWriteSynced(p string, data []byte) error {
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
 	if err != nil {
 		return err
 	}
@@ -1197,6 +1214,7 @@ var fcSnapGroups = newFCSnapGroups()
 type fcSnapGroup struct {
 	gid   int
 	files []string
+	old   map[string]os.FileInfo // each file as it was before share
 	refs  int
 }
 
@@ -1265,9 +1283,9 @@ func (t *fcSnapGroupTable) acquire(state, mem string) (string, int, error) {
 			return "", 0, err
 		}
 
-		g = &fcSnapGroup{gid: gid, files: []string{state, mem}}
-		if err := fcShareSnapshot(g.files, gid); err != nil {
-			fcUnshareSnapshot(g.files)
+		g = &fcSnapGroup{gid: gid, files: []string{fcResolve(state), key}, old: map[string]os.FileInfo{}}
+		if err := g.share(); err != nil {
+			g.unshare()
 			log.Warn("unable to give %v and %v to group %v, so each restore adds an ACL entry instead (ext4 fits about 500 on a file): %v", state, mem, gid, err)
 			g.gid = -1
 		}
@@ -1275,7 +1293,7 @@ func (t *fcSnapGroupTable) acquire(state, mem string) (string, int, error) {
 	} else if g.gid >= 0 {
 		// A vm save to the same prefix replaces the files, so the new ones
 		// need the group too.
-		if err := fcShareSnapshot([]string{state, mem}, g.gid); err != nil {
+		if err := g.share(); err != nil {
 			return "", 0, err
 		}
 	}
@@ -1299,18 +1317,27 @@ func (t *fcSnapGroupTable) release(key string) {
 	delete(t.m, key)
 
 	if g.gid >= 0 {
-		if err := fcUnshareSnapshot(g.files); err != nil {
+		if err := g.unshare(); err != nil {
 			log.Error("unable to take snapshot files back from group %v: %v", g.gid, err)
 		}
 	}
 }
 
-func fcShareSnapshot(files []string, gid int) error {
-	for _, p := range files {
-		if err := fcChown(p, os.Geteuid(), gid); err != nil {
+func (g *fcSnapGroup) share() error {
+	for _, p := range g.files {
+		fi, err := os.Stat(p)
+		if err != nil {
 			return err
 		}
-		if err := os.Chmod(p, 0640); err != nil {
+		if old, ok := g.old[p]; ok && os.SameFile(old, fi) {
+			fi = old
+		}
+		g.old[p] = fi
+
+		if err := fcChown(p, os.Geteuid(), g.gid); err != nil {
+			return err
+		}
+		if err := os.Chmod(p, fi.Mode().Perm()|0440); err != nil {
 			return err
 		}
 	}
@@ -1318,11 +1345,19 @@ func fcShareSnapshot(files []string, gid int) error {
 	return nil
 }
 
-func fcUnshareSnapshot(files []string) error {
+func (g *fcSnapGroup) unshare() error {
 	var errs []error
 
-	for _, p := range files {
-		err := os.Chmod(p, 0600)
+	for _, p := range g.files {
+		old, ok := g.old[p]
+		if !ok {
+			continue
+		}
+		if fi, err := os.Stat(p); err == nil && !os.SameFile(old, fi) {
+			continue // a vm save replaced the file
+		}
+
+		err := os.Chmod(p, old.Mode().Perm())
 		if err == nil {
 			err = fcChown(p, os.Geteuid(), os.Getegid())
 		}

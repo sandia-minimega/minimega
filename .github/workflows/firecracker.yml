@@ -118,8 +118,6 @@ jobs:
           printf '%s  %s\n' "$FC_TGZ_SHA256" "$tgz" | sha256sum -c -
           tar -xzf "$tgz"
           rel="release-${FC_VERSION}-x86_64"
-          # minimega refuses binaries in a directory that others can write, and the runner image ships /usr/local/bin as 0777.
-          sudo chmod 0755 /usr/local /usr/local/bin
           sudo install -o root -g root -m 0755 "${rel}/firecracker-${FC_VERSION}-x86_64" /usr/local/bin/firecracker
           sudo install -o root -g root -m 0755 "${rel}/jailer-${FC_VERSION}-x86_64" /usr/local/bin/jailer
           firecracker --version

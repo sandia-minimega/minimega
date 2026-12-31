@@ -69,10 +69,8 @@ Each Firecracker VM runs in a Firecracker process that the jailer confines to
 its own chroot, cgroup and network namespace, with a seccomp filter and an
 unprivileged user ID of its own. minimega still starts the jailer as root, from
 the paths in `vm config firecracker-path` and
-`vm config firecracker-jailer-path`, so it refuses to launch a VM if the group
-or other users can write to the binaries, to `-firecracker-dir`, or to any of
-their parent directories (see
-[Firecracker VMs](firecracker.md#host-requirements)).
+`vm config firecracker-jailer-path`, so only let users that you trust write to
+the binaries and to `-firecracker-dir`.
 
 ## miniweb
 

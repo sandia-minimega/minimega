@@ -20,48 +20,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type fcFakeFileInfo struct {
-	name string
-	mode os.FileMode
-}
-
-func (f fcFakeFileInfo) Name() string {
-	return f.name
-}
-
-func (f fcFakeFileInfo) Size() int64 {
-	return 0
-}
-
-func (f fcFakeFileInfo) Mode() os.FileMode {
-	return f.mode
-}
-
-func (f fcFakeFileInfo) ModTime() time.Time {
-	return time.Time{}
-}
-
-func (f fcFakeFileInfo) IsDir() bool {
-	return f.mode.IsDir()
-}
-
-func (f fcFakeFileInfo) Sys() any {
-	return nil
-}
-
-// fcFakeStat returns mode 0755 for every path, except the paths in modes.
-func fcFakeStat(modes map[string]os.FileMode) func(string) (os.FileInfo, error) {
-	return func(p string) (os.FileInfo, error) {
-		if m, ok := modes[p]; ok {
-			if m == 0 {
-				return nil, os.ErrNotExist
-			}
-			return fcFakeFileInfo{name: filepath.Base(p), mode: m}, nil
-		}
-		return fcFakeFileInfo{name: filepath.Base(p), mode: os.ModeDir | 0o755}, nil
-	}
-}
-
 // testELF returns a minimal x86_64 ELF file with one program header of each
 // given type.
 func testELF(t *testing.T, progs ...elf.ProgType) []byte {
@@ -143,8 +101,8 @@ func TestFCCheckBinaries(t *testing.T) {
 	versions := map[string]string{}
 	var calls atomic.Int32
 
-	oldRun, oldStat := fcRunVersion, fcPermStat
-	t.Cleanup(func() { fcRunVersion, fcPermStat = oldRun, oldStat })
+	oldRun := fcRunVersion
+	t.Cleanup(func() { fcRunVersion = oldRun })
 
 	fcRunVersion = func(path string) (string, error) {
 		calls.Add(1)
@@ -153,7 +111,6 @@ func TestFCCheckBinaries(t *testing.T) {
 		}
 		return "", errors.New("no such binary")
 	}
-	fcPermStat = fcFakeStat(nil)
 
 	setup := func(t *testing.T, fcVer, jailerVer string, fcProgs ...elf.ProgType) (string, string) {
 		dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -233,27 +190,6 @@ func TestFCCheckBinaries(t *testing.T) {
 		}
 	})
 
-	t.Run("unsafe permissions", func(t *testing.T) {
-		fcPath, jailerPath := setup(t, "v1.17.0", "v1.17.0")
-		fcPermStat = fcFakeStat(map[string]os.FileMode{filepath.Dir(fcPath): os.ModeDir | 0o777})
-		defer func() { fcPermStat = fcFakeStat(nil) }()
-
-		_, _, err := fcCheckBinaries(fcPath, jailerPath)
-		if err == nil || !strings.Contains(err.Error(), filepath.Dir(fcPath)+" is writable by group or others") {
-			t.Fatalf("got %v, want a permission error", err)
-		}
-	})
-
-	t.Run("unsafe jailer", func(t *testing.T) {
-		fcPath, jailerPath := setup(t, "v1.17.0", "v1.17.0")
-		fcPermStat = fcFakeStat(map[string]os.FileMode{jailerPath: 0o775})
-		defer func() { fcPermStat = fcFakeStat(nil) }()
-
-		_, _, err := fcCheckBinaries(fcPath, jailerPath)
-		if err == nil || !strings.Contains(err.Error(), "jailer: "+jailerPath+" is writable by group or others") {
-			t.Fatalf("got %v, want a permission error for the jailer", err)
-		}
-	})
 }
 
 // TestFCCheckHostDefault checks that a launch refuses a Firecracker directory
@@ -266,13 +202,10 @@ func TestFCCheckHostDefault(t *testing.T) {
 	setFCJailGlobals(t, filepath.Join(top, "parent", "fc"))
 	hostCgroupVersion = 1
 
-	oldRun, oldStat, oldProbe := fcRunVersion, fcPermStat, fcProbeDirFn
-	t.Cleanup(func() {
-		fcRunVersion, fcPermStat, fcProbeDirFn = oldRun, oldStat, oldProbe
-	})
+	oldRun, oldProbe := fcRunVersion, fcProbeDirFn
+	t.Cleanup(func() { fcRunVersion, fcProbeDirFn = oldRun, oldProbe })
 	resetFCCgroupDone(t)
 	fcRunVersion = func(string) (string, error) { return "v1.17.0", nil }
-	fcPermStat = fcFakeStat(nil)
 
 	if err := os.MkdirAll(*f_firecrackerDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -286,20 +219,25 @@ func TestFCCheckHostDefault(t *testing.T) {
 		bins = append(bins, p)
 	}
 
-	// The probe sees the mode of parent as mode, and no other problem.
-	parent := filepath.Dir(*f_firecrackerDir)
-	mode := os.ModeDir | 0o775
+	// A folder that the group can write to is fine.
+	if err := os.Chmod(filepath.Dir(*f_firecrackerDir), 0o775); err != nil {
+		t.Fatal(err)
+	}
+
+	var flags int64 = unix.ST_NOEXEC
 	fcProbeDirFn = func(dir string) fcDirInfo {
-		statfs := func(string, *unix.Statfs_t) error { return nil }
-		return fcProbeDir(dir, statfs, fcFakeStat(map[string]os.FileMode{parent: mode}))
+		return fcProbeDir(dir, func(_ string, st *unix.Statfs_t) error {
+			st.Flags = flags
+			return nil
+		})
 	}
 
 	_, _, err = fcCheckHostDefault(bins[0], bins[1])
-	if want := "firecracker directory: " + parent + " is writable by group or others"; err == nil || !strings.Contains(err.Error(), want) {
+	if want := "firecracker directory: " + *f_firecrackerDir + " is on a noexec mount"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("fcCheckHostDefault() = %v, want an error with %q", err, want)
 	}
 
-	mode = os.ModeDir | 0o755
+	flags = 0
 	fc, jailer, err := fcCheckHostDefault(bins[0], bins[1])
 	if err != nil || fc != bins[0] || jailer != bins[1] {
 		t.Errorf("fcCheckHostDefault() after the fix = %q, %q, %v, want %q", fc, jailer, err, bins)
@@ -348,22 +286,6 @@ func TestFirecrackerHostInitCgroup(t *testing.T) {
 	}
 }
 
-func TestFCUnsafePerms(t *testing.T) {
-	stat := fcFakeStat(map[string]os.FileMode{
-		"/a":     os.ModeDir | 0o775,
-		"/a/b/c": 0o644,
-	})
-
-	got := fcUnsafePerms("/a/b/c", stat)
-	if len(got) != 1 || !strings.HasPrefix(got[0], "/a is writable") {
-		t.Errorf("fcUnsafePerms() = %q, want one problem for /a", got)
-	}
-
-	if got := fcUnsafePerms("/x/y", fcFakeStat(nil)); len(got) != 0 {
-		t.Errorf("fcUnsafePerms() = %q, want none", got)
-	}
-}
-
 func TestFCFSTypeName(t *testing.T) {
 	cases := []struct {
 		in   int64
@@ -394,18 +316,14 @@ func TestFCProbeDir(t *testing.T) {
 		st.Flags = unix.ST_NODEV | unix.ST_NOEXEC
 		return nil
 	}
-	modes := map[string]os.FileMode{}
-	modes[fcNetnsDir] = 0
-	modes[filepath.Dir(dir)] = os.ModeDir | 0o777
-	stat := fcFakeStat(modes)
 
-	info := fcProbeDir(dir, statfs, stat)
+	info := fcProbeDir(dir, statfs)
 	if !info.Exists || info.FSType != "xfs" || !info.NoDev || !info.NoExec {
 		t.Errorf("got %+v", info)
 	}
 
 	problems := strings.Join(info.Problems(), "\n")
-	for _, want := range []string{"nodev", "noexec", filepath.Dir(dir) + " is writable by group or others"} {
+	for _, want := range []string{"nodev", "noexec"} {
 		if !strings.Contains(problems, want) {
 			t.Errorf("problems %q do not contain %q", problems, want)
 		}
@@ -428,7 +346,7 @@ func TestFCProbeDirMissing(t *testing.T) {
 		return nil
 	}
 
-	info := fcProbeDir(dir, statfs, os.Stat)
+	info := fcProbeDir(dir, statfs)
 	if info.Exists || info.Err != nil || len(info.Problems()) != 0 {
 		t.Errorf("got %+v", info)
 	}
@@ -462,9 +380,8 @@ func TestFCCheckDirCache(t *testing.T) {
 }
 
 func TestFCBinaryCache(t *testing.T) {
-	oldRun, oldStat := fcRunVersion, fcPermStat
-	t.Cleanup(func() { fcRunVersion, fcPermStat = oldRun, oldStat })
-	fcPermStat = fcFakeStat(nil)
+	oldRun := fcRunVersion
+	t.Cleanup(func() { fcRunVersion = oldRun })
 
 	var calls int
 	fail := true

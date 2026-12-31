@@ -334,7 +334,7 @@ func fcWriteMemoryDump(d *fcMemDump) error {
 
 		jsonTmp := dst + ".json" + suffix
 		tmps = append(tmps, jsonTmp)
-		if err := os.WriteFile(jsonTmp, append(data, '\n'), 0600); err != nil {
+		if err := os.WriteFile(jsonTmp, append(data, '\n'), 0666); err != nil {
 			return fail(err)
 		}
 		renames = append(renames, [2]string{jsonTmp, dst + ".json"})
@@ -342,7 +342,7 @@ func fcWriteMemoryDump(d *fcMemDump) error {
 		return fail(err)
 	}
 
-	if err := os.Chmod(tmp, 0600); err != nil {
+	if err := os.Chmod(tmp, fcOutputMode()); err != nil {
 		return fail(err)
 	}
 

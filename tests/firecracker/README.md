@@ -96,9 +96,8 @@ and create taps, network namespaces, loop devices, and device-mapper targets.
    misc/firecracker/guest/build-rootfs.sh <workdir>/minimal --miniccc bin/miniccc
    ```
 
-6. Make the Firecracker directory, `/var/lib/mmfc`. Neither it nor its parent
-   directories can be writable by the group or by others, and it can't be on a
-   `nodev` or `noexec` mount.
+6. Make the Firecracker directory, `/var/lib/mmfc`. It can't be on a `nodev` or
+   `noexec` mount.
 
 7. Start minimega:
 

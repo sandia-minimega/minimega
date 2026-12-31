@@ -945,6 +945,8 @@ wait_state csrc QUIT 30
 mm "vm flush csrc"
 wait_for 30 "csrc is flushed" vm_absent csrc
 echo "vm save wrote ${CSNAP}.state, .mem, and .json"
+snap_mode="$(stat -c '%a' "${CSNAP}.mem")"
+shared_mode="$(printf '%o' "$((8#$snap_mode | 8#440))")"
 
 mm "clear vm config"
 mm "vm config vcpus 1"
@@ -1042,19 +1044,19 @@ for i in $(seq 1 "$CLONES"); do
     pss_kb=$((pss_kb + ${p:-0}))
 done
 for f in "${CSNAP}.state" "${CSNAP}.mem"; do
-    [[ "$(stat -c '%u %g %a' "$f")" == "0 ${snap_gid} 640" ]] ||
-        fail "${f} is $(stat -c '%u:%g mode %a' "$f"), not 0:${snap_gid} with mode 640"
+    [[ "$(stat -c '%u %g %a' "$f")" == "0 ${snap_gid} ${shared_mode}" ]] ||
+        fail "${f} is $(stat -c '%u:%g mode %a' "$f"), not 0:${snap_gid} with mode ${shared_mode}"
     acl="$(acl_users "$f")"
     [[ "$acl" -eq 0 ]] || fail "${f} has ${acl} named user ACL entries, not 0"
 done
-echo "each clone maps ${CSNAP}.mem; the VMMs share gid ${snap_gid}, and ${CSNAP}.mem is 0:${snap_gid} with mode 640 and no ACL entries"
+echo "each clone maps ${CSNAP}.mem; the VMMs share gid ${snap_gid}, and ${CSNAP}.mem is 0:${snap_gid} with mode ${shared_mode} and no ACL entries"
 echo "VMM memory of ${CLONES} clones: RSS ${rss_kb} KiB, PSS ${pss_kb} KiB; guest memory ${CLONES} x 64 MiB = $((CLONES * 65536)) KiB"
 
 kill_flush_all
 check_clean
 for f in "${CSNAP}.state" "${CSNAP}.mem"; do
-    [[ "$(stat -c '%u %g %a' "$f")" == "0 0 600" ]] ||
-        fail "${f} is $(stat -c '%u:%g mode %a' "$f") after the flush, not 0:0 with mode 600"
+    [[ "$(stat -c '%u %g %a' "$f")" == "0 0 ${snap_mode}" ]] ||
+        fail "${f} is $(stat -c '%u:%g mode %a' "$f") after the flush, not 0:0 with mode ${snap_mode}"
 done
 rm -f "${CSNAP}.state" "${CSNAP}.mem" "${CSNAP}.json"
 CSNAP=""
