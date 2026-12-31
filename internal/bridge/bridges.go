@@ -108,6 +108,7 @@ func (b Bridges) newBridge(name string) error {
 
 	br := &Bridge{
 		Name:         name,
+		bridges:      b.bridges,
 		reaper:       systemReaper{},
 		taps:         make(map[string]*Tap),
 		trunks:       make(map[string]bool),
@@ -256,7 +257,8 @@ func (b Bridges) GetExisting(name string) (*Bridge, error) {
 	return b.Get(name)
 }
 
-// HostTaps returns a list of taps that are marked as host taps.
+// HostTaps returns a list of taps that are marked as host taps, excluding
+// those created by captures.
 func (b Bridges) HostTaps() []Tap {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -265,7 +267,7 @@ func (b Bridges) HostTaps() []Tap {
 
 	for _, br := range b.bridges {
 		for _, tap := range br.taps {
-			if tap.Host && !tap.Defunct {
+			if tap.Host && !tap.capture && !tap.Defunct {
 				res = append(res, *tap)
 			}
 		}
@@ -307,10 +309,10 @@ func (b Bridges) Info() []BridgeInfo {
 		}
 		sort.Strings(info.Mirrors)
 
-		// Populate VLANs
+		// Populate VLANs, skipping the unknown (negative) VLAN of a recovered tap
 		vlans := map[int]bool{}
 		for _, tap := range br.taps {
-			if !tap.Defunct {
+			if !tap.capture && !tap.Defunct && tap.VLAN >= 0 {
 				vlans[tap.VLAN] = true
 			}
 		}
@@ -327,6 +329,7 @@ func (b Bridges) Info() []BridgeInfo {
 			for i := range v {
 				ifaces = append(ifaces, i)
 			}
+			sort.Strings(ifaces)
 
 			info.Bonds[k] = ifaces
 		}
@@ -359,7 +362,7 @@ func (b Bridges) Destroy() error {
 }
 
 // DestroyBridge destroys a bridge by name, removing all of the taps, etc.
-// associated with it.
+// associated with it, even if it returns a netflow file error.
 func (b Bridges) DestroyBridge(name string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -369,12 +372,12 @@ func (b Bridges) DestroyBridge(name string) error {
 		return fmt.Errorf("bridge not found: %v", name)
 	}
 
-	if err := br.destroy(); err != nil {
-		return err
+	err := br.destroy()
+	if err == nil {
+		delete(b.bridges, name)
 	}
 
-	delete(b.bridges, name)
-	return nil
+	return errors.Join(err, br.netflowErr)
 }
 
 // ReapTaps calls `Bridge.ReapTaps` on each bridge, returning the joined errors.
@@ -405,6 +408,25 @@ func (b Bridges) ReapTaps() error {
 	return errors.Join(errs...)
 }
 
+// NamespaceTaps returns the names of the non-defunct taps that the namespace
+// owns.
+func (b Bridges) NamespaceTaps(namespace string) []string {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	var res []string
+
+	for _, br := range b.bridges {
+		for _, tap := range br.taps {
+			if tap.Namespace == namespace && !tap.Defunct {
+				res = append(res, tap.Name)
+			}
+		}
+	}
+
+	return res
+}
+
 // FindTap finds a non-defunct Tap with the specified name. This is
 // non-deterministic if there are multiple taps with the same name.
 func (b Bridges) FindTap(t string) (Tap, error) {
@@ -426,13 +448,13 @@ func (b Bridges) FindTap(t string) (Tap, error) {
 }
 
 // FindMirror finds the bridge that has a mirror to the tap with the specified
-// name. The mirror stays on its bridge when the tap is removed.
+// name. A mirror that Open vSwitch failed to remove stays on its bridge.
 func (b Bridges) FindMirror(name string) (*Bridge, bool) {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
 	for _, br := range b.bridges {
-		if br.mirrors[name] {
+		if !br.destroyed() && br.mirrors[name] {
 			return br, true
 		}
 	}

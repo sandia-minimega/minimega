@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,13 +230,17 @@ have either quit or encountered an error. This will remove VMs with a state of
 "quit" or "error" from vm info. Names of VMs that have been flushed may be
 reused.
 
+A VM in the "quit" or "error" state has no running process. When a command fails
+on a running VM, the command returns an error and the state of the VM does not
+change. The exception is "vm save", which can leave the VM paused.
+
 Note running without arguments results in the same behavior as using the "all"
 target. See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
 			"vm <flush,>",
 			"vm <flush,> <vm target>",
 		},
-		Call:    wrapBroadcastCLI(cliVMApply),
+		Call:    requireHosts(wrapBroadcastCLI(cliVMApply)),
 		Suggest: wrapVMSuggest((VM_QUIT | VM_ERROR), true),
 	},
 	{ // vm hotplug
@@ -264,6 +270,8 @@ For example, to remove the drive added above, named 0:
 	vm hotplug remove foo 0
 
 To remove all hotplug devices, use ID "all" for the disk ID.
+
+Hotplugged drives are not restored when a VM that quit is started again.
 
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
@@ -341,7 +349,10 @@ Bonds can also be configured in "dot1q-tunnel" mode (QinQ) in OVS with the
 set to the VLAN the bonded interfaces originally belonged to. Note that a bond
 will also be configured in "dot1q-tunnel" mode if at least one of the bonded
 interfaces was configured in "dot1q-tunnel" mode, even without the "qinq"
-option.`,
+option.
+
+'vm net connect' and 'vm net disconnect' take an interface out of its bond. A
+bond with no interface left is deleted.`,
 		Patterns: []string{
 			"vm net <add,> <vm target> [netspec]...",
 			"vm net <connect,> <vm target> <tap position> <vlan> [bridge]",
@@ -443,6 +454,9 @@ On success, a call to 'vm save' a VM will return immediately. You can check the
 status of in-flight saves by invoking 'vm save' with no arguments.
 
 Note: This will overwrite any prior saved files.
+
+Note: vm save does not copy the disks of a VM launched with 'vm config snapshot false',
+and warns about each one.
 
 Note: vm save is currently supported for KVM VMs only. Android VM save is not
 supported because Android Emulator snapshot/AVD state is managed separately
@@ -589,7 +603,6 @@ default duration is one second.
 
 Returned columns include:
 - name      : name of the VM
-- namespace : namespace of the VM (when not in a namespace)
 - virt      : virtual memory size (MB)
 - res       : resident memory size (MB)
 - shr       : shared memory size (MB)
@@ -623,11 +636,12 @@ func cliVMApply(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 	case c.BoolArgs["kill"]:
 		return ns.VMs.Kill(c.StringArgs["vm"])
 	case c.BoolArgs["flush"]:
-		if len(c.StringArgs["vm"]) == 0 {
+		target, ok := c.StringArgs["vm"]
+		if !ok {
 			return ns.VMs.FlushAll(ns.ccServer)
-		} else {
-			return ns.VMs.Flush(c.StringArgs["vm"], ns.ccServer)
 		}
+
+		return ns.VMs.Flush(target, ns.ccServer)
 	}
 
 	return unreachable()
@@ -765,16 +779,16 @@ func cliClearVMNetBond(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	)
 
 	return ns.VMs.Apply(target, func(vm VM, _ bool) (bool, error) {
+		// write the config even on error: a bond may already be gone
+		var err error
 		if name == "" { // clear all VM bonds
 			for _, bond := range vm.GetBonds() {
-				if err := vm.ClearBond(bond.Name); err != nil {
-					return true, err
+				if err = vm.ClearBond(bond.Name); err != nil {
+					break
 				}
 			}
 		} else { // clear VM bond by name
-			if err := vm.ClearBond(name); err != nil {
-				return true, err
-			}
+			err = vm.ClearBond(name)
 		}
 
 		log.Debug("vm bonds: %v", vm.GetBonds())
@@ -784,7 +798,7 @@ func cliClearVMNetBond(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 		}
 
-		return true, nil
+		return true, err
 	})
 }
 
@@ -807,14 +821,21 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			return err
 		}
 
-		warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
+		q, warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
 		done()
 
 		resp.Response = strings.Join(warnings, "\n")
 
-		if err == nil && !ns.QueueVMs {
+		if err == nil && !ns.queueing() {
 			// no error queueing and user has disabled queueing -- launch now!
-			return ns.Schedule(false)
+			if err := ns.Schedule(false); err != nil && !errors.Is(err, errEmptyQueue) {
+				ns.unqueue(q)
+				return err
+			}
+
+			// another launch may have taken the VMs from the queue
+			ns.waitLaunch(q)
+			return nil
 		}
 
 		return err
@@ -1020,9 +1041,11 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	// Saving disk
 	disk_name := fmt.Sprintf("%s.hdd", fname)
 	log.Info("Saving disk to file %s", disk_name)
-	if err := vm.Save(disk_name); err != nil {
+	var warnings []string
+	if err := vm.Save(disk_name, func(s string) { warnings = append(warnings, s) }); err != nil {
 		return err
 	}
+	resp.Response = strings.Join(warnings, "\n")
 
 	// Saving memory/state
 	state_name := fmt.Sprintf("%s.state", fname)
@@ -1129,6 +1152,13 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			return err
 		}
 
+		// AddNIC needs a bridge for the tap
+		for _, n := range nics {
+			if n.VLAN == DisconnectedVLAN {
+				return errEmptyVLAN
+			}
+		}
+
 		// this will do the work of adding the interface to the vm
 		fn = func(vm VM, _ bool) (bool, error) {
 			type nicAdder interface {
@@ -1172,9 +1202,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		bridge := c.StringArgs["bridge"]
 
 		fn = func(vm VM, _ bool) (bool, error) {
-			if err := vm.NetworkConnect(pos, vlan, bridge); err != nil {
-				return true, err
-			}
+			// write the config even on error: the interface may already have
+			// left its bond
+			err := vm.NetworkConnect(pos, vlan, bridge)
 
 			log.Debug("vm networks: %v", vm.GetNetworks())
 
@@ -1183,7 +1213,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	} else if c.BoolArgs["disconnect"] {
 		pos, err := strconv.Atoi(c.StringArgs["tap"])
@@ -1192,9 +1222,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 
 		fn = func(vm VM, _ bool) (bool, error) {
-			if err := vm.NetworkDisconnect(pos); err != nil {
-				return true, err
-			}
+			// write the config even on error: the interface may already be
+			// disconnected
+			err := vm.NetworkDisconnect(pos)
 
 			log.Debug("vm networks: %v", vm.GetNetworks())
 
@@ -1203,7 +1233,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	} else if c.BoolArgs["bond"] {
 		log.Debug("adding bond for VM %s", target)
@@ -1219,6 +1249,9 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			idx, err := strconv.Atoi(i)
 			if err != nil {
 				return fmt.Errorf("invalid interface index: %s", i)
+			}
+			if slices.Contains(ifaces, idx) {
+				return fmt.Errorf("interface index %d appears twice", idx)
 			}
 
 			ifaces = append(ifaces, idx)
@@ -1272,9 +1305,8 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				return true, fmt.Errorf("unknown bond mode specified")
 			}
 
-			if err := vm.AddBond(bond); err != nil {
-				return true, err
-			}
+			// write the config even on error: the VM may have the bond
+			err := vm.AddBond(bond)
 
 			log.Debug("vm bonds: %v", vm.GetBonds())
 
@@ -1283,7 +1315,7 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 				log.Warn("unable to update vm config for %v: %v", vm.GetID(), err)
 			}
 
-			return true, nil
+			return true, err
 		}
 	}
 
@@ -1296,6 +1328,9 @@ func cliVMTop(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 		v, err := strconv.Atoi(c.StringArgs["duration"])
 		if err != nil {
 			return err
+		}
+		if v < 0 || int64(v) > math.MaxInt64/int64(time.Second) {
+			return fmt.Errorf("invalid duration: %v", v)
 		}
 
 		d = time.Duration(v) * time.Second

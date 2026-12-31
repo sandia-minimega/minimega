@@ -180,7 +180,7 @@ minimega condenses those names back to `node[01-10]`.
 | `clear log` | resets logging |
 | `clear history` | empties the history |
 | `clear namespace <name>` | destroys a namespace |
-| `clear all` | destroys every namespace and its VMs, stops every dnsmasq server, and clears VLAN settings, pipes, plumbing, deploy flags, and the history |
+| `clear all` | destroys every namespace and its VMs on every node in the mesh, stops every dnsmasq server, and clears VLAN settings, pipes, plumbing, deploy flags, and the history |
 
 ## Command files
 

@@ -16,7 +16,7 @@ import (
 )
 
 // clientFormat is the pixel format that the client sends after the
-// handshake. The decoder knows how to decode it.
+// handshake. The decoder knows only this format.
 var clientFormat = PixelFormat{
 	BitsPerPixel:  32,
 	Depth:         24,
@@ -42,9 +42,6 @@ type Conn struct {
 	// s tracks server info. The reader goroutine changes Width and Height
 	// on a DesktopSize rectangle; use size to read them.
 	s Server
-
-	// pf is the pixel format that the client sent. The decoder uses it.
-	pf PixelFormat
 
 	mu sync.Mutex // guards s.Width and s.Height after the handshake
 }
@@ -161,7 +158,6 @@ func (c *Conn) handshake() error {
 	if err := (&SetPixelFormat{PixelFormat: clientFormat}).Write(c.Conn); err != nil {
 		return fmt.Errorf("unable to set pixel format: %v", err)
 	}
-	c.pf = clientFormat
 
 	err := (&SetEncodings{
 		Encodings: []int32{RawEncoding, DesktopSizePseudoEncoding},

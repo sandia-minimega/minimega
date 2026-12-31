@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/testenv"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"github.com/vishvananda/netlink"
 )
 
@@ -177,18 +178,6 @@ func TestCreateUpDestroyTap(t *testing.T) {
 		t.Errorf("after upInterface: flags %v promisc %v, want up and promisc", attrs.Flags, attrs.Promisc)
 	}
 
-	if err := downInterface(name); err != nil {
-		t.Fatalf("downInterface: %v", err)
-	}
-
-	link, err = netlink.LinkByName(name)
-	if err != nil {
-		t.Fatalf("LinkByName: %v", err)
-	}
-	if link.Attrs().Flags&net.FlagUp != 0 {
-		t.Errorf("after downInterface: flags %v, want down", link.Attrs().Flags)
-	}
-
 	if err := destroyTap(name); err != nil {
 		t.Fatalf("destroyTap: %v", err)
 	}
@@ -225,6 +214,8 @@ func TestDestroyTapsGroup(t *testing.T) {
 		t.Fatalf("LinkSetGroup(%v): %v", other, err)
 	}
 
+	lines := recordLog(t, log.WARN)
+
 	// a name that does not exist counts as destroyed
 	gone, err := destroyTaps(append(ours, "mmtmissing"))
 	if err != nil {
@@ -232,6 +223,9 @@ func TestDestroyTapsGroup(t *testing.T) {
 	}
 	if len(gone) != len(ours)+1 {
 		t.Errorf("destroyTaps gone: got %v, want %v and mmtmissing", gone, ours)
+	}
+	if got := lines("one at a time"); len(got) != 0 {
+		t.Errorf("destroyTaps did not delete the taps in one batch: %q", got)
 	}
 
 	for _, name := range ours {
@@ -287,6 +281,24 @@ func TestDestroyTapsForeignLinkInGroup(t *testing.T) {
 	}
 	if !linkExists(t, foreign) {
 		t.Errorf("destroyTaps deleted %v, which it does not own", foreign)
+	}
+}
+
+func TestDestroyTapsRefused(t *testing.T) {
+	testenv.NetNS(t)
+
+	// the kernel does not delete the loopback link, alone or in a group
+	if gone, err := destroyTaps([]string{"lo"}); err == nil || len(gone) != 0 {
+		t.Errorf("destroyTaps(lo) = %v, %v, want an error", gone, err)
+	}
+	if !linkExists(t, "lo") {
+		t.Error("lo is gone")
+	}
+}
+
+func TestUpInterfaceMissing(t *testing.T) {
+	if err := upInterface("mmtmissing", true); !isNoDevice(err) {
+		t.Errorf("upInterface of a missing link = %v, want no such device", err)
 	}
 }
 

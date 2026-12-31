@@ -73,9 +73,6 @@ func TestRawPacketsNotAliased(t *testing.T) {
 	}
 	defer nf.Stop()
 
-	c := make(chan *Packet, BUFFER_DEPTH)
-	nf.registerWriter("t", c)
-
 	b := make([]byte, UDP_BUFFER_DEPTH)
 	var got []*Packet
 	for tag := byte(1); tag <= 3; tag++ {
@@ -93,7 +90,7 @@ func TestRawPacketsNotAliased(t *testing.T) {
 	}
 }
 
-// A writer that stops draining its queue must not block RemoveWriter.
+// A socket writer that stops draining its queue must not block RemoveWriter.
 func TestStalledWriterDoesNotBlockRemove(t *testing.T) {
 	nf, port, err := NewNetflow()
 	if err != nil {
@@ -101,7 +98,10 @@ func TestStalledWriterDoesNotBlockRemove(t *testing.T) {
 	}
 	defer nf.Stop()
 
-	nf.registerWriter("stalled", make(chan *Packet)) // never read
+	stalled, other := net.Pipe()
+	defer stalled.Close()
+	defer other.Close()
+	nf.registerWriter("stalled", &writer{c: make(chan *Packet), out: stalled}) // never read
 
 	c, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {

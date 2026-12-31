@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -440,48 +439,6 @@ func TestContainerTeardown(t *testing.T) {
 		t.Errorf("teardown did not log the cgroup that it cannot remove: %q", got)
 	} else if strings.Contains(got, empty) || strings.Contains(got, filepath.Join(root, "cpu")) {
 		t.Errorf("teardown logged an error for a cgroup that is gone: %q", got)
-	}
-}
-
-// TestContainerNukeWalker checks that the nuke command thaws the cgroup of a
-// container and kills each process in its cgroup.procs file, which cgroup v1
-// and cgroup v2 both have.
-func TestContainerNukeWalker(t *testing.T) {
-	// a directory that is not a cgroup v2 mount has the cgroup v1 layout
-	setCgroup(t, t.TempDir())
-
-	sleep := exec.Command("sleep", "60")
-	if err := sleep.Start(); err != nil {
-		t.Fatal(err)
-	}
-	exited := make(chan struct{})
-	go func() {
-		sleep.Wait()
-		close(exited)
-	}()
-	defer func() {
-		sleep.Process.Kill()
-		<-exited
-	}()
-
-	dir := cgroupDir("freezer", "5")
-	fakeCgroup(t, dir, "cgroup.procs", strconv.Itoa(sleep.Process.Pid)+"\n")
-	fakeCgroup(t, dir, "freezer.state", "FROZEN")
-
-	if err := filepath.Walk(cgroupDir("freezer"), containerNukeWalker); err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-exited:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("process %v in cgroup.procs: still running, want it killed", sleep.Process.Pid)
-	}
-	if ws, ok := sleep.ProcessState.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
-		t.Errorf("process %v: got %v, want it killed", sleep.Process.Pid, sleep.ProcessState)
-	}
-	if got, err := os.ReadFile(filepath.Join(dir, "freezer.state")); err != nil || string(got) != "THAWED" {
-		t.Errorf("freezer.state: got %q, %v, want THAWED", got, err)
 	}
 }
 

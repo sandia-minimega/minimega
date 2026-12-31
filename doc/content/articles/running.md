@@ -138,7 +138,7 @@ run `minimega -e read /path/to/script.mm` (see
 | `-port` | `9000` | mesh port (TCP for connections, UDP for discovery) |
 | `-broadcast` | `255.255.255.255` | broadcast address for discovery |
 | `-msa` | `10` | mesh state announcement period in seconds |
-| `-headnode` | | mesh node to send all logs to and fetch all files from |
+| `-headnode` | | mesh node to send all logs to and, with `-hashfiles`, to fetch files from |
 | `-vlanrange` | `101-4096` | VLAN range allocated to namespaces |
 | `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers |
 | `-hashfiles` | `false` | hash files served by the file API |
@@ -230,16 +230,18 @@ recovery does the following:
   process is gone comes back as `QUIT`.
 - It reattaches the taps and bonds of the VM to their bridges.
 
-Recovery handles only KVM VMs. It skips Android VMs with a warning and does not
-adopt containers.
+Recovery handles only KVM VMs. It skips containers, Android VMs, and any saved
+state that it cannot use, and logs the reason for each. The directory of a
+skipped VM stays in the base directory.
 
 The daemon attempts recovery whenever `-recover` is set, with or without
 `-force`. Both flags remove a stale socket, and `-force -recover` then adopts
 what it finds.
 
 !!! warning
-    Do not enable `MM_RECOVER` permanently in `minimega.conf`. If the saved
-    state is inconsistent, recovery fails the start.
+    Do not enable `MM_RECOVER` permanently in `minimega.conf`. The daemon starts
+    even when recovery skips damaged state, and the processes of the skipped VMs
+    can still run.
 
 ## Shell completion
 
@@ -317,7 +319,9 @@ it deletes the whole base directory and exits.
 `clear all` is the gentler option for a daemon that is still healthy. It runs a
 fixed list of commands (`clear deploy flags`, `dnsmasq kill all`,
 `clear namespace all`, `clear vlans all`, `clear plumb`, `clear pipe` and
-`clear history`) and leaves the process running.
+`clear history`) and leaves the process running. Of these, only
+`clear namespace all` also runs on every other node in the mesh (see
+[Namespaces](namespaces.md#the-namespace-command)).
 
 ## See also
 

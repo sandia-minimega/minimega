@@ -239,6 +239,9 @@ router takes a number of subcommands:
 }
 
 func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.routersMu.Lock()
+	defer ns.routersMu.Unlock()
+
 	vmName := c.StringArgs["vm"]
 
 	vm := ns.FindVM(vmName)
@@ -519,12 +522,13 @@ func cliRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 }
 
 func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.routersMu.Lock()
+	defer ns.routersMu.Unlock()
+
 	vmName := c.StringArgs["vm"]
 
 	// clear all routers
 	if vmName == "" {
-		// this is safe to do because the only reference to the router
-		// map is in CLI calls
 		ns.routers = make(map[int]*Router)
 		return nil
 	}
@@ -657,6 +661,8 @@ func cliClearRouter(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 			return err
 		}
 		rtr.DNSDel("")
+		rtr.UpstreamDel()
+		rtr.GatewayDel()
 		rtr.DnsmasqDel("")
 		rtr.RADDel("")
 		rtr.RouteStaticDel("")
