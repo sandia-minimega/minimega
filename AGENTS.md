@@ -11,6 +11,7 @@ The module is `github.com/sandia-minimega/minimega/v2`.
 | Learn how minimega behaves for an operator: flags, namespaces, VM lifecycle, Docker, systemd | [`skills/minimega/SKILL.md`](skills/minimega/SKILL.md) |
 | Build or test on macOS or Windows | [`.devcontainer/README.md`](.devcontainer/README.md) |
 | Change locking, namespaces, status updates, releases, or dependencies | The article for the topic in [`doc/content/articles/developer/`](doc/content/articles/developer/) |
+| Review a change for security, or judge a security finding | [`doc/content/articles/developer/threat-model.md`](doc/content/articles/developer/threat-model.md) |
 | Write or run a minitest | [`doc/content/articles/minitest.md`](doc/content/articles/minitest.md) |
 | Change VM lifecycle, networking, minirouter, or miniccc | [`tests/live/README.md`](tests/live/README.md) |
 | Open or update a pull request | [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) |

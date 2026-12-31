@@ -107,6 +107,7 @@ Development = [
   { "Namespace Internals" = "articles/developer/namespaces.md" },
   { "Status Updates" = "articles/developer/status_updates.md" },
   { Dependencies = "articles/developer/dependencies.md" },
+  { "Threat model" = "articles/developer/threat-model.md" },
 ]
 
 # With navigation.indexes, an index.md directly in a section becomes the page
