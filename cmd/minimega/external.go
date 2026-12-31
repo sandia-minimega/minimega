@@ -29,7 +29,8 @@ var (
 	MIN_KERNEL = []int{3, 18}
 
 	// feature requirements
-	MIN_QEMU_COPY_PASTE = []int{6, 1}
+	MIN_QEMU_COPY_PASTE     = []int{6, 1}
+	MIN_DNSMASQ_IGNORE_CLID = []int{2, 81}
 )
 
 // externalDependencies contains all the external programs that minimega
@@ -347,11 +348,20 @@ func checkVersion(name string, min []int, versionFn func() ([]int, error)) error
 
 	log.Info("%v version: %v, minimum: %v", name, got, want)
 
+	if !versionAtLeast(version, min) {
+		return fmt.Errorf("%v version does not meet minimum: %v < %v", name, got, want)
+	}
+
+	return nil
+}
+
+// versionAtLeast returns true if version is equal to or greater than min.
+func versionAtLeast(version, min []int) bool {
 	for i := range min {
 		if i >= len(version) || version[i] < min[i] {
 			// minimum version was more specific (e.g. 1.1.1 against 1.1) or
 			// minimum version is greater in the current index => fail
-			return fmt.Errorf("%v version does not meet minimum: %v < %v", name, got, want)
+			return false
 		} else if version[i] > min[i] {
 			// version exceeds minimum
 			break
@@ -359,7 +369,7 @@ func checkVersion(name string, min []int, versionFn func() ([]int, error)) error
 	}
 
 	// must match or exceed
-	return nil
+	return true
 }
 
 // checks that qemu has the chardev `required`
