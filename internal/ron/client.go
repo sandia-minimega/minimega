@@ -109,11 +109,6 @@ type client struct {
 	// name of its temporary file. Only clientHandler uses it.
 	recvTmps map[string]string
 
-	// refused holds the reasons the server refused files for a command, by
-	// command ID, until that command's response arrives. Only clientHandler
-	// uses it.
-	refused map[int][]string
-
 	// pipe readers and writers; pipesClosed is set once the client is
 	// dropped so late pipe messages are ignored
 	pipeLock    sync.Mutex

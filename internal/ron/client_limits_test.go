@@ -5,7 +5,6 @@
 package ron
 
 import (
-	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -66,85 +65,50 @@ func fileNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// A file over a limit must not close the connection, or the server sends the
-// recv command again for ever. The response to the command must have the error.
-func TestUploadOverLimit(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		window uploadWindow
-		parts  []File
-		want   string
-	}{
-		{
-			// the last part fits again, but the file has a hole
-			name:   "bytes in one hour",
-			window: uploadWindow{bytes: MaxUploadPerHour - 200},
-			parts:  []File{{Data: []byte("a")}, {Data: make([]byte, 200), Offset: 1}, {Data: []byte("z"), Offset: 201, EOF: true}},
-			want:   `minimega refused file "big": more than 4294967296 bytes in one hour`,
-		},
-		{
-			name:   "no bytes left for the response",
-			window: uploadWindow{bytes: MaxUploadPerHour},
-			parts:  []File{{Data: []byte("a"), EOF: true}},
-			want:   "minimega dropped the output: more than 4294967296 bytes in one hour",
-		},
-		{
-			name:   "files in one hour",
-			window: uploadWindow{entries: MaxUploadEntriesPerHour},
-			parts:  []File{{Data: []byte("a")}, {Data: []byte("b"), Offset: 1, EOF: true}},
-			want:   `minimega refused file "big": more than 65536 files and directories in one hour`,
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			s := newTestServer(t, nil)
-			vm, path := s.bind(t, uuidA)
+// useUpHour makes the server count a full hour of output for uuidA.
+func useUpHour(s *testServer) {
+	s.outputLock.Lock()
+	defer s.outputLock.Unlock()
+	s.outputs[uuidA] = &outputWindow{start: time.Now(), bytes: MaxOutputPerHour}
+}
 
-			tt.window.start = time.Now()
-			s.uploadLock.Lock()
-			s.uploads[uuidA] = &tt.window
-			s.uploadLock.Unlock()
+// The response to a command must say that its output is over the limit.
+func TestOutputOverLimit(t *testing.T) {
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+	id := s.NewCommand(&Command{Command: []string{"true"}})
+	a := mustDial(t, s, path, "", uuidA)
+	useUpHour(s)
 
-			id := s.NewCommand(&Command{FilesRecv: []string{"/big"}})
-			a := mustDial(t, s, path, "", uuidA)
-			polltest.Until(t, "the command is sent", func() bool { return s.GetCommand(id).Issued == 1 })
+	a.send(t, &Message{Type: MESSAGE_CLIENT, Client: &Client{
+		Hostname:  "guest",
+		Responses: []*Response{{ID: id, Stdout: "x", ExitCode: 3, RecordExitCode: true}},
+	}})
+	polltest.Until(t, "the response arrived", func() bool { return len(s.GetCommand(id).CheckedIn) == 1 })
 
-			for _, f := range tt.parts {
-				f.ID, f.Name = id, "big"
-				a.send(t, &Message{Type: MESSAGE_FILE, File: &f})
-			}
-			a.send(t, &Message{Type: MESSAGE_CLIENT, Client: &Client{Hostname: "guest", Responses: []*Response{{ID: id}}}})
-			polltest.Until(t, "the response arrived", func() bool { return len(s.GetCommand(id).CheckedIn) == 1 })
-
-			// the same connection still works, and did not get the command again
-			a.setTag(t, vm, "alive", "yes")
-			if n := s.GetCommand(id).Issued; n != 1 {
-				t.Errorf("the command was sent %d times, want 1", n)
-			}
-
-			dir := filepath.Join(s.responsePath(&id), uuidA)
-			if got := fileNames(t, dir); !slices.Equal(got, []string{"exitcode", "stderr"}) {
-				t.Errorf("files in the response directory = %q, want only exitcode and stderr", got)
-			}
-			if got, _ := os.ReadFile(filepath.Join(dir, "stderr")); string(got) != tt.want {
-				t.Errorf("stderr = %q, want %q", got, tt.want)
-			}
-			if got, _ := os.ReadFile(filepath.Join(dir, "exitcode")); string(got) != "-1" {
-				t.Errorf("exit code = %q, want -1", got)
-			}
-		})
+	dir := filepath.Join(s.responsePath(&id), uuidA)
+	if got := fileNames(t, dir); !slices.Equal(got, []string{"exitcode", "stderr"}) {
+		t.Errorf("files in the response directory = %q, want only exitcode and stderr", got)
+	}
+	want := "minimega dropped the output: more than 4294967296 bytes in one hour"
+	if got, _ := os.ReadFile(filepath.Join(dir, "stderr")); string(got) != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "exitcode")); string(got) != "3" {
+		t.Errorf("exit code = %q, want 3", got)
 	}
 }
 
-// A single file has no size limit. The file here is sparse.
+// Files have no size limit and don't count toward the hourly limit. The file
+// here is sparse.
 func TestUploadLargeFile(t *testing.T) {
-	const offset = 3 << 30
+	const offset = 5 << 30
 
 	s := newTestServer(t, nil)
 	_, path := s.bind(t, uuidA)
-
 	id := s.NewCommand(&Command{FilesRecv: []string{"/big"}})
 	a := mustDial(t, s, path, "", uuidA)
-	polltest.Until(t, "the command is sent", func() bool { return s.GetCommand(id).Issued == 1 })
+	useUpHour(s)
 
 	for _, f := range []File{{Data: []byte("a")}, {Data: []byte("z"), Offset: offset, EOF: true}} {
 		f.ID, f.Name, f.Perm = id, "big", 0644
@@ -161,30 +125,6 @@ func TestUploadLargeFile(t *testing.T) {
 		t.Error(err)
 	} else if fi.Size() != offset+1 {
 		t.Errorf("size = %d, want %d", fi.Size(), offset+1)
-	}
-}
-
-// A guest must not fill the memory of the host with refused files.
-func TestRefusedFilesBounded(t *testing.T) {
-	s := &Server{}
-	c := &client{uuid: uuidA}
-
-	for i := 0; i < 10*maxRefusedFiles; i++ {
-		s.refuseFile(c, &File{ID: 1, Name: fmt.Sprintf("%d%s", i, strings.Repeat("n", maxNameLen-8))}, "too large")
-	}
-
-	r := &Response{ID: 1, Stderr: "guest error"}
-	c.reportRefused(r)
-
-	lines := strings.Split(r.Stderr, "\n")
-	if len(lines) != maxRefusedFiles+2 || lines[0] != "guest error" || lines[len(lines)-1] != "minimega refused more files" {
-		t.Errorf("stderr has %d lines, first %q, last %q", len(lines), lines[0], lines[len(lines)-1])
-	}
-	if max := (maxRefusedFiles + 2) * 2 * maxErrorLog; len(r.Stderr) > max {
-		t.Errorf("stderr has %d bytes, want at most %d", len(r.Stderr), max)
-	}
-	if len(c.refused) != 0 {
-		t.Error("the refused files stay after the response")
 	}
 }
 

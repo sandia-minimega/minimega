@@ -206,15 +206,14 @@ minimega does not trust what a guest sends, so it limits each client:
 | Item | Limit |
 |---|---|
 | One message | 16 MiB (256 KiB for the first message of a connection) |
-| Responses and files per hour | 4 GiB, and 65536 files and directories |
+| Command output per hour | 4 GiB |
 | Open tunnel streams | 256 |
 | Open pipes | 64 |
 | Tags on the VM | 1024, and 1 MiB in total |
 
-minimega drops a file that is over a limit, and the `cc recv` response gets
-exit code -1 with the reason in `stderr`. Once a client is over the hourly
-limit, a short error replaces the output of its responses. Responses and files
-for a command that you deleted are dropped too.
+Once a client is over the hourly limit, a short error replaces the output of
+its responses. `cc recv` has no limit on the size or the number of files.
+Responses and files for a command that you deleted are dropped.
 
 minimega closes the connection when a client sends a message that is too large
 or not valid (a file path that leaves the response directory, for example),

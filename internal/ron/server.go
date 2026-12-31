@@ -62,9 +62,10 @@ type Server struct {
 	acceptLock sync.Mutex
 	acceptWG   sync.WaitGroup
 
-	// uploads tracks what each client has uploaded in its current hour
-	uploads    map[string]*uploadWindow
-	uploadLock sync.Mutex
+	// outputs counts the stdout and stderr of each client in its current hour,
+	// by UUID
+	outputs    map[string]*outputWindow
+	outputLock sync.Mutex
 
 	// onMessage is a test hook, called with each client message before it is
 	// handled
@@ -153,7 +154,7 @@ func newServer(path, subpath string, plumber *miniplumber.Plumber, reaperRate, c
 		serials:       make(map[string]uint64),
 		listeners:     make(map[string]net.Listener),
 		accepted:      make(map[string]map[net.Conn]struct{}),
-		uploads:       make(map[string]*uploadWindow),
+		outputs:       make(map[string]*outputWindow),
 		commands:      make(map[int]*Command),
 		clients:       make(map[string]*client),
 		vms:           make(map[string]VM),
@@ -1063,9 +1064,9 @@ func (s *Server) UnregisterVM(vm VM) {
 	delete(s.vms, vm.GetUUID())
 	vm.SetCCActive(false)
 
-	s.uploadLock.Lock()
-	delete(s.uploads, vm.GetUUID())
-	s.uploadLock.Unlock()
+	s.outputLock.Lock()
+	delete(s.outputs, vm.GetUUID())
+	s.outputLock.Unlock()
 }
 
 // setCCActive sets cc_active on the VM registered for uuid, if there is one.
@@ -1537,10 +1538,6 @@ func (s *Server) handleMessage(c *client, m *Message, remote net.Conn) error {
 		// handshake, not what the guest says now
 		m.Client.UUID = c.uuid
 
-		for _, r := range m.Client.Responses {
-			c.reportRefused(r)
-		}
-
 		var n int64
 		if c.limit != nil {
 			n = c.limit.size()
@@ -1778,45 +1775,6 @@ func (c *client) dropUpload(fpath string) {
 	}
 }
 
-// The caller of refuseFile must not close the connection: the server sends the
-// command again on each new connection, so the client would send the file
-// again forever.
-func (s *Server) refuseFile(c *client, f *File, reason string) {
-	name := truncate(f.Name, maxErrorLog)
-	warnLimited(c.uuid+":upload", "cc client %v: refused file %q: %v", c.uuid, name, reason)
-
-	c.dropUpload(filepath.Join(s.responsePath(&f.ID), c.uuid, f.Name))
-
-	reasons := c.refused[f.ID]
-	msg := fmt.Sprintf("minimega refused file %q: %v", name, reason)
-	if len(reasons) == maxRefusedFiles {
-		msg = "minimega refused more files"
-	}
-	if len(reasons) > maxRefusedFiles || slices.Contains(reasons, msg) {
-		return
-	}
-
-	if c.refused == nil {
-		c.refused = make(map[int][]string)
-	}
-	c.refused[f.ID] = append(reasons, msg)
-}
-
-// reportRefused fails r the same way miniccc reports a file it can't send.
-func (c *client) reportRefused(r *Response) {
-	reasons := c.refused[r.ID]
-	if len(reasons) == 0 {
-		return
-	}
-	delete(c.refused, r.ID)
-
-	if r.Stderr != "" {
-		r.Stderr += "\n"
-	}
-	r.Stderr += strings.Join(reasons, "\n")
-	r.ExitCode, r.RecordExitCode = -1, true
-}
-
 // recvFile keeps the file inside the response directory of its command and
 // client.
 func (s *Server) recvFile(c *client, f *File) error {
@@ -1831,19 +1789,6 @@ func (s *Server) recvFile(c *client, f *File) error {
 
 	if !s.liveCommand(f.ID) {
 		warnLimited(c.uuid+":file", "cc client %v: dropped file %q: no command %v", c.uuid, truncate(f.Name, maxErrorLog), f.ID)
-		return nil
-	}
-
-	if f.Offset == 0 {
-		entries := 1 + int64(strings.Count(filepath.ToSlash(filepath.Clean(f.Name)), "/"))
-		if !s.chargeEntries(c.uuid, entries) {
-			s.refuseFile(c, f, fmt.Sprintf("more than %d files and directories in one hour", MaxUploadEntriesPerHour))
-			return nil
-		}
-	}
-
-	if !s.chargeUpload(c.uuid, int64(len(f.Data))) {
-		s.refuseFile(c, f, fmt.Sprintf("more than %d bytes in one hour", int64(MaxUploadPerHour)))
 		return nil
 	}
 
@@ -2138,13 +2083,13 @@ func (s *Server) handleResponses(cin *Client) {
 			continue
 		}
 
-		if !s.chargeUpload(cin.UUID, int64(len(v.Stdout)+len(v.Stderr))) {
-			warnLimited(cin.UUID+":upload", "cc client %v: dropped response %v: more than %d bytes in one hour", cin.UUID, v.ID, int64(MaxUploadPerHour))
+		if !s.chargeOutput(cin.UUID, int64(len(v.Stdout)+len(v.Stderr))) {
+			warnLimited(cin.UUID+":output", "cc client %v: dropped response %v: more than %d bytes in one hour", cin.UUID, v.ID, int64(MaxOutputPerHour))
 
 			// at most one of these per command, so it isn't charged
 			v = &Response{
 				ID:             v.ID,
-				Stderr:         fmt.Sprintf("minimega dropped the output: more than %d bytes in one hour", int64(MaxUploadPerHour)),
+				Stderr:         fmt.Sprintf("minimega dropped the output: more than %d bytes in one hour", int64(MaxOutputPerHour)),
 				ExitCode:       v.ExitCode,
 				RecordExitCode: v.RecordExitCode,
 			}

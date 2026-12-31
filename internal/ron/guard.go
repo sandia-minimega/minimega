@@ -48,14 +48,10 @@ const (
 	// MaxFileChunk is the most data in one file message.
 	MaxFileChunk = 2 * PART_SIZE
 
-	// MaxUploadPerHour is how much one client can write to the responses
-	// directory (files, stdout, and stderr) in an hour. The hour starts at
-	// the client's first write.
-	MaxUploadPerHour = 4 << 30
-
-	// MaxUploadEntriesPerHour is how many files one client can start sending
-	// in that hour. Each directory in a file's name counts as one more.
-	MaxUploadEntriesPerHour = 65536
+	// MaxOutputPerHour is how much stdout and stderr one client can write to
+	// the responses directory in an hour. The hour starts at the client's
+	// first response. Files don't count.
+	MaxOutputPerHour = 4 << 30
 
 	// A client can't add a tag once its VM has MaxVMTags tags, or set one
 	// that would bring the VM's tags (keys plus values) over MaxVMTagBytes.
@@ -91,10 +87,6 @@ const (
 	// maxTagBytes caps the tags that FitTags returns (keys plus values), which
 	// leaves the rest of MaxHandshakeSize for the other fields.
 	maxTagBytes = MaxHandshakeSize / 2
-
-	// maxRefusedFiles is how many refused files the server names in the
-	// response to one command.
-	maxRefusedFiles = 16
 
 	refuseLogInterval = time.Minute
 )
@@ -397,51 +389,31 @@ func uuidMatches(claimed, expected string) bool {
 	return uuidRE.MatchString(claimed) && strings.EqualFold(unmangle(claimed), expected)
 }
 
-type uploadWindow struct {
-	start   time.Time
-	bytes   int64
-	entries int64
+type outputWindow struct {
+	start time.Time
+	bytes int64
 }
 
-// The caller must hold uploadLock.
-func (s *Server) window(uuid string) *uploadWindow {
-	if s.uploads == nil {
-		s.uploads = make(map[string]*uploadWindow)
+func (s *Server) chargeOutput(uuid string, n int64) bool {
+	s.outputLock.Lock()
+	defer s.outputLock.Unlock()
+
+	if s.outputs == nil {
+		s.outputs = make(map[string]*outputWindow)
 	}
 
 	now := time.Now()
-	w := s.uploads[uuid]
+	w := s.outputs[uuid]
 	if w == nil || now.Sub(w.start) >= time.Hour {
-		w = &uploadWindow{start: now}
-		s.uploads[uuid] = w
+		w = &outputWindow{start: now}
+		s.outputs[uuid] = w
 	}
 
-	return w
-}
-
-func (s *Server) chargeUpload(uuid string, n int64) bool {
-	s.uploadLock.Lock()
-	defer s.uploadLock.Unlock()
-
-	w := s.window(uuid)
-	if w.bytes+n > MaxUploadPerHour {
+	if w.bytes+n > MaxOutputPerHour {
 		return false
 	}
 
 	w.bytes += n
-	return true
-}
-
-func (s *Server) chargeEntries(uuid string, n int64) bool {
-	s.uploadLock.Lock()
-	defer s.uploadLock.Unlock()
-
-	w := s.window(uuid)
-	if w.entries+n > MaxUploadEntriesPerHour {
-		return false
-	}
-
-	w.entries += n
 	return true
 }
 

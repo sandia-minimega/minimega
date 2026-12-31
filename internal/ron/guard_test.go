@@ -986,10 +986,6 @@ func TestFileUploadNeedsLiveCommand(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(s.responsePath(&id), uuidA, "deep")); err == nil {
 		t.Fatal("upload that did not start at offset 0 made a directory")
 	}
-
-	if !s.chargeEntries(uuidB, MaxUploadEntriesPerHour) || s.chargeEntries(uuidB, 1) {
-		t.Fatal("entry limit not applied")
-	}
 }
 
 func TestVMTagLimits(t *testing.T) {

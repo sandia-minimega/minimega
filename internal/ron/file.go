@@ -38,8 +38,7 @@ type File struct {
 	Unchanged bool   // reply: the copy is the same, no data follows
 }
 
-// errNoFirstPart means that the first part of a file never arrived, or the
-// file was refused.
+// errNoFirstPart means that the first part of a file never arrived.
 var errNoFirstPart = errors.New("no transfer in progress")
 
 // Recv part of a file. It writes the data to a temporary file next to fpath.
