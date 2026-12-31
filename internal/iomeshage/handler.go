@@ -39,17 +39,15 @@ func (iom *IOMeshage) handleMessages() {
 // incoming response to be invalid, such as when a message times out, or
 // multiple nodes respond to a request, and the receiver is no longer expecting
 // the message to arrive. If so, drop the message. Responses are sent along
-// registered channels, which are closed when the receiver gives up. If we try
-// to send on a closed channel, recover and move on.
+// registered channels, until the receiver gives up and closes done.
 func (iom *IOMeshage) handleResponse(m *Message) {
 	iom.tidLock.Lock()
-	c, ok := iom.TIDs[m.TID]
+	t, ok := iom.TIDs[m.TID]
 	iom.tidLock.Unlock()
 
 	if !ok {
-		// This will happen when, for example, the `whoHas` function sends a
-		// TYPE_WHOAS message to multiple nodes and multiple nodes respond but the
-		// `whoHas` function only cares about the first response.
+		// This will happen when, for example, a slow node answers after the
+		// request timed out.
 		if log.WillLog(log.DEBUG) {
 			log.Debugln("dropping message for invalid TID: ", m.TID)
 		}
@@ -57,14 +55,10 @@ func (iom *IOMeshage) handleResponse(m *Message) {
 		return
 	}
 
-	defer func() {
-		recover()
-		if log.WillLog(log.DEBUG) {
-			log.Debugln("send on closed channel recovered")
-		}
-	}()
-
-	c <- m
+	select {
+	case t.c <- m:
+	case <-t.done:
+	}
 }
 
 // Handle incoming "get file info" messages by looking up if we have the file
@@ -135,9 +129,9 @@ func (iom *IOMeshage) newTID() (int64, <-chan *Message) {
 		log.Warn("found duplicated TID, number of TIDs: %v", len(iom.TIDs))
 	}
 
-	c := make(chan *Message)
-	iom.TIDs[tid] = c
-	return tid, c
+	t := &transaction{c: make(chan *Message), done: make(chan struct{})}
+	iom.TIDs[tid] = t
+	return tid, t.c
 }
 
 // Unregister TIDs from the mux.
@@ -145,10 +139,10 @@ func (iom *IOMeshage) unregisterTID(TID int64) {
 	iom.tidLock.Lock()
 	defer iom.tidLock.Unlock()
 
-	if _, ok := iom.TIDs[TID]; !ok {
+	if t, ok := iom.TIDs[TID]; !ok {
 		log.Errorln("TID does not exist")
 	} else {
-		close(iom.TIDs[TID])
+		close(t.done)
 		delete(iom.TIDs, TID)
 	}
 }

@@ -15,10 +15,6 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-const (
-	BUFFER_SIZE = 32768
-)
-
 // ErrNoClients is the error that Reverse wraps when no client matches the
 // filter.
 var ErrNoClients = errors.New("no clients")

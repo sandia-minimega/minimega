@@ -108,8 +108,7 @@ that:
 
 !!! warning
     `-headnode` requires `-hashfiles` on every node. Without `-hashfiles`,
-    `file get` does not compare hashes. It fetches the file from the first node
-    that answers and overwrites any local copy.
+    minimega ignores the head node for files, and a node keeps its own copy.
 
 Add new and updated files on the head node, and run every node with both
 flags. `deploy launch` starts the remote nodes with `-headnode` set to the

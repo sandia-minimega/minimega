@@ -33,7 +33,8 @@ from the same base directory (`/tmp/minimega` by default).
 !!! warning "Tests clear the running minimega"
     After every test, minitest runs the `epilog` of the test directory.
     `tests/epilog` contains `clear all`, `clear plumb`, and `clear pipe`. A run
-    against a daemon that holds an experiment destroys its VMs and namespaces.
+    against a daemon that holds an experiment destroys its VMs and namespaces,
+    also on the other nodes of its mesh.
 
 ```bash
 sudo ./bin/minitest -dir tests -run '^vm_uuid$'
@@ -100,8 +101,9 @@ tests:
   `.annotate false` and `clear history`, so that host names do not appear in
   the output and each test starts with an empty history.
 - `epilog` runs after every test. `tests/epilog` contains `clear all`,
-  `clear plumb`, and `clear pipe`, which reset the local instance without a
-  restart. Some state survives, for example the VM ID counter, so tests must
+  `clear plumb`, and `clear pipe`, which reset the instance without a
+  restart. `clear all` also destroys every namespace on every node in the mesh.
+  Some state survives, for example the VM ID counter, so tests must
   not depend on it.
 - `enter` runs once before the first test in the directory, and `exit` runs
   once after the last. Their transcripts go to `enter.got` and `exit.got`, and

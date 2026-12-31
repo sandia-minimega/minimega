@@ -1196,7 +1196,7 @@ func (vm *ContainerVM) Connect(cc *ron.Server) error {
 
 	ccPath := filepath.Join(vm.effectivePath, "cc")
 
-	if err := cc.ListenUnix(ccPath); err != nil {
+	if err := cc.ListenUnix(ccPath, vm.GetUUID()); err != nil {
 		return err
 	}
 
@@ -1292,7 +1292,7 @@ func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 		return vm.BaseVM.networkConnect(pos, vlan, bridge)
 	}
 
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, container only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -1307,7 +1307,7 @@ func (vm *ContainerVM) NetworkConnect(pos, vlan int, bridge string) error {
 		nic.Bridge = DefaultBridge
 	}
 
-	return nil
+	return vm.leaveBonds(pos)
 }
 
 // NetworkDisconnect mirrors the behavior of NetworkConnect.
@@ -1321,7 +1321,7 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 		return vm.BaseVM.networkDisconnect(pos)
 	}
 
-	if len(vm.Networks) <= pos {
+	if pos < 0 || len(vm.Networks) <= pos {
 		return fmt.Errorf("no network %v, container only has %v networks", pos, len(vm.Networks))
 	}
 
@@ -1330,7 +1330,7 @@ func (vm *ContainerVM) NetworkDisconnect(pos int) error {
 	nic.Bridge = ""
 	nic.VLAN = DisconnectedVLAN
 
-	return nil
+	return vm.leaveBonds(pos)
 }
 
 // containerNetnsDir holds the links to the network namespaces of containers,

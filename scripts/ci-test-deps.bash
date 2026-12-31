@@ -22,19 +22,21 @@ PACKAGES=(
     fdisk              # sfdisk
     findutils          # find
     gzip               # gzip, zcat
-    iproute2           # ip
+    iproute2           # ip, tc
+    kmod               # lsmod, modprobe
     mount
     openssh-client     # ssh-keygen
     openvswitch-switch # ovs-vsctl
     python3
+    qemu-system-x86    # qemu-system-x86_64
     qemu-utils         # qemu-img, qemu-nbd
     util-linux         # blockdev, taskset
 )
 
 # The commands that the tests look up through the tool gate of internal/testenv.
 COMMANDS=(
-    bash blockdev cpio find gzip ip mkfs.ext4 mount ovs-vsctl python3
-    qemu-img qemu-nbd sfdisk ssh-keygen taskset zcat
+    bash blockdev cpio find gzip ip lsmod mkfs.ext4 modprobe mount ovs-vsctl
+    python3 qemu-img qemu-nbd qemu-system-x86_64 sfdisk ssh-keygen taskset tc zcat
 )
 
 "${SUDO[@]}" apt-get update

@@ -87,7 +87,7 @@ type BaseConfig struct {
 	// when launching VMs in a namespace.
 	//
 	// Default: -1
-	Coschedule int64
+	Coschedule int64 `validate:"validCoschedule"`
 
 	// Enable/disable serial command and control layer for this VM.
 	//
@@ -313,7 +313,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
 			for _, spec := range specs {
 				nic, err := ParseNetConfig(spec, nics)
@@ -348,9 +348,9 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				continue
 			}
 
-			specs := strings.Fields(line)[3:]
+			specs := splitArgs(line)[3:]
 
-			for _, spec := range specs {
+			for i, spec := range specs {
 				bond, err := ParseBondConfig(spec)
 				if err != nil {
 					log.Warnln(err) // ??
@@ -383,6 +383,7 @@ func (vm *BaseConfig) ReadFieldConfig(r io.Reader, field, namespace string, conf
 				}
 
 				bond.Raw = spec
+				bond.saved = i
 
 				vm.Bonds = append(vm.Bonds, *bond)
 			}
@@ -408,7 +409,7 @@ func (ns *Namespace) validSchedule(vmConfig VMConfig, s string) error {
 	}
 
 	// check if s is in the namespace
-	if !ns.Hosts[s] {
+	if !ns.hostSet()[s] {
 		return fmt.Errorf("host is not in namespace: %v", s)
 	}
 
@@ -421,6 +422,14 @@ func validColocate(vmConfig VMConfig, s string) error {
 	}
 
 	// TODO: could check if s is a known VM
+	return nil
+}
+
+func validCoschedule(_ VMConfig, n int64) error {
+	if n < -1 {
+		return fmt.Errorf("invalid coschedule limit: %v (must be >= -1)", n)
+	}
+
 	return nil
 }
 
@@ -439,7 +448,7 @@ func parseMapConfig(line string) (key, value string) {
 		}
 	}
 
-	// WriteConfig uses %q, so only a double-quoted key is the new format;
+	// WriteConfig always quotes, so only a double-quoted key is the new format;
 	// a legacy key can start with ' or ` and must stay literal
 	rest = strings.TrimSpace(rest)
 	if q, err := strconv.QuotedPrefix(rest); err == nil && rest[0] == '"' && (len(q) == len(rest) || unicode.IsSpace(rune(rest[len(q)]))) {
