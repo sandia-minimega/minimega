@@ -1834,11 +1834,6 @@ func (s *Server) recvFile(c *client, f *File) error {
 		return nil
 	}
 
-	if f.Offset > MaxUploadFileSize-int64(len(f.Data)) {
-		s.refuseFile(c, f, fmt.Sprintf("larger than %d bytes", int64(MaxUploadFileSize)))
-		return nil
-	}
-
 	if f.Offset == 0 {
 		entries := 1 + int64(strings.Count(filepath.ToSlash(filepath.Clean(f.Name)), "/"))
 		if !s.chargeEntries(c.uuid, entries) {

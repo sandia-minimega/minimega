@@ -48,9 +48,6 @@ const (
 	// MaxFileChunk is the most data in one file message.
 	MaxFileChunk = 2 * PART_SIZE
 
-	// MaxUploadFileSize is the largest file a client can send.
-	MaxUploadFileSize = 1 << 30
-
 	// MaxUploadPerHour is how much one client can write to the responses
 	// directory (files, stdout, and stderr) in an hour. The hour starts at
 	// the client's first write.

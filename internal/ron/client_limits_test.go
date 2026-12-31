@@ -76,11 +76,6 @@ func TestUploadOverLimit(t *testing.T) {
 		want   string
 	}{
 		{
-			name:  "file size",
-			parts: []File{{Data: []byte("ab")}, {Data: []byte("x"), Offset: MaxUploadFileSize}, {Offset: MaxUploadFileSize + 1, EOF: true}},
-			want:  `minimega refused file "big": larger than 1073741824 bytes`,
-		},
-		{
 			// the last part fits again, but the file has a hole
 			name:   "bytes in one hour",
 			window: uploadWindow{bytes: MaxUploadPerHour - 200},
@@ -137,6 +132,35 @@ func TestUploadOverLimit(t *testing.T) {
 				t.Errorf("exit code = %q, want -1", got)
 			}
 		})
+	}
+}
+
+// A single file has no size limit. The file here is sparse.
+func TestUploadLargeFile(t *testing.T) {
+	const offset = 3 << 30
+
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+
+	id := s.NewCommand(&Command{FilesRecv: []string{"/big"}})
+	a := mustDial(t, s, path, "", uuidA)
+	polltest.Until(t, "the command is sent", func() bool { return s.GetCommand(id).Issued == 1 })
+
+	for _, f := range []File{{Data: []byte("a")}, {Data: []byte("z"), Offset: offset, EOF: true}} {
+		f.ID, f.Name, f.Perm = id, "big", 0644
+		a.send(t, &Message{Type: MESSAGE_FILE, File: &f})
+	}
+	a.send(t, &Message{Type: MESSAGE_CLIENT, Client: &Client{Hostname: "guest", Responses: []*Response{{ID: id}}}})
+	polltest.Until(t, "the response arrived", func() bool { return len(s.GetCommand(id).CheckedIn) == 1 })
+
+	dir := filepath.Join(s.responsePath(&id), uuidA)
+	if got := fileNames(t, dir); !slices.Equal(got, []string{"big"}) {
+		t.Fatalf("files in the response directory = %q, want only big", got)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "big")); err != nil {
+		t.Error(err)
+	} else if fi.Size() != offset+1 {
+		t.Errorf("size = %d, want %d", fi.Size(), offset+1)
 	}
 }
 

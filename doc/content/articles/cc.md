@@ -206,7 +206,6 @@ minimega does not trust what a guest sends, so it limits each client:
 | Item | Limit |
 |---|---|
 | One message | 16 MiB (256 KiB for the first message of a connection) |
-| One file from the guest | 1 GiB |
 | Responses and files per hour | 4 GiB, and 65536 files and directories |
 | Open tunnel streams | 256 |
 | Open pipes | 64 |
