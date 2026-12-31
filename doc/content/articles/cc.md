@@ -494,7 +494,9 @@ other connection can change which clients get the command:
 The filter is one argument. To filter on more than one field, put the fields
 in quotes. The filter `all` matches every client, which is useful when a
 filter is set and one command must ignore it. minimega uses the filter as you
-write it, and does not expand environment variables in it.
+write it, and does not expand environment variables in it. A `uuid`,
+`hostname`, `arch`, `os`, `ip`, or `mac` with no value is an error, because it
+would match every client.
 
 `cc with-filter` works with the commands that go to clients: `send`, `recv`,
 `exec`, `exec-once`, `background`, `background-once`, `process kill`,

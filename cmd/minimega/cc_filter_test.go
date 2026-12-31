@@ -132,6 +132,9 @@ func TestParseCCWithFilter(t *testing.T) {
 		{value: "ALL", wantErr: "malformed id=value pair: ALL"},
 		{value: "all os=linux", wantErr: "malformed id=value pair: all"},
 		{value: `"os=linux`, wantErr: "missing terminal"},
+		{value: `os=linux "note=build#42" uuid=abc`, want: &ron.Filter{OS: "linux", UUID: "abc", Tags: map[string]string{"note": "build#42"}}},
+		{value: "os=linux note=build#42 uuid=abc", wantErr: "must be quoted"},
+		{value: "os=linux # uuid=abc", wantErr: "must be quoted"},
 	}
 
 	for _, tt := range tests {
@@ -1106,6 +1109,148 @@ func TestCCFilterConcurrentConnections(t *testing.T) {
 
 	if want := workers / 2 * iterations; cleared != want {
 		t.Errorf("got %v cleared commands, want %v", cleared, want)
+	}
+}
+
+// "cc with-filter" rejects a pair that matches every client by itself.
+func TestCCWithFilterRejectsEmptyPair(t *testing.T) {
+	ns, _ := newCCTestNamespace(t, "cc-empty-pair", false)
+	a := dialCCTestConn(t, ccTestSocket(t), ns.Name)
+
+	for _, pair := range []string{"uuid=", "HostName=", "arch=", "os=", "ip=", "mac=", "tag=", "tag=:", "="} {
+		for _, format := range []string{"cc with-filter %v exec x", `cc with-filter "os=linux %v" exec x`, "ns run cc with-filter %v exec x"} {
+			command := fmt.Sprintf(format, pair)
+
+			if _, err := a.try(command); err == nil || !strings.Contains(err.Error(), "no value in `"+pair+"`") {
+				t.Errorf("%v = %v, want an error for %v", command, err, pair)
+			}
+		}
+	}
+
+	if got := ccTestCommandFilters(ns); len(got) != 0 {
+		t.Errorf("commands = %v, want none", got)
+	}
+
+	// these match the clients that do not have the tag or the column
+	a.run("cc with-filter name= exec column")
+	a.run("cc with-filter tag=foo exec tag")
+
+	want := map[string]string{"column": "name=", "tag": "foo="}
+	if got := ccTestCommandFilters(ns); !reflect.DeepEqual(got, want) {
+		t.Errorf("filters of the commands = %v, want %v", got, want)
+	}
+}
+
+// "cc filter" accepts a pair that matches every client, and the last pair of a
+// field counts. The commands of the connection must use exactly that filter.
+func TestCCFilterKeepsEmptyPair(t *testing.T) {
+	ns, _ := newCCTestNamespace(t, "cc-keep-empty-pair", false)
+	a := dialCCTestConn(t, ccTestSocket(t), ns.Name)
+
+	for i, filter := range []string{"uuid=", "uuid=abc uuid=", "uuid= uuid=abc", "os=linux ip=", "tag="} {
+		a.run("cc filter " + filter)
+
+		own, _ := ns.ccFilters.get("")
+
+		for _, command := range []string{"direct", "ns-run"} {
+			name := fmt.Sprintf("%v-%d", command, i)
+			if command == "direct" {
+				a.run("cc exec " + name)
+			} else {
+				a.run("ns run cc exec " + name)
+			}
+
+			if got, want := ccTestCommandFilters(ns)[name], ccTestFilterString(own.filter); got != want {
+				t.Errorf("cc filter %v: filter of %v = %q, want %q", filter, name, got, want)
+			}
+		}
+	}
+}
+
+// Another connection can change the active namespace while a command that names
+// no namespace runs. The command must get the filter that the connection has in
+// the namespace that it is sent to.
+func TestCCFilterActiveNamespaceChanges(t *testing.T) {
+	const iterations = 300
+
+	names := []string{"cc-active-a", "cc-active-b"}
+	base := ccTestSocket(t)
+
+	var both []*Namespace
+
+	conn, err := miniclient.Dial(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	run := func(command string) {
+		t.Helper()
+
+		for r := range conn.Run(command) {
+			for _, resp := range r.Resp {
+				if resp.Error != "" {
+					t.Errorf("%v: %v", command, resp.Error)
+				}
+			}
+		}
+	}
+
+	for _, name := range names {
+		ns, _ := newCCTestNamespace(t, name, false)
+		both = append(both, ns)
+		run(fmt.Sprintf("namespace %v cc filter uuid=%v", name, name))
+	}
+
+	setActive := func(name string) (old string) {
+		namespaceLock.Lock()
+		defer namespaceLock.Unlock()
+
+		old, namespace = namespace, name
+
+		return old
+	}
+
+	old := setActive(names[0])
+	defer setActive(old)
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				setActive(names[i%len(names)])
+			}
+		}
+	}()
+
+	for i := 0; i < iterations; i++ {
+		run("cc exec direct")
+		run("ns run cc exec ns-run")
+	}
+
+	close(stop)
+	<-stopped
+
+	var total int
+
+	for _, ns := range both {
+		for _, cmd := range ns.ccServer.GetCommands() {
+			total++
+
+			if want := "uuid=" + ns.Name; ccTestFilterString(cmd.Filter) != want {
+				t.Errorf("%v in namespace %v has filter %q, want %q", cmd.Command, ns.Name, ccTestFilterString(cmd.Filter), want)
+			}
+		}
+	}
+
+	if want := 2 * iterations; total != want {
+		t.Errorf("got %v commands, want %v", total, want)
 	}
 }
 

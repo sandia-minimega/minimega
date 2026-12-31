@@ -170,8 +170,10 @@ client, whatever filter is set, use "all":
 	cc with-filter all exec hostname
 
 The filter of "cc with-filter" is used as it is written: environment variables
-in it are not expanded. All hosts of the namespace must have "cc with-filter",
-which is also how a connection with its own filter sends its commands to them.
+in it are not expanded. A uuid, hostname, arch, os, ip, or mac with no value is
+an error, because it would match every client. All hosts of the namespace must
+have "cc with-filter", which is also how a connection with its own filter sends
+its commands to them.
 
 "cc with-filter" works with send, recv, exec, exec-once, background,
 background-once, process kill, process killall, log level, rtunnel, and
@@ -330,6 +332,10 @@ func wrapCCCLI(fn wrappedCLIFunc) minicli.CLIFunc {
 	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
 		// See note in wrapBroadcastCLI.
 		if c.Source == "" {
+			// Another connection can change the active namespace. The filter
+			// and the hosts must come from the same namespace.
+			c.SetNamespace(resolveNamespace(c).Name)
+
 			var done bool
 
 			if c, done = ccOrigin(c, respChan); done {

@@ -116,7 +116,34 @@ func parseCCWithFilter(value string) (ccFilter, error) {
 		return ccFilter{}, fmt.Errorf("empty filter, use `%v` to match every client", ccFilterAll)
 	}
 
+	// Fields stops at a comment, which would drop the pairs after it.
+	if all, err := minicli.Fields(value + " end"); err != nil || len(all) != len(args)+1 {
+		return ccFilter{}, fmt.Errorf("invalid filter `%v`: a pair with a `%v` must be quoted", value, minicli.CommentLeader)
+	}
+
 	return newCCFilter(args)
+}
+
+// checkPairs returns an error if a pair of f matches every client by itself,
+// such as "uuid=" from a script with an unset value. Only the host where "cc
+// with-filter" was entered calls it: "cc filter" accepts such a pair, and the
+// commands of its connection name the filter as it is.
+func (f ccFilter) checkPairs() error {
+	for _, v := range f.args {
+		one, err := newCCFilter([]string{v})
+		if err != nil {
+			return err
+		}
+
+		p := one.filter
+		tag, noKey := p.Tags[""]
+
+		if noKey && tag == "" || len(p.Tags) == 0 && p.UUID+p.Hostname+p.Arch+p.OS+p.IP+p.MAC == "" {
+			return fmt.Errorf("no value in `%v`, use `%v` to match every client", v, ccFilterAll)
+		}
+	}
+
+	return nil
 }
 
 // withFilterValue returns the "cc with-filter" value that parseCCWithFilter
@@ -348,7 +375,12 @@ func ccOriginIn(filters *ccFilters, c *minicli.Command, respChan chan<- minicli.
 
 		return c, false
 	case c.BoolArgs["with-filter"]:
-		if _, err := parseCCWithFilter(c.StringArgs["filter"]); err != nil {
+		f, err := parseCCWithFilter(c.StringArgs["filter"])
+		if err == nil {
+			err = f.checkPairs()
+		}
+
+		if err != nil {
 			respChan <- errResp(err)
 			return nil, true
 		}

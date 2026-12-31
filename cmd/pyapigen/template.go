@@ -431,14 +431,16 @@ class minimega:
             # The usage in the help lists the commands that minimega has. The
             # lock is held until all the responses of this command are read.
             with mm._lock:
-                response = mm._send(['help', 'cc'])
-                resps = response['Resp']
+                # another thread can have asked while this one waited
+                if state['has_cc_with_filter'] is None:
+                    response = mm._send(['help', 'cc'])
+                    resps = response['Resp']
 
-                mm._raise_errors = False
-                while response['More']:
-                    response = mm._get_response()
+                    mm._raise_errors = False
+                    while response['More']:
+                        response = mm._get_response()
 
-            state['has_cc_with_filter'] = any('cc with-filter' in (resp.get('Response') or '') for resp in resps)
+                    state['has_cc_with_filter'] = any('cc with-filter' in (resp.get('Response') or '') for resp in resps)
 
         return state['has_cc_with_filter']
 

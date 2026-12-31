@@ -699,6 +699,10 @@ func cliNamespaceRun(c *minicli.Command, respChan chan<- minicli.Responses) {
 
 	res := minicli.Responses{}
 
+	// Another connection can change the active namespace. The filter and the
+	// hosts must come from the same namespace.
+	c.Subcommand.SetNamespace(ns.Name)
+
 	// The filter of a session is kept on this host, see ccOriginRun.
 	sub, update, done := ccOriginRun(c.Subcommand, respChan)
 	if done {

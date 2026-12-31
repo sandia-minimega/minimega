@@ -452,6 +452,41 @@ def test_has_cc_with_filter_reads_only_its_own_responses():
     assert mm.moreResponses is True, 'the probe read the responses of another command'
 
 
+def test_has_cc_with_filter_shares_the_answer_between_threads():
+    mm = Sender(help_text='Usage:\n\tcc with-filter <filter> exec <command>...')
+    lock = mm._lock
+
+    # Another thread that waits for the lock during the probe finds the answer
+    # when it gets the lock.
+    class Lock:
+        def __enter__(_):
+            lock.acquire()
+
+        def __exit__(_, *args):
+            assert mm._state['has_cc_with_filter'] is True, 'the lock was released before the answer was kept'
+            lock.release()
+
+    mm._lock = Lock()
+    assert mm.has_cc_with_filter() is True
+    assert mm.sent == ['help cc'], mm.sent
+
+    # The answer arrives while this thread waits for the lock.
+    late = Sender()
+    late_lock = late._lock
+
+    class LateLock:
+        def __enter__(_):
+            late_lock.acquire()
+            late._state['has_cc_with_filter'] = True
+
+        def __exit__(_, *args):
+            late_lock.release()
+
+    late._lock = LateLock()
+    assert late.has_cc_with_filter() is True
+    assert late.sent == [], late.sent
+
+
 def test_copies_share_response_state():
     mm = Sender()
     one = mm.cc_with_filter('uuid=abc')
@@ -491,6 +526,7 @@ if __name__ == '__main__':
     test_cc_with_filter_sends_only_cc_commands()
     test_has_cc_with_filter_asks_once()
     test_has_cc_with_filter_reads_only_its_own_responses()
+    test_has_cc_with_filter_shares_the_answer_between_threads()
     test_copies_share_response_state()
     test_quote()
     test_namespace_context_manager_still_shallow_copies()
