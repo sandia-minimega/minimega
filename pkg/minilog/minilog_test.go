@@ -19,6 +19,7 @@ func TestFilter(t *testing.T) {
 	sink1 := new(bytes.Buffer)
 
 	AddLogger("sink1Level", sink1, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink1Level") })
 
 	testString := "test 123"
 	testString2 := "test 456"
@@ -57,7 +58,9 @@ func TestMultilog(t *testing.T) {
 	sink2 := new(bytes.Buffer)
 
 	AddLogger("sink1", sink1, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink1") })
 	AddLogger("sink2", sink2, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink2") })
 
 	testString := "test 123"
 
@@ -80,7 +83,9 @@ func TestLogLevels(t *testing.T) {
 	sink2 := new(bytes.Buffer)
 
 	AddLogger("sink1Level", sink1, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sink1Level") })
 	AddLogger("sink2Level", sink2, INFO, false)
+	t.Cleanup(func() { DelLogger("sink2Level") })
 
 	testString := "test 123"
 
@@ -102,6 +107,7 @@ func TestDelLogger(t *testing.T) {
 	sink := new(bytes.Buffer)
 
 	AddLogger("sinkDel", sink, DEBUG, false)
+	t.Cleanup(func() { DelLogger("sinkDel") })
 
 	testString := "test 123"
 	testString2 := "test 456"

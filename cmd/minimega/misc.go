@@ -153,6 +153,19 @@ func fieldsQuoteEscape(c string, input string) []string {
 	return ret
 }
 
+// splitArgs splits a line of arguments that quoteArg wrote. A line with no
+// argument that starts with a quote splits only at white space, because an older
+// version wrote arguments such as it's with no quotes.
+func splitArgs(line string) []string {
+	if strings.Contains(line, ` "`) {
+		if c, err := minicli.Compile("echo " + line); err == nil {
+			return c.ListArgs["args"]
+		}
+	}
+
+	return strings.Fields(line)
+}
+
 func trimQuote(c string, input string) string {
 	if c == "" {
 		log.Errorln("cannot trim empty space")
@@ -342,7 +355,7 @@ func lookupVLAN(namespace, alias string) (int, error) {
 // broadcastVLANAlias sends an alias update to all mesh nodes. The source
 // marker prevents recipients from broadcasting the update again.
 func broadcastVLANAlias(namespace, alias string, vlan int) {
-	cmd := minicli.MustCompilef("namespace %v vlans add %q %v", namespace, alias, vlan)
+	cmd := minicli.MustCompilef("namespace %v vlans add %v %v", namespace, quoteArg(alias), vlan)
 	cmd.SetRecord(false)
 	cmd.SetSource(namespace)
 
@@ -368,6 +381,8 @@ func broadcastVLANAlias(namespace, alias string, vlan int) {
 func recoverVLANs() error {
 	f, err := os.Open(filepath.Join(*f_base, "vlans"))
 	if err == nil {
+		defer f.Close()
+
 		var (
 			scanner = bufio.NewScanner(f)
 			skip    = true
@@ -380,19 +395,24 @@ func recoverVLANs() error {
 				continue
 			}
 
-			fields := strings.Fields(scanner.Text())
+			// an alias can have spaces, so the ID is the text after the last one
+			row := strings.Trim(scanner.Text(), " \t")
 
-			if len(fields) != 2 {
-				return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(fields))
+			i := strings.LastIndexAny(row, " \t")
+			if i < 0 {
+				return fmt.Errorf("expected exactly two columns in vlans file: got %d", len(strings.Fields(row)))
 			}
 
-			alias := fields[0]
-			vlan, err := strconv.Atoi(fields[1])
+			alias, id := strings.TrimRight(row[:i], " \t"), row[i+1:]
+			vlan, err := strconv.Atoi(id)
 			if err != nil {
-				return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", fields[1], alias, err)
+				return fmt.Errorf("invalid VLAN ID %s for alias %s provided in vlans file: %w", id, alias, err)
 			}
 
-			if err := vlans.AddAlias("", alias, vlan); err != nil {
+			if err := vlans.AddAlias("", alias, vlan); errors.Is(err, vlans.ErrInvalidVLAN) {
+				// an older version accepted such a VLAN
+				log.Error("skipping VLAN alias %s (ID %d) from vlans file: %v", alias, vlan, err)
+			} else if err != nil {
 				return fmt.Errorf("unable to add VLAN alias %s (ID %d): %w", alias, vlan, err)
 			}
 		}
@@ -518,11 +538,6 @@ func mesh(vals []string, pairwise bool) map[string][]string {
 	for i, v := range vals {
 		for j := uint(0); j < n; j++ {
 			i2 := (i + 1<<j) % len(vals)
-			// make sure we don't connect to self
-			if i == i2 {
-				i2 = (i2 + 1) % len(vals)
-			}
-
 			res[v] = append(res[v], vals[i2])
 		}
 	}

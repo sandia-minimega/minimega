@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
@@ -387,7 +388,7 @@ func runCommands(cmd ...*minicli.Command) <-chan minicli.Responses {
 // source set to the namespace name, and be record false.
 func namespaceCommands(ns *Namespace, cmd *minicli.Command) []*minicli.Command {
 	var hosts []string
-	for host := range ns.Hosts {
+	for host := range ns.hostSet() {
 		hosts = append(hosts, host)
 	}
 
@@ -431,13 +432,26 @@ func namespaceHostCommands(ns *Namespace, hosts []string, cmd *minicli.Command) 
 	return cmds
 }
 
+// prompter is the part of liner.State that cliLocal uses.
+type prompter interface {
+	Prompt(string) (string, error)
+	AppendHistory(string)
+	SetCtrlCAborts(bool)
+	SetTabCompletionStyle(liner.TabStyle)
+	SetCompleter(liner.Completer)
+}
+
+// promptRetryDelay is the pause after a failed read of the command line.
+var promptRetryDelay = time.Second
+
 // local command line interface, wrapping readline
-func cliLocal(input *liner.State) {
+func cliLocal(input prompter) {
 	input.SetCtrlCAborts(true)
 	input.SetTabCompletionStyle(liner.TabPrints)
 	input.SetCompleter(cliCompleter)
 
 	tty := minipager.IsTerminal()
+	failed := false
 
 	for {
 		ns := GetNamespace()
@@ -449,6 +463,15 @@ func cliLocal(input *liner.State) {
 			continue
 		} else if err == io.EOF {
 			break
+		} else if err != nil {
+			// under nohup, reads of stdin always fail, so log only once
+			if !failed {
+				log.Error("unable to read the command line: %v", err)
+				failed = true
+			}
+
+			time.Sleep(promptRetryDelay)
+			continue
 		}
 
 		line = strings.TrimSpace(line)
@@ -506,13 +529,34 @@ func cliLocal(input *liner.State) {
 	}
 }
 
+// downloadPath picks the destination for the download of u, the way iomHelper
+// maps a path under f_iomBase, so the cache lookup and the download agree.
+func downloadPath(u *url.URL) string {
+	rel := filepath.Clean(u.Path)
+	if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
+		if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
+			rel = r
+		}
+	}
+
+	// rel is cleaned from a rooted path, so ".." cannot climb out of
+	// f_iomBase here.
+	return filepath.Join(*f_iomBase, rel)
+}
+
 // cliPreprocess performs expansion on a single string and returns the update
 // string or an error.
 func cliPreprocess(v string) (string, error) {
 	// expand any ${var} or $var env variables
 	v = os.ExpandEnv(v)
 
-	if u, err := url.Parse(v); err == nil {
+	u, err := url.Parse(v)
+	if n := len("tar:"); len(v) >= n && strings.EqualFold(v[:n], "tar:") {
+		// the name of an archive, such as /a/100%.tar, can be an invalid URL
+		u, err = &url.URL{Scheme: "tar"}, nil
+	}
+
+	if err == nil {
 		switch u.Scheme {
 		case "file":
 			// iomeshage files are opaque ("file:name"). Leave "file://path",
@@ -526,18 +570,7 @@ func cliPreprocess(v string) (string, error) {
 		case "http", "https":
 			log.Debug("http/s preprocessor")
 
-			// Pick the destination once, the way iomHelper maps a path under
-			// f_iomBase, so the cache lookup and the download agree.
-			rel := filepath.Clean(u.Path)
-			if rel == *f_iomBase || strings.HasPrefix(rel, *f_iomBase+string(filepath.Separator)) {
-				if r, err := filepath.Rel(*f_iomBase, rel); err == nil {
-					rel = r
-				}
-			}
-
-			// rel is cleaned from a rooted path, so ".." cannot climb out of
-			// f_iomBase here.
-			dst := filepath.Join(*f_iomBase, rel)
+			dst := downloadPath(u)
 
 			// Check if we've already downloaded the file. On a single node,
 			// iomHelper succeeds whether or not the file exists.

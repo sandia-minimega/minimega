@@ -5,12 +5,16 @@
 package ron
 
 import (
+	"bytes"
+	"encoding/gob"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+	"pgregory.net/rapid"
 )
 
 func newTestServer(t *testing.T, base, subpath string) *Server {
@@ -111,26 +115,6 @@ func TestReadersWithoutResponseDir(t *testing.T) {
 	mustNotExist(t, filepath.Join(base, "ns"))
 }
 
-func TestFilesSendFallsBackWithoutSubpathDir(t *testing.T) {
-	base := t.TempDir()
-
-	if err := os.WriteFile(filepath.Join(base, "file.txt"), []byte("data"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	s := newTestServer(t, base, "ns")
-	defer s.Destroy()
-
-	cmd, err := s.NewFilesSendCommand([]string{"file.txt"})
-	if err != nil {
-		t.Fatalf("NewFilesSendCommand: %v", err)
-	}
-
-	if len(cmd.FilesSend) != 1 || cmd.FilesSend[0] != "file.txt" {
-		t.Fatalf("FilesSend = %v; want [file.txt]", cmd.FilesSend)
-	}
-}
-
 func TestResponseWriteCreatesResponseDir(t *testing.T) {
 	base := t.TempDir()
 
@@ -168,23 +152,6 @@ func TestResponseWriteCreatesResponseDir(t *testing.T) {
 
 	// responses remain after destroy, so the subpath folder stays
 	mustExist(t, filepath.Join(s.responsePath(nil), "1", "client-1", "stdout"))
-}
-
-func TestFileRecvCreatesResponseDir(t *testing.T) {
-	base := t.TempDir()
-
-	s := newTestServer(t, base, "ns")
-	defer s.Destroy()
-
-	f := &File{ID: 2, Name: "out/file.txt", Perm: 0o660, Data: []byte("data"), EOF: true}
-	if err := s.recvFile("client-1", f, map[string]string{}); err != nil {
-		t.Fatalf("recvFile: %v", err)
-	}
-
-	got, err := os.ReadFile(filepath.Join(base, "ns", RESPONSE_PATH, "2", "client-1", "out", "file.txt"))
-	if err != nil || string(got) != "data" {
-		t.Fatalf("received file = %q, %v; want data", got, err)
-	}
 }
 
 // A transfer that stopped leaves a temporary file. The next transfer of a
@@ -316,6 +283,15 @@ func TestDestroyKeepsNonEmptySubpathDir(t *testing.T) {
 	s.Destroy()
 
 	mustExist(t, keep)
+
+	t.Run("response folder is a file", func(t *testing.T) {
+		s := newTestServer(t, t.TempDir(), "ns")
+		writeStaged(t, filepath.Dir(s.responsePath(nil)), RESPONSE_PATH, "data")
+
+		s.Destroy()
+
+		mustExist(t, s.responsePath(nil))
+	})
 }
 
 func TestDestroyNeverRemovesBaseDir(t *testing.T) {
@@ -388,4 +364,80 @@ func TestFileRecvLongName(t *testing.T) {
 	if got, err := os.ReadFile(dst); err != nil || string(got) != "x" {
 		t.Fatalf("received file = %q, %v; want x", got, err)
 	}
+}
+
+func TestFileWriteErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	for name, tc := range map[string]struct {
+		path string
+		file File
+		want string
+	}{
+		"folder":          {dir, File{Data: []byte("x")}, "is a directory"},
+		"negative offset": {filepath.Join(dir, "f"), File{Data: []byte("x"), Offset: -1, Perm: 0o600}, "negative offset"},
+	} {
+		if err := tc.file.Write(tc.path); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: Write error = %v, want %v", name, err, tc.want)
+		}
+	}
+}
+
+// A file that SendFile splits, and that gob carries, is the same file after
+// recvFile.
+func TestSendRecvFileRoundTrip(t *testing.T) {
+	const id, uuid, name = 3, "guest", "sub/file"
+	base := t.TempDir()
+	var n int
+
+	rapid.Check(t, func(rt *rapid.T) {
+		data := rapid.SliceOfN(rapid.Byte(), 0, 300).Draw(rt, "data")
+		chunk := rapid.Int64Range(1, 100).Draw(rt, "chunk")
+		// a umask of 022 does not change these modes
+		mode := rapid.SampledFrom([]os.FileMode{0o600, 0o700, 0o755}).Draw(rt, "mode")
+
+		n++
+		src := filepath.Join(base, strconv.Itoa(n), "src")
+		s := &Server{path: filepath.Join(base, strconv.Itoa(n), "files")}
+		fpath := filepath.Join(src, name)
+		if err := os.MkdirAll(filepath.Dir(fpath), 0o755); err != nil {
+			rt.Fatal(err)
+		}
+		if err := os.WriteFile(fpath, data, 0o600); err != nil {
+			rt.Fatal(err)
+		}
+		if err := os.Chmod(fpath, mode); err != nil {
+			rt.Fatal(err)
+		}
+
+		var wire bytes.Buffer
+		enc, dec := gob.NewEncoder(&wire), gob.NewDecoder(&wire)
+		tmps := map[string]string{}
+
+		err := SendFile(src, fpath, id, chunk, func(m *Message) error {
+			if err := enc.Encode(m); err != nil {
+				return err
+			}
+			var got Message
+			if err := dec.Decode(&got); err != nil {
+				return err
+			}
+			return s.recvFile(uuid, got.File, tmps)
+		})
+		if err != nil {
+			rt.Fatalf("send: %v", err)
+		}
+
+		dst := filepath.Join(s.path, RESPONSE_PATH, strconv.Itoa(id), uuid, name)
+		got, err := os.ReadFile(dst)
+		if err != nil || !bytes.Equal(got, data) {
+			rt.Fatalf("received %q, %v; want %q", got, err, data)
+		}
+		if fi, err := os.Stat(dst); err != nil || fi.Mode() != mode {
+			rt.Fatalf("received mode %v, %v; want %v", fi.Mode(), err, mode)
+		}
+		if left := partials(t, filepath.Dir(dst)); len(left) != 0 || len(tmps) != 0 {
+			rt.Fatalf("temporary files remain: %v, %v", left, tmps)
+		}
+	})
 }

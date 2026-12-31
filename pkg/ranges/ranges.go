@@ -48,8 +48,12 @@ func (r *Range) SplitRange(s string) ([]string, error) {
 
 	if !strings.HasPrefix(s, "[") {
 		// assume they just handed us "kn1" or similar
-		if _, err := strconv.Atoi(s); err != nil {
+		n, err := strconv.Atoi(s)
+		if err != nil {
 			return nil, errors.New("invalid range specification")
+		}
+		if n < r.Min || n > r.Max {
+			return nil, fmt.Errorf("value of out range: %v", n)
 		}
 
 		return []string{r.Prefix + s}, nil

@@ -138,7 +138,7 @@ run `minimega -e read /path/to/script.mm` (see
 | `-port` | `9000` | mesh port (TCP for connections, UDP for discovery) |
 | `-broadcast` | `255.255.255.255` | broadcast address for discovery |
 | `-msa` | `10` | mesh state announcement period in seconds |
-| `-headnode` | | mesh node to send all logs to and fetch all files from |
+| `-headnode` | | mesh node to send all logs to and, with `-hashfiles`, to fetch files from |
 | `-vlanrange` | `101-4096` | VLAN range allocated to namespaces |
 | `-cgroup` | `/sys/fs/cgroup` | cgroup mount used for containers |
 | `-hashfiles` | `false` | hash files served by the file API |

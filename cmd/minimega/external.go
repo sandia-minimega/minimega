@@ -118,7 +118,7 @@ func checkExternal() error {
 	// Android runtime is optional and only checked when Android appears configured
 	if androidConfiguredAny() {
 		for _, ns := range namespaces {
-			cfg := ns.vmConfig.AndroidConfig
+			cfg := ns.activeVMConfig().AndroidConfig
 			if !androidConfigured(cfg) {
 				continue
 			}

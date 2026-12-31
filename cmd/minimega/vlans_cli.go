@@ -239,8 +239,7 @@ func cliVLANsBlacklist(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			return errors.New("expected integer VLAN")
 		}
 
-		vlans.Blacklist(vlan)
-		return nil
+		return vlans.Blacklist(vlan)
 	}
 
 	// Must want to display the blacklisted VLANs
@@ -377,7 +376,7 @@ func (n *Namespace) vmInfoCommands() ([]string, []*minicli.Command) {
 
 	// Mesh routing skips hosts without a route, so record the expected hosts
 	var peers []string
-	for host := range n.Hosts {
+	for host := range n.hostSet() {
 		if host != hostname {
 			peers = append(peers, host)
 		}

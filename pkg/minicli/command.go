@@ -40,6 +40,9 @@ type Command struct {
 	// exact tracks whether the command was formed from prefixes or not, can be
 	// used to break ties if there is ambiguity.
 	exact bool
+
+	// pattern that the command matched
+	pattern string
 }
 
 func newCommand(call CLIFunc) *Command {

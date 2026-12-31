@@ -266,7 +266,7 @@ func (c NetConfigs) String() string {
 
 func (c NetConfigs) WriteConfig(w io.Writer) error {
 	if len(c) > 0 {
-		_, err := fmt.Fprintf(w, "vm config networks %v\n", c)
+		_, err := fmt.Fprintf(w, "vm config networks %v\n", quoteArgs(c))
 		return err
 	}
 
@@ -327,7 +327,8 @@ func (b BondConfig) String() string {
 
 	if !b.Fallback {
 		parts = append(parts, b.LACP, "no-lacp-fallback")
-	} else if b.LACP != defaultLACP {
+	} else if b.LACP != defaultLACP || len(b.Interfaces) == 1 {
+		// ParseBondConfig wants three fields, also for one interface
 		parts = append(parts, b.LACP)
 	}
 
@@ -477,7 +478,7 @@ func ParseBondConfig(spec string) (*BondConfig, error) {
 
 	for i, iface := range ifaces {
 		idx, err := strconv.Atoi(iface)
-		if err != nil {
+		if err != nil || idx < 0 {
 			return nil, fmt.Errorf("invalid interface index %s provided in bondspec", iface)
 		}
 

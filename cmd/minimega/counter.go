@@ -4,9 +4,13 @@
 
 package main
 
+import "sync"
+
 type Counter struct {
 	vals chan int
+	skip chan int
 	done chan bool
+	stop sync.Once
 }
 
 // NewCounter creates a channel of IDs and a goroutine to populate the channel
@@ -15,15 +19,19 @@ type Counter struct {
 func NewCounter() *Counter {
 	res := Counter{
 		vals: make(chan int),
+		skip: make(chan int),
 		done: make(chan bool),
 	}
 
 	go func() {
 		defer close(res.vals)
 
-		for i := 0; ; i++ {
+		for i := 0; ; {
 			select {
 			case res.vals <- i:
+				i++
+			case n := <-res.skip:
+				i = max(i, n)
 			case <-res.done:
 				return
 			}
@@ -39,8 +47,16 @@ func (c *Counter) Next() int {
 	return <-c.vals
 }
 
-// Stop terminates a counter. Should only be called once otherwise it will
-// cause a panic.
+// SkipTo advances the counter so that the next value is at least n. It does
+// nothing after Stop.
+func (c *Counter) SkipTo(n int) {
+	select {
+	case c.skip <- n:
+	case <-c.done:
+	}
+}
+
+// Stop terminates a counter. It is safe to call more than once.
 func (c *Counter) Stop() {
-	close(c.done)
+	c.stop.Do(func() { close(c.done) })
 }
