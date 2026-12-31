@@ -5,9 +5,8 @@
 package main
 
 import (
-	"io/ioutil"
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	"github.com/sandia-minimega/minimega/v2/internal/vmconfig"
@@ -19,59 +18,64 @@ import (
 // variable into a bash script under /tmp of the build directory, and then
 // executing it with bash inside of a chroot. Post build commands are executed
 // in depth-first order.
-func PostBuildCommands(buildPath string, c vmconfig.Config) error {
+func PostBuildCommands(buildPath string, c vmconfig.Config) (err error) {
 	if len(c.Postbuilds) == 0 {
 		return nil
 	}
 
 	// mount /dev and /proc inside the chroot
 	proc := filepath.Join(buildPath, "proc")
-	if err := exec.Command("mount", "-t", "proc", "none", proc).Run(); err != nil {
+	mount := job{program: "mount", args: []string{"-t", "proc", "none", proc}, out: log.INFO, err: log.INFO}
+	if err := mount.run(); err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := exec.Command("umount", proc).Run(); err != nil {
-			log.Error("unable to umount: %v", err)
-		}
-	}()
+	defer func() { err = errors.Join(err, unmount(proc)) }()
 
 	dev := filepath.Join(buildPath, "dev")
-	if err := exec.Command("mount", "-o", "bind", "/dev", dev).Run(); err != nil {
+	mount.args = []string{"-o", "bind", "/dev", dev}
+	if err := mount.run(); err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := exec.Command("umount", dev).Run(); err != nil {
-			log.Error("unable to umount: %v", err)
-		}
-	}()
+	defer func() { err = errors.Join(err, unmount(dev)) }()
+
+	// otherwise unmount also unmounts what the host later mounts below /dev
+	mount.args = []string{"--make-private", dev}
+	if err := mount.run(); err != nil {
+		return err
+	}
+
+	// symlinks in the image can point to host files
+	image, err := os.OpenRoot(buildPath)
+	if err != nil {
+		return err
+	}
+	defer image.Close()
 
 	for _, pb := range c.Postbuilds {
 		log.Debugln("postbuild:", pb)
 
-		tmpfile := buildPath + "/tmp/postbuild.bash"
-
-		ioutil.WriteFile(tmpfile, []byte(pb), 0770)
-
-		p := process("chroot")
-		cmd := exec.Command(p, buildPath, "/bin/bash", "/tmp/postbuild.bash")
-		stdout, err := cmd.StdoutPipe()
+		f, err := image.OpenFile("tmp/postbuild.bash", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0770)
 		if err != nil {
 			return err
 		}
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
+		_, err = f.WriteString(pb)
+		if err := errors.Join(err, f.Close()); err != nil {
 			return err
 		}
-		log.LogAll(stdout, log.INFO, "postbuild")
-		log.LogAll(stderr, log.ERROR, "postbuild")
 
-		err = cmd.Run()
-		if err != nil {
+		chroot := job{
+			program: "chroot",
+			args:    []string{buildPath, "/bin/bash", "/tmp/postbuild.bash"},
+			name:    "postbuild",
+			out:     log.INFO,
+			err:     log.ERROR,
+		}
+		if err := chroot.run(); err != nil {
 			return err
 		}
-		os.Remove(tmpfile)
+		image.Remove("tmp/postbuild.bash")
 	}
 	return nil
 }

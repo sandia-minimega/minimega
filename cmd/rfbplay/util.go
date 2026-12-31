@@ -15,36 +15,12 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-func ReadPixel(reader io.Reader) (pixel color.RGBA, err error) {
-	var n int
-
-	bytesPerPixel := pixelFormat.BitsPerPixel / uint8(8)
-	buf := make([]byte, bytesPerPixel)
-
-	n, err = io.ReadFull(reader, buf)
-	if err != nil {
-		return
-	} else if uint8(n) != bytesPerPixel {
-		return pixel, fmt.Errorf("unable to read full pixel from reader (%d/%d)", n, bytesPerPixel)
-	}
-
-	var raw uint32
-	if pixelFormat.BigEndianFlag != 0 {
-		raw = binary.BigEndian.Uint32(buf)
-	} else {
-		raw = binary.LittleEndian.Uint32(buf)
-	}
-
-	if pixelFormat.TrueColorFlag != 0 {
-		pixel.R = uint8((raw >> uint32(pixelFormat.RedShift)) & uint32(pixelFormat.RedMax))
-		pixel.G = uint8((raw >> uint32(pixelFormat.GreenShift)) & uint32(pixelFormat.GreenMax))
-		pixel.B = uint8((raw >> uint32(pixelFormat.BlueShift)) & uint32(pixelFormat.BlueMax))
-		pixel.A = 255
-	} else {
-		return pixel, errors.New("mama never taught me how to decode untrue colors")
-	}
-
-	return
+// ReadPixel reads a pixel in the format that the minimega recorder sets: 4
+// bytes with blue, green, red, and an unused byte.
+func ReadPixel(reader io.Reader) (color.RGBA, error) {
+	var b [4]byte
+	_, err := io.ReadFull(reader, b[:])
+	return color.RGBA{b[2], b[1], b[0], 255}, err
 }
 
 // maxRectDim is the largest X+Width and Y+Height of a rectangle. The canvas

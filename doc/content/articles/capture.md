@@ -110,10 +110,13 @@ minimega$ capture netflow bridge mega_bridge udp collector.example.org:2055
 minimega$ .columns bridge,type,interface,mode,compress,path capture
 bridge      | type    | interface | mode  | compress | path
 mega_bridge | netflow |           | ascii | true     | /tmp/minimega/files/flows.nf
-mega_bridge | netflow |           | ascii | true     | udp:collector.example.org:2055
+mega_bridge | netflow |           | ascii | false    | udp:collector.example.org:2055
 ```
 
 When minimega creates a writer, it reads `mode` and `gzip`, and the listing shows them for each writer. `capture netflow timeout <seconds>` sets the active-flow timeout, 10 seconds by default. After this time, a long conversation is emitted as a record and started afresh. Open vSwitch keeps one netflow object for each bridge, so everything on that bridge shares the timeout. `capture netflow delete bridge <bridge>` or `... bridge all` stops the writers, and `clear capture netflow` stops them all.
+
+!!! warning "The netflow port is open to other hosts"
+    The UDP port of a netflow capture listens on every address of the host with no authentication, so any host that reaches it can add records to the capture. Firewall the port if untrusted hosts can reach it. The `targets` column of `ovs-vsctl list NetFlow` shows the port.
 
 Raw files are the compact form. The example above writes gzip-compressed text, which you can read with `zcat flows.nf`. To convert a raw file to text on any machine, use `nfcat`, which ships with minimega. For a raw file that you wrote with `gzip true`, add `-gunzip`:
 
@@ -206,6 +209,8 @@ listening on eth0, link-type EN10MB (Ethernet), capture size 262144 bytes
 ```
 
 To remove mirrors, use `clear tap mirror <destination tap>`, `clear tap mirror <vm> <index or all>`, or `clear tap mirror` for all of them. `clear tap` removes them together with the host taps.
+
+`vm net connect`, `vm net disconnect`, and `vm net bond` on the source or destination interface delete the mirror, so create it again after `vm net connect`. An interface in a bond cannot have a mirror.
 
 `bridge mirrors` lists the Open vSwitch mirrors on the bridges of the host, and `bridge mirrors <bridge>` lists those of one bridge. Open vSwitch applies at most 32 mirrors on a bridge. Tap mirrors, bridge captures, and namespace captures share that limit, and minimega refuses a new mirror on a bridge that has 32. At startup and in `nuke`, minimega removes the mirrors of a minimega process on the host that no longer runs. With `-recover`, it keeps the tap mirrors of the recovered taps. It cannot check a minimega process in another PID namespace, such as another container, so it keeps the mirrors of that process. See [`bridge`](../reference/minimega.md#bridge).
 

@@ -100,8 +100,8 @@ func processCommand(cmd *ron.Command, s *session) {
 	// do not run a command without the files it needs
 	if len(cmd.Command) != 0 && !failed {
 		resp.Stdout, resp.Stderr, resp.ExitCode = runCommand(cmd)
-		// don't record exit code if this is a background command
-		resp.RecordExitCode = !cmd.Background
+		// don't record exit code if this is a background command that started
+		resp.RecordExitCode = !cmd.Background || resp.ExitCode != 0
 	}
 
 	if cmd.ConnTest != nil && !failed {
@@ -109,7 +109,7 @@ func processCommand(cmd *ron.Command, s *session) {
 	}
 
 	if len(cmd.FilesRecv) != 0 {
-		if err := sendFiles(cmd.ID, cmd.FilesRecv); err != nil {
+		if err := sendFiles(cmd.ID, cmd.FilesRecv, s); err != nil {
 			log.Errorln(err)
 			failResponse(resp, err)
 		}
@@ -184,13 +184,13 @@ func runCommand(c *ron.Command) (string, string, int) {
 		pStdin, err := cmd.StdinPipe()
 		if err != nil {
 			log.Errorln(err)
-			return "", "", -1
+			return "", err.Error(), -1
 		}
 
 		cStdin, err := NewPlumberReader(c.Stdin)
 		if err != nil {
 			log.Errorln(err)
-			return "", "", -1
+			return "", err.Error(), -1
 		}
 
 		go func() {
@@ -300,7 +300,7 @@ func runCommand(c *ron.Command) (string, string, int) {
 		pw, err := forward(c.Stdout)
 		if err != nil {
 			log.Errorln(err)
-			return stop("")
+			return stop(err.Error())
 		}
 		cmd.Stdout = pw
 	} else if !c.Background {
@@ -309,7 +309,7 @@ func runCommand(c *ron.Command) (string, string, int) {
 		pw, err := capture(&bufout)
 		if err != nil {
 			log.Errorln(err)
-			return stop("")
+			return stop(err.Error())
 		}
 		cmd.Stdout = pw
 	}
@@ -318,14 +318,14 @@ func runCommand(c *ron.Command) (string, string, int) {
 		pw, err := forward(c.Stderr)
 		if err != nil {
 			log.Errorln(err)
-			return stop("")
+			return stop(err.Error())
 		}
 		cmd.Stderr = pw
 	} else if !c.Background {
 		pw, err := capture(&buferr)
 		if err != nil {
 			log.Errorln(err)
-			return stop("")
+			return stop(err.Error())
 		}
 		cmd.Stderr = pw
 	}

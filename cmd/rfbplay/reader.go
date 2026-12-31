@@ -24,6 +24,7 @@ type RecordingReader struct {
 	buf     bytes.Buffer
 	err     error
 	elapsed time.Duration
+	tight   [4]tightStream
 }
 
 func NewRecordingReader(r *bufio.Reader) *RecordingReader {
@@ -67,6 +68,9 @@ func (r *RecordingReader) readChunk() error {
 	}
 
 	written, err := io.CopyN(&r.buf, r.reader, int64(n))
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF // the file ends inside the chunk
+	}
 	if err != nil {
 		return err
 	}

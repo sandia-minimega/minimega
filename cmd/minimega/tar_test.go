@@ -293,15 +293,15 @@ func TestQueueRecordsFilesystemTar(t *testing.T) {
 	config := NewVMConfig()
 	config.FilesystemPath = fs
 
-	if _, err := n.Queue("c1", CONTAINER, config); err != nil {
+	if _, _, err := n.Queue("c1", CONTAINER, config); err != nil {
 		t.Fatalf("Queue container: %v", err)
 	}
-	if _, err := n.Queue("k1", KVM, config); err != nil {
+	if _, _, err := n.Queue("k1", KVM, config); err != nil {
 		t.Fatalf("Queue kvm: %v", err)
 	}
 
 	config.FilesystemPath = filepath.Join(dir, "elsewhere")
-	if _, err := n.Queue("c2", CONTAINER, config); err != nil {
+	if _, _, err := n.Queue("c2", CONTAINER, config); err != nil {
 		t.Fatalf("Queue container: %v", err)
 	}
 

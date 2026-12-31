@@ -7,27 +7,15 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	"github.com/google/go-cmp/cmp"
 )
-
-func TestHostInfoKeysQemuLast(t *testing.T) {
-	if got := hostInfoKeys[len(hostInfoKeys)-1]; got != "qemu" {
-		t.Errorf("last host info key = %q, want %q", got, "qemu")
-	}
-}
-
-func TestHostStatsPrintQemu(t *testing.T) {
-	h := &HostStats{QEMU: "11.1.3"}
-
-	if got := h.Print("qemu"); got != "11.1.3" {
-		t.Errorf("Print(qemu) = %q, want %q", got, "11.1.3")
-	}
-}
 
 func TestHostStatsPrintAllKeys(t *testing.T) {
 	h := &HostStats{QEMU: "11.1.3"}
@@ -42,17 +30,6 @@ func TestHostStatsPrintAllKeys(t *testing.T) {
 		if h.Print(k) == "???" {
 			t.Errorf("Print(%q) is not handled", k)
 		}
-	}
-}
-
-func TestHostQemuPattern(t *testing.T) {
-	c, err := minicli.Compile("host qemu")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !c.BoolArgs["qemu"] {
-		t.Errorf("BoolArgs = %v, want qemu", c.BoolArgs)
 	}
 }
 
@@ -190,5 +167,77 @@ func TestProcessWrapperContextTimeout(t *testing.T) {
 
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("processWrapperContext returned after %v, want the timeout", d)
+	}
+}
+
+// vmTHostProc makes the statistics of the host come from files.
+func vmTHostProc(t *testing.T, files map[string]string) {
+	t.Helper()
+
+	old := hostProc
+	hostProc = t.TempDir()
+	t.Cleanup(func() { hostProc = old })
+	for name, s := range files {
+		if err := os.WriteFile(filepath.Join(hostProc, name), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHostCommand(t *testing.T) {
+	ns := vmcTNamespace(t)
+	vmTHostProc(t, map[string]string{
+		"loadavg": "0.31 0.28 0.24 1/309 21658\n",
+		"uptime":  "3661.50 9287.55\n",
+		"meminfo": "MemTotal: 8388608 kB\nMemFree: 1048576 kB\nMemAvailable: 1 kB\nBuffers: 1048576 kB\nCached: 2097152 kB\nSwapCached: 7 kB\n",
+	})
+
+	oldQemu := hostQemu
+	hostQemu = &versionCache{probe: func() ([]int, error) { return []int{11, 1, 3}, nil }}
+	t.Cleanup(func() { hostQemu = oldQemu })
+
+	want := map[string]string{"qemu": "11.1.3", "name": hostname, "load": "0.31 0.28 0.24", "uptime": "1h1m1.5s", "memtotal": "8192", "memused": "4096"}
+	all := runCmdOK(t, ns, "host")[0]
+	// phenix and scripts read the columns by position
+	header := []string{"cpus", "load", "memused", "memtotal", "rx", "tx", "vms", "vmlimit", "androidvms", "cpucommit", "memcommit", "netcommit", "uptime", "qemu"}
+	if diff := cmp.Diff(header, all.Header); diff != "" {
+		t.Errorf("columns (-want +got):\n%s", diff)
+	}
+	for i, k := range all.Header {
+		if v, ok := want[k]; ok && all.Tabular[0][i] != v {
+			t.Errorf("column %v = %q, want %q", k, all.Tabular[0][i], v)
+		}
+	}
+	for k, v := range want {
+		if got := runCmdOK(t, ns, "host "+k)[0]; got.Response != v || got.Tabular != nil {
+			t.Errorf("host %v = %q and rows %q, want %q", k, got.Response, got.Tabular, v)
+		}
+	}
+	if got := (&HostStats{}).Print("nosuch"); got != "???" {
+		t.Errorf("unknown field = %q", got)
+	}
+}
+
+func TestHostStatsErrors(t *testing.T) {
+	load := func() error { _, err := hostLoad(); return err }
+	mem := func() error { _, _, err := hostStatsMemory(); return err }
+	uptime := func() error { _, err := hostUptime(); return err }
+
+	for _, tc := range []struct {
+		file, in, err string
+		read          func() error
+	}{
+		{"loadavg", "0.31 0.28", "could not read loadavg", load},
+		{"uptime", "1", "malformed uptime", uptime},
+		{"uptime", "a b", "invalid duration", uptime},
+		{"meminfo", "MemTotal: x kB", "cannot parse meminfo MemTotal", mem},
+		{"meminfo", "MemFree: x kB", "cannot parse meminfo MemFree", mem},
+		{"meminfo", "Buffers: x kB", "cannot parse meminfo Buffers", mem},
+		{"meminfo", "Cached: x kB", "cannot parse meminfo Cached", mem},
+	} {
+		vmTHostProc(t, map[string]string{tc.file: tc.in})
+		wantErr(t, tc.read(), tc.err)
+		vmTHostProc(t, nil)
+		wantErr(t, tc.read(), "no such file")
 	}
 }

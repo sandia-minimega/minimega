@@ -12,8 +12,11 @@ import (
 	"math/rand"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/iomeshage"
@@ -52,16 +55,32 @@ type meshageVMResponse struct {
 	TID    int32    // unique ID for command/response pair
 }
 
+// meshNode has the methods of meshage.Node that minimega uses after startup.
+type meshNode interface {
+	Name() string
+	Mesh() map[string][]string
+	BroadcastRecipients() []string
+	Broadcast(body interface{}) ([]string, error)
+	Set(recipients []string, body interface{}) ([]string, error)
+	Dial(addr string) error
+	Hangup(host string) error
+	GetDegree() uint
+	SetDegree(degree uint)
+	Dot() string
+}
+
 var (
-	meshageNode     *meshage.Node
-	meshageMessages chan *meshage.Message
+	meshageNode meshNode
 
-	meshageCommandChan    = make(chan *meshage.Message, 1024)
-	meshageResponseChan   = make(chan *meshage.Message, 1024)
-	meshageVMLaunchChan   = make(chan *meshage.Message, 1024)
-	meshageVMResponseChan = make(chan *meshage.Message, 1024)
+	meshageCommandChan  = make(chan *meshage.Message, 1024)
+	meshageResponseChan = make(chan *meshage.Message, 1024)
+	meshageVMLaunchChan = make(chan *meshage.Message, 1024)
 
-	meshageTimeout = time.Duration(math.MaxInt64) // default is no timeout
+	meshageTimeout atomic.Int64 // a time.Duration, 0 is no timeout
+
+	// meshageVMWaiters has the channel of each waiting launch, by TID
+	meshageVMWaiters     = map[int32]chan meshageVMResponse{}
+	meshageVMWaitersLock sync.Mutex
 )
 
 func init() {
@@ -78,27 +97,56 @@ func init() {
 }
 
 func meshageStart(host, namespace string, degree, msaTimeout uint, broadcastIP string, port int) error {
+	// 0 seconds makes the mesh loops spin. internal/meshage doubles the timeout
+	// for its deadlines, so twice maxMSATimeout must fit in a time.Duration.
+	const maxMSATimeout = uint64(math.MaxInt64 / int64(2*time.Second))
+
+	if msaTimeout == 0 {
+		return errors.New("invalid MSA timeout 0 for meshage: -msa must be at least 1")
+	}
+	if uint64(msaTimeout) > maxMSATimeout {
+		return fmt.Errorf("invalid MSA timeout %d for meshage: -msa must be at most %d", msaTimeout, maxMSATimeout)
+	}
+
+	// the mesh can launch VMs before recoverState recovers the old ones
+	if *f_recover {
+		if err := reserveVMIDs(); err != nil {
+			return fmt.Errorf("unable to reserve the IDs of previous vms: %w", err)
+		}
+	}
+
 	bip := net.ParseIP(broadcastIP)
 	if bip == nil {
 		return fmt.Errorf("invalid broadcast IP %s for meshage", broadcastIP)
 	}
 
-	meshageNode, meshageMessages = meshage.NewNode(host, namespace, degree, bip, port, version.Revision)
+	node, messages := meshage.NewNode(host, namespace, degree, bip, port, version.Revision)
 
-	meshageNode.Snoop = meshageSnooper
+	node.SetMSATimeout(msaTimeout)
 
-	meshageNode.SetMSATimeout(msaTimeout)
+	return meshageServe(node, &node.Snoop, messages)
+}
 
-	go meshageMux()
+// meshageServe starts the handlers for the messages of node. The loops start
+// last, because a peer can send a message immediately.
+func meshageServe(node meshNode, snoop *func(*meshage.Message), messages <-chan *meshage.Message) error {
+	meshageNode = node
+
+	if err := iomeshageStart(node); err != nil {
+		return err
+	}
+	*snoop = meshageSnooper // it needs iom
+	plumberStart(node)
+
+	go meshageMux(messages)
 	go meshageHandler()
 	go meshageVMLauncher()
 
-	return iomeshageStart(meshageNode)
+	return nil
 }
 
-func meshageMux() {
-	for {
-		m := <-meshageMessages
+func meshageMux(messages <-chan *meshage.Message) {
+	for m := range messages {
 		switch m.Body.(type) {
 		case meshageCommand:
 			meshageCommandChan <- m
@@ -107,7 +155,7 @@ func meshageMux() {
 		case meshageVMLaunch:
 			meshageVMLaunchChan <- m
 		case meshageVMResponse:
-			meshageVMResponseChan <- m
+			meshageVMDeliver(m.Body.(meshageVMResponse))
 		case iomeshage.Message:
 			iom.Messages <- m
 		case miniplumber.Message:
@@ -164,6 +212,16 @@ func meshageSnooper(m *meshage.Message) {
 // responses will be sent to. This is non-blocking -- the channel is created
 // and then returned after a couple of sanity checks.
 func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, error) {
+	return meshageSendWithin(c, hosts, 0)
+}
+
+// errMeshageBusy is the error of meshageSendWithin when another command waits for
+// its responses for longer than the limit.
+var errMeshageBusy = errors.New("mesh is busy with another command")
+
+// meshageSendWithin is meshageSend with a limit on the wait for other commands
+// and for each response, even with no mesh timeout. 0 is no limit.
+func meshageSendWithin(c *minicli.Command, hosts string, limit time.Duration) (<-chan minicli.Responses, error) {
 	recipients, err := ranges.SplitList(hosts)
 	if err != nil {
 		return nil, err
@@ -180,7 +238,23 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 		}
 	}
 
-	meshageCommandLock.Lock()
+	// a host listed twice sends only one response
+	seen := map[string]bool{}
+	recipients = slices.DeleteFunc(recipients, func(r string) bool {
+		twice := seen[r]
+		seen[r] = true
+		return twice
+	})
+
+	if limit == 0 {
+		meshageCommandLock.Lock()
+	} else {
+		for end := time.Now().Add(limit); !meshageCommandLock.TryLock(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				return nil, errMeshageBusy
+			}
+		}
+	}
 	out := make(chan minicli.Responses)
 
 	// Build a mesh command from the command, assigning a random ID
@@ -202,18 +276,37 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 		// host -> response
 		resps := map[string]*minicli.Response{}
 
+		away := meshageAway{}
+		poll := time.NewTicker(meshageAwayPoll)
+		defer poll.Stop()
+
+		// only a response restarts the timeout, not a poll of the mesh
+		expired := meshageExpiredWithin(limit)
+
 		// wait on a response from each recipient
 	recvLoop:
 		for len(resps) < len(recipients) {
 			select {
 			case resp := <-meshageResponseChan:
+				expired = meshageExpiredWithin(limit)
+
 				body := resp.Body.(meshageResponse)
 				if body.TID != meshageID {
 					log.Warn("invalid TID from response channel: %d", body.TID)
 				} else {
 					resps[body.Host] = &body.Response
 				}
-			case <-time.After(meshageTimeout):
+			case <-poll.C:
+				mesh := meshageNode.Mesh()
+				for _, host := range recipients {
+					if resps[host] == nil && away.left(host, mesh) {
+						resps[host] = &minicli.Response{
+							Host:  host,
+							Error: meshageLeft,
+						}
+					}
+				}
+			case <-expired:
 				// Didn't hear back from any node within the timeout
 				break recvLoop
 			}
@@ -227,7 +320,7 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 			} else if host != hostname {
 				resp = append(resp, &minicli.Response{
 					Host:  host,
-					Error: "timed out",
+					Error: meshageTimedOut,
 				})
 			}
 		}
@@ -236,6 +329,54 @@ func meshageSend(c *minicli.Command, hosts string) (<-chan minicli.Responses, er
 	}()
 
 	return out, nil
+}
+
+// The errors of meshageSend for a host that did not answer. The host may still
+// run the command.
+const (
+	meshageTimedOut = "timed out"
+	meshageLeft     = "left the mesh before it answered"
+)
+
+// meshageNoAnswer returns true for the errors above.
+func meshageNoAnswer(err string) bool {
+	return err == meshageTimedOut || err == meshageLeft
+}
+
+// A command polls the mesh every meshageAwayPoll, and waits at least
+// meshageAwayMin for a host that is away. Tests make them shorter.
+var (
+	meshageAwayPoll = 10 * time.Second
+	meshageAwayMin  = time.Minute
+)
+
+// meshageAwayLimit returns how long a command waits for a host that is away. A
+// host can need 4.5 MSA periods to come back after its link breaks.
+func meshageAwayLimit() time.Duration {
+	const periods = 5
+
+	// -msa can be too large for this product
+	msa := min(uint64(*f_msaTimeout), uint64(math.MaxInt64/(periods*time.Second)))
+
+	return max(meshageAwayMin, periods*time.Duration(msa)*time.Second)
+}
+
+// meshageAway has the hosts that are not in the mesh, with the time that each
+// was first found missing.
+type meshageAway map[string]time.Time
+
+// left returns true once host has been missing from mesh for the limit.
+func (a meshageAway) left(host string, mesh map[string][]string) bool {
+	if _, ok := mesh[host]; ok {
+		delete(a, host)
+		return false
+	}
+
+	if _, ok := a[host]; !ok {
+		a[host] = time.Now()
+	}
+
+	return time.Since(a[host]) >= meshageAwayLimit()
 }
 
 // meshageLaunchResponse wraps a remote launch response up into a
@@ -256,44 +397,115 @@ func meshageLaunch(host, namespace string, queued *QueuedVMs) <-chan minicli.Res
 	out := make(chan minicli.Responses)
 
 	to := []string{host}
+	tid, answer := meshageVMWait()
 	msg := meshageVMLaunch{
 		QueuedVMs: queued,
 		Namespace: namespace,
-		TID:       rand.Int31(),
+		TID:       tid,
 		From:      hostname,
 	}
 
 	go func() {
 		defer close(out)
+		defer meshageVMForget(tid)
 
-		if _, err := meshageNode.Set(to, msg); err != nil {
+		sent, err := meshageNode.Set(to, msg)
+		if err == nil && len(sent) == 0 {
+			// the mesh skips a host that left, so no response comes
+			err = fmt.Errorf("no route to host: %v", host)
+		}
+		if err != nil {
 			out <- errResp(err)
 			return
 		}
 
 		log.Info("VM schedule sent to %v, waiting on response", host)
 
-		for {
-			// wait on a response from the client
-			select {
-			case resp := <-meshageVMResponseChan:
-				body := resp.Body.(meshageVMResponse)
-				if body.TID != msg.TID {
-					// put it back for another goroutine to pick up...
-					meshageVMResponseChan <- resp
-				} else {
-					resp := meshageLaunchResponse(host, queued, body)
+		away := meshageAway{}
+		poll := time.NewTicker(meshageAwayPoll)
+		defer poll.Stop()
 
-					out <- minicli.Responses{resp}
+		// a poll of the mesh does not restart the timeout
+		expired := meshageExpired()
+
+		// wait on a response from the client
+		for {
+			select {
+			case body := <-answer:
+				out <- minicli.Responses{meshageLaunchResponse(host, queued, body)}
+				return
+			case <-poll.C:
+				if away.left(host, meshageNode.Mesh()) {
+					out <- errResp(fmt.Errorf("%v %v", host, meshageLeft))
 					return
 				}
-			case <-time.After(meshageTimeout):
-				// Didn't hear back from any node within the timeout
-				log.Error("timed out waiting for %v to launch VMs", host)
+			case <-expired:
+				// Didn't hear back from the node within the timeout
+				out <- errResp(fmt.Errorf("timed out waiting for %v to launch VMs", host))
 				return
 			}
 		}
 	}()
 
 	return out
+}
+
+// meshageVMWait returns a new TID and the channel that gets its response, until
+// meshageVMForget.
+func meshageVMWait() (int32, <-chan meshageVMResponse) {
+	meshageVMWaitersLock.Lock()
+	defer meshageVMWaitersLock.Unlock()
+
+	for {
+		tid := rand.Int31()
+		if _, ok := meshageVMWaiters[tid]; !ok {
+			c := make(chan meshageVMResponse, 1)
+			meshageVMWaiters[tid] = c
+			return tid, c
+		}
+	}
+}
+
+func meshageVMForget(tid int32) {
+	meshageVMWaitersLock.Lock()
+	defer meshageVMWaitersLock.Unlock()
+
+	delete(meshageVMWaiters, tid)
+}
+
+// meshageVMDeliver gives resp to the launch that waits for it. It does not block.
+func meshageVMDeliver(resp meshageVMResponse) {
+	meshageVMWaitersLock.Lock()
+	c, ok := meshageVMWaiters[resp.TID]
+	meshageVMWaitersLock.Unlock()
+
+	if !ok {
+		log.Warn("no launch waits for the response with TID %d", resp.TID)
+		return
+	}
+
+	// the channel has room for one response
+	select {
+	case c <- resp:
+	default:
+	}
+}
+
+// meshageExpired returns a channel that gets a value after the mesh timeout.
+func meshageExpired() <-chan time.Time {
+	if d := meshageTimeout.Load(); d != 0 {
+		return time.After(time.Duration(d))
+	}
+
+	return nil
+}
+
+// meshageExpiredWithin is meshageExpired, capped at limit. A limit of 0 is no
+// limit.
+func meshageExpiredWithin(limit time.Duration) <-chan time.Time {
+	if d := time.Duration(meshageTimeout.Load()); limit != 0 && (d == 0 || limit < d) {
+		return time.After(limit)
+	}
+
+	return meshageExpired()
 }

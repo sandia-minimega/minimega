@@ -25,7 +25,7 @@ services:
     init: true
     restart: unless-stopped
     # minimega stops its VMs before it exits.
-    stop_grace_period: 30s
+    stop_grace_period: 60s
     environment:
       # Write the log to the mounted directory. Other MM_*, MINIWEB_*, and
       # OVS_* variables also go here.

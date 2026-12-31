@@ -19,7 +19,7 @@ import (
 
 func requireDiskImageTests(t *testing.T) {
 	t.Helper()
-	testenv.RequirePrivileged(t, "qemu-img", "qemu-nbd", "sfdisk", "mkfs.ext4", "mount", "blockdev")
+	testenv.RequirePrivileged(t, "qemu-img", "qemu-nbd", "sfdisk", "mkfs.ext4", "mkfs.fat", "mount", "blockdev")
 }
 
 func run(t *testing.T, args ...string) {
@@ -48,6 +48,17 @@ func sha256File(t *testing.T, path string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// partitionDisk writes the partition table of an sfdisk script to a raw image.
+func partitionDisk(t *testing.T, raw, script string) {
+	t.Helper()
+
+	sfdisk := exec.Command("sfdisk", raw)
+	sfdisk.Stdin = strings.NewReader(script)
+	if out, err := sfdisk.CombinedOutput(); err != nil {
+		t.Fatalf("sfdisk %s: %v: %s", raw, err, out)
+	}
+}
+
 // makeGuestImage builds a qcow2 image with one ext4 partition from makeGuestTree.
 func makeGuestImage(t *testing.T) string {
 	t.Helper()
@@ -60,14 +71,30 @@ func makeGuestImage(t *testing.T) string {
 	// partition 1 starts at 1 MiB
 	raw := filepath.Join(dir, "guest.raw")
 	run(t, "truncate", "-s", "64M", raw)
-	sfdisk := exec.Command("sfdisk", raw)
-	sfdisk.Stdin = strings.NewReader("start=2048, type=83\n")
-	if out, err := sfdisk.CombinedOutput(); err != nil {
-		t.Fatalf("sfdisk %s: %v: %s", raw, err, out)
-	}
+	partitionDisk(t, raw, "start=2048, type=83\n")
 	run(t, "mkfs.ext4", "-q", "-F", "-E", "offset=1048576", "-d", tree, raw, "63M")
 
 	img := filepath.Join(dir, "guest.qcow2")
+	run(t, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, img)
+
+	return img
+}
+
+// makeFATImage builds a qcow2 image with two empty FAT partitions.
+func makeFATImage(t *testing.T) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	fat, raw, img := filepath.Join(dir, "fat"), filepath.Join(dir, "disk.raw"), filepath.Join(dir, "disk.qcow2")
+	run(t, "truncate", "-s", "16M", fat)
+	run(t, "mkfs.fat", fat)
+
+	// the partitions start at 1 MiB and 17 MiB
+	run(t, "truncate", "-s", "34M", raw)
+	partitionDisk(t, raw, "start=2048, size=32768, type=c\nstart=34816, size=32768, type=c\n")
+	for _, seek := range []string{"seek=1", "seek=17"} {
+		run(t, "dd", "if="+fat, "of="+raw, "bs=1M", "conv=notrunc", seek)
+	}
 	run(t, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, img)
 
 	return img
@@ -191,6 +218,40 @@ func TestDiskImageExtractInject(t *testing.T) {
 		err := diskExtract(img, "", map[string]string{dst + ".2": "/opt/injected.txt"}, nil)
 		if err == nil || !strings.Contains(err.Error(), "error accessing") {
 			t.Errorf("deleted file still extracted: %v", err)
+		}
+	})
+
+	// the file is only in the partition that the command names, and only in the snapshot
+	t.Run("inject into partition 2 of a snapshot", func(t *testing.T) {
+		base := makeFATImage(t)
+		baseSum := sha256File(t, base)
+
+		dir := t.TempDir()
+		snap, src := filepath.Join(dir, "snap.qcow2"), filepath.Join(dir, "src")
+		if err := diskSnapshot(base, snap); err != nil {
+			t.Fatalf("diskSnapshot: %v", err)
+		}
+		if err := os.WriteFile(src, []byte("injected\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := diskInject(snap, "2", map[string]string{"/a/b.txt": src}, nil, false, nil); err != nil {
+			t.Fatalf("diskInject: %v", err)
+		}
+
+		dst := filepath.Join(dir, "dst")
+		if err := diskExtract(snap, "2", map[string]string{dst: "/a/b.txt"}, nil); err != nil {
+			t.Fatalf("diskExtract: %v", err)
+		}
+		if got := readFile(t, dst); got != "injected\n" {
+			t.Errorf("file in partition 2 = %q, want %q", got, "injected\n")
+		}
+		err := diskExtract(snap, "1", map[string]string{dst + ".1": "/a/b.txt"}, nil)
+		if err == nil || !strings.Contains(err.Error(), "error accessing") {
+			t.Errorf("extract from partition 1: %v, want no such file", err)
+		}
+
+		if after := sha256File(t, base); after != baseSum {
+			t.Errorf("the inject changed the base image: sha256 %s, want %s", after, baseSum)
 		}
 	})
 

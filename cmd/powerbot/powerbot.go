@@ -9,11 +9,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
+	"net"
 	"os"
+	"slices"
 	"strings"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"github.com/sandia-minimega/minimega/v2/pkg/ranges"
+	"github.com/ziutek/telnet"
 )
 
 var (
@@ -45,8 +50,6 @@ type PDU interface {
 	Off(map[string]string) error
 	Cycle(map[string]string) error
 	Status(map[string]string) error
-	Temp() error // IPMI only - noop for PDUs
-	Info() error // IPMI only - noop for PDUs
 }
 
 // This maps the Device.pdutype variable to a function
@@ -54,6 +57,13 @@ type PDU interface {
 var PDUtypes = map[string]func(string, string, string, string) (PDU, error){
 	"tripplite":  NewTrippLitePDU,
 	"servertech": NewServerTechPDU,
+}
+
+// dialLimit is how long powerbot waits to connect to a PDU. Tests shorten it.
+var dialLimit = 30 * time.Second
+
+func dialPDU(host, port string) (*telnet.Conn, error) {
+	return telnet.DialTimeout("tcp", net.JoinHostPort(strings.Trim(host, "[]"), port), dialLimit)
 }
 
 // One device as read from the config file
@@ -101,7 +111,7 @@ func readConfig(filename string) (Config, error) {
 	// passwords, and main sends errors to log.Fatal (stderr/syslog)
 	for lineno := 1; b.Scan(); lineno++ {
 		fields := strings.Fields(b.Text())
-		if len(fields) == 0 {
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
 			continue
 		}
 		switch fields[0] {
@@ -112,6 +122,7 @@ func readConfig(filename string) (Config, error) {
 			ret.prefix = fields[1]
 		case "device":
 			if len(fields) != 7 {
+				log.Error("%v: line %d is ignored: device requires <name> <type> <host> <port> <username> <password>, got %d fields", filename, lineno, len(fields))
 				continue
 			}
 			var d Device
@@ -156,7 +167,11 @@ func readConfig(filename string) (Config, error) {
 					return ret, fmt.Errorf("bad loglevel: %v", err)
 				}
 				log.AddSyslog("local", "", "powerbot", ll)
+			} else {
+				log.Error("%v: line %d is ignored: loglevel requires a level", filename, lineno)
 			}
+		default:
+			log.Error("%v: line %d is ignored: unknown keyword", filename, lineno)
 		}
 	}
 	return ret, b.Err()
@@ -173,33 +188,38 @@ func main() {
 	log.Init()
 	log.AddSyslog("local", "", "powerbot", log.INFO)
 
-	if len(args) == 0 {
+	switch len(args) {
+	case 0:
 		command = "status"
+	case 1:
+		// Either "powerbot status", or a list of nodes for status
+		command = "status"
+		if args[0] != "status" {
+			nodes = args[0]
+		}
+	case 2:
+		// First argument is a command: "on", "off", etc.
+		// second arg is node list
+		command, nodes = args[0], args[1]
+		if nodes == "" && command != "status" {
+			usage()
+		}
+	default:
+		usage()
+	}
+
+	switch command {
+	case "on", "off", "cycle", "status", "temp", "info":
+	case "full":
+		command = "info"
+	default:
+		usage()
 	}
 
 	// Parse configuration file
 	config, err = readConfig(*f_config)
 	if err != nil {
 		log.Fatal("%v", err.Error())
-	}
-
-	if len(args) == 2 {
-		// First argument is a command: "on", "off", etc.
-		// second arg is node list
-		command = args[0]
-		nodes = args[1]
-	} else if len(args) == 1 {
-		// If they said "powerbot status", show status for all nodes
-		if args[0] == "status" {
-			command = "status"
-			// Leave nodes unset, we want everything
-		} else {
-			// Assume they gave a list of nodes for status
-			nodes = args[0]
-		}
-	} else {
-		// Assume they want status of everything
-		command = "status"
 	}
 
 	// Prepare the list of nodes
@@ -215,11 +235,10 @@ func main() {
 	}
 
 	// Try IPMI first, unless we opt out
-	var remainingNodes []string
+	remainingNodes := nodeList
+	var ipmiErrs map[string]error
 	if *f_PDU == false {
-		remainingNodes = useIPMI(nodeList, command)
-	} else {
-		remainingNodes = nodeList
+		remainingNodes, ipmiErrs = useIPMI(nodeList, command)
 	}
 
 	// Stop if we are done, otherwise continue with PDUs
@@ -228,70 +247,84 @@ func main() {
 	}
 	// Find a list of what devices and ports are affected
 	// by the command
-	devs := make(map[string]Device)
-	devs, err = findOutletsAndDevs(remainingNodes)
-	if err != nil {
-		log.Fatal("%v", err.Error())
+	devs, skipped := findOutletsAndDevs(remainingNodes)
+	reason := "no PDU outlet"
+	if command == "temp" || command == "info" {
+		fmt.Println("Invalid PDU command; Remaining nodes skipped.")
+		devs, skipped = nil, remainingNodes
+		reason = "a PDU has no sensors"
+	}
+	failed := len(skipped) > 0
+	for _, n := range skipped {
+		if err := ipmiErrs[n]; err != nil {
+			log.Error("%v: %v, and IPMI failed: %v", n, reason, err)
+		} else if *f_PDU {
+			log.Error("%v: %v", n, reason)
+		} else {
+			log.Error("%v: %v, and no IPMI data", n, reason)
+		}
 	}
 	log.Info("Attempting PDU commands...")
 
 	// For each device affected, perform the command
-	for _, dev := range devs {
+	for _, name := range slices.Sorted(maps.Keys(devs)) {
+		dev := devs[name]
 		log.Info("Performing powerbot %v on %v:%v:%v with type %v", command, dev.name, dev.host, dev.port, dev.pdutype)
-		var pdu PDU
-		// First, let's see if IPMI is available
-		pdu, err = PDUtypes[dev.pdutype](dev.host, dev.port, dev.username, dev.password)
+		newPDU, ok := PDUtypes[dev.pdutype]
+		if !ok {
+			log.Error("%v: unknown PDU type %q", name, dev.pdutype)
+			failed = true
+			continue
+		}
+		pdu, err := newPDU(dev.host, dev.port, dev.username, dev.password)
 		if err != nil {
-			log.Error("%v", err.Error())
+			log.Error("%v: %v", name, err)
+			failed = true
 			continue
 		}
 
 		switch command {
 		case "on":
-			err := pdu.On(dev.outlets)
-			if err != nil {
-				log.Error("%v", err.Error())
-			}
+			err = pdu.On(dev.outlets)
 		case "off":
-			err := pdu.Off(dev.outlets)
-			if err != nil {
-				log.Error("%v", err.Error())
-			}
+			err = pdu.Off(dev.outlets)
 		case "cycle":
-			err := pdu.Cycle(dev.outlets)
-			if err != nil {
-				log.Error("%v", err.Error())
-			}
+			err = pdu.Cycle(dev.outlets)
 		case "status":
-			err := pdu.Status(dev.outlets)
-			if err != nil {
-				log.Error("%v", err.Error())
-			}
-		case "temp", "info":
-			fmt.Println("Invalid PDU command; Remaining nodes skipped.")
-		default:
-			usage()
+			err = pdu.Status(dev.outlets)
 		}
+		if err != nil {
+			log.Error("%v: %v", name, err)
+			failed = true
+		}
+	}
+
+	if failed {
+		os.Exit(1)
 	}
 }
 
 // Takes a range specification like ccc[1-4,6,8-10], converts
 // it to a list of node names (ccc1 ccc2 and so on), then makes
 // a collection of Devices which contain only those corresponding
-// outlets in their outlet list.
+// outlets in their outlet list. It also returns the nodes that have
+// no outlet.
 // This makes it handy because you'll generally be calling On(),
 // Off(), etc. a device at a time.
-func findOutletsAndDevs(nodes []string) (map[string]Device, error) {
+func findOutletsAndDevs(nodes []string) (map[string]Device, []string) {
 	ret := make(map[string]Device)
+	var skipped []string
 
 	// This is really gross but you won't have a ton of devices anyway
 	// so it should be pretty fast.
 	// For each of the specified nodes...
 	for _, n := range nodes {
+		found := false
 		// Check in each device...
 		for _, d := range config.devices {
 			// If that node is connected to this device...
 			if o, ok := d.outlets[n]; ok {
+				found = true
 				if _, ok := ret[d.name]; ok {
 					// either add the outlet to an
 					// existing return device...
@@ -306,49 +339,51 @@ func findOutletsAndDevs(nodes []string) (map[string]Device, error) {
 				}
 			}
 		}
+		if !found {
+			skipped = append(skipped, n)
+		}
 	}
-	return ret, nil
+	return ret, skipped
 }
 
 // This will create a proper node list and execute
-// IPMI commands on each
-func useIPMI(s []string, c string) []string {
+// IPMI commands on each. It returns the nodes that are left for the PDUs, and
+// the error of each node where IPMI failed.
+func useIPMI(s []string, c string) ([]string, map[string]error) {
 	ipmis := config.ipmis
 	var ret []string
-	var dummyMap map[string]string //doesn't apply to IPMI
+	errs := make(map[string]error)
 	log.Info("Attempting IPMI commands...")
 
 	for _, n := range s {
-		var ipmi PDU
 		var err error
-		if ipmiData, ok := ipmis[n]; !ok {
+		ipmiData, ok := ipmis[n]
+		if !ok {
 			ret = append(ret, n)
 			log.Debug("No data for %s, skipping...", n)
 			continue
-		} else {
-			ipmi = NewIPMI(ipmiData.ip, ipmiData.node, ipmiData.password, config.ipmiPath, ipmiData.username)
 		}
+		ipmi := NewIPMI(ipmiData.ip, ipmiData.node, ipmiData.password, config.ipmiPath, ipmiData.username)
 		switch c {
 		case "on":
-			err = ipmi.On(dummyMap)
+			err = ipmi.On()
 		case "off":
-			err = ipmi.Off(dummyMap)
+			err = ipmi.Off()
 		case "cycle":
-			err = ipmi.Cycle(dummyMap)
+			err = ipmi.Cycle()
 		case "status":
-			err = ipmi.Status(dummyMap)
+			err = ipmi.Status()
 		case "temp":
 			err = ipmi.Temp()
 		case "info":
 			err = ipmi.Info()
-		default:
-			usage()
 		}
 		if err != nil {
 			ret = append(ret, n)
+			errs[n] = err
 			log.Info("Failed to use IPMI for %s, adding to PDU list, if available:", n)
 			log.Info("%v", err.Error())
 		}
 	}
-	return ret
+	return ret, errs
 }

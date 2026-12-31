@@ -1,196 +1,184 @@
 ---
-description: Turn the router sandwich into a minitest case with a reviewed transcript, and learn how a contribution to minimega goes from an issue to a release.
+description: Add a check to the live test that runs the router sandwich, write a Go test for one command, and learn how a contribution to minimega goes from an issue to a release.
 ---
 
 # Chapter 22: Testing and contributing
 
-This last chapter turns the course's own router sandwich into a minitest
-case, the kind of functional test that the minimega repository runs against a
-live daemon. It then shows what a contribution to minimega looks like, from
-the first issue to the release that ships it. At the end, you have a test file
-and its expected transcript, you know how the suite is run and kept stable,
-and you know where your first patch goes.
+This last chapter uses the course's own router sandwich to test minimega. The
+live tests of the repository boot real VMs, run the script of Chapter 3, and
+check what it prints. You add a check to that test case, and then write a Go
+test for one command, which needs no VM. The chapter then shows what a
+contribution to minimega looks like, from the first issue to the release that
+ships it. At the end, you have two tests, you know how they are run and kept
+stable, and you know where your first patch goes.
 
-This chapter assumes the sandwich from [Chapter 3](03-router-sandwich.md) and
-the builtins from [Chapter 9](09-save-replay-cleanup.md). The packages have
-minitest but not the `tests/` directory, so this chapter needs a source
-checkout built with `./scripts/build.bash` (see
-[Installation](../../articles/installing.md#build-from-source)) and the Chapter
-2 images. There is no chapter script. The test case is the script from Chapter
-3, adapted below.
+This chapter assumes the sandwich from [Chapter 3](03-router-sandwich.md). It
+needs a source checkout built with `./scripts/build.bash` (see
+[Installation](../../articles/installing.md#build-from-source)). Skip the
+`git checkout` line of that section and stay on `master`, because the release
+tags do not have these tests. There is no chapter script. The test case is the
+script from Chapter 3.
 
-## How minitest works
+## How the live tests run the sandwich
 
-A minitest case is a file of minimega commands, without an extension, in
-the repository's `tests/` directory. minitest connects to a running
-minimega over the command socket, sends each line, and writes a transcript
-to `<test>.got`. The transcript has every input line prefixed with `## `,
-followed by the rendered output, with errors prefixed by `E: `.
+The script `tests/live/run.sh` builds a small guest image, starts minimega from
+a Docker image, and boots a topology of 23 VMs. It then runs the Go tests in
+`tests/live/core/`. They send commands to minimega over the command socket, as
+`minimega -e` does.
 
-minitest then compares the transcript byte for byte with `<test>.want`. When
-they differ, it prints `got != want for <test>`. That is the whole framework.
-The `.want` files are the specification of what each command prints.
+One phase of these tests, `DocsScripts`, runs the chapter scripts of this course
+with `read`. Open `tests/live/core/docs_test.go` and find the list
+`docsScripts`. The sandwich is one line of that list:
 
-Two special files in the directory run around every test. `tests/prolog`
-holds `.annotate false` and `clear history`, which keep host names out of the
-transcripts and start each test with an empty history. `tests/epilog` holds
-`clear all`, `clear plumb`, and `clear pipe`, which kill the VMs and reset the
-instance without restarting it. Because of the epilog, tests run in the
-default namespace and do not need to clean up after themselves.
-
-## From chapter script to test case
-
-Save the following as `tests/router_sandwich` in your checkout. It is
-`03-router-sandwich.mm` with the changes listed below.
-
-```minimega
-# The router sandwich from miniclass chapter 3, in the default namespace
-vm config kernel $images/miniccc.kernel
-vm config initrd $images/miniccc.initrd
-vm config memory 3072
-vm config net net_left
-vm launch kvm vm-left
-vm config net net_right
-vm launch kvm vm-right
-vm config kernel $images/minirouter.kernel
-vm config initrd $images/minirouter.initrd
-vm config net net_left net_right
-vm launch kvm router
-.columns name,state vm info
-
-# Stage the router configuration and read it back before committing
-router router interface 0 10.0.0.1/24
-router router dhcp 10.0.0.0 range 10.0.0.2 10.0.0.254
-router router dhcp 10.0.0.0 router 10.0.0.1
-router router interface 1 10.0.1.1/24
-router router dhcp 10.0.1.0 range 10.0.1.2 10.0.1.254
-router router dhcp 10.0.1.0 router 10.0.1.1
-router router
-router router commit
-
-# Boot and check that everything reaches RUNNING
-vm start router
-shell sleep 10
-vm start all
-shell sleep 20
-.columns name,state vm info
+```go
+{path: "03-router-sandwich", want: []string{"router | RUNNING | [net_left"}},
 ```
 
-- The `namespace sandwich` line is gone. The tests of the suite share the
-  default namespace, and the epilog's `clear all` destroys every namespace, so
-  a test does not need to destroy its own.
-- Image paths start with `$images`. minimega expands environment variables
-  in arguments, and all tests of the suite find their images through this one
-  variable. You set the variable in the environment of the daemon, not in
-  the test.
-- `.columns name,state,vlan,ip vm info` became `.columns name,state vm info`.
-  The `ip` column holds DHCP leases, whose order can differ between runs. The
-  `vlan` column holds tags, which minimega allocates in whatever order it
-  first sees the aliases. A transcript that contains these columns does not
-  match on the next run. The `name` and `state` columns are what the test is
-  about.
-- The test reads back `router router` before `commit`, so its output is the
-  staged configuration and an empty `Log:` section. After the commit, the
-  log fills with lines whose contents depend on timing.
+`path` names the script, and `want` lists the texts that its output must
+contain. The test case fails if a text is missing or a command of the script
+returns an error.
 
-minitest echoes comment lines into the transcript. When you read the `.want`
-file later, each block explains itself.
-
-## Run it
-
-!!! warning "minitest clears the daemon"
-    After each test, minitest runs `clear all` from `tests/epilog` on the
-    daemon that it connects to. The run therefore destroys every VM and
-    namespace of that daemon.
-
-Start minimega from the same checkout with `images` in its environment, or
-set `images` at the prompt with `.env images /tmp/minimega/files`, which
-changes the environment of the daemon. If `sandwich` is the active namespace
-of that daemon, run `clear namespace sandwich` first. This command destroys
-the VMs of the sandwich and makes the default namespace active. Then run only
-this test:
-
-```bash
-sudo env images=/tmp/minimega/files ./bin/minimega -nostdin &
-sudo ./bin/minitest -dir tests -run '^router_sandwich$'
-```
-
-The first run reports that there is no `router_sandwich.want` yet and
-leaves `router_sandwich.got` behind. Read the whole file. It begins:
+The text in this line comes from the last command of the script,
+`.columns name,state,vlan,ip vm info`. The test joins the columns of a table
+with ` | ` and no padding, so it sees this output, with the rows in any order:
 
 ```text
-## # The router sandwich from miniclass chapter 3, in the default namespace
-## vm config kernel $images/miniccc.kernel
-## vm config initrd $images/miniccc.initrd
-## vm config memory 3072
-## vm config net net_left
-## vm launch kvm vm-left
-## vm config net net_right
-## vm launch kvm vm-right
-## vm config kernel $images/minirouter.kernel
-## vm config initrd $images/minirouter.initrd
-## vm config net net_left net_right
-## vm launch kvm router
-## .columns name,state vm info
-name     | state
-router   | BUILDING
-vm-left  | BUILDING
-vm-right | BUILDING
-
-## # Stage the router configuration and read it back before committing
-## router router interface 0 10.0.0.1/24
-...
-## router router
-IPs:
-Network: 0: [10.0.0.1/24]
-Network: 1: [10.0.1.1/24]
-
-Listen address: 10.0.0.0
-Low address:    10.0.0.2
-High address:   10.0.0.254
-Router:         10.0.0.1
-...
+name | state | vlan | ip
+router | RUNNING | [net_left (101), net_right (102)] | [10.0.0.1, 10.0.1.1]
+vm-left | RUNNING | [net_left (101)] | [10.0.0.2]
+vm-right | RUNNING | [net_right (102)] | [10.0.1.2]
 ```
 
-The file ends with the same three VMs in `RUNNING`. Some lines of the router
-listing end in spaces, and `E:` lines are sorted, so copy the expectation from
-a reviewed transcript and do not type it. When every line is what you meant,
-accept the transcript and run the test again:
+## Add a check
+
+The script waits until all three agents are connected, but its output does not
+show them. In Chapter 3, `cc` on its own printed the number of agents. Add it
+as the last line of
+`doc/content/training/miniclass/scripts/03-router-sandwich.mm`:
+
+```minimega
+cc
+```
+
+`cc` prints a table with a `clients` column and one row. Add both lines of that
+table to `want`:
+
+```go
+{path: "03-router-sandwich", want: []string{"router | RUNNING | [net_left", "clients\n3\n"}},
+```
+
+Two commands check your change without a VM:
 
 ```bash
-cp tests/router_sandwich.got tests/router_sandwich.want
-sudo ./bin/minitest -dir tests -run '^router_sandwich$'
+source scripts/env.bash
+go test ./cmd/minimega -run '^TestDocs'
+go vet -tags live ./tests/live/...
 ```
 
-Silence is a pass. If a later change to minimega alters what one of these
-commands prints, the run says `got != want for router_sandwich`, and
-`diff -u tests/router_sandwich.want tests/router_sandwich.got`
-shows exactly what changed.
+The first compiles every line of every example script, so it catches a mistyped
+command. The second compiles the live tests.
 
-Without `-run`, minitest runs every file in `tests/` (then each
-subdirectory). This launches many VMs and needs all the images listed in
-[Testing with minitest](../../articles/minitest.md#images). `-base` points
-minitest at a daemon that runs with a different base directory, and
-`-level info` announces each test as it starts. `tests/distributed/` builds a
-nested three-node cluster inside VMs to test the mesh and the scheduler. If
-you have the images for it, run it separately with `-dir tests/distributed`.
+## Run the live test
+
+!!! warning "The live tests delete the base directory"
+    `run.sh` uses `/tmp/minimega` and deletes it before and after the run. If
+    the directory holds files, such as the images of this course, `run.sh`
+    refuses to start unless `LIVE_FORCE=1` is set. Do not set it on your lab
+    host. Run the live tests on a second host.
+
+The host needs Linux with KVM, Docker, Go, the `openvswitch` kernel module, and
+16 GB of memory. Build an image from your checkout, and then run only the
+sandwich:
+
+```bash
+docker build -t minimega:dev -f docker/Dockerfile .
+sudo LIVE_PULL=0 LIVE_TEST_ARGS='-test.run TestLive/DocsScripts/03-router-sandwich$' \
+  tests/live/run.sh minimega:dev
+```
+
+The run ends with `PASS` or `FAIL`. The output of the script is in
+`live-artifacts/docs-03-router-sandwich.txt`. If a check fails, compare that
+file with the texts in `want`.
+
+If you have no such host, CI runs the chapter scripts for you. It does so when a
+pull request changes a `.mm` script of the documentation or a file in
+`tests/live/`, and is not a draft.
+
+## Test one command without a VM
+
+Most of what a command does needs no VM. minimega itself holds the description
+of a router, for example, and the VM only receives a copy. The Go tests in
+`cmd/minimega` check such behavior with a fake VM.
+
+Save this test as `cmd/minimega/sandwich_test.go`, and format it with
+`gofmt -w cmd/minimega/sandwich_test.go`:
+
+```go
+package main
+
+import (
+    "strings"
+    "testing"
+)
+
+// The description of a router shows the DHCP range that a command set.
+func TestSandwichDHCPRange(t *testing.T) {
+    ns, _ := rtrTNamespace(t)
+
+    runCmdOK(t, ns, "router rtr dhcp 10.0.1.0 range 10.0.1.2 10.0.1.254")
+
+    got := runCmdOK(t, ns, "router rtr")[0].Response
+    for _, want := range []string{"Low address:    10.0.1.2\n", "High address:   10.0.1.254\n"} {
+        if !strings.Contains(got, want) {
+            t.Errorf("router rtr = %q, want %q in it", got, want)
+        }
+    }
+
+    if got, want := runCmdErr(t, ns, "router nosuch"), "vm not found: nosuch"; got != want {
+        t.Errorf("error = %q, want %q", got, want)
+    }
+}
+```
+
+- `rtrTNamespace` makes a namespace with one fake VM, `rtr`, and removes it
+  when the test ends.
+- `runCmdOK` runs a command line and returns the responses. An error in a
+  response fails the test.
+- `runCmdErr` runs a command line that must fail, and returns the error.
+
+Run the test:
+
+```bash
+go test ./cmd/minimega -run '^TestSandwichDHCPRange$'
+```
+
+The output starts with `ok`. Now check that the test can fail. In
+`cmd/minimega/router.go`, find the line that prints `High address`, and change
+`d.high` to `d.low`. Run the test again. Among the log messages, the output now
+has these lines, shortened here:
+
+```text
+--- FAIL: TestSandwichDHCPRange (0.00s)
+    sandwich_test.go:17: router rtr = "...High address:   10.0.1.2\n...", want "High address:   10.0.1.254\n" in it
+```
+
+Undo the change in `router.go`. A test that you never saw fail may check
+nothing.
 
 ## Keeping tests stable
 
-The suite follows a few rules, and this test followed them:
+The suite follows a few rules, and these two tests followed them:
 
-- Use `.columns` and `.filter` to keep only the columns and rows the test
-  is about. IDs, UUIDs, tap names, uptime, leases, and anything timed will
-  not match twice.
-- Never depend on the VM ID counter, because it survives the epilog.
-- Wait with `shell sleep` only as long as a boot or a `cc` round trip
-  needs. Then check the result with a command whose output is stable.
-- Never accept a `.got` file that you did not read. The `.want` file is the
-  claim that your test makes about minimega.
-
-`tests/vm_lifecycle` and `tests/taps_lifecycle` are the models in the
-repository for VM and tap tests. `tests/router` covers the whole router
-API, including the DHCP and DNS listings above.
+- Check only the text that the test is about. IDs, UUIDs, tap names, uptime,
+  leases, and anything timed will not match twice. The `want` text for the
+  router row stops before the VLAN tag, because minimega allocates tags in
+  whatever order it first sees the aliases.
+- Never depend on the VM ID counter, because it survives `clear all`.
+- Wait for a condition, not for a fixed time. The script of Chapter 3 polls
+  minimega until every VM has an agent and an address, and a Go test waits with
+  `internal/polltest`.
+- Check behavior in the lowest layer that can check it. A Go test of one
+  command is faster than a live test, and it runs on every pull request.
 
 ## Contributing
 
@@ -207,8 +195,8 @@ discussed first.
 
 A change must bring its evidence with it. Format Go code with `gofmt`, and
 follow the style of the file that you change. If a Go unit test is possible,
-add one for new behavior. If the behavior is visible at the prompt, add a
-minitest case. `./scripts/check.bash`, `./scripts/test.bash`, and `make lint`
+add one for new behavior. If only a real guest can show the behavior, add a
+live test. `./scripts/check.bash`, `./scripts/test.bash`, and `make lint`
 must pass. Run `make install-dev` once before the first `make lint`. CI also
 runs `./scripts/all.bash`.
 
@@ -251,20 +239,20 @@ wait.
 
 ## What you built
 
-- A minitest case for the router sandwich, with a reviewed `.want`
-  transcript. If the commands that it uses change what they print, the case
-  fails.
-- The habits that keep a transcript test stable across runs and hosts.
+- A new check in the live test of the router sandwich. If the script does not
+  print three connected agents, the test fails.
+- A Go test for the DHCP range of a router, which needs no VM.
+- The habits that keep a test stable across runs and hosts.
 - The route for a contribution: issue, tests, docs, pull request, review,
   release.
 
 ## Where to read more
 
-- [Testing with minitest](../../articles/minitest.md): the runner's flags,
-  the special files, the images the suite needs, and the distributed tests.
+- [Testing](../../articles/testing.md): the kinds of tests, how to run each
+  one, the helpers, and the checks in CI.
+- [`tests/live/README.md`](https://github.com/sandia-minimega/minimega/blob/master/tests/live/README.md):
+  the live test groups and the options of `run.sh`.
 - [Contributing](../../articles/contributing.md)
 - [Releases](../../articles/developer/releases.md)
 - [Python API](../../articles/python.md#regenerating-the-bindings) for what
   `./scripts/doc.bash` regenerates.
-- [Command line and scripting](../../articles/cli.md#output-builtins) for
-  `.columns`, `.filter`, `.annotate`, and `.env`.

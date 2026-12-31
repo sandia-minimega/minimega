@@ -5,23 +5,21 @@
 package gonetflow
 
 import (
-	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
-	"text/tabwriter"
 	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 const (
-	TCP                = 6
-	UDP                = 17
 	NETFLOW_HEADER_LEN = 24
 	NETFLOW_RECORD_LEN = 48
 	BUFFER_DEPTH       = 1024
@@ -36,15 +34,48 @@ const (
 )
 
 type Netflow struct {
-	port          int
-	conn          *net.UDPConn
-	mu            sync.Mutex // guards writers; held while sending (non-blocking) so a channel is never closed mid-send
-	writers       map[string]chan *Packet
-	statFlows     uint64
-	statBytes     uint64
-	statPackets   uint64
-	statNFBytes   uint64
-	statNFRecords uint64
+	port    int
+	conn    *net.UDPConn
+	mu      sync.Mutex // guards writers and stopped; held while sending (non-blocking) so a channel is never closed mid-send
+	writers map[string]*writer
+	stopped bool // set by Stop
+}
+
+// ErrNoWriter is returned when the named writer does not exist.
+var ErrNoWriter = errors.New("does not exist")
+
+// errStopped is returned for a writer that starts after Stop.
+var errStopped = errors.New("netflow object is stopped")
+
+// closeLimit is how long a removed writer may take to drain its queue, so a
+// FIFO or socket that nobody reads cannot block it forever. Tests replace it.
+var closeLimit = 5 * time.Second
+
+// dialLimit is the dial timeout of a socket writer. Tests replace it.
+var dialLimit = 10 * time.Second
+
+// output is the file or connection of a writer.
+type output interface {
+	io.WriteCloser
+	SetWriteDeadline(time.Time) error
+}
+
+type writer struct {
+	c       chan *Packet
+	out     output
+	release func()        // runs after out is closed, can be nil
+	done    chan struct{} // closed when out is closed
+
+	mu  sync.Mutex // guards err
+	err error      // first error from out
+}
+
+// failure returns the first write or close error of w, or nil.
+func (w *writer) failure() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.err
 }
 
 type Packet struct {
@@ -105,11 +136,12 @@ func (p Packet) GoString() string {
 	return ret
 }
 
-// NewNetflow returns a netflow object listening on port Netflow.Port
+// NewNetflow returns a netflow object listening on port Netflow.Port. It listens
+// on all host addresses so that exporters on other hosts can send to it.
 func NewNetflow() (*Netflow, int, error) {
 	log.Debugln("NewNetflow")
 	nf := &Netflow{
-		writers: make(map[string]chan *Packet),
+		writers: make(map[string]*writer),
 	}
 
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{})
@@ -139,75 +171,48 @@ func (nf *Netflow) GetPort() int {
 	return nf.port
 }
 
-// stop and exit the reader goroutine for this object
-func (nf *Netflow) Stop() {
+// stop and exit the reader goroutine for this object. Stop waits for each file
+// to close, and no writer can start afterwards.
+func (nf *Netflow) Stop() error {
 	log.Debugln("Stop")
 	nf.mu.Lock()
-	for k := range nf.writers {
+	nf.stopped = true
+	var writers []*writer
+	for k, w := range nf.writers {
 		nf.unregisterWriter(k)
+		writers = append(writers, w)
 	}
 	nf.mu.Unlock()
 	nf.conn.Close()
-}
 
-// Date flow start          Duration Proto      Src IP Addr:Port           Dst IP Addr:Port   Out Pkt   In Pkt Out Byte  In Byte Flows
-// Summary: total flows: 290, total bytes: 24.5 G, total packets: 17.1 M, avg bps: 1493, avg pps: 0, avg bpp: 1436
-// Time window: 2014-04-20 16:43:25 - 2010-04-13 01:09:07
-// Total flows processed: 290, Blocks skipped: 0, Bytes read: 15108
-// Sys: 0.000s flows/second: 0.0        Wall: 0.000s flows/second: 665137.6
-
-func (nf *Netflow) GetStats() string {
-	log.Debugln("GetStats")
-
-	var o bytes.Buffer
-	w := new(tabwriter.Writer)
-	w.Init(&o, 5, 0, 1, ' ', 0)
-	fmt.Fprintln(&o, "Netflow summary:")
-	fmt.Fprintf(w, "\tTotal flows:\t%v\n", nf.statFlows)
-	fmt.Fprintf(w, "\tTotal bytes:\t%v\n", nf.statBytes)
-	fmt.Fprintf(w, "\tTotal packets:\t%v\n", nf.statPackets)
-	fmt.Fprintf(w, "\tTotal netflow monitor bytes:\t%v\n", nf.statNFBytes)
-	fmt.Fprintf(w, "\tTotal netflow monitor records:\t%v\n", nf.statNFRecords)
-	w.Flush()
-	return o.String()
+	var errs []error
+	for _, w := range writers {
+		errs = append(errs, w.wait())
+	}
+	return errors.Join(errs...)
 }
 
 func (nf *Netflow) NewSocketWriter(network string, server string, mode Mode) error {
 	log.Debugln("NewSocketWriter")
-	if nf.hasWriter(server) {
-		return fmt.Errorf("netflow writer %v already exists", server)
+	name := fmt.Sprintf("%v:%v", network, server)
+	if nf.hasWriter(name) {
+		return writerExists(name)
 	}
 
-	conn, err := net.Dial(network, server)
+	conn, err := net.DialTimeout(network, server, dialLimit)
 	if err != nil {
 		return err
 	}
 
-	c := make(chan *Packet, BUFFER_DEPTH)
-	go func() {
-		for {
-			d := <-c
-			if d == nil {
-				break
-			}
-			if mode == ASCII {
-				conn.Write([]byte(d.GoString()))
-			} else {
-				conn.Write(d.Raw)
-			}
-		}
-		conn.Close()
-	}()
-
-	name := fmt.Sprintf("%v:%v", network, server)
-	nf.registerWriter(name, c)
-	return nil
+	return nf.startWriter(name, conn, mode, false, nil)
 }
 
-func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) error {
+// NewFileWriter starts a writer to a new file. If release is not nil, it runs
+// after the writer closes the file, but not when NewFileWriter fails.
+func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool, release func()) error {
 	log.Debugln("NewFileWriter")
 	if nf.hasWriter(filename) {
-		return fmt.Errorf("netflow writer %v already exists", filename)
+		return writerExists(filename)
 	}
 
 	f, err := os.Create(filename)
@@ -215,51 +220,112 @@ func (nf *Netflow) NewFileWriter(filename string, mode Mode, compress bool) erro
 		return err
 	}
 
-	c := make(chan *Packet, BUFFER_DEPTH)
-	go func() {
-		var w *gzip.Writer
-		if compress {
-			log.Debugln("using compression")
-			w = gzip.NewWriter(f)
-		}
-		for {
-			d := <-c
-			if d == nil {
-				break
-			}
-			if mode == ASCII {
-				if compress {
-					w.Write([]byte(d.GoString()))
-				} else {
-					f.Write([]byte(d.GoString()))
-				}
-			} else {
-				if compress {
-					w.Write(d.Raw)
-				} else {
-					f.Write(d.Raw)
-				}
-			}
-		}
-		if compress {
-			w.Close()
-		}
-		f.Close()
-	}()
+	return nf.startWriter(filename, f, mode, compress, release)
+}
 
-	nf.registerWriter(filename, c)
+func writerExists(name string) error {
+	return fmt.Errorf("netflow writer %v already exists", name)
+}
+
+// startWriter registers and starts a writer to out. It closes out if the
+// writer cannot be registered.
+func (nf *Netflow) startWriter(name string, out output, mode Mode, compress bool, release func()) error {
+	w := &writer{c: make(chan *Packet, BUFFER_DEPTH), out: out, release: release, done: make(chan struct{})}
+	if err := nf.registerWriter(name, w); err != nil {
+		out.Close()
+		return err
+	}
+
+	go w.run(name, mode, compress)
+
 	return nil
 }
 
+// run writes queued packets until the queue is closed, then closes the output
+// and logs the first error.
+func (w *writer) run(name string, mode Mode, compress bool) {
+	defer close(w.done)
+
+	keep := func(err error) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+
+		if w.err == nil {
+			w.err = err
+		}
+	}
+
+	var dst io.Writer = w.out
+	var gz *gzip.Writer
+	if compress {
+		log.Debugln("using compression")
+		gz = gzip.NewWriter(w.out)
+		dst = gz
+	}
+
+	for p := range w.c {
+		data := p.Raw
+		if mode == ASCII {
+			data = []byte(p.GoString())
+		}
+		_, err := dst.Write(data)
+		keep(err)
+	}
+
+	if gz != nil {
+		keep(gz.Close())
+	}
+	keep(w.out.Close())
+	if w.release != nil {
+		w.release()
+	}
+
+	if err := w.failure(); err != nil {
+		log.Error("netflow writer %v: %v", name, err)
+	}
+}
+
+// wait blocks until a removed writer has closed its file and returns its first
+// error. It does not wait for a socket, since the remote host may stop reading.
+func (w *writer) wait() error {
+	if _, ok := w.out.(*os.File); !ok {
+		return nil
+	}
+
+	<-w.done
+	return w.failure()
+}
+
+// RemoveWriter stops the writer for path. For a file, it waits until the file
+// is closed and returns the writer's first error.
 func (nf *Netflow) RemoveWriter(path string) error {
 	log.Debug("RemoveWriter %v", path)
 	nf.mu.Lock()
-	defer nf.mu.Unlock()
-	if _, ok := nf.writers[path]; !ok {
-		return fmt.Errorf("netflow writer %v does not exist", path)
+	w, ok := nf.writers[path]
+	if ok {
+		nf.unregisterWriter(path)
 	}
-	nf.unregisterWriter(path)
-	return nil
+	nf.mu.Unlock()
+
+	if !ok {
+		return fmt.Errorf("netflow writer %v %w", path, ErrNoWriter)
+	}
+
+	return w.wait()
+}
+
+// WriterError returns the first error of the writer for path, or nil. It
+// returns ErrNoWriter if path has no writer, such as after Stop.
+func (nf *Netflow) WriterError(path string) error {
+	nf.mu.Lock()
+	w, ok := nf.writers[path]
+	nf.mu.Unlock()
+
+	if !ok {
+		return fmt.Errorf("netflow writer %v %w", path, ErrNoWriter)
+	}
+
+	return w.failure()
 }
 
 // HasWriter returns true if we have any writers
@@ -279,15 +345,25 @@ func (nf *Netflow) hasWriter(path string) bool {
 // unregisterWriter requires nf.mu held.
 func (nf *Netflow) unregisterWriter(path string) {
 	log.Debug("unregisterWriter %v", path)
-	close(nf.writers[path])
+	w := nf.writers[path]
+	close(w.c)
+	w.out.SetWriteDeadline(time.Now().Add(closeLimit)) // a regular file has no deadline
 	delete(nf.writers, path)
 }
 
-func (nf *Netflow) registerWriter(path string, c chan *Packet) {
+// registerWriter adds w, unless nf is stopped or path already has a writer.
+func (nf *Netflow) registerWriter(path string, w *writer) error {
 	log.Debug("registerWriter %v", path)
 	nf.mu.Lock()
 	defer nf.mu.Unlock()
-	nf.writers[path] = c
+	if nf.stopped {
+		return fmt.Errorf("netflow writer %v: %w", path, errStopped)
+	}
+	if _, ok := nf.writers[path]; ok {
+		return writerExists(path)
+	}
+	nf.writers[path] = w
+	return nil
 }
 
 func (nf *Netflow) reader() {
@@ -312,7 +388,7 @@ func (nf *Netflow) reader() {
 		nf.mu.Lock()
 		for _, v := range nf.writers {
 			select {
-			case v <- p:
+			case v.c <- p:
 			default:
 			}
 		}
@@ -321,16 +397,20 @@ func (nf *Netflow) reader() {
 }
 
 func (nf *Netflow) process(n int, b []byte) (*Packet, error) {
-	if int(b[1]) != 5 {
-		return nil, fmt.Errorf("invalid netflow record version %v", int(b[1]))
+	h := DecodeHeader(b)
+	if h.Version != 5 {
+		return nil, fmt.Errorf("invalid netflow record version %v", h.Version)
 	}
 	if (n-NETFLOW_HEADER_LEN)%NETFLOW_RECORD_LEN != 0 {
 		return nil, fmt.Errorf("invalid packet size %v", n)
 	}
 	numRecords := (n - NETFLOW_HEADER_LEN) / NETFLOW_RECORD_LEN
+	if h.Count != numRecords {
+		return nil, fmt.Errorf("invalid netflow record count %v in a packet with %v records", h.Count, numRecords)
+	}
 
 	p := &Packet{
-		Header: DecodeHeader(b),
+		Header: h,
 		Raw:    append([]byte(nil), b[:n]...), // reader reuses b
 	}
 
@@ -340,14 +420,7 @@ func (nf *Netflow) process(n int, b []byte) (*Packet, error) {
 
 		r := DecodeRecord(c)
 		p.Records = append(p.Records, r)
-
-		nf.statBytes += uint64(r.NumOctets)
-		nf.statPackets += uint64(r.NumPackets)
 	}
-
-	nf.statFlows += uint64(p.Header.Count)
-	nf.statNFBytes += uint64(n)
-	nf.statNFRecords += uint64(len(p.Records))
 
 	return p, nil
 }

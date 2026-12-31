@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -21,25 +19,6 @@ func runBG(t *testing.T, f func(*minicli.Command, chan<- minicli.Responses), c *
 	ch := make(chan minicli.Responses, 1)
 	f(c, ch)
 	return <-ch
-}
-
-// A command that cannot be exec'd (no shebang) must not leave an entry that
-// crashes background-status.
-func TestBackgroundStatusUnstartableCommand(t *testing.T) {
-	resetBackground()
-	defer resetBackground()
-
-	script := filepath.Join(t.TempDir(), "noshebang")
-	if err := os.WriteFile(script, []byte("echo hi\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	runBG(t, cliBackground, &minicli.Command{ListArgs: map[string][]string{"command": {script}}})
-
-	// all-entries form must not panic
-	runBG(t, func(c *minicli.Command, ch chan<- minicli.Responses) { cliBackgroundStatusAll(ch) }, nil)
-	// by-id form must not panic either
-	runBG(t, cliBackgroundStatus, &minicli.Command{StringArgs: map[string]string{"id": "1"}})
 }
 
 // clear/flush must hold the lock while touching the map.

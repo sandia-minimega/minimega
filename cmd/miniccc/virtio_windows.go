@@ -15,6 +15,7 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -27,7 +28,13 @@ type virtioPort struct {
 	wl sync.Mutex
 	ro *syscall.Overlapped
 	wo *syscall.Overlapped
+
+	// deadline of a write, protected by wl
+	deadline time.Time
 }
+
+// setWriter sets a write deadline on such a connection
+var _ deadlineConn = (*virtioPort)(nil)
 
 func dialSerial(path string) (io.ReadWriteCloser, error) {
 	log.Debug("ron dialSerial: %v", path)
@@ -75,6 +82,15 @@ func (p *virtioPort) Close() error {
 	return p.f.Close()
 }
 
+// SetWriteDeadline sets the deadline for writes that start after the call.
+func (p *virtioPort) SetWriteDeadline(t time.Time) error {
+	p.wl.Lock()
+	defer p.wl.Unlock()
+
+	p.deadline = t
+	return nil
+}
+
 // Write writes in pieces, because the virtio serial driver refuses a write of
 // 1 MB.
 func (p *virtioPort) Write(buf []byte) (int, error) {
@@ -102,6 +118,23 @@ func (p *virtioPort) write(buf []byte) (int, error) {
 	if err != nil && err != syscall.ERROR_IO_PENDING {
 		return int(n), err
 	}
+	return finishWrite(p, p.deadline)
+}
+
+func (p *virtioPort) waitWrite(limit time.Duration) (bool, error) {
+	event, err := syscall.WaitForSingleObject(p.wo.HEvent, uint32(limit.Milliseconds()))
+	return event == syscall.WAIT_OBJECT_0, err
+}
+
+func (p *virtioPort) cancelWrite() error {
+	// ERROR_NOT_FOUND: the write already finished
+	if err := syscall.CancelIoEx(p.fd, p.wo); err != nil && err != syscall.ERROR_NOT_FOUND {
+		return err
+	}
+	return nil
+}
+
+func (p *virtioPort) writeResult() (int, error) {
 	return getOverlappedResult(p.fd, p.wo)
 }
 

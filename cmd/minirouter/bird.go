@@ -1,10 +1,12 @@
 package main
 
 import (
+	"maps"
 	"math/rand"
 	"net"
 	"os"
-	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -14,26 +16,32 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-const (
+var (
 	BIRD_CONFIG  = "/etc/bird.conf"
 	BIRD6_CONFIG = "/etc/bird6.conf"
 )
 
+// birdName matches a static route name that BIRD accepts: the protocol name is
+// "static_" plus the name, and has at most 64 characters.
+var birdName = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,57}$`)
+
 type Bird struct {
-	Static      map[string]string
-	NamedStatic map[string]map[string]string
-	Static6     map[string]string
-	OSPF        map[string]*OSPF
-	BGP         map[string]*BGP
-	RouterID    string
-	ExportOSPF  bool
+	Static       map[string]string
+	NamedStatic  map[string]map[string]string
+	Static6      map[string]string
+	NamedStatic6 map[string]map[string]string
+	OSPF         map[string]*OSPF
+	BGP          map[string]*BGP
+	RouterID     string
+	ExportOSPF   bool
+	IPv6         bool // the config is for bird6
 }
 
 var (
-	birdData *Bird
-	birdCmd  *exec.Cmd
-	bird6Cmd *exec.Cmd
-	birdID   string
+	birdData    *Bird
+	birdDaemon  *daemon
+	bird6Daemon *daemon
+	birdID      string
 )
 
 type OSPF struct {
@@ -72,13 +80,14 @@ func init() {
 	})
 	birdID = getRouterID()
 	birdData = &Bird{
-		Static:      make(map[string]string),
-		NamedStatic: make(map[string]map[string]string),
-		Static6:     make(map[string]string),
-		OSPF:        make(map[string]*OSPF),
-		BGP:         make(map[string]*BGP),
-		RouterID:    birdID,
-		ExportOSPF:  false,
+		Static:       make(map[string]string),
+		NamedStatic:  make(map[string]map[string]string),
+		Static6:      make(map[string]string),
+		NamedStatic6: make(map[string]map[string]string),
+		OSPF:         make(map[string]*OSPF),
+		BGP:          make(map[string]*BGP),
+		RouterID:     birdID,
+		ExportOSPF:   false,
 	}
 
 }
@@ -89,12 +98,13 @@ func handleBird(c *minicli.Command, r chan<- minicli.Responses) {
 	log.Debugln("bird: Parsing command")
 	if c.BoolArgs["flush"] {
 		birdData = &Bird{
-			Static:      make(map[string]string),
-			NamedStatic: make(map[string]map[string]string),
-			Static6:     make(map[string]string),
-			OSPF:        make(map[string]*OSPF),
-			BGP:         make(map[string]*BGP),
-			RouterID:    birdID,
+			Static:       make(map[string]string),
+			NamedStatic:  make(map[string]map[string]string),
+			Static6:      make(map[string]string),
+			NamedStatic6: make(map[string]map[string]string),
+			OSPF:         make(map[string]*OSPF),
+			BGP:          make(map[string]*BGP),
+			RouterID:     birdID,
 		}
 	} else if c.BoolArgs["commit"] {
 		birdConfig()
@@ -107,19 +117,31 @@ func handleBird(c *minicli.Command, r chan<- minicli.Responses) {
 			nh = ""
 		}
 
-		if isIPv4(nh) || nh == "" {
-			if name == "null" && nh != "" {
-				birdData.Static[network] = nh
-			} else {
-				if birdData.NamedStatic[name] == nil {
-					birdData.NamedStatic[name] = make(map[string]string)
-				}
-				birdData.NamedStatic[name][network] = nh
+		// BIRD rejects its whole config for one bad route
+		ipv6 := strings.Contains(network, ":")
+		switch {
+		case !birdName.MatchString(name):
+			log.Error("static route %v: BIRD does not accept the name %v", network, name)
+			return
+		case nh != "" && !isIPv4(nh) && !isIPv6(nh):
+			log.Error("static route %v: the next hop %v is not an IP address", network, nh)
+			return
+		case nh != "" && strings.Contains(nh, ":") != ipv6:
+			log.Error("static route %v: the next hop %v has the other IP version", network, nh)
+			return
+		}
+
+		static, named := birdData.Static, birdData.NamedStatic
+		if ipv6 {
+			static, named = birdData.Static6, birdData.NamedStatic6
+		}
+		if name == "null" && nh != "" {
+			static[network] = nh
+		} else {
+			if named[name] == nil {
+				named[name] = make(map[string]string)
 			}
-		} else if isIPv6(nh) {
-			if name == "null" {
-				birdData.Static6[network] = nh
-			}
+			named[name][network] = nh
 		}
 	} else if c.BoolArgs["ospf"] {
 		area := c.StringArgs["area"]
@@ -213,6 +235,7 @@ func birdConfig() {
 		log.Errorln(err)
 		return
 	}
+	defer f.Close()
 	log.Debugln("bird: executing template")
 	err = t.Execute(f, birdData)
 	if err != nil {
@@ -226,10 +249,18 @@ func birdConfig() {
 		log.Errorln(err)
 		return
 	}
+	defer f.Close()
 
 	// Weird hack: copy birdData and move Static6
 	// into Static so we can use the same template
-	bd2 := &Bird{Static: birdData.Static6, OSPF: birdData.OSPF, RouterID: birdData.RouterID}
+	bd2 := &Bird{
+		Static:      birdData.Static6,
+		NamedStatic: birdData.NamedStatic6,
+		OSPF:        birdData.OSPF,
+		RouterID:    birdData.RouterID,
+		ExportOSPF:  birdData.ExportOSPF,
+		IPv6:        true,
+	}
 	err = t.Execute(f, bd2)
 	if err != nil {
 		log.Errorln(err)
@@ -238,45 +269,8 @@ func birdConfig() {
 }
 
 func birdRestart() {
-	if birdCmd != nil {
-		err := birdCmd.Process.Kill()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-		_, err = birdCmd.Process.Wait()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-	}
-
-	birdCmd = exec.Command("bird", "-f", "-s", "/bird.sock", "-P", "/bird.pid", "-c", BIRD_CONFIG)
-	err := birdCmd.Start()
-	if err != nil {
-		log.Errorln(err)
-		birdCmd = nil
-	}
-
-	if bird6Cmd != nil {
-		err := bird6Cmd.Process.Kill()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-		_, err = bird6Cmd.Process.Wait()
-		if err != nil {
-			log.Errorln(err)
-			return
-		}
-	}
-
-	bird6Cmd = exec.Command("bird6", "-f", "-s", "/bird6.sock", "-P", "/bird6.pid", "-c", BIRD6_CONFIG)
-	err = bird6Cmd.Start()
-	if err != nil {
-		log.Errorln(err)
-		bird6Cmd = nil
-	}
+	birdDaemon = restartDaemon(birdDaemon, "bird", "-f", "-s", "/bird.sock", "-P", "/bird.pid", "-c", BIRD_CONFIG)
+	bird6Daemon = restartDaemon(bird6Daemon, "bird6", "-f", "-s", "/bird6.sock", "-P", "/bird6.pid", "-c", BIRD6_CONFIG)
 }
 
 // Returns OSPF Area for the router
@@ -292,6 +286,18 @@ func OSPFFindOrCreate(area string) *OSPF {
 	}
 	birdData.OSPF[area] = o
 	return o
+}
+
+// Networks returns the IPv6 or the IPv4 prefixes of the area. BIRD rejects a
+// config with a prefix of the other version.
+func (o *OSPF) Networks(ipv6 bool) []string {
+	var res []string
+	for _, p := range slices.Sorted(maps.Keys(o.Prefixes)) {
+		if strings.Contains(p, ":") == ipv6 {
+			res = append(res, p)
+		}
+	}
+	return res
 }
 
 // Returns BGP Area for the router
@@ -338,6 +344,8 @@ func (b *BGP) GenerateFilter() string {
 	return filter
 }
 
+// birdTmpl prefixes a BGP process name of at most 60 characters with "bgp-":
+// the name can be a BIRD keyword such as local, and "bgp_" starts keywords too.
 var birdTmpl = `
 # minirouter bird template
 
@@ -371,7 +379,7 @@ protocol static {
 {{ if ne $DOSTATIC 0 }}
 #Named static routes
 {{ range $name, $network := .NamedStatic }}
-protocol static static_{{$name}}{
+protocol static 'static_{{$name}}'{
 	import all;
 {{ range $net, $nh := $network }}
 	{{ if ne $nh "" }}
@@ -400,10 +408,9 @@ protocol ospf {
 	{{ end }}
 {{ range $v := .OSPF }}
 	area {{ $v.Area }} {
-		{{ $DONETWORK := len $v.Prefixes }}
-		{{ if ne $DONETWORK 0 }}
+		{{ with $v.Networks $.IPv6 }}
 		networks {
-			{{ range $p, $options := $v.Prefixes }}
+			{{ range $p := . }}
 			{{ $p }};
 			{{ end }}
 		};
@@ -424,7 +431,7 @@ protocol ospf {
 {{ if ne $DOBGP 0 }}
 
 {{ range $v := .BGP }}
-protocol bgp {{ $v.ProcessName }} {
+protocol bgp '{{ if le (len $v.ProcessName) 60 }}bgp-{{ end }}{{ $v.ProcessName }}' {
 	import all;
 	local {{ $v.LocalIP }} as {{ $v.LocalAS }};
 	neighbor {{ $v.NeighborIP }} as {{ $v.NeighborAS }};

@@ -47,7 +47,7 @@ The material of the removed modules is now in these pages:
 - VNC recording, playback, scripting, vncdrone: [VNC](../../articles/vnc.md).
 - Network capture: [Capture and instrumentation](../../articles/capture.md).
 - Troubleshooting: [Troubleshooting](../../articles/troubleshooting.md).
-- Namespaces, Python bindings, minitest, contributing: [Namespaces](../../articles/namespaces.md), [Python API](../../articles/python.md), [minitest](../../articles/minitest.md), [Contributing](../../articles/contributing.md).
+- Namespaces, Python bindings, minitest, contributing: [Namespaces](../../articles/namespaces.md), [Python API](../../articles/python.md), [minitest](../../articles/testing.md), [Contributing](../../articles/contributing.md).
 
 Module 24 (VyOS) was never recovered, and modules 47 and 48 never existed on
 the original site.
