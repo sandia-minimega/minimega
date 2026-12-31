@@ -83,7 +83,8 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
 - **`-force` and `-recover` each take a base directory that looks in use.**
   Make sure that no daemon owns it first.
 - **Some commands reach past the namespace.** `quit` stops the daemon and its
-  VMs. `nuke` and `clear all` destroy every namespace. `shell` and `background`
+  VMs. `nuke` destroys every namespace, and `clear all` destroys every namespace
+  on every node in the mesh. `shell` and `background`
   run a program on the host as the user of the daemon, which is normally root.
   `mesh send` runs a command on other nodes. Run one of these only when the user
   agrees, or when it only reads state, such as `mesh send all vm info`.

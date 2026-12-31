@@ -9,13 +9,16 @@
 #
 # Steps:
 #   1. pull the image (the one CI published, by default)
-#   2. build the KVM guest kernel/initrd with the image's vmbetter (tests/live/image/live.conf)
+#   2. build the KVM guest kernel/initrd with the image's vmbetter (guest.sh, tests/live/image/live.conf)
 #   3. unpack the initrd as the filesystem of the containers, if the group has any
 #   4. start minimega from the image exactly as docker/README.md documents
 #   5. load tests/live/$LIVE_GROUP/topology.mm with "mm read" (the CLI path)
 #      after sourcing tests/live/$LIVE_GROUP/setup.sh, if the group has one
 #   6. run the Go tests in tests/live/$LIVE_GROUP over the command socket (the phenix path)
 #   7. collect diagnostics, tear the experiment down, and stop the container
+#
+# minimega's hostname is "minimega", or the name in
+# tests/live/$LIVE_GROUP/hostname if the group has that file.
 #
 # Requirements: Linux, root, Docker, /dev/kvm (not with LIVE_QEMU), the
 # openvswitch kernel module, and Go (unless LIVE_TEST_BIN points at a prebuilt test binary).
@@ -33,11 +36,18 @@
 #   LIVE_ARTIFACTS        output directory (default: ./live-artifacts)
 #   LIVE_TEST_BIN         prebuilt "go test -c -tags live" binary
 #   LIVE_DOCS_DIR         documentation source with the example scripts that
-#                         the core group runs (default: doc/content; empty
-#                         skips those scripts). The scripts name
-#                         /tmp/minimega and start KVM guests, so the default
-#                         is empty with a different LIVE_MM_BASE, or with
-#                         LIVE_QEMU or LIVE_CPU
+#                         the docs, images, and mesh groups run (default:
+#                         doc/content; empty skips those scripts, and fails
+#                         the images group). The scripts name /tmp/minimega
+#                         and start KVM guests, so the default is empty with
+#                         a different LIVE_MM_BASE, or with LIVE_QEMU or
+#                         LIVE_CPU
+#   LIVE_SCREENSHOTS=1    with the docs group, make the miniweb screenshots of
+#                         the documentation (screenshots.py) in
+#                         LIVE_ARTIFACTS/screenshots. Needs python3 and Google
+#                         Chrome or Chromium (LIVE_CHROME sets its path).
+#                         miniweb runs with -console, so its port is
+#                         published to localhost only
 #   LIVE_TEST_ARGS        extra arguments for the test binary (e.g. -test.run)
 #   LIVE_LOGLEVEL         minimega log level (default: info, or debug for a
 #                         group with containers)
@@ -94,8 +104,25 @@ if grep -q '^vm config filesystem ' "${SCRIPT_DIR}/${GROUP}/topology.mm"; then
     CONTAINERS=1
     command -v cpio >/dev/null && command -v gzip >/dev/null || die "cpio and gzip are required for the containers of group ${GROUP}"
 fi
+HOST=minimega
+if [[ -f "${SCRIPT_DIR}/${GROUP}/hostname" ]]; then
+    HOST="$(<"${SCRIPT_DIR}/${GROUP}/hostname")"
+    [[ "${HOST}" =~ ^[A-Za-z0-9-]+$ ]] || die "invalid hostname in ${GROUP}/hostname: '${HOST}'"
+fi
 # minimega logs why a container failed to launch at the debug level only
 LOGLEVEL="${LIVE_LOGLEVEL:-$([[ "${CONTAINERS}" == "1" ]] && echo debug || echo info)}"
+
+WEB_PORT=9001:9001
+WEB_ARGS=()
+SCREENSHOTS_SCRIPT=""
+if [[ "${LIVE_SCREENSHOTS:-0}" == "1" ]]; then
+    [[ "${GROUP}" == "docs" ]] || die "LIVE_SCREENSHOTS needs LIVE_GROUP=docs"
+    command -v python3 >/dev/null || die "python3 is required for LIVE_SCREENSHOTS"
+    SCREENSHOTS_SCRIPT="${SCRIPT_DIR}/screenshots.py"
+    # /console lets anyone who can reach the port run any minimega command
+    WEB_PORT=127.0.0.1:9001:9001
+    WEB_ARGS=(-e MINIWEB_APPEND="-console /opt/minimega/bin/minimega")
+fi
 
 # The script runs as root and deletes MM_BASE, so never accept a path that
 # could be a system or home directory.
@@ -159,38 +186,15 @@ if [[ -n "${LIVE_GUEST_DIR:-}" ]]; then
     log "using guest image from ${LIVE_GUEST_DIR}"
     cp "${LIVE_GUEST_DIR}/live.kernel" "${LIVE_GUEST_DIR}/live.initrd" "${STAGE}/" || die "no guest image in ${LIVE_GUEST_DIR}"
     if [[ "${LIVE_GUEST_AGENTS:-0}" == "1" ]]; then
-        # repack the initrd the way vmbetter packs it, with the agents under test
         log "replacing the guest agents with the ones in ${IMAGE}"
-        docker run --rm -v "${STAGE}:/guest" "${IMAGE}" bash -euxo pipefail -c '
-            mkdir /tmp/rootfs && cd /tmp/rootfs
-            zcat /guest/live.initrd | cpio -id --quiet
-            cp /opt/minimega/bin/miniccc /opt/minimega/bin/minirouter /opt/minimega/bin/protonuke usr/bin/
-            find . -print0 | cpio --quiet --null -o --format=newc | gzip -9 > /guest/live.initrd.new
-            mv /guest/live.initrd.new /guest/live.initrd
-        ' > "${ARTIFACTS}/logs/guest-agents.log" 2>&1 \
+        "${SCRIPT_DIR}/guest.sh" agents "${IMAGE}" "${STAGE}" > "${ARTIFACTS}/logs/guest-agents.log" 2>&1 \
             || { tail -20 "${ARTIFACTS}/logs/guest-agents.log"; die "unable to replace the guest agents"; }
     fi
 else
-    # Build with the vmbetter that ships in the image, against a staged copy of
-    # the overlay holding the image's own agents (so the guest runs the binaries
-    # under test). debootstrap needs root and mounts, hence --privileged.
     log "building guest image with vmbetter"
-    BUILD_DIR="$(mktemp -d)"
-    cp -r "${SCRIPT_DIR}/image/live.conf" "${SCRIPT_DIR}/image/overlay" "${BUILD_DIR}/"
-    build_start=$(date +%s)
-    docker run --rm --privileged -v "${BUILD_DIR}:/build" -w /build "${IMAGE}" bash -euxc '
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring ca-certificates cpio gzip xz-utils >/dev/null
-        mkdir -p overlay/usr/bin
-        cp /opt/minimega/bin/miniccc /opt/minimega/bin/minirouter /opt/minimega/bin/protonuke overlay/usr/bin/
-        /opt/minimega/bin/vmbetter -branch bookworm -mirror https://deb.debian.org/debian -debootstrap-append=--keyring=/usr/share/keyrings/debian-archive-keyring.gpg -O live live.conf
-    ' > "${ARTIFACTS}/logs/guest-build.log" 2>&1 \
-        || { tail -50 "${ARTIFACTS}/logs/guest-build.log"; rm -rf "${BUILD_DIR}"; die "guest image build failed"; }
-    mv "${BUILD_DIR}/live.kernel" "${BUILD_DIR}/live.initrd" "${STAGE}/" || die "vmbetter produced no live.kernel/live.initrd"
-    rm -rf "${BUILD_DIR}"
-    grep -E 'unpacked rootfs|bundled' "${ARTIFACTS}/logs/guest-build.log"
-    log "guest image built in $(( $(date +%s) - build_start ))s: $(du -h "${STAGE}/live.initrd" | cut -f1) initrd, $(du -h "${STAGE}/live.kernel" | cut -f1) kernel"
+    "${SCRIPT_DIR}/guest.sh" build "${IMAGE}" "${STAGE}" > "${ARTIFACTS}/logs/guest-build.log" 2>&1 \
+        || { tail -50 "${ARTIFACTS}/logs/guest-build.log"; die "guest image build failed"; }
+    grep -E 'unpacked rootfs|bundled|guest image built' "${ARTIFACTS}/logs/guest-build.log"
 fi
 # keep the guest as an artifact, for LIVE_GUEST_DIR runs on hosts that cannot build it
 mkdir -p "${ARTIFACTS}/guest" && cp "${STAGE}/live.kernel" "${STAGE}/live.initrd" "${ARTIFACTS}/guest/"
@@ -261,12 +265,12 @@ trap cleanup EXIT
 log "starting ${CONTAINER}"
 docker run -d \
     --name "${CONTAINER}" \
-    --hostname minimega \
+    --hostname "${HOST}" \
     --privileged \
     --cap-add ALL \
     --cgroupns private \
     -p 9000:9000/udp \
-    -p 9001:9001 \
+    -p "${WEB_PORT}" \
     -v /dev:/dev \
     -v /lib/modules:/lib/modules:ro \
     -v "${ARTIFACTS}/logs:/var/log/minimega" \
@@ -276,6 +280,7 @@ docker run -d \
     -e MM_LOGFILE=/var/log/minimega/minimega.log \
     -e MM_LOGLEVEL="${LOGLEVEL}" \
     -e MM_APPEND="-hashfiles" \
+    ${WEB_ARGS[@]+"${WEB_ARGS[@]}"} \
     ${COVER_ARGS[@]+"${COVER_ARGS[@]}"} \
     --health-cmd "mm version" \
     "${IMAGE}" >/dev/null || die "unable to start container"
@@ -311,14 +316,15 @@ log "topology loaded in $(( $(date +%s) - start ))s"
 
 export LIVE_MM_BASE="${MM_BASE}" LIVE_MM_FILES="${MM_FILES}" LIVE_CONTAINER="${CONTAINER}"
 export LIVE_NAMESPACE="${NAMESPACE}" LIVE_ARTIFACTS="${ARTIFACTS}"
-# the documentation scripts that core/docs_test.go runs. They name
-# /tmp/minimega and take no QEMU or CPU override
+# the documentation scripts need /tmp/minimega and take no QEMU or CPU override
 DOCS_DIR="${ROOT_DIR}/doc/content"
 if [[ "${MM_BASE}" != "/tmp/minimega" || -n "${LIVE_QEMU:-}" || -n "${LIVE_CPU:-}" ]]; then
     DOCS_DIR=""
 fi
 export LIVE_DOCS_DIR="${LIVE_DOCS_DIR-${DOCS_DIR}}"
-[[ -n "${LIVE_DOCS_DIR}" ]] || log "skipping the documentation scripts"
+[[ -n "${LIVE_DOCS_DIR}" || ! "${GROUP}" =~ ^(docs|mesh)$ ]] || log "skipping the documentation scripts"
+[[ -n "${LIVE_DOCS_DIR}" || -z "${SCREENSHOTS_SCRIPT}" ]] || die "LIVE_SCREENSHOTS needs the documentation scripts"
+export LIVE_SCREENSHOTS_SCRIPT="${SCREENSHOTS_SCRIPT}"
 
 log "running tests"
 # shellcheck disable=SC2086

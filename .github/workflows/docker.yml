@@ -10,7 +10,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, closed]
     # Skip the live tests when a pull request changes only the paths with "!".
     # The Docs, Lint, DEB Build, and RPM Build workflows check them. The live
-    # tests run the .mm scripts of the documentation, so these come back last.
+    # tests run the scripts of the documentation, so these come back last.
     paths:
       - "**"
       - "!**.md"
@@ -20,6 +20,9 @@ on:
       - "!skills/**"
       - "!prek.toml"
       - "doc/content/**.mm"
+      - "doc/content/**.py"
+      # the docs group checks that its scripts match the ones on this page
+      - "doc/content/articles/cc.md"
 
 permissions:
   contents: read

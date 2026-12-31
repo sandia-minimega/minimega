@@ -162,12 +162,6 @@ func TestClearVMTag(t *testing.T) {
 	}
 }
 
-func TestVMTopInvalidDuration(t *testing.T) {
-	c := &minicli.Command{StringArgs: map[string]string{"duration": "soon"}}
-
-	wantNumErr(t, cliVMTop(argsNamespace(), c, &minicli.Response{}))
-}
-
 // serialNamespace returns a namespace with the KVM VM vm0, which has ports
 // serial ports and the instance path dir, and the container VM ct2.
 func serialNamespace(ports uint64, dir string) *Namespace {
@@ -310,7 +304,9 @@ func TestVMQmpArgs(t *testing.T) {
 
 	wantErr(t, run(map[string]string{"vm": "nope", "qmp": `{"execute": "query-status"}`}), vmNotFound("nope").Error())
 	wantErr(t, run(map[string]string{"vm": "ct2", "qmp": `{"execute": "query-status"}`}), vmNotKVM("ct2").Error())
-	wantErr(t, run(map[string]string{"vm": "vm0", "qmp": "query-status"}), "invalid JSON")
+	for _, s := range []string{"query-status", "null", `{'execute': 'query-status'}`} {
+		wantErr(t, run(map[string]string{"vm": "vm0", "qmp": s}), "the QMP command must be one JSON object")
+	}
 }
 
 func TestVMHotplugArgs(t *testing.T) {

@@ -335,6 +335,11 @@ func TestTapCreateRejectsReservedNames(t *testing.T) {
 func TestTapDelete(t *testing.T) {
 	fakeHostTaps(t)
 	ns, other := testTapNamespace(), testTapNamespace()
+	other.Name = "other"
+	kept, err := tapCreate(other, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var taps []string
 	for i := 0; i < 3; i++ {
@@ -366,12 +371,20 @@ func TestTapDelete(t *testing.T) {
 		t.Errorf("unexpected taps file after deleting %v:\n%s", taps[0], got)
 	}
 
-	// deleting all taps also has to empty the file used for recovery
+	// deleting all taps keeps the taps of the other namespaces
 	if err := hostTapDelete(ns, Wildcard); err != nil {
 		t.Fatal(err)
 	}
 	if len(ns.Taps) != 0 {
 		t.Errorf("got namespace taps %v after deleting all", ns.Taps)
+	}
+	if left := bridges.HostTaps(); len(left) != 1 || left[0].Name != kept || !other.Taps[kept] {
+		t.Errorf("got host taps %+v after deleting all, want %v of the other namespace", left, kept)
+	}
+
+	// deleting the last tap also has to empty the file used for recovery
+	if err := hostTapDelete(other, Wildcard); err != nil {
+		t.Fatal(err)
 	}
 	if left := bridges.HostTaps(); len(left) != 0 {
 		t.Errorf("got host taps %+v after deleting all", left)
@@ -419,8 +432,8 @@ func TestTapDeleteAfterBridgeDestroy(t *testing.T) {
 	}
 }
 
-// Removing the output tap of a mirror, as "vm net disconnect" does, leaves the
-// mirror on its bridge, so clearing the mirrors must still delete it.
+// Removing the output tap of a mirror also removes the mirror. After an error
+// the mirror stays on its bridge, and clearing the mirrors tries again.
 func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -449,11 +462,10 @@ func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 			}
 			ns.Mirrors[tap] = true
 
+			t.Setenv("FAKE_TOOLS_FAIL", tt.fail)
 			if err := br.RemoveTap(tap); err != nil {
 				t.Fatal(err)
 			}
-
-			t.Setenv("FAKE_TOOLS_FAIL", tt.fail)
 			err = mirrorDelete(ns, Wildcard)
 
 			if want := "get mirror mirror-" + tap + " "; !strings.Contains(calls(), want) {
@@ -484,5 +496,57 @@ func TestMirrorDeleteAfterTapRemove(t *testing.T) {
 				t.Errorf("mirror %v left on the bridge", tap)
 			}
 		})
+	}
+}
+
+// The bonds of a bridge were in a different order in each call.
+func TestBridgeBondsSorted(t *testing.T) {
+	testenv.RequirePrivileged(t, "ovs-vsctl")
+
+	originalBase := *f_base
+	*f_base = t.TempDir()
+	t.Cleanup(func() { *f_base = originalBase })
+
+	const name = "mmbonds_br"
+	t.Cleanup(func() {
+		if _, ok := bridges.Lookup(name); !ok {
+			return
+		}
+		if err := bridges.DestroyBridge(name); err != nil {
+			t.Errorf("destroy %v: %v", name, err)
+		}
+	})
+
+	br, err := bridges.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var bonds []string
+	for i := range 9 {
+		bond := fmt.Sprintf("mega_bond%d", i)
+		if err := br.RecoverBond(bond, map[string]int{}); err != nil {
+			t.Fatal(err)
+		}
+		bonds = append(bonds, bond+" ()")
+	}
+	want := fmt.Sprintf("%v", bonds)
+
+	c := &minicli.Command{StringArgs: map[string]string{"bridge": name}}
+	for range 10 {
+		resp := &minicli.Response{}
+		if err := cliBridge(&Namespace{Name: "ns"}, c, resp); err != nil {
+			t.Fatal(err)
+		}
+
+		var got string
+		for _, row := range resp.Tabular {
+			if row[0] == name {
+				got = row[5]
+			}
+		}
+		if got != want {
+			t.Fatalf("bonds of %v: %v, want %v", name, got, want)
+		}
 	}
 }

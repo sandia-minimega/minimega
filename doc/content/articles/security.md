@@ -59,8 +59,9 @@ proxies the listener to the VNC socket of QEMU, and it starts QEMU with VNC on
 a UNIX socket and no VNC password. Anyone who can reach the addresses of the
 host can therefore open the console of any VM, watch it and type into it. For
 each container, minimega opens a TCP listener for the console in the same way,
-on the port in the `console_port` column. A host firewall that admits only the
-management network to those ports mitigates this.
+on the port in the `console_port` column. The listeners are open to other hosts
+because miniweb and phēnix connect to them remotely. A host firewall that
+admits only the management network to those ports mitigates this.
 
 ## miniweb
 
@@ -153,6 +154,13 @@ other VM as root. If you do not want this, pass `-passwordless=false`:
 ```bash
 passwordify -keys ~/.ssh/id_ed25519.pub -passwordless=false in.initrd out.initrd
 ```
+
+!!! warning "Local users can read the image"
+    The new image contains the hash of the root password and, by default, the
+    private SSH key, and its mode is usually 0644. Run `umask 077` before
+    `passwordify`, or `chmod 600` an output file that already exists. If a
+    boot server that does not run as root must read the image, give the image
+    to the group of the server with `chgrp` and use `chmod 640` instead.
 
 ## See also
 

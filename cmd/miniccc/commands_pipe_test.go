@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,7 +120,7 @@ func TestRunCommandStdinPipe(t *testing.T) {
 }
 
 // TestRunCommandClosesStdinPipe runs a command that closes its standard input
-// and does not exit. The next line for the command makes miniccc give up the
+// and does not exit. A later line for the command makes miniccc give up the
 // pipe, which is not an error.
 func TestRunCommandClosesStdinPipe(t *testing.T) {
 	logs := &syncBuffer{}
@@ -150,7 +151,12 @@ func TestRunCommandClosesStdinPipe(t *testing.T) {
 	u.expect(t, in, "new reader")
 	u.expect(t, out, "new writer", `data "closed\n"`)
 
-	pipeMessage(&ron.Message{Type: ron.MESSAGE_PIPE, Pipe: in, PipeMode: ron.PIPE_DATA, PipeData: "late\n"})
+	// miniccc can still have its own copy of the read end of the pipe, so the
+	// first line can succeed
+	waitFor(t, "miniccc to give up the pipe", func() bool {
+		pipeMessage(&ron.Message{Type: ron.MESSAGE_PIPE, Pipe: in, PipeMode: ron.PIPE_DATA, PipeData: "late\n"})
+		return slices.Contains(u.sent(in), "close reader")
+	})
 	u.expect(t, in, "new reader", "close reader")
 
 	if err := os.Remove(hold); err != nil {
@@ -165,6 +171,7 @@ func TestRunCommandClosesStdinPipe(t *testing.T) {
 	case <-time.After(testTimeout):
 		t.Fatal("command did not exit")
 	}
+	u.expect(t, out, "new writer", `data "closed\n"`, "close writer")
 
 	if s := logs.String(); s != "" {
 		t.Errorf("unexpected warnings or errors logged:\n%v", s)

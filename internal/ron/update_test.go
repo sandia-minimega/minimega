@@ -5,18 +5,22 @@
 package ron
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 	"github.com/sandia-minimega/minimega/v2/internal/version"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
@@ -48,9 +52,18 @@ func writeStaged(t *testing.T, dir, name, data string) string {
 }
 
 // captureWarnings returns a function that returns the warnings logged since
-// the call.
+// the call. It first waits for the sessions of earlier tests to end, so call
+// it before the test starts a session.
 func captureWarnings(t *testing.T) func() []string {
 	t.Helper()
+
+	stacks := make([]byte, 1<<20)
+	polltest.Until(t, "the sessions of earlier tests ended", func() bool {
+		n := runtime.Stack(stacks, true)
+		// also in the stack of each goroutine that clientHandler started
+		return !bytes.Contains(stacks[:n], []byte("(*Server).clientHandler")) &&
+			!bytes.Contains(stacks[:n], []byte("(*Server).startUpdate"))
+	})
 
 	ring := log.NewRing(64)
 	log.AddLogRing(t.Name(), ring, log.WARN)
@@ -278,6 +291,93 @@ func TestUpdateTimeoutReleasesCommands(t *testing.T) {
 	}
 }
 
+// Bug: an update had no hash, so the client installed a binary that changed on
+// the host during the transfer.
+func TestUpdateHasHashFromBeforeTransfer(t *testing.T) {
+	old := strings.Repeat("old", PART_SIZE) // three chunks
+	staged := writeStaged(t, t.TempDir(), "miniccc", old)
+	s := &Server{}
+	c, dec := testClient(t, s, "client")
+
+	errs := make(chan error, 1)
+	go func() { errs <- s.sendUpdateFile(c, staged) }()
+
+	var data []byte
+	for {
+		var m Message
+		if err := dec.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if len(data) == 0 {
+			// the server reads the third chunk after this
+			f, err := os.OpenFile(staged, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(strings.Repeat("new", PART_SIZE)); err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+		}
+		data = append(data, m.File.Data...)
+		if m.File.EOF {
+			if want := sha256Hex(old); m.File.Hash != want {
+				t.Errorf("hash = %q, want %q", m.File.Hash, want)
+			}
+			break
+		}
+		if m.File.Hash != "" {
+			t.Errorf("chunk at offset %v has the hash %q, want none", m.File.Offset, m.File.Hash)
+		}
+	}
+	if err := <-errs; err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); got == old || len(got) != len(old) {
+		t.Fatalf("the client got %v bytes, want a mix of the two binaries", len(got))
+	}
+}
+
+// A client from before the hash gets the same binary.
+func TestUpdateOfClientWithoutHash(t *testing.T) {
+	staged := writeStaged(t, t.TempDir(), "miniccc", "new binary")
+	s := &Server{}
+	c, dec := testClient(t, s, "client")
+
+	errs := make(chan error, 1)
+	go func() { errs <- s.sendUpdateFile(c, staged) }()
+
+	var data []byte
+	for {
+		// the fields that such a client knows
+		var m struct {
+			Type  Type
+			Error string
+			File  *struct {
+				Name   string
+				Perm   os.FileMode
+				Update bool
+				Data   []byte
+				Offset int64
+				EOF    bool
+			}
+		}
+		if err := dec.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type != MESSAGE_FILE || m.Error != "" || !m.File.Update || m.File.Offset != int64(len(data)) {
+			t.Fatalf("message = %+v, want the next chunk", m)
+		}
+		data = append(data, m.File.Data...)
+		if m.File.EOF {
+			break
+		}
+	}
+	if err := <-errs; err != nil || string(data) != "new binary" {
+		t.Fatalf("update data = %q, %v, want %q", data, err, "new binary")
+	}
+}
+
 func TestUpdateSendErrorReleasesCommands(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "miniccc")
 	s := &Server{commands: map[int]*Command{}, updateTimeout: time.Hour}
@@ -379,5 +479,50 @@ func TestGetClientsCopiesCapabilities(t *testing.T) {
 	got.Capabilities[0] = "changed"
 	if c.Capabilities[0] != CapAutoUpdate {
 		t.Fatal("GetClients did not copy the capabilities")
+	}
+}
+
+func TestIsUpdateFile(t *testing.T) {
+	for name, want := range map[string]bool{
+		"miniccc":                   true,
+		"miniccc.exe":               true,
+		"miniccc-linux-arm64":       true,
+		"miniccc-windows-amd64.exe": true,
+		"":                          false,
+		"miniccc-linux":             false,
+		"miniccc.sh":                false,
+		"xminiccc":                  false,
+		"miniccc-linux-../x":        false,
+		"dir/miniccc":               false,
+	} {
+		if got := IsUpdateFile(name); got != want {
+			t.Errorf("IsUpdateFile(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestUpdateFileErrors(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{path: dir, autoUpdate: true}
+
+	for path, want := range map[string]error{
+		filepath.Join(dir, "missing"): os.ErrNotExist,
+		dir:                           syscall.EISDIR,
+	} {
+		if sum, err := FileSHA256(path); !errors.Is(err, want) {
+			t.Errorf("FileSHA256(%v) = %q, %v; want %v", path, sum, err, want)
+		}
+		if sum, err := s.fileSHA256(path); !errors.Is(err, want) {
+			t.Errorf("fileSHA256(%v) = %q, %v; want %v", path, sum, err, want)
+		}
+	}
+
+	warnings := captureWarnings(t)
+	c := &Client{Hostname: "guest", OS: "../x", Arch: "amd64", Capabilities: []string{CapAutoUpdate}}
+	if got := s.updateFileFor(c); got != "" {
+		t.Errorf("updateFileFor = %q, want no update", got)
+	}
+	if w := warnings(); len(w) != 1 || !strings.Contains(w[0], "invalid client platform") {
+		t.Errorf("log = %q, want one line for the platform", w)
 	}
 }

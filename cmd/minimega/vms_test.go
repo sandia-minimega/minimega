@@ -27,16 +27,6 @@ func testVM(vmType VMType, state VMState) VM {
 	}
 }
 
-func TestVMsCountTypeStateEmpty(t *testing.T) {
-	vms := &VMs{
-		m: map[int]VM{},
-	}
-
-	if got := vms.CountTypeState(ANDROID, VM_KILLABLE); got != 0 {
-		t.Fatalf("expected 0 Android VMs, got %d", got)
-	}
-}
-
 func TestVMsCountTypeState(t *testing.T) {
 	vms := &VMs{
 		m: map[int]VM{

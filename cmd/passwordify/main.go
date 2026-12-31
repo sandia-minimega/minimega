@@ -6,14 +6,19 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 	"golang.org/x/term"
@@ -23,6 +28,12 @@ var (
 	f_keys         = flag.String("keys", "", "authorized_keys formatted file to install for root")
 	f_passwordless = flag.Bool("passwordless", true, "True if image should contain its own id_rsa.pub in authorized_keys for passwordless ssh between nodes")
 )
+
+// geteuid is os.Geteuid; tests replace it.
+var geteuid = os.Geteuid
+
+// ctx is canceled when a signal stops passwordify.
+var ctx = context.Background()
 
 func usage() {
 	fmt.Println("usage: passwordify [option]... [source initramfs] [destination initramfs]")
@@ -42,7 +53,7 @@ func main() {
 	}
 
 	// chroot requires root
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		log.Fatalln("passwordify must be run as root")
 	}
 
@@ -70,7 +81,21 @@ func main() {
 		log.Fatalln(err)
 	}
 
-	if err := passwordify(source, destination, password, *f_keys, *f_passwordless); err != nil {
+	// clean up the unpacked image on a signal. SIGPIPE arrives when a program
+	// that reads the output exits.
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGPIPE}
+	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGHUP} {
+		if !signal.Ignored(s) { // as with nohup
+			signals = append(signals, s)
+		}
+	}
+	var stop context.CancelFunc
+	ctx, stop = signal.NotifyContext(ctx, signals...)
+	defer stop()
+
+	if err := passwordify(source, destination, password, *f_keys, *f_passwordless); ctx.Err() != nil && err != nil {
+		log.Fatal("stopped by a signal: %v", err)
+	} else if err != nil {
 		log.Fatalln(err)
 	}
 }
@@ -128,7 +153,8 @@ func passwordify(source, destination, password, keys string, passwordless bool) 
 }
 
 // readPassword prompts twice for the root password on a terminal, or reads
-// the first line of input when it is not one.
+// the first line of input when it is not one. The prompts go to stderr, since
+// the image can go to stdout.
 func readPassword(in *os.File) (string, error) {
 	fd := int(in.Fd())
 	if !term.IsTerminal(fd) {
@@ -136,17 +162,17 @@ func readPassword(in *os.File) (string, error) {
 	}
 
 	for {
-		fmt.Printf("Enter new root password: ")
+		fmt.Fprint(os.Stderr, "Enter new root password: ")
 		pw1, err := term.ReadPassword(fd)
 		if err != nil {
 			return "", err
 		}
-		fmt.Printf("\nRetype new root password: ")
+		fmt.Fprint(os.Stderr, "\nRetype new root password: ")
 		pw2, err := term.ReadPassword(fd)
 		if err != nil {
 			return "", err
 		}
-		fmt.Printf("\n")
+		fmt.Fprintln(os.Stderr)
 		if string(pw1) != string(pw2) {
 			log.Errorln("passwords do not match")
 		} else if err := checkPassword(string(pw1)); err != nil {
@@ -181,29 +207,119 @@ func checkPassword(pw string) error {
 	return nil
 }
 
+// pipeline returns a command that runs script in dir, with args as $1, $2, and
+// so on. A signal to passwordify kills every program of the script.
+func pipeline(dir, script string, args ...string) *exec.Cmd {
+	args = append([]string{"-c", "set -o pipefail; " + script, "passwordify"}, args...)
+	cmd := exec.CommandContext(ctx, "bash", args...)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	return cmd
+}
+
+// runTo runs cmd with stdout to out. An error includes stderr.
+func runTo(cmd *exec.Cmd, out *os.File) error {
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = out, &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%w: %s", err, &stderr)
+	}
+	return nil
+}
+
 // unpack extracts the gzipped cpio archive source into dir.
 func unpack(source, dir string) error {
-	cmd := exec.Command("bash", "-c", "set -o pipefail; zcat -- \"$1\" | cpio -idm --quiet", "unpack", source)
-	cmd.Dir = dir
+	file := source
+	if fi, err := os.Stat(source); err == nil && !fi.Mode().IsRegular() {
+		// a pipe can be read only once, and both secondArchive and cpio read it
+		f, err := os.CreateTemp("", "passwordify-source")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		if err := runTo(exec.CommandContext(ctx, externalProcesses["cat"], "--", source), f); err != nil {
+			return fmt.Errorf("unable to unpack %v: %w", source, err)
+		}
+		file = f.Name()
+	}
+
+	if more, err := secondArchive(file); err != nil {
+		return fmt.Errorf("unable to unpack %v: %w", source, err)
+	} else if more {
+		return fmt.Errorf("unable to unpack %v: there is data after the first cpio archive", source)
+	}
+
+	cmd := pipeline(dir, "zcat -- \"$1\" | cpio -idm --quiet --no-absolute-filenames", file)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("unable to unpack %v: %w: %s", source, err, output)
 	}
 	return nil
 }
 
+// secondArchive reports if source has data after its first cpio archive. cpio
+// silently ignores that data, but reports the other defects of source.
+func secondArchive(source string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "zcat", "--", source)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+	defer cmd.Wait() // zcat exits once nothing reads its output
+	defer out.Close()
+
+	r := bufio.NewReaderSize(out, 1<<16)
+	for {
+		// magic 070701 or 070702, then 13 fields of 8 hex digits
+		h := make([]byte, 110)
+		if _, err := io.ReadFull(r, h); err != nil || !bytes.HasPrefix(h, []byte("070701")) && !bytes.HasPrefix(h, []byte("070702")) {
+			return false, nil
+		}
+		size, err1 := strconv.ParseUint(string(h[54:62]), 16, 32)
+		nameSize, err2 := strconv.ParseUint(string(h[94:102]), 16, 16)
+		if err1 != nil || err2 != nil {
+			return false, nil
+		}
+		// the name and the data are padded to a multiple of 4
+		name := make([]byte, (110+nameSize+3)/4*4-110)
+		if _, err := io.ReadFull(r, name); err != nil {
+			return false, nil
+		}
+		if bytes.HasPrefix(name, []byte("TRAILER!!!\x00")) {
+			break
+		}
+		if _, err := io.CopyN(io.Discard, r, int64(size+3)/4*4); err != nil {
+			return false, nil
+		}
+	}
+
+	for {
+		if b, err := r.ReadByte(); err != nil {
+			return false, nil
+		} else if b != 0 { // zeros are padding
+			return true, nil
+		}
+	}
+}
+
 // repack archives dir as a gzipped newc cpio archive at destination.
 func repack(dir, destination string) error {
-	cmd := exec.Command("bash", "-c", "set -o pipefail; find . -print0 | cpio --quiet --null -o --format=newc | gzip -9 > \"$1\"", "repack", destination)
-	cmd.Dir = dir
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("unable to repack %v: %w: %s", destination, err, output)
+	err := replaceFile(destination, func(out *os.File) error {
+		return runTo(pipeline(dir, "find . -print0 | cpio --quiet --null -o --format=newc | gzip -9"), out)
+	})
+	if err != nil {
+		return fmt.Errorf("unable to repack %v: %w", destination, err)
 	}
 	return nil
 }
 
 // setPassword runs passwd in the image to set root's password.
 func setPassword(dir, password string) error {
-	cmd := exec.Command(process("chroot"), dir, "passwd")
+	cmd := exec.CommandContext(ctx, externalProcesses["chroot"], dir, "passwd")
 	cmd.Stdin = strings.NewReader(password + "\n" + password + "\n")
 	output, err := cmd.CombinedOutput()
 	log.Info("passwd: %s", output)
@@ -299,7 +415,7 @@ func addPasswordless(root *os.Root) error {
 	defer os.RemoveAll(kdir)
 
 	keyfile := filepath.Join(kdir, "id_rsa")
-	cmd := exec.Command(process("ssh-keygen"), "-q", "-t", "rsa", "-f", keyfile, "-N", "")
+	cmd := exec.CommandContext(ctx, externalProcesses["ssh-keygen"], "-q", "-t", "rsa", "-f", keyfile, "-N", "")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("ssh-keygen: %w: %s", err, output)
 	}
@@ -319,7 +435,15 @@ func addPasswordless(root *os.Root) error {
 	if err := writeFile(root, "root/.ssh/id_rsa.pub", pub, os.O_TRUNC, 0644); err != nil {
 		return err
 	}
-	return writeFile(root, "root/.ssh/authorized_keys", pub, os.O_APPEND, 0600)
+
+	// the existing keys may not end with a newline
+	const authorized = "root/.ssh/authorized_keys"
+	if keys, err := readFile(root, authorized); err == nil && len(keys) > 0 && keys[len(keys)-1] != '\n' {
+		pub = append([]byte("\n"), pub...)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeFile(root, authorized, pub, os.O_APPEND, 0600)
 }
 
 // mkdirSSH creates root/.ssh in the image if it does not exist.

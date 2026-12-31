@@ -42,15 +42,6 @@ const (
 	totalNICs = 7
 )
 
-func specFor(name string) vmSpec {
-	for _, s := range topology {
-		if s.Name == name {
-			return s
-		}
-	}
-	return vmSpec{}
-}
-
 func containerVMs() []vmSpec {
 	var out []vmSpec
 	for _, s := range topology {

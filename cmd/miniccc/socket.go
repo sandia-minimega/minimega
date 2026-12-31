@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"syscall"
 	"time"
 
@@ -31,6 +32,20 @@ func commandSocketStart(path string) {
 	}
 
 	commandSocketServe(l)
+}
+
+// optionalCommandSocket returns nil when it cannot listen, and the Windows
+// agent runs without it: Windows before 10 1803 has no unix sockets.
+func optionalCommandSocket(path string) net.Listener {
+	os.Remove(path) // stale socket of an earlier agent
+
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		log.Warn("no command socket, -pipe does not work: %v", err)
+		return nil
+	}
+
+	return l
 }
 
 // commandSocketServe handles the clients that connect to l until l is closed.

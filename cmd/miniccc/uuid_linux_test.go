@@ -41,3 +41,11 @@ func TestReadLinuxUUIDReportsSourceError(t *testing.T) {
 		}
 	}
 }
+
+// The firmware of a VM can leave the UUID empty.
+func TestReadLinuxUUIDEmpty(t *testing.T) {
+	uuid, err := readLinuxUUID(func(string) ([]byte, error) { return []byte("\x00 \n"), nil })
+	if uuid != "" || err == nil || !strings.Contains(err.Error(), "empty UUID") {
+		t.Errorf("readLinuxUUID = %q, %v, want an error", uuid, err)
+	}
+}

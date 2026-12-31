@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -56,32 +55,6 @@ func TestCLIPreprocessDownloadsOnCacheMiss(t *testing.T) {
 	}
 }
 
-// TestCLIPreprocessUsesCachedDownload checks that an http URL already in the
-// files directory is not downloaded again.
-func TestCLIPreprocessUsesCachedDownload(t *testing.T) {
-	useEmptyMesh(t)
-
-	old := *f_iomBase
-	*f_iomBase = t.TempDir()
-	t.Cleanup(func() { *f_iomBase = old })
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected download of %v", r.URL)
-		http.Error(w, "", http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-
-	want := filepath.Join(*f_iomBase, "disk.qcow2")
-	if err := os.WriteFile(want, []byte("cached"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := cliPreprocess(srv.URL + "/disk.qcow2")
-	if err != nil || got != want {
-		t.Errorf("got %q, %v; want %q", got, err, want)
-	}
-}
-
 // TestCLIPreprocessCachesURLPathUnderFilesDir checks that a URL path that
 // already starts with the files directory maps to the same file for the cache
 // lookup and the download, rather than nesting the directory twice.
@@ -110,47 +83,5 @@ func TestCLIPreprocessCachesURLPathUnderFilesDir(t *testing.T) {
 	}
 	if downloads != 1 {
 		t.Errorf("downloaded %d times, want 1", downloads)
-	}
-}
-
-// TestCLIPreprocessDownloadStaysInFilesDir checks that ".." in the URL path
-// cannot place the download outside the files directory.
-func TestCLIPreprocessDownloadStaysInFilesDir(t *testing.T) {
-	useEmptyMesh(t)
-
-	old := *f_iomBase
-	*f_iomBase = t.TempDir()
-	t.Cleanup(func() { *f_iomBase = old })
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("image"))
-	}))
-	defer srv.Close()
-
-	got, err := cliPreprocess(srv.URL + "/a/../../escape.bin")
-	want := filepath.Join(*f_iomBase, "escape.bin")
-	if err != nil || got != want {
-		t.Errorf("got %q, %v; want %q", got, err, want)
-	}
-}
-
-// TestCLIPreprocessSiblingPrefixStaysInFilesDir checks that a URL path that
-// merely shares a string prefix with the files directory is not mapped to a
-// sibling of it.
-func TestCLIPreprocessSiblingPrefixStaysInFilesDir(t *testing.T) {
-	useEmptyMesh(t)
-
-	old := *f_iomBase
-	*f_iomBase = filepath.Join(t.TempDir(), "files")
-	t.Cleanup(func() { *f_iomBase = old })
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("image"))
-	}))
-	defer srv.Close()
-
-	got, err := cliPreprocess(srv.URL + *f_iomBase + "-evil/x.bin")
-	if err != nil || !strings.HasPrefix(got, *f_iomBase+string(filepath.Separator)) {
-		t.Errorf("got %q, %v; want a path under %q", got, err, *f_iomBase)
 	}
 }

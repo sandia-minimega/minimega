@@ -4,6 +4,8 @@
 #
 #   bash vmbetter.bash ccc_host carnac_host ccc_host_ubuntu carnac_host_ubuntu
 
+set -eo pipefail
+
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 ROOT=$SCRIPT_DIR/../
 
@@ -51,8 +53,8 @@ for i in "$@"; do
             ;;
 
         *)
-            echo "unknown vmbetter config"
-            break 2
+            echo "unknown vmbetter config" >&2
+            exit 1
             ;;
     esac
 done

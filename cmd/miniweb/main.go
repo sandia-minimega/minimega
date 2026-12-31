@@ -94,8 +94,6 @@ func runServer(server *http.Server, listen func() error) error {
 }
 
 func main() {
-	var err error
-
 	flag.Usage = usage
 	flag.Parse()
 
@@ -109,7 +107,7 @@ func main() {
 
 	if *f_bootstrap {
 		if *f_passwords == "" {
-			log.Fatalln("must specify -password for bootstrap")
+			log.Fatalln("must specify -passwords for bootstrap")
 		}
 
 		if err := bootstrap(*f_passwords); err != nil {
@@ -125,9 +123,39 @@ func main() {
 		}
 	}
 
+	if err := registerRoutes(); err != nil {
+		log.Fatalln(err)
+	}
+
+	server := newServer()
+
+	listen := server.ListenAndServe
+	if *f_cert != "" && *f_key != "" {
+		log.Info("serving HTTPS on %v", *f_addr)
+		listen = func() error { return server.ListenAndServeTLS(*f_cert, *f_key) }
+	} else if *f_cert != "" || *f_key != "" {
+		log.Fatalln("must specify both cert and key files to enable TLS")
+	} else {
+		log.Info("serving HTTP on %v", *f_addr)
+	}
+
+	if err := runServer(server, listen); err != nil {
+		log.Fatalln(err)
+	}
+}
+
+func newServer() *http.Server {
+	return &http.Server{
+		Addr:    *f_addr,
+		Handler: mux,
+	}
+}
+
+// registerRoutes adds the web files in -root and the handlers to mux.
+func registerRoutes() error {
 	files, err := ioutil.ReadDir(*f_root)
 	if err != nil {
-		log.Fatalln(err)
+		return err
 	}
 
 	for _, f := range files {
@@ -185,22 +213,5 @@ func main() {
 		mux.HandleFunc("/commands", disabled)
 	}
 
-	server := &http.Server{
-		Addr:    *f_addr,
-		Handler: mux,
-	}
-
-	listen := server.ListenAndServe
-	if *f_cert != "" && *f_key != "" {
-		log.Info("serving HTTPS on %v", *f_addr)
-		listen = func() error { return server.ListenAndServeTLS(*f_cert, *f_key) }
-	} else if *f_cert != "" || *f_key != "" {
-		log.Fatalln("must specify both cert and key files to enable TLS")
-	} else {
-		log.Info("serving HTTP on %v", *f_addr)
-	}
-
-	if err := runServer(server, listen); err != nil {
-		log.Fatalln(err)
-	}
+	return nil
 }

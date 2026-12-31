@@ -121,22 +121,6 @@ func (d *DummyClient) Receive(expect string) error {
 	return nil
 }
 
-func TestHandshake(t *testing.T) {
-	g, h := pipe(t)
-
-	errChan := goListenAndServe(g)
-
-	_, errDial := Dial(h)
-	if errDial != nil {
-		t.Fatalf("Dial: %v", errDial)
-	}
-
-	errListen := <-errChan
-	if errListen != nil {
-		t.Fatalf("ListenAndServe: %v", errListen)
-	}
-}
-
 func TestTunnel(t *testing.T) {
 	g, h := pipe(t)
 
@@ -416,10 +400,13 @@ func freePort(t *testing.T) int {
 // returns the forwarded port and the target's listener.
 func forwardTo(t *testing.T) (int, net.Listener) {
 	g, h := pipe(t)
-	goListenAndServe(g)
+	errChan := goListenAndServe(g)
 
 	tun, err := Dial(h)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errChan; err != nil {
 		t.Fatal(err)
 	}
 

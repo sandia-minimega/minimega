@@ -148,6 +148,10 @@ func testCCActiveLifecycle(t *testing.T) {
 	if r["state"] != "BUILDING" || r["cc_active"] != "false" {
 		t.Errorf("before vm start: state=%v cc_active=%v, want BUILDING and false", r["state"], r["cc_active"])
 	}
+	// QEMU holds the guest until vm start
+	if out := harness.MustText(t, "vm qmp "+vm+` '{ "execute": "query-status" }'`); !strings.Contains(out, `"prelaunch"`) {
+		t.Errorf("query-status before vm start = %v, want prelaunch", out)
+	}
 
 	harness.MustRun(t, "vm start "+vm)
 	waitCCConnect(t, vm, uuid, 3*time.Minute)

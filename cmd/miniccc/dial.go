@@ -5,15 +5,29 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// Retry to connect for 120 minutes, fail after that
-const Retries = 480
-const RetryInterval = 15 * time.Second
+// Retry to connect forever: in many guests nothing restarts the agent. After
+// Retries tries (two hours), wait longRetryInterval between tries.
+var (
+	Retries           = 480
+	RetryInterval     = 15 * time.Second
+	longRetryInterval = time.Minute
+)
+
+// With the longer wait, dial logs every 60th try: one per hour.
+const longRetryLog = 60
+
+// dialLimit is the number of tries after which dial gives up, or 0 for no limit.
+var dialLimit int
+
+// netDial is net.Dial; tests replace it.
+var netDial = net.Dial
 
 var errTimeout = fmt.Errorf("timeout waiting for function")
 
@@ -21,56 +35,72 @@ func dial() error {
 	client.Lock()
 	defer client.Unlock()
 
-	var err error
-
-	for i := Retries; i > 0; i-- {
-		if *f_serial == "" {
-			log.Debug("dial: %v:%v:%v", *f_family, *f_parent, *f_port)
-
-			var addr string
-			switch *f_family {
-			case "tcp":
-				addr = fmt.Sprintf("%v:%v", *f_parent, *f_port)
-			case "unix":
-				addr = *f_parent
-			default:
-				log.Fatal("invalid ron dial network family: %v", *f_family)
-			}
-
-			client.conn, err = net.Dial(*f_family, addr)
-		} else {
-			client.conn, err = dialSerialPort(*f_serial)
-		}
-
-		// Handle any errors with client initialization before we attempt to read
-		// from the client below. Attempt another connection if there's any errors.
-		if err != nil {
-			log.Error("%v, retries = %v", err, i)
-			time.Sleep(15 * time.Second)
-			continue
-		}
-
-		err = exchangeMagic(client.conn, ron.CLIENT_RECONNECT_RATE*time.Second)
-
+	for try := 1; ; try++ {
+		err := dialServer()
 		if err == nil {
 			setWriter(client.conn)
 			client.dec = gob.NewDecoder(client.conn)
 			return nil
 		}
 
-		log.Error("%v, retries = %v", err, i)
-
-		// It's possible that we could have an error after the client connection has
-		// been created. For example, when using the serial port, writing the magic
-		// `RON` bytes can result in an EOF if the host has been rebooted and the
-		// minimega server hasn't cleaned up and reconnected to the virtual serial
-		// port yet. In such a case, the connection needs to be closed to avoid a
-		// "device busy" error when trying to dial it again.
-		if client.conn != nil {
-			client.conn.Close()
+		wait, extra := RetryInterval, try-Retries
+		if extra > 0 {
+			wait = longRetryInterval
+		}
+		if extra <= 0 || extra%longRetryLog == 0 {
+			log.Error("%v, try = %v", err, try)
+		}
+		if try == dialLimit {
+			return err
 		}
 
-		time.Sleep(15 * time.Second)
+		// -tag and finished commands need the lock while we sleep
+		client.Unlock()
+		time.Sleep(wait)
+		client.Lock()
+	}
+}
+
+// dialServer connects once and exchanges the magic bytes. Assumes the client
+// lock is held.
+func dialServer() error {
+	var err error
+
+	if *f_serial == "" {
+		log.Debug("dial: %v:%v:%v", *f_family, *f_parent, *f_port)
+
+		var addr string
+		switch *f_family {
+		case "tcp":
+			host := *f_parent
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+				host = "[" + host + "]"
+			}
+			addr = fmt.Sprintf("%v:%v", host, *f_port)
+		case "unix":
+			addr = *f_parent
+		default:
+			log.Fatal("invalid ron dial network family: %v", *f_family)
+		}
+
+		client.conn, err = netDial(*f_family, addr)
+	} else {
+		client.conn, err = dialSerialPort(*f_serial)
+	}
+	if err != nil {
+		return err
+	}
+
+	err = exchangeMagic(client.conn, ron.CLIENT_RECONNECT_RATE*time.Second)
+
+	// It's possible that we could have an error after the client connection has
+	// been created. For example, when using the serial port, writing the magic
+	// `RON` bytes can result in an EOF if the host has been rebooted and the
+	// minimega server hasn't cleaned up and reconnected to the virtual serial
+	// port yet. In such a case, the connection needs to be closed to avoid a
+	// "device busy" error when trying to dial it again.
+	if err != nil && client.conn != nil {
+		client.conn.Close()
 	}
 
 	return err

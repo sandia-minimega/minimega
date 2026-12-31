@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"html/template"
@@ -19,9 +20,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/version"
@@ -34,15 +37,13 @@ const (
 
 var (
 	htmlTemplate     *template.Template
-	hits             uint64
-	hitsTLS          uint64
-	hitChan          chan uint64
-	hitTLSChan       chan uint64
+	hits             atomic.Uint64
 	httpSiteCache    []string
 	httpTLSSiteCache []string
 	httpReady        bool
 	httpLock         sync.Mutex
 	httpFS           http.Handler
+	httpMux          *http.ServeMux
 
 	httpImageMu sync.RWMutex // guards below
 	httpImages  map[FileSize][]byte
@@ -56,26 +57,25 @@ type HtmlContent struct {
 	Host   string
 }
 
-func httpClient(protocol string) {
+func httpClient(ctx context.Context, protocol string) {
 	log.Debugln("httpClient")
 
 	t := NewEventTicker(*f_mean, *f_stddev, *f_min, *f_max)
 
+	idle := idleTimeout
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
-		Dial: func(network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}
-			return dialer.Dial(protocol, addr)
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dial(ctx, protocol, addr, idle)
 		},
+		// a page can lead to an https URL
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
+
+	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: transport,
-		// TODO: max client read timeouts configurable?
-		//Timeout:   30 * time.Second,
 	}
 
 	if *f_httpCookies {
@@ -83,51 +83,37 @@ func httpClient(protocol string) {
 		client.Jar, _ = cookiejar.New(nil)
 	}
 
-	for {
-		t.Tick()
+	for t.Tick(ctx) {
 		h, o := randomHost()
 		log.Debug("http host %v from %v", h, o)
-		httpClientRequest(h, client)
-		httpReportChan <- 1
+		httpClientRequest(ctx, h, client)
 	}
 }
 
-func httpTLSClient(protocol string) {
+func httpTLSClient(ctx context.Context, protocol string) {
 	log.Debugln("httpTLSClient")
 
 	t := NewEventTicker(*f_mean, *f_stddev, *f_min, *f_max)
 
+	idle := idleTimeout
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		Proxy:           http.ProxyFromEnvironment,
-		Dial: func(network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}
-			return dialer.Dial(protocol, addr)
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dial(ctx, protocol, addr, idle)
 		},
 		TLSHandshakeTimeout: 10 * time.Second,
 	}
 
 	if *f_tlsVersion != "" {
-		var version uint16
-		switch *f_tlsVersion {
-		case "tls1.0":
-			version = tls.VersionTLS10
-		case "tls1.1":
-			version = tls.VersionTLS11
-		case "tls1.2":
-			version = tls.VersionTLS12
-		}
 		transport.TLSClientConfig.MinVersion = tls.VersionSSL30
-		transport.TLSClientConfig.MaxVersion = version
+		transport.TLSClientConfig.MaxVersion = tlsVersions[*f_tlsVersion]
 	}
+
+	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: transport,
-		// TODO: max client read timeouts configurable?
-		//Timeout:   30 * time.Second,
 	}
 
 	if *f_httpCookies {
@@ -135,16 +121,14 @@ func httpTLSClient(protocol string) {
 		client.Jar, _ = cookiejar.New(nil)
 	}
 
-	for {
-		t.Tick()
+	for t.Tick(ctx) {
 		h, o := randomHost()
 		log.Debug("https host %v from %v", h, o)
-		httpTLSClientRequest(h, client)
-		httpTLSReportChan <- 1
+		httpTLSClientRequest(ctx, h, client)
 	}
 }
 
-func httpClientRequest(h string, client *http.Client) (elapsed uint64) {
+func httpClientRequest(ctx context.Context, h string, client *http.Client) (elapsed uint64) {
 	httpSiteCache = append(httpSiteCache, h)
 	if len(httpSiteCache) > MAX_CACHE {
 		httpSiteCache = httpSiteCache[len(httpSiteCache)-MAX_CACHE:]
@@ -161,11 +145,12 @@ func httpClientRequest(h string, client *http.Client) (elapsed uint64) {
 		url = "[" + url + "]"
 	}
 
-	if !strings.HasPrefix(url, "http://") {
+	// a link has a scheme, which a redirect can change
+	if !strings.Contains(url, "://") {
 		url = "http://" + url
 	}
 
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		log.Errorln(err)
 		return
@@ -179,25 +164,33 @@ func httpClientRequest(h string, client *http.Client) (elapsed uint64) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Errorln(err)
+		if ctx.Err() == nil {
+			log.Errorln(err)
+		}
 		return
 	}
 
 	defer resp.Body.Close()
 	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Errorln(err)
+		}
+		return
+	}
 
 	stop := time.Now().UnixNano()
 	elapsed = uint64(stop - start)
 	log.Info("http %v %v %vns", h, url, elapsed)
+	httpReportHits.Add(1)
 
 	// make sure to grab any images, javascript, css
-	extraFiles := parseBody(string(body))
-	for _, v := range extraFiles {
+	for _, v := range pageFiles(resp.Request.URL, string(body)) {
 		log.Debugln("grabbing extra file: ", v)
-		httpGet(url, v, false, client)
+		httpGet(ctx, h, v, false, client)
 	}
 
-	links := parseLinks(string(body))
+	links := pageLinks("http", resp.Request.URL, string(body))
 	if len(links) > 0 {
 		httpSiteCache = append(httpSiteCache, links...)
 		if len(httpSiteCache) > MAX_CACHE {
@@ -208,7 +201,7 @@ func httpClientRequest(h string, client *http.Client) (elapsed uint64) {
 	return
 }
 
-func httpTLSClientRequest(h string, client *http.Client) (elapsed uint64) {
+func httpTLSClientRequest(ctx context.Context, h string, client *http.Client) (elapsed uint64) {
 	httpTLSSiteCache = append(httpTLSSiteCache, h)
 	if len(httpTLSSiteCache) > MAX_CACHE {
 		httpTLSSiteCache = httpTLSSiteCache[len(httpTLSSiteCache)-MAX_CACHE:]
@@ -225,11 +218,12 @@ func httpTLSClientRequest(h string, client *http.Client) (elapsed uint64) {
 		url = "[" + url + "]"
 	}
 
-	if !strings.HasPrefix(url, "https://") {
+	// a link has a scheme, which a redirect can change
+	if !strings.Contains(url, "://") {
 		url = "https://" + url
 	}
 
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		log.Errorln(err)
 		return
@@ -242,24 +236,33 @@ func httpTLSClientRequest(h string, client *http.Client) (elapsed uint64) {
 	start := time.Now().UnixNano()
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Errorln(err)
+		if ctx.Err() == nil {
+			log.Errorln(err)
+		}
 		return
 	}
 
 	defer resp.Body.Close()
 	body, err := ioutil.ReadAll(resp.Body)
-	stop := time.Now().UnixNano()
-	elapsed = uint64(stop - start)
-	log.Info("https %v %v %vns", client, url, elapsed)
-
-	// make sure to grab any images, javascript, css
-	extraFiles := parseBody(string(body))
-	for _, v := range extraFiles {
-		log.Debugln("grabbing extra file: ", v)
-		httpGet(url, v, true, client)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Errorln(err)
+		}
+		return
 	}
 
-	links := parseLinks(string(body))
+	stop := time.Now().UnixNano()
+	elapsed = uint64(stop - start)
+	log.Info("https %v %v %vns", h, url, elapsed)
+	httpTLSReportHits.Add(1)
+
+	// make sure to grab any images, javascript, css
+	for _, v := range pageFiles(resp.Request.URL, string(body)) {
+		log.Debugln("grabbing extra file: ", v)
+		httpGet(ctx, h, v, true, client)
+	}
+
+	links := pageLinks("https", resp.Request.URL, string(body))
 	if len(links) > 0 {
 		httpTLSSiteCache = append(httpTLSSiteCache, links...)
 		if len(httpTLSSiteCache) > MAX_CACHE {
@@ -270,49 +273,54 @@ func httpTLSClientRequest(h string, client *http.Client) (elapsed uint64) {
 	return
 }
 
-func httpGet(url, file string, useTLS bool, client *http.Client) {
-	// url notation requires leading and trailing [] on ipv6 addresses
-	if isIPv6(url) {
-		url = "[" + url + "]"
-	}
-
+func httpGet(ctx context.Context, h, file string, useTLS bool, client *http.Client) {
 	if useTLS {
-		if !strings.HasPrefix(file, "https://") {
-			file = url + "/" + file
-		}
 		start := time.Now().UnixNano()
-		resp, err := client.Get(file)
+		resp, err := httpDo(ctx, file, client)
 		if err != nil {
-			log.Errorln(err)
+			if ctx.Err() == nil {
+				log.Errorln(err)
+			}
 		} else {
 			n, err := io.Copy(ioutil.Discard, resp.Body)
-			if err != nil {
+			if err != nil && ctx.Err() == nil {
 				log.Error("httpGet: %v, only copied %v bytes", err, n)
 			}
 			resp.Body.Close()
 			stop := time.Now().UnixNano()
-			log.Info("https %v %v %vns", client, file, stop-start)
-			//httpTLSReportChan <- 1
+			log.Info("https %v %v %vns", h, file, stop-start)
 		}
 	} else {
-		if !strings.HasPrefix(file, "http://") {
-			file = url + "/" + file
-		}
 		start := time.Now().UnixNano()
-		resp, err := client.Get(file)
+		resp, err := httpDo(ctx, file, client)
 		if err != nil {
-			log.Errorln(err)
+			if ctx.Err() == nil {
+				log.Errorln(err)
+			}
 		} else {
 			n, err := io.Copy(ioutil.Discard, resp.Body)
-			if err != nil {
+			if err != nil && ctx.Err() == nil {
 				log.Error("httpGet: %v, only copied %v bytes", err, n)
 			}
 			resp.Body.Close()
 			stop := time.Now().UnixNano()
-			log.Info("http %v %v %vns", client, file, stop-start)
-			//httpReportChan <- 1
+			log.Info("http %v %v %vns", h, file, stop-start)
 		}
 	}
+}
+
+// httpDo is client.Get with a context and the -http-user-agent header.
+func httpDo(ctx context.Context, url string, client *http.Client) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if *f_httpUserAgent != "" {
+		req.Header.Set("User-Agent", *f_httpUserAgent)
+	}
+
+	return client.Do(req)
 }
 
 func parseBody(body string) []string {
@@ -326,6 +334,25 @@ func parseBody(body string) []string {
 	}
 
 	log.Debugln("got extra files: ", ret)
+	return ret
+}
+
+// pageFiles returns the URLs of the files in the page at base.
+func pageFiles(base *url.URL, body string) []string {
+	var ret []string
+	for _, file := range parseBody(body) {
+		u, err := base.Parse(file)
+		if err != nil {
+			log.Errorln(err)
+			continue
+		}
+		if u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" {
+			log.Debugln("skipping file: ", file)
+			continue
+		}
+		ret = append(ret, u.String())
+	}
+
 	return ret
 }
 
@@ -343,6 +370,23 @@ func parseLinks(body string) []string {
 	return ret
 }
 
+// pageLinks returns the links in the page at base with the scheme of the
+// client or of base, which differ after a redirect.
+func pageLinks(scheme string, base *url.URL, body string) []string {
+	var ret []string
+	for _, link := range parseLinks(body) {
+		u, err := base.Parse(link)
+		if err != nil || u.Scheme != scheme && u.Scheme != base.Scheme || u.Hostname() == "" {
+			log.Debugln("skipping link: ", link)
+			continue
+		}
+		u.Fragment = ""
+		ret = append(ret, u.String())
+	}
+
+	return ret
+}
+
 func httpSetup() {
 	httpLock.Lock()
 	defer httpLock.Unlock()
@@ -356,7 +400,8 @@ func httpSetup() {
 		httpFS = http.FileServer(http.Dir(*f_httproot))
 	}
 
-	http.HandleFunc("/", httpHandler)
+	httpMux = http.NewServeMux()
+	httpMux.HandleFunc("/", httpHandler)
 
 	httpImages = make(map[FileSize][]byte)
 	httpMakeImage(f_httpImageSize)
@@ -368,36 +413,35 @@ func httpSetup() {
 	}
 }
 
-func httpServer(p string) {
+func httpServer(ctx context.Context, p string) {
 	log.Debugln("httpServer")
 	httpSetup()
-	hitChan = make(chan uint64, 1024)
-	go hitCounter()
 	server := &http.Server{
 		Addr:    ":http",
-		Handler: nil,
+		Handler: httpMux,
 	}
 	server.SetKeepAlivesEnabled(false)
 
-	conn, err := net.Listen(p, ":http")
+	conn, err := listen(p, ":http")
 	if err != nil {
 		log.Fatalln(err)
 	}
 
-	log.Fatalln(server.Serve(conn))
+	defer context.AfterFunc(ctx, func() { server.Close() })()
+	if err := server.Serve(conn); ctx.Err() == nil {
+		log.Fatalln(err)
+	}
 }
 
-func httpTLSServer(p string) {
+func httpTLSServer(ctx context.Context, p string) {
 	log.Debugln("httpTLSServer")
 	httpSetup()
-	hitTLSChan = make(chan uint64, 1024)
-	go hitTLSCounter()
 	cert, key := generateCerts()
 
 	//log.Fatalln(http.ListenAndServeTLS(":https", cert, key, nil))
 	server := &http.Server{
 		Addr:    ":https",
-		Handler: nil,
+		Handler: httpMux,
 	}
 	server.SetKeepAlivesEnabled(false)
 
@@ -415,13 +459,16 @@ func httpTLSServer(p string) {
 		log.Fatalln(err)
 	}
 
-	conn, err := net.Listen(p, ":https")
+	conn, err := listen(p, ":https")
 	if err != nil {
 		log.Fatalln(err)
 	}
 
 	tlsListener := tls.NewListener(conn, config)
-	log.Fatalln(server.Serve(tlsListener))
+	defer context.AfterFunc(ctx, func() { server.Close() })()
+	if err := server.Serve(tlsListener); ctx.Err() == nil {
+		log.Fatalln(err)
+	}
 }
 
 func httpMakeImage(size FileSize) {
@@ -448,22 +495,6 @@ func httpMakeImage(size FileSize) {
 	defer httpImageMu.Unlock()
 
 	httpImages[size] = buf.Bytes()
-}
-
-func hitCounter() {
-	for {
-		c := <-hitChan
-		hits++
-		httpReportChan <- c
-	}
-}
-
-func hitTLSCounter() {
-	for {
-		c := <-hitTLSChan
-		hitsTLS++
-		httpTLSReportChan <- c
-	}
 }
 
 func httpImageHandler(w http.ResponseWriter, r *http.Request) {
@@ -521,7 +552,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	} else {
 		h := &HtmlContent{
 			URLs:   randomURLs(),
-			Hits:   hits,
+			Hits:   hits.Load(),
 			URI:    fmt.Sprintf("%v %v", r.RemoteAddr, r.URL.String()),
 			Host:   r.Host,
 			Secure: usingTLS,
@@ -537,10 +568,11 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 
 	if usingTLS {
 		log.Info("https %v %v %vns", r.RemoteAddr, r.URL, elapsed)
-		hitTLSChan <- 1
+		httpTLSReportHits.Add(1)
 	} else {
 		log.Info("http %v %v %vns", r.RemoteAddr, r.URL, elapsed)
-		hitChan <- 1
+		hits.Add(1)
+		httpReportHits.Add(1)
 	}
 }
 

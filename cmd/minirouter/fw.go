@@ -1,10 +1,15 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -26,126 +31,135 @@ func init() {
 	})
 }
 
-func handleChain(c *minicli.Command, r chan<- minicli.Responses) error {
-	name := c.StringArgs["chain"]
+// firewall is the filter table of the router, for IPv4 and IPv6. The "fw"
+// commands only change this config; fwCommit loads it.
+type firewall struct {
+	policy string   // of the FORWARD chain
+	chains []string // custom chains
+	rules  []fwRule // in config order
+}
 
-	if out, err := exec.Command("iptables", "-N", name).CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "exists") { // error isn't due to existing chain
-			return fmt.Errorf("creating %s chain %v: %v", name, err, string(out))
+type fwRule struct {
+	version int    // IP version of the addresses, 0 for both
+	line    string // as iptables-restore reads it
+}
+
+var (
+	fwData    = newFirewall()
+	fwChanged bool // since the last fwCommit
+)
+
+// newFirewall returns the config after "fw flush": it accepts all traffic.
+func newFirewall() *firewall {
+	f := &firewall{policy: "ACCEPT", chains: []string{"ESTABLISHED"}}
+	for _, p := range []struct {
+		version int
+		proto   string
+	}{{0, "tcp"}, {0, "udp"}, {4, "icmp"}, {6, "icmpv6"}} {
+		f.add(p.version, "ESTABLISHED", "-p", p.proto, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT")
+	}
+	f.add(0, "ESTABLISHED", "-j", "RETURN")
+	f.add(0, "FORWARD", "-j", "ESTABLISHED")
+	return f
+}
+
+func (f *firewall) add(version int, chain string, args ...string) {
+	f.rules = append(f.rules, fwRule{version, "-A " + chain + " " + strings.Join(args, " ")})
+}
+
+func (f *firewall) addChain(name string) {
+	if !slices.Contains([]string{"INPUT", "FORWARD", "OUTPUT"}, name) && !slices.Contains(f.chains, name) {
+		f.chains = append(f.chains, name)
+	}
+}
+
+// fwPolicies returns the lines of the built-in chains.
+func fwPolicies(forward string) []string {
+	// INPUT and OUTPUT always accept, which keeps neighbor discovery, router
+	// advertisements, and OSPF working: a router does not forward these.
+	return []string{":INPUT ACCEPT [0:0]", ":FORWARD " + forward + " [0:0]", ":OUTPUT ACCEPT [0:0]"}
+}
+
+// lines returns the chains and the rules of an IP version.
+func (f *firewall) lines(version int) []string {
+	var lines []string
+	for _, c := range f.chains {
+		lines = append(lines, ":"+c+" - [0:0]")
+	}
+	for _, r := range f.rules {
+		if r.version == 0 || r.version == version {
+			lines = append(lines, r.line)
 		}
 	}
 
-	if c.BoolArgs["default"] {
-		if c.BoolArgs["accept"] {
-			if out, err := exec.Command("iptables", "-A", name, "-j", "ACCEPT").CombinedOutput(); err != nil {
-				return fmt.Errorf("defaulting %s chain to ACCEPT %v: %v", name, err, string(out))
-			}
-		} else if c.BoolArgs["drop"] {
-			if out, err := exec.Command("iptables", "-A", name, "-j", "DROP").CombinedOutput(); err != nil {
-				return fmt.Errorf("defaulting %s chain to DROP %v: %v", name, err, string(out))
-			}
-		} else if c.BoolArgs["reject"] {
-			if out, err := exec.Command("iptables", "-A", name, "-j", "REJECT").CombinedOutput(); err != nil {
-				return fmt.Errorf("defaulting %s chain to REJECT %v: %v", name, err, string(out))
-			}
-		}
+	return lines
+}
 
+// load replaces the whole filter table of an IP version in one step.
+func (f *firewall) load(version int) error {
+	program := map[int]string{4: "iptables", 6: "ip6tables"}[version]
+	lines := f.lines(version)
+
+	if fwRestore(program, append(fwPolicies(f.policy), lines...)) == nil {
 		return nil
 	}
 
-	if c.BoolArgs["accept"] || c.BoolArgs["drop"] || c.BoolArgs["reject"] {
-		rule := []string{name}
-
-		if proto := c.StringArgs["proto"]; proto != "" {
-			rule = append(rule, "-p", proto)
-		}
-
-		if src := c.StringArgs["src"]; src != "" {
-			fields := strings.Split(src, ":")
-
-			switch len(fields) {
-			case 1:
-				rule = append(rule, "-s", src)
-			case 2:
-				if _, err := strconv.Atoi(fields[1]); err != nil {
-					return fmt.Errorf("converting source port: %v", err)
-				}
-
-				if proto := c.StringArgs["proto"]; proto == "" {
-					return fmt.Errorf("must specify proto when specifying ports")
-				}
-
-				rule = append(rule, "-s", fields[0], "--sport", fields[1])
-			default:
-				return fmt.Errorf("malformed source")
-			}
-		}
-
-		if dst := c.StringArgs["dst"]; dst != "" {
-			fields := strings.Split(dst, ":")
-
-			switch len(fields) {
-			case 1:
-				rule = append(rule, "-d", dst)
-			case 2:
-				if _, err := strconv.Atoi(fields[1]); err != nil {
-					return fmt.Errorf("converting destination port: %v", err)
-				}
-
-				if proto := c.StringArgs["proto"]; proto == "" {
-					return fmt.Errorf("must specify proto when specifying ports")
-				}
-
-				rule = append(rule, "-d", fields[0], "--dport", fields[1])
-			default:
-				return fmt.Errorf("malformed destination")
-			}
-		}
-
-		if c.BoolArgs["accept"] {
-			rule = append(rule, "-j", "ACCEPT")
-		} else if c.BoolArgs["drop"] {
-			rule = append(rule, "-j", "DROP")
-		} else if c.BoolArgs["reject"] {
-			rule = append(rule, "-j", "REJECT")
-		}
-
-		return addRule(rule)
+	// iptables rejects the whole table for one bad line. To find it, add each
+	// line alone to an empty table, with the policy last so nothing is open early.
+	if err := fwRestore(program, fwPolicies("DROP")); err != nil {
+		return fmt.Errorf("loading the IPv%v firewall: %v", version, err)
 	}
-
-	if c.BoolArgs["in"] || c.BoolArgs["out"] {
-		var (
-			idx   = -1
-			iface = "lo"
-			err   error
-		)
-
-		if c.StringArgs["index"] != "lo" {
-			idx, err = strconv.Atoi(c.StringArgs["index"])
-			if err != nil {
-				return fmt.Errorf("converting interface index: %v", err)
-			}
+	for _, l := range append(lines, ":FORWARD "+f.policy+" [0:0]") {
+		if err := fwRestore(program, []string{l}, "--noflush"); err != nil {
+			log.Error("adding %v rule (%s) %v", program, l, err)
 		}
-
-		if idx != -1 {
-			// get interface name using the index
-			if iface, err = findEth(idx); err != nil {
-				return fmt.Errorf("getting interface name for index: %v", err)
-			}
-		}
-
-		var rule []string
-
-		if c.BoolArgs["in"] {
-			rule = []string{"FORWARD", "-i", iface, "-j", name}
-		} else {
-			rule = []string{"FORWARD", "-o", iface, "-j", name}
-		}
-
-		return addRule(rule)
 	}
 
 	return nil
+}
+
+// acceptsAll reports if the firewall has no rule for an IP version.
+func (f *firewall) acceptsAll(version int) bool {
+	empty := newFirewall()
+
+	return f.policy == empty.policy && slices.Equal(f.lines(version), empty.lines(version))
+}
+
+func fwRestore(program string, lines []string, args ...string) error {
+	cmd := exec.Command(program+"-restore", args...)
+	cmd.Stdin = strings.NewReader("*filter\n" + strings.Join(lines, "\n") + "\nCOMMIT\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%v: %v", err, string(out))
+	}
+
+	return nil
+}
+
+// fwCommit loads the firewall if a command changed it. It has no command of
+// its own, since an older minimega would not send one.
+func fwCommit() {
+	if !fwChanged {
+		return
+	}
+	fwChanged = false
+
+	if err := fwData.load(4); err != nil {
+		log.Errorln(err)
+	}
+	if !fwData.acceptsAll(6) {
+		if err := fwData.load(6); err != nil {
+			log.Errorln(err)
+		}
+		return
+	}
+
+	// with no IPv6 rules, the table may be the user's own: remove it only if
+	// minirouter loaded it, which the ESTABLISHED chain shows
+	if exec.Command("ip6tables", "-S", "ESTABLISHED").Run() == nil {
+		if err := fwRestore("ip6tables", fwPolicies("ACCEPT")); err != nil {
+			log.Error("removing the IPv6 firewall: %v", err)
+		}
+	}
 }
 
 func handleFW(c *minicli.Command, r chan<- minicli.Responses) {
@@ -153,207 +167,165 @@ func handleFW(c *minicli.Command, r chan<- minicli.Responses) {
 		r <- nil
 	}()
 
-	if c.BoolArgs["flush"] {
-		log.Debug("flushing firwall")
+	fwChanged = true
+	if err := fwCommand(c); err != nil {
+		log.Errorln(err)
+	}
+}
 
-		if err := flushFW(); err != nil {
-			log.Errorln(err)
+func fwCommand(c *minicli.Command) error {
+	for k, v := range c.StringArgs {
+		// iptables-restore would read these as extra arguments or lines
+		if strings.ContainsFunc(v, unicode.IsSpace) || strings.ContainsAny(v, "\"'\\") {
+			return fmt.Errorf("malformed %v: %q", k, v)
 		}
-
-		return
 	}
 
-	if c.StringArgs["chain"] != "" {
-		if err := handleChain(c, r); err != nil {
-			log.Errorln(err)
-		}
-
-		return
+	chain := c.StringArgs["chain"]
+	switch chain {
+	case "":
+	case "ACCEPT", "DROP", "REJECT", "RETURN", "QUEUE":
+		// an older minimega sends these, and a jump to one performs the action
+		return fmt.Errorf("fw chain name %v is reserved: iptables has an action with this name", chain)
+	default:
+		fwData.addChain(chain)
 	}
 
-	if c.BoolArgs["default"] {
-		if c.BoolArgs["accept"] {
-			if out, err := exec.Command("iptables", "-P", "FORWARD", "ACCEPT").CombinedOutput(); err != nil {
-				log.Error("defaulting FORWARD to ACCEPT %v: %v", err, string(out))
-				return
-			}
-		} else if c.BoolArgs["drop"] {
-			if out, err := exec.Command("iptables", "-P", "FORWARD", "DROP").CombinedOutput(); err != nil {
-				log.Error("defaulting FORWARD to DROP %v: %v", err, string(out))
-				return
-			}
+	var target string
+	for _, action := range []string{"accept", "drop", "reject"} {
+		if c.BoolArgs[action] {
+			target = strings.ToUpper(action)
 		}
-
-		return
 	}
 
-	if c.BoolArgs["accept"] || c.BoolArgs["drop"] || c.BoolArgs["reject"] {
-		var (
-			idx   = -1
-			iface = "lo"
-			err   error
-		)
-
-		if c.StringArgs["index"] != "lo" {
-			idx, err = strconv.Atoi(c.StringArgs["index"])
-			if err != nil {
-				log.Error("converting interface index: %v", err)
-				return
-			}
+	var rule []string
+	if c.BoolArgs["in"] || c.BoolArgs["out"] {
+		iface, err := fwInterface(c.StringArgs["index"])
+		if err != nil {
+			return err
 		}
-
-		if idx != -1 {
-			// get interface name using the index
-			if iface, err = findEth(idx); err != nil {
-				log.Error("getting interface name for index: %v", err)
-				return
-			}
-		}
-
-		var rule []string
-
 		if c.BoolArgs["in"] {
-			rule = []string{"FORWARD", "-i", iface}
+			rule = []string{"-i", iface}
 		} else {
-			rule = []string{"FORWARD", "-o", iface}
-		}
-
-		if proto := c.StringArgs["proto"]; proto != "" {
-			rule = append(rule, "-p", proto)
-		}
-
-		if src := c.StringArgs["src"]; src != "" {
-			fields := strings.Split(src, ":")
-
-			switch len(fields) {
-			case 1:
-				rule = append(rule, "-s", src)
-			case 2:
-				if _, err = strconv.Atoi(fields[1]); err != nil {
-					log.Error("converting source port: %v", err)
-					return
-				}
-
-				if proto := c.StringArgs["proto"]; proto == "" {
-					log.Errorln("must specify proto when specifying ports")
-					return
-				}
-
-				rule = append(rule, "-s", fields[0], "--sport", fields[1])
-			default:
-				log.Errorln("malformed source")
-				return
-			}
-		}
-
-		if dst := c.StringArgs["dst"]; dst != "" {
-			fields := strings.Split(dst, ":")
-
-			switch len(fields) {
-			case 1:
-				rule = append(rule, "-d", dst)
-			case 2:
-				if _, err = strconv.Atoi(fields[1]); err != nil {
-					log.Error("converting destination port: %v", err)
-					return
-				}
-
-				if proto := c.StringArgs["proto"]; proto == "" {
-					log.Errorln("must specify proto when specifying ports")
-					return
-				}
-
-				rule = append(rule, "-d", fields[0], "--dport", fields[1])
-			default:
-				log.Errorln("malformed destination")
-				return
-			}
-		}
-
-		if c.BoolArgs["accept"] {
-			rule = append(rule, "-j", "ACCEPT")
-		} else if c.BoolArgs["drop"] {
-			rule = append(rule, "-j", "DROP")
-		} else if c.BoolArgs["reject"] {
-			rule = append(rule, "-j", "REJECT")
-		}
-
-		if err := addRule(rule); err != nil {
-			log.Errorln(err)
-			return
+			rule = []string{"-o", iface}
 		}
 	}
+
+	switch {
+	case c.BoolArgs["flush"]:
+		log.Debug("flushing firewall")
+		fwData = newFirewall()
+	case c.BoolArgs["default"] && chain == "":
+		fwData.policy = target
+	case c.BoolArgs["default"]:
+		fwData.add(0, chain, "-j", target)
+	case target == "": // apply
+		fwData.add(0, "FORWARD", append(rule, "-j", chain)...)
+	default:
+		version, match, err := fwMatch(c)
+		if err != nil {
+			return err
+		}
+		if chain == "" {
+			chain = "FORWARD"
+		}
+		fwData.add(version, chain, append(append(rule, match...), "-j", target)...)
+	}
+
+	return nil
 }
 
-func addRule(rule []string) error {
-	args := append([]string{"-A"}, rule...)
+// fwInterface returns the name of the interface at index, which can be lo.
+func fwInterface(index string) (string, error) {
+	if index == "lo" {
+		return index, nil
+	}
 
-	out, err := exec.Command("iptables", args...).CombinedOutput()
+	idx, err := strconv.Atoi(index)
 	if err != nil {
-		return fmt.Errorf("adding iptables rule (%s) %v: %v", strings.Join(rule, " "), err, string(out))
+		return "", fmt.Errorf("converting interface index: %v", err)
+	}
+	iface, err := findEth(idx)
+	if err != nil {
+		return "", fmt.Errorf("getting interface name for index: %v", err)
 	}
 
-	return nil
+	return iface, nil
 }
 
-func flushFW() error {
-	if out, err := exec.Command("iptables", "-F").CombinedOutput(); err != nil {
-		return fmt.Errorf("flushing rules %v: %v", err, string(out))
-	}
+// fwMatch returns the iptables arguments for the protocol, source, and
+// destination of a rule, and the IP version of the addresses.
+func fwMatch(c *minicli.Command) (version int, match []string, err error) {
+	proto := c.StringArgs["proto"]
 
-	if out, err := exec.Command("iptables", "-X").CombinedOutput(); err != nil {
-		return fmt.Errorf("deleting custom chains %v: %v", err, string(out))
-	}
+	for _, side := range []struct{ name, value, addr, port string }{
+		{"source", c.StringArgs["src"], "-s", "--sport"},
+		{"destination", c.StringArgs["dst"], "-d", "--dport"},
+	} {
+		if side.value == "" {
+			continue
+		}
 
-	if err := defaultAllAccept(); err != nil {
-		return err
-	}
+		v, addr, port, err := splitFWAddr(side.value)
+		if err != nil {
+			return 0, nil, fmt.Errorf("malformed %v", side.name)
+		}
+		if version != 0 && v != version {
+			return 0, nil, errors.New("source and destination must both be IPv4 or both be IPv6")
+		}
+		version = v
+		match = append(match, side.addr, addr)
 
-	if err := createEstablishedChain(); err != nil {
-		return err
-	}
+		if addr != side.value {
+			if _, err := strconv.Atoi(port); err != nil {
+				return 0, nil, fmt.Errorf("converting %v port: %v", side.name, err)
+			}
 
-	return nil
-}
+			if proto == "" {
+				return 0, nil, errors.New("must specify proto when specifying ports")
+			}
 
-func defaultAllAccept() error {
-	if out, err := exec.Command("iptables", "-P", "INPUT", "ACCEPT").CombinedOutput(); err != nil {
-		return fmt.Errorf("defaulting INPUT to ACCEPT %v: %v", err, string(out))
-	}
-
-	if out, err := exec.Command("iptables", "-P", "FORWARD", "ACCEPT").CombinedOutput(); err != nil {
-		return fmt.Errorf("defaulting FORWARD to ACCEPT %v: %v", err, string(out))
-	}
-
-	if out, err := exec.Command("iptables", "-P", "OUTPUT", "ACCEPT").CombinedOutput(); err != nil {
-		return fmt.Errorf("defaulting OUTPUT to ACCEPT %v: %v", err, string(out))
-	}
-
-	return nil
-}
-
-func createEstablishedChain() error {
-	if out, err := exec.Command("iptables", "-N", "ESTABLISHED").CombinedOutput(); err != nil {
-		return fmt.Errorf("creating custom ESTABLISHED chain %v: %v", err, string(out))
-	}
-
-	rule := "-A ESTABLISHED -p %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-
-	for _, proto := range []string{"tcp", "udp", "icmp"} {
-		args := strings.Fields(fmt.Sprintf(rule, proto))
-
-		if out, err := exec.Command("iptables", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("creating custom ESTABLISHED chain %v: %v", err, string(out))
+			match = append(match, side.port, port)
 		}
 	}
 
-	if out, err := exec.Command("iptables", "-A", "ESTABLISHED", "-j", "RETURN").CombinedOutput(); err != nil {
-		return fmt.Errorf("creating custom ESTABLISHED chain %v: %v", err, string(out))
+	if version == 6 && proto == "icmp" {
+		proto = "icmpv6"
+	}
+	if proto != "" {
+		match = append([]string{"-p", proto}, match...)
 	}
 
-	if out, err := exec.Command("iptables", "-A", "FORWARD", "-j", "ESTABLISHED").CombinedOutput(); err != nil {
-		return fmt.Errorf("creating custom ESTABLISHED chain %v: %v", err, string(out))
+	return version, match, nil
+}
+
+// splitFWAddr splits address, address:port, or [address]:port (IPv6 only)
+// into IP version, address, and port.
+func splitFWAddr(s string) (version int, addr, port string, err error) {
+	if isIPv6Net(s) {
+		return 6, s, "", nil
+	}
+	if !strings.Contains(s, ":") {
+		return 4, s, "", nil
 	}
 
-	return nil
+	addr, port, err = net.SplitHostPort(s)
+	if strings.HasPrefix(s, "[") {
+		if err == nil && !isIPv6Net(addr) {
+			err = fmt.Errorf("not an IPv6 address: %v", addr)
+		}
+		return 6, addr, port, err
+	}
+
+	return 4, addr, port, err
+}
+
+// isIPv6Net reports if s is an IPv6 address or CIDR.
+func isIPv6Net(s string) bool {
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Addr().Is6()
+	}
+	ip, err := netip.ParseAddr(s)
+
+	return err == nil && ip.Is6() && ip.Zone() == ""
 }

@@ -29,6 +29,8 @@ func mux(s *session) {
 	go func() {
 		if err := minitunnel.ListenAndServe(local); err != nil {
 			log.Error("ListenAndServe: %v", err)
+			// nothing reads local now, so unblock a write to remote
+			local.Close()
 		}
 	}()
 
@@ -68,7 +70,11 @@ func mux(s *session) {
 				log.Debug("adopted serial-bound UUID: %v", client.UUID)
 			}
 			if !tunnelStarted {
-				go ron.Trunk(remote, client.UUID, sendMessage)
+				go func(uuid string) {
+					ron.Trunk(remote, uuid, s.send)
+					// nothing reads remote now, so unblock writes to both ends
+					remote.Close()
+				}(client.UUID)
 				tunnelStarted = true
 			}
 			log.Debug("handshake complete")
@@ -84,17 +90,10 @@ func mux(s *session) {
 		case ron.MESSAGE_COMMAND:
 			dispatchCommands(s, m.Commands)
 		case ron.MESSAGE_FILE:
-			if m.File != nil && m.File.Update {
-				if m.Error != "" {
-					abortUpdate()
-					log.Error("miniccc auto-update: %v", m.Error)
-				} else if err := handleUpdateFile(m.File); err != nil {
-					log.Error("miniccc auto-update: %v", err)
-				}
-			} else {
-				s.files <- &m
-			}
+			err = fileMessage(s, &m)
 		case ron.MESSAGE_TUNNEL:
+			// the tunnel blocks on a connection that does not read
+			remote.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_, err = remote.Write(m.Tunnel)
 		case ron.MESSAGE_PIPE:
 			pipeMessage(&m)
@@ -120,6 +119,32 @@ func mux(s *session) {
 
 	waitToRedial(s, tunnelStarted)
 	resetClient()
+}
+
+// fileMessage passes a file chunk to the update or to the command handler of
+// s. It fails when no command takes the chunk, so that mux never blocks forever.
+func fileMessage(s *session, m *ron.Message) error {
+	if m.File != nil && m.File.Update {
+		if m.Error != "" {
+			abortUpdate()
+			log.Error("miniccc auto-update: %v", m.Error)
+		} else if err := handleUpdateFile(m.File); err != nil {
+			log.Error("miniccc auto-update: %v", err)
+		}
+		return nil
+	}
+
+	if m.File == nil {
+		log.Error("file message without a file: %v", m.Error)
+		return nil
+	}
+
+	select {
+	case s.files <- m:
+		return nil
+	case <-time.After(fileIdleTimeout):
+		return fmt.Errorf("no command is receiving file %v", m.File.Name)
+	}
 }
 
 // waitToRedial ends s, then waits before the agent dials again. acked is true

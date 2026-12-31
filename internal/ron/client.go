@@ -78,8 +78,8 @@ type client struct {
 
 	tunnel *minitunnel.Tunnel
 
-	// reversePending is true while a Tunnel.Reverse call for this client has
-	// not returned, protected by Server.clientLock
+	// reversePending is true while a Server.Reverse call waits for this client,
+	// protected by Server.clientLock
 	reversePending bool
 
 	// writeMu serializes calls to enc.Encode
@@ -111,6 +111,7 @@ type client struct {
 
 	ufsListener net.Listener
 	ufsConn     net.Conn
+	ufsDone     chan struct{} // closed when the ufsListener goroutine ends
 
 	// used to stop the server --> client heartbeat Goroutine, and to cancel
 	// a pipe write blocked in pipeHandler, when the client is dropped
@@ -165,7 +166,8 @@ func (c *Client) Matches(f *Filter) bool {
 		return true
 	}
 
-	if f.UUID != "" && f.UUID != c.UUID {
+	// "cc filter" lowercases the UUID, and a VM can have upper case
+	if f.UUID != "" && !strings.EqualFold(f.UUID, c.UUID) {
 		log.Debug("failed match on UUID: %v != %v", f.UUID, c.UUID)
 		return false
 	}
@@ -183,8 +185,9 @@ func (c *Client) Matches(f *Filter) bool {
 	}
 
 	for k, v := range f.Tags {
-		if c.Tags[k] != v {
-			log.Debug("failed match on tag %v, %v != %v", k, v, c.Tags[k])
+		got, ok := c.Tags[k]
+		if f.HasTags[k] && !ok || !f.HasTags[k] && got != v {
+			log.Debug("failed match on tag %v, %v != %v", k, v, got)
 			return false
 		}
 	}
@@ -234,14 +237,14 @@ func (c *Client) matchesIP(f *Filter) bool {
 }
 
 // matchesMAC tests whether the MAC specified in the filter matches at least
-// one of the client's MACs.
+// one of the client's MACs, ignoring case.
 func (c *Client) matchesMAC(f *Filter) bool {
 	if f.MAC == "" {
 		return true
 	}
 
 	for _, mac := range c.MACs {
-		if f.MAC == mac {
+		if strings.EqualFold(f.MAC, mac) {
 			return true
 		}
 

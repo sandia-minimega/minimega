@@ -32,6 +32,7 @@ minimega is a daemon with a command prompt attached. Start it, then attach.
 
     ```bash
     docker run -d --name minimega --privileged --cap-add ALL --network host \
+      --stop-timeout 60 \
       -v /dev:/dev -v /lib/modules:/lib/modules:ro -v /tmp/minimega:/tmp/minimega \
       ghcr.io/sandia-minimega/minimega:latest
     docker exec -it minimega minimega -attach

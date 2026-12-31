@@ -182,8 +182,8 @@ of likelihood:
   `vm config virtio-ports` port named `cc` took its place. The `virtio-ports`
   column of `vm info` shows the second case.
 - The agent connected and then lost the daemon, for instance after a restart.
-  The agent retries for up to two hours, and minimega redials the port as long
-  as the VM exists, so give it a minute.
+  The agent retries every 15 seconds (every minute after two hours), and
+  minimega redials the port as long as the VM exists, so give it a minute.
 
 In the stock images, the guest keeps its own record in `/miniccc.log`. Without
 an agent, you cannot `cc recv` it, but you can read it on the console through
@@ -214,12 +214,14 @@ the next start means that the socket is there. Start with one of these flags:
 
 - `-recover` removes the socket, adopts the VMs that are still running, and
   reattaches their taps.
-- `-force` removes the socket and starts clean. It ignores the old state.
+- `-force` removes the socket and the leftovers of dead containers, and starts
+  clean. It ignores the rest of the old state.
 
 Under systemd, set `MM_RECOVER=true` in `/etc/minimega/minimega.conf` for one
-restart. Then turn it off again, because a recovery that finds inconsistent
-state fails the start. The packaged file also sets `MM_FORCE=true`, and
-recovery still runs with both set. minimega recovers only KVM VMs.
+restart. Then turn it off again. The packaged file also sets `MM_FORCE=true`,
+and recovery still runs with both set. minimega recovers only KVM VMs. It logs
+and skips a VM that it cannot recover, and the process of that VM may still be
+running.
 
 If neither flag leaves a usable host, run `nuke`, as
 [chapter 9](09-save-replay-cleanup.md) describes. It kills what is left and
