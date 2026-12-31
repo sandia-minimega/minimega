@@ -1,0 +1,76 @@
+## # A filter in the command is the filter of that command
+## cc with-filter uuid=99d2c66f-7e8f-4a26-af92-3876284d33f5 exec hostname
+## cc with-filter hostname=foo exec-once hostname
+## cc with-filter "os=linux ip=10.0.0.0/24" background sleep 1
+## cc with-filter "os=linux 'note=two words'" background-once sleep 1
+## cc with-filter mac=13:37:13:37:00:00 recv /etc/hostname
+## cc with-filter arch=amd64 process kill all
+## cc with-filter name=foo process killall sleep
+## cc with-filter os=linux log level debug
+## cc with-filter os=linux test-conn tcp 10.0.0.1 22 wait 5s
+## .columns id,command,filter cc commands
+id   | command    | filter
+1    | [hostname] | uuid=99d2c66f-7e8f-4a26-af92-3876284d33f5
+2    | [hostname] | hostname=foo
+3    | [sleep 1]  | os=linux && ip=10.0.0.0/24
+4    | [sleep 1]  | os=linux && note=two words
+5    | []         | mac=13:37:13:37:00:00
+6    | []         | arch=amd64
+7    | []         | name=foo
+8    | []         | os=linux
+9    | []         | os=linux
+## clear cc commands
+
+## # The filter that is set is not used and not changed
+## cc filter hostname=foo
+## cc exec set-filter
+## cc with-filter os=windows exec named-filter
+## cc with-filter all exec all-clients
+## cc exec set-filter-again
+## cc filter
+uuid | hostname | arch | os | ip | mac | tags
+     | foo      |      |    |    |     | {}
+## .columns id,command,filter cc commands
+id   | command            | filter
+1    | [set-filter]       | hostname=foo
+2    | [named-filter]     | os=windows
+3    | [all-clients]      | 
+4    | [set-filter-again] | hostname=foo
+## clear cc
+
+## # The filter must be valid, and not empty
+## cc with-filter bogus exec hostname
+E: malformed id=value pair: bogus
+## cc with-filter "os=linux bogus" exec hostname
+E: malformed id=value pair: bogus
+## cc with-filter "" exec hostname
+E: empty filter, use `all` to match every client
+## cc with-filter "all os=linux" exec hostname
+E: malformed id=value pair: all
+
+## # Only the commands that are sent to clients take a filter
+## cc with-filter os=linux clients
+E: invalid command: `cc with-filter os=linux clients`
+## cc with-filter os=linux filter hostname=foo
+E: invalid command: `cc with-filter os=linux filter hostname=foo`
+## cc with-filter os=linux responses all
+E: invalid command: `cc with-filter os=linux responses all`
+## cc with-filter os=linux rtunnel list
+E: invalid command: `cc with-filter os=linux rtunnel list`
+
+## # Nothing was posted, and no filter was set
+## cc filter
+## .columns id,command,filter cc commands
+
+## # "ns run" uses the filter that is set, and a filter in the command is used as
+## # it is written. "clear cc" clears the filter
+## clear cc
+## cc filter hostname=foo
+## ns run cc exec ns-run
+## cc with-filter name=$HOME exec as-written
+## .columns id,command,filter cc commands
+id   | command      | filter
+1    | [ns-run]     | hostname=foo
+2    | [as-written] | name=$HOME
+## clear cc
+## cc filter

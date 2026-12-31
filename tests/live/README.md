@@ -70,7 +70,7 @@ tests/live/
   harness/      package harness: shared helpers (socket client, cc, pipes,
                 polling, artifact parsers) and their offline unit tests
   core/         the 23-VM test group: topology.mm, topology_test.go, live_test.go,
-                vnc_test.go
+                vnc_test.go, cc_filter.py (run by the CCPythonBinding phase)
   containers/   the container test group (5 containers and 1 KVM VM), same files
   mesh/         two-node mesh group: setup.sh (peer container), topology.mm, mesh_test.go
 ```
@@ -151,7 +151,7 @@ phases (screenshots, QMP, serial, ...) still run.
 | miniweb | every UI page with and without a namespace prefix and the assets they load, `/vms/info.json` and `/vms/top.json` against `vm info`, `hosts`/`vlans`/`namespaces`/`files` JSON, file download, screenshots (PNG, `size`, `base64`), the noVNC page and its websocket's RFB greeting, `POST /vm/<name>/stop` and `start`, the console left disabled, and unknown and cleared namespaces that stay absent |
 | Pipes | `minimega -pipe` (exits 0 with its lines in the pipe, no command socket errors in the minimega log), `pipe` writes, modes and vias, clients attached over the socket (each reads what the others write, not its own lines), `plumb` through a process and its teardown |
 | Boot | all 23 VMs `RUNNING`, 22 miniccc clients, `cc_active` true for exactly the VMs in `cc clients`, every expected address learned from tap snooping |
-| Command and control | `cc exec` (one, all, tag and column filters), `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel`, `cc rtunnel`, named pipe ordering (`pipe` and `miniccc -pipe` into a VM reader), pipes from a guest (`miniccc -pipe` both ways, `cc exec stdout=<pipe>`) |
+| Command and control | `cc exec` (one, all, tag and column filters), `cc with-filter` (one pair, several pairs, `all`, rejected forms; a set `cc filter` is not used or changed), a `cc filter` per connection (two connections with different filters, also at the same time and through `ns run`; clear on one; a connection without a filter uses the last one set), the Python binding's `cc_with_filter` (one pair, several pairs) and `cc_filtered` on two connections, `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel`, `cc rtunnel`, named pipe ordering (`pipe` and `miniccc -pipe` into a VM reader), pipes from a guest (`miniccc -pipe` both ways, `cc exec stdout=<pipe>`) |
 | Guest view of config | SMBIOS serial from `qemu-append`, VM UUID, disk sizes per interface, snapshot isolation, Q35 vs i440FX, xHCI, SMP, NIC driver and MAC, dual-homed addressing, router addresses on the right NIC despite GRE fallback devices |
 | Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), `tap create`/`tap delete` with addresses and a failing address, QoS delay and loss, `capture pcap` |
 | VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp`, `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
@@ -359,6 +359,10 @@ go tool covdata percent -i=/tmp/live-cover
 - A group that needs more than the one container can add a `setup.sh`, which
   `run.sh` sources (with its variables and helpers) before loading
   `topology.mm`; define `group_cleanup` there to remove what it started.
+- `harness.CCRun` and the helpers built on it name the filter in each command
+  (`cc with-filter`), so they do not use or change a `cc filter`. A phase
+  that sets a `cc filter` does it on a connection of its own
+  (`harness.NewConn`), because minimega keeps that filter per connection.
 - Add a group by creating `tests/live/<name>/` with a `topology.mm` and
   `//go:build live` tests in `package <name>` that import
   `github.com/sandia-minimega/minimega/v2/tests/live/harness`. Call

@@ -93,4 +93,4 @@ override:
   - path: ^internal/pcapfile$
     threshold: 95
   - path: ^tests/live/harness$
-    threshold: 52
+    threshold: 63

@@ -37,19 +37,37 @@ type Command struct {
 	// required.
 	Namespace string
 
+	// Session identifies the client session that issued this command, such as
+	// one connection to a command socket. Commands of one session can share
+	// state that commands of other sessions do not see. Setting and using this
+	// is entirely up to developers using minicli. The empty string is no
+	// session.
+	Session string
+
 	// exact tracks whether the command was formed from prefixes or not, can be
 	// used to break ties if there is ambiguity.
 	exact bool
+
+	// handler is the Handler that the command was compiled for.
+	handler *Handler
 }
 
-func newCommand(call CLIFunc) *Command {
+func newCommand(h *Handler) *Command {
 	return &Command{
 		StringArgs: make(map[string]string),
 		BoolArgs:   make(map[string]bool),
 		ListArgs:   make(map[string][]string),
-		Call:       call,
+		Call:       h.Call,
 		exact:      true,
+		handler:    h,
 	}
+}
+
+// Handler returns the Handler whose pattern the command was compiled for. It
+// is nil for a command that Compile did not return, such as one that was
+// decoded from another process.
+func (c *Command) Handler() *Handler {
+	return c.handler
 }
 
 // SetSource sets the Source field for a command and all nested subcommands.
@@ -67,6 +85,15 @@ func (c *Command) SetNamespace(namespace string) {
 
 	if c.Subcommand != nil {
 		c.Subcommand.SetNamespace(namespace)
+	}
+}
+
+// SetSession sets the Session field for a command and all nested subcommands.
+func (c *Command) SetSession(session string) {
+	c.Session = session
+
+	if c.Subcommand != nil {
+		c.Subcommand.SetSession(session)
 	}
 }
 

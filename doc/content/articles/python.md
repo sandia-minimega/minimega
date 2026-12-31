@@ -140,7 +140,8 @@ The bindings do not include `namespace`, `clear namespace`, `help`, or the dot
 commands such as `.filter` and `.columns`. To select a namespace, use the
 `namespace` parameter or the context manager described below. All `ns` commands
 are available, for example `mm.ns_hosts()`, `mm.ns_queueing()`, and
-`mm.ns_schedule()`.
+`mm.ns_schedule()`. The `cc with-filter` commands share one method,
+[`cc_with_filter(...)`](#scoping-cc-filters).
 
 ### Responses
 
@@ -170,8 +171,30 @@ call another method while responses are pending, it raises
 
 ### Scoping cc filters
 
-For command and control, `cc_filtered(...)` sets a `cc filter` for a group of
-`cc` commands and clears it at the end of the block:
+For command and control, use `cc_with_filter(...)` to send `cc` commands to
+specific clients. It returns a client that names the filter in each command, as
+[`cc with-filter`](cc.md#filtering-one-command) does, so no other connection can
+change which clients a command reaches:
+
+```python
+with minimega.connect() as mm:
+    one = mm.cc_with_filter("uuid=abc")
+    one.cc_exec_once("pkill iperf3")
+    one.cc_send("script.sh")
+```
+
+Each argument is exactly one `id=value` pair, and a client must match all of
+them: `mm.cc_with_filter("os=linux", "note=two words")`. The bindings quote the
+pairs for minimega, so do not add quotes and do not put two pairs in one
+argument. `"all"` alone matches every client. The returned client shares the
+connection of `mm` and sends only the `cc` commands that use a filter. Use `mm`
+itself for the others, such as `cc_responses`.
+
+Older versions of minimega do not have `cc with-filter`. `has_cc_with_filter()`
+reports whether the connected minimega has it.
+
+`cc_filtered(...)` instead sets a `cc filter` for a group of `cc` commands and
+clears it at the end of the block:
 
 ```python
 with minimega.connect() as mm:
@@ -181,7 +204,17 @@ with minimega.connect() as mm:
 
 `cc_filtered` rejects blank filters, raises if setting the filter returns any
 error, and clears the filter even when the block raises. It also clears any
-previous filter and does not restore it.
+previous filter and does not restore it: after the block, the `cc` commands of
+the connection reach every client until it sets a filter again.
+
+The block sets the filter of the connection, so other connections cannot change
+which clients its commands reach. The filter is not private. A connection that
+has not set or cleared a filter of its own, such as each `minimega -e` command,
+uses the filter that was set most recently, so the block changes which clients
+its commands reach. Threads and copies that use the connection in the same
+namespace use the filter too. Older versions of minimega keep one filter for the
+whole namespace, which any connection can change during the block. Prefer
+`cc_with_filter`, which changes no state.
 
 ### A complete example
 
@@ -229,9 +262,9 @@ lab.vm_launch_kvm(2)
 Or scope a block of commands with `with mm.namespace(...)`, which returns a
 copy of the connection bound to the namespace. Copies share the socket and the
 lock, so commands still run one at a time, and a copy must not outlive the
-parent connection. Each copy tracks its own pending responses, so read all
-responses from a copy before you use the parent. The end of the `with` block
-does not delete the namespace:
+parent connection. Copies also share pending responses, so read all responses
+from a copy before you use the parent or another copy. The end of the `with`
+block does not delete the namespace:
 
 ```python
 with minimega.connect() as mm:
