@@ -180,10 +180,6 @@ func main() {
 		containerShim()
 	}
 
-	if *f_absSnapshot {
-		backingType = "absolute" // used for command help messages
-	}
-
 	cliSetup()
 
 	if *f_cli {

@@ -163,20 +163,24 @@ func TestVMCommandTargets(t *testing.T) {
 }
 
 // "vm stop", "vm kill", and "vm flush" reach the VMs of each host, and a host
-// without the VM of a stop or a kill gives no error.
+// without the VM gives no error.
 func TestVMCommandsOnHosts(t *testing.T) {
+	all := [2][]int{{1, 2}, {1, 2}}
 	for _, tc := range []struct {
 		cmd   string
 		resps []string
 		calls map[string][]string // of each host
-		stay  []int               // on each host
+		stay  [2][]int            // on kn1 and on kn2
 	}{
-		{"vm stop run1", []string{"kn1||"}, map[string][]string{"kn1": {"stop run1"}}, []int{1, 2}},
-		{"vm kill run2", []string{"kn2||"}, map[string][]string{"kn2": {"kill run2"}}, []int{1, 2}},
-		{"vm stop all", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"stop run1"}, "kn2": {"stop run2"}}, []int{1, 2}},
-		{"vm kill run[1-2]", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"kill run1"}, "kn2": {"kill run2"}}, []int{1, 2}},
-		{"vm flush", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"flush quit1"}, "kn2": {"flush quit2"}}, []int{1}},
-		{"vm kill nosuch", []string{"me||vm not found: nosuch"}, nil, []int{1, 2}},
+		{"vm stop run1", []string{"kn1||"}, map[string][]string{"kn1": {"stop run1"}}, all},
+		{"vm kill run2", []string{"kn2||"}, map[string][]string{"kn2": {"kill run2"}}, all},
+		{"vm stop all", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"stop run1"}, "kn2": {"stop run2"}}, all},
+		{"vm kill run[1-2]", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"kill run1"}, "kn2": {"kill run2"}}, all},
+		{"vm flush", []string{"kn1||", "kn2||"}, map[string][]string{"kn1": {"flush quit1"}, "kn2": {"flush quit2"}}, [2][]int{{1}, {1}}},
+		// Bug: each host without the VM gave the error "vm not found".
+		{"vm flush quit1", []string{"kn1||"}, map[string][]string{"kn1": {"flush quit1"}}, [2][]int{{1}, {1, 2}}},
+		{"vm flush nosuch", []string{"me||vm not found: nosuch"}, nil, all},
+		{"vm kill nosuch", []string{"me||vm not found: nosuch"}, nil, all},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			meshTHostname(t, "me")
@@ -197,11 +201,11 @@ func TestVMCommandsOnHosts(t *testing.T) {
 			if diff := cmp.Diff(tc.resps, meshTRows(runCmd(t, ns, tc.cmd))); diff != "" {
 				t.Errorf("responses (-want +got):\n%s", diff)
 			}
-			for host, rec := range recs {
-				if diff := cmp.Diff(tc.calls[host], rec.calls); diff != "" {
+			for i, host := range []string{"kn1", "kn2"} {
+				if diff := cmp.Diff(tc.calls[host], recs[host].calls); diff != "" {
 					t.Errorf("calls to the VMs of %v (-want +got):\n%s", host, diff)
 				}
-				if diff := cmp.Diff(tc.stay, vmcTIDs(hosts[host])); diff != "" {
+				if diff := cmp.Diff(tc.stay[i], vmcTIDs(hosts[host])); diff != "" {
 					t.Errorf("VMs that stay on %v (-want +got):\n%s", host, diff)
 				}
 			}

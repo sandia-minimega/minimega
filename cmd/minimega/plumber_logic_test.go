@@ -22,6 +22,7 @@ func TestPlumbCommands(t *testing.T) {
 	testenv.RequireCommands(t, "tr")
 	meshTStart(t)
 	ns, other := cliTNamespace(t, "mesh-plumb"), cliTNamespace(t, "plumb-other")
+	longer := cliTNamespace(t, "my-mesh-plumb")
 
 	// the plumber removes a pipeline after its last element ends
 	check := func(when string, want ...string) {
@@ -39,6 +40,8 @@ func TestPlumbCommands(t *testing.T) {
 	runCmdOK(t, ns, "plumb mesh-a mesh-b")
 	runCmdOK(t, ns, "plumb plumb-other//x mesh-b mesh-c")
 	runCmdOK(t, other, "plumb mesh-a mesh-b")
+	// Bug: plumb also showed the pipelines of a namespace whose name ends the same.
+	runCmdOK(t, longer, "plumb mesh-a mesh-b")
 	const first, second = "mesh-plumb//mesh-a mesh-plumb//mesh-b", "plumb-other//x mesh-plumb//mesh-b mesh-plumb//mesh-c"
 	check("after three starts", first, second)
 	if diff := cmp.Diff([]string{"pipeline"}, runCmdOK(t, ns, "plumb")[0].Header); diff != "" {
@@ -73,6 +76,7 @@ func TestPipeCommands(t *testing.T) {
 	testenv.RequireCommands(t, "tr")
 	meshTStart(t)
 	ns, other := cliTNamespace(t, "mesh-pipe"), cliTNamespace(t, "pipe-other")
+	longer := cliTNamespace(t, "my-mesh-pipe")
 	logs := meshTLog(t, log.DEBUG)
 
 	check := func(when string, want ...string) {
@@ -94,6 +98,8 @@ func TestPipeCommands(t *testing.T) {
 	}
 
 	runCmdOK(t, other, "pipe q mode random")
+	// Bug: pipe also showed the pipes of a namespace whose name ends the same.
+	runCmdOK(t, longer, "pipe q mode random")
 	want := []string{"name", "mode", "readers", "writers", "count", "via", "previous"}
 	if diff := cmp.Diff(want, runCmdOK(t, ns, "pipe")[0].Header); diff != "" {
 		t.Errorf("header (-want +got):\n%s", diff)
