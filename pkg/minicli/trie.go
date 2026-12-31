@@ -93,8 +93,9 @@ func (p *patternTrie) setHandler(h *Handler) error {
 	return nil
 }
 
-// compile an input into a Command.
-func (p *patternTrie) compile(input inputItems) *Command {
+// compile an input into a Command. nested holds the result for each nested
+// command by its number of items, so that no part of the input compiles twice.
+func (p *patternTrie) compile(input inputItems, nested map[int]*Command) *Command {
 	if len(input) == 0 {
 		// reached the end of the input... return a new command if there is a
 		// handler at this depth
@@ -118,13 +119,13 @@ func (p *patternTrie) compile(input inputItems) *Command {
 				continue
 			}
 
-			c = p2.compile(input[1:])
+			c = p2.compile(input[1:], nested)
 			if c != nil {
 				c.exact = c.exact && len(k.Value) == len(input[0].Value)
 			}
 		case stringItem:
 			// current item becomes StringArg if the remainder compiles
-			c = p2.compile(input[1:])
+			c = p2.compile(input[1:], nested)
 			if c != nil {
 				c.StringArgs[k.Value] = input[0].Value
 			}
@@ -135,7 +136,7 @@ func (p *patternTrie) compile(input inputItems) *Command {
 			}
 
 			// current item becomes BoolArgs if the remainder compiles
-			c = p2.compile(input[1:])
+			c = p2.compile(input[1:], nested)
 			if c != nil {
 				c.BoolArgs[k.Value] = true
 				c.exact = c.exact && len(k.Value) == len(input[0].Value)
@@ -159,9 +160,15 @@ func (p *patternTrie) compile(input inputItems) *Command {
 			}
 
 			// remaining items are compiled as a nested command
-			c = newCommand(p2.Handler.Call)
-			if c.Subcommand = trie.compile(input); c.Subcommand == nil {
-				c = nil
+			sub, ok := nested[len(input)]
+			if !ok {
+				sub = trie.compile(input, nested)
+				nested[len(input)] = sub
+			}
+
+			if sub != nil {
+				c = newCommand(p2.Handler.Call)
+				c.Subcommand = sub
 			}
 		default:
 			log.Warn("found unknown pattern item: %v", k.Type)
@@ -262,16 +269,4 @@ func (p *patternTrie) help(input inputItems) []*Handler {
 	}
 
 	return flatten()
-}
-
-func (p *patternTrie) dump(depth int) {
-	indent := strings.Repeat("  ", depth)
-	if p.Handler != nil {
-		log.Info("%vHandler: %v", indent, p.Handler.HelpShort)
-	}
-	log.Info("%vChildren:", indent)
-	for k, v := range p.Children {
-		log.Info("%v Pattern: %v", indent, k)
-		v.dump(depth + 1)
-	}
 }

@@ -232,7 +232,7 @@ func (iom *IOMeshage) finishTransfer(t *Transfer, perm os.FileMode) error {
 
 	// Give the file system watcher time to start watching the directory (if it's
 	// not already) before moving the file into it.
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(watchDelay)
 
 	return os.Rename(t.path, fullPath)
 }

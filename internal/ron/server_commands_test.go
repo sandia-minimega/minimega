@@ -247,6 +247,7 @@ func TestGetExitCode(t *testing.T) {
 	writeResponse(t, s, 1, sessionUUID, map[string]string{"exitcode": "7\n"})
 	writeResponse(t, s, 2, sessionUUID, map[string]string{"stdout": "no exit code"})
 	writeResponse(t, s, 3, sessionUUID, map[string]string{"exitcode": "not a number"})
+	writeResponse(t, s, 4, sessionUUID, map[string]string{"exitcode/x": "7"})
 
 	for _, name := range []string{sessionUUID, "guest"} {
 		if got, err := s.GetExitCode(1, name); err != nil || got != 7 {
@@ -261,6 +262,7 @@ func TestGetExitCode(t *testing.T) {
 		{1, "unknown"},
 		{2, sessionUUID},
 		{3, sessionUUID},
+		{4, sessionUUID},
 	} {
 		if got, err := s.GetExitCode(tc.id, tc.name); err == nil {
 			t.Errorf("GetExitCode(%d, %v) = %d, nil; want an error", tc.id, tc.name, got)

@@ -6,6 +6,7 @@ package minicli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -65,7 +66,8 @@ var trie = &patternTrie{
 	Children: make(map[patternTrieKey]*patternTrie),
 }
 
-var history []string // command history for the write command
+var historyLock sync.Mutex // guards history and firstHistoryTruncate
+var history []string       // command history for the write command
 
 // HistoryLen is the length of the history of commands that minicli stores.
 // This may be increased or decreased as needed. If set to 0 or less, the
@@ -100,8 +102,11 @@ var Preprocessor func(*Command) error
 // Reset minicli state including all registered handlers.
 func Reset() {
 	handlers = nil
+
+	historyLock.Lock()
 	history = nil
 	firstHistoryTruncate = true
+	historyLock.Unlock()
 
 	trie = &patternTrie{
 		Children: make(map[patternTrieKey]*patternTrie),
@@ -119,6 +124,10 @@ func MustRegister(h *Handler) {
 // Register a new API based on pattern. See package documentation for details
 // about supported patterns.
 func Register(h *Handler) error {
+	if len(h.Patterns) == 0 {
+		return errors.New("handler has no patterns")
+	}
+
 	if err := h.parsePatterns(); err != nil {
 		return err
 	}
@@ -180,6 +189,9 @@ func ProcessCommand(c *Command) <-chan Responses {
 
 		// Append the command to the history
 		if c.Record {
+			historyLock.Lock()
+			defer historyLock.Unlock()
+
 			history = append(history, c.Original)
 
 			if len(history) > HistoryLen && HistoryLen > 0 {
@@ -233,7 +245,7 @@ func Compile(input string) (*Command, error) {
 		return &Command{Original: input, Nop: true, Record: defaultFlags.Record}, nil
 	}
 
-	cmd := trie.compile(in.items)
+	cmd := trie.compile(in.items, map[int]*Command{})
 	if cmd == nil {
 		return nil, fmt.Errorf("invalid command: `%s`", input)
 	}
@@ -274,6 +286,10 @@ func ExpandAliases(input string) string {
 }
 
 func suggest(raw string, input *Input) []string {
+	if res, ok := input.suggested[len(input.items)]; ok {
+		return res
+	}
+
 	vals := map[string]bool{}
 	for _, h := range handlers {
 		for _, v := range h.suggest(raw, input) {
@@ -285,6 +301,7 @@ func suggest(raw string, input *Input) []string {
 	for k := range vals {
 		res = append(res, k)
 	}
+	input.suggested[len(input.items)] = res
 
 	return res
 }
@@ -353,11 +370,17 @@ func (r Responses) GoString() {
 // been run by minicli since it started or the last time that ClearHistory was
 // called.
 func History() string {
+	historyLock.Lock()
+	defer historyLock.Unlock()
+
 	return strings.Join(history, "\n")
 }
 
 // ClearHistory clears the command history.
 func ClearHistory() {
+	historyLock.Lock()
+	defer historyLock.Unlock()
+
 	history = make([]string, 0)
 }
 

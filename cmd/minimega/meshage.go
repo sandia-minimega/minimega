@@ -78,6 +78,17 @@ func init() {
 }
 
 func meshageStart(host, namespace string, degree, msaTimeout uint, broadcastIP string, port int) error {
+	// 0 seconds makes the mesh loops spin. internal/meshage doubles the timeout
+	// for its deadlines, so twice maxMSATimeout must fit in a time.Duration.
+	const maxMSATimeout = uint64(math.MaxInt64 / int64(2*time.Second))
+
+	if msaTimeout == 0 {
+		return errors.New("invalid MSA timeout 0 for meshage: -msa must be at least 1")
+	}
+	if uint64(msaTimeout) > maxMSATimeout {
+		return fmt.Errorf("invalid MSA timeout %d for meshage: -msa must be at most %d", msaTimeout, maxMSATimeout)
+	}
+
 	bip := net.ParseIP(broadcastIP)
 	if bip == nil {
 		return fmt.Errorf("invalid broadcast IP %s for meshage", broadcastIP)

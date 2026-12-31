@@ -219,7 +219,7 @@ func TestCCClientsShowsCapabilities(t *testing.T) {
 	s.UseVMs = false
 
 	sock := filepath.Join(t.TempDir(), "cc")
-	if err := s.ListenUnix(sock); err != nil {
+	if err := s.ListenUnix(sock, ""); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.CloseUnix(sock) })
@@ -313,7 +313,7 @@ func TestCCRTunnelUsesNamespaceFilter(t *testing.T) {
 	})
 
 	path := filepath.Join(t.TempDir(), "cc")
-	if err := ccServer.ListenUnix(path); err != nil {
+	if err := ccServer.ListenUnix(path, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -449,7 +449,7 @@ func TestCCRTunnelList(t *testing.T) {
 	})
 
 	path := filepath.Join(t.TempDir(), "cc")
-	if err := ccServer.ListenUnix(path); err != nil {
+	if err := ccServer.ListenUnix(path, ""); err != nil {
 		t.Fatal(err)
 	}
 

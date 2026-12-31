@@ -231,7 +231,9 @@ func (n *Namespace) Destroy() error {
 
 	// Stop all captures: namespace captures first, with OpStop only
 	nsCaptureDestroy(n.Name)
-	n.captures.StopAll()
+	if err := n.captures.StopAll(); err != nil {
+		log.Error("unable to stop captures: %v", err)
+	}
 	n.counter.Stop()
 
 	// Stop VNC record/replay

@@ -206,6 +206,9 @@ func parseNICs(r io.Reader) (map[string]bool, error) {
 
 		res[strings.Trim(fields[1], `",`)] = true
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
 
 	return res, nil
 }

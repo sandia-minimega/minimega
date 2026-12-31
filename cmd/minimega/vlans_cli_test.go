@@ -726,7 +726,7 @@ func TestVMConfigCloneLooksUpVLANs(t *testing.T) {
 	}
 
 	// A clone that starts while the VLAN is held does not get the VLAN
-	release, err := vlans.HoldBlacklisted(100)
+	release, err := vlans.Default.HoldBlacklisted(100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -974,7 +974,7 @@ func TestClearVLANsBlacklistHold(t *testing.T) {
 
 	vlans.Blacklist(100)
 
-	release, err := vlans.HoldBlacklisted(100)
+	release, err := vlans.Default.HoldBlacklisted(100)
 	if err != nil {
 		t.Fatal(err)
 	}

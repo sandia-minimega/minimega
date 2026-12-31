@@ -32,7 +32,7 @@ func newTestIOM(t *testing.T, base string) *IOMeshage {
 	return &IOMeshage{
 		base:      base,
 		name:      "self",
-		TIDs:      make(map[int64]chan *Message),
+		TIDs:      make(map[int64]*transaction),
 		transfers: make(map[string]*Transfer),
 		waiters:   make(map[*Waiter]struct{}),
 		queue:     make(chan bool, QUEUE_LEN),

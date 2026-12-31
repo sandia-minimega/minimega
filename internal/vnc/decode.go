@@ -134,9 +134,6 @@ func (c *Conn) readRectangle() (*Rectangle, error) {
 
 		r.RGBA = image.NewRGBA(image.Rect(int(r.X), int(r.Y), int(r.X)+int(r.Width), int(r.Y)+int(r.Height)))
 		err = c.decodeRawEncoding(r)
-	case TightEncoding:
-		// TODO
-		//err = c.decodeTightEncoding(reader, r)
 	case DesktopSizePseudoEncoding:
 		err = c.decodeDesktopSizeEncoding(r)
 	default:
