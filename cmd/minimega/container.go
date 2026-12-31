@@ -1196,7 +1196,7 @@ func (vm *ContainerVM) Connect(cc *ron.Server) error {
 
 	ccPath := filepath.Join(vm.effectivePath, "cc")
 
-	if err := cc.ListenUnix(ccPath); err != nil {
+	if err := cc.ListenUnix(ccPath, vm.GetUUID()); err != nil {
 		return err
 	}
 
