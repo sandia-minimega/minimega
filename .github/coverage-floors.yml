@@ -62,7 +62,7 @@ override:
   - path: ^pkg/minicli$
     threshold: 46
   - path: ^pkg/miniclient$
-    threshold: 93
+    threshold: 95
   - path: ^pkg/minilog$
     threshold: 98
   - path: ^pkg/minipager$
