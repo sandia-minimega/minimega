@@ -94,7 +94,7 @@ router r0 dhcp 10.0.0.0 range 10.0.0.100 10.0.0.200
 router r0 commit
 ```
 
-Each commit sends the complete description, so a change to a running router is another commit. To see what the router is doing, run `router r0 log level debug` before the next commit. `router r0 rid 10.0.0.1` sets the router ID that OSPF and BGP use.
+Each commit sends the complete description, so a change to a running router is another commit. A router VM that reboots gets its last commit again. A commit that changes any address removes and re-adds all of them, and an interface that uses DHCP gets a new lease. To see what the router is doing, run `router r0 log level debug` before the next commit. `router r0 rid 10.0.0.1` sets the router ID that OSPF and BGP use.
 
 ### Interfaces
 
@@ -174,7 +174,7 @@ router r0 route static 0.0.0.0/0 10.0.0.254
 router r0 route static 2001:db8:2::/64 2001:db8::2
 ```
 
-A third argument names the route, so that OSPF and BGP export filters can refer to it. To define a named prefix only to advertise it, use `0` as the next hop, as in `router r0 route static 10.0.0.0/24 0 lan-routes`.
+A third argument names the route, so that OSPF and BGP export filters can refer to it. To define a named IPv4 prefix only to advertise it, use `0` as the next hop, as in `router r0 route static 10.0.0.0/24 0 lan_routes`.
 
 ### OSPF
 
@@ -191,8 +191,8 @@ To advertise a prefix without running OSPF on the interface that carries it, or 
 
 ```minimega
 router r0 route ospf 0 export 10.0.0.0/24
-router r0 route static 0.0.0.0/0 10.0.0.254 default-route
-router r0 route ospf 0 export default-route
+router r0 route static 0.0.0.0/0 10.0.0.254 default_route
+router r0 route ospf 0 export default_route
 ```
 
 #### Link cost and other interface options
@@ -211,15 +211,15 @@ router routerA commit
 A BGP session is a named process with a local address and AS, a neighbor address and AS, and an export policy. `export all all` re-advertises the routes that the router learned over BGP, and `export filter <name>` advertises only a named static route. `rrclient` marks the neighbor as a route-reflector client:
 
 ```minimega
-router r1 route static 10.0.0.0/24 0 r1-lan
-router r1 route bgp to-r2 local 10.0.0.1 100
-router r1 route bgp to-r2 neighbor 10.0.1.1 200
-router r1 route bgp to-r2 export filter r1-lan
+router r1 route static 10.0.0.0/24 0 r1_lan
+router r1 route bgp to_r2 local 10.0.0.1 100
+router r1 route bgp to_r2 neighbor 10.0.1.1 200
+router r1 route bgp to_r2 export filter r1_lan
 
-router r2 route bgp to-r1 local 10.0.1.1 200
-router r2 route bgp to-r1 neighbor 10.0.0.1 100
-router r2 route bgp to-r1 export all all
-router r2 route bgp to-r1 rrclient
+router r2 route bgp to_r1 local 10.0.1.1 200
+router r2 route bgp to_r1 neighbor 10.0.0.1 100
+router r2 route bgp to_r1 export all all
+router r2 route bgp to_r1 rrclient
 ```
 
 !!! note "`export all` takes a trailing token"
@@ -254,7 +254,7 @@ router fw0 fw chain allow-http apply out 0
 
 Most subcommands have a `clear router <vm> ...` counterpart that removes that piece of the description, for example `clear router r0 dhcp 192.168.1.0` or `clear router r0 fw`. [`clear router`](../reference/minimega.md#clear-router) lists all of them.
 
-`clear router r0` clears everything except the gateway, the upstream DNS server, and the log level. To clear the first two, run `clear router r0 gw` and `clear router r0 upstream`. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
+`clear router r0` clears everything except the log level. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
 
 ## A first router
 
@@ -360,6 +360,8 @@ After you commit every router, every client can reach every other client. If a r
 Before a commit can reach the router, `vm info` must show `cc_active` true for the router VM. If it does not, the image does not start miniccc or the serial channel is missing (see [Command and Control (cc)](cc.md)).
 
 A router that accepts addresses but does not forward has forwarding turned off: you did not pass the `preinit` to the busybox container, or the init of the KVM image did not set `net.ipv4.ip_forward`.
+
+The log at the end of the `router r0` output shows the errors of the router VM, such as the configuration line that bird or dnsmasq rejects.
 
 If routes never appear, check that `bird` and `bird6` exist in the image, and that no other instance of them or of dnsmasq was already running when minirouter started.
 

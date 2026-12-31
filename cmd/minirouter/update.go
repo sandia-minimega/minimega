@@ -19,6 +19,6 @@ func update(path, file string) error {
 	}
 	defer src.Close()
 
-	io.Copy(dst, src)
-	return nil
+	_, err = io.Copy(dst, src)
+	return err
 }

@@ -416,10 +416,13 @@ func freePort(t *testing.T) int {
 // returns the forwarded port and the target's listener.
 func forwardTo(t *testing.T) (int, net.Listener) {
 	g, h := pipe(t)
-	goListenAndServe(g)
+	errChan := goListenAndServe(g)
 
 	tun, err := Dial(h)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errChan; err != nil {
 		t.Fatal(err)
 	}
 

@@ -12,8 +12,11 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
 )
 
 // blockedWriter signals the first Write and then blocks until release closes.
@@ -111,6 +114,42 @@ func TestDisconnectUFSNotRunning(t *testing.T) {
 
 	if err := s.DisconnectUFS("client"); err == nil {
 		t.Fatal("expected an error when UFS is not running")
+	}
+}
+
+// Bug: after DisconnectUFS returned, the goroutine of the session could send
+// UFS_CLOSE, which ended the next session in the guest.
+func TestDisconnectUFSWaitsForSession(t *testing.T) {
+	s, c, msgs := ufsTestClient(t)
+	for range 100 {
+		for len(msgs) > 0 {
+			<-msgs // a full channel blocks the writes to the guest
+		}
+		port, err := s.ListenUFS("client")
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		polltest.Until(t, "the session has a connection", func() bool {
+			_, conn := ufsState(c)
+			return conn != nil
+		})
+		c.Lock()
+		done := c.ufsDone
+		c.Unlock()
+
+		peer.Close()
+		if err := s.DisconnectUFS("client"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("the goroutine of the session runs after DisconnectUFS")
+		}
 	}
 }
 
@@ -297,5 +336,219 @@ func TestListenUFSDropsConnOfEndedSession(t *testing.T) {
 	}
 	if _, conn := ufsState(c); conn != nil {
 		t.Fatal("connection of the ended session was recorded")
+	}
+}
+
+// writerFunc is a function that acts as an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// listeningSockets returns the listening sockets of this process.
+func listeningSockets(t *testing.T) map[string]bool {
+	t.Helper()
+
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := map[string]bool{}
+	for _, e := range fds {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_ACCEPTCONN); err != nil || v == 0 {
+			continue
+		}
+		if name, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil {
+			res[name] = true
+		}
+	}
+
+	return res
+}
+
+// Bug: when the server dropped the client during the send of UFS_OPEN, nothing
+// closed the new listener.
+func TestListenUFSClosesListenerOfDroppedClient(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+
+	c := newGuestClient("client", a)
+	s := &Server{clients: map[string]*client{"client": c}}
+
+	var once sync.Once
+	c.enc = gob.NewEncoder(writerFunc(func(p []byte) (int, error) {
+		once.Do(func() { s.removeClient(c) })
+		return len(p), nil
+	}))
+
+	before := listeningSockets(t)
+	if port, err := s.ListenUFS("client"); err == nil || err.Error() != "client disconnected: client" {
+		t.Errorf("ListenUFS = %d, %v; want client disconnected", port, err)
+	}
+	if l, _ := ufsState(c); l != nil {
+		l.Close()
+		t.Error("the dropped client has a UFS listener")
+	}
+	for name := range listeningSockets(t) {
+		if !before[name] {
+			t.Errorf("ListenUFS left %v open", name)
+		}
+	}
+}
+
+// Bug: a second ListenUFS left the listener of the first one open.
+func TestListenUFSClosesReplacedListener(t *testing.T) {
+	s, c, _ := ufsTestClient(t)
+	t.Cleanup(c.closePipes)
+
+	first, err := s.ListenUFS("client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.ListenUFS("client")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if conn, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(first))); err == nil {
+		conn.Close()
+		t.Error("the replaced listener is still open")
+	}
+
+	conn, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(second)))
+	if err != nil {
+		t.Fatalf("dial the new listener: %v", err)
+	}
+	conn.Close()
+}
+
+// Bug: a second ListenUFS left the connection of the first one open, and the end
+// of that connection sent UFS_CLOSE to the guest.
+func TestListenUFSClosesReplacedConn(t *testing.T) {
+	s, c, msgs := ufsTestClient(t)
+	t.Cleanup(c.closePipes)
+
+	port, err := s.ListenUFS("client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	polltest.Until(t, "the connection is recorded", func() bool {
+		_, conn := ufsState(c)
+		return conn != nil
+	})
+
+	if _, err := s.ListenUFS("client"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, conn := ufsState(c); conn != nil {
+		t.Error("the new session has the connection of the replaced one")
+	}
+	peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("the replaced connection is still open: read error %v", err)
+	}
+
+	for range 2 {
+		if m := <-msgs; m.UfsMode != UFS_OPEN {
+			t.Errorf("got ufs mode %v, want UFS_OPEN", m.UfsMode)
+		}
+	}
+	select {
+	case m := <-msgs:
+		t.Errorf("the replaced session sent ufs mode %v", m.UfsMode)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestUFSErrors(t *testing.T) {
+	a, b := net.Pipe()
+	a.Close()
+	b.Close()
+	s := &Server{clients: map[string]*client{"closed": newGuestClient("closed", a)}}
+
+	_, listenMissing := s.ListenUFS("missing")
+	_, listenClosed := s.ListenUFS("closed")
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"ListenUFS for a missing client", listenMissing, "no such client: missing"},
+		{"DisconnectUFS for a missing client", s.DisconnectUFS("missing"), "no such client: missing"},
+		{"ListenUFS on a closed connection", listenClosed, io.ErrClosedPipe.Error()},
+	} {
+		if tc.err == nil || tc.err.Error() != tc.want {
+			t.Errorf("%v: error = %v, want %v", tc.name, tc.err, tc.want)
+		}
+	}
+	if l, _ := ufsState(s.clients["closed"]); l != nil {
+		l.Close()
+		t.Error("the closed client has a UFS listener")
+	}
+}
+
+func TestUFSSession(t *testing.T) {
+	s := newSessionServer(t, newSessionVM(sessionUUID))
+
+	c, p, err := handshakePipe(t, s, "", clientHello(sessionUUID), "")
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	startSession(t, s, c)
+
+	// the server drops data that arrives before a connection
+	p.send(t, &Message{Type: MESSAGE_UFS, UUID: sessionUUID, UfsMode: UFS_DATA, Tunnel: []byte("early")})
+	// the server reads this message, which has no effect, only after "early"
+	p.send(t, &Message{Type: MESSAGE_COMMAND, UUID: sessionUUID})
+
+	port, err := s.ListenUFS(sessionUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := p.nextOf(t, MESSAGE_UFS); m.UfsMode != UFS_OPEN {
+		t.Fatalf("got ufs mode %v, want UFS_OPEN", m.UfsMode)
+	}
+
+	conn, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := io.WriteString(conn, "from the host"); err != nil {
+		t.Fatal(err)
+	}
+	if m := p.nextOf(t, MESSAGE_UFS); m.UfsMode != UFS_DATA || string(m.Tunnel) != "from the host" {
+		t.Fatalf("guest got ufs mode %v with %q", m.UfsMode, m.Tunnel)
+	}
+
+	p.send(t, &Message{Type: MESSAGE_UFS, UUID: sessionUUID, UfsMode: UFS_DATA, Tunnel: []byte("from the guest")})
+	buf := make([]byte, len("from the guest"))
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "from the guest" {
+		t.Fatalf("host got %q, %v", buf, err)
+	}
+
+	// the end of the connection ends the mount on the guest, but not the listener
+	conn.Close()
+	if m := p.nextOf(t, MESSAGE_UFS); m.UfsMode != UFS_CLOSE {
+		t.Fatalf("got ufs mode %v, want UFS_CLOSE", m.UfsMode)
+	}
+	if err := s.DisconnectUFS(sessionUUID); err != nil {
+		t.Fatalf("DisconnectUFS: %v", err)
+	}
+	if m := p.nextOf(t, MESSAGE_UFS); m.UfsMode != UFS_CLOSE {
+		t.Fatalf("got ufs mode %v, want UFS_CLOSE", m.UfsMode)
 	}
 }

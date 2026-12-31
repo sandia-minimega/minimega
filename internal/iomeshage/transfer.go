@@ -17,6 +17,10 @@ import (
 // preallocate reserves size bytes for f; a variable so tests can simulate a full disk.
 var preallocate = preallocateFile
 
+// transferMarker is an empty file in each transfer directory, to tell it from
+// a user's directory with a similar name.
+const transferMarker = ".minimega_transfer"
+
 // newTransfer creates the temporary directory and file that the parts of msg
 // are written into. When the size of the file is known, the space for the
 // whole file is reserved up front so that a full disk is reported before the
@@ -27,7 +31,13 @@ func (iom *IOMeshage) newTransfer(msg *Message) (*Transfer, error) {
 		return nil, err
 	}
 
-	path := filepath.Join(dir, filepath.Base(msg.Filename))
+	if err := os.WriteFile(filepath.Join(dir, transferMarker), nil, 0600); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+
+	// a fixed name: the name of the file could be the name of the marker
+	path := filepath.Join(dir, "data")
 
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -60,6 +70,13 @@ func (iom *IOMeshage) newTransfer(msg *Message) (*Transfer, error) {
 		Queued:   true,
 		path:     path,
 	}, nil
+}
+
+// removeDir removes the transfer directory, the data file first so that List
+// never shows the unfinished file.
+func (t *Transfer) removeDir() error {
+	os.Remove(t.path)
+	return os.RemoveAll(t.Dir)
 }
 
 // nodeTransferPrefix names this node's transfer directories, so that nodes
@@ -101,6 +118,9 @@ func (iom *IOMeshage) transferDir(name string) (string, bool) {
 
 	fi, err := os.Lstat(filepath.Join(iom.base, name))
 	if err != nil || !fi.IsDir() {
+		return "", false
+	}
+	if _, err := os.Lstat(filepath.Join(iom.base, name, transferMarker)); err != nil {
 		return "", false
 	}
 
@@ -232,7 +252,7 @@ func (iom *IOMeshage) finishTransfer(t *Transfer, perm os.FileMode) error {
 
 	// Give the file system watcher time to start watching the directory (if it's
 	// not already) before moving the file into it.
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(watchDelay)
 
 	return os.Rename(t.path, fullPath)
 }
