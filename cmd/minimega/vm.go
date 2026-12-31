@@ -1277,10 +1277,6 @@ func vmNotKVM(name string) error {
 	return fmt.Errorf("vm not KVM: %v", name)
 }
 
-func vmNotContainer(name string) error {
-	return fmt.Errorf("vm not container: %v", name)
-}
-
 func isVMNotFound(err string) bool {
 	return strings.HasPrefix(err, "vm not found: ")
 }

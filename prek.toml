@@ -130,7 +130,7 @@ args = [
   "ue,ot,ues,fo,nd,ist,te,iif,iam,parm,parms,ser,bord,nin,inout,readded,thru,wan,ans,ro,whitespaces,hax,hda,welp,requestor,checkin,clen,tolen,mone,rightt,admn,bootup,moreso",
   # Large build artifacts, generated minidoc HTML, etc.
   "--skip",
-  "lib/dist/*,lib/minimega.egg-info/*,packages/*,packaging/*,bin/*,rpmbuild/*,*.deb,*.rpm,*.tar,*.tar.gz,*.svg,*.lock,go.sum,LICENSES/*,doc/content/articles/*,misc/web/*"
+  "lib/dist/*,lib/minimega.egg-info/*,packages/*,packaging/*,bin/*,rpmbuild/*,*.deb,*.rpm,*.tar,*.tar.gz,*.svg,*.lock,go.sum,LICENSES/*,doc/content/articles/*"
 ]
 # Presentations, release notes, and the historical miniclass are frozen records
 # of past work, so their spelling is left as written.
@@ -285,8 +285,7 @@ types_or = [
   "json",
   "shell"
 ]
-# router_test.go expects output lines that end with a tab.
-exclude = '^(packages/|packaging/|lib/dist/|lib/minimega\.egg-info/|bin/|rpmbuild/|cmd/minimega/router_test\.go$)'
+exclude = '^(packages/|packaging/|lib/dist/|lib/minimega\.egg-info/|bin/|rpmbuild/)'
 priority = "fix-whitespace"
 
 [[repos.hooks]]

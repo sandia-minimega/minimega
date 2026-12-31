@@ -27,62 +27,62 @@ exclude:
 override:
   # Tier 1: libraries (goal 90%)
   - path: ^internal/bridge$
-    threshold: 96
+    threshold: 97
   - path: ^internal/iomeshage$
     threshold: 94
   - path: ^internal/meshage$
-    threshold: 95
+    threshold: 96
   - path: ^internal/meshtest$
-    threshold: 95
+    threshold: 96
   - path: ^internal/miniplumber$
-    threshold: 95
+    threshold: 96
   - path: ^internal/minitunnel$
     threshold: 94
   - path: ^internal/nbd$
-    threshold: 97
+    threshold: 99
   - path: ^internal/nscapture$
-    threshold: 97
+    threshold: 98
   - path: ^internal/polltest$
     threshold: 99
   - path: ^internal/qemu$
-    threshold: 95
+    threshold: 96
   - path: ^internal/qmp$
     threshold: 98
   - path: ^internal/recovery$
-    threshold: 97
+    threshold: 98
   - path: ^internal/ron$
-    threshold: 95
+    threshold: 96
   - path: ^internal/testenv$
     threshold: 93
   - path: ^internal/vlans$
-    threshold: 98
+    threshold: 99
   - path: ^internal/vmconfig$
     threshold: 98
   - path: ^internal/vnc$
-    threshold: 95
+    threshold: 97
   - path: ^pkg/minicli$
-    threshold: 96
+    threshold: 97
   - path: ^pkg/miniclient$
     threshold: 95
   - path: ^pkg/minilog$
     threshold: 98
   - path: ^pkg/minipager$
-    threshold: 95
+    threshold: 99
   - path: ^pkg/ranges$
-    threshold: 96
+    threshold: 97
   # Tier 3: tools (goal 60%)
   - path: ^cmd/apigen$
     threshold: 99
   - path: ^cmd/nfcat$
     threshold: 99
   - path: ^cmd/passwordify$
-    threshold: 86
+    threshold: 87
   - path: ^cmd/powerbot$
     threshold: 94
   - path: ^cmd/protonuke$
-    threshold: 96
+    threshold: 97
   - path: ^cmd/pyapigen$
-    threshold: 90
+    threshold: 98
   - path: ^cmd/rfbplay$
     threshold: 95
   - path: ^cmd/vmbetter$
@@ -94,4 +94,4 @@ override:
   - path: ^internal/pcapfile$
     threshold: 98
   - path: ^tests/live/harness$
-    threshold: 85
+    threshold: 91

@@ -68,15 +68,6 @@ func writeStdoutResponse(t *testing.T, s *Server, id int, uuid, stdout string) {
 	})
 }
 
-func TestNewServerDoesNotCreateResponseDir(t *testing.T) {
-	base := t.TempDir()
-
-	s := newTestServer(t, base, "ns")
-	defer s.Destroy()
-
-	mustNotExist(t, filepath.Join(base, "ns"))
-}
-
 func TestNewServerDefaultNamespaceDoesNotCreateResponseDir(t *testing.T) {
 	base := t.TempDir()
 

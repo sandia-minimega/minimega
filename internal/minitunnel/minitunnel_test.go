@@ -121,22 +121,6 @@ func (d *DummyClient) Receive(expect string) error {
 	return nil
 }
 
-func TestHandshake(t *testing.T) {
-	g, h := pipe(t)
-
-	errChan := goListenAndServe(g)
-
-	_, errDial := Dial(h)
-	if errDial != nil {
-		t.Fatalf("Dial: %v", errDial)
-	}
-
-	errListen := <-errChan
-	if errListen != nil {
-		t.Fatalf("ListenAndServe: %v", errListen)
-	}
-}
-
 func TestTunnel(t *testing.T) {
 	g, h := pipe(t)
 

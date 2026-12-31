@@ -635,32 +635,6 @@ func TestVMsCapacity(t *testing.T) {
 	}
 }
 
-func TestFindContainerVM(t *testing.T) {
-	k, c := testVM(KVM, VM_RUNNING).(*KvmVM), testVM(CONTAINER, VM_RUNNING).(*ContainerVM)
-	k.ID, k.Name, k.UUID = 1, "k1", "u-k"
-	c.ID, c.Name, c.UUID = 2, "c1", "u-c"
-	vms := &VMs{m: map[int]VM{1: k, 2: c}}
-
-	for _, tc := range []struct{ target, err string }{
-		{"2", ""},
-		{"c1", ""},
-		{"u-c", ""},
-		{"k1", "vm not container: k1"},
-		{"1", "vm not container: 1"},
-		{"9", "vm not found: 9"},
-		{"nosuch", "vm not found: nosuch"},
-	} {
-		got, err := vms.FindContainerVM(tc.target)
-		if tc.err == "" {
-			if got != c || err != nil {
-				t.Errorf("%v: got %v and error %v, want c1", tc.target, got, err)
-			}
-		} else if got != nil || err == nil || err.Error() != tc.err {
-			t.Errorf("%v: got %v and error %v, want %q", tc.target, got, err, tc.err)
-		}
-	}
-}
-
 // vmcTExitingVM is a VM whose process ends after the first statistics.
 type vmcTExitingVM struct {
 	*KvmVM

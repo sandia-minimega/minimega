@@ -256,28 +256,6 @@ func (vms *VMs) findVM(s string) VM {
 	return nil
 }
 
-// FindContainerVM finds a VM based on its ID, name, or UUID.
-func (vms *VMs) FindContainerVM(s string) (*ContainerVM, error) {
-	vms.mu.Lock()
-	defer vms.mu.Unlock()
-
-	return vms.findContainerVM(s)
-}
-
-// findContainerVM assumes vms.mu is held.
-func (vms *VMs) findContainerVM(s string) (*ContainerVM, error) {
-	vm := vms.findVM(s)
-	if vm == nil {
-		return nil, vmNotFound(s)
-	}
-
-	if vm, ok := vm.(*ContainerVM); ok {
-		return vm, nil
-	}
-
-	return nil, vmNotContainer(s)
-}
-
 // FindKvmVM finds a VM based on its ID, name, or UUID.
 func (vms *VMs) FindKvmVM(s string) (*KvmVM, error) {
 	vms.mu.Lock()

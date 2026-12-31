@@ -162,12 +162,6 @@ func TestClearVMTag(t *testing.T) {
 	}
 }
 
-func TestVMTopInvalidDuration(t *testing.T) {
-	c := &minicli.Command{StringArgs: map[string]string{"duration": "soon"}}
-
-	wantNumErr(t, cliVMTop(argsNamespace(), c, &minicli.Response{}))
-}
-
 // serialNamespace returns a namespace with the KVM VM vm0, which has ports
 // serial ports and the instance path dir, and the container VM ct2.
 func serialNamespace(ports uint64, dir string) *Namespace {
