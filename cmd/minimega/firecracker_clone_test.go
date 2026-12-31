@@ -431,7 +431,7 @@ func TestFCCloneIdentityDHCP(t *testing.T) {
 	if len(cmds) != 2 {
 		t.Fatalf("commands = %d, want 2", len(cmds))
 	}
-	want := "r=0\n" + fcCloneNICFunc + `d=$(mm_nic 06:00:ac:10:02:01) && udhcpc -i "$d" -n -q -t 3 || r=1` + "\nexit $r\n"
+	want := "r=0\n" + fcCloneNICFunc + `d=$(mm_nic 06:00:ac:10:02:01) && udhcpc -i "$d" -b -q -t 3 -A 3 || r=1` + "\nexit $r\n"
 	checkFCCloneCommand(t, x.vm, cmds[1], want)
 }
 

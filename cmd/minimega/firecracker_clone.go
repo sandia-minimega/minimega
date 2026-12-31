@@ -450,15 +450,17 @@ func fcCloneHostname(name string) string {
 	return name
 }
 
-// fcCloneDHCPScript returns a script that runs udhcpc once on each NIC, so
-// the clone gets a lease for its new MAC.
+// fcCloneDHCPScript returns a script that starts udhcpc on each NIC, so the
+// clone gets a lease for its new MAC. After three tries udhcpc goes to the
+// background and keeps trying: dnsmasq pings each new address for 3 seconds
+// before it answers, so many clones at once wait longer than that.
 func fcCloneDHCPScript(macs []string) string {
 	var b strings.Builder
 
 	b.WriteString("r=0\n")
 	b.WriteString(fcCloneNICFunc)
 	for _, mac := range macs {
-		fmt.Fprintf(&b, "d=$(mm_nic %v) && udhcpc -i \"$d\" -n -q -t 3 || r=1\n", mac)
+		fmt.Fprintf(&b, "d=$(mm_nic %v) && udhcpc -i \"$d\" -b -q -t 3 -A 3 || r=1\n", mac)
 	}
 	b.WriteString("exit $r\n")
 

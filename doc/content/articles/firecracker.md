@@ -423,7 +423,9 @@ isn't on a VLAN yet. After `vm start`, once miniccc in the clone connects,
 minimega runs a command in the guest that sets the configured MAC on each NIC
 (a random one here, because `vm config net` gives none) and sets the VM name as
 the hostname. Then it connects each NIC to its VLAN. If `udhcpc` runs in the
-guest, minimega also runs it once on each NIC, to get a lease for the new MAC.
+guest, minimega also starts one on each NIC, which runs until it has a lease for
+the new MAC. With many clones, that can take about 20 seconds, because dnsmasq
+pings a new address before it hands it out.
 
 The `clone_identity` tag shows how that went: `pending`, then `ok` or an error
 message. minimega waits up to 120 seconds for miniccc, and then up to 120

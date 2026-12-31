@@ -157,7 +157,7 @@ type FirecrackerConfig struct {
 	// miniccc connects, minimega uses cc to set the configured MACs and the
 	// hostname (the first 63 bytes of the VM name) in the guest, and then
 	// connects the NICs to their VLANs. If the guest runs udhcpc, minimega
-	// also runs it once per NIC to get a lease for the new MAC.
+	// also starts one per NIC, which runs until it has a lease for the new MAC.
 	//
 	// The clone_identity tag shows the result: pending, ok, or an error. On
 	// an error the NICs stay disconnected and vm save refuses the VM, but vm
