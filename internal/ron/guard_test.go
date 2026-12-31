@@ -5,7 +5,6 @@
 package ron
 
 import (
-	"bytes"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -632,34 +631,6 @@ func TestFileUploadConfinedAndMasked(t *testing.T) {
 	}
 }
 
-func TestPipeLimit(t *testing.T) {
-	s := newTestServer(t, nil)
-	vmA, pathA := s.bind(t, uuidA)
-
-	a := mustDial(t, s, pathA, "", uuidA)
-
-	for i := 0; i <= MaxPipes; i++ {
-		a.send(t, &Message{Type: MESSAGE_PIPE, Pipe: fmt.Sprintf("p%d", i), PipeMode: PIPE_NEW_WRITER})
-	}
-	a.setTag(t, vmA, "sync", "1")
-
-	s.clientLock.Lock()
-	c := s.clients[uuidA]
-	s.clientLock.Unlock()
-	if c == nil {
-		t.Fatal("pipe limit closed the connection")
-	}
-
-	c.pipeLock.Lock()
-	n := len(c.pipeWriters)
-	_, last := c.pipeWriters[fmt.Sprintf("p%d", MaxPipes)]
-	c.pipeLock.Unlock()
-
-	if n != MaxPipes || last {
-		t.Fatalf("%d pipes open (last %v), want %d", n, last, MaxPipes)
-	}
-}
-
 // TestPipeDataShutdown checks that shutdown does not wait for a PIPE_DATA
 // write that a pipe reader blocks.
 func TestPipeDataShutdown(t *testing.T) {
@@ -715,6 +686,32 @@ func TestPipeDataShutdown(t *testing.T) {
 	}
 }
 
+// Older miniccc clients send their processes, with the command lines, and all of
+// their tags in the handshake.
+func TestLargeHandshake(t *testing.T) {
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+
+	m := clientHello(uuidA)
+	m.Client.Tags = map[string]string{"large": strings.Repeat("v", 1<<20)}
+	m.Client.Processes = map[int]*Process{}
+	for i := 0; i < 5000; i++ {
+		m.Client.IPs = append(m.Client.IPs, fmt.Sprintf("2001:db8::%x", i))
+		m.Client.Tags[fmt.Sprint(i)] = "v"
+		m.Client.Processes[i] = &Process{PID: i, Command: []string{"sh", "-c", strings.Repeat("x", 1000)}}
+	}
+
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, ok := <-startPeer(t, conn, "", m).reply; !ok {
+		t.Fatal("the server refused the handshake")
+	}
+}
+
 func TestOversizeHandshakeRefused(t *testing.T) {
 	s := newTestServer(t, nil)
 	_, pathA := s.bind(t, uuidA)
@@ -734,11 +731,7 @@ func TestOversizeHandshakeRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// valid tags, but more than MaxHandshakeSize
-	tags := map[string]string{}
-	for i := 0; i*maxTagValueLen <= MaxHandshakeSize; i++ {
-		tags[fmt.Sprint(i)] = strings.Repeat("v", maxTagValueLen)
-	}
+	tags := map[string]string{"a": strings.Repeat("v", MaxMessageSize)}
 
 	go gob.NewEncoder(conn).Encode(&Message{
 		Type:    MESSAGE_CLIENT,
@@ -755,104 +748,6 @@ func TestOversizeHandshakeRefused(t *testing.T) {
 	}
 
 	mustDial(t, s, pathA, "", uuidA)
-}
-
-// TestFitTags checks that FitTags keeps the tags that the server
-// accepts and leaves out the others.
-func TestFitTags(t *testing.T) {
-	big := strings.Repeat("v", maxTagValueLen)
-
-	many := map[string]string{}
-	for i := 0; i <= MaxListLen; i++ {
-		many[fmt.Sprintf("%04d", i)] = "v"
-	}
-
-	for _, tt := range []struct {
-		name string
-		tags map[string]string
-		want int
-	}{
-		{"none", nil, 0},
-		{"valid", map[string]string{"a": "1", "b": ""}, 2},
-		{"value at the limit", map[string]string{"a": big}, 1},
-		{"value over the limit", map[string]string{"a": big + "v", "b": "1"}, 1},
-		{"newline in the key", map[string]string{"a\n": "1", "b": "1"}, 1},
-		{"too many", many, MaxListLen},
-		{"too large together", map[string]string{"a": big, "b": big, "c": big, "d": big, "e": "1"}, 2},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := FitTags(tt.tags)
-			if len(got) != tt.want {
-				t.Errorf("got %d tags, want %d", len(got), tt.want)
-			}
-			for k, v := range got {
-				if tt.tags[k] != v {
-					t.Errorf("tag %q changed", k)
-				}
-			}
-
-			c := &Client{Hostname: "guest", Tags: got}
-			if err := validateClient(c); err != nil {
-				t.Errorf("the server refuses the tags: %v", err)
-			}
-
-			var buf bytes.Buffer
-			if err := gob.NewEncoder(&buf).Encode(&Message{Type: MESSAGE_CLIENT, Client: c}); err != nil {
-				t.Fatal(err)
-			}
-			if buf.Len() > MaxHandshakeSize {
-				t.Errorf("the handshake has %d bytes, more than the limit of %d", buf.Len(), MaxHandshakeSize)
-			}
-		})
-	}
-}
-
-func TestLargeMessageSlots(t *testing.T) {
-	slots := make(chan struct{}, 1)
-	done := make(chan struct{})
-	data := bytes.Repeat([]byte("x"), 64)
-
-	newReader := func() *limitReader {
-		l := &limitReader{r: bytes.NewReader(data), limit: 64, small: 16, slots: slots, done: done}
-		l.reset()
-		return l
-	}
-
-	a := newReader()
-	if n, err := a.Read(make([]byte, 64)); n != 16 || err != nil {
-		t.Fatalf("read below the slot size = %v, %v; want 16, nil", n, err)
-	}
-	if _, err := a.Read(make([]byte, 64)); err != nil || !a.held {
-		t.Fatalf("read above the slot size: %v, held %v", err, a.held)
-	}
-
-	b := newReader()
-	b.Read(make([]byte, 16))
-
-	got := make(chan error, 1)
-	go func() {
-		_, err := b.Read(make([]byte, 16))
-		got <- err
-	}()
-
-	select {
-	case err := <-got:
-		t.Fatalf("second large read did not wait for a slot: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	a.release()
-	if err := <-got; err != nil || !b.held {
-		t.Fatalf("second large read after release: %v, held %v", err, b.held)
-	}
-
-	c := newReader()
-	c.Read(make([]byte, 16))
-	close(done)
-	if _, err := c.Read(make([]byte, 16)); err == nil {
-		t.Fatal("read waiting for a slot did not stop when the client closed")
-	}
-	b.reset()
 }
 
 // TestWriteTimeoutChange checks that a test can change writeTimeout while
@@ -941,47 +836,46 @@ func TestWriteTimeoutClosesClient(t *testing.T) {
 	}
 }
 
-func TestResponsesForDeadCommandsDropped(t *testing.T) {
+// A client can finish a command after the user deleted it. Its response is
+// still recorded.
+func TestResponseToDeletedCommand(t *testing.T) {
 	s := newTestServer(t, nil)
 
 	id := s.NewCommand(&Command{})
-	dead := id + 1
+	deleted := s.NewCommand(&Command{})
+	if err := s.DeleteCommand(deleted); err != nil {
+		t.Fatal(err)
+	}
 
 	r := &Client{UUID: uuidA, Responses: []*Response{
 		{ID: id, Stdout: "out", RecordExitCode: true},
-		{ID: dead, Stdout: "out", RecordExitCode: true},
+		{ID: deleted, Stdout: "out", RecordExitCode: true},
 	}}
 	s.handleResponses(r)
 	s.handleResponses(r)
 
-	if _, err := os.Stat(filepath.Join(s.responsePath(&id), uuidA, "stdout")); err != nil {
-		t.Fatalf("response to a live command: %v", err)
-	}
-	if _, err := os.Stat(s.responsePath(&dead)); err == nil {
-		t.Fatal("response to a command that does not exist was written")
+	for _, id := range []int{id, deleted} {
+		if _, err := os.Stat(filepath.Join(s.responsePath(&id), uuidA, "stdout")); err != nil {
+			t.Fatalf("response to command %v: %v", id, err)
+		}
 	}
 	if got := s.GetCommand(id).CheckedIn; len(got) != 1 {
 		t.Fatalf("CheckedIn = %v, want one entry", got)
 	}
 }
 
-func TestFileUploadNeedsLiveCommand(t *testing.T) {
+func TestFileUploadWithoutFirstPart(t *testing.T) {
 	s := newTestServer(t, nil)
 	vmA, pathA := s.bind(t, uuidA)
 
 	id := s.NewCommand(&Command{})
-	dead := id + 1
 
 	a := mustDial(t, s, pathA, "", uuidA)
-	a.send(t, &Message{Type: MESSAGE_FILE, File: &File{ID: dead, Name: "x", Data: []byte("a"), EOF: true}})
 	a.send(t, &Message{Type: MESSAGE_FILE, File: &File{ID: id, Name: "deep/y", Data: []byte("a"), Offset: 1, EOF: true}})
 	a.setTag(t, vmA, "sync", "1")
 
 	if !s.HasClient(uuidA) {
-		t.Fatal("dropped uploads closed the connection")
-	}
-	if _, err := os.Stat(s.responsePath(&dead)); err == nil {
-		t.Fatal("upload for a command that does not exist was written")
+		t.Fatal("dropped upload closed the connection")
 	}
 	if _, err := os.Stat(filepath.Join(s.responsePath(&id), uuidA, "deep")); err == nil {
 		t.Fatal("upload that did not start at offset 0 made a directory")
@@ -1006,32 +900,30 @@ func TestVMTagLimits(t *testing.T) {
 		s.clientLock.Unlock()
 	})
 
-	for i := 0; i <= MaxVMTags/MaxListLen; i++ {
-		tags := map[string]string{}
-		for j := 0; j < MaxListLen; j++ {
-			tags[fmt.Sprintf("%d-%d", i, j)] = "v"
-		}
-		s.updateClient(&Client{UUID: uuidA, Tags: tags})
+	tags := map[string]string{}
+	for i := 0; i <= MaxVMTags; i++ {
+		tags[fmt.Sprintf("%04d", i)] = "v"
 	}
+	s.updateClient(&Client{UUID: uuidA, Tags: tags})
 	if n := len(vmA.GetTags()); n != MaxVMTags {
 		t.Fatalf("%d tags, want %d", n, MaxVMTags)
 	}
 
 	// a client can replace a tag at the count limit
-	s.updateClient(&Client{UUID: uuidA, Tags: map[string]string{"0-0": "w"}})
-	if vmA.tag("0-0") != "w" {
+	s.updateClient(&Client{UUID: uuidA, Tags: map[string]string{"0000": "w"}})
+	if vmA.tag("0000") != "w" {
 		t.Fatal("tag replacement refused")
 	}
 
-	big := strings.Repeat("v", maxTagValueLen)
-	for i := 0; i*maxTagValueLen <= 2*MaxVMTagBytes; i++ {
+	big := strings.Repeat("v", 64<<10)
+	for i := 0; i*len(big) <= 2*MaxVMTagBytes; i++ {
 		s.updateClient(&Client{UUID: uuidB, Tags: map[string]string{fmt.Sprint(i): big}})
 	}
 	size := 0
 	for k, v := range vmB.GetTags() {
 		size += len(k) + len(v)
 	}
-	if size > MaxVMTagBytes || size < MaxVMTagBytes-maxTagValueLen-16 {
+	if size > MaxVMTagBytes || size < MaxVMTagBytes-len(big)-16 {
 		t.Fatalf("%d bytes of tags, want at most %d", size, MaxVMTagBytes)
 	}
 }
@@ -1065,9 +957,8 @@ func TestValidateClientUpdateFields(t *testing.T) {
 	}
 
 	for name, cl := range map[string]*Client{
-		"long sha256":       {SHA256: strings.Repeat("a", maxFieldLen+1)},
-		"long capability":   {Capabilities: []string{strings.Repeat("a", maxFieldLen+1)}},
-		"many capabilities": {Capabilities: make([]string, MaxListLen+1)},
+		"long sha256":     {SHA256: strings.Repeat("a", maxFieldLen+1)},
+		"long capability": {Capabilities: []string{strings.Repeat("a", maxFieldLen+1)}},
 	} {
 		if err := validateClient(cl); err == nil {
 			t.Errorf("%v: validateClient = nil, want an error", name)

@@ -238,7 +238,7 @@ func handshakeWithServer(t *testing.T, setup func(s *ron.Server, files string)) 
 }
 
 // TestUpdateWarnsAboutProcesses connects a client whose background process has
-// a command line that is larger than a handshake. The server starts an update
+// a command line that is larger than a message. The server starts an update
 // when the client connects, so it must know then that the update kills the
 // process.
 func TestUpdateWarnsAboutProcesses(t *testing.T) {
@@ -250,7 +250,7 @@ func TestUpdateWarnsAboutProcesses(t *testing.T) {
 	defer log.DelLogger(t.Name())
 
 	NewClient()
-	newProcessTable(t, &Process{PID: 7, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxHandshakeSize)}})
+	newProcessTable(t, &Process{PID: 7, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxMessageSize)}})
 	client.Capabilities, client.SHA256 = []string{ron.CapAutoUpdate}, "old"
 	defer func() {
 		resetClientState()
@@ -269,25 +269,26 @@ func TestUpdateWarnsAboutProcesses(t *testing.T) {
 	}
 }
 
-// TestHandshakeWithRefusedTags queues tags that the server refuses, as after
-// `miniccc -tag` calls while the connection is lost. The handshake must work,
-// because the tags stay queued until a handshake works.
-func TestHandshakeWithRefusedTags(t *testing.T) {
+// TestHandshakeWithQueuedTags queues tags that the server refuses, or that
+// don't fit in one message, as after `miniccc -tag` calls while the connection
+// is lost. The handshake must work, because good tags stay queued until it does.
+func TestHandshakeWithQueuedTags(t *testing.T) {
 	saveClientFlags(t)
 	*f_family, *f_serial, *f_uuid = "unix", "", testUUIDA
 
-	five := map[string]string{}
-	for i := 0; i < 5; i++ {
-		five[fmt.Sprint(i)] = strings.Repeat("v", 60<<10)
+	many := map[string]string{}
+	for i := 0; i < 40; i++ {
+		many[fmt.Sprint(i)] = strings.Repeat("v", ron.MaxMessageSize/32)
 	}
 
 	for _, tt := range []struct {
-		name string
-		tags map[string]string
+		name   string
+		tags   map[string]string
+		queued int
 	}{
-		{"five large values", five},
-		{"value over the limit", map[string]string{"a": strings.Repeat("v", 65<<10)}},
-		{"newline in the key", map[string]string{"a\n": "v"}},
+		{"more than one message", many, len(many)},
+		{"larger than a message", map[string]string{"a": strings.Repeat("v", ron.MaxMessageSize)}, 0},
+		{"newline in the key", map[string]string{"a\n": "v"}, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			NewClient()
@@ -298,8 +299,8 @@ func TestHandshakeWithRefusedTags(t *testing.T) {
 
 			handshakeWithServer(t, nil)
 
-			if len(client.Tags) != len(tt.tags) {
-				t.Errorf("%d tags in the queue after the handshake, want %d", len(client.Tags), len(tt.tags))
+			if len(client.Tags) != tt.queued {
+				t.Errorf("%d tags in the queue after the handshake, want %d", len(client.Tags), tt.queued)
 			}
 		})
 	}

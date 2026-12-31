@@ -26,11 +26,12 @@ func TestRefusedPipeNameKeepsConnection(t *testing.T) {
 	vm, path := s.bind(t, uuidA)
 	a := mustDial(t, s, path, "", uuidA)
 
-	for _, name := range []string{"a/b", "other//pipe", "", "a\nb", strings.Repeat("p", maxFieldLen+1)} {
+	for _, name := range []string{"", "a\nb", strings.Repeat("p", maxFieldLen+1)} {
 		for mode := PIPE_NEW_READER; mode <= PIPE_DATA; mode++ {
 			a.send(t, &Message{Type: MESSAGE_PIPE, Pipe: name, PipeMode: mode, PipeData: "x"})
 		}
 	}
+	a.send(t, &Message{Type: MESSAGE_PIPE, Pipe: "a/b", PipeMode: PIPE_NEW_WRITER})
 	a.setTag(t, vm, "alive", "yes")
 
 	s.clientLock.Lock()
@@ -39,8 +40,8 @@ func TestRefusedPipeNameKeepsConnection(t *testing.T) {
 
 	c.pipeLock.Lock()
 	defer c.pipeLock.Unlock()
-	if n := len(c.pipeReaders) + len(c.pipeWriters); n != 0 {
-		t.Fatalf("the server opened %d pipes with a refused name", n)
+	if len(c.pipeReaders) != 0 || len(c.pipeWriters) != 1 || c.pipeWriters["a/b"] == nil {
+		t.Fatalf("open pipes: readers %v, writers %v, want only a writer of a/b", c.pipeReaders, c.pipeWriters)
 	}
 }
 
@@ -65,42 +66,7 @@ func fileNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// useUpHour makes the server count a full hour of output for uuidA.
-func useUpHour(s *testServer) {
-	s.outputLock.Lock()
-	defer s.outputLock.Unlock()
-	s.outputs[uuidA] = &outputWindow{start: time.Now(), bytes: MaxOutputPerHour}
-}
-
-// The response to a command must say that its output is over the limit.
-func TestOutputOverLimit(t *testing.T) {
-	s := newTestServer(t, nil)
-	_, path := s.bind(t, uuidA)
-	id := s.NewCommand(&Command{Command: []string{"true"}})
-	a := mustDial(t, s, path, "", uuidA)
-	useUpHour(s)
-
-	a.send(t, &Message{Type: MESSAGE_CLIENT, Client: &Client{
-		Hostname:  "guest",
-		Responses: []*Response{{ID: id, Stdout: "x", ExitCode: 3, RecordExitCode: true}},
-	}})
-	polltest.Until(t, "the response arrived", func() bool { return len(s.GetCommand(id).CheckedIn) == 1 })
-
-	dir := filepath.Join(s.responsePath(&id), uuidA)
-	if got := fileNames(t, dir); !slices.Equal(got, []string{"exitcode", "stderr"}) {
-		t.Errorf("files in the response directory = %q, want only exitcode and stderr", got)
-	}
-	want := "minimega dropped the output: more than 4294967296 bytes in one hour"
-	if got, _ := os.ReadFile(filepath.Join(dir, "stderr")); string(got) != want {
-		t.Errorf("stderr = %q, want %q", got, want)
-	}
-	if got, _ := os.ReadFile(filepath.Join(dir, "exitcode")); string(got) != "3" {
-		t.Errorf("exit code = %q, want 3", got)
-	}
-}
-
-// Files have no size limit and don't count toward the hourly limit. The file
-// here is sparse.
+// Files have no size limit. The file here is sparse.
 func TestUploadLargeFile(t *testing.T) {
 	const offset = 5 << 30
 
@@ -108,7 +74,6 @@ func TestUploadLargeFile(t *testing.T) {
 	_, path := s.bind(t, uuidA)
 	id := s.NewCommand(&Command{FilesRecv: []string{"/big"}})
 	a := mustDial(t, s, path, "", uuidA)
-	useUpHour(s)
 
 	for _, f := range []File{{Data: []byte("a")}, {Data: []byte("z"), Offset: offset, EOF: true}} {
 		f.ID, f.Name, f.Perm = id, "big", 0644
@@ -245,76 +210,6 @@ func TestHandshakeReplyDuringRoute(t *testing.T) {
 	}
 	mustDial(t, s, path, "", uuidA)
 	<-routed
-}
-
-// gateConn holds the end of each large write until gate closes.
-type gateConn struct {
-	net.Conn
-	gate chan struct{}
-}
-
-func (c *gateConn) Write(p []byte) (int, error) {
-	// the server can read a part of the message with the message before it
-	const first = LargeMessageSize + 64<<10
-	if len(p) <= first {
-		return c.Conn.Write(p)
-	}
-
-	n, err := c.Conn.Write(p[:first])
-	if err != nil {
-		return n, err
-	}
-	<-c.gate
-	m, err := c.Conn.Write(p[first:])
-	return n + m, err
-}
-
-// A large message on a client connection must take one of the slots that all
-// clients share.
-func TestLargeMessageTakesSharedSlot(t *testing.T) {
-	handled := make(chan struct{}, 1)
-	s := newTestServer(t, func(*Message) { handled <- struct{}{} })
-	_, path := s.bind(t, uuidA)
-
-	conn, err := net.Dial("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	gate := make(chan struct{})
-	open := sync.OnceFunc(func() { close(gate) })
-	defer open()
-
-	a, _, err := handshake(t, &gateConn{Conn: conn, gate: gate}, "")
-	if err != nil {
-		t.Fatalf("handshake: %v", err)
-	}
-
-	for i := 0; i < MaxLargeMessages; i++ {
-		largeMessages <- struct{}{}
-	}
-	defer func() {
-		for i := 1; i < MaxLargeMessages; i++ {
-			<-largeMessages
-		}
-	}()
-
-	sent := make(chan error, 1)
-	go func() {
-		sent <- a.enc.Encode(&Message{Type: MESSAGE_CLIENT, Client: &Client{Hostname: strings.Repeat("h", 2*LargeMessageSize)}})
-	}()
-
-	// free one slot: the message takes it and keeps it until it is complete
-	<-largeMessages
-	polltest.Until(t, "the message takes the free slot", func() bool { return len(largeMessages) == MaxLargeMessages })
-
-	open()
-	if err := <-sent; err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	polltest.Within(t, "the large message", func() { <-handled })
-	polltest.Until(t, "the slot is free", func() bool { return len(largeMessages) == MaxLargeMessages-1 })
 }
 
 // The size of a client update must count against MaxQueuedResponses until the

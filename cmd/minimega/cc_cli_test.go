@@ -702,18 +702,23 @@ func TestCCCommandPreProcess(t *testing.T) {
 			want: &ron.Command{Stdin: "in", Stdout: "out", Stderr: "err", Command: []string{"cat"}},
 		},
 		{
-			name:    "stdin pipe with slash",
-			args:    []string{"stdin=logs/in", "cat"},
+			name: "pipes with slashes",
+			args: []string{"stdin=logs/in", "stdout=logs/out", "cat"},
+			want: &ron.Command{Stdin: "logs/in", Stdout: "logs/out", Command: []string{"cat"}},
+		},
+		{
+			name:    "stdin pipe with newline",
+			args:    []string{"stdin=a\nb", "cat"},
 			wantErr: true,
 		},
 		{
-			name:    "stdout pipe with slash",
-			args:    []string{"stdout=logs/out", "cat"},
+			name:    "stdout pipe with newline",
+			args:    []string{"stdout=a\nb", "cat"},
 			wantErr: true,
 		},
 		{
-			name:    "stderr pipe with slash",
-			args:    []string{"stderr=logs/err", "cat"},
+			name:    "stderr pipe with newline",
+			args:    []string{"stderr=a\nb", "cat"},
 			wantErr: true,
 		},
 		{

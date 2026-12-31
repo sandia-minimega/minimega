@@ -12,16 +12,11 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var errTooManyStreams = errors.New("too many open tunnel streams")
-
 type chans struct {
 	sync.Mutex // embed
 
 	// maps of transaction id/incoming channel pairs for routing multiple tunnels
 	chans map[int]*registration
-
-	// max caps the entries in chans, zero for no limit
-	max int
 
 	// stop cancels ctx, which makes send give up on a full channel and
 	// handleRemote give up on a dial
@@ -52,10 +47,6 @@ func (c *chans) add(ID int) (chan *tunnelMessage, error) {
 
 	if _, ok := c.chans[ID]; ok {
 		return nil, fmt.Errorf("tunnel ID %v already exists", ID)
-	}
-
-	if c.max > 0 && len(c.chans) >= c.max {
-		return nil, errTooManyStreams
 	}
 
 	r := &registration{

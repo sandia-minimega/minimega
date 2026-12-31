@@ -201,9 +201,9 @@ func TestHeartbeatSplitsQueue(t *testing.T) {
 		messages  int
 	}{
 		{name: "large responses", responses: 5, stdout: large, messages: 5},
-		{name: "many responses", responses: ron.MaxResponses + 1, messages: 2},
-		{name: "many tags", tags: ron.MaxListLen + 1, messages: 2},
-		{name: "large tags", tags: 5, value: large[:60<<10], messages: 3},
+		{name: "many responses", responses: maxBatch/32 + 1, messages: 2},
+		{name: "many tags", tags: 5000, messages: 1},
+		{name: "large tags", tags: 5, value: large[:200<<10], messages: 3},
 		{name: "small queue", responses: 3, stdout: "x", tags: 3, messages: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -228,9 +228,6 @@ func TestHeartbeatSplitsQueue(t *testing.T) {
 
 			next, tags := 0, map[string]bool{}
 			for _, c := range sent {
-				if len(c.Responses) > ron.MaxResponses || len(c.Tags) > ron.MaxListLen {
-					t.Errorf("message with %d responses and %d tags is over the limits of the server", len(c.Responses), len(c.Tags))
-				}
 				for _, r := range c.Responses {
 					if r.ID != next || len(r.Stdout) != len(tt.stdout) {
 						t.Fatalf("response %d with %d bytes, want response %d with %d bytes", r.ID, len(r.Stdout), next, len(tt.stdout))
@@ -286,7 +283,6 @@ func TestHeartbeatFailureKeepsRest(t *testing.T) {
 // such a tag must not go out with the responses.
 func TestHeartbeatDropsRefusedTags(t *testing.T) {
 	queueState(t)
-	client.Tags["large"] = strings.Repeat("v", 70000)
 	client.Tags["new\nline"] = "v"
 	client.Tags["nul"] = "v\x00"
 
@@ -306,34 +302,15 @@ func TestHeartbeatDropsRefusedTags(t *testing.T) {
 	}
 }
 
-// The server refuses a large handshake. Processes run on after the refusal, so
-// a handshake with their command lines could never work. The server needs the
-// PIDs to warn about the processes that an auto-update kills.
-func TestHandshakeSendsOnlyPIDs(t *testing.T) {
-	queueState(t)
-	newProcessTable(t, &Process{PID: 1, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxHandshakeSize)}})
-
-	var buf bytes.Buffer
-	setEncoder(gob.NewEncoder(&buf))
-	handshake(nil)
-
-	if n := buf.Len(); n > ron.MaxHandshakeSize {
-		t.Errorf("the handshake has %d bytes, more than the limit of the server", n)
-	}
-	want := map[int]*ron.Process{1: {PID: 1}}
-	if got := lastSent(t, &buf).Client.Processes; !reflect.DeepEqual(got, want) {
-		t.Errorf("the handshake has %d processes, want PID 1 without its command line", len(got))
-	}
-}
-
-// A heartbeat must keep the processes below the limits of the server.
-func TestHeartbeatLimitsProcesses(t *testing.T) {
+// Command lines that don't fit in one message must not end the connection.
+func TestHeartbeatLimitsCommandLines(t *testing.T) {
 	queueState(t)
 
 	const long = 20
+	const count = 5000
 	arg := strings.Repeat("x", ron.MaxMessageSize/long)
 	var procs []*Process
-	for pid := 1; pid <= ron.MaxProcesses+1; pid++ {
+	for pid := 1; pid <= count; pid++ {
 		p := &Process{PID: pid, Command: []string{"sleep"}}
 		if pid <= long {
 			p.Command = append(p.Command, arg)
@@ -351,8 +328,8 @@ func TestHeartbeatLimitsProcesses(t *testing.T) {
 		t.Fatalf("%d messages, want 1", len(sent))
 	}
 	got := sent[0].Processes
-	if len(got) != ron.MaxProcesses || got[1] == nil || got[long+1] == nil {
-		t.Fatalf("heartbeat has %d processes, want the first %d", len(got), ron.MaxProcesses)
+	if len(got) != count {
+		t.Fatalf("heartbeat has %d processes, want %d", len(got), count)
 	}
 	if cmd := got[1].Command; len(cmd) != 2 || cmd[1] != arg {
 		t.Errorf("process 1 lost its command line: %.40q", cmd)
@@ -362,42 +339,6 @@ func TestHeartbeatLimitsProcesses(t *testing.T) {
 	}
 	if cmd := got[long+1].Command; !reflect.DeepEqual(cmd, []string{"sleep"}) {
 		t.Errorf("command line of process %d = %.40q, want sleep", long+1, cmd)
-	}
-}
-
-// A guest with more addresses, tags, and processes than fit in a handshake must
-// still connect.
-func TestHandshakeLimitsLists(t *testing.T) {
-	queueState(t)
-	client.IPs, client.MACs, client.Tags = nil, nil, map[string]string{}
-	for i := 0; i <= ron.MaxListLen; i++ {
-		client.IPs = append(client.IPs, fmt.Sprintf("2001:db8:1111:2222:3333:4444:5555:%04x", i))
-		client.MACs = append(client.MACs, fmt.Sprintf("80:00:02:08:fe:80:00:00:00:00:00:00:f4:52:14:03:00:7b:%02x:%02x", i>>8, i&0xff))
-		client.Tags[fmt.Sprint(i)] = strings.Repeat("v", 1000)
-	}
-	var procs []*Process
-	for i := 0; i <= ron.MaxProcesses; i++ {
-		procs = append(procs, &Process{PID: 1<<30 + i, Command: []string{"sleep"}})
-	}
-	newProcessTable(t, procs...)
-
-	c := clientInfo()
-	if len(c.IPs) != ron.MaxListLen || len(c.MACs) != ron.MaxListLen || c.IPs[0] != client.IPs[0] {
-		t.Fatalf("%d IPs and %d MACs, want the first %d", len(c.IPs), len(c.MACs), ron.MaxListLen)
-	}
-
-	c.Tags = ron.FitTags(client.Tags)
-	c.Processes = processPIDs()
-	if len(c.Processes) != maxHandshakePIDs {
-		t.Errorf("%d processes, want %d", len(c.Processes), maxHandshakePIDs)
-	}
-
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(&ron.Message{Type: ron.MESSAGE_CLIENT, Client: c}); err != nil {
-		t.Fatal(err)
-	}
-	if n := buf.Len(); n > ron.MaxHandshakeSize {
-		t.Errorf("the handshake has %d bytes, more than the limit of the server", n)
 	}
 }
 

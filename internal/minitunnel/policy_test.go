@@ -6,11 +6,9 @@ package minitunnel
 
 import (
 	"encoding/gob"
-	"io"
 	"net"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,25 +193,6 @@ func TestRemoteRequestsRefused(t *testing.T) {
 	}
 }
 
-func TestPolicyMaxStreams(t *testing.T) {
-	ln, port := listen(t)
-
-	tun, r := startPolicyTunnel(t, Policy{MaxStreams: 2})
-	r.allow(t, tun, port)
-
-	for tid := 1; tid <= 2; tid++ {
-		r.send(t, &tunnelMessage{Type: CONNECT, TID: tid, Host: "127.0.0.1", Port: port})
-		if !accepted(t, ln, 5*time.Second) {
-			t.Fatalf("stream %d did not dial", tid)
-		}
-	}
-
-	r.send(t, &tunnelMessage{Type: CONNECT, TID: 3, Host: "127.0.0.1", Port: port})
-	if m := r.recv(t); m.Type != CLOSED || m.TID != 3 || !strings.Contains(m.Error, "too many") {
-		t.Fatalf("unexpected reply: %+v", m)
-	}
-}
-
 func TestDuplicateTIDRefused(t *testing.T) {
 	ln, port := listen(t)
 
@@ -259,11 +238,11 @@ func TestMaxMessageAllowsManyMessages(t *testing.T) {
 	}
 }
 
-// A CONNECT that fails must give its stream back.
-func TestPolicyFailedConnectFreesStream(t *testing.T) {
+// A CONNECT that fails must give its ID back.
+func TestFailedConnectFreesTID(t *testing.T) {
 	ln, port := listen(t)
 
-	tun, r := startPolicyTunnel(t, Policy{MaxStreams: 1})
+	tun, r := startPolicyTunnel(t, Policy{})
 	closed := freePort(t)
 	r.allow(t, tun, port)
 	r.allow(t, tun, closed)
@@ -273,45 +252,9 @@ func TestPolicyFailedConnectFreesStream(t *testing.T) {
 		t.Fatalf("reply to a CONNECT that fails = %+v", m)
 	}
 
-	r.send(t, &tunnelMessage{Type: CONNECT, TID: 2, Host: "127.0.0.1", Port: port})
+	r.send(t, &tunnelMessage{Type: CONNECT, TID: 1, Host: "127.0.0.1", Port: port})
 	if !accepted(t, ln, 5*time.Second) {
 		t.Fatal("CONNECT after a failed one did not dial")
-	}
-}
-
-// The local end of a forward must close a connection above the stream limit.
-func TestPolicyMaxStreamsForward(t *testing.T) {
-	var refused atomic.Int32
-	tun, r := startPolicyTunnel(t, Policy{
-		MaxStreams: 1,
-		OnRefuse:   func(string) { refused.Add(1) },
-	})
-
-	port := freePort(t)
-	if err := tun.Forward(port, "127.0.0.1", 80); err != nil {
-		t.Fatal(err)
-	}
-
-	dial := func() net.Conn {
-		conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { conn.Close() })
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		return conn
-	}
-
-	dial()
-	if m := r.recv(t); m.Type != CONNECT {
-		t.Fatalf("message for the first connection = %+v, want CONNECT", m)
-	}
-
-	if _, err := dial().Read(make([]byte, 1)); err != io.EOF {
-		t.Fatalf("read on the second connection = %v, want EOF", err)
-	}
-	if n := refused.Load(); n != 1 {
-		t.Fatalf("OnRefuse calls = %d, want 1", n)
 	}
 }
 

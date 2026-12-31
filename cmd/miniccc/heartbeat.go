@@ -21,17 +21,13 @@ var HeartbeatRate = 5 * time.Second
 // These limits keep every heartbeat under that, even with the largest possible
 // response (three times maxOutput).
 const (
-	// maxBatch caps the size of the responses in one heartbeat. A message
-	// over ron.LargeMessageSize can wait behind other clients' large ones.
-	maxBatch = ron.LargeMessageSize / 2
+	// maxBatch caps the size of the responses, and of the tags, in one
+	// heartbeat, unless a single one is larger.
+	maxBatch = 512 << 10
 
 	// maxProcessList caps the size of the process command lines in one
 	// heartbeat.
 	maxProcessList = 1 << 20
-
-	// maxHandshakePIDs keeps the handshake under ron.MaxHandshakeSize, even
-	// with full lists of addresses and tags.
-	maxHandshakePIDs = 1024
 )
 
 // lastBeat returns the time of the last good heartbeat.
@@ -79,9 +75,8 @@ func heartbeat(done <-chan struct{}) {
 // the responses in it, so it carries none. They wait for the next heartbeat.
 // The server can use the tags to filter the commands that it sends at once.
 // They stay in the queue, because the server records them at the next
-// heartbeat. The handshake leaves out tags the server would refuse and the
-// process command lines, which can be larger than the handshake limit. It sends
-// the claimed UUID, not one the host set on an earlier connection.
+// heartbeat. The handshake sends the claimed UUID, not one the host set on an
+// earlier connection.
 func handshake(done <-chan struct{}) {
 	sendClient(false, done)
 }
@@ -97,15 +92,15 @@ func sendClient(withState bool, done <-chan struct{}) bool {
 	log.Debug("sending heartbeat")
 
 	c := clientInfo()
+	c.Tags = nextTags()
 
 	if withState {
-		c.Processes = processList()
 		c.Responses = takeResponses()
-		c.Tags = takeTags()
+		for k := range c.Tags {
+			delete(client.Tags, k)
+		}
 	} else {
 		c.UUID = client.claim
-		c.Processes = processPIDs()
-		c.Tags = ron.FitTags(client.Tags)
 	}
 
 	m := &ron.Message{
@@ -135,12 +130,13 @@ func clientInfo() *ron.Client {
 		Arch:          client.Arch,
 		OS:            client.OS,
 		Hostname:      client.Hostname,
-		IPs:           client.IPs[:min(len(client.IPs), ron.MaxListLen)],
-		MACs:          client.MACs[:min(len(client.MACs), ron.MaxListLen)],
+		IPs:           client.IPs,
+		MACs:          client.MACs,
 		LastCommandID: client.LastCommandID,
 		Version:       version.Revision,
 		Capabilities:  client.Capabilities,
 		SHA256:        client.SHA256,
+		Processes:     processList(),
 	}
 }
 
@@ -150,11 +146,6 @@ func processList() map[int]*ron.Process {
 
 	size := 0
 	for _, pid := range slices.Sorted(maps.Keys(client.Processes)) {
-		if len(res) == ron.MaxProcesses {
-			log.Warn("too many processes, reporting %d of %d", len(res), len(client.Processes))
-			break
-		}
-
 		command := client.Processes[pid].Command
 
 		n := 0
@@ -173,28 +164,14 @@ func processList() map[int]*ron.Process {
 	return res
 }
 
-// processPIDs is for the handshake, where the server uses the PIDs to warn
-// about the processes that an auto-update will kill. Assumes that the client
-// lock is held.
-func processPIDs() map[int]*ron.Process {
-	res := make(map[int]*ron.Process)
-
-	pids := slices.Sorted(maps.Keys(client.Processes))
-	for _, pid := range pids[:min(len(pids), maxHandshakePIDs)] {
-		res[pid] = &ron.Process{PID: pid}
-	}
-
-	return res
-}
-
 // takeResponses removes the responses for one heartbeat from the queue, at
 // least one if any are queued. Assumes that the client lock is held.
 func takeResponses() []*ron.Response {
 	queue := client.Responses
 
 	size, n := 0, 0
-	for n < len(queue) && n < ron.MaxResponses {
-		size += len(queue[n].Stdout) + len(queue[n].Stderr)
+	for n < len(queue) {
+		size += len(queue[n].Stdout) + len(queue[n].Stderr) + 32 // about what the encoding adds
 		if n > 0 && size > maxBatch {
 			break
 		}
@@ -206,18 +183,26 @@ func takeResponses() []*ron.Response {
 	return queue[:n:n]
 }
 
-// takeTags assumes that the client lock is held.
-func takeTags() map[string]string {
-	for k, v := range client.Tags {
-		if !ron.ValidTag(k, v) {
-			log.Error("dropped tag %.64q: key or value is too long or has invalid characters", k)
-			delete(client.Tags, k)
-		}
-	}
+// nextTags returns the queued tags for one message, at least one if any are
+// queued. It drops the tags that the server would not store. Assumes that the
+// client lock is held.
+func nextTags() map[string]string {
+	tags := make(map[string]string)
 
-	tags := ron.FitTags(client.Tags)
-	for k := range tags {
-		delete(client.Tags, k)
+	size := 0
+	for _, k := range slices.Sorted(maps.Keys(client.Tags)) {
+		v := client.Tags[k]
+		if !ron.ValidTag(k, v) || len(k)+len(v) > ron.MaxVMTagBytes {
+			log.Error("dropped tag %.64q: too large or has invalid characters", k)
+			delete(client.Tags, k)
+			continue
+		}
+
+		size += len(k) + len(v) + 8 // the encoding adds a few bytes
+		if len(tags) > 0 && size > maxBatch {
+			break
+		}
+		tags[k] = v
 	}
 
 	return tags

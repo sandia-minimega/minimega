@@ -62,11 +62,6 @@ type Server struct {
 	acceptLock sync.Mutex
 	acceptWG   sync.WaitGroup
 
-	// outputs counts the stdout and stderr of each client in its current hour,
-	// by UUID
-	outputs    map[string]*outputWindow
-	outputLock sync.Mutex
-
 	// onMessage is a test hook, called with each client message before it is
 	// handled
 	onMessage func(*Message)
@@ -154,7 +149,6 @@ func newServer(path, subpath string, plumber *miniplumber.Plumber, reaperRate, c
 		serials:       make(map[string]uint64),
 		listeners:     make(map[string]net.Listener),
 		accepted:      make(map[string]map[net.Conn]struct{}),
-		outputs:       make(map[string]*outputWindow),
 		commands:      make(map[int]*Command),
 		clients:       make(map[string]*client),
 		vms:           make(map[string]VM),
@@ -929,8 +923,9 @@ func (s *Server) Clients() int {
 	return len(s.clients)
 }
 
-// DeleteCommand removes a command from the active command list. Responses and
-// files that clients send later for the deleted command are dropped.
+// DeleteCommand removes a command from the active command list. Any in-flight
+// messages held by any clients may still return a response to the deleted
+// command.
 func (s *Server) DeleteCommand(id int) error {
 	log.Debug("delete command: %v", id)
 
@@ -969,8 +964,7 @@ func (s *Server) DeleteCommands(prefix string) error {
 }
 
 // ClearCommands deletes all commands and sets the command ID counter back to
-// zero. As with DeleteCommand, later responses to the deleted commands are
-// dropped, unless a new command has reused the ID.
+// zero. As with DeleteCommand, any in-flight responses may still be returned.
 func (s *Server) ClearCommands() {
 	log.Debug("clearing commands")
 
@@ -1063,10 +1057,6 @@ func (s *Server) UnregisterVM(vm VM) {
 
 	delete(s.vms, vm.GetUUID())
 	vm.SetCCActive(false)
-
-	s.outputLock.Lock()
-	delete(s.outputs, vm.GetUUID())
-	s.outputLock.Unlock()
 }
 
 // setCCActive sets cc_active on the VM registered for uuid, if there is one.
@@ -1206,7 +1196,7 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 		return nil, err
 	}
 
-	limit := &limitReader{r: conn, limit: MaxHandshakeSize}
+	limit := &limitReader{r: conn, limit: MaxMessageSize}
 	c := &client{
 		conn:            conn,
 		enc:             gob.NewEncoder(conn),
@@ -1291,11 +1281,6 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 			}
 		}
 	}()
-
-	c.limit.limit = MaxMessageSize
-	c.limit.small = LargeMessageSize
-	c.limit.slots = largeMessages
-	c.limit.done = c.cancelHeartbeat
 
 	return c, nil
 }
@@ -1787,11 +1772,6 @@ func (s *Server) recvFile(c *client, f *File) error {
 		return invalidf("file %q: command %v, offset %v, %v bytes", truncate(f.Name, maxErrorLog), f.ID, f.Offset, len(f.Data))
 	}
 
-	if !s.liveCommand(f.ID) {
-		warnLimited(c.uuid+":file", "cc client %v: dropped file %q: no command %v", c.uuid, truncate(f.Name, maxErrorLog), f.ID)
-		return nil
-	}
-
 	if err := s.makeResponseDir(); err != nil {
 		return err
 	}
@@ -2078,22 +2058,6 @@ func (s *Server) handleResponses(cin *Client) {
 	// ingest responses from this client
 	for _, v := range cin.Responses {
 		log.Debug("got response %v : %v", cin.UUID, v.ID)
-		if !s.liveCommand(v.ID) {
-			warnLimited(cin.UUID+":response", "cc client %v: dropped response %v: no such command", cin.UUID, v.ID)
-			continue
-		}
-
-		if !s.chargeOutput(cin.UUID, int64(len(v.Stdout)+len(v.Stderr))) {
-			warnLimited(cin.UUID+":output", "cc client %v: dropped response %v: more than %d bytes in one hour", cin.UUID, v.ID, int64(MaxOutputPerHour))
-
-			// at most one of these per command, so it isn't charged
-			v = &Response{
-				ID:             v.ID,
-				Stderr:         fmt.Sprintf("minimega dropped the output: more than %d bytes in one hour", int64(MaxOutputPerHour)),
-				ExitCode:       v.ExitCode,
-				RecordExitCode: v.RecordExitCode,
-			}
-		}
 		s.writeResponse(cin.UUID, v)
 
 		// count the response only once its files can be read, since cc
@@ -2217,14 +2181,6 @@ func (s *Server) commandCheckIn(id int, uuid string) bool {
 		c.CheckedIn = append(c.CheckedIn, uuid)
 	}
 
-	return ok
-}
-
-func (s *Server) liveCommand(id int) bool {
-	s.commandLock.Lock()
-	defer s.commandLock.Unlock()
-
-	_, ok := s.commands[id]
 	return ok
 }
 

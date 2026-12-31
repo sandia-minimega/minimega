@@ -161,7 +161,7 @@ func updateTag() error {
 	v := args[1]
 
 	if !ron.ValidTag(k, v) {
-		return fmt.Errorf("invalid tag %.64q: key or value is too long or has invalid characters", k)
+		return fmt.Errorf("invalid tag %.64q: key or value has invalid characters", k)
 	}
 
 	conn, err := net.Dial("unix", host)

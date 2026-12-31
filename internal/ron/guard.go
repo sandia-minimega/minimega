@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,66 +25,31 @@ const (
 	// MaxMessageSize is the largest encoded message.
 	MaxMessageSize = 16 << 20
 
-	// MaxHandshakeSize is the largest encoded handshake message.
-	MaxHandshakeSize = 256 << 10
-
-	// A message over LargeMessageSize has to wait for one of the
-	// MaxLargeMessages decode slots that all clients share, and then the rest
-	// of it must arrive within LargeMessageTimeout.
-	LargeMessageSize    = 1 << 20
-	MaxLargeMessages    = 2
-	LargeMessageTimeout = 30 * time.Second
-
 	// MaxQueuedResponses is the total encoded size of the client updates,
 	// across all clients, that can wait for the response handler.
 	MaxQueuedResponses = 64 << 20
 
 	// WriteTimeout is how long a write to a client can take before the client
 	// is disconnected.
-	WriteTimeout = 15 * time.Second
+	WriteTimeout = 30 * time.Second
 
 	// MaxFileChunk is the most data in one file message.
 	MaxFileChunk = 2 * PART_SIZE
-
-	// MaxOutputPerHour is how much stdout and stderr one client can write to
-	// the responses directory in an hour. The hour starts at the client's
-	// first response. Files don't count.
-	MaxOutputPerHour = 4 << 30
 
 	// A client can't add a tag once its VM has MaxVMTags tags, or set one
 	// that would bring the VM's tags (keys plus values) over MaxVMTagBytes.
 	MaxVMTags     = 1024
 	MaxVMTagBytes = 1 << 20
 
-	// MaxTunnelStreams is how many tunnel streams one client can have open.
-	MaxTunnelStreams = 256
-
-	// MaxPipes is how many pipe readers and writers one client can have
-	// open.
-	MaxPipes = 64
-
 	// MaxBoundConns is how many connections can be open on one
 	// ListenUnixBound listener.
 	MaxBoundConns = 4
-
-	// MaxListLen is the most IPs, MACs, capabilities, or tags in one message.
-	MaxListLen = 1024
-
-	// MaxProcesses and MaxResponses are the most processes and command
-	// responses in one message.
-	MaxProcesses = 4096
-	MaxResponses = 4096
 )
 
 const (
-	maxNameLen     = 4096
-	maxFieldLen    = 256
-	maxTagValueLen = 64 << 10
-	maxErrorLog    = 256
-
-	// maxTagBytes caps the tags that FitTags returns (keys plus values), which
-	// leaves the rest of MaxHandshakeSize for the other fields.
-	maxTagBytes = MaxHandshakeSize / 2
+	maxNameLen  = 4096
+	maxFieldLen = 256
+	maxErrorLog = 256
 
 	refuseLogInterval = time.Minute
 )
@@ -113,20 +76,12 @@ func newDuration(d time.Duration) *atomic.Int64 {
 	return v
 }
 
-var largeMessages = make(chan struct{}, MaxLargeMessages)
-
 // limitReader returns errMessageTooLarge when more than limit bytes are read
-// between two calls to reset. When slots is set, reading past small bytes
-// first takes a slot, which release gives back.
+// between two calls to reset.
 type limitReader struct {
 	r     io.Reader
 	limit int64
 	n     int64
-
-	small int64
-	slots chan struct{}
-	done  <-chan struct{}
-	held  bool
 }
 
 func (l *limitReader) Read(p []byte) (int, error) {
@@ -137,46 +92,9 @@ func (l *limitReader) Read(p []byte) (int, error) {
 		p = p[:l.n]
 	}
 
-	if l.slots != nil && !l.held {
-		read := l.limit - l.n
-		if read >= l.small {
-			if err := l.acquire(); err != nil {
-				return 0, err
-			}
-		} else if int64(len(p)) > l.small-read {
-			p = p[:l.small-read]
-		}
-	}
-
 	n, err := l.r.Read(p)
 	l.n -= int64(n)
 	return n, err
-}
-
-func (l *limitReader) acquire() error {
-	select {
-	case l.slots <- struct{}{}:
-	case <-l.done:
-		return io.ErrClosedPipe
-	}
-	l.held = true
-
-	if d, ok := l.r.(interface{ SetReadDeadline(time.Time) error }); ok {
-		d.SetReadDeadline(time.Now().Add(LargeMessageTimeout))
-	}
-	return nil
-}
-
-func (l *limitReader) release() {
-	if !l.held {
-		return
-	}
-	l.held = false
-	<-l.slots
-
-	if d, ok := l.r.(interface{ SetReadDeadline(time.Time) error }); ok {
-		d.SetReadDeadline(time.Time{})
-	}
 }
 
 // size returns the bytes read since the last reset.
@@ -185,7 +103,6 @@ func (l *limitReader) size() int64 {
 }
 
 func (l *limitReader) reset() {
-	l.release()
 	l.n = l.limit
 }
 
@@ -255,10 +172,6 @@ func validField(s string, max int) bool {
 	return true
 }
 
-func validValue(s string, max int) bool {
-	return len(s) <= max && !strings.ContainsRune(s, 0)
-}
-
 // validToken reports whether u is safe to use as one path element.
 func validToken(u string) bool {
 	if u == "" || len(u) > 128 || u == "." || u == ".." {
@@ -282,37 +195,12 @@ func validFileName(name string) bool {
 // ValidPipeName reports whether the server accepts name as a pipe name from a
 // client.
 func ValidPipeName(name string) bool {
-	return name != "" && validField(name, maxFieldLen) && !strings.Contains(name, "/")
+	return name != "" && validField(name, maxFieldLen)
 }
 
 // ValidTag reports whether the server accepts the tag from a client.
 func ValidTag(k, v string) bool {
-	return validField(k, maxFieldLen) && validValue(v, maxTagValueLen)
-}
-
-// FitTags returns the tags that a client can send in one message, handshake
-// included, at least one if any is valid. The server closes the connection
-// over a tag it doesn't accept or over too many, and the client keeps its tags,
-// so without this it could never connect again.
-func FitTags(tags map[string]string) map[string]string {
-	res := make(map[string]string)
-
-	size := 0
-	for _, k := range slices.Sorted(maps.Keys(tags)) {
-		v := tags[k]
-		if !ValidTag(k, v) {
-			continue
-		}
-
-		n := len(k) + len(v)
-		if len(res) == MaxListLen || size+n > maxTagBytes {
-			continue
-		}
-		size += n
-		res[k] = v
-	}
-
-	return res
+	return validField(k, len(k)) && !strings.ContainsRune(v, 0)
 }
 
 // validateClient checks the client-supplied fields of cl, except the UUID.
@@ -333,45 +221,30 @@ func validateClient(cl *Client) error {
 		}
 	}
 
-	if len(cl.IPs) > MaxListLen || len(cl.MACs) > MaxListLen {
-		return invalidf("%d IPs and %d MACs", len(cl.IPs), len(cl.MACs))
-	}
 	for _, v := range append(append([]string{}, cl.IPs...), cl.MACs...) {
 		if !validField(v, maxFieldLen) {
 			return invalidf("address %q", truncate(v, maxErrorLog))
 		}
 	}
 
-	if len(cl.Capabilities) > MaxListLen {
-		return invalidf("%d capabilities", len(cl.Capabilities))
-	}
 	for _, v := range cl.Capabilities {
 		if !validField(v, maxFieldLen) {
 			return invalidf("capability %q", truncate(v, maxErrorLog))
 		}
 	}
 
-	if len(cl.Processes) > MaxProcesses {
-		return invalidf("%d processes", len(cl.Processes))
-	}
 	for pid, p := range cl.Processes {
 		if p == nil {
 			return invalidf("empty process %d", pid)
 		}
 	}
 
-	if len(cl.Tags) > MaxListLen {
-		return invalidf("%d tags", len(cl.Tags))
-	}
 	for k, v := range cl.Tags {
 		if !ValidTag(k, v) {
 			return invalidf("tag %q", truncate(k, maxErrorLog))
 		}
 	}
 
-	if len(cl.Responses) > MaxResponses {
-		return invalidf("%d responses", len(cl.Responses))
-	}
 	for _, r := range cl.Responses {
 		if r == nil || r.ID < 0 {
 			return invalidf("empty response or negative ID")
@@ -389,37 +262,8 @@ func uuidMatches(claimed, expected string) bool {
 	return uuidRE.MatchString(claimed) && strings.EqualFold(unmangle(claimed), expected)
 }
 
-type outputWindow struct {
-	start time.Time
-	bytes int64
-}
-
-func (s *Server) chargeOutput(uuid string, n int64) bool {
-	s.outputLock.Lock()
-	defer s.outputLock.Unlock()
-
-	if s.outputs == nil {
-		s.outputs = make(map[string]*outputWindow)
-	}
-
-	now := time.Now()
-	w := s.outputs[uuid]
-	if w == nil || now.Sub(w.start) >= time.Hour {
-		w = &outputWindow{start: now}
-		s.outputs[uuid] = w
-	}
-
-	if w.bytes+n > MaxOutputPerHour {
-		return false
-	}
-
-	w.bytes += n
-	return true
-}
-
 func tunnelPolicy(uuid string) minitunnel.Policy {
 	return minitunnel.Policy{
-		MaxStreams: MaxTunnelStreams,
 		MaxMessage: MaxMessageSize,
 		OnRefuse: func(reason string) {
 			warnLimited(uuid+":tunnel", "cc client %v: %v", uuid, reason)

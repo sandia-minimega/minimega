@@ -91,8 +91,8 @@ func TestTagAndPipeNeedNoUUID(t *testing.T) {
 
 // The user of miniccc -tag must see that the server does not accept the tag.
 func TestTagRefusedByServer(t *testing.T) {
-	out, err := runHelper(t, "-path", t.TempDir(), "-tag", "k", strings.Repeat("v", 70000))
-	if err != nil || !strings.Contains(out, `invalid tag "k"`) {
-		t.Fatalf("miniccc -tag with a large value: %v, output %q", err, out)
+	out, err := runHelper(t, "-path", t.TempDir(), "-tag", "a\nb", "v")
+	if err != nil || !strings.Contains(out, `invalid tag "a\nb"`) {
+		t.Fatalf("miniccc -tag with a newline in the key: %v, output %q", err, out)
 	}
 }

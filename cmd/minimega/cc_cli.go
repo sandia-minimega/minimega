@@ -63,7 +63,7 @@ key=value pair. For example:
 	cc exec stderr=foo cat server.log
 	cc background stdin=foo stdout=bar /usr/bin/program
 
-Pipe names cannot contain "/" or be longer than 256 bytes.
+Pipe names cannot be longer than 256 bytes.
 
 Executed commands can also be marked to be sent to miniccc clients only once.
 Each client gets the command once, including clients that connect after it was

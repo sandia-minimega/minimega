@@ -62,12 +62,8 @@ type Tunnel struct {
 	limit  *limitReader
 }
 
-// Policy limits the streams and messages of a Tunnel. The zero Policy has no
-// limits.
+// Policy limits the messages of a Tunnel. The zero Policy has no limits.
 type Policy struct {
-	// MaxStreams caps the number of open streams. Zero means no cap.
-	MaxStreams int
-
 	// MaxMessage caps the encoded size of one message from the remote end.
 	// Zero means no cap.
 	MaxMessage int64
@@ -197,8 +193,6 @@ func DialWithPolicy(transport io.ReadWriteCloser, p Policy) (*Tunnel, error) {
 
 		policy: p,
 	}
-
-	t.chans.max = p.MaxStreams
 
 	if p.MaxMessage > 0 {
 		t.limit = &limitReader{r: transport, limit: p.MaxMessage}

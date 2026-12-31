@@ -171,7 +171,6 @@ func (c *client) encodeWithin(m *Message, limit time.Duration) error {
 func (c *client) decode(m *Message) error {
 	if c.limit != nil {
 		c.limit.reset()
-		defer c.limit.release()
 	}
 
 	return c.dec.Decode(m)
@@ -353,19 +352,11 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) error {
 		pipe = fmt.Sprintf("%v//%v", c.Namespace, m.Pipe)
 	}
 
-	full := func() bool {
-		if len(c.pipeReaders)+len(c.pipeWriters) < MaxPipes {
-			return false
-		}
-		warnLimited(c.uuid+":pipe", "cc client %v: refused pipe %v: more than %d open pipes", c.uuid, m.Pipe, MaxPipes)
-		return true
-	}
-
 	switch m.PipeMode {
 	case PIPE_NEW_READER:
 		// register a new reader, if the client doesn't already have a
 		// reader on this pipe
-		if _, ok := c.pipeReaders[pipe]; !ok && !full() {
+		if _, ok := c.pipeReaders[pipe]; !ok {
 			p := plumber.NewReader(pipe)
 			c.pipeReaders[pipe] = p
 			go func() {
@@ -404,7 +395,7 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) error {
 			}()
 		}
 	case PIPE_NEW_WRITER:
-		if _, ok := c.pipeWriters[pipe]; !ok && !full() {
+		if _, ok := c.pipeWriters[pipe]; !ok {
 			p := plumber.NewWriter(pipe)
 			c.pipeWriters[pipe] = p
 		}
