@@ -460,6 +460,7 @@ func TestMalformedMessagesCloseConnection(t *testing.T) {
 
 func TestOversizeMessageClosesConnection(t *testing.T) {
 	s := newTestServer(t, nil)
+	s.maxMessage = 1 << 20
 	_, pathA := s.bind(t, uuidA)
 	vmB, pathB := s.bind(t, uuidB)
 
@@ -467,7 +468,7 @@ func TestOversizeMessageClosesConnection(t *testing.T) {
 	b := mustDial(t, s, pathB, "", uuidB)
 
 	// the server closes the connection part way, so the write can fail
-	go a.enc.Encode(&Message{Type: MESSAGE_TUNNEL, Tunnel: make([]byte, MaxMessageSize+1)})
+	go a.enc.Encode(&Message{Type: MESSAGE_TUNNEL, Tunnel: make([]byte, s.maxMessage+1)})
 
 	a.waitClosed(t)
 	polltest.Until(t, "client removed", func() bool { return !s.HasClient(uuidA) })
@@ -712,8 +713,31 @@ func TestLargeHandshake(t *testing.T) {
 	}
 }
 
+// Older miniccc clients send all of their queued responses in one message.
+func TestManyResponsesInOneMessage(t *testing.T) {
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+	a := mustDial(t, s, path, "", uuidA)
+
+	out := strings.Repeat("x", 4<<20)
+	cl := &Client{Hostname: "guest"}
+	for i := 0; i < 5; i++ {
+		id := s.NewCommand(&Command{Command: []string{"true"}})
+		cl.Responses = append(cl.Responses, &Response{ID: id, Stdout: out})
+	}
+	a.send(t, &Message{Type: MESSAGE_CLIENT, Client: cl})
+
+	for _, r := range cl.Responses {
+		polltest.Until(t, "the response arrived", func() bool { return len(s.GetCommand(r.ID).CheckedIn) == 1 })
+		if fi, err := os.Stat(filepath.Join(s.responsePath(&r.ID), uuidA, "stdout")); err != nil || fi.Size() != int64(len(out)) {
+			t.Errorf("stdout of command %v: %v, %v, want %v bytes", r.ID, fi, err, len(out))
+		}
+	}
+}
+
 func TestOversizeHandshakeRefused(t *testing.T) {
 	s := newTestServer(t, nil)
+	s.maxMessage = 1 << 20
 	_, pathA := s.bind(t, uuidA)
 
 	conn, err := net.Dial("unix", pathA)
@@ -731,7 +755,7 @@ func TestOversizeHandshakeRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tags := map[string]string{"a": strings.Repeat("v", MaxMessageSize)}
+	tags := map[string]string{"a": strings.Repeat("v", int(s.maxMessage))}
 
 	go gob.NewEncoder(conn).Encode(&Message{
 		Type:    MESSAGE_CLIENT,

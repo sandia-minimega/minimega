@@ -308,7 +308,7 @@ func TestHeartbeatLimitsCommandLines(t *testing.T) {
 
 	const long = 20
 	const count = 5000
-	arg := strings.Repeat("x", ron.MaxMessageSize/long)
+	arg := strings.Repeat("x", maxProcessList*3/4)
 	var procs []*Process
 	for pid := 1; pid <= count; pid++ {
 		p := &Process{PID: pid, Command: []string{"sleep"}}

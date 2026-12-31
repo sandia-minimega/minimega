@@ -733,7 +733,7 @@ func TestFailResponseKeepsStderr(t *testing.T) {
 // The errors of many files must not make a response that the server refuses.
 func TestFailResponseLimitsError(t *testing.T) {
 	r := &ron.Response{}
-	failResponse(r, errors.New(strings.Repeat("e", ron.MaxMessageSize)))
+	failResponse(r, errors.New(strings.Repeat("e", 4*maxOutput)))
 
 	if n := len(r.Stderr); n < maxOutput || n > maxOutput+100 {
 		t.Fatalf("stderr has %d bytes, want about %d", n, maxOutput)

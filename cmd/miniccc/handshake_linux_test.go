@@ -238,7 +238,7 @@ func handshakeWithServer(t *testing.T, setup func(s *ron.Server, files string)) 
 }
 
 // TestUpdateWarnsAboutProcesses connects a client whose background process has
-// a command line that is larger than a message. The server starts an update
+// a command line that is too long to report. The server starts an update
 // when the client connects, so it must know then that the update kills the
 // process.
 func TestUpdateWarnsAboutProcesses(t *testing.T) {
@@ -250,7 +250,7 @@ func TestUpdateWarnsAboutProcesses(t *testing.T) {
 	defer log.DelLogger(t.Name())
 
 	NewClient()
-	newProcessTable(t, &Process{PID: 7, Command: []string{"sh", "-c", strings.Repeat("x", ron.MaxMessageSize)}})
+	newProcessTable(t, &Process{PID: 7, Command: []string{"sh", "-c", strings.Repeat("x", maxProcessList)}})
 	client.Capabilities, client.SHA256 = []string{ron.CapAutoUpdate}, "old"
 	defer func() {
 		resetClientState()
@@ -278,7 +278,7 @@ func TestHandshakeWithQueuedTags(t *testing.T) {
 
 	many := map[string]string{}
 	for i := 0; i < 40; i++ {
-		many[fmt.Sprint(i)] = strings.Repeat("v", ron.MaxMessageSize/32)
+		many[fmt.Sprint(i)] = strings.Repeat("v", maxBatch)
 	}
 
 	for _, tt := range []struct {
@@ -287,7 +287,7 @@ func TestHandshakeWithQueuedTags(t *testing.T) {
 		queued int
 	}{
 		{"more than one message", many, len(many)},
-		{"larger than a message", map[string]string{"a": strings.Repeat("v", ron.MaxMessageSize)}, 0},
+		{"too large for the VM", map[string]string{"a": strings.Repeat("v", ron.MaxVMTagBytes)}, 0},
 		{"newline in the key", map[string]string{"a\n": "v"}, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

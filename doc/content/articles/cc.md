@@ -205,7 +205,7 @@ minimega does not trust what a guest sends, so it limits each client:
 
 | Item | Limit |
 |---|---|
-| One message | 16 MiB |
+| One message | 256 MiB |
 | Tags on the VM | 1024, and 1 MiB in total |
 
 minimega closes the connection when a client sends a message that is too large

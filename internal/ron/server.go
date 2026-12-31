@@ -62,6 +62,10 @@ type Server struct {
 	acceptLock sync.Mutex
 	acceptWG   sync.WaitGroup
 
+	// maxMessage limits the size of one client message. Zero means
+	// MaxMessageSize.
+	maxMessage int64
+
 	// onMessage is a test hook, called with each client message before it is
 	// handled
 	onMessage func(*Message)
@@ -1197,6 +1201,9 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 	}
 
 	limit := &limitReader{r: conn, limit: MaxMessageSize}
+	if s.maxMessage != 0 {
+		limit.limit = s.maxMessage
+	}
 	c := &client{
 		conn:            conn,
 		enc:             gob.NewEncoder(conn),

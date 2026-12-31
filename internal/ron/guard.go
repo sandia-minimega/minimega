@@ -22,8 +22,10 @@ import (
 
 // Limits on what a cc client can send. Sizes are in bytes.
 const (
-	// MaxMessageSize is the largest encoded message.
-	MaxMessageSize = 16 << 20
+	// MaxMessageSize is the largest encoded message. It is this large for
+	// older miniccc clients, which send all of their queued responses in one
+	// message.
+	MaxMessageSize = 256 << 20
 
 	// MaxQueuedResponses is the total encoded size of the client updates,
 	// across all clients, that can wait for the response handler.
