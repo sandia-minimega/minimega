@@ -5,7 +5,9 @@
 package main
 
 import (
+	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -44,5 +46,22 @@ func TestIOMRel(t *testing.T) {
 		if dst := filepath.Join(*f_iomBase, name); dst != tc.dst {
 			t.Errorf("iomRel(%q): local path %q, want %q", tc.file, dst, tc.dst)
 		}
+	}
+}
+
+// TestIOMCompleteKeepsMeshMatches checks that a local search error, such as a
+// dangling symbolic link, does not hide the matches of the other nodes.
+func TestIOMCompleteKeepsMeshMatches(t *testing.T) {
+	info := func(glob string) ([]string, error) {
+		if glob != "foo*" {
+			t.Fatalf("info(%q), want info(%q)", glob, "foo*")
+		}
+
+		return []string{"foo.txt"}, errors.New("stat foo-link: no such file or directory")
+	}
+
+	want := []string{IOM_HELPER_MATCH + "foo.txt"}
+	if got := iomComplete(IOM_HELPER_MATCH+"foo", info); !reflect.DeepEqual(got, want) {
+		t.Fatalf("iomComplete = %q, want %q", got, want)
 	}
 }
