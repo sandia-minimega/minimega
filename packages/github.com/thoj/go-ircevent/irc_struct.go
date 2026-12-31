@@ -30,8 +30,7 @@ type Connection struct {
 	Server       string
 
 	socket net.Conn
-	pwrite chan string
-	end    chan struct{}
+	link   *link // of the last connection, guarded by the mutex
 
 	nick        string //The nickname we want.
 	nickcurrent string //The nickname we currently have.
@@ -46,6 +45,26 @@ type Connection struct {
 
 	stopped bool
 	quit    bool //User called Quit, do not reconnect.
+}
+
+// link is the queue of one connection. Each connection has its own, so that a
+// send that waits when the connection ends does not use the queue of the next.
+type link struct {
+	pwrite chan string
+	end    chan struct{} // closed at the end of the connection
+	once   sync.Once
+}
+
+// close ends the sends and the goroutines of the connection.
+func (l *link) close() {
+	l.once.Do(func() { close(l.end) })
+}
+
+// current returns the link of the last connection, or nil before the first one.
+func (irc *Connection) current() *link {
+	irc.Lock()
+	defer irc.Unlock()
+	return irc.link
 }
 
 // A struct to represent an event.

@@ -31,7 +31,8 @@ protonuke -http 10.0.0.0/24,mail.example.com,2001:db8::10
 ```
 
 A subnet expands to every address in it except the network and broadcast
-addresses, so a `/24` contributes 254 targets. Each enabled client protocol runs
+addresses, so a `/24` contributes 254 targets. The largest subnet is a `/8` for
+IPv4 and a `/104` for IPv6. Each enabled client protocol runs
 its own loop. Before every action, the loop sleeps for a random interval, drawn
 from a normal distribution with mean `-u` and standard deviation `-s` and
 clamped to `[-min, -max]`. Then the loop picks one target at random from the
@@ -64,8 +65,8 @@ General:
 | `-max` | `1m` | Longest allowed interval. |
 | `-report` | `10s` | Time between statistics reports. `0` disables them. |
 | `-ipv4` | `true` | Use IPv4. |
-| `-ipv6` | `true` | Use IPv6. Disable one of the two to force the other. At least one must stay enabled. |
-| `-tlsversion` | | Highest TLS version the HTTPS and FTPS clients will negotiate: `tls1.0`, `tls1.1`, or `tls1.2`. |
+| `-ipv6` | `true` | Use IPv6. Disable one of the two to force the other. At least one must stay enabled. DNS, IRC, FTP, and FTPS ignore both flags. |
+| `-tlsversion` | | Highest TLS version the HTTPS and FTPS clients will negotiate: `tls1.0`, `tls1.1`, `tls1.2`, or `tls1.3`. |
 | `-level`, `-logfile`, `-v` | `error`, none, `true` | Logging. |
 
 HTTP and HTTPS:
@@ -94,7 +95,7 @@ SMTP:
 | `-smtp` | `false` | Enable SMTP (port 25). |
 | `-smtptls` | `true` | Client: attempt `STARTTLS` on each connection. If it fails, fall back to plaintext. |
 | `-smtpmail <file>` | | Client: JSON file of messages to send instead of the built-in corpus. |
-| `-smtpuser <user>` | | Accepted for compatibility. The current code does not use it. |
+| `-smtpuser <user>` | | Client: recipient, at the target host, for messages with an empty `To`. |
 
 IRC:
 
@@ -131,7 +132,11 @@ The client requests `http://<target>/` (or `https://`), reads the body, and
 fetches every `src=` reference that it finds (images, scripts, style sheets). It
 adds every `href=` link to a cache of up to 128 URLs. The next request picks a
 random entry from that cache, so the client moves through a site instead of
-reloading its front page. Connections use a 30-second dial timeout.
+reloading its front page. Links, `src=` references, and redirects can take the
+client to hosts that are not targets. Connections use a 30-second dial timeout.
+
+The client report counts complete page loads, without the `src=` files. The
+server report counts every request.
 
 The server listens on port 80 and 443. Without `-httproot`, every `GET` returns
 a generated page with a heading, the request URI, three random links back to the
@@ -186,12 +191,17 @@ Messages come from a built-in corpus or from a `-smtpmail` JSON file:
 ]
 ```
 
-An empty `To` becomes a random user at the target host, and an empty `From`
+An empty `To` becomes the `-smtpuser` user, or else a random user, at the target
+host. An IP address target is written as `user@[10.0.0.1]` or
+`user@[IPv6:2001:db8::10]`. An empty `From`
 becomes a random user at `protonuke.org`. `File` names a file to attach,
 base64-encoded in a MIME part. If `File` is a directory, protonuke chooses a
 random file inside it for each message. With `-smtptls` (the default), the
 client tries `STARTTLS`. If the server declines, the client continues in
 plaintext, with a warning.
+
+The client report counts the messages that the server accepted, and the server
+report counts the messages that it received completely.
 
 The server listens on port 25 and greets with
 `220 protonuke: Less for outcasts, more for weirdos.`. It offers `STARTTLS` and
@@ -214,6 +224,9 @@ With `-markov=false`, there is no conversation. Every tick, the client sends one
 of those lines, unchanged, to a random channel that it joined. A private message
 that mentions the nickname gets a greeting back.
 
+The client report counts the lines that it sends, and the server report counts
+the lines from its clients.
+
 The server is a plain IRC daemon on `-ircport` that relays traffic between
 clients and serves no content of its own.
 
@@ -227,6 +240,9 @@ The client then performs one random action per tick: `PWD`, `SYST`, `SIZE` and
 `LIST`, a `RETR` of `/tmp/ftpimage` whose content the client discards, or
 `QUIT`. After `QUIT`, the next tick reconnects.
 
+The report counts commands. With both `-ftp` and `-ftps`, the server counts all
+of them in the `ftps` row.
+
 The server listens on port 21 and accepts any credentials. Every path that a
 client asks for resolves to one generated PNG of `-ftpfilesize` bytes, and the
 server accepts uploads and drops them. Passive-mode transfers advertise the last
@@ -239,6 +255,8 @@ The client sends one UDP query per tick to `<target>:53` for a random domain
 from a built-in list. It chooses the record type at random from `A`, `AAAA`,
 `CNAME`, `MX`, `NS`, and `SOA`. With `-dnsv4`, the type is always `A`, and with
 `-dnsv6`, always `AAAA`.
+
+The report counts the queries that got a reply.
 
 The server answers authoritatively on UDP port 53 with a TTL of 59 seconds. It
 answers an `A` or `AAAA` query with one random entry from the target list, so

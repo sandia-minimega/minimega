@@ -103,7 +103,7 @@ MM_GOMODCACHE="$(go env GOMODCACHE)" .devcontainer/run.sh
 
 Docker Desktop supplies Linux user space, but not a Linux host equivalent for
 KVM, host kernel modules, cgroups, network namespaces, or Open vSwitch. Do not
-use this container as final validation for privileged runtime or minitest
+use this container as final validation for privileged runtime or live test
 behavior. Use a suitable Linux host, a Linux VM with nested virtualization when
 required, or GitHub Actions, and report unverified runtime checks.
 

@@ -169,14 +169,14 @@ func TestStreamRejectsBadPart(t *testing.T) {
 		return Message{ACK: true, Part: 1, Size: 10}
 	})
 
-	var parts chan []byte
+	var parts chan StreamPart
 	polltest.Until(t, "Stream finds the file", func() bool {
 		var err error
 		parts, err = iom.Stream("f")
 		return err == nil
 	})
 
-	for p := range parts {
-		t.Errorf("Stream returned a part of %v bytes, want none", len(p))
+	if got, want := readStream(parts), "[stream f: part 0 has invalid length 0]"; got != want {
+		t.Errorf("streamed %q, want %q", got, want)
 	}
 }

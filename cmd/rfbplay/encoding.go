@@ -9,7 +9,10 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"image"
 	"image/color"
+	"image/draw"
 	"io"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -21,20 +24,12 @@ const (
 	DesktopSize   = -223
 )
 
-var Streams = make([]io.ReadCloser, 4)
-var Buffers = make([]*bytes.Buffer, 4)
-
-func resetStream(i int) {
-	Buffers[i] = nil
-	Streams[i] = nil
-}
-
 func DecodeRawEncoding(buf io.Reader, rect *Rectangle) error {
 	for y := rect.Rect.Min.Y; y < rect.Rect.Max.Y; y++ {
 		for x := rect.Rect.Min.X; x < rect.Rect.Max.X; x++ {
 			pixel, err := ReadPixel(buf)
 			if err != nil {
-				log.Error("error reading pixel %d, %d", x, y)
+				log.Debug("error reading pixel %d, %d", x, y)
 				return err
 			}
 			rect.Set(x, y, pixel)
@@ -50,206 +45,193 @@ func DecodeDesktopSizeEncoding(buf io.Reader, rect *Rectangle) error {
 	return nil
 }
 
-func DecodeTightEncoding(buf io.Reader, rect *Rectangle) (err error) {
+// tightStream is a zlib stream of the Tight encoding. It continues across
+// rectangles and updates until the server resets it.
+type tightStream struct {
+	data bytes.Buffer // compressed
+	zlib io.Reader    // reads data, nil after a reset
+}
+
+// maxTightRest is the most compressed data that can remain after a rectangle:
+// the server's flush leaves a few bytes, which belong to the stream.
+const maxTightRest = 64
+
+// next reads the compressed data of the next rectangle from buf, and returns
+// the reader of the stream.
+func (s *tightStream) next(buf io.Reader) (io.Reader, error) {
+	if s.data.Len() > maxTightRest {
+		return nil, fmt.Errorf("tight: %d bytes of compressed data are left from the last rectangle", s.data.Len())
+	}
+
+	n, err := DecodeCLength(buf)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := io.CopyN(&s.data, buf, int64(n)); err != nil {
+		return nil, fmt.Errorf("unable to read the compressed data: %w", err)
+	}
+
+	if s.zlib == nil {
+		if s.zlib, err = zlib.NewReader(&s.data); err != nil {
+			return nil, fmt.Errorf("unable to decompress: %w", err)
+		}
+	}
+	return s.zlib, nil
+}
+
+// readTPixel reads a TPIXEL, which in the pixel format of rfbplay is one byte
+// each of red, green, and blue.
+func readTPixel(buf io.Reader) (color.RGBA, error) {
+	var b [3]byte
+	_, err := io.ReadFull(buf, b[:])
+	return color.RGBA{b[0], b[1], b[2], 255}, err
+}
+
+// DecodeTightEncoding decodes a rectangle in the Tight encoding of the RFB
+// protocol specification (https://github.com/rfbproto/rfbproto).
+func DecodeTightEncoding(buf *RecordingReader, rect *Rectangle) error {
 	// Read the reset control
 	var control byte
-	if err = binary.Read(buf, binary.BigEndian, &control); err != nil {
-		err = errors.New("unable to decode reset control")
-		return
+	if err := binary.Read(buf, binary.BigEndian, &control); err != nil {
+		return errors.New("unable to decode reset control")
 	}
 
 	// Figure out whether we need to reset any streams or not
-	for i := 0; i < 4; i++ {
-		if control&byte(i) != 0 {
+	for i := range buf.tight {
+		if control&(1<<i) != 0 {
 			log.Debugln("reset stream", i)
-			resetStream(i)
+			buf.tight[i] = tightStream{}
 		}
 	}
 
-	if control&0x80 == 0 {
-		err = DecodeBasicCompression(buf, control, rect)
-	} else if control&0xf0 == 0x80 {
-		err = DecodeFillCompression(buf, rect)
-	} else if control&0xf0 == 0x90 {
-		// TODO: Implement
-		err = errors.New("unimplemented: jpeg compression")
-	} else {
-		err = errors.New("unknown pixel compression")
+	switch {
+	case control&0x80 == 0:
+		return DecodeBasicCompression(buf, control, rect)
+	case control&0xf0 == 0x80:
+		return DecodeFillCompression(buf, rect)
+	case control&0xf0 == 0x90:
+		return errors.New("tight: JPEG compression is not implemented")
+	default:
+		return fmt.Errorf("tight: unknown compression control %#x", control)
 	}
-
-	return
 }
 
 func DecodeFillCompression(buf io.Reader, rect *Rectangle) error {
 	log.Debugln("decoding fill compression")
 
-	pixel, err := ReadPixel(buf)
+	pixel, err := readTPixel(buf)
 	if err != nil {
 		return err
 	}
-
-	log.Debug("pixel: %q", pixel)
-
-	for y := rect.Rect.Min.Y; y < rect.Rect.Max.Y; y++ {
-		for x := rect.Rect.Min.X; x < rect.Rect.Max.X; x++ {
-			rect.Set(x, y, pixel)
-		}
-	}
+	draw.Draw(rect, rect.Rect, image.NewUniform(pixel), image.Point{}, draw.Src)
 
 	return nil
 }
 
-func DecodeBasicCompression(buf io.Reader, control byte, rect *Rectangle) error {
+func DecodeBasicCompression(buf *RecordingReader, control byte, rect *Rectangle) error {
 	log.Debugln("decoding basic compression")
 
-	var filter PixelFilter
+	// The number of bytes in each row after the filter
+	width := rect.Rect.Dx()
+	row := width * 3
+
 	var palette []color.RGBA
-
-	// Figure out what stream we should write to
-	stream := control >> 4 & 0x30
-	log.Debugln("write stream", stream)
-
 	if control&0x40 != 0 {
-		log.Debugln("filter-id set")
-
 		var filterID byte
 		if err := binary.Read(buf, binary.BigEndian, &filterID); err != nil {
-			log.Errorln(err)
 			return errors.New("unable to decode filter ID")
 		}
 
-		log.Debug("filter-id: %d", filterID)
-
-		if filterID == 1 {
-			filter = PaletteFilter
-
-			// The palette begins with an unsigned byte which value is the number of
-			// colors in the palette minus 1 (i.e. 1 means 2 colors, 255 means 256
-			// colors in the palette).
-			var numColors byte
-			if err := binary.Read(buf, binary.BigEndian, &numColors); err != nil {
-				return errors.New("unable to decode palette filter number of colors")
+		switch filterID {
+		case 0: // no filter
+		case 1:
+			var err error
+			if palette, err = readPalette(buf); err != nil {
+				return err
 			}
-			numColors += 1
-
-			log.Debugln("color palette size:", numColors)
-
-			palette = make([]color.RGBA, numColors)
-
-			for i := 0; i < int(numColors); i++ {
-				pixel, err := ReadPixel(buf)
-				if err != nil {
-					return err
-				}
-				palette[i] = pixel
+			row = width
+			if len(palette) == 2 {
+				row = (width + 7) / 8
 			}
-		} else if filterID == 2 {
-			// TODO: Implement
-			filter = GradientFilter
-			return errors.New("unimplemented: gradient filter")
-		} else if filterID != 0 {
-			return errors.New("unknown filter")
+		case 2:
+			return errors.New("tight: the gradient filter is not implemented")
+		default:
+			return fmt.Errorf("tight: unknown filter %d", filterID)
 		}
 	}
 
-	var pixelReader io.Reader
-
-	if rect.Rect.Dx()*rect.Rect.Dy()*int(pixelFormat.BitsPerPixel) < 12 {
-		pixelReader = buf
-	} else {
-		clen, err := DecodeCLength(buf)
-		if err != nil {
+	// Less than 12 bytes are not compressed
+	var pixels io.Reader = buf
+	if row*rect.Rect.Dy() >= 12 {
+		var err error
+		if pixels, err = buf.tight[control>>4&0x03].next(buf); err != nil {
 			return err
 		}
-
-		if Buffers[stream] == nil {
-			Buffers[stream] = &bytes.Buffer{}
-		}
-
-		// Shove data into buffer
-		n, err := io.CopyN(Buffers[stream], buf, int64(clen))
-		if err != nil {
-			return errors.New("unable to decompress")
-		}
-
-		log.Debug("wrote %d/%d compressed bytes to buffer", n, clen)
-
-		if Streams[stream] == nil {
-			reader, err := zlib.NewReader(Buffers[stream])
-			if err != nil {
-				panic(err)
-			}
-			Streams[stream] = reader
-		}
-
-		pixelReader = Streams[stream]
 	}
 
-	switch filter {
-	case CopyFilter:
-		log.Debugln("reading copy filtered pixels")
-		for y := rect.Rect.Min.Y; y < rect.Rect.Max.Y; y++ {
-			for x := rect.Rect.Min.X; x < rect.Rect.Max.X; x++ {
-				pixel, err := ReadPixel(pixelReader)
-				if err != nil {
-					return err
-				}
-				rect.Set(x, y, pixel)
-			}
+	line := make([]byte, row)
+	for y := rect.Rect.Min.Y; y < rect.Rect.Max.Y; y++ {
+		if _, err := io.ReadFull(pixels, line); err != nil {
+			return fmt.Errorf("unable to read the pixels: %w", err)
 		}
-	case PaletteFilter:
-		log.Debugln("reading palette filtered pixels")
-		if len(palette) == 2 {
-			var k byte
-			var count int
-			for y := rect.Rect.Min.Y; y < rect.Rect.Max.Y; y++ {
-				for x := rect.Rect.Min.X; x < rect.Rect.Max.X; x++ {
-					// Read a byte every 8 pixels
-					if count%8 == 0 {
-						if err := binary.Read(pixelReader, binary.BigEndian, &k); err != nil {
-							return errors.New("unable to decode color index")
-						}
-					}
-
-					index := (k >> uint(7-(count%8))) & 0x01
-					rect.Set(x, y, palette[index])
-					count += 1
+		for i := range width {
+			var pixel color.RGBA
+			if palette == nil {
+				pixel = color.RGBA{line[3*i], line[3*i+1], line[3*i+2], 255}
+			} else {
+				var k byte
+				if len(palette) == 2 {
+					// The leftmost pixel is the most significant bit
+					k = line[i/8] >> (7 - i%8) & 1
+				} else {
+					k = line[i]
 				}
-			}
-		} else {
-			for y := rect.Rect.Min.Y; y < rect.Rect.Max.Y; y++ {
-				for x := rect.Rect.Min.X; x < rect.Rect.Max.X; x++ {
-					var k byte
-					if err := binary.Read(pixelReader, binary.BigEndian, &k); err != nil {
-						return errors.New("unable to decode color index")
-					}
-
-					rect.Set(x, y, palette[k])
+				if int(k) >= len(palette) {
+					return fmt.Errorf("tight: color %d of a palette of %d", k, len(palette))
 				}
+				pixel = palette[k]
 			}
+			rect.SetRGBA(rect.Rect.Min.X+i, y, pixel)
 		}
-	case GradientFilter:
-		// TODO: Implement
-		log.Debugln("unimplemented: gradient filter")
 	}
 
 	return nil
 }
 
-func DecodeCLength(buf io.Reader) (res uint, err error) {
-	var b byte
+// readPalette reads the palette of a palette filter: one byte with the number
+// of colors minus 1, then the colors.
+func readPalette(buf io.Reader) ([]color.RGBA, error) {
+	var n byte
+	if err := binary.Read(buf, binary.BigEndian, &n); err != nil {
+		return nil, errors.New("unable to decode palette filter number of colors")
+	}
 
-	for i := 0; i < 3; i++ {
-		if err2 := binary.Read(buf, binary.BigEndian, &b); err2 != nil {
-			err = errors.New("unable to decode compressed data length")
-			return
+	palette := make([]color.RGBA, int(n)+1)
+	for i := range palette {
+		var err error
+		if palette[i], err = readTPixel(buf); err != nil {
+			return nil, err
 		}
+	}
+	return palette, nil
+}
 
-		res += uint(b&0x7f) << uint(7*i)
+// DecodeCLength reads a length of 1 to 3 bytes. The first two have 7 bits each,
+// and the third has 8.
+func DecodeCLength(buf io.Reader) (uint, error) {
+	var res uint
+	for i := range 3 {
+		var b byte
+		if err := binary.Read(buf, binary.BigEndian, &b); err != nil {
+			return 0, errors.New("unable to decode compressed data length")
+		}
+		if i == 2 {
+			return res | uint(b)<<14, nil
+		}
+		res |= uint(b&0x7f) << (7 * i)
 		if b&0x80 == 0 {
 			break
 		}
 	}
-
-	return
+	return res, nil
 }

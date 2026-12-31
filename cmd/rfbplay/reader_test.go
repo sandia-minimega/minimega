@@ -18,7 +18,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,8 +35,8 @@ const fbFrames = 5
 
 // fakeFBServer accepts one connection, completes an RFB 3.3 handshake, and
 // answers each FramebufferUpdateRequest with a 4x3 Raw update whose pixels
-// have the value of the update number. It closes the connection after
-// fbFrames updates and then closes done.
+// have the value of the update number. After fbFrames updates, it closes the
+// connection inside the next update and then closes done.
 func fakeFBServer(t *testing.T) (string, <-chan struct{}) {
 	t.Helper()
 
@@ -99,6 +101,7 @@ func fakeFBServer(t *testing.T) (string, <-chan struct{}) {
 			}
 			n++
 		}
+		c.Write(fbUpdate(rawRect(0, 0, 4, 3, testColor(1)))[:40])
 	}()
 
 	return ln.Addr().String(), done
@@ -120,7 +123,8 @@ func gzipComplete(path string) bool {
 	return err == nil
 }
 
-// Rfbplay reads every frame of an fb recording that minimega made.
+// Rfbplay reads every frame of an fb recording that minimega made. The end of
+// the VM cuts the last update, and that is not an error.
 func TestReadFBRecording(t *testing.T) {
 	addr, done := fakeFBServer(t)
 	path := filepath.Join(t.TempDir(), "fb")
@@ -137,9 +141,9 @@ func TestReadFBRecording(t *testing.T) {
 	}
 
 	// the recorder reads to EOF after the server closes, then ends the file
-	polltest.Until(t, "a complete fb file", func() bool { return gzipComplete(path) })
-	if err := rec.StopFB("vm"); err != nil {
-		t.Fatalf("StopFB: %v", err)
+	polltest.Until(t, "the end of the recording", func() bool { return len(rec.Info()) == 0 })
+	if !gzipComplete(path) {
+		t.Fatal("the fb file is not a complete gzip stream")
 	}
 
 	f, err := os.Open(path)
@@ -148,7 +152,7 @@ func TestReadFBRecording(t *testing.T) {
 	}
 	defer f.Close()
 
-	updates, err := readFile(context.Background(), f)
+	updates, failed, err := readFile(context.Background(), f)
 	if err != nil {
 		t.Fatalf("readFile: %v", err)
 	}
@@ -161,6 +165,11 @@ func TestReadFBRecording(t *testing.T) {
 			if !ok {
 				if n != fbFrames {
 					t.Errorf("read %d frames, want %d", n, fbFrames)
+				}
+				select {
+				case err := <-failed:
+					t.Errorf("error of the recording: %v", err)
+				default:
 				}
 				return
 			}
@@ -264,7 +273,7 @@ func TestReadUpdateAreaLimit(t *testing.T) {
 	defer func() { maxUpdatePixels = old }()
 
 	fill := func(x, y, w, h int) []byte {
-		return append(rectHeader(x, y, w, h, TightEncoding), 0x80, 1, 2, 3, 0)
+		return append(rectHeader(x, y, w, h, TightEncoding), 0x80, 1, 2, 3)
 	}
 
 	u, err := readUpdate(updateReader(fbUpdate(rectHeader(0, 0, 100, 100, DesktopSize), fill(0, 0, 2, 2), fill(2, 0, 2, 2))))
@@ -295,4 +304,148 @@ func TestReadChunkLimit(t *testing.T) {
 			t.Errorf("chunk header with length %d: buffered %d bytes, want 0", n, l)
 		}
 	}
+}
+
+// Bug: all playbacks used the same zlib streams for Tight rectangles, so two clients at the
+// same time were a data race.
+func TestPlaybacksHaveOwnStreams(t *testing.T) {
+	rect := new(tightEncoder).basic(image.Rect(0, 0, 4, 4), 0, false, nil, make([]byte, 4*4*3))
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := readUpdate(updateReader(fbUpdate(rect))); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Bug: a playback ended at the first server message that is not an update.
+func TestReadUpdateOtherMessages(t *testing.T) {
+	r := updateReader(slices.Concat(
+		[]byte{2},                                // Bell
+		[]byte{3, 0, 0, 0, 0, 0, 0, 2, 'h', 'i'}, // ServerCutText
+		[]byte{3, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0, 0, 0, 1},       // the extended form, 4 bytes
+		[]byte{1, 0, 0, 5, 0, 2, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2}, // SetColourMapEntries, 2 colors
+		fbUpdate(rawRect(0, 0, 2, 2, testColor(1))),
+		[]byte{2},
+	))
+	if u, err := readUpdate(r); err != nil || len(u.Rectangles) != 1 {
+		t.Fatalf("readUpdate = %v, %v, want the update", u, err)
+	}
+	if _, err := readUpdate(r); err != io.EOF {
+		t.Errorf("at the end: %v, want %v", err, io.EOF)
+	}
+
+	for name, data := range map[string][]byte{
+		"unknown type":   {4},
+		"cut cut text":   {3, 0, 0, 0, 0, 0, 0, 2, 'h'},
+		"no length":      {3, 0, 0},
+		"cut color map":  {1, 0, 0, 5, 0, 2, 1},
+		"no color count": {1, 0},
+	} {
+		if _, err := readUpdate(updateReader(data)); err == nil || err == io.EOF {
+			t.Errorf("%v: %v, want an error", name, err)
+		}
+	}
+
+	// the error shows that this is not a message that the end of the recording cuts
+	if _, err := readUpdate(updateReader([]byte{3, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff})); fmt.Sprint(err) != "cut text of 2147483647 bytes" {
+		t.Errorf("very long cut text: %v", err)
+	}
+}
+
+// readUpdate gives io.EOF only between messages. The stop of a recording can cut a message
+// at each byte, so readFile gives no error.
+func TestReadUpdateCut(t *testing.T) {
+	var e tightEncoder
+	r := image.Rect(0, 0, 4, 4)
+	fill := append(rectHeader(0, 0, 2, 2, TightEncoding), 0x80, 1, 2, 3)
+	var data []byte
+	ends := map[int]bool{0: true}
+	for _, m := range [][]byte{
+		fbUpdate(rawRect(0, 0, 2, 2, testColor(1)), rectHeader(0, 0, 4, 4, DesktopSize)),
+		{1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1},
+		{2},
+		{3, 0, 0, 0, 0, 0, 0, 1, 'x'},
+		fbUpdate(fill, e.basic(r, 0, false, nil, make([]byte, 48)), e.basic(r, 1, false, []byte{1, 1, 1, 1, 1, 2, 2, 2}, make([]byte, 4))),
+	} {
+		data = append(data, m...)
+		ends[len(data)] = true
+	}
+
+	for n := range len(data) + 1 {
+		reader := updateReader(data[:n])
+		var err error
+		for err == nil {
+			_, err = readUpdate(reader)
+		}
+		if (err == io.EOF) != ends[n] {
+			t.Errorf("cut at byte %d of %d: %v, want the end of the recording: %v", n, len(data), err, ends[n])
+		}
+
+		var file bytes.Buffer
+		zw := gzip.NewWriter(&file)
+		fmt.Fprintf(zw, "0 %d\r\n%s\r\n", n, data[:n])
+		zw.Close()
+		updates, failed, err := readFile(context.Background(), &file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range updates {
+		}
+		select {
+		case err := <-failed:
+			t.Errorf("a recording of %d bytes of %d: %v, want no error", n, len(data), err)
+		default:
+		}
+	}
+}
+
+// No recording is a panic. Each rectangle stays inside the limit, and a canvas can show it.
+func FuzzReadUpdate(f *testing.F) {
+	old := maxUpdatePixels
+	maxUpdatePixels = 1 << 12
+	f.Cleanup(func() { maxUpdatePixels = old })
+
+	var e tightEncoder
+	r := image.Rect(1, 1, 5, 5)
+	f.Add(fbUpdate(rectHeader(0, 0, 8, 8, DesktopSize), rawRect(0, 0, 2, 2, testColor(1))))
+	f.Add(slices.Concat([]byte{2}, fbUpdate(e.basic(r, 0, true, nil, make([]byte, 48)), e.basic(r, 0, false, []byte{1, 2, 1, 1, 1, 2, 2, 2, 3, 3, 3}, make([]byte, 16)))))
+	f.Add(slices.Concat([]byte{3, 0, 0, 0, 0, 0, 0, 1, 'x'}, fbUpdate(e.basic(r, 3, true, []byte{1, 1, 1, 1, 1, 2, 2, 2}, make([]byte, 4)))))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		reader := updateReader(data)
+		canvas := image.NewRGBA(image.Rectangle{})
+		for {
+			u, err := readUpdate(reader)
+			if err != nil {
+				return
+			}
+			for _, r := range u.Rectangles {
+				if r.Rect.Max.X > maxRectDim || r.Rect.Max.Y > maxRectDim {
+					t.Fatalf("rectangle %v", r.Rect)
+				}
+				if r.Rect.Max.X > 256 || r.Rect.Max.Y > 256 {
+					return // a large canvas is slow
+				}
+			}
+			canvas = applyUpdate(canvas, u)
+		}
+	})
+}
+
+// The reader returns only bytes of the file, and it reaches the end of any file.
+func FuzzRecordingReader(f *testing.F) {
+	f.Add([]byte("0 5\r\nabcde\r\n10 1\r\nf\r\n"))
+	f.Add([]byte("0 0\r\n\r\n-1 -1\r\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got, _ := io.ReadAll(NewRecordingReader(bufio.NewReader(bytes.NewReader(data))))
+		if len(got) > 0 && len(got) >= len(data) {
+			t.Errorf("%d bytes from a file of %d", len(got), len(data))
+		}
+	})
 }

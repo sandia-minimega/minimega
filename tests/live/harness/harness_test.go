@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"net"
 	"os"
@@ -174,6 +175,47 @@ func TestDistinctColors(t *testing.T) {
 		t.Errorf("one white pixel: %d colors, %v; want 2", n, err)
 	}
 	if _, err := DistinctColors([]byte("not a png")); err == nil {
+		t.Error("garbage: want an error")
+	}
+}
+
+func TestCropPNG(t *testing.T) {
+	encode := func(img image.Image) []byte {
+		var b bytes.Buffer
+		if err := png.Encode(&b, img); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 20, 10))
+	draw.Draw(img, img.Bounds(), image.Black, image.Point{}, draw.Src)
+	if _, err := CropPNG(encode(img)); err == nil {
+		t.Error("black image: want an error")
+	}
+
+	// the color of a pixel is its place, and two corners give the box
+	at := func(x, y int) color.RGBA { return color.RGBA{uint8(x), uint8(y), 7, 255} }
+	for _, p := range []image.Point{{5, 8}, {9, 3}, {7, 6}} {
+		img.Set(p.X, p.Y, at(p.X, p.Y))
+	}
+	b, err := CropPNG(encode(img))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := png.Decode(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := image.Rect(0, 0, 5, 6); got.Bounds() != want {
+		t.Fatalf("box = %v, want %v", got.Bounds(), want)
+	}
+	for _, p := range []image.Point{{5, 8}, {9, 3}, {7, 6}} {
+		if c := color.RGBAModel.Convert(got.At(p.X-5, p.Y-3)); c != at(p.X, p.Y) {
+			t.Errorf("pixel %v = %v, want %v", p, c, at(p.X, p.Y))
+		}
+	}
+
+	if _, err := CropPNG([]byte("not a png")); err == nil {
 		t.Error("garbage: want an error")
 	}
 }

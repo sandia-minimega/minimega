@@ -73,7 +73,8 @@ for the file, such as `vm launch`, report the error.
 `file stream` returns the contents of a file in parts as successive responses,
 without writing anything to disk, and blocks until the last part. It is meant
 for programs that talk to minimega over the command socket or the Python
-bindings, not for interactive use.
+bindings, not for interactive use. A stream that fails ends with an error
+response.
 
 ```minimega
 file delete *.iso
@@ -108,8 +109,7 @@ that:
 
 !!! warning
     `-headnode` requires `-hashfiles` on every node. Without `-hashfiles`,
-    `file get` does not compare hashes. It fetches the file from the first node
-    that answers and overwrites any local copy.
+    minimega ignores the head node for files, and a node keeps its own copy.
 
 Add new and updated files on the head node, and run every node with both
 flags. `deploy launch` starts the remote nodes with `-headnode` set to the

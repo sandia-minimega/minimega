@@ -7,8 +7,11 @@ package bridge
 import (
 	"bytes"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +119,26 @@ func TestEdgeMirrorHook(t *testing.T) {
 	}
 }
 
+// A mirror without ports and VLANs has no column for them: ovs-vsctl refuses
+// an empty value.
+func TestEdgeCaptureWithoutPorts(t *testing.T) {
+	cmds := useFakeCommands(t)
+	useFakeSources(t, newFakeSource())
+
+	b := edgeBridge()
+	b.tapChan = testTapChan()
+
+	id, err := b.Capture(os.DevNull, CaptureConfig{Namespace: "none", Ports: PortsEdge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.StopCapture(id)
+
+	if want := `create Mirror name=mirror-mega_tap42 output_port=@out external_ids:minimega-namespace="none"`; !cmds.has(want) {
+		t.Errorf("missing %q in %q", want, cmds.cmds)
+	}
+}
+
 // TestDestroyEdgeMirrorFails checks that an edge mirror that Open vSwitch did
 // not delete keeps its reconcile loop, so that a later delete can try again.
 func TestDestroyEdgeMirrorFails(t *testing.T) {
@@ -220,6 +243,9 @@ func TestStartEdgeStreamOneTransaction(t *testing.T) {
 			}
 		}
 	}
+	if want := `external_ids:minimega-capture="exp/head/1"`; !cmds.has(want) {
+		t.Errorf("missing %q in %q", want, cmds.cmds)
+	}
 	if n != 1 {
 		t.Errorf("port made %d times: %q", n, cmds.cmds)
 	}
@@ -311,5 +337,115 @@ func TestReconcileLoopEndsOnDestroy(t *testing.T) {
 	case <-ended:
 	case <-time.After(2 * time.Second):
 		t.Error("the reconcile loop of a destroyed bridge did not end")
+	}
+}
+
+func TestEdgeTaps(t *testing.T) {
+	b := edgeBridge()
+	b.taps["t1"].qos = &qos{Loss: "5"}
+
+	for _, sel := range []EdgeSelector{
+		{Namespace: "exp"},
+		{Namespace: "exp", VLANs: []int{101}},
+		{Namespace: "exp", VMs: []string{"web", "fw"}},
+		{Namespace: "other"},
+		{Namespace: "none"},
+	} {
+		// the ports of the taps, each bond one time
+		var ports []string
+		for _, tap := range b.EdgeTaps(sel) {
+			port := tap.Name
+			if tap.Bond != "" {
+				port = tap.Bond
+			}
+			ports = append(ports, port)
+		}
+		sort.Strings(ports)
+		if got, want := slices.Compact(ports), b.edgePorts(sel); !slices.Equal(got, want) {
+			t.Errorf("EdgeTaps(%+v) is on the ports %v, want %v", sel, got, want)
+		}
+	}
+
+	var names []string
+	for _, tap := range b.EdgeTaps(EdgeSelector{Namespace: "exp"}) {
+		names = append(names, tap.Name)
+		if tap.qos != nil {
+			t.Errorf("the copy of %v shares the QoS of the tap", tap.Name)
+		}
+	}
+	if want := []string{"b1", "b2", "host", "mtap", "t1", "t2"}; !reflect.DeepEqual(names, want) {
+		t.Errorf("EdgeTaps(exp) = %v, want %v", names, want)
+	}
+}
+
+func TestSetTapOwnerUnknown(t *testing.T) {
+	cmds := useFakeCommands(t)
+	b := edgeBridge()
+	b.edgeCaptures["mega_tap42"] = &edgeCapture{sel: EdgeSelector{Namespace: "exp"}, ports: map[string]bool{}}
+
+	b.SetTapOwner("none", "exp", "web")
+	if b.taps["none"] != nil || len(cmds.cmds) != 0 {
+		t.Errorf("SetTapOwner of an unknown tap: taps %v, commands %q", tapNames(b), cmds.cmds)
+	}
+}
+
+func TestCreateEdgeMirrorErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dst   string
+		count int
+		want  string
+	}{
+		"duplicate":   {"capmirror", 0, "already a mirror"},
+		"full bridge": {"mega_tap42", MaxMirrors, "has 32 mirrors"},
+	} {
+		cmds := fakeOVSDB(t, nil, tc.count)
+		b := edgeBridge()
+
+		bridgeLock.Lock()
+		err := b.createEdgeMirror(tc.dst, EdgeSelector{Namespace: "exp"}, MirrorTags{}, nil)
+		bridgeLock.Unlock()
+
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: createEdgeMirror = %v, want %q", name, err, tc.want)
+		}
+		if cmds.has("create Mirror") || len(b.edgeCaptures) != 0 {
+			t.Errorf("%v: edge captures %v after %q", name, b.edgeCaptures, cmds.cmds)
+		}
+	}
+}
+
+func TestReconcileErrors(t *testing.T) {
+	cmds := useFakeCommands(t)
+	b := edgeBridge()
+	ec := &edgeCapture{
+		sel:    EdgeSelector{Namespace: "exp", VLANs: []int{101}},
+		mirror: "mirror-x",
+		ports:  map[string]bool{"host": true, "mtap": true, "old": true},
+	}
+
+	// t1 is new and old is gone: both changes fail
+	ovsExec = func(args []string) (string, error) {
+		cmds.add(strings.Join(args, " "))
+		return "ovs down", errors.New("exit status 1")
+	}
+	b.reconcile(ec)
+	if want := map[string]bool{"host": true, "mtap": true}; !reflect.DeepEqual(ec.ports, want) {
+		t.Errorf("ports after a failed pass: %v, want %v", ec.ports, want)
+	}
+	if !cmds.has("get Port old -- remove Mirror mirror-x") {
+		t.Errorf("no attempt to remove old: %q", cmds.cmds)
+	}
+
+	cmds.cmds = nil
+	ovsExec = func(args []string) (string, error) {
+		cmds.add(strings.Join(args, " "))
+		return "", nil
+	}
+	b.reconcile(ec)
+	if want := map[string]bool{"host": true, "mtap": true, "t1": true}; !reflect.DeepEqual(ec.ports, want) {
+		t.Errorf("ports after the next pass: %v, want %v", ec.ports, want)
+	}
+	if len(cmds.cmds) != 1 || !cmds.has("get Port t1 -- add Mirror mirror-x") {
+		t.Errorf("the next pass runs %q, want only the add of t1", cmds.cmds)
 	}
 }

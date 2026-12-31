@@ -33,8 +33,10 @@ var (
 
 // parseCLI runs minimega and parses the CLI output.
 func parseCLI(minimega string) ([]*minicli.Handler, error) {
-	data, err := exec.Command(minimega, "-cli").CombinedOutput()
-	if err != nil {
+	data, err := exec.Command(minimega, "-cli").Output()
+	if exit, ok := err.(*exec.ExitError); ok {
+		return nil, fmt.Errorf("%w: %s", err, exit.Stderr)
+	} else if err != nil {
 		return nil, err
 	}
 

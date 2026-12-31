@@ -23,6 +23,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -79,35 +80,46 @@ var (
 	myFQDN    = "protonuke.local"
 	TLSconfig *tls.Config
 	smtpPort  = ":25"
-	email     []mail
 )
 
-func smtpClient(protocol string) {
+// smtpCorpus returns the email in the -smtpmail file, or else the builtin
+// email. It returns at least one.
+func smtpCorpus() ([]mail, error) {
+	var email []mail
+	if *f_smtpmail == "" {
+		for _, m := range builtinmail {
+			email = append(email, mail{Msg: m})
+		}
+
+		return email, nil
+	}
+
+	f, err := os.Open(*f_smtpmail)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if err := json.NewDecoder(f).Decode(&email); err != nil {
+		return nil, fmt.Errorf("%v: %w", *f_smtpmail, err)
+	}
+	if len(email) == 0 {
+		return nil, fmt.Errorf("no email in %v", *f_smtpmail)
+	}
+
+	return email, nil
+}
+
+func smtpClient(ctx context.Context, protocol string) {
 	log.Debugln("smtpClient")
 
-	// replace the email corpus if specified
-	if *f_smtpmail != "" {
-		f, err := os.Open(*f_smtpmail)
-		if err != nil {
-			log.Fatalln(err)
-		}
-		dec := json.NewDecoder(f)
-		err = dec.Decode(&email)
-		if err != nil {
-			log.Fatalln(err)
-		}
-	} else {
-		// populate the email list with the builtin list
-		for _, m := range builtinmail {
-			email = append(email, mail{
-				Msg: m,
-			})
-		}
+	email, err := smtpCorpus()
+	if err != nil {
+		log.Fatalln(err)
 	}
 
 	t := NewEventTicker(*f_mean, *f_stddev, *f_min, *f_max)
-	for {
-		t.Tick()
+	for t.Tick(ctx) {
 		h, o := randomHost()
 		log.Debug("smtp host %v from %v", h, o)
 
@@ -115,12 +127,14 @@ func smtpClient(protocol string) {
 		r := rand.New(s)
 		m := email[r.Intn(len(email))]
 
-		if m.To == "" {
+		if m.To == "" && *f_smtpUser != "" {
+			m.To = *f_smtpUser + "@" + mailDomain(h)
+		} else if m.To == "" {
 			toLen := r.Intn(10) + 1
 			for i := 0; i < toLen; i++ {
 				m.To += string(alphanum[r.Intn(len(alphanum))])
 			}
-			m.To += "@" + h
+			m.To += "@" + mailDomain(h)
 		}
 
 		if m.From == "" {
@@ -132,14 +146,16 @@ func smtpClient(protocol string) {
 		}
 
 		start := time.Now().UnixNano()
-		err := smtpSendMail(h, m, protocol)
+		err := smtpSendMail(ctx, h, m, protocol)
 		stop := time.Now().UnixNano()
 		elapsed := uint64(stop - start)
 		if err != nil {
-			log.Errorln(err)
+			if ctx.Err() == nil {
+				log.Errorln(err)
+			}
 		} else {
 			log.Info("smtp %v %vns", h, elapsed)
-			smtpReportChan <- 1
+			smtpReportMail.Add(1)
 		}
 	}
 }
@@ -158,9 +174,10 @@ func smtpGetFile(m mail) ([]byte, string, error) {
 			// pick a random file from the directory
 			var files []string
 			err := filepath.Walk(m.File, func(path string, info os.FileInfo, err error) error {
-				if info.IsDir() {
+				if info != nil && info.IsDir() {
 					return nil
 				}
+				// info is nil for a file that Walk cannot read
 				if err != nil {
 					return err
 				}
@@ -199,7 +216,7 @@ func smtpGetFile(m mail) ([]byte, string, error) {
 	return []byte(encoded), filepath.Base(filename), nil
 }
 
-func smtpSendMail(server string, m mail, protocol string) error {
+func smtpSendMail(ctx context.Context, server string, m mail, protocol string) error {
 	// url notation requires leading and trailing [] on ipv6 addresses
 	if isIPv6(server) {
 		server = "[" + server + "]"
@@ -210,11 +227,13 @@ func smtpSendMail(server string, m mail, protocol string) error {
 		return err
 	}
 
-	conn, err := net.Dial(protocol, server+smtpPort)
+	conn, err := dial(ctx, protocol, server+smtpPort, idleTimeout)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+
 	c, err := smtp.NewClient(conn, server)
 	if err != nil {
 		return err
@@ -224,12 +243,16 @@ func smtpSendMail(server string, m mail, protocol string) error {
 	if *f_smtpTls {
 		err = c.StartTLS(&tls.Config{InsecureSkipVerify: true})
 		if err != nil {
-			log.Warnln("could not start tls")
+			log.Warn("could not start tls: %v", err)
 		}
 	}
 
-	c.Mail(m.From)
-	c.Rcpt(m.To)
+	if err := c.Mail(m.From); err != nil {
+		return err
+	}
+	if err := c.Rcpt(m.To); err != nil {
+		return err
+	}
 	wc, err := c.Data()
 	if err != nil {
 		return err
@@ -238,12 +261,13 @@ func smtpSendMail(server string, m mail, protocol string) error {
 	boundary := "PROTONUKE-MIME-BOUNDARY"
 
 	// header
-	header := fmt.Sprintf("Subject: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=%s\r\n--%s", m.Subject, boundary, boundary)
+	header := fmt.Sprintf("From: %s\r\nTo: %s\r\nDate: %s\r\n", m.From, m.To, time.Now().Format(time.RFC1123Z))
+	header += fmt.Sprintf("Subject: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=%s\r\n\r\n--%s", m.Subject, boundary, boundary)
 
 	// body
 	body := fmt.Sprintf("\r\nContent-Type: text/html\r\nContent-Transfer-Encoding:8bit\r\n\r\n%s\r\n--%s", m.Msg, boundary)
 
-	wc.Write([]byte(header + body))
+	message := header + body
 
 	if len(filedata) != 0 {
 		var buf bytes.Buffer
@@ -258,14 +282,39 @@ func smtpSendMail(server string, m mail, protocol string) error {
 		}
 		buf.Write(filedata[nbrLines*maxLineLen:])
 
-		file := fmt.Sprintf("\r\nContent-Type: application/csv; name=\"file.csv\"\r\nContent-Transfer-Encoding:base64\r\nContent-Disposition: attachment; filename=\"%s\"\r\n\r\n%s\r\n--%s--", filename, buf.String(), boundary)
+		file := fmt.Sprintf("\r\nContent-Type: application/csv; name=\"file.csv\"\r\nContent-Transfer-Encoding:base64\r\nContent-Disposition: attachment; filename=\"%s\"\r\n\r\n%s\r\n--%s", filename, buf.String(), boundary)
 
-		wc.Write([]byte(file))
+		message += file
+	}
+	message += "--" // the last boundary
+
+	if _, err := wc.Write([]byte(message)); err != nil {
+		return err
 	}
 
-	wc.Close()
+	// the server accepts or rejects the message now
+	if err := wc.Close(); err != nil {
+		return err
+	}
+
+	// the server has the mail, so an error here does not matter
+	if err := c.Quit(); err != nil {
+		log.Debug("smtp quit: %v", err)
+	}
 
 	return nil
+}
+
+// mailDomain returns host as the domain of a mail address: an IP address goes
+// in brackets.
+func mailDomain(host string) string {
+	if isIPv4(host) {
+		return "[" + host + "]"
+	} else if isIPv6(host) {
+		return "[IPv6:" + host + "]"
+	}
+
+	return host
 }
 
 func NewSMTPClientSession(c net.Conn) *SMTPClientSession {
@@ -276,7 +325,7 @@ func NewSMTPClientSession(c net.Conn) *SMTPClientSession {
 	return ret
 }
 
-func smtpServer(p string) {
+func smtpServer(ctx context.Context, p string) {
 	log.Debugln("smtpServer")
 
 	certfile, keyfile := generateCerts()
@@ -285,24 +334,14 @@ func smtpServer(p string) {
 		log.Fatalln("couldn't get cert: ", err)
 	}
 	TLSconfig = &tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.VerifyClientCertIfGiven, ServerName: myFQDN}
-	listener, err := net.Listen(p, "0.0.0.0"+smtpPort)
+	listener, err := listen(p, smtpPort)
 	if err != nil {
 		log.Fatalln(err)
 	}
 
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			log.Debugln(err)
-			continue
-		}
-
-		client := NewSMTPClientSession(conn)
-
-		go client.Handler()
-
-		smtpReportChan <- 1
-	}
+	serveConns(ctx, listener, func(conn net.Conn) {
+		NewSMTPClientSession(conn).Handler()
+	})
 }
 
 func (s *SMTPClientSession) Close() {
@@ -361,9 +400,11 @@ func (s *SMTPClientSession) Handler() {
 				s.addResponse("500 unrecognized command")
 			}
 		case DATA:
-			input, err := s.readSmtp()
+			input, err := s.readData()
 			if err != nil {
 				log.Debugln(err)
+			} else {
+				smtpReportMail.Add(1)
 			}
 			s.data = input
 			log.Debugln("Got email message:")
@@ -404,11 +445,6 @@ func (s *SMTPClientSession) addResponse(r string) {
 // Slight modification to be a method on SMTPClientSession
 func (s *SMTPClientSession) readSmtp() (input string, err error) {
 	var reply string
-	// Command state terminator by default
-	suffix := "\r\n"
-	if s.state == DATA {
-		suffix = "\r\n.\r\n"
-	}
 	for err == nil {
 		s.conn.SetDeadline(time.Now().Add(timeout * time.Second))
 		reply, err = s.bufin.ReadString('\n')
@@ -422,9 +458,39 @@ func (s *SMTPClientSession) readSmtp() (input string, err error) {
 		if err != nil {
 			break
 		}
-		if strings.HasSuffix(input, suffix) {
+		if strings.HasSuffix(input, "\r\n") {
 			break
 		}
 	}
 	return input, err
+}
+
+// readData reads a message up to its final line, and returns at most the
+// first max_size bytes.
+func (s *SMTPClientSession) readData() (string, error) {
+	var data []byte
+	tooLong := false
+	tail := [5]byte{3: '\r', 4: '\n'} // an empty message has only its last line
+	for string(tail[:]) != "\r\n.\r\n" {
+		if s.bufin.Buffered() == 0 {
+			s.conn.SetDeadline(time.Now().Add(timeout * time.Second))
+		}
+		b, err := s.bufin.ReadByte()
+		if err != nil {
+			return string(data), err
+		}
+
+		if len(data) < max_size {
+			data = append(data, b)
+		} else {
+			tooLong = true
+		}
+		copy(tail[:], tail[1:])
+		tail[4] = b
+	}
+	if tooLong {
+		log.Debug("Maximum DATA size exceeded (%v)", max_size)
+	}
+
+	return string(data), nil
 }

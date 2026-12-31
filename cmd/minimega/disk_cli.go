@@ -17,8 +17,6 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var backingType = "relative"
-
 var diskCLIHandlers = []minicli.Handler{
 	{
 		HelpShort: "creates a new disk",
@@ -44,7 +42,7 @@ To inject files into an image:
 
 	disk inject window7_miniccc.qc2 files "miniccc":"Program Files/miniccc"
 
-Each argument after the image should be a source and destination pair,
+Each argument after 'files' should be a source and destination pair,
 separated by a ':'. If the file paths contain spaces, use double quotes.
 Optionally, you may specify a partition. Without one, inject uses the only
 partition of the image, and fails if the image has more than one:
@@ -57,9 +55,9 @@ was directly written to the disk (this is highly unusual):
 	disk inject partitionless_disk.qc2:none files /miniccc:/miniccc
 
 You can optionally specify mount arguments to use with inject. Multiple options
-should be quoted. For example:
+should be quoted. With options, inject accepts only one pair. For example:
 
-	disk inject foo.qcow2 options "-t fat -o offset=100" files foo:bar
+	disk inject foo.qcow2 options "-t vfat -o offset=100" files foo:bar
 
 To delete files or directories from an image, specify the delete keyword
 before listing the files or directories to delete from the image, separated by
@@ -87,7 +85,7 @@ To extract files from an image:
 
 	disk extract window7_miniccc.qc2 files "Program Files/miniccc":miniccc
 
-Each argument after the image should be a source and destination pair,
+Each argument after 'files' should be a source and destination pair,
 separated by a ':', where the source is a path within the image and the
 destination is a path on the host. If the file paths contain spaces, use
 double quotes. Optionally, you may specify a partition. Without one, extract
@@ -103,7 +101,7 @@ filesystem was directly written to the disk (this is highly unusual):
 You can optionally specify mount arguments to use with extract. Multiple
 options should be quoted. For example:
 
-	disk extract foo.qcow2 options "-t fat -o offset=100" files foo:bar
+	disk extract foo.qcow2 options "-t vfat -o offset=100" files foo:bar
 
 The image is always connected and mounted read-only, even if the mount
 arguments request read-write. If the standard mount fails, extract will
@@ -131,7 +129,7 @@ The 'recursive' flag can be set to print out full details for all backing images
 	},
 	{
 		HelpShort: "creates a new disk 'dst' backed by 'image'",
-		HelpLong: fmt.Sprintf(`
+		HelpLong: `
 Creates a new qcow2 image 'dst' backed by 'image'.
 
 Example of taking a snapshot of a disk:
@@ -139,32 +137,34 @@ Example of taking a snapshot of a disk:
 	disk snapshot windows7.qc2 window7_miniccc.qc2
 
 If the destination name is omitted, a name will be randomly generated and the
-snapshot will be stored in the 'files' directory. Snapshots are always created
-in the 'files' directory.
+snapshot will be stored in the 'files' directory.
 
 Users may use paths relative to the 'files' directory or absolute paths for inputs;
-however, the backing path will always be %s to the new image.`, backingType),
+however, the backing path will be relative to the new image, or absolute if minimega
+runs with -abssnapshot.`,
 		Patterns: []string{"disk snapshot <image> [dst image]"},
 		Call:     wrapSimpleCLI(cliDiskSnapshot),
 	},
 	{
 		HelpShort: "rebases the disk onto a different backing image",
-		HelpLong: fmt.Sprintf(`
+		HelpLong: `
 Rebases the image 'image' onto a new backing file 'backing'.
 Using 'rebase' will write any differences between the original backing file and the new backing file to 'image'.
 
 		disk rebase myimage.qcow2 base.qcow2
 
 Alternatively, 'set-backing' can be used to change the backing file pointer without any changes to the images.
+The old and new backing files must have the same contents.
 
 		disk set-backing myimage.qcow2 base.qcow2
 
-The 'backing' argument can be omitted, causing all backing data to be written to 'image' making it independent.
+The 'backing' argument of 'rebase' can be omitted, causing all backing data to be written to 'image' making it independent.
 
 		disk rebase myimage.qcow2
 
 Users may use paths relative to the 'files' directory or absolute paths for inputs;
-however, the backing path will always be %s to the rebased image.`, backingType),
+however, the backing path will be relative to the rebased image, or absolute if minimega
+runs with -abssnapshot.`,
 		Patterns: []string{
 			"disk <rebase,> <image> [backing file]",
 			"disk <set-backing,> <image> [backing file]",
@@ -245,12 +245,15 @@ func cliDiskInject(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 		return err
 	}
 
-	delete := strings.Contains(c.Original, " delete files ")
+	delete := c.BoolArgs["delete"]
 
 	options, files := diskFileArgs(c)
 
 	pairs, paths, err := parseFiles(files, delete)
 	if err != nil {
+		return err
+	}
+	if err := checkInjectPairs(pairs); err != nil {
 		return err
 	}
 
@@ -292,12 +295,11 @@ func cliDiskSnapshot(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 	if dst == "" {
 		f, err := os.CreateTemp(*f_iomBase, "snapshot")
 		if err != nil {
-			return errors.New("could not create a dst image")
+			return fmt.Errorf("could not create a dst image: %w", err)
 		}
 
 		dst = f.Name()
 		f.Close()
-		resp.Response = dst
 		tmp = true
 	} else if !path.IsAbs(dst) {
 		dst = path.Join(*f_iomBase, dst)
@@ -305,12 +307,18 @@ func cliDiskSnapshot(ns *Namespace, c *minicli.Command, resp *minicli.Response) 
 
 	log.Debug("destination image: %v", dst)
 
-	err := diskSnapshot(image, dst)
-	if err != nil && tmp {
-		os.Remove(dst)
+	if err := diskSnapshot(image, dst); err != nil {
+		if tmp {
+			os.Remove(dst)
+		}
+		return err
 	}
 
-	return err
+	if tmp {
+		resp.Response = dst
+	}
+
+	return nil
 }
 
 func cliDiskInfo(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -344,13 +352,14 @@ func cliDiskInfo(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 func cliDiskRebase(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	image := getImage(c)
 
+	_, unsafe := c.BoolArgs["set-backing"]
 	backingFile, ok := c.StringArgs["backing"]
-	if !ok {
-		backingFile = ""
-	} else if !filepath.IsAbs(backingFile) {
+	if unsafe && backingFile == "" {
+		return fmt.Errorf("[image %s] set-backing requires a backing file, use `disk rebase <image>` to make the image independent", image)
+	}
+	if ok && !filepath.IsAbs(backingFile) {
 		backingFile = path.Join(*f_iomBase, backingFile)
 	}
-	_, unsafe := c.BoolArgs["set-backing"]
 	return diskRebase(image, backingFile, unsafe)
 }
 

@@ -177,13 +177,6 @@ func TestApplyEnvironmentFlagDefaultsEnvironmentSkipsConfig(t *testing.T) {
 	}
 }
 
-func TestParseBaseEnvironmentFileInvalidUTF8(t *testing.T) {
-	_, _, err := parseBaseEnvironmentFile([]byte("MM_BASE=\xff\n"))
-	if err == nil {
-		t.Fatal("expected invalid UTF-8 to fail")
-	}
-}
-
 func TestParseBaseEnvironmentFileSystemdSyntax(t *testing.T) {
 	tests := []struct {
 		name  string

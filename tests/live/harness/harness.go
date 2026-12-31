@@ -55,9 +55,11 @@ func envOr(key, def string) string {
 
 func envDuration(key string, def time.Duration) time.Duration {
 	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			panic(key + ": " + err.Error())
 		}
+		return d
 	}
 	return def
 }
@@ -117,6 +119,7 @@ func (m *mm) raw(cmd string) (minicli.Responses, error) {
 	if err := m.conn.Error(); err != nil {
 		// the socket broke; reconnect so later subtests still get a chance
 		if c, derr := dial(); derr == nil {
+			m.conn.Close()
 			m.conn = c.conn
 		}
 		return out, fmt.Errorf("%q: connection error: %w", cmd, err)

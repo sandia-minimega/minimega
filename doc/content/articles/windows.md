@@ -142,6 +142,13 @@ Files sent with `cc send` go under the `-path` of miniccc, which defaults to
 `/tmp/miniccc` and resolves to `\tmp\miniccc` on the system drive. To change
 it, pass `-path C:\miniccc` in the service command line.
 
+`miniccc.exe -pipe <name>` connects a program in the guest to a
+[pipe](plumbing.md) through the running miniccc. Give it the same `-path`, and
+run it on the system drive. It needs the UNIX sockets of Windows 10 version
+1803 or later. On older versions, miniccc logs a warning and runs without
+`-pipe`. Any local user of the guest can use `-pipe` and set VM tags through
+the same socket.
+
 The older approach of starting a batch file from Task Scheduler still works,
 but `-install` supersedes it and also gives you automatic restarts.
 
@@ -152,9 +159,9 @@ same process. miniccc therefore exits, and the recovery action of the service
 starts a fresh copy. If you ran `miniccc.exe` interactively, you must restart
 it by hand.
 
-While minimega is unreachable at start-up, every miniccc, not only the Windows
-client, retries for up to two hours (480 attempts, fifteen seconds apart) and
-then gives up.
+While minimega is unreachable at start-up, miniccc retries every 15 seconds.
+After two hours, a service on the serial port exits and its recovery action
+restarts it. Every other miniccc keeps retrying once a minute.
 
 miniccc reports the VM's SMBIOS UUID, which QEMU takes from `vm config uuid`.
 If you do not set it, the value is random for each launch, so cloned images do

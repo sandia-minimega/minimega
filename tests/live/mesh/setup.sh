@@ -9,7 +9,7 @@
 # (the KVM guest's initramfs) on the first node only.
 
 PEER="${CONTAINER}-peer"
-PEER_HOST=minimega-peer
+PEER_HOST=node2
 # The peer gets its own base directory, mounted at the same path in its
 # container. It lives inside MM_BASE, which run.sh has checked and emptied.
 PEER_BASE="${MM_BASE}/peer"
@@ -21,6 +21,8 @@ fi
 mkdir -p "${PEER_BASE}" "${ARTIFACTS}/logs/peer" || die "unable to create ${PEER_BASE}"
 
 group_cleanup() {
+    # a coverage build writes its counters as it exits
+    docker stop -t "${STOP_TIMEOUT}" "${PEER}" >/dev/null 2>&1 || true
     docker logs "${PEER}" > "${ARTIFACTS}/logs/peer/container.log" 2>&1 || true
     docker rm -f "${PEER}" >/dev/null 2>&1 || true
 }
@@ -42,6 +44,7 @@ docker run -d \
     -e MM_FILEPATH="${MM_FILES}" \
     -e MM_LOGFILE=/var/log/minimega/minimega.log \
     -e MM_LOGLEVEL="${LIVE_LOGLEVEL:-info}" \
+    ${COVER_ARGS[@]+"${COVER_ARGS[@]}"} \
     "${IMAGE}" >/dev/null || die "unable to start ${PEER}"
 
 for _ in $(seq 1 60); do
@@ -61,6 +64,9 @@ for _ in $(seq 1 30); do
 done
 mm mesh list | grep -q "${PEER_HOST}" || die "${PEER_HOST} did not join the mesh"
 mm mesh status || die "mesh status failed"
+
+# "ns bridge" on the first node resolves each host by name
+docker exec "${CONTAINER}" sh -c "echo '${peer_ip} ${PEER_HOST}' >> /etc/hosts" || die "unable to add ${PEER_HOST} to /etc/hosts"
 
 # The container filesystem is the KVM guest's initramfs, packed as a tarball
 # with a single top-level directory as the tar: prefix requires.

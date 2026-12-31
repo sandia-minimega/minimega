@@ -79,7 +79,11 @@ Note that this does not cancel the outstanding command - the node receiving the
 command may still complete - but rather this node will stop waiting on a
 response.
 
-By default, the mesh timeout is 0 which disables timeouts.`,
+By default, the mesh timeout is 0 which disables timeouts. Regardless of the
+timeout, a command returns an error for a node that leaves the mesh for one
+minute, or for five times the -msa flag if that is longer. If minimega restarts
+on a node and rejoins the mesh within that time, only a mesh timeout ends the
+wait.`,
 		Patterns: []string{
 			"mesh timeout [timeout]",
 		},
@@ -202,19 +206,22 @@ func cliMeshageTimeout(ns *Namespace, c *minicli.Command, resp *minicli.Response
 			return err
 		}
 
-		meshageTimeout = time.Duration(timeout) * time.Second
-		// If the timeout is 0, set to "unlimited"
-		if meshageTimeout == 0 {
-			meshageTimeout = math.MaxInt64
+		// the largest count of seconds that fits in a time.Duration
+		const largest = math.MaxInt64 / int64(time.Second)
+		if timeout < 0 || int64(timeout) > largest {
+			return fmt.Errorf("invalid mesh timeout %v: must be from 0 to %v seconds", timeout, largest)
 		}
+
+		// 0 is "unlimited"
+		meshageTimeout.Store(int64(time.Duration(timeout) * time.Second))
 
 		return nil
 	}
 
-	if meshageTimeout == math.MaxInt64 {
+	if d := time.Duration(meshageTimeout.Load()); d == 0 {
 		resp.Response = "unlimited"
 	} else {
-		resp.Response = meshageTimeout.String()
+		resp.Response = d.String()
 	}
 
 	return nil

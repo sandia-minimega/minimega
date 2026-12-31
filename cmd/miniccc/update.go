@@ -32,6 +32,7 @@ type updater struct {
 	path string
 	tmp  string
 	perm os.FileMode
+	size int64 // bytes in file
 	file *os.File
 }
 
@@ -131,7 +132,8 @@ func (u *updater) handle(f *ron.File) error {
 }
 
 // receive writes one chunk to the staged file. After the last chunk, it closes
-// the staged file and gives it the permissions of the installed binary.
+// the staged file, checks its hash, and gives it the permissions of the
+// installed binary.
 func (u *updater) receive(f *ron.File) error {
 	if f.Offset == 0 {
 		u.abort()
@@ -154,20 +156,35 @@ func (u *updater) receive(f *ron.File) error {
 		if err != nil {
 			return err
 		}
+		u.size = 0
 	}
 
 	if u.file == nil {
 		return fmt.Errorf("update started at offset %d", f.Offset)
 	}
+	// a missing chunk would leave a hole in the binary
+	if f.Offset != u.size {
+		return fmt.Errorf("update chunk at offset %d, want %d", f.Offset, u.size)
+	}
 	if _, err := u.file.WriteAt(f.Data, f.Offset); err != nil {
 		return err
 	}
+	u.size += int64(len(f.Data))
 	if !f.EOF {
 		return nil
 	}
 
 	if err := u.file.Close(); err != nil {
 		return err
+	}
+	if f.Hash != "" { // an old server sends no hash
+		sum, err := ron.FileSHA256(u.tmp)
+		if err != nil {
+			return err
+		}
+		if sum != f.Hash {
+			return fmt.Errorf("update hash %v, want %v", sum, f.Hash)
+		}
 	}
 	return os.Chmod(u.tmp, u.perm)
 }

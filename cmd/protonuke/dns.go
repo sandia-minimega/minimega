@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
@@ -15,12 +16,9 @@ import (
 	"github.com/miekg/dns"
 )
 
-const (
-	port  = "53"
-	addr  = ":" + port
-	ttl   = 59
-	proto = "udp"
-)
+const ttl = 59
+
+var dnsPort = "53"
 
 var questions = []uint16{dns.TypeA,
 	dns.TypeAAAA,
@@ -30,13 +28,12 @@ var questions = []uint16{dns.TypeA,
 	dns.TypeSOA,
 }
 
-func dnsClient() {
+func dnsClient(ctx context.Context, _ string) {
 	rand.Seed(time.Now().UnixNano())
 	t := NewEventTicker(*f_mean, *f_stddev, *f_min, *f_max)
 	m := new(dns.Msg)
 
-	for {
-		t.Tick()
+	for t.Tick(ctx) {
 		h, _ := randomHost()
 		d := randomDomain()
 		var t uint16
@@ -51,12 +48,12 @@ func dnsClient() {
 
 		m.SetQuestion(dns.Fqdn(d), t)
 		log.Debug("dns client: question=%v", m.Question)
-		in, err := dns.Exchange(m, net.JoinHostPort(h, port))
+		in, err := dns.Exchange(m, net.JoinHostPort(h, dnsPort))
 		if err != nil {
 			log.Debug("%v", err.Error())
 		} else {
 			log.Debug("dns client: answer=%v", in)
-			dnsReportChan <- 1
+			dnsReportHits.Add(1)
 		}
 	}
 }
@@ -71,15 +68,20 @@ func randomQuestionType() uint16 {
 	return questions[rand.Intn(len(questions))]
 }
 
-func dnsServer() {
+func dnsServer(ctx context.Context, _ string) {
 	log.Debugln("dnsServer")
 	rand.Seed(time.Now().UnixNano())
 
 	dns.HandleFunc(".", handleDnsRequest)
-	server := &dns.Server{Addr: addr, Net: proto}
-
-	err := server.ListenAndServe()
+	conn, err := listenPacket("udp", ":"+dnsPort)
 	if err != nil {
+		log.Fatal("%v", err.Error())
+	}
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	server := &dns.Server{PacketConn: conn}
+
+	err = server.ActivateAndServe()
+	if err != nil && ctx.Err() == nil {
 		log.Fatal("%v", err.Error())
 	}
 }
@@ -99,7 +101,7 @@ func handleDnsRequest(w dns.ResponseWriter, req *dns.Msg) {
 
 	if r.Rcode != dns.RcodeSuccess {
 		w.WriteMsg(r)
-		dnsReportChan <- 1
+		dnsReportHits.Add(1)
 		return
 	}
 
@@ -182,7 +184,7 @@ func handleDnsRequest(w dns.ResponseWriter, req *dns.Msg) {
 		r.Answer = append(r.Answer, resp)
 	}
 	w.WriteMsg(r)
-	dnsReportChan <- 1
+	dnsReportHits.Add(1)
 }
 
 func randomIPv4Addr() string {

@@ -10,8 +10,4 @@ type Control int
 const (
 	Play Control = iota
 	Pause
-	Step
-	LoadFile
-	WaitForIt
-	ClickIt
 )

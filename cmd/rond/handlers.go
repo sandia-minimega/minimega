@@ -5,12 +5,17 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"io/ioutil"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/ron"
@@ -18,7 +23,11 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-var filter *ron.Filter
+// filter applies to the commands of every client of the command socket.
+var filter atomic.Pointer[ron.Filter]
+
+// checkpointInterval is how often checkpoint looks for new check-ins.
+var checkpointInterval = 10 * time.Second
 
 // wrapCLI wraps handlers that return a single response. This greatly reduces
 // boilerplate code with minicli handlers.
@@ -69,13 +78,13 @@ var cliHandlers = []minicli.Handler{
 			arg := c.StringArgs["filter"]
 
 			if c.BoolArgs["clear"] {
-				filter = nil
+				filter.Store(nil)
 			} else if arg == "" {
-				resp.Response = fmt.Sprintf("%#v", filter)
+				resp.Response = fmt.Sprintf("%#v", filter.Load())
 			} else if f, err := parseFilter(arg); err != nil {
 				return err
 			} else {
-				filter = f
+				filter.Store(f)
 			}
 
 			return nil
@@ -90,7 +99,7 @@ var cliHandlers = []minicli.Handler{
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			rond.NewCommand(&ron.Command{
 				Command:    c.ListArgs["command"],
-				Filter:     filter,
+				Filter:     filter.Load(),
 				Background: c.BoolArgs["bg"],
 			})
 
@@ -106,7 +115,7 @@ var cliHandlers = []minicli.Handler{
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			rond.NewCommand(&ron.Command{
 				Command:    c.ListArgs["command"],
-				Filter:     filter,
+				Filter:     filter.Load(),
 				Background: c.BoolArgs["bg-once"],
 				Once:       true,
 			})
@@ -149,10 +158,13 @@ var cliHandlers = []minicli.Handler{
 			if err != nil {
 				return err
 			}
+			if pid == 0 || pid < -1 {
+				return fmt.Errorf("invalid PID: `%v`", pid)
+			}
 
 			rond.NewCommand(&ron.Command{
 				PID:    pid,
-				Filter: filter,
+				Filter: filter.Load(),
 			})
 
 			return nil
@@ -164,9 +176,13 @@ var cliHandlers = []minicli.Handler{
 			"killall <name>",
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
+			if c.StringArgs["name"] == "" {
+				return errors.New("empty process name")
+			}
+
 			rond.NewCommand(&ron.Command{
 				KillAll: c.StringArgs["name"],
-				Filter:  filter,
+				Filter:  filter.Load(),
 			})
 
 			return nil
@@ -184,7 +200,7 @@ Send one or more files. Supports globs such as:
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			cmd := &ron.Command{
-				Filter: filter,
+				Filter: filter.Load(),
 			}
 
 			arg := c.StringArgs["file"]
@@ -193,7 +209,7 @@ Send one or more files. Supports globs such as:
 			}
 			arg = filepath.Clean(arg)
 
-			if !strings.HasPrefix(arg, *f_path) {
+			if rel, err := filepath.Rel(*f_path, arg); err != nil || !filepath.IsLocal(rel) {
 				return fmt.Errorf("can only send files from %v", *f_path)
 			}
 
@@ -222,7 +238,7 @@ Send one or more files. Supports globs such as:
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
 			cmd := &ron.Command{
-				Filter: filter,
+				Filter: filter.Load(),
 			}
 			cmd.FilesRecv = append(cmd.FilesRecv, c.StringArgs["file"])
 
@@ -244,12 +260,7 @@ Send one or more files. Supports globs such as:
 
 			commands := rond.GetCommands()
 
-			var ids []int
-			for id := range commands {
-				ids = append(ids, id)
-			}
-
-			for _, id := range ids {
+			for _, id := range slices.Sorted(maps.Keys(commands)) {
 				v := commands[id]
 
 				row := []string{
@@ -285,25 +296,44 @@ Send one or more files. Supports globs such as:
 			"checkpoint",
 		},
 		Call: wrapCLI(func(c *minicli.Command, resp *minicli.Response) error {
-			clients := rond.Clients()
+			clients := slices.Sorted(maps.Keys(rond.GetClients()))
 
 			// echo -n is pretty close to a no-op...
-			id := rond.NewCommand(&ron.Command{
+			cmd := &ron.Command{
 				Command: []string{"echo", "-n"},
-			})
+			}
+			id := rond.NewCommand(cmd)
 
 			for {
 				log.Info("waiting for clients to check in for command %v", id)
 
+				// "clear commands" restarts the IDs, so compare the serial
 				c := rond.GetCommand(id)
-				if c != nil && len(c.CheckedIn) == clients {
-					break
+				if c == nil || c.Serial != cmd.Serial {
+					return fmt.Errorf("command %v was cleared", id)
 				}
 
-				time.Sleep(10 * time.Second)
-			}
+				waiting := false
+				var gone []string
+				for _, uuid := range clients {
+					if slices.Contains(c.CheckedIn, uuid) {
+						continue
+					}
+					if rond.HasClient(uuid) {
+						waiting = true
+					} else {
+						gone = append(gone, uuid)
+					}
+				}
+				if !waiting && len(gone) > 0 {
+					return fmt.Errorf("clients left and did not check in: %v", strings.Join(gone, ", "))
+				}
+				if !waiting {
+					return nil
+				}
 
-			return nil
+				time.Sleep(checkpointInterval)
+			}
 		}),
 	},
 	{
@@ -328,9 +358,7 @@ Send one or more files. Supports globs such as:
 
 				ids = append(ids, id)
 			} else {
-				for id := range rond.GetCommands() {
-					ids = append(ids, id)
-				}
+				ids = slices.Sorted(maps.Keys(rond.GetCommands()))
 			}
 
 			// top level directory for responses
@@ -342,22 +370,29 @@ Send one or more files. Supports globs such as:
 
 				// should contain directory for each UUID
 				uuids, err := ioutil.ReadDir(dir)
-				if err != nil {
+				if errors.Is(err, fs.ErrNotExist) && c.StringArgs["id"] == "" {
+					// no client has responded to this command
+					continue
+				} else if err != nil {
 					return err
 				}
 
 				for _, uuid := range uuids {
 					dir := filepath.Join(dir, uuid.Name())
 
-					// should contain output files
-					files, err := ioutil.ReadDir(dir)
-					if err != nil {
-						return err
-					}
+					// read each output file and add a row for it. A file that
+					// the client sent can be in a subdirectory.
+					err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+						if err != nil || d.IsDir() {
+							return err
+						}
 
-					// read each output file and add a row for it
-					for _, f := range files {
-						data, err := ioutil.ReadFile(filepath.Join(dir, f.Name()))
+						name, err := filepath.Rel(dir, path)
+						if err != nil {
+							return err
+						}
+
+						data, err := ioutil.ReadFile(path)
 						if err != nil {
 							return err
 						}
@@ -365,11 +400,15 @@ Send one or more files. Supports globs such as:
 						row := []string{
 							strconv.Itoa(id),
 							uuid.Name(),
-							f.Name(),
+							name,
 							string(data),
 						}
 
 						resp.Tabular = append(resp.Tabular, row)
+						return nil
+					})
+					if err != nil {
+						return err
 					}
 				}
 			}

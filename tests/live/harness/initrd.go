@@ -9,7 +9,38 @@ import (
 	"compress/gzip"
 	"fmt"
 	"os"
+	"path/filepath"
+	"testing"
 )
+
+// StageCourseImages gives the live guest image the image names of the training
+// course. The minirouter initrd has the router role in a file, since the
+// course scripts set no kernel arguments.
+func StageCourseImages(t testing.TB) {
+	t.Helper()
+
+	kernel := filepath.Join(MMFiles, "live", "live.kernel")
+	initrd := filepath.Join(MMFiles, "live", "live.initrd")
+
+	link := func(src, name string) {
+		dst := filepath.Join(MMFiles, name)
+		os.Remove(dst)
+		if err := os.Link(src, dst); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(dst) })
+	}
+
+	link(kernel, "miniccc.kernel")
+	link(initrd, "miniccc.initrd")
+	link(kernel, "minirouter.kernel")
+
+	router := filepath.Join(MMFiles, "minirouter.initrd")
+	if err := InitrdWithFile(initrd, router, "etc/live.role", []byte("router\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(router) })
+}
 
 // InitrdWithFile writes dst as a copy of the initrd src with one more file,
 // name, that holds data. The kernel unpacks each archive of an initramfs in

@@ -28,9 +28,6 @@ type Response struct {
 type Conn struct {
 	url string
 
-	// first error encountered
-	err error
-
 	conn net.Conn
 
 	// lock so we don't try to use enc/dec for concurrent Runs
@@ -78,7 +75,8 @@ func (c *Conn) Run(cmd string) chan *Response {
 
 	err := c.enc.Encode(Request{Command: cmd})
 	if err != nil {
-		c.err = fmt.Errorf("local command gob encode: %v", err)
+		log.Error("local command encode: %v", err)
+		c.lock.Unlock()
 
 		// see above
 		close(out)
@@ -94,11 +92,12 @@ func (c *Conn) Run(cmd string) chan *Response {
 			var r Response
 			if err := c.dec.Decode(&r); err != nil {
 				if err == io.EOF {
-					c.err = errors.New("server disconnected")
+					// quit stops the server without a response
+					log.Warn("server disconnected")
 					return
 				}
 
-				c.err = fmt.Errorf("local command gob decode: %v", err)
+				log.Error("local command decode: %v", err)
 				return
 			}
 
@@ -115,9 +114,20 @@ func (c *Conn) Run(cmd string) chan *Response {
 	return out
 }
 
-// Run a command and print the response.
-func (c *Conn) RunAndPrint(cmd string, page bool) {
+var (
+	errCommand    = errors.New("command returned an error")
+	errDisconnect = errors.New("server disconnected")
+)
+
+// Run a command and print the response. Returns errCommand if it printed an
+// error, or errDisconnect if the last response did not arrive.
+func (c *Conn) RunAndPrint(cmd string, page bool) error {
+	var res error
+	done := cmd == "" // Run sends nothing for an empty command
+
 	for resp := range c.Run(cmd) {
+		done = !resp.More
+
 		if page && c.Pager != nil {
 			c.Pager.Page(resp.Rendered)
 		} else if resp.Rendered != "" {
@@ -126,6 +136,12 @@ func (c *Conn) RunAndPrint(cmd string, page bool) {
 
 		if err := resp.Resp.Error(); err != "" {
 			fmt.Fprintln(os.Stderr, err)
+			res = errCommand
 		}
 	}
+
+	if !done {
+		return errDisconnect
+	}
+	return res
 }

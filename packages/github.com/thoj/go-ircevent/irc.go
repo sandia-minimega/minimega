@@ -47,7 +47,7 @@ func (irc *Connection) HitCallback(fn func()) {
 }
 
 // Read data from a connection. To be used as a goroutine.
-func (irc *Connection) readLoop() {
+func (irc *Connection) readLoop(l *link) {
 	defer irc.Done()
 	br := bufio.NewReaderSize(irc.socket, 512)
 
@@ -55,7 +55,7 @@ func (irc *Connection) readLoop() {
 
 	for {
 		select {
-		case <-irc.end:
+		case <-l.end:
 			return
 		default:
 			// Set a read deadline based on the combined timeout and ping frequency
@@ -74,6 +74,7 @@ func (irc *Connection) readLoop() {
 			}
 
 			if err != nil {
+				l.close()
 				errChan <- err
 				return
 			}
@@ -86,8 +87,8 @@ func (irc *Connection) readLoop() {
 			irc.lastMessage = time.Now()
 			irc.Unlock()
 			event, err := parseToEvent(msg)
-			event.Connection = irc
 			if err == nil {
+				event.Connection = irc
 				/* XXX: len(args) == 0: args should be empty */
 				irc.RunCallbacks(event)
 			}
@@ -131,14 +132,14 @@ func parseToEvent(msg string) (*Event, error) {
 }
 
 // Loop to write to a connection. To be used as a goroutine.
-func (irc *Connection) writeLoop() {
+func (irc *Connection) writeLoop(l *link) {
 	defer irc.Done()
 	errChan := irc.ErrorChan()
 	for {
 		select {
-		case <-irc.end:
+		case <-l.end:
 			return
-		case b, ok := <-irc.pwrite:
+		case b, ok := <-l.pwrite:
 			if !ok || b == "" || irc.socket == nil {
 				return
 			}
@@ -158,6 +159,7 @@ func (irc *Connection) writeLoop() {
 			irc.socket.SetWriteDeadline(zero)
 
 			if err != nil {
+				l.close()
 				errChan <- err
 				return
 			}
@@ -165,9 +167,22 @@ func (irc *Connection) writeLoop() {
 	}
 }
 
+// send puts line in the queue of the connection. It gives up when the
+// connection ends, and when there is none.
+func (irc *Connection) send(line string) {
+	l := irc.current()
+	if l == nil {
+		return
+	}
+	select {
+	case l.pwrite <- line:
+	case <-l.end:
+	}
+}
+
 // Pings the server if we have not received any messages for 5 minutes
 // to keep the connection alive. To be used as a goroutine.
-func (irc *Connection) pingLoop() {
+func (irc *Connection) pingLoop(l *link) {
 	defer irc.Done()
 	ticker := time.NewTicker(1 * time.Minute) // Tick every minute for monitoring
 	ticker2 := time.NewTicker(irc.PingFreq)   // Tick at the ping frequency.
@@ -183,12 +198,14 @@ func (irc *Connection) pingLoop() {
 			irc.SendRawf("PING %d", time.Now().UnixNano())
 			//Try to recapture nickname if it's not as configured.
 			irc.Lock()
-			if irc.nick != irc.nickcurrent {
-				irc.nickcurrent = irc.nick
-				irc.SendRawf("NICK %s", irc.nick)
-			}
+			nick := irc.nick
+			lost := nick != irc.nickcurrent
+			irc.nickcurrent = nick
 			irc.Unlock()
-		case <-irc.end:
+			if lost {
+				irc.SendRawf("NICK %s", nick)
+			}
+		case <-l.end:
 			ticker.Stop()
 			ticker2.Stop()
 			return
@@ -207,7 +224,7 @@ func (irc *Connection) Loop() {
 	errChan := irc.ErrorChan()
 	for !irc.isQuitting() {
 		err := <-errChan
-		close(irc.end)
+		irc.current().close()
 		irc.Wait()
 		for !irc.isQuitting() {
 			log.Debug("Error, disconnected: %s\n", err)
@@ -241,19 +258,19 @@ func (irc *Connection) Quit() {
 // Use the connection to join a given channel.
 // RFC 1459 details: https://tools.ietf.org/html/rfc1459#section-4.2.1
 func (irc *Connection) Join(channel string) {
-	irc.pwrite <- fmt.Sprintf("JOIN %s\r\n", channel)
+	irc.send(fmt.Sprintf("JOIN %s\r\n", channel))
 }
 
 // Leave a given channel.
 // RFC 1459 details: https://tools.ietf.org/html/rfc1459#section-4.2.2
 func (irc *Connection) Part(channel string) {
-	irc.pwrite <- fmt.Sprintf("PART %s\r\n", channel)
+	irc.send(fmt.Sprintf("PART %s\r\n", channel))
 }
 
 // Send a notification to a nickname. This is similar to Privmsg but must not receive replies.
 // RFC 1459 details: https://tools.ietf.org/html/rfc1459#section-4.4.2
 func (irc *Connection) Notice(target, message string) {
-	irc.pwrite <- fmt.Sprintf("NOTICE %s :%s\r\n", target, message)
+	irc.send(fmt.Sprintf("NOTICE %s :%s\r\n", target, message))
 }
 
 // Send a formated notification to a nickname.
@@ -265,7 +282,7 @@ func (irc *Connection) Noticef(target, format string, a ...interface{}) {
 // Send (action) message to a target (channel or nickname).
 // No clear RFC on this one...
 func (irc *Connection) Action(target, message string) {
-	irc.pwrite <- fmt.Sprintf("PRIVMSG %s :\001ACTION %s\001\r\n", target, message)
+	irc.send(fmt.Sprintf("PRIVMSG %s :\001ACTION %s\001\r\n", target, message))
 }
 
 // Send formatted (action) message to a target (channel or nickname).
@@ -276,7 +293,7 @@ func (irc *Connection) Actionf(target, format string, a ...interface{}) {
 // Send (private) message to a target (channel or nickname).
 // RFC 1459 details: https://tools.ietf.org/html/rfc1459#section-4.4.1
 func (irc *Connection) Privmsg(target, message string) {
-	irc.pwrite <- fmt.Sprintf("PRIVMSG %s :%s\r\n", target, message)
+	irc.send(fmt.Sprintf("PRIVMSG %s :%s\r\n", target, message))
 }
 
 // Send formated string to specified target (channel or nickname).
@@ -292,7 +309,7 @@ func (irc *Connection) Kick(user, channel, msg string) {
 		cmd.WriteString(fmt.Sprintf(" :%s", msg))
 	}
 	cmd.WriteString("\r\n")
-	irc.pwrite <- cmd.String()
+	irc.send(cmd.String())
 }
 
 // Kick all <users> from <channel> with <msg>. For no message, pass
@@ -304,12 +321,12 @@ func (irc *Connection) MultiKick(users []string, channel string, msg string) {
 		cmd.WriteString(fmt.Sprintf(" :%s", msg))
 	}
 	cmd.WriteString("\r\n")
-	irc.pwrite <- cmd.String()
+	irc.send(cmd.String())
 }
 
 // Send raw string.
 func (irc *Connection) SendRaw(message string) {
-	irc.pwrite <- message + "\r\n"
+	irc.send(message + "\r\n")
 }
 
 // Send raw formated string.
@@ -320,7 +337,9 @@ func (irc *Connection) SendRawf(format string, a ...interface{}) {
 // Set (new) nickname.
 // RFC 1459 details: https://tools.ietf.org/html/rfc1459#section-4.1.2
 func (irc *Connection) Nick(n string) {
+	irc.Lock()
 	irc.nick = n
+	irc.Unlock()
 	irc.SendRawf("NICK %s", n)
 }
 
@@ -369,13 +388,14 @@ func (irc *Connection) Disconnect() {
 	if irc.socket != nil {
 		irc.socket.Close()
 	}
-	close(irc.end)
+	if l := irc.current(); l != nil {
+		l.close()
+	}
 	irc.ErrorChan() <- ErrDisconnected
 }
 
 // Reconnect to a server using the current connection.
 func (irc *Connection) Reconnect() error {
-	irc.end = make(chan struct{})
 	return irc.Connect(irc.Server)
 }
 
@@ -409,7 +429,10 @@ func (irc *Connection) Connect(server string) error {
 	if !((port >= 0) && (port <= 65535)) {
 		return errors.New("port number outside valid range")
 	}
-	if len(irc.nick) == 0 {
+	irc.Lock()
+	nick := irc.nick
+	irc.Unlock()
+	if len(nick) == 0 {
 		return errors.New("empty 'nick'")
 	}
 	if len(irc.user) == 0 {
@@ -429,22 +452,25 @@ func (irc *Connection) Connect(server string) error {
 	irc.stopped = false
 	log.Debug("Connected to %s (%s)\n", irc.Server, irc.socket.RemoteAddr())
 
-	irc.pwrite = make(chan string, 10)
+	l := &link{pwrite: make(chan string, 10), end: make(chan struct{})}
+	irc.Lock()
+	irc.link = l
+	irc.Unlock()
 	irc.Error = make(chan error, 2)
 	irc.Add(3)
-	go irc.readLoop()
-	go irc.writeLoop()
-	go irc.pingLoop()
+	go irc.readLoop(l)
+	go irc.writeLoop(l)
+	go irc.pingLoop(l)
 	if len(irc.Password) > 0 {
-		irc.pwrite <- fmt.Sprintf("PASS %s\r\n", irc.Password)
+		irc.send(fmt.Sprintf("PASS %s\r\n", irc.Password))
 	}
 
 	resChan := make(chan *SASLResult)
 	if irc.UseSASL {
 		irc.setupSASLCallbacks(resChan)
-		irc.pwrite <- fmt.Sprintf("CAP LS\r\n")
+		irc.send(fmt.Sprintf("CAP LS\r\n"))
 		// request SASL
-		irc.pwrite <- fmt.Sprintf("CAP REQ :sasl\r\n")
+		irc.send(fmt.Sprintf("CAP REQ :sasl\r\n"))
 		// if sasl request doesn't complete in 15 seconds, close chan and timeout
 		select {
 		case res := <-resChan:
@@ -457,8 +483,11 @@ func (irc *Connection) Connect(server string) error {
 			return errors.New("SASL setup timed out. This shouldn't happen.")
 		}
 	}
-	irc.pwrite <- fmt.Sprintf("NICK %s\r\n", irc.nick)
-	irc.pwrite <- fmt.Sprintf("USER %s 0.0.0.0 0.0.0.0 :%s\r\n", irc.user, irc.user)
+	irc.Lock()
+	nick = irc.nick
+	irc.Unlock()
+	irc.send(fmt.Sprintf("NICK %s\r\n", nick))
+	irc.send(fmt.Sprintf("USER %s 0.0.0.0 0.0.0.0 :%s\r\n", irc.user, irc.user))
 	return nil
 }
 
@@ -478,7 +507,6 @@ func IRC(nick, user string) *Connection {
 		nick:        nick,
 		nickcurrent: nick,
 		user:        user,
-		end:         make(chan struct{}),
 		Version:     VERSION,
 		KeepAlive:   4 * time.Minute,
 		Timeout:     1 * time.Minute,

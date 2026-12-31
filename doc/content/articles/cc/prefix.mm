@@ -7,5 +7,8 @@ cc exec uname -a
 clear cc prefix
 cc commands
 
+# wait for the responses: clients check in every five seconds
+shell sleep 10
+
 # read the responses for every command with the prefix
 cc responses inventory

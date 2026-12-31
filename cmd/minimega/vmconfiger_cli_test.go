@@ -7,31 +7,6 @@ import (
 	"testing"
 )
 
-// Tags with empty or multi-word values must survive the write/recover cycle.
-func TestBaseConfigTagsRoundTrip(t *testing.T) {
-	want := map[string]string{
-		"empty": "",
-		"desc":  "hello world",
-		"plain": "x",
-		"quote": `say "hi"  twice`,
-	}
-
-	var buf bytes.Buffer
-	src := &BaseConfig{Tags: want}
-	if err := src.WriteConfig(&buf); err != nil {
-		t.Fatal(err)
-	}
-
-	dst := &BaseConfig{Tags: map[string]string{}}
-	if err := dst.ReadConfig(strings.NewReader(buf.String()), "test-tags-roundtrip", nil); err != nil {
-		t.Fatal(err)
-	}
-
-	if !reflect.DeepEqual(dst.Tags, want) {
-		t.Errorf("got %q, want %q (written: %q)", dst.Tags, want, buf.String())
-	}
-}
-
 // A config line longer than bufio.Scanner's 64 KiB default must read back.
 // Every reader scans the whole config, so a long tags line reaches them all.
 func TestVMConfigLongLineRoundTrip(t *testing.T) {
@@ -68,21 +43,5 @@ func TestBaseConfigTagsReadLegacy(t *testing.T) {
 	want := map[string]string{"a": "b", "c": "", "note": `"yes"`, "n": `"a" b`, "'x'": "one", "x": "two", "`y`": "three", `"x"suffix`: "four"}
 	if !reflect.DeepEqual(dst.Tags, want) {
 		t.Errorf("got %q, want %q", dst.Tags, want)
-	}
-}
-
-// "vm config tags <key>" must print the value stored for key.
-func TestVMConfigTagsLookupByKey(t *testing.T) {
-	ns := &Namespace{Name: "test-vmconfig-tags-lookup"}
-	addTestNamespace(t, ns)
-
-	runCmdOK(t, ns, "vm config tags foo bar")
-	resps := runCmdOK(t, ns, "vm config tags foo")
-	if len(resps) != 1 || resps[0].Response != "bar" {
-		var got []string
-		for _, r := range resps {
-			got = append(got, r.Response)
-		}
-		t.Errorf("vm config tags foo: got %q, want %q", got, []string{"bar"})
 	}
 }

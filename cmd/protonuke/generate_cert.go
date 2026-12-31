@@ -25,7 +25,6 @@ import (
 
 var (
 	validFor = time.Duration(365 * 24 * time.Hour)
-	isCA     = false
 	rsaBits  = 1024
 )
 
@@ -67,11 +66,6 @@ func generateCerts() (string, string) {
 	}
 
 	template.DNSNames = append(template.DNSNames, host)
-
-	if isCA {
-		template.IsCA = true
-		template.KeyUsage |= x509.KeyUsageCertSign
-	}
 
 	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
 	if err != nil {

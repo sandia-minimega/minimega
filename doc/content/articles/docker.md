@@ -56,6 +56,7 @@ docker run -d \
   --name minimega \
   --hostname minimega \
   --privileged \
+  --stop-timeout 60 \
   -p 9000:9000/udp \
   -p 9001:9001 \
   -v /dev:/dev \
@@ -71,6 +72,8 @@ Why each part is there:
 
 - `--privileged`: Open vSwitch, QEMU with `/dev/kvm`, tap devices, mounts for
   file injection and cgroups for containers all happen inside the container.
+- `--stop-timeout 60`: minimega gets 60 seconds to stop its VMs. Without the
+  flag, Docker kills the container 10 seconds after the shutdown signal.
 - `-v /dev:/dev` and `-v /lib/modules:/lib/modules:ro`: the host's devices
   and kernel modules, so the container can use and load `kvm`, `openvswitch`
   and `nbd`.

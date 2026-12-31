@@ -40,7 +40,7 @@ minimega[foo]$
 From then on, commands apply to resources that belong to `foo`. In a cluster, a
 new namespace contains every node in the mesh except the local node, which
 minimega treats as the head node. If the mesh has no peers, the namespace
-contains only the local node.
+contains only the local node. The names `all`, `.`, and `..` are reserved.
 
 `clear namespace` returns to the default namespace without deleting anything:
 
@@ -74,7 +74,9 @@ minimega[minimega]$ .columns name,state namespace foo vm info
     It kills the VMs of the namespace, stops its captures, deletes its VLAN
     aliases and host taps, and tears down any `ns bridge` that the namespace
     created. `clear namespace all` destroys every namespace, and minimega
-    recreates the default namespace empty.
+    recreates the default namespace empty. `clear all` runs
+    `clear namespace all`, so it kills every VM on every node in the mesh,
+    including the VMs of other users.
 
 ## The `ns` command
 
@@ -196,6 +198,9 @@ minimega$ ns schedule
 
 You can move only named VMs, because VMs that you launch by count
 (`vm launch kvm 4`) get their names at launch.
+
+The edited placement applies to the next launch only. `ns flush`,
+`ns del-hosts`, and a `vm launch` that adds VMs discard it.
 
 ### Private bridges
 

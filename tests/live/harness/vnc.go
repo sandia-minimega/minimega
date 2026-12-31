@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -87,9 +88,8 @@ func KBFile(text string, delay time.Duration) (string, error) {
 // VNC is an RFB 3.8 client connection with no security and a 32-bit true
 // color pixel format.
 type VNC struct {
-	rw     io.ReadWriteCloser
+	rw     net.Conn
 	r      *bufio.Reader
-	ws     *websocket.Conn // nil when the connection is not a websocket
 	Width  uint16
 	Height uint16
 	Name   string
@@ -120,13 +120,12 @@ func DialVNC(vm string) (*VNC, error) {
 	if err != nil {
 		return nil, err
 	}
-	v.ws = ws
 	return v, ws.SetDeadline(time.Time{})
 }
 
 // NewVNC completes the RFB 3.8 handshake on rw and sets the pixel format. It
 // closes rw on an error.
-func NewVNC(rw io.ReadWriteCloser) (*VNC, error) {
+func NewVNC(rw net.Conn) (*VNC, error) {
 	v := &VNC{rw: rw, r: bufio.NewReader(rw)}
 	if err := v.handshake(); err != nil {
 		rw.Close()
@@ -275,12 +274,10 @@ type FBUpdate struct {
 // ReadUpdate reads server messages until a FramebufferUpdate, or until the
 // timeout.
 func (v *VNC) ReadUpdate(timeout time.Duration) (FBUpdate, error) {
-	if v.ws != nil {
-		if err := v.ws.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-			return FBUpdate{}, err
-		}
-		defer v.ws.SetReadDeadline(time.Time{})
+	if err := v.rw.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return FBUpdate{}, err
 	}
+	defer v.rw.SetReadDeadline(time.Time{})
 
 	m := newServerMessages(v.r)
 	for {
@@ -334,6 +331,9 @@ func (m *serverMessages) next() (FBUpdate, bool, error) {
 				return u, false, err
 			}
 			w, h := int(binary.BigEndian.Uint16(rh[4:])), int(binary.BigEndian.Uint16(rh[6:]))
+			if w*h > 1<<26 { // 8192x8192
+				return u, false, fmt.Errorf("rectangle %d has %dx%d pixels", i, w, h)
+			}
 			switch enc := int32(binary.BigEndian.Uint32(rh[8:])); enc {
 			case EncodingRaw:
 				px, err := read(w * h * 4)
@@ -456,8 +456,8 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 			}
 			return 0, c.err
 		}
-		if c.left == 0 {
-			c.err = errors.New("chunk with no data")
+		if c.left <= 0 {
+			c.left, c.err = 0, errors.New("chunk with no data")
 			return 0, c.err
 		}
 	}

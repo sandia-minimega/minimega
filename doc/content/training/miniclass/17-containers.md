@@ -222,7 +222,9 @@ matter:
 .columns name,state,ip,cc_active .filter type=container vm info
 ```
 
-Every container has an address in its network and a live `cc` connection.
+Every container has an address in its network and a live `cc` connection. On a
+small host, the last containers take a minute or two, so run the command again
+if an address is missing.
 `host` shows what the containers cost, which is a fraction of what a hundred
 KVM guests use:
 

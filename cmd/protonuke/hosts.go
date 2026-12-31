@@ -13,11 +13,20 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+// maxHostBits limits a subnet to the size of 10.0.0.0/8, since every address
+// is held in memory.
+const maxHostBits = 24
+
 // Based on http://play.golang.org/p/m8TNTtygK0
 func enumerateCIDR(s string) ([]string, error) {
 	ip, ipnet, err := net.ParseCIDR(s)
 	if err != nil {
 		return nil, err
+	}
+
+	ones, bits := ipnet.Mask.Size()
+	if bits-ones > maxHostBits {
+		return nil, fmt.Errorf("subnet %v is too large, the limit is /%v", s, bits-maxHostBits)
 	}
 
 	var broadcast net.IP
@@ -28,7 +37,8 @@ func enumerateCIDR(s string) ([]string, error) {
 	res := []string{}
 
 	for ip := ip.Mask(ipnet.Mask); ipnet.Contains(ip); inc(ip) {
-		if !ip.Equal(ipnet.IP) && !ip.Equal(broadcast) {
+		// a subnet of 1 or 2 addresses has no network or broadcast address
+		if bits-ones < 2 || !ip.Equal(ipnet.IP) && !ip.Equal(broadcast) {
 			res = append(res, ip.String())
 		}
 	}

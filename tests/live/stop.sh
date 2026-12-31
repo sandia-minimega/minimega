@@ -4,7 +4,8 @@
 # rights in this software.
 #
 # Check that the containers of minimega stop with minimega on a cgroup v2 host:
-# when minimega stops, and when it is killed. minimega runs from a Docker image,
+# when minimega stops, and when it is killed. Also check that a restarted
+# minimega can launch containers again. minimega runs from a Docker image,
 # with a private cgroup namespace or with --cgroupns host, or as the
 # minimega.service of an installed deb or rpm package.
 #
@@ -15,16 +16,20 @@
 # Each mode launches three containers, pauses one of them, and checks that
 # their cgroups are below the cgroup of the Docker container or of the service.
 # It then stops minimega (docker stop, systemctl stop) and checks that no
-# process of a container is left and that the cgroup is gone, and does the same
-# once more with SIGKILL to minimega. The containers run sleep from a small
+# process of a container is left and that the cgroup is gone. Then it restarts
+# minimega (docker start, systemctl start) on the same base directory, and
+# checks that minimega has no VM and launches the three containers again. It
+# does the same once more with SIGKILL to minimega, which leaves the
+# directories, overlays, and network namespace links of its containers for the
+# restart with -force to remove. The containers run sleep from a small
 # filesystem copied from the host.
 #
 # Requirements: Linux with cgroup v2, root, and Docker (docker modes, which also
 # need the openvswitch kernel module), or systemd and the installed package
 # (systemd mode). The systemd mode starts and stops minimega.service with a
-# drop-in that sets its base directory, and leaves it stopped. Do not start
-# containers with another minimega while the check runs: the cleanup kills
-# every container of minimega on the host.
+# drop-in that sets its base directory and a stop timeout of 5 seconds, and
+# leaves it stopped. Do not start containers with another minimega while the
+# check runs: the cleanup kills every container of minimega on the host.
 #
 # Environment:
 #   LIVE_IMAGE        image for the docker modes (default: the argument after
@@ -38,8 +43,9 @@ MODE="${1:-}"
 IMAGE="${2:-${LIVE_IMAGE:-minimega:dev}}"
 CONTAINER=minimega-stop
 UNIT=minimega.service
-MM_BASE=/tmp/minimega-stop
-ROOTFS="${MM_BASE}/files/rootfs"
+WORK=/tmp/minimega-stop
+MM_BASE="${WORK}/base"
+ROOTFS="${WORK}/rootfs"
 CGROUP=/sys/fs/cgroup
 
 log() { echo "==> [$(date +%H:%M:%S)] $*"; }
@@ -126,15 +132,15 @@ cleanup() {
         docker rm -f "${CONTAINER}" >/dev/null 2>&1
     fi
     reap
-    rm -rf "${MM_BASE}"
+    rm -rf "${WORK}"
 }
 
 # Only containers of this run may be in cgroups of minimega, because reap kills
 # whatever is in them.
 [[ -z "$(container_cgroups)" ]] || die "containers of another minimega are running"
-# Create MM_BASE here, not with mkdir -p: the files that this script copies into
+# Create WORK here, not with mkdir -p: the files that this script copies into
 # it as root must not go to a directory that another user made.
-mkdir -m 0700 "${MM_BASE}" || die "unable to create ${MM_BASE}"
+mkdir -m 0700 "${WORK}" || die "unable to create ${WORK}"
 trap cleanup EXIT
 
 # The containers run sleep from the host: copy it, a shell, and their libraries.
@@ -155,17 +161,25 @@ if [[ "${MODE}" == "systemd" ]]; then
     printf 'MM_BASE=%s\nMM_FILEPATH=%s\nMM_LOGFILE=%s\nMM_LOGLEVEL=debug\n' \
         "${MM_BASE}" "${MM_BASE}/files" "${ARTIFACTS}/minimega.log" > "${ENVFILE}"
     mkdir -p "$(dirname "${DROPIN}")"
-    printf '[Service]\nEnvironmentFile=%s\n' "${ENVFILE}" > "${DROPIN}"
+    # A container's init ignores SIGTERM. After minimega crashes, systemd kills
+    # the init only when TimeoutStopSec ends, and the unit's value outlasts the check.
+    printf '[Service]\nEnvironmentFile=%s\nTimeoutStopSec=5\n' "${ENVFILE}" > "${DROPIN}"
     systemctl daemon-reload
     systemctl show -p Delegate -p KillMode "${UNIT}"
 else
     log "Docker cgroup driver: $(docker info -f '{{.CgroupDriver}}')"
 fi
 
-# start_minimega starts minimega and waits for its command socket
+# start_minimega starts or restarts minimega and waits until it is up
 start_minimega() {
     if [[ "${MODE}" == "systemd" ]]; then
+        # also resets the start rate limit
+        systemctl reset-failed "${UNIT}" 2>/dev/null
         systemctl start "${UNIT}" || return 1
+    elif docker inspect "${CONTAINER}" >/dev/null 2>&1; then
+        # Docker does not start a container that it still sees as running
+        timeout 30 docker wait "${CONTAINER}" >/dev/null
+        docker start "${CONTAINER}" >/dev/null || return 1
     else
         local cgroupns=private
         [[ "${MODE}" == "docker-host-cgroupns" ]] && cgroupns=host
@@ -179,7 +193,7 @@ start_minimega() {
             -v /dev:/dev \
             -v /lib/modules:/lib/modules:ro \
             -v "${ARTIFACTS}:/var/log/minimega" \
-            -v "${MM_BASE}:${MM_BASE}" \
+            -v "${WORK}:${WORK}" \
             -e MM_BASE="${MM_BASE}" \
             -e MM_FILEPATH="${MM_BASE}/files" \
             -e MM_LOGFILE=/var/log/minimega/minimega.log \
@@ -187,11 +201,23 @@ start_minimega() {
             "${IMAGE}" >/dev/null || return 1
     fi
 
+    wait_minimega
+}
+
+# up succeeds when minimega answers on its command socket and, with systemd, the
+# unit's ExecStartPost commands have finished
+up() {
+    [[ "${MODE}" != "systemd" ]] || systemctl is-active -q "${UNIT}" || return 1
+    mm version
+}
+
+# wait_minimega waits up to 60 seconds until minimega is up
+wait_minimega() {
     for _ in $(seq 1 60); do
-        mm version >/dev/null 2>&1 && return 0
+        up >/dev/null 2>&1 && return 0
         sleep 1
     done
-    mm version
+    up
 }
 
 # daemon_pid prints the host PID of minimega, or of the entrypoint of its Docker container
@@ -257,19 +283,19 @@ frozen() {
 
 # --- run ---------------------------------------------------------------------
 
-# run <stop|kill> launches containers, stops minimega with it, and checks
-run() {
-    local how=$1 top pid own dirs pids d
-
-    log "${MODE}: starting minimega"
-    start_minimega || die "minimega did not start"
+# launch <name> launches three containers, pauses one of them, and checks their
+# processes and cgroups. It sets top, the cgroup of the service or the Docker
+# container, and pids, the processes of the containers. <name> goes into the
+# log file names.
+launch() {
+    local name=$1 pid own dirs d
 
     log "${MODE}: launching containers"
     mm vm config filesystem "${ROOTFS}" &&
         mm vm launch container stop[0-2] &&
         mm vm start all &&
         mm vm stop stop2 || die "unable to launch the containers"
-    mm .columns id,name,state vm info | tee "${ARTIFACTS}/vm-info-${how}.txt"
+    mm .columns id,name,state vm info | tee "${ARTIFACTS}/vm-info-${name}.txt"
 
     # the cgroup of the service or the Docker container
     if [[ "${MODE}" == "systemd" ]]; then
@@ -292,7 +318,20 @@ run() {
     check "every container has a process" test "$(wc -w <<< "${pids}")" == 3
     # shellcheck disable=SC2086
     check "one container is frozen" frozen 1 ${dirs}
-    find "${top}" -name cgroup.procs -exec grep -H . {} + > "${ARTIFACTS}/cgroups-${how}.txt"
+    find "${top}" -name cgroup.procs -exec grep -H . {} + > "${ARTIFACTS}/cgroups-${name}.txt"
+}
+
+# no_overlay succeeds when no overlay of a container is mounted on this host
+no_overlay() { ! grep -q "^megamount_.* ${MM_BASE}/" /proc/mounts; }
+
+# run <stop|kill> launches containers, stops minimega with it, checks, and then
+# restarts minimega and launches the containers again
+run() {
+    local how=$1 top pids
+
+    log "${MODE}: starting minimega"
+    start_minimega || die "minimega did not start"
+    launch "${how}"
 
     log "${MODE}: minimega ${how}"
     check "minimega ${how} succeeds" kill_minimega "${how}"
@@ -303,17 +342,25 @@ run() {
         check "no process of a container is left after ${how}" gone $(printf '/proc/%s ' ${pids})
     fi
     check "the cgroup ${top} is gone after ${how}" gone "${top}"
-
     if [[ "${MODE}" == "systemd" ]]; then
         systemctl status --no-pager "${UNIT}" > "${ARTIFACTS}/status-${how}.txt" 2>&1
-        systemctl reset-failed "${UNIT}" 2>/dev/null
+    fi
+
+    log "${MODE}: restarting minimega after ${how}"
+    start_minimega || die "minimega did not restart after ${how}"
+    check "minimega has no VM after ${how}" test -z "$(mm .headers false vm info)"
+    # in Docker, the mounts go away with minimega's container
+    [[ "${MODE}" != "systemd" ]] || check "no overlay of a container is left after ${how}" no_overlay
+    launch "after-${how}"
+
+    if [[ "${MODE}" == "systemd" ]]; then
+        systemctl stop "${UNIT}"
     else
         docker logs "${CONTAINER}" > "${ARTIFACTS}/container-${how}.log" 2>&1
         docker rm -f "${CONTAINER}" >/dev/null
     fi
-    # minimega does not clean up after SIGKILL
     reap
-    find "${MM_BASE}" -mindepth 1 -maxdepth 1 ! -name files -exec rm -rf {} +
+    rm -rf "${MM_BASE}"
 }
 
 run stop

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -23,6 +24,10 @@ var (
 	f_u       = flag.String("u", "", "update minirouter with a given file")
 	f_cli     = flag.Bool("cli", false, "validate and print the minirouter cli, in JSON, to stdout and exit")
 )
+
+// running is canceled when a signal stops minirouter. It also stops a dhclient
+// that waits for a lease.
+var running = context.Background()
 
 func main() {
 	// flags
@@ -49,7 +54,7 @@ func main() {
 
 		err := update(filepath.Join(*f_path, "minirouter"), *f_u)
 		if err != nil {
-			log.Errorln(err)
+			log.Fatalln(err)
 		}
 
 		return
@@ -76,17 +81,20 @@ func main() {
 		log.Fatal("mkdir base path: %v", err)
 	}
 
+	// signal handling, before the socket exists: a killed daemon leaves its socket
+	running, _ = signal.NotifyContext(running, os.Interrupt, syscall.SIGTERM)
+
+	go interfaceStats()
+
 	// start the domain socket service
 	go commandSocketStart()
 
-	// signal handling
-	sig := make(chan os.Signal, 1024)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	<-running.Done()
 
-	<-sig
-
-	// cleanup
+	// cleanup: remove the socket first so no new config comes in
 	err = os.Remove(filepath.Join(*f_path, "minirouter"))
+	commandMu.Lock() // held until exit, so no command starts a program
+	stopPrograms()
 	if err != nil {
 		log.Fatalln(err)
 	}

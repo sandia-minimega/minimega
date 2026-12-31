@@ -41,7 +41,7 @@ Add unit tests using Go's unit test framework whenever possible. Run
 request. If your change applies to Windows binaries (`protonuke`, `miniccc`),
 make sure it works on Windows as well.
 
-Write runtime tests using [minitest](minitest.md).
+[Testing](testing.md) shows how to run each kind of test and how to add one.
 
 `./scripts/test.bash` writes a combined coverage profile to `coverage.out`.
 View it with `go tool cover -html=coverage.out`, or summarize it per package
