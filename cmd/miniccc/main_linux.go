@@ -19,20 +19,22 @@ import (
 	"strconv"
 	"syscall"
 
+	"github.com/sandia-minimega/minimega/v2/internal/ron"
 	"github.com/sandia-minimega/minimega/v2/internal/version"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 var (
-	f_port    = flag.Int("port", 9002, "port to connect to")
-	f_version = flag.Bool("version", false, "print the version")
-	f_parent  = flag.String("parent", "", "parent to connect to (if relay or client)")
-	f_path    = flag.String("path", "/tmp/miniccc", "path to store files in")
-	f_serial  = flag.String("serial", "", "use serial device instead of tcp")
-	f_uuid    = flag.String("uuid", "", "override the client UUID")
-	f_family  = flag.String("family", "tcp", "[tcp,unix] family to dial on")
-	f_tag     = flag.Bool("tag", false, "add a key value tag in minimega for this vm")
-	f_pipe    = flag.String("pipe", "", "read/write to or from a named pipe")
+	f_port     = flag.Int("port", 9002, "port to connect to (tcp and vsock)")
+	f_version  = flag.Bool("version", false, "print the version")
+	f_parent   = flag.String("parent", "", "parent to connect to (if relay or client)")
+	f_path     = flag.String("path", "/tmp/miniccc", "path to store files in")
+	f_serial   = flag.String("serial", "", "use serial device instead of tcp")
+	f_uuid     = flag.String("uuid", "", "override the client UUID")
+	f_family   = flag.String("family", "tcp", "[tcp,unix,vsock] family to dial on; vsock dials -vsock-cid on -port and gets its UUID from the host")
+	f_vsockCID = flag.Uint("vsock-cid", 2, "vsock CID to dial with -family vsock (2 is the host)")
+	f_tag      = flag.Bool("tag", false, "add a key value tag in minimega for this vm")
+	f_pipe     = flag.String("pipe", "", "read/write to or from a named pipe")
 )
 
 const banner = `miniccc, Copyright (2014) Sandia Corporation.
@@ -57,9 +59,8 @@ func main() {
 
 	log.Init()
 
-	// init client
-	NewClient()
-
+	// -pipe and -tag only talk to the running miniccc, so handle them before
+	// NewClient, which needs a UUID that a guest without DMI doesn't have
 	if *f_pipe != "" {
 		pipeHandler(*f_pipe)
 		return
@@ -72,6 +73,9 @@ func main() {
 
 		return
 	}
+
+	// init client
+	NewClient()
 
 	// attempt to set up the base path
 	if err := os.MkdirAll(*f_path, os.FileMode(0777)); err != nil {
@@ -155,6 +159,10 @@ func updateTag() error {
 
 	k := args[0]
 	v := args[1]
+
+	if !ron.ValidTag(k, v) {
+		return fmt.Errorf("invalid tag %.64q: key or value has invalid characters", k)
+	}
 
 	conn, err := net.Dial("unix", host)
 	if err != nil {

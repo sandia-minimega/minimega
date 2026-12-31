@@ -1,14 +1,19 @@
 ---
-description: Save the memory and disk of one KVM VM, or of every KVM VM in a namespace, and restore them later to continue the experiment.
+description: Save the memory and disk of a KVM or Firecracker VM, or of every such VM in a namespace, and restore them later to continue the experiment.
 status: new
 ---
 
 # Saving and restoring experiments
 
-minimega can save the memory and disks of a running KVM VM to files, and later
-boot a new VM that continues exactly where the saved one stopped. `vm save` does
-this for one VM. `ns save` does it for every VM in a namespace and also writes a
-script that relaunches them.
+minimega can save the memory and disks of a running KVM or Firecracker VM to
+files, and later boot a new VM that continues exactly where the saved one
+stopped. `vm save` does this for one VM. `ns save` does it for every VM in a
+namespace and also writes a script that relaunches them.
+
+The file names and the `vm config state` steps on this page are for KVM VMs. A
+Firecracker VM saves to different files and restores with
+`vm config firecracker-restore`, see
+[Firecracker VMs](firecracker.md#save-and-restore).
 
 Saving captures running state. Snapshot mode and the `disk` API manage disk
 images instead, see [Disk images and the disk API](disk-images.md).
@@ -20,7 +25,7 @@ images instead, see [Disk images and the disk API](disk-images.md).
 
 ## What is saved
 
-`vm save` supports KVM VMs only. For each VM, it produces two files:
+For each KVM VM, `vm save` produces two files:
 
 - `<name>.hdd`: the snapshot overlay of the first disk at the moment of the
   save. It still depends on the original backing image. Additional disks get a
@@ -92,9 +97,11 @@ vm launch kvm web1
 vm start web1
 ```
 
-To use `cc` with the restored VM, also set `vm config uuid` to the UUID of the
-saved VM, which the `uuid` column of `vm info` shows. The miniccc agent in the
-saved memory keeps that UUID. The script that `ns save` writes sets it for you.
+A Linux miniccc on the virtio-serial port picks up the UUID of the restored VM
+when it connects. Any other agent (TCP mode, Windows, or a Linux miniccc from
+minimega 3.4.0 or earlier) keeps the UUID of the saved VM, so to use `cc` with
+it, also set `vm config uuid` to that UUID, which the `uuid` column of
+`vm info` shows. The script that `ns save` writes sets it for you.
 
 With snapshot mode on (the default), the new VM writes to an overlay and the
 saved `.hdd` stays intact, so you can restore the same save as often as you
@@ -113,7 +120,8 @@ ns save [name]
 ```
 
 `ns save <name>` pauses every VM in the active namespace with `vm stop all`,
-calls `vm save` for each KVM VM, and writes everything to one directory:
+calls `vm save` for each KVM VM and each running or paused Firecracker VM, and
+writes everything to one directory:
 
 ```text
 <filepath>/saved/<name>/web1.hdd
@@ -164,8 +172,9 @@ example `web1.hdd.1` for the second disk, before you replay the script.
 Otherwise, the VM resumes with original disks that do not match its saved
 memory.
 
-Like `vm save`, `ns save` returns while the memory saves continue in the
-background. `ns save` with no arguments summarizes them:
+Like `vm save`, `ns save` returns while the memory saves of KVM VMs continue in
+the background, but it waits for the saves of Firecracker VMs to finish.
+`ns save` with no arguments summarizes all the saves:
 
 ```minimega
 minimega$ ns save
@@ -180,9 +189,10 @@ experiment down after the saves complete.
 
 !!! warning
     Before you kill the original VMs, run `ns save` with no name. Make sure
-    that `completed` equals `total` and that `total` is the number of KVM VMs,
-    because a save that did not start is not counted. `ns save` cannot show the
-    saves of VMs that are gone.
+    that `completed` equals `total` and that `total` is the number of KVM VMs
+    plus the number of running or paused Firecracker VMs, because a save that
+    did not start is not counted. `ns save` cannot show the saves of VMs that
+    are gone.
 
 After that check, kill and flush the original VMs, because VM names are unique
 within a namespace, and replay the script:
@@ -211,6 +221,7 @@ itself. None of them capture memory.
 
 - [VM lifecycle](vm-lifecycle.md)
 - [Namespaces](namespaces.md)
+- [Firecracker VMs](firecracker.md#save-and-restore)
 - [Disk images and the disk API](disk-images.md)
 - [File management](file.md) for the files directory and the `file:` prefix
 - References:

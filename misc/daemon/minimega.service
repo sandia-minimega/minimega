@@ -10,13 +10,15 @@ WantedBy=default.target
 Type=simple
 # Kill mode settings
 KillMode=control-group
-# cgroup v2: minimega makes the cgroups of containers below the cgroup of the service, so that they stop with it
+# cgroup v2: minimega makes the cgroups of containers and Firecracker VMs below the cgroup of the service, so that they stop with it
 Delegate=yes
 TimeoutStopSec=5
 Restart=on-success
 # Setting ulimit and environment variables
 LimitNOFILE=1024000
 LimitNPROC=4096000
+# The threads of all VMs count as tasks of the service
+TasksMax=infinity
 EnvironmentFile=/etc/minimega/minimega.conf
 # Pre Start script
 ExecStartPre=/bin/mkdir -p /etc/minimega/saved_vms/

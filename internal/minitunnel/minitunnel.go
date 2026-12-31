@@ -15,11 +15,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 const BufferSize = 32768
+
+// drainTimeout is how long a stream gets to write out its queued data after
+// the tunnel ends. It is atomic because tests change it while streams from
+// other tests are still finishing.
+var drainTimeout atomic.Int64
 
 // tunnel message types
 const (
@@ -51,6 +57,61 @@ type Tunnel struct {
 	reverseLock sync.Mutex
 
 	sendLock sync.Mutex
+
+	policy Policy
+	limit  *limitReader
+}
+
+// Policy limits the messages of a Tunnel. The zero Policy has no limits.
+type Policy struct {
+	// MaxMessage caps the encoded size of one message from the remote end.
+	// Zero means no cap.
+	MaxMessage int64
+
+	// OnRefuse, when set, is called with the reason for each refused request
+	// instead of logging it.
+	OnRefuse func(reason string)
+}
+
+var errMessageTooLarge = errors.New("tunnel message too large")
+
+type limitReader struct {
+	r     io.Reader
+	limit int64
+	n     int64
+}
+
+func (l *limitReader) Read(p []byte) (int, error) {
+	if l.n <= 0 {
+		return 0, errMessageTooLarge
+	}
+	if int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	n, err := l.r.Read(p)
+	l.n -= int64(n)
+	return n, err
+}
+
+func (l *limitReader) reset() {
+	l.n = l.limit
+}
+
+func (t *Tunnel) decode(m *tunnelMessage) error {
+	if t.limit != nil {
+		t.limit.reset()
+	}
+
+	return t.dec.Decode(m)
+}
+
+func (t *Tunnel) refused(reason string) {
+	if t.policy.OnRefuse != nil {
+		t.policy.OnRefuse(reason)
+		return
+	}
+
+	log.Warn("minitunnel: %v", reason)
 }
 
 type tunnelMessage struct {
@@ -65,6 +126,8 @@ type tunnelMessage struct {
 }
 
 func init() {
+	drainTimeout.Store(int64(5 * time.Second))
+
 	gob.Register(tunnelMessage{})
 }
 
@@ -112,17 +175,30 @@ func ListenAndServe(transport io.ReadWriteCloser) error {
 // Dial a listening minitunnel. Only one tunnel connection is permitted per
 // transport.
 func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
+	return DialWithPolicy(transport, Policy{})
+}
+
+// DialWithPolicy is like Dial, but applies the limits in p.
+func DialWithPolicy(transport io.ReadWriteCloser, p Policy) (*Tunnel, error) {
 	t := &Tunnel{
 		transport: transport,
 
 		enc:   gob.NewEncoder(transport),
-		dec:   gob.NewDecoder(transport),
 		quit:  make(chan bool),
 		chans: makeChans(),
 
 		forwards:  make(map[int]*forward),
 		dialed:    true,
 		requested: make(map[string]bool),
+
+		policy: p,
+	}
+
+	if p.MaxMessage > 0 {
+		t.limit = &limitReader{r: transport, limit: p.MaxMessage}
+		t.dec = gob.NewDecoder(t.limit)
+	} else {
+		t.dec = gob.NewDecoder(transport)
 	}
 
 	handshake := &tunnelMessage{
@@ -134,7 +210,7 @@ func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 		return nil, err
 	}
 
-	err = t.dec.Decode(handshake)
+	err = t.decode(handshake)
 	if err != nil {
 		return nil, err
 	}
@@ -147,6 +223,15 @@ func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 	go t.mux()
 
 	return t, nil
+}
+
+// Close ends the tunnel along with its forwards and streams. Closing the
+// transport is not enough: with a stalled stream or a destination that never
+// answers, the mux is stuck and never reads the transport.
+func (t *Tunnel) Close() error {
+	t.chans.stop()
+
+	return t.transport.Close()
 }
 
 // Forward a local port to a remote host and destination port
@@ -169,7 +254,10 @@ func (t *Tunnel) Forward(source int, host string, dest int) error {
 func (t *Tunnel) Reverse(source int, host string, dest int) error {
 	// create a temporary TID registration in order to get an ACK back
 	TID := rand.Int()
-	in := t.chans.add(TID)
+	in, err := t.chans.add(TID)
+	if err != nil {
+		return err
+	}
 	defer t.chans.remove(TID)
 
 	// the peer may connect before its answer arrives
@@ -236,7 +324,12 @@ func (t *Tunnel) forward(ln net.Listener, source int, host string, dest int) {
 
 func (t *Tunnel) createTunnel(conn net.Conn, host string, dest int) {
 	TID := rand.Int()
-	in := t.chans.add(TID)
+	in, err := t.chans.add(TID)
+	if err != nil {
+		t.refused(fmt.Sprintf("tunnel to %v:%v: %v", host, dest, err))
+		conn.Close()
+		return
+	}
 
 	log.Debug("create tunnel for %v:%v: %v", host, dest, TID)
 
@@ -264,8 +357,20 @@ func (t *Tunnel) transfer(in chan *tunnelMessage, conn net.Conn, TID int) {
 	done := make(chan struct{})
 	defer close(done)
 
+	// don't let a peer that stopped reading hold the writer after the tunnel
+	// ends
+	written := make(chan struct{})
+	go func() {
+		select {
+		case <-t.quit:
+			conn.SetWriteDeadline(time.Now().Add(time.Duration(drainTimeout.Load())))
+		case <-written:
+		}
+	}()
+
 	// begin forwarding until an error occurs
 	go func() {
+		defer close(written)
 		defer conn.Close()
 
 		for {

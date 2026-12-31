@@ -35,6 +35,11 @@ type HostStats struct {
 	Load          string
 	Uptime        time.Duration
 	QEMU          string
+
+	// LaunchingVLANs holds the VLANs, by namespace, of VMs that the host is
+	// still launching and of clones that are waiting for their identity. `vm
+	// info` does not report these yet.
+	LaunchingVLANs map[string][]int
 }
 
 var hostCLIHandlers = []minicli.Handler{

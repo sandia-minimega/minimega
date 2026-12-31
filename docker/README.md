@@ -43,11 +43,12 @@ This command uses the image of the latest release. To use an image that you
 `minimega`.
 
 With `docker run`, the container runs the `start-minimega.sh` script as PID 1,
-which takes care of starting openvswitch, miniweb, and finally minimega. With
-the [Compose file](#using-docker-compose), an init process is PID 1 and starts
-the script. On container stop, the script forwards the shutdown signal to
-minimega and removes stale PID/socket state. This means the minimega logs will
-be available in the container logs via Docker (`docker logs minimega`).
+which takes care of starting openvswitch, miniweb (unless
+`MINIWEB_ENABLED=false`), and finally minimega. With the
+[Compose file](#using-docker-compose), an init process is PID 1 and starts the
+script. On container stop, the script forwards the shutdown signal to minimega
+and removes stale PID/socket state. This means the minimega logs will be
+available in the container logs via Docker (`docker logs minimega`).
 
 The image includes the documentation in `/opt/minimega/docs`. With the default
 `MINIWEB_ROOT`, miniweb also serves it at
@@ -92,8 +93,8 @@ the build gets the name of the release image, and Compose uses the build in
 place of the release until you run `docker compose pull`. Compose also builds
 the image when it is not on the host and Compose cannot pull it.
 
-The build downloads the base images, apt and Python packages, and Go modules.
-On a closed network, it needs mirrors of them.
+The build downloads the base images, apt and Python packages, Go modules, and
+[Firecracker](#firecracker-vms). On a closed network, it needs mirrors of them.
 
 > [!IMPORTANT]
 > The Compose file of release 3.4.0 and earlier built the image and named it
@@ -128,6 +129,123 @@ docker build -t minimega -f docker/Dockerfile .
 # Ensure the build was successful
 docker run --rm -it minimega /opt/minimega/bin/minimega -version
 ```
+
+## Firecracker VMs
+
+The image ships with Firecracker and its jailer (v1.17.0) and the tools that
+[Firecracker VMs](../doc/content/articles/firecracker.md) need at run time.
+Images of release 3.4.0 and earlier do not include Firecracker.
+
+The build downloads the Firecracker release from `github.com` and checks the
+tarball against the `FIRECRACKER_SHA256` build argument, or against the
+`.sha256.txt` file of the release if that argument is empty. For a different
+version, set `FIRECRACKER_VERSION` and `FIRECRACKER_SHA256` together. An empty
+`FIRECRACKER_VERSION` builds the image without Firecracker:
+
+```bash
+docker build --build-arg FIRECRACKER_VERSION= -t minimega -f docker/Dockerfile .
+```
+
+### Start the container for many Firecracker VMs
+
+```bash
+docker run -d \
+  --name minimega \
+  --hostname minimega \
+  --privileged \
+  --network host \
+  --ulimit nofile=1048576:1048576 \
+  -v /dev:/dev \
+  -v /lib/modules:/lib/modules:ro \
+  -v /var/log/minimega:/var/log/minimega \
+  -v /tmp/minimega:/tmp/minimega \
+  -v /var/lib/minimega:/var/lib/minimega \
+  -e MM_LOGFILE=/var/log/minimega/minimega.log \
+  -e MM_FILEPATH=/var/lib/minimega/files \
+  --health-cmd "mm version" \
+  ghcr.io/sandia-minimega/minimega:latest
+```
+
+- Put the images (`MM_FILEPATH`) and the Firecracker directory
+  (`MM_FIRECRACKER_DIR`, default `/var/lib/minimega/firecracker`) on one bind
+  mount. minimega hard-links disk images into each jail when it can, and a hard
+  link cannot cross mounts. The bind mount also keeps the disk writes of the
+  VMs out of the overlay2 storage driver.
+- Raise the open file limit. minimega uses several file descriptors for each
+  Firecracker VM, so 10,000 VMs need more than 50,000, and Docker Engine 29
+  sets a limit of 1024 in containers. `start-minimega.sh` raises the soft limit
+  to the hard limit and warns if the result is below 100000.
+- Do not set `--pids-limit`, because each VM adds processes and threads, and do
+  not set `--memory` below the total memory of all the VMs.
+
+The [Compose file](#using-docker-compose) already sets the open file limit,
+bind-mounts `/var/lib/minimega/firecracker`, and uses host networking.
+
+On a cgroup v2 host, the cgroups of Firecracker VMs go below the cgroup of the
+Docker container, which `start-minimega.sh` sets up as described under
+[Linux containers](#linux-containers).
+
+## OOM killer
+
+`start-minimega.sh` sets `oom_score_adj` to -1000 for the Open vSwitch
+daemons, so the OOM killer leaves them alone. Set `MM_OOM_SCORE_ADJ=-1000` to
+protect minimega the same way.
+
+> [!CAUTION]
+> The VMs that minimega starts inherit its `oom_score_adj`, so with -1000 the
+> OOM killer cannot stop them either. Firecracker VMs are the exception and
+> always get 0.
+
+## Docker daemon
+
+A restart of the Docker daemon normally stops every container, and all of your
+VMs with it. To keep the containers running through a restart, add
+`"live-restore": true` to `/etc/docker/daemon.json` and run
+`sudo systemctl reload docker`:
+
+```json
+{
+  "live-restore": true
+}
+```
+
+An automatic upgrade of the Docker packages can restart the Docker daemon and
+containerd in the middle of an experiment, so hold the packages and upgrade
+them by hand:
+
+```bash
+sudo apt-mark hold docker-ce docker-ce-cli containerd.io  # Docker packages
+sudo apt-mark hold docker.io containerd                   # Ubuntu packages
+```
+
+## Host settings
+
+These settings matter on a host that runs many Firecracker VMs. minimega logs a
+`firecracker host tuning` warning at startup for each of the first three that
+is not set this way, and does not check the other two.
+
+- Mount cgroup v2 with `favordynmods`, or each cgroup change of the jailer gets
+  slow with many VMs. Run this again after each boot:
+  `sudo mount -o remount,favordynmods /sys/fs/cgroup`
+- Set transparent hugepages to `madvise`, because `always` makes each small VM
+  use more host memory:
+  `echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`
+- Turn off KSM, which costs host CPU and does nothing for Firecracker VMs:
+  `echo 0 | sudo tee /sys/kernel/mm/ksm/run`
+- Stop systemd-udevd from setting a MAC address on each new minimega tap.
+  Write this to `/etc/systemd/network/10-minimega.link`, then run
+  `sudo udevadm control --reload`:
+
+  ```ini
+  [Match]
+  OriginalName=mega_tap*
+
+  [Link]
+  MACAddressPolicy=none
+  ```
+
+- If Open vSwitch runs on the host, set `OOMScoreAdjust=-1000` in a systemd
+  drop-in file for `ovs-vswitchd.service` and `ovsdb-server.service`.
 
 ## Extras
 
@@ -235,7 +353,14 @@ MM_FORCE=true
 MM_RECOVER=false
 MM_CGROUP=/sys/fs/cgroup
 MM_ABSSNAPSHOT=false
+MM_FIRECRACKER_DIR=/var/lib/minimega/firecracker
+MM_FIRECRACKER_UID_BASE=2000000000
+MM_FIRECRACKER_LAUNCH_PARALLEL=0
+MM_FIRECRACKER_START_PARALLEL=0
+MM_OOM_SCORE_ADJ=
 ```
+
+See [OOM killer](#oom-killer) for `MM_OOM_SCORE_ADJ`.
 
 The defaults set for miniweb are:
 
@@ -244,7 +369,11 @@ MINIWEB_ROOT=/opt/minimega/web
 MINIWEB_HOST=0.0.0.0
 MINIWEB_PORT=9001
 MINIWEB_APPEND=
+MINIWEB_ENABLED=true
 ```
+
+Set `MINIWEB_ENABLED=false` to run without miniweb. Any value other than `true`
+or `false` is an error, and the script exits before it starts anything.
 
 The default miniweb root contains the bundled documentation under `docs/`.
 When `MINIWEB_ROOT` points elsewhere, the documentation remains available

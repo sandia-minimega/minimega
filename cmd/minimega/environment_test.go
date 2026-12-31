@@ -297,6 +297,38 @@ func TestEnvironmentFlagsRegistered(t *testing.T) {
 	}
 }
 
+// TestFirecrackerEnvironmentFlags checks that each MM_FIRECRACKER_* variable
+// sets its flag.
+func TestFirecrackerEnvironmentFlags(t *testing.T) {
+	env := map[string]string{
+		"MM_FIRECRACKER_DIR":             "/srv/fc",
+		"MM_FIRECRACKER_UID_BASE":        "3000000",
+		"MM_FIRECRACKER_LAUNCH_PARALLEL": "5",
+		"MM_FIRECRACKER_START_PARALLEL":  "7",
+	}
+
+	fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	registerEnvironmentFlags(fs)
+
+	if err := setEnvironmentFlagDefaults(fs, environmentFlags, func(key string) (string, bool) {
+		value, ok := env[key]
+		return value, ok
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for key, name := range map[string]string{
+		"MM_FIRECRACKER_DIR":             "firecracker-dir",
+		"MM_FIRECRACKER_UID_BASE":        "firecracker-uid-base",
+		"MM_FIRECRACKER_LAUNCH_PARALLEL": "firecracker-launch-parallel",
+		"MM_FIRECRACKER_START_PARALLEL":  "firecracker-start-parallel",
+	} {
+		if got, want := fs.Lookup(name).Value.String(), env[key]; got != want {
+			t.Errorf("-%v = %q with %v=%v", name, got, key, want)
+		}
+	}
+}
+
 func registerEnvironmentFlags(fs *flag.FlagSet) {
 	fs.Uint("degree", 0, "")
 	fs.Uint("msa", 10, "")
@@ -313,4 +345,8 @@ func registerEnvironmentFlags(fs *flag.FlagSet) {
 	fs.String("cgroup", "", "")
 	fs.Bool("panic", false, "")
 	fs.Bool("abssnapshot", false, "")
+	fs.String("firecracker-dir", "", "")
+	fs.Uint("firecracker-uid-base", 2000000000, "")
+	fs.Int("firecracker-launch-parallel", 0, "")
+	fs.Int("firecracker-start-parallel", 0, "")
 }

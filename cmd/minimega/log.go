@@ -8,12 +8,20 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/sandia-minimega/minimega/v2/internal/meshage"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 // mesh node we are currently logging to
 var logMeshNode string
+
+// meshLogLock guards logMeshNode and meshLogWriter, since CLI commands can run
+// concurrently.
+var meshLogLock sync.Mutex
 
 // Message is a log message that can be sent over the minimega mesh to another
 // node in the mesh. It's primary use is to consolidate logs from all nodes in a
@@ -25,22 +33,58 @@ type meshageLogMessage struct {
 	Log   string    // log message
 }
 
+const (
+	// meshageLogQueue is how many log lines can wait to be sent over the mesh.
+	meshageLogQueue = 4096
+
+	meshageLogSenders = 4
+)
+
+// meshLogWriter is the writer behind the "meshage" logger, or nil when mesh
+// logging is disabled.
+var meshLogWriter *meshageLogWriter
+
 type meshageLogWriter struct {
-	dest string
+	dest    string
+	node    *meshage.Node
+	queue   chan meshageLogMessage
+	stop    chan struct{}
+	dropped atomic.Uint64
+
+	// Tests replace send.
+	send func(meshageLogMessage)
+}
+
+func newMeshageLogWriter(dest string) *meshageLogWriter {
+	// read the node now, not in the senders, which may run after the logger
+	// is removed and meshageNode changes
+	w := &meshageLogWriter{
+		dest:  dest,
+		node:  meshageNode,
+		queue: make(chan meshageLogMessage, meshageLogQueue),
+		stop:  make(chan struct{}),
+	}
+	w.send = w.sendMesh
+
+	for i := 0; i < meshageLogSenders; i++ {
+		go w.sender()
+	}
+
+	return w
 }
 
 // Write implements the io.Writer interface for meshageLogWriter.
-func (this meshageLogWriter) Write(p []byte) (n int, err error) {
+func (this *meshageLogWriter) Write(p []byte) (n int, err error) {
 	this.log(p)
 	return len(p), nil
 }
 
-// log sends a log message to the specified host over the minimega mesh. No
-// response is expected, thus this is non-blocking. Any errors sending logs over
-// the mesh are silently ignored.
-func (this meshageLogWriter) log(l []byte) {
+// log queues a log message for the specified host on the minimega mesh. No
+// response is expected, thus this is non-blocking. The message is dropped if
+// the queue is full. Any errors sending logs over the mesh are silently
+// ignored.
+func (this *meshageLogWriter) log(l []byte) {
 	var (
-		to     = []string{this.dest}
 		msg    = string(l)
 		fields = strings.Fields(msg)
 	)
@@ -64,18 +108,75 @@ func (this meshageLogWriter) log(l []byte) {
 		Log:   msg,
 	}
 
-	// read the node now, while minilog holds its lock, rather than in the
-	// goroutine, which may run after the logger is removed
-	node := meshageNode
+	select {
+	case <-this.stop:
+		return
+	default:
+	}
 
-	go func() {
-		if _, ok := node.Mesh()[this.dest]; !ok {
-			log.Warn("log destination node not found: %s", this.dest)
+	select {
+	case this.queue <- m:
+	default:
+		this.dropped.Add(1)
+	}
+}
+
+func (this *meshageLogWriter) sender() {
+	for {
+		var m meshageLogMessage
+
+		select {
+		case <-this.stop:
 			return
+		case m = <-this.queue:
 		}
 
-		node.Set(to, m)
-	}()
+		if n := this.dropped.Swap(0); n > 0 {
+			this.send(meshageLogMessage{
+				TID:   rand.Int63(),
+				From:  hostname,
+				Level: log.WARN,
+				Log:   fmt.Sprintf("%s WARN log.go: dropped %d log lines, mesh could not keep up", time.Now().Format("2006/01/02 15:04:05"), n),
+			})
+		}
+
+		this.send(m)
+	}
+}
+
+func (this *meshageLogWriter) sendMesh(m meshageLogMessage) {
+	if _, ok := this.node.Mesh()[this.dest]; !ok {
+		log.Warn("log destination node not found: %s", this.dest)
+		return
+	}
+
+	this.node.Set([]string{this.dest}, m)
+}
+
+func getLogMeshNode() string {
+	meshLogLock.Lock()
+	defer meshLogLock.Unlock()
+
+	return logMeshNode
+}
+
+func stopMeshageLogging() {
+	meshLogLock.Lock()
+	defer meshLogLock.Unlock()
+
+	stopMeshageLoggingLocked()
+}
+
+// The caller must hold meshLogLock.
+func stopMeshageLoggingLocked() {
+	log.DelLogger("meshage")
+
+	if meshLogWriter != nil {
+		close(meshLogWriter.stop)
+		meshLogWriter = nil
+	}
+
+	logMeshNode = ""
 }
 
 func setupMeshageLogging(node string) error {
@@ -102,9 +203,15 @@ func setupMeshageLogging(node string) error {
 	// function is called (for example, at startup when the destination node is
 	// specified via the -headnode flag).
 
-	meshLogger := meshageLogWriter{dest: node}
+	meshLogLock.Lock()
+	defer meshLogLock.Unlock()
 
-	log.AddLogger("meshage", meshLogger, level, false)
+	// stop any earlier writer so only one runs
+	stopMeshageLoggingLocked()
+
+	meshLogWriter = newMeshageLogWriter(node)
+
+	log.AddLogger("meshage", meshLogWriter, level, false)
 	// Add a filter for the log message that could be generated if the log
 	// destination node isn't in the mesh (defined above). Without this filter, we
 	// end up in a memory-consuming loop.

@@ -60,7 +60,17 @@ a UNIX socket and no VNC password. Anyone who can reach the addresses of the
 host can therefore open the console of any VM, watch it and type into it. For
 each container, minimega opens a TCP listener for the console in the same way,
 on the port in the `console_port` column. A host firewall that admits only the
-management network to those ports mitigates this.
+management network to those ports mitigates this. A Firecracker VM has no VNC
+or console port.
+
+## Firecracker VMs
+
+Each Firecracker VM runs in a Firecracker process that the jailer confines to
+its own chroot, cgroup and network namespace, with a seccomp filter and an
+unprivileged user ID of its own. minimega still starts the jailer as root, from
+the paths in `vm config firecracker-path` and
+`vm config firecracker-jailer-path`, so only let users that you trust write to
+the binaries and to `-firecracker-dir`.
 
 ## miniweb
 
@@ -110,9 +120,9 @@ has no authentication or encryption in either direction.
 
 Which side can reach the channel is what matters:
 
-- minimega creates the virtio-serial port and the container UNIX socket, and
-  they exist only on the host, so nothing on the experiment network can reach
-  them.
+- minimega creates the virtio-serial port, the container UNIX socket and the
+  vsock UNIX socket of a Firecracker VM, and they exist only on the host, so
+  nothing on the experiment network can reach them.
 - `cc listen <port>` opens a TCP listener on all of the addresses of the host.
   It accepts any connection that presents the UUID of a VM in the namespace,
   and `vm info` and every guest show UUIDs. If something other than a guest
@@ -122,11 +132,12 @@ Which side can reach the channel is what matters:
 Data flows upward too. Hostname, addresses, tags and command output come from
 the guest, and minimega stores and displays them unchanged. `cc filter` matches
 on them, so a guest that changes its hostname can change which commands it
-receives.
+receives. minimega limits what each client can send (see
+[Client limits](cc.md#client-limits)).
 
 `cc tunnel` opens a listener on the minimega host that reaches whatever the
 tunneling guest can reach. A working reverse tunnel can give guests a path to
-whatever the host can reach.
+whatever the host can reach. A guest can't open either kind by itself.
 
 Treat the host as part of the experiment boundary, and keep it isolated.
 

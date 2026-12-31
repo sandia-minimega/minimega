@@ -702,6 +702,31 @@ func TestCCCommandPreProcess(t *testing.T) {
 			want: &ron.Command{Stdin: "in", Stdout: "out", Stderr: "err", Command: []string{"cat"}},
 		},
 		{
+			name: "pipes with slashes",
+			args: []string{"stdin=logs/in", "stdout=logs/out", "cat"},
+			want: &ron.Command{Stdin: "logs/in", Stdout: "logs/out", Command: []string{"cat"}},
+		},
+		{
+			name:    "stdin pipe with newline",
+			args:    []string{"stdin=a\nb", "cat"},
+			wantErr: true,
+		},
+		{
+			name:    "stdout pipe with newline",
+			args:    []string{"stdout=a\nb", "cat"},
+			wantErr: true,
+		},
+		{
+			name:    "stderr pipe with newline",
+			args:    []string{"stderr=a\nb", "cat"},
+			wantErr: true,
+		},
+		{
+			name: "empty pipe name",
+			args: []string{"stdout=", "cat"},
+			want: &ron.Command{Command: []string{"cat"}},
+		},
+		{
 			name: "session",
 			args: []string{"session=user", "notepad.exe"},
 			want: &ron.Command{Session: ron.SessionUser, Command: []string{"notepad.exe"}},

@@ -1,6 +1,7 @@
 package minitunnel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,11 @@ type chans struct {
 
 	// maps of transaction id/incoming channel pairs for routing multiple tunnels
 	chans map[int]*registration
+
+	// stop cancels ctx, which makes send give up on a full channel and
+	// handleRemote give up on a dial
+	ctx  context.Context
+	stop context.CancelFunc
 }
 
 // registration is one TID's incoming channel. done is closed by remove so a
@@ -26,17 +32,21 @@ type registration struct {
 }
 
 func makeChans() chans {
+	ctx, stop := context.WithCancel(context.Background())
+
 	return chans{
 		chans: make(map[int]*registration),
+		ctx:   ctx,
+		stop:  stop,
 	}
 }
 
-func (c *chans) add(ID int) chan *tunnelMessage {
+func (c *chans) add(ID int) (chan *tunnelMessage, error) {
 	c.Lock()
 	defer c.Unlock()
 
 	if _, ok := c.chans[ID]; ok {
-		log.Fatal("ID %v already exists!", ID)
+		return nil, fmt.Errorf("tunnel ID %v already exists", ID)
 	}
 
 	r := &registration{
@@ -45,7 +55,7 @@ func (c *chans) add(ID int) chan *tunnelMessage {
 	}
 	c.chans[ID] = r
 
-	return r.c
+	return r.c, nil
 }
 
 func (c *chans) remove(ID int) {
@@ -61,16 +71,8 @@ func (c *chans) remove(ID int) {
 	}
 }
 
-func (c *chans) has(ID int) bool {
-	c.Lock()
-	defer c.Unlock()
-
-	_, ok := c.chans[ID]
-	return ok
-}
-
-// send routes m to ID's channel, giving up if ID is removed while the
-// channel is full. Returns false if ID is not registered.
+// send routes m to ID's channel, giving up if ID is removed or the tunnel is
+// closed while the channel is full. Returns false if ID is not registered.
 func (c *chans) send(ID int, m *tunnelMessage) bool {
 	c.Lock()
 	r := c.chans[ID]
@@ -83,6 +85,7 @@ func (c *chans) send(ID int, m *tunnelMessage) bool {
 	select {
 	case r.c <- m:
 	case <-r.done:
+	case <-c.ctx.Done():
 	}
 
 	return true
@@ -112,23 +115,13 @@ func (t *Tunnel) mux() {
 	log.Debug("starting minitunnel mux")
 
 	for {
-		var m tunnelMessage
-		if err = t.dec.Decode(&m); err != nil {
+		m := new(tunnelMessage)
+		if err = t.decode(m); err != nil {
 			break
 		}
 
-		log.Debug("new message: %v", m.Type)
-
-		// create new session if necessary
-		if t.dialed && (m.Type == FORWARD || m.Type == CONNECT && !t.wasRequested(m.Host, m.Port)) {
-			t.refuse(&m)
-		} else if m.Type == CONNECT {
-			t.handleRemote(&m)
-		} else if m.Type == FORWARD {
-			t.handleReverse(&m)
-		} else if !t.chans.send(m.TID, &m) {
-			// route the message to the handler by TID
-			log.Info("invalid TID: %v", m.TID)
+		if err = t.dispatch(m); err != nil {
+			break
 		}
 	}
 
@@ -140,45 +133,68 @@ func (t *Tunnel) mux() {
 		close(ch)
 	}
 
-	// a clean EOF is the normal end of every cc client connection, so only
-	// unexpected decode errors are logged above debug level
-	if errors.Is(err, io.EOF) {
+	// a clean EOF or a call to Close is the normal end of every cc client
+	// connection, so only unexpected decode errors are logged above debug level
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
 		log.Debug("mux exit: %v", err)
 	} else {
 		log.Info("mux exit: %v", err)
 	}
 }
 
-func (t *Tunnel) handleRemote(m *tunnelMessage) {
+// A panic in dispatch ends the tunnel instead of the process.
+func (t *Tunnel) dispatch(m *tunnelMessage) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("minitunnel message handler panic: %v", r)
+		}
+	}()
+
+	log.Debug("new message: %v", m.Type)
+
+	// create new session if necessary
+	if t.dialed && (m.Type == FORWARD || m.Type == CONNECT && !t.wasRequested(m.Host, m.Port)) {
+		return t.refuse(m)
+	} else if m.Type == CONNECT {
+		return t.handleRemote(m)
+	} else if m.Type == FORWARD {
+		return t.handleReverse(m)
+	} else if !t.chans.send(m.TID, m) {
+		// route the message to the handler by TID
+		log.Info("invalid TID: %v", m.TID)
+	}
+
+	return nil
+}
+
+// handleRemote only returns an error if it can't send its reply, which means
+// the tunnel is gone.
+func (t *Tunnel) handleRemote(m *tunnelMessage) error {
 	host := m.Host
 	port := m.Port
 	TID := m.TID
 
-	// the peer picks TID, and add is fatal on one that is in use
-	if t.chans.has(TID) {
-		log.Error("tunnel ID %v is already in use", TID)
-		return
-	}
-
-	// attempt to connect to the host/port
-	conn, err := net.Dial("tcp", fmt.Sprintf("%v:%v", host, port))
+	in, err := t.chans.add(TID)
 	if err == nil {
-		in := t.chans.add(TID)
-		go t.transfer(in, conn, TID)
-		return
+		// attempt to connect to the host/port
+		var conn net.Conn
+		conn, err = new(net.Dialer).DialContext(t.chans.ctx, "tcp", fmt.Sprintf("%v:%v", host, port))
+		if err == nil {
+			go t.transfer(in, conn, TID)
+			return nil
+		}
+
+		t.chans.remove(TID)
+		log.Errorln(err)
+	} else {
+		t.refused(fmt.Sprintf("connect to %v:%v: %v", host, port, err))
 	}
 
-	log.Errorln(err)
-
-	resp := &tunnelMessage{
+	return t.sendMessage(&tunnelMessage{
 		Type:  CLOSED,
 		TID:   TID,
 		Error: err.Error(),
-	}
-
-	if err := t.sendMessage(resp); err != nil {
-		log.Errorln(err)
-	}
+	})
 }
 
 func (t *Tunnel) wasRequested(host string, port int) bool {
@@ -189,21 +205,21 @@ func (t *Tunnel) wasRequested(host string, port int) bool {
 }
 
 // refuse answers a guest that asks the host to connect or to listen on its own.
-func (t *Tunnel) refuse(m *tunnelMessage) {
-	log.Error("refused tunnel message type %v for %v:%v from a guest", m.Type, m.Host, m.Port)
+// It returns an error only when it cannot send its reply.
+func (t *Tunnel) refuse(m *tunnelMessage) error {
+	t.refused(fmt.Sprintf("refused tunnel message type %v for %.256q:%v from a guest", m.Type, m.Host, m.Port))
 
 	resp := &tunnelMessage{Type: CLOSED, TID: m.TID, Error: "refused"}
 	if m.Type == FORWARD {
 		resp = &tunnelMessage{Type: DATA, TID: m.TID, Ack: true, Error: "refused"}
 	}
 
-	if err := t.sendMessage(resp); err != nil {
-		log.Errorln(err)
-	}
+	return t.sendMessage(resp)
 }
 
-// reverse tunnels are made by simply asking the remote end to invoke 'Forward'
-func (t *Tunnel) handleReverse(m *tunnelMessage) {
+// reverse tunnels are made by simply asking the remote end to invoke 'Forward'.
+// Returns an error only if it can't send its reply.
+func (t *Tunnel) handleReverse(m *tunnelMessage) error {
 	resp := &tunnelMessage{
 		Type: DATA,
 		TID:  m.TID,
@@ -213,9 +229,7 @@ func (t *Tunnel) handleReverse(m *tunnelMessage) {
 		resp.Error = err.Error()
 	}
 
-	if err := t.sendMessage(resp); err != nil {
-		log.Errorln(err)
-	}
+	return t.sendMessage(resp)
 }
 
 func (t *Tunnel) sendMessage(m *tunnelMessage) error {

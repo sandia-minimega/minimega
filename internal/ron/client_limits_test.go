@@ -1,0 +1,294 @@
+// Copyright 2026 National Technology & Engineering Solutions of Sandia, LLC (NTESS).
+// Under the terms of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain
+// rights in this software.
+
+package ron
+
+import (
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sandia-minimega/minimega/v2/internal/polltest"
+)
+
+// A client sends its pipes and runs its commands again on each connection, so
+// a refused pipe name must not close the connection.
+func TestRefusedPipeNameKeepsConnection(t *testing.T) {
+	s := newTestServer(t, nil)
+	vm, path := s.bind(t, uuidA)
+	a := mustDial(t, s, path, "", uuidA)
+
+	for _, name := range []string{"", "a\nb", strings.Repeat("p", maxFieldLen+1)} {
+		for mode := PIPE_NEW_READER; mode <= PIPE_DATA; mode++ {
+			a.send(t, &Message{Type: MESSAGE_PIPE, Pipe: name, PipeMode: mode, PipeData: "x"})
+		}
+	}
+	a.send(t, &Message{Type: MESSAGE_PIPE, Pipe: "a/b", PipeMode: PIPE_NEW_WRITER})
+	a.setTag(t, vm, "alive", "yes")
+
+	s.clientLock.Lock()
+	c := s.clients[uuidA]
+	s.clientLock.Unlock()
+
+	c.pipeLock.Lock()
+	defer c.pipeLock.Unlock()
+	if len(c.pipeReaders) != 0 || len(c.pipeWriters) != 1 || c.pipeWriters["a/b"] == nil {
+		t.Fatalf("open pipes: readers %v, writers %v, want only a writer of a/b", c.pipeReaders, c.pipeWriters)
+	}
+}
+
+// fileNames returns the paths of the files below dir, relative to it.
+func fileNames(t *testing.T, dir string) []string {
+	t.Helper()
+
+	var names []string
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if os.IsNotExist(err) {
+			return nil
+		} else if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		names = append(names, rel)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// Files have no size limit. The file here is sparse.
+func TestUploadLargeFile(t *testing.T) {
+	const offset = 5 << 30
+
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+	id := s.NewCommand(&Command{FilesRecv: []string{"/big"}})
+	a := mustDial(t, s, path, "", uuidA)
+
+	for _, f := range []File{{Data: []byte("a")}, {Data: []byte("z"), Offset: offset, EOF: true}} {
+		f.ID, f.Name, f.Perm = id, "big", 0644
+		a.send(t, &Message{Type: MESSAGE_FILE, File: &f})
+	}
+	a.send(t, &Message{Type: MESSAGE_CLIENT, Client: &Client{Hostname: "guest", Responses: []*Response{{ID: id}}}})
+	polltest.Until(t, "the response arrived", func() bool { return len(s.GetCommand(id).CheckedIn) == 1 })
+
+	dir := filepath.Join(s.responsePath(&id), uuidA)
+	if got := fileNames(t, dir); !slices.Equal(got, []string{"big"}) {
+		t.Fatalf("files in the response directory = %q, want only big", got)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "big")); err != nil {
+		t.Error(err)
+	} else if fi.Size() != offset+1 {
+		t.Errorf("size = %d, want %d", fi.Size(), offset+1)
+	}
+}
+
+// The temporary file of an upload that did not finish must go when the client
+// disconnects.
+func TestUnfinishedUploadRemoved(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		refused bool
+	}{
+		{name: "x"},
+		{name: "sub/x"},
+		{name: ".", refused: true},
+		{name: "a/..", refused: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestServer(t, nil)
+			_, path := s.bind(t, uuidA)
+			id := s.NewCommand(&Command{FilesRecv: []string{"/x"}})
+			a := mustDial(t, s, path, "", uuidA)
+
+			a.send(t, &Message{Type: MESSAGE_FILE, File: &File{ID: id, Name: tt.name, Data: []byte("a")}})
+			if !tt.refused {
+				polltest.Until(t, "the temporary file exists", func() bool {
+					return len(fileNames(t, s.responsePath(nil))) == 1
+				})
+			}
+
+			a.conn.Close()
+			polltest.Until(t, "the client is removed", func() bool { return !s.HasClient(uuidA) })
+
+			if got := fileNames(t, s.responsePath(nil)); len(got) != 0 {
+				t.Errorf("files after the disconnect: %q", got)
+			}
+		})
+	}
+}
+
+// wantRefused checks that the server at path refuses the handshake message m.
+func wantRefused(t *testing.T, s *Server, path string, m Message) {
+	t.Helper()
+
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case reply, ok := <-startPeer(t, conn, "", m).reply:
+		if ok {
+			t.Errorf("the server accepted the handshake: %+v", reply.Client)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the server did not close the connection")
+	}
+	if n := s.Clients(); n != 0 {
+		t.Errorf("%d clients after a refused handshake", n)
+	}
+}
+
+func TestHandshakeValidatesClient(t *testing.T) {
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+
+	m := clientHello(uuidA)
+	m.Client.Tags = map[string]string{"k": "v\x00"}
+	wantRefused(t, s.Server, path, m)
+}
+
+// Without VMs, the UUID of a client can be any token, and the server uses it
+// as the name of a directory.
+func TestHandshakeValidatesUUIDWithoutVMs(t *testing.T) {
+	s := newTestServer(t, nil)
+	s.UseVMs = false
+
+	path := filepath.Join(s.sockDir, "cc")
+	if err := s.ListenUnix(path); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, s.Server, path, clientHello("../../x"))
+}
+
+// activeHookVM calls onActive when the server sets cc_active.
+type activeHookVM struct {
+	*fakeVM
+	onActive func()
+}
+
+func (v *activeHookVM) SetCCActive(active bool) {
+	if active {
+		v.onActive()
+	}
+}
+
+// The server can route a command to a client as soon as the client is in the
+// client list, also before the reply to its handshake. Run it with -race.
+func TestHandshakeReplyDuringRoute(t *testing.T) {
+	s := newTestServer(t, nil)
+	s.NewCommand(&Command{Filter: &Filter{Tags: map[string]string{"name": "x"}}})
+
+	var once sync.Once
+	routed := make(chan struct{})
+	s.RegisterVM(&activeHookVM{
+		fakeVM: &fakeVM{uuid: uuidA, tags: map[string]string{}},
+		onActive: func() {
+			once.Do(func() {
+				go func() {
+					defer close(routed)
+					s.sendCommands(uuidA)
+				}()
+			})
+		},
+	})
+
+	path := filepath.Join(s.sockDir, "cc")
+	if err := s.ListenUnixBound(path, uuidA, -1); err != nil {
+		t.Fatal(err)
+	}
+	mustDial(t, s, path, "", uuidA)
+	<-routed
+}
+
+// The size of a client update must count against MaxQueuedResponses until the
+// response handler is done with it.
+func TestQueuedUpdateCountsBytes(t *testing.T) {
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+	a := mustDial(t, s, path, "", uuidA)
+
+	queued := func() int64 {
+		s.queueLock.Lock()
+		defer s.queueLock.Unlock()
+		return s.queued
+	}
+
+	const size = 1000
+	func() {
+		// the response handler waits for this lock
+		s.clientLock.Lock()
+		defer s.clientLock.Unlock()
+
+		a.send(t, &Message{Type: MESSAGE_CLIENT, Client: &Client{Responses: []*Response{{ID: 1, Stdout: strings.Repeat("x", size)}}}})
+		polltest.Until(t, "the update counts", func() bool { return queued() > size })
+	}()
+
+	polltest.Until(t, "the update is done", func() bool { return queued() == 0 })
+}
+
+func TestBoundListenerConnLimit(t *testing.T) {
+	s := newTestServer(t, nil)
+	_, path := s.bind(t, uuidA)
+
+	var conns []net.Conn
+	for i := 0; i <= MaxBoundConns; i++ {
+		conn, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		conns = append(conns, conn)
+	}
+
+	if _, err := conns[MaxBoundConns].Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("read on connection %d = %v, want EOF", MaxBoundConns+1, err)
+	}
+
+	// the server answers the magic bytes on the others
+	for i, conn := range conns[:MaxBoundConns] {
+		buf := make([]byte, 3)
+		if _, err := io.WriteString(conn, "RON"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "RON" {
+			t.Errorf("connection %d: read %q, %v", i+1, buf, err)
+		}
+	}
+}
+
+// A plumber reader that never reads must not hold Destroy.
+func TestDestroyWithStalledPipe(t *testing.T) {
+	data := make(chan struct{}, 16)
+	s := newTestServer(t, func(m *Message) {
+		if m.PipeMode == PIPE_DATA {
+			data <- struct{}{}
+		}
+	})
+	_, path := s.bind(t, uuidA)
+	a := mustDial(t, s, path, "", uuidA)
+
+	r := s.plumber.NewReader("p")
+	defer r.Close()
+
+	a.send(t, &Message{Type: MESSAGE_PIPE, Pipe: "p", PipeMode: PIPE_NEW_WRITER})
+	// the plumber holds one value, and the handler waits with the next one
+	for i := 0; i < 3; i++ {
+		a.send(t, &Message{Type: MESSAGE_PIPE, Pipe: "p", PipeMode: PIPE_DATA, PipeData: "x"})
+	}
+	polltest.Within(t, "the pipe data", func() { <-data; <-data })
+
+	polltest.Within(t, "Destroy", s.Destroy)
+}

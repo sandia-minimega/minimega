@@ -44,6 +44,7 @@ func unmangle(uuid string) string {
 
 	u := re.FindString(strings.ToLower(uuid))
 	if u == "" {
+		log.Debug("uuid failed to match uuid format: %q", uuid)
 		return ""
 	}
 

@@ -36,6 +36,7 @@ Home = "index.md"
   { "VM types" = "articles/vmtypes.md" },
   { "VM config reference" = "articles/vm-config-reference.md" },
   { "Android VMs" = "articles/android.md" },
+  { "Firecracker VMs" = "articles/firecracker.md" },
   { "Building images with vmbetter" = "articles/vmbetter.md" },
   { "Disk images and the disk API" = "articles/disk-images.md" },
   { "Creating VMs from install media" = "articles/newvm.md" },

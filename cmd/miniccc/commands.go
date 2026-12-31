@@ -109,22 +109,25 @@ func processCommand(cmd *ron.Command, s *session) {
 	}
 
 	if len(cmd.FilesRecv) != 0 {
-		if err := sendFiles(cmd.ID, cmd.FilesRecv); err != nil {
+		if err := sendFiles(cmd.ID, cmd.FilesRecv, s); err != nil {
 			log.Errorln(err)
 			failResponse(resp, err)
 		}
 	}
 
-	appendResponse(resp)
+	appendResponse(resp, s)
 }
 
 // failResponse adds a file transfer error to the response and makes the exit
-// code visible, so the operator does not see a success.
+// code visible, so the operator does not see a success. The error can name
+// many files, so it is capped at maxOutput.
 func failResponse(resp *ron.Response, err error) {
 	if resp.Stderr != "" {
 		resp.Stderr += "\n"
 	}
-	resp.Stderr += err.Error()
+	w := capWriter{max: maxOutput}
+	io.WriteString(&w, err.Error())
+	resp.Stderr += w.String()
 
 	resp.ExitCode = -1
 	resp.RecordExitCode = true

@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,7 +37,7 @@ info include:
 - name*      : the VM name, if it exists
 - state*     : one of (building, running, paused, quit, error)
 - uptime     : amount of time since the VM was launched
-- type*      : one of (kvm, container, android)
+- type*      : one of (kvm, container, android, firecracker)
 - uuid*      : QEMU system uuid
 - cc_active* : true if a miniccc client for the VM is connected (see cc clients)
 - vcpus      : the number of allocated CPUs
@@ -90,6 +91,14 @@ Additional fields are available for Android VMs:
 - pid                  : pid of Android emulator process
 - android_grpc_port    : Android emulator gRPC control port (auto-assigned; hint via android-grpc-base-port)
 
+Additional fields are available for Firecracker VMs:
+
+- append : kernel command line string
+- disks  : disk images
+- kernel : kernel image
+- initrd : initrd image
+- pid    : pid of Firecracker process
+
 The optional summary flag limits the columns to those denoted with a '*'.
 
 Examples:
@@ -117,6 +126,7 @@ supported VM types are:
 - kvm : QEMU-based vms
 - container: Linux containers
 - android : Android emulator-based VMs
+- firecracker : Firecracker microVMs
 
 If you supply a name instead of a number of VMs, one VM with that name will be
 launched. You may also supply a range expression to launch VMs with a specific
@@ -149,7 +159,8 @@ example:
 
 If queueing is enabled (see "ns"), VMs will be queued for launching until "vm
 launch" is called with no additional arguments. This allows the scheduler to
-better allocate resources across the cluster.
+better allocate resources across the cluster. Queued VMs are not checked for
+name and UUID conflicts with existing VMs until the queue launches.
 
 Android VMs use host-side emulator console/ADB port pairs. minimega currently
 uses 64 valid port pairs per host, so each host can run at most 64 Android VMs
@@ -159,6 +170,7 @@ concurrently, and fewer if some of those ports are already in use.`,
 			"vm launch <kvm,> <name or count> [config]",
 			"vm launch <container,> <name or count> [config]",
 			"vm launch <android,> <name or count> [config]",
+			"vm launch <firecracker,> <name or count> [config]",
 		},
 		Call: wrapSimpleCLI(cliVMLaunch),
 	},
@@ -265,6 +277,8 @@ For example, to remove the drive added above, named 0:
 
 To remove all hotplug devices, use ID "all" for the disk ID.
 
+Note: Firecracker VMs do not support hotplug.
+
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
 			"vm hotplug",
@@ -341,7 +355,10 @@ Bonds can also be configured in "dot1q-tunnel" mode (QinQ) in OVS with the
 set to the VLAN the bonded interfaces originally belonged to. Note that a bond
 will also be configured in "dot1q-tunnel" mode if at least one of the bonded
 interfaces was configured in "dot1q-tunnel" mode, even without the "qinq"
-option.`,
+option.
+
+Firecracker VMs only support connect and disconnect. All of their NICs are
+created at launch, and they cannot be bonded.`,
 		Patterns: []string{
 			"vm net <add,> <vm target> [netspec]...",
 			"vm net <connect,> <vm target> <tap position> <vlan> [bridge]",
@@ -390,7 +407,11 @@ and the maximum output is 1048576 bytes.
 Examples:
 
 	vm serial freertos
-	vm serial freertos 0 1500 131072`,
+	vm serial freertos 0 1500 131072
+
+For Firecracker VMs, vm serial returns the end of the VM's console log
+instead, up to the output limit. They only have port 0, and the read interval
+is ignored.`,
 		Patterns: []string{
 			"vm serial <vm name>",
 			"vm serial <vm name> <port>",
@@ -444,9 +465,35 @@ status of in-flight saves by invoking 'vm save' with no arguments.
 
 Note: This will overwrite any prior saved files.
 
-Note: vm save is currently supported for KVM VMs only. Android VM save is not
-supported because Android Emulator snapshot/AVD state is managed separately
-from minimega's KVM migration state.`,
+Firecracker VMs must be running or paused. minimega pauses the VM, takes a
+full Firecracker snapshot, and copies the writable disks. As with KVM, the VM
+stays paused afterwards; use "vm start" to resume it. The save writes:
+
+- <filename>.state   : Firecracker VM state
+- <filename>.mem     : guest memory, the same size as the VM's memory
+- <filename>.hdd     : disk 0, as a raw image
+- <filename>.hdd<N>  : disk N, for any other writable disk
+- <filename>.scratch : the scratch disk, if there is one
+- <filename>.json    : description of the saved VM, written last
+
+Disks with the "ro" option are not copied. The snapshot resets the guest's
+vsock connections, so any cc commands, file transfers, or tunnels in progress
+will fail.
+
+To restore a Firecracker VM, use the same vm config as the saved VM, but with
+each writable disk replaced by its saved file and "vm config
+firecracker-restore" set:
+
+	vm config disk saved/foo.hdd
+	vm config firecracker-restore saved/foo
+	vm launch firecracker foo
+
+See "vm config firecracker-restore" for the requirements. KVM and Firecracker
+saves are not interchangeable.
+
+Note: vm save is currently supported for KVM and Firecracker VMs only. Android
+VM save is not supported because Android Emulator snapshot/AVD state is managed
+separately from minimega's KVM migration state.`,
 		Patterns: []string{
 			"vm save",
 			"vm save <vm name>",
@@ -485,6 +532,76 @@ status of in-flight migrations by invoking vm migrate with no arguments.`,
 		Call:    wrapVMTargetCLI(cliVMSave),
 		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
 	},
+	{ // vm shutdown
+		HelpShort: "ask running virtual machines to shut down",
+		HelpLong: `
+Ask the guest of one or more running virtual machines to shut down, instead of
+killing the VM. See "vm start" for a full description of allowable targets.
+
+The command returns immediately. It is up to the guest when it powers off, and
+it may ignore the request, so check "vm info" for the VM state.
+
+KVM VMs get an ACPI power button event (the QMP command system_powerdown).
+
+Firecracker VMs get Ctrl-Alt-Del instead, since Firecracker has no ACPI
+power-off. This reboots the guest, and a Firecracker VM quits when its guest
+reboots. The guest kernel needs CONFIG_SERIO_I8042 and CONFIG_KEYBOARD_ATKBD.
+
+Other VM types are not supported.`,
+		Patterns: []string{
+			"vm shutdown <vm target>",
+		},
+		Call:    wrapVMTargetCLI(cliVMShutdown),
+		Suggest: wrapVMSuggest(VM_RUNNING, true),
+	},
+	{ // vm reset-disk
+		HelpShort: "reset the disks of Firecracker VMs",
+		HelpLong: `
+Rebuild the disks of one or more Firecracker VMs from their configuration, as
+"vm launch" did, discarding everything that the guest wrote. Files from "vm
+config firecracker-inject" are injected again. The VMs must be in the quit or
+error state, and the next "vm start" uses the fresh disks. See "vm start" for a
+full description of allowable targets.
+
+This only works with snapshot true. With snapshot false, the VM writes to the
+image itself, so there is nothing to rebuild the disk from.
+
+Other VM types are not supported.`,
+		Patterns: []string{
+			"vm reset-disk <vm target>",
+		},
+		Call:    wrapVMTargetCLI(cliVMResetDisk),
+		Suggest: wrapVMSuggest(VM_QUIT|VM_ERROR, true),
+	},
+	{ // vm export-disk
+		HelpShort: "write the disk of a Firecracker VM to file",
+		HelpLong: `
+Write the first disk of a Firecracker VM, including the guest's changes, to a
+new image file. The format is qcow2 unless you ask for raw:
+
+	vm export-disk foo foo.qcow2
+	vm export-disk foo foo.img raw
+
+The VM must be running, paused, or quit. Relative paths are relative to the
+files directory (-filepath), and the file must not already exist.
+
+A running VM is paused only while minimega takes a quick copy of its disk.
+That needs the disk to be a device-mapper snapshot, or -firecracker-dir to be
+on a filesystem with reflink support; otherwise, stop or kill the VM first.
+The image is crash-consistent: anything that the guest had not yet written to
+its disk is missing.
+
+The image is written in the background. As with "vm save", you can check the
+status of in-flight exports by invoking vm export-disk with no arguments.
+
+Other VM types are not supported.`,
+		Patterns: []string{
+			"vm export-disk",
+			"vm export-disk <vm name> <dst> [raw,qcow2]",
+		},
+		Call:    wrapVMTargetCLI(cliVMExportDisk),
+		Suggest: wrapVMSuggest(VM_RUNNING|VM_PAUSED|VM_QUIT, false),
+	},
 	{ // vm cdrom
 		HelpShort: "eject or change an active VM's cdrom",
 		HelpLong: `
@@ -508,6 +625,8 @@ Change a VM to use a new ISO:
         vm cdrom change 0 /tmp/debian.iso
 
 "vm cdrom change" ejects the current ISO, if there is one.
+
+Note: Firecracker VMs do not have a cdrom.
 
 See "vm start" for a full description of allowable targets.`,
 		Patterns: []string{
@@ -594,7 +713,7 @@ Returned columns include:
 - res       : resident memory size (MB)
 - shr       : shared memory size (MB)
 - cpu       : host CPU usage (%%)
-- vcpu      : guest CPU usage (%%) (KVM only)
+- vcpu      : guest CPU usage (%%) (KVM and Firecracker only)
 - time      : total CPU time
 - procs     : number of processes inspected (limited to %d)
 - rx        : total received data rate (MB/s)
@@ -612,6 +731,7 @@ func init() {
 	gob.Register(&KvmVM{})
 	gob.Register(&ContainerVM{})
 	gob.Register(&AndroidVM{})
+	gob.Register(&FirecrackerVM{})
 }
 
 func cliVMApply(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -651,7 +771,7 @@ func cliVMCdrom(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		return ns.VMs.Apply(target, func(vm VM, wild bool) (bool, error) {
 			kvm, ok := vm.(*KvmVM)
 			if !ok {
-				return false, nil
+				return vmUnsupported(vm, wild, "vm cdrom")
 			}
 
 			err := kvm.EjectCD(force)
@@ -671,7 +791,7 @@ func cliVMCdrom(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 		return ns.VMs.Apply(target, func(vm VM, wild bool) (bool, error) {
 			kvm, ok := vm.(*KvmVM)
 			if !ok {
-				return false, nil
+				return vmUnsupported(vm, wild, "vm cdrom")
 			}
 
 			return true, kvm.ChangeCD(f, force)
@@ -810,17 +930,21 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
 		done()
 
-		resp.Response = strings.Join(warnings, "\n")
-
 		if err == nil && !ns.QueueVMs {
 			// no error queueing and user has disabled queueing -- launch now!
-			return ns.Schedule(false)
+			// Queue already warned about these names.
+			warnings, err = ns.scheduleResponse(false, warnings)
 		}
+
+		resp.Response = strings.Join(warnings, "\n")
 
 		return err
 	}
 
-	return ns.Schedule(false)
+	warnings, err := ns.scheduleResponse(false, nil)
+	resp.Response = strings.Join(warnings, "\n")
+
+	return err
 }
 
 func cliVMQmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -843,34 +967,71 @@ func cliVMQmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	return nil
 }
 
-func cliVMSerial(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	vm, err := ns.FindKvmVM(c.StringArgs["vm"])
-	if err != nil {
-		return err
-	}
-
-	port, milliseconds, limit := 0, 750, 65536
+func serialArgs(c *minicli.Command) (port, milliseconds, limit int, err error) {
+	port, milliseconds, limit = 0, 750, 65536
 	for key, target := range map[string]*int{
 		"port":         &port,
 		"milliseconds": &milliseconds,
 		"bytes":        &limit,
 	} {
 		if value := c.StringArgs[key]; value != "" {
-			parsed, err := strconv.Atoi(value)
-			if err != nil {
-				return fmt.Errorf("invalid serial %s: %q", key, value)
+			parsed, perr := strconv.Atoi(value)
+			if perr != nil {
+				return 0, 0, 0, fmt.Errorf("invalid serial %s: %q", key, value)
 			}
 			*target = parsed
 		}
 	}
-	if port < 0 || uint64(port) >= vm.SerialPorts {
-		return fmt.Errorf("serial port %d is not configured for VM %s", port, vm.GetName())
-	}
+
+	return port, milliseconds, limit, nil
+}
+
+func checkSerialLimits(milliseconds, limit int) error {
 	if milliseconds < 1 || milliseconds > 5000 {
 		return errors.New("serial read interval must be between 1 and 5000 milliseconds")
 	}
 	if limit < 1 || limit > 1048576 {
 		return errors.New("serial output limit must be between 1 and 1048576 bytes")
+	}
+
+	return nil
+}
+
+func cliVMSerial(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	if fc, ok := ns.FindVM(c.StringArgs["vm"]).(*FirecrackerVM); ok {
+		port, milliseconds, limit, err := serialArgs(c)
+		if err != nil {
+			return err
+		}
+		if port != 0 {
+			return errors.New("firecracker VMs have one serial port: 0")
+		}
+		if err := checkSerialLimits(milliseconds, limit); err != nil {
+			return err
+		}
+
+		out, err := fcSerialTail(fc, limit)
+		if err != nil {
+			return err
+		}
+		resp.Response = string(out)
+		return nil
+	}
+
+	vm, err := ns.FindKvmVM(c.StringArgs["vm"])
+	if err != nil {
+		return err
+	}
+
+	port, milliseconds, limit, err := serialArgs(c)
+	if err != nil {
+		return err
+	}
+	if port < 0 || uint64(port) >= vm.SerialPorts {
+		return fmt.Errorf("serial port %d is not configured for VM %s", port, vm.GetName())
+	}
+	if err := checkSerialLimits(milliseconds, limit); err != nil {
+		return err
 	}
 
 	path := filepath.Join(vm.GetInstancePath(), fmt.Sprintf("serial%d", port))
@@ -984,6 +1145,15 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 				fmt.Sprintf("%.2f", complete)})
 		}
 
+		if rows := fcSaves.table(ns.Name); len(rows) > 0 {
+			resp.Tabular = append(resp.Tabular, rows...)
+			sort.SliceStable(resp.Tabular, func(i, j int) bool {
+				a, _ := strconv.Atoi(resp.Tabular[i][0])
+				b, _ := strconv.Atoi(resp.Tabular[j][0])
+				return a < b
+			})
+		}
+
 		return nil
 	}
 
@@ -994,15 +1164,16 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		return vmNotFound(target)
 	}
 
-	vm, ok := found.(*KvmVM)
-	if !ok {
-		return fmt.Errorf("vm save is only supported for KVM VMs; %q is type %v", found.GetName(), found.GetType())
+	vm, isKVM := found.(*KvmVM)
+	saver, isSaver := found.(vmSaver)
+	if !isKVM && !isSaver {
+		return fmt.Errorf("vm save is not supported for %q (type %v)", found.GetName(), found.GetType())
 	}
 
 	fname := c.StringArgs["filename"]
 	if c.StringArgs["filename"] == "" {
 		// Default to the VM name
-		fname = filepath.Join("saved", vm.GetName())
+		fname = filepath.Join("saved", found.GetName())
 	}
 
 	if !filepath.IsAbs(fname) {
@@ -1015,6 +1186,11 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 		}
 	} else if err != nil {
 		return err
+	}
+
+	if !isKVM {
+		log.Info("Saving VM %v to %s", found.GetName(), fname)
+		return saver.Save(fname)
 	}
 
 	// Saving disk
@@ -1030,6 +1206,143 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	log.Info("Saving state to file %s", state_name)
 
 	return vm.Migrate(state_name)
+}
+
+// vmSaver is implemented by the VM types, other than KVM, that support vm
+// save. Save writes the VM's files using dst as the path prefix.
+type vmSaver interface {
+	Save(dst string) error
+}
+
+// vmUnsupported returns the vmApplyFunc result for a VM that cmd does not
+// support.
+func vmUnsupported(vm VM, wild bool, cmd string) (bool, error) {
+	if vm.GetType() == FIRECRACKER && !wild {
+		return true, fmt.Errorf("%v is not supported for firecracker VMs", cmd)
+	}
+
+	return false, nil
+}
+
+func vmShutdown(vm VM) error {
+	switch vm := vm.(type) {
+	case *KvmVM:
+		return vm.Shutdown()
+	case *FirecrackerVM:
+		return vm.Shutdown()
+	}
+
+	return fmt.Errorf("vm shutdown is not supported for %v VMs", vm.GetType())
+}
+
+func cliVMShutdown(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	return ns.VMs.Apply(c.StringArgs["vm"], func(vm VM, wild bool) (bool, error) {
+		if wild {
+			switch vm.(type) {
+			case *KvmVM, *FirecrackerVM:
+			default:
+				return false, nil
+			}
+			if vm.GetState() != VM_RUNNING {
+				return false, nil
+			}
+		}
+
+		return true, vmShutdown(vm)
+	})
+}
+
+func cliVMResetDisk(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	var mu sync.Mutex
+	var targets []*FirecrackerVM
+
+	// Collect the VMs first so that the resets, which copy disks, run without
+	// vms.mu.
+	err := ns.VMs.Apply(c.StringArgs["vm"], func(vm VM, wild bool) (bool, error) {
+		fc, ok := vm.(*FirecrackerVM)
+		if !ok {
+			if wild {
+				return false, nil
+			}
+			return true, fmt.Errorf("vm reset-disk is not supported for %v VMs", vm.GetType())
+		}
+		if wild && vm.GetState()&(VM_QUIT|VM_ERROR) == 0 {
+			return false, nil
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		targets = append(targets, fc)
+
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	errs := make([]error, len(targets))
+
+	var wg sync.WaitGroup
+	for i, vm := range targets {
+		wg.Add(1)
+		go func(i int, vm *FirecrackerVM) {
+			defer wg.Done()
+			errs[i] = vm.ResetDisk()
+		}(i, vm)
+	}
+	wg.Wait()
+
+	var res []error
+	for _, err := range errs {
+		if err != nil {
+			res = append(res, err)
+		}
+	}
+
+	return makeErrSlice(res)
+}
+
+func cliVMExportDisk(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	target, ok := c.StringArgs["vm"]
+	if !ok {
+		resp.Header = append([]string(nil), fcExportHeader...)
+		resp.Tabular = fcExports.table(ns.Name)
+		return nil
+	}
+
+	found := ns.FindVM(target)
+	if found == nil {
+		return vmNotFound(target)
+	}
+
+	vm, ok := found.(*FirecrackerVM)
+	if !ok {
+		return fmt.Errorf("vm export-disk is not supported for %v VMs", found.GetType())
+	}
+
+	format := "qcow2"
+	if c.BoolArgs["raw"] {
+		format = "raw"
+	}
+
+	dst := c.StringArgs["dst"]
+	if !filepath.IsAbs(dst) {
+		dst = filepath.Join(*f_iomBase, dst)
+	}
+
+	if _, err := os.Lstat(dst); err == nil {
+		return fmt.Errorf("%v already exists", dst)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+
+	log.Info("exporting disk of VM %v to %v as %v", vm.GetID(), dst, format)
+
+	return vm.ExportDisk(dst, format)
 }
 
 func cliVMHotplug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -1049,7 +1362,7 @@ func cliVMHotplug(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 				return true, kvm.Hotplug(f, version, serial)
 			}
 
-			return false, nil
+			return vmUnsupported(vm, wild, "vm hotplug")
 		})
 	} else if c.BoolArgs["remove"] {
 		disk := c.StringArgs["disk"]
@@ -1062,7 +1375,7 @@ func cliVMHotplug(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return ns.VMs.Apply(target, func(vm VM, wild bool) (bool, error) {
 			kvm, ok := vm.(*KvmVM)
 			if !ok {
-				return false, nil
+				return vmUnsupported(vm, wild, "vm hotplug")
 			}
 
 			if disk == Wildcard {
@@ -1130,7 +1443,14 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		}
 
 		// this will do the work of adding the interface to the vm
-		fn = func(vm VM, _ bool) (bool, error) {
+		fn = func(vm VM, wild bool) (bool, error) {
+			if vm.GetType() == FIRECRACKER {
+				if wild {
+					return false, nil
+				}
+				return true, errors.New("adding NICs to a launched firecracker VM is not supported")
+			}
+
 			type nicAdder interface {
 				AddNIC(NetConfig) error
 			}
@@ -1224,7 +1544,14 @@ func cliVMNetMod(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 			ifaces = append(ifaces, idx)
 		}
 
-		fn = func(vm VM, _ bool) (bool, error) {
+		fn = func(vm VM, wild bool) (bool, error) {
+			if vm.GetType() == FIRECRACKER {
+				if wild {
+					return false, nil
+				}
+				return true, errors.New("firecracker VMs do not support bonds")
+			}
+
 			bond := &BondConfig{
 				Name:       name,
 				Fallback:   !noFallback,

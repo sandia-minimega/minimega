@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -85,12 +86,14 @@ type client struct {
 	// writeMu serializes calls to enc.Encode
 	writeMu sync.Mutex
 
-	// writeTimeout limits one write to the client. Zero means sendTimeout.
+	// writeTimeout limits one write to the client. Zero means the package
+	// writeTimeout.
 	writeTimeout time.Duration
 
-	conn io.ReadWriteCloser
-	enc  *gob.Encoder
-	dec  *gob.Decoder
+	conn  io.ReadWriteCloser
+	enc   *gob.Encoder
+	dec   *gob.Decoder
+	limit *limitReader // caps the size of each message read by dec
 
 	// maxCommandID is the highest command ID that we have processed for this
 	// client. Should be reset if the command counter is reset.
@@ -102,6 +105,10 @@ type client struct {
 	// Namespace for the VM, set during handshake
 	Namespace string
 
+	// recvTmps maps the final path of each upload in progress to the base
+	// name of its temporary file. Only clientHandler uses it.
+	recvTmps map[string]string
+
 	// pipe readers and writers; pipesClosed is set once the client is
 	// dropped so late pipe messages are ignored
 	pipeLock    sync.Mutex
@@ -112,46 +119,81 @@ type client struct {
 	ufsListener net.Listener
 	ufsConn     net.Conn
 
-	// used to stop the server --> client heartbeat Goroutine, and to cancel
-	// a pipe write blocked in pipeHandler, when the client is dropped
+	// used to stop the server --> client heartbeat Goroutine, to cancel a
+	// pipe write blocked in pipeHandler, and to close the tunnel, when the
+	// client is dropped
 	cancelHeartbeat chan struct{}
 
 	// updating is true while the server holds commands for the client during
 	// an auto-update. Protected by Server.clientLock.
 	updating bool
-}
 
-// sendTimeout is how long one write to a client can take.
-const sendTimeout = 30 * time.Second
+	shutdownOnce sync.Once
+}
 
 func (c *client) sendMessage(m *Message) error {
-	limit := c.writeTimeout
-	if limit == 0 {
-		limit = sendTimeout
-	}
-
-	return c.sendMessageWithin(m, limit)
-}
-
-// sendMessageWithin sends the message. The write fails after limit.
-func (c *client) sendMessageWithin(m *Message, limit time.Duration) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	// A client that stops reading must not block the writer for ever, for
-	// example route, which holds clientLock. A timed out write leaves a
-	// partial message on the wire, so close the connection to drop the client.
-	if conn, ok := c.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		conn.SetWriteDeadline(time.Now().Add(limit))
+	return c.encode(m)
+}
+
+// The caller must hold writeMu.
+func (c *client) encode(m *Message) error {
+	limit := c.writeTimeout
+	if limit == 0 {
+		limit = time.Duration(writeTimeout.Load())
+	}
+
+	return c.encodeWithin(m, limit)
+}
+
+// encodeWithin fails after limit, so a client that stops reading can't block
+// the writer forever. A write that times out leaves a partial message on the
+// wire, so it also closes the connection. The caller must hold writeMu.
+func (c *client) encodeWithin(m *Message, limit time.Duration) error {
+	d, ok := c.conn.(interface{ SetWriteDeadline(time.Time) error })
+	if ok {
+		d.SetWriteDeadline(time.Now().Add(limit))
 	}
 
 	err := c.enc.Encode(m)
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		warnLimited(c.uuid+":write", "closing cc client %v: write timed out", c.uuid)
 		c.conn.Close()
+	} else if ok {
+		d.SetWriteDeadline(time.Time{})
 	}
 
 	return err
+}
+
+func (c *client) decode(m *Message) error {
+	if c.limit != nil {
+		c.limit.reset()
+	}
+
+	return c.dec.Decode(m)
+}
+
+// closeConn closes the client's connection and stops its heartbeat, which
+// also unblocks a write stuck in pipeHandler or handleMessage. It doesn't take
+// pipeLock, so the caller can hold Server.clientLock.
+func (c *client) closeConn() {
+	c.shutdownOnce.Do(func() {
+		c.conn.Close()
+
+		if c.cancelHeartbeat != nil {
+			close(c.cancelHeartbeat)
+		}
+	})
+}
+
+// shutdown also closes the pipes, so the caller must not hold
+// Server.clientLock, see Server.dropClient.
+func (c *client) shutdown() {
+	c.closeConn()
+	c.closePipes()
 }
 
 // HasCapability reports whether the client advertises the capability.
@@ -282,12 +324,27 @@ func (c *client) closePipes() {
 	}
 }
 
-func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
+// pipeHandler only returns an error, which closes the connection, for a
+// malformed message. A refused pipe name is just logged, since the client
+// would reconnect and send the same pipes again.
+func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) error {
+	if !ValidPipeName(m.Pipe) {
+		warnLimited(c.uuid+":pipe", "cc client %v: refused pipe name %q", c.uuid, truncate(m.Pipe, maxErrorLog))
+		return nil
+	}
+	if m.PipeMode < PIPE_NEW_READER || m.PipeMode > PIPE_DATA {
+		return invalidf("pipe mode %v", m.PipeMode)
+	}
+	if plumber == nil {
+		warnLimited(c.uuid+":pipe", "cc client %v: pipes are not available", c.uuid)
+		return nil
+	}
+
 	c.pipeLock.Lock()
 	defer c.pipeLock.Unlock()
 
 	if c.pipesClosed {
-		return
+		return nil
 	}
 
 	pipe := m.Pipe
@@ -371,10 +428,9 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 			case <-c.cancelHeartbeat:
 			}
 		} else {
-			log.Error("no such pipe: %v", pipe)
+			warnLimited(c.uuid+":nopipe", "no such pipe: %v", pipe)
 		}
-	default:
-		log.Error("unknown message type: %v", m.PipeMode)
-		return
 	}
+
+	return nil
 }

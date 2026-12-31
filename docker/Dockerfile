@@ -62,18 +62,53 @@ COPY --from=gobuilder /minimega/.git ./.git
 RUN python scripts/zensical_build.py build --strict
 
 
+# -- Firecracker download --
+# Downloads the firecracker and jailer binaries of FIRECRACKER_VERSION from
+# github.com and checks the tarball against FIRECRACKER_SHA256, or against the
+# .sha256.txt file of the release when that is empty. Change the two arguments
+# together. An empty FIRECRACKER_VERSION builds the image without Firecracker.
+FROM ${BASE_IMAGE} AS fcfetch
+
+ARG FIRECRACKER_VERSION="1.17.0"
+ARG FIRECRACKER_SHA256="06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558"
+
+WORKDIR /tmp
+RUN mkdir -p /fc \
+  && if [ -n "${FIRECRACKER_VERSION}" ]; then \
+    set -e; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl; \
+    name="firecracker-v${FIRECRACKER_VERSION}-x86_64.tgz"; \
+    url="https://github.com/firecracker-microvm/firecracker/releases/download/v${FIRECRACKER_VERSION}"; \
+    curl -fsSLO "${url}/${name}"; \
+    if [ -n "${FIRECRACKER_SHA256}" ]; then \
+      echo "${FIRECRACKER_SHA256}  ${name}" > "${name}.sha256.txt"; \
+    else \
+      curl -fsSLO "${url}/${name}.sha256.txt"; \
+    fi; \
+    sha256sum -c "${name}.sha256.txt"; \
+    tar xzf "${name}"; \
+    dir="release-v${FIRECRACKER_VERSION}-x86_64"; \
+    install -m 0755 "${dir}/firecracker-v${FIRECRACKER_VERSION}-x86_64" /fc/firecracker; \
+    install -m 0755 "${dir}/jailer-v${FIRECRACKER_VERSION}-x86_64" /fc/jailer; \
+  fi
+
+
 # -- minimega image --
 FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND="noninteractive" \
     PATH="$PATH:/opt/minimega/bin"
 
+# acl (setfacl), dmsetup: for the disks of Firecracker VMs, which also need
+# iproute2 and qemu-utils.
 # libxkbfile1: the Android emulator (vm launch android, with the Android SDK
 # mounted into the container) links against it.
 # cpio: vmbetter and passwordify unpack and pack initramfs images with it.
 RUN apt-get update \
   && apt-get install -y \
-    bash-completion dnsmasq iproute2 isc-dhcp-client \
+    acl bash-completion dmsetup dnsmasq iproute2 isc-dhcp-client \
     cpio less libpcap-dev ntfs-3g openssh-client \
     openvswitch-switch qemu-system-x86 qemu-utils \
     iptables ffmpeg \
@@ -89,6 +124,9 @@ RUN apt-get update \
 # and ensures any future tools get included in the Docker image.
 COPY --from=gobuilder /minimega/bin/ /opt/minimega/bin/
 COPY --from=gobuilder /licenses/ /usr/share/doc/minimega/
+
+# /fc is empty when FIRECRACKER_VERSION is empty.
+COPY --from=fcfetch /fc/ /usr/local/bin/
 
 # Pre-generate the bash tab-completion script so it's available out of the
 # box for interactive shells inside the container (e.g. `docker exec -it

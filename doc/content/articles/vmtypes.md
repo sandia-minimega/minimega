@@ -1,14 +1,14 @@
 ---
-description: Configure and launch each type of VM that minimega supports, which are KVM virtual machines, containers, and Android VMs.
+description: Configure and launch each type of VM that minimega supports, which are KVM virtual machines, containers, Android VMs, and Firecracker microVMs.
 ---
 
 # VM types
 
-minimega launches three kinds of virtual machine through one `vm config` /
+minimega launches four kinds of virtual machine through one `vm config` /
 `vm launch` API: QEMU/KVM virtual machines (`kvm`), lightweight full-system
-Linux containers (`container`), and Android emulator instances (`android`).
-Bare-metal firmware guests are a variant of the `kvm` type. An experiment can
-mix them.
+Linux containers (`container`), Android emulator instances (`android`), and
+Firecracker microVMs (`firecracker`). Bare-metal firmware guests are a variant
+of the `kvm` type. An experiment can mix them.
 
 All types share the configure, launch, start model that
 [VM lifecycle](vm-lifecycle.md) describes.
@@ -30,7 +30,9 @@ The script configures the disk once and launches eleven VMs from it.
 Some fields apply to every VM type: `memory`, `vcpus`, `networks`, `bonds`,
 `snapshot`, `uuid`, `backchannel`, `tags`, and the scheduler hints `schedule`,
 `colocate`, and `coschedule`. The rest are type specific, and minimega ignores
-fields that do not apply to the type that you launch.
+fields that do not apply to the type that you launch. A Firecracker launch is
+stricter: it fails if `bonds` or
+[some KVM fields](firecracker.md#ignored-and-unsupported-settings) are set.
 
 | Type | Fields you will usually set | Details |
 |---|---|---|
@@ -38,6 +40,7 @@ fields that do not apply to the type that you launch.
 | `kvm` (bare metal) | `baremetal true`, `baremetal-network-driver`, `kernel`, `qemu`, `machine`, `cpu`, `serial-ports`, `backchannel false` | [Bare-metal firmware](#bare-metal-firmware) |
 | `container` | `filesystem` (required), `init`, `preinit`, `hostname`, `fifos`, `volume` | [Containers](#containers) |
 | `android` | `android-avd` (required), `android-sdk`, `android-emulator`, `android-adb`, `android-avd-dir` | [Android virtual machines](#android-virtual-machines) |
+| `firecracker` | `kernel` (required), `disks`, `initrd`, `append`, `firecracker-scratch`, `firecracker-restore`, `firecracker-inject` | [Firecracker microVMs](#firecracker-microvms) |
 
 The [VM config reference](vm-config-reference.md) lists every field
 with its type and default.
@@ -243,6 +246,8 @@ attaches an eBPF program to the cgroup that permits the same devices as the
 
 The `minimega` cgroup is in the cgroup of minimega itself when systemd
 delegated that cgroup to minimega, and in the `-cgroup` path otherwise.
+[Firecracker VMs](firecracker.md) get a `minimega-fc-<instance>` cgroup next to
+it.
 
 - **systemd.** `misc/daemon/minimega.service`, which the deb and rpm packages
   install, sets `Delegate=yes`, and systemd 244 or newer marks the cgroup of
@@ -363,11 +368,37 @@ A host can run at most 64 Android VMs at once, and `vm save` does not support
 them. [Android VMs](android.md) describes port assignment, the web console, and
 troubleshooting.
 
+## Firecracker microVMs
+
+`firecracker` VMs are Linux guests that run in
+[Firecracker](https://firecracker-microvm.github.io/) under its jailer. Use
+them for many small Linux nodes, or for guests that run code you do not trust.
+The host needs the `firecracker` and `jailer` binaries.
+
+Firecracker boots a kernel directly, so a VM needs `vm config kernel` and
+usually a disk. It shares `kernel`, `initrd`, `append`, and `disks` with KVM:
+
+```minimega
+clear vm config
+vm config kernel vmlinux
+vm config disks rootfs.ext4
+vm config net LAN
+vm launch firecracker fc0
+vm start fc0
+```
+
+A Firecracker VM has no VNC console, CD-ROM, or hotplug, and it gets all of its
+interfaces at launch. [Firecracker VMs](firecracker.md) describes the host
+requirements, disks, boot arguments, save and restore, and limits, and the
+[VM config reference](vm-config-reference.md#firecracker) lists the
+Firecracker-only fields.
+
 ## See also
 
 - [VM lifecycle](vm-lifecycle.md)
 - [VM config reference](vm-config-reference.md)
 - [Android VMs](android.md)
+- [Firecracker VMs](firecracker.md)
 - [Disk images and the disk API](disk-images.md)
 - [Creating VMs from install media](newvm.md)
 - [Building images with vmbetter](vmbetter.md)

@@ -32,11 +32,15 @@ flowchart LR
   subgraph ctr [container guest]
     c2[miniccc]
   end
+  subgraph fc [Firecracker guest]
+    c4[miniccc]
+  end
   subgraph tcp [any guest]
     c3[miniccc]
   end
   mm ---|"virtio-serial (/dev/virtio-ports/cc)"| c1
   mm ---|"UNIX socket (/cc)"| c2
+  mm ---|"vsock (port 9002)"| c4
   mm ---|"TCP (cc listen, miniccc -parent)"| c3
   files -->|cc send| mm
   mm -->|cc recv| resp
@@ -55,10 +59,11 @@ miniccc is a single static binary for Linux and Windows:
 |---|---|
 | `-serial <device>` | Connect over the virtio-serial port instead of TCP. |
 | `-parent <host or path>` | Host running minimega (TCP) or socket path (`-family unix`). |
-| `-port <n>` | TCP port to connect to (default 9002). |
-| `-family tcp\|unix` | Dial family for `-parent` (default `tcp`). |
+| `-port <n>` | TCP or vsock port to connect to (default 9002). |
+| `-family tcp\|unix\|vsock` | Dial family (default `tcp`). `vsock` is Linux only and dials `-vsock-cid` instead of `-parent`. |
+| `-vsock-cid <n>` | vsock CID to dial with `-family vsock` (default 2, the host). |
 | `-path <dir>` | Where miniccc keeps its state, received files and, on Linux, its PID file (default `/tmp/miniccc`). |
-| `-uuid <uuid>` | Override the UUID that the client reports. |
+| `-uuid <uuid>` | Override the UUID that the client reports. Over virtio-serial and vsock, minimega only accepts the UUID of the VM. |
 | `-pipe <name>` | Attach standard input and output to a minimega named pipe, then exit (Linux only). |
 | `-tag <key> <value>` | Set a VM tag through a running miniccc, then exit (Linux only). |
 | `-level`, `-logfile`, `-v` | Logging, as for every minimega tool. |
@@ -75,6 +80,9 @@ The stock miniccc image starts the agent from its init script:
 If miniccc cannot connect, it tries again every 15 seconds for up to two hours,
 and then it exits with an error.
 
+On Linux, miniccc without `-uuid` sends no UUID over the serial port, and
+minimega assigns it the UUID of the VM on every connection.
+
 ### UNIX socket (containers)
 
 The init of the container image runs:
@@ -82,6 +90,19 @@ The init of the container image runs:
 ```bash
 miniccc -family unix -parent /cc -logfile /miniccc.log
 ```
+
+### vsock (Firecracker guests)
+
+Firecracker VMs have no virtio-serial port, so miniccc connects to the host
+over vsock instead:
+
+```bash
+miniccc -family vsock -port 9002
+```
+
+The guest kernel needs the virtio vsock driver (`CONFIG_VIRTIO_VSOCKETS`). As
+over serial, minimega assigns the UUID. See
+[Firecracker VMs](firecracker.md#command-and-control-over-vsock).
 
 ### TCP (any guest)
 
@@ -177,6 +198,20 @@ recovery action that `miniccc.exe -install` sets then starts the new binary.
     The update kills every command that miniccc runs. This includes background
     processes from `cc background` and commands from `cc exec` that have not
     finished.
+
+### Client limits
+
+minimega does not trust what a guest sends, so it limits each client:
+
+| Item | Limit |
+|---|---|
+| One message | 256 MiB |
+| Tags on the VM | 1024, and 1 MiB in total |
+
+minimega closes the connection when a client sends a message that is too large
+or not valid (a file path that leaves the response directory, for example), or
+does not read a message within 30 seconds. Files are sent in parts, so
+`cc recv` has no limit on their size or number.
 
 ## Executing commands
 
@@ -482,6 +517,10 @@ cc rtunnel 4444 myserver 80
 `cc rtunnel list` shows the reverse tunnels that are open on each client, or
 only on the VM that you name.
 
+A guest can't open a tunnel by itself. minimega refuses when a guest asks it to
+listen on a host port, and it only connects to destinations that you gave that
+guest with `cc rtunnel`.
+
 ## Plumbing
 
 To attach a command's standard streams to minimega named pipes, prefix it with
@@ -502,6 +541,7 @@ client that matches the current filter.
 
 - [Plumbing (pipes)](plumbing.md)
 - [Windows guests](windows.md)
+- [Firecracker VMs](firecracker.md)
 - [File management](file.md)
 - [Security considerations](security.md)
 - [Troubleshooting](troubleshooting.md)

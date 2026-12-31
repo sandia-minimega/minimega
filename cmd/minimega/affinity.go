@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -79,6 +80,16 @@ func (ns *Namespace) addAffinity(vm VM) error {
 	return nil
 }
 
+// dropAffinity forgets the PID of a VM that exited.
+func (ns *Namespace) dropAffinity(pid int) {
+	ns.affinityMu.Lock()
+	defer ns.affinityMu.Unlock()
+
+	for cpu, pids := range ns.affinityCPUSets {
+		ns.affinityCPUSets[cpu] = slices.DeleteFunc(pids, func(p int) bool { return p == pid })
+	}
+}
+
 func (ns *Namespace) disableAffinity() error {
 	if !ns.affinityEnabled {
 		return errors.New("affinity is not enabled for this namespace")
@@ -116,22 +127,29 @@ func (ns *Namespace) disableAffinity() error {
 	return nil
 }
 
+// setAffinityArgs returns the command that sets the affinity for all threads
+// of the PID. Threads that start later, such as Firecracker's vCPU threads,
+// inherit it.
+func setAffinityArgs(cpu string, pid int) []string {
+	return []string{"taskset", "-a", "-c", "-p", cpu, strconv.Itoa(pid)}
+}
+
 // setAffinity sets the affinity for the PID to the given CPU.
 func setAffinity(cpu string, pid int) error {
 	log.Debug("set affinity to %v for %v", cpu, pid)
 
-	out, err := processWrapper("taskset", "-a", "-c", "-p", cpu, strconv.Itoa(pid))
+	out, err := processWrapper(setAffinityArgs(cpu, pid)...)
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, out)
 	}
 	return nil
 }
 
-// clearAffinity removes the affinity for a PID.
+// clearAffinity removes the affinity for all threads of a PID.
 func clearAffinity(pid int) error {
 	log.Debug("clear affinity for %v", pid)
 
-	out, err := processWrapper("taskset", "-p", "0xffffffffffffffff", strconv.Itoa(pid))
+	out, err := processWrapper("taskset", "-a", "-p", "0xffffffffffffffff", strconv.Itoa(pid))
 	if err != nil {
 		return fmt.Errorf("%v: %v", err, out)
 	}

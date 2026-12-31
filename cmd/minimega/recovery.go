@@ -9,11 +9,33 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sandia-minimega/minimega/v2/internal/recovery"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
+
+// skipUsedVMIDs keeps new VMs off the IDs that have an entry in the base
+// directory. An earlier minimega can leave instance directories there, and a
+// new VM with the same ID would use and then delete one. Run it before
+// recover, and also when recover doesn't run.
+func skipUsedVMIDs() error {
+	entries, err := os.ReadDir(*f_base)
+	if err != nil {
+		return err
+	}
+
+	maxID := -1
+	for _, e := range entries {
+		if n, err := strconv.Atoi(e.Name()); err == nil && n > maxID {
+			maxID = n
+		}
+	}
+	vmID.SkipPast(maxID)
+
+	return nil
+}
 
 func recover() error {
 	log.Info("attempting to recover any vms from previous minimega instances")
@@ -37,6 +59,16 @@ func recover() error {
 		ns := GetOrCreateNamespace(namespace)
 
 		for _, vm := range vms {
+			if id, ok := fcRecoveredID(*f_base, vm.VMID); ok {
+				body, _ := ioutil.ReadFile(filepath.Join(*f_base, vm.VMID, "name"))
+				log.Warn(
+					"skipping recovery of Firecracker VM %s (ID: %s): Firecracker recovery is not supported",
+					strings.TrimSpace(string(body)),
+					id,
+				)
+				continue
+			}
+
 			body, err := ioutil.ReadFile(filepath.Join(*f_base, vm.VMID, "name"))
 			if err != nil {
 				return fmt.Errorf("unable to read name file for vm %s: %w", vm.VMID, err)

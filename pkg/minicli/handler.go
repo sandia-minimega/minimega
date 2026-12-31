@@ -33,6 +33,10 @@ type Handler struct {
 	// three arguments: the raw input string, the variable name (e.g. "vm"),
 	// and the user's input for the variable so far.
 	Suggest SuggestFunc `json:"-"`
+
+	// Hidden handlers work like any other handler, but are left out of help,
+	// suggestions, and Doc output.
+	Hidden bool `json:"-"`
 }
 
 func (h *Handler) parsePatterns() error {

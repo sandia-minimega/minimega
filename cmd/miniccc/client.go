@@ -27,6 +27,10 @@ var client struct {
 	ron.Client // embed
 	sync.Mutex // embed
 
+	// claim is the UUID we send in the handshake. If it is empty, the host
+	// fills in the VM's UUID on every connection.
+	claim string
+
 	Processes map[int]*Process
 
 	lastHeartbeat time.Time
@@ -53,6 +57,10 @@ type session struct {
 	conn io.Closer // the connection, closed to give up a transfer
 
 	files chan *ron.Message
+
+	// uuid is the client UUID on this connection, empty until the server acks
+	// the handshake. Guarded by client.Lock.
+	uuid string
 
 	// mu guards pending. pending holds the commands that did not start, in
 	// order. queue signals ready when it adds one.
@@ -211,6 +219,15 @@ func (s *session) takeCommands(old *session) {
 	s.queue(taken...)
 }
 
+// forget drops the commands that have not started.
+func (s *session) forget() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.pending = nil
+	s.resent = nil
+}
+
 // resentCopies returns the IDs of the commands that are copies of the
 // commands in s.resent. The server sends the commands that it sends again in
 // the first command message on a new connection, so resentCopies forgets
@@ -286,7 +303,8 @@ func NewClient() {
 	client.Lock()
 	defer client.Unlock()
 
-	client.UUID = resolveClientUUID(*f_uuid, getUUID)
+	client.claim = resolveClientUUID(*f_uuid, getUUID)
+	client.UUID = client.claim
 	client.Arch = runtime.GOARCH
 	client.OS = runtime.GOOS
 	client.Version = version.Revision
@@ -301,6 +319,37 @@ func resolveClientUUID(configured string, discover func() string) string {
 	}
 
 	return discover()
+}
+
+// When the UUID in the ack changes between connections (say a snapshot was
+// restored into another VM), everything queued belongs to the old VM, whose
+// command IDs can collide with ours, so ackHandshake drops it.
+func ackHandshake(ack *ron.Client, s *session) string {
+	client.Lock()
+	defer client.Unlock()
+
+	if client.claim == "" && ack != nil && ack.UUID != "" && ack.UUID != client.UUID {
+		if client.UUID == "" {
+			log.Debug("adopted host-bound UUID: %v", ack.UUID)
+		} else {
+			log.Info("UUID changed to %v, dropping queued responses, tags, and commands", ack.UUID)
+
+			client.Responses = nil
+			clear(client.Tags)
+			s.forget()
+		}
+		client.UUID = ack.UUID
+	}
+	s.uuid = client.UUID
+
+	return client.UUID
+}
+
+func clientUUID() string {
+	client.Lock()
+	defer client.Unlock()
+
+	return client.UUID
 }
 
 // writeTimeout is the time limit to write one piece of a message to the
@@ -406,12 +455,18 @@ func sendOn(done <-chan struct{}, m *ron.Message) error {
 }
 
 // appendResponse allows a client to post a *Response to a given command. The
-// response will be queued until the next heartbeat.
-func appendResponse(r *ron.Response) {
+// response will be queued until the next heartbeat, or dropped if the client's
+// UUID has changed since s ran the command.
+func appendResponse(r *ron.Response, s *session) {
 	log.Debug("response: %v", r.ID)
 
 	client.Lock()
 	defer client.Unlock()
+
+	if s.uuid != "" && s.uuid != client.UUID {
+		log.Info("dropped response %v: command ran for old UUID %v", r.ID, s.uuid)
+		return
+	}
 
 	client.LastCommandID = r.ID
 	client.Responses = append(client.Responses, r)

@@ -64,11 +64,16 @@ var (
 	f_completion  = flag.String(oneShot("completion"), "", "print a tab-completion script for the given shell (bash, zsh, fish) to stdout and exit")
 	f_suggest     = flag.String(oneShot("suggest"), "", "print minicli suggestions for a partial command, one per line, and exit (used by the bash completion script)")
 	f_panic       = flag.Bool("panic", false, "panic on SIGINT or SIGTERM, producing stack traces for debugging")
-	f_cgroup      = flag.String("cgroup", "/sys/fs/cgroup", "path to cgroup mount")
+	f_cgroup      = flag.String("cgroup", "/sys/fs/cgroup", "path to cgroup mount; when systemd delegates a cgroup to minimega (Delegate=yes), minimega uses that instead")
 	f_pipe        = flag.String(oneShot("pipe"), "", "read/write to or from a named pipe")
 	f_headnode    = flag.String("headnode", "", "mesh node to send all logs to and get all files from")
 	f_hashfiles   = flag.Bool("hashfiles", false, "hash files to be served by iomeshage")
 	f_absSnapshot = flag.Bool("abssnapshot", false, "use absolute paths to backing images when creating snapshots")
+
+	f_firecrackerDir            = flag.String("firecracker-dir", "/var/lib/minimega/firecracker", "directory for Firecracker jails, instance directories, and the image cache; must be on one filesystem")
+	f_firecrackerUIDBase        = flag.Uint("firecracker-uid-base", 2000000000, "first uid and gid for Firecracker VMs; each VM runs as the base plus its VM ID, and snapshot restores use gids below the base")
+	f_firecrackerLaunchParallel = flag.Int("firecracker-launch-parallel", 0, "parallelism for launching Firecracker VMs; 0 means the number of CPUs")
+	f_firecrackerStartParallel  = flag.Int("firecracker-start-parallel", 0, "parallelism for booting Firecracker VMs on vm start; 0 means the number of CPUs")
 
 	f_e         = flag.Bool(oneShot("e"), false, "execute command on running minimega")
 	f_attach    = flag.Bool(oneShot("attach"), false, "attach the minimega command line to a running instance of minimega")
@@ -136,6 +141,11 @@ func main() {
 
 	flag.Usage = usage
 	flag.Parse()
+
+	// see fcJailerShim()
+	if fcJailerShimRequested(flag.Args()) {
+		fcJailerShim(flag.Arg(1), flag.Arg(2), flag.Args()[3:])
+	}
 
 	// generates a tab-completion script from the flags registered above,
 	// so this needs to happen after flag.Parse() but doesn't depend on
@@ -265,6 +275,8 @@ func main() {
 	fmt.Println(copyright())
 	log.Info("%s", versionString())
 
+	firecrackerHostInit()
+
 	// check all the external dependencies
 	if err := checkExternal(); err != nil {
 		log.Warnln(err.Error())
@@ -303,6 +315,12 @@ func main() {
 
 	pid := strconv.Itoa(os.Getpid())
 	mustWrite(filepath.Join(*f_base, "minimega.pid"), pid)
+
+	// before the mesh and the command socket accept commands, and before recover
+	fcStartupClean()
+	if err := skipUsedVMIDs(); err != nil {
+		log.Fatal("unable to read base path: %v", err)
+	}
 
 	// fan out to the number of cpus on the system if GOMAXPROCS env variable
 	// is not set.

@@ -28,7 +28,8 @@ generated [command reference](../reference/minimega.md) is authoritative.
   [File management](file.md)). The Android host-tool paths are the exception:
   minimega uses them unchanged on the host.
 - When you launch a VM of one type, minimega ignores the fields of the other
-  types.
+  types, except that a Firecracker launch fails on some KVM fields (see
+  [Firecracker](#firecracker)).
 
 ## All VM types
 
@@ -37,7 +38,7 @@ generated [command reference](../reference/minimega.md) is authoritative.
 | `memory` | integer (MB) | `2048` | Memory to allocate. | [`vm config memory`](../reference/minimega.md#vm-config-memory) |
 | `vcpus` | integer | `1` | Number of virtual CPUs. | [`vm config vcpus`](../reference/minimega.md#vm-config-vcpus) |
 | `networks` | list of netspecs | none | Interfaces, one netspec each: `<bridge>,<VLAN>,<MAC>,<driver>,<qinq>` with only the VLAN (number or alias) required. | [`vm config networks`](../reference/minimega.md#vm-config-networks) |
-| `bonds` | list of bondspecs | none | Bonds of configured interfaces: `<interface indexes>,<bond mode>,<lacp mode>,<no-lacp-fallback>,<qinq>,<bond name>`. | [`vm config bonds`](../reference/minimega.md#vm-config-bonds) |
+| `bonds` | list of bondspecs | none | Bonds of configured interfaces: `<interface indexes>,<bond mode>,<lacp mode>,<no-lacp-fallback>,<qinq>,<bond name>`. Not for Firecracker VMs. | [`vm config bonds`](../reference/minimega.md#vm-config-bonds) |
 | `snapshot` | boolean | `true` | Run from a temporary overlay and discard writes, so that many VMs can share one image or filesystem. | [`vm config snapshot`](../reference/minimega.md#vm-config-snapshot) |
 | `uuid` | string | random at launch | System UUID. When set, only one VM can be launched from the template. | [`vm config uuid`](../reference/minimega.md#vm-config-uuid) |
 | `backchannel` | boolean | `true` | Enable the miniccc command-and-control channel. | [`vm config backchannel`](../reference/minimega.md#vm-config-backchannel) |
@@ -107,6 +108,28 @@ The tool and directory paths are host paths, not files-directory paths.
 Android VMs also honor the common fields and, for the backend QEMU, the KVM
 `disks` and `snapshot` behavior.
 
+## Firecracker
+
+| Field | Type | Default | Meaning | Reference |
+|---|---|---|---|---|
+| `firecracker-path` | host path or name | `firecracker` on `PATH` | Firecracker binary. | [`vm config firecracker-path`](../reference/minimega.md#vm-config-firecracker-path) |
+| `firecracker-jailer-path` | host path or name | `jailer` on `PATH` | Jailer binary. It must have the same version as the Firecracker binary. | [`vm config firecracker-jailer-path`](../reference/minimega.md#vm-config-firecracker-jailer-path) |
+| `firecracker-pci` | boolean | `false` | Use the PCI transport, which raises the device limit from 17 to 31. The guest kernel must support PCI. | [`vm config firecracker-pci`](../reference/minimega.md#vm-config-firecracker-pci) |
+| `firecracker-entropy` | boolean | `true` | Add a virtio entropy device. | [`vm config firecracker-entropy`](../reference/minimega.md#vm-config-firecracker-entropy) |
+| `firecracker-scratch` | size | none | Add an empty writable disk of this size, for example `64M`, as the last disk. | [`vm config firecracker-scratch`](../reference/minimega.md#vm-config-firecracker-scratch) |
+| `firecracker-vsock-cid` | integer | `3` | Guest CID of the vsock device, from 3 to 4294967294. VMs can share a CID. | [`vm config firecracker-vsock-cid`](../reference/minimega.md#vm-config-firecracker-vsock-cid) |
+| `firecracker-restore` | path | none | Save from `vm save` to restore at launch, instead of booting. | [`vm config firecracker-restore`](../reference/minimega.md#vm-config-firecracker-restore) |
+| `firecracker-clone` | boolean | `false` | Give a VM restored with `firecracker-restore` its own MAC addresses and hostname. | [`vm config firecracker-clone`](../reference/minimega.md#vm-config-firecracker-clone) |
+| `firecracker-inject <partition> <src>:<dst> ...` | list | none | Files to copy into the first disk at launch. Partition `0` is the whole disk. `firecracker-inject delete <partition> <path>` removes a file. | [`vm config firecracker-inject`](../reference/minimega.md#vm-config-firecracker-inject) |
+
+Firecracker VMs also use the KVM fields `kernel` (required), `initrd`,
+`append`, and `disks`. The disk interface is ignored, and a diskspec can end
+with `,ro` to attach the disk read-only, which no other VM type accepts.
+
+A launch fails if `cdrom`, `serial-ports`, `virtio-ports`, `state`, `bonds`, or
+a QinQ interface is set. minimega ignores the other KVM fields and logs a
+warning for each one that is not at its default.
+
 ## Bare metal
 
 Bare-metal firmware guests are KVM VMs with two extra switches and a stricter
@@ -139,10 +162,10 @@ that appears first in the output comes from the `.annotate` builtin, not from
 | `name`* | all | VM name. |
 | `state`* | all | `BUILDING`, `RUNNING`, `PAUSED`, `QUIT`, or `ERROR`. |
 | `uptime` | all | Time since launch. |
-| `type`* | all | `kvm`, `container`, or `android`. |
+| `type`* | all | `kvm`, `container`, `android`, or `firecracker`. |
 | `uuid`* | all | System UUID. |
 | `cc_active`* | all | Whether a miniccc client is connected. |
-| `pid` | all | PID of QEMU, the container's init, or the emulator. |
+| `pid` | all | PID of QEMU, the container's init, the emulator, or Firecracker. |
 | `vlan`* | all | VLAN of each interface, or `disconnected`. |
 | `bridge` | all | Bridge of each interface. |
 | `tap` | all | Host tap name of each interface. |
@@ -154,13 +177,13 @@ that appears first in the output comes from the `.annotate` builtin, not from
 | `bond` | all | Bonds and the taps they contain. |
 | `memory` | all | Memory in MB. |
 | `vcpus` | all | Virtual CPUs. |
-| `disks` | kvm | Configured diskspecs. |
+| `disks` | kvm, firecracker | Configured diskspecs. |
 | `snapshot` | all | Whether snapshot mode is on. |
-| `initrd` | kvm | Initrd image. |
-| `kernel` | kvm | Kernel image. |
+| `initrd` | kvm, firecracker | Initrd image. |
+| `kernel` | kvm, firecracker | Kernel image. |
 | `cdrom` | kvm | CD-ROM image. |
 | `save` | kvm | State file that the VM starts from (`vm config state`). |
-| `append` | kvm | Kernel command line. |
+| `append` | kvm, firecracker | Kernel command line. |
 | `serial-ports` | kvm | Number of serial ports. |
 | `virtio-ports` | kvm | Virtio-serial ports. |
 | `vnc_port` | kvm | Port of the VNC shim (`0` for bare-metal VMs). |
@@ -187,6 +210,7 @@ that appears first in the output comes from the `.annotate` builtin, not from
 - [VM lifecycle](vm-lifecycle.md)
 - [VM types](vmtypes.md)
 - [Android VMs](android.md)
+- [Firecracker VMs](firecracker.md)
 - [Host networking](networking.md) for netspecs, bonds, and `vm net`
 - References:
     - [`vm config`](../reference/minimega.md#vm-config)

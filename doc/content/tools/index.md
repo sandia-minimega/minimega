@@ -36,7 +36,7 @@ minimega. It is now in its own repository as
 
 | Tool | What it does | Key flags and arguments | Guide |
 |---|---|---|---|
-| `minimega` | The daemon and CLI: launches and manages KVM VMs, containers, Android emulators, networks, and clusters. | `-base`, `-nostdin`, `-e`, `-attach`, `-namespace`, `-cli`, `-completion` | [Running minimega](../articles/running.md) |
+| `minimega` | The daemon and CLI: launches and manages KVM VMs, containers, Android emulators, Firecracker microVMs, networks, and clusters. | `-base`, `-nostdin`, `-e`, `-attach`, `-namespace`, `-cli`, `-completion` | [Running minimega](../articles/running.md) |
 | `miniweb` | Web interface for a running minimega: VM tables, screenshots, VNC and terminal access, network graph, file listings, and an optional console and JSON command API. It serves every subdirectory of its `-root` as static files. | `-addr :9001`, `-base /tmp/minimega`, `-root web`, `-namespace`, `-passwords`, `-bootstrap`, `-cert`, `-key`, `-console <path to minimega>` | [miniweb](../articles/miniweb.md) |
 | `vmbetter` | Builds Debian-based kernel and initrd pairs, disk images, ISOs, and container root filesystems from a `.conf` file and an overlay directory. | `vmbetter [option]... <config>`, with `-branch`, `-mirror`, `-disk`, `-size`, `-format`, `-iso`, `-rootfs`, `-O`, `-constraints`, `-dry-run`, `-1`, `-2`, `-noclean` | [Building images with vmbetter](../articles/vmbetter.md) |
 | `protonuke` | Configuration-free traffic generator, with matching servers, for HTTP, HTTPS, SSH, SMTP, IRC, FTP, FTPS, and DNS. | protocol flags such as `-http`, `-ssh`, and `-dns`, plus `-serve`, `-report`, and the timing flags `-u`, `-s`, `-min`, and `-max` | [protonuke](../articles/protonuke.md) |
@@ -59,7 +59,7 @@ cross-compiles `miniccc` and `protonuke` for Windows.
 
 | Tool | What it does | Key flags | Guide |
 |---|---|---|---|
-| `miniccc` | Command-and-control agent. Connects to minimega over a virtio-serial device, TCP, or a UNIX socket to run commands, transfer files, and set tags. Built for Linux and Windows. | `-parent <host>`, `-port 9002`, `-serial <device>`, `-family tcp` or `unix`, `-path /tmp/miniccc`, `-uuid`, `-pipe`, `-tag` (Linux), `-install manual-start` or `auto-start` (Windows service), `-version` | [Command and Control (cc)](../articles/cc.md) |
+| `miniccc` | Command-and-control agent. Connects to minimega over a virtio-serial device, TCP, a UNIX socket, or vsock to run commands, transfer files, and set tags. Built for Linux and Windows. | `-parent <host>`, `-port 9002`, `-serial <device>`, `-family tcp`, `unix`, or `vsock` (Linux), `-vsock-cid 2` (Linux), `-path /tmp/miniccc`, `-uuid`, `-pipe`, `-tag` (Linux), `-install manual-start` or `auto-start` (Windows service), `-version` | [Command and Control (cc)](../articles/cc.md) |
 | `minirouter` | Router agent driven by minimega's `router` API. Configures interfaces, DHCP and DNS through dnsmasq, static routes, dynamic routing through BIRD, and firewall rules inside a router VM. It reports back through miniccc. | `-miniccc /miniccc`, `-path /tmp/minirouter`, `-force`, `-u <file>` (update), `-cli` | [Routing with minirouter](../articles/router.md) |
 
 ## Developer tools
@@ -70,7 +70,7 @@ cross-compiles `miniccc` and `protonuke` for Windows.
 | `minifuzzer` | Starts a minimega, generates random commands from its `-cli` description, and runs them until minimega dies. It then restarts minimega with `-force`, runs `nuke`, and starts over. | `-minimega bin/minimega`, `-flags`, `-base`, `-exclude quit,read,write,deploy,nuke,shell`, `-chars`, `-values` | Run it only on a disposable host. |
 | `apigen` | Renders the command reference pages (`reference/minimega.md`, `reference/minirouter.md`) from `minimega -cli` JSON and a Markdown template. | `-bin`, `-template`, `-sections` | Run by `scripts/doc.bash`. |
 | `pyapigen` | Generates the Python bindings, `lib/minimega.py`, from `minimega -cli`. | `pyapigen [-out minimega.py] <path/to/minimega>` | Run by `scripts/build.bash` and `scripts/doc.bash`. See [Python API](../articles/python.md). |
-| `vmconfiger` | Generates `cmd/minimega/vmconfiger_cli.go`, the `vm config` handlers, from the Go configuration structs. | `-type BaseConfig,KVMConfig,ContainerConfig,AndroidConfig` | Run through `go generate` in `cmd/minimega`. Never edit the output by hand. |
+| `vmconfiger` | Generates `cmd/minimega/vmconfiger_cli.go`, the `vm config` handlers, from the Go configuration structs. | `-type BaseConfig,KVMConfig,ContainerConfig,AndroidConfig,FirecrackerConfig` | Run through `go generate` in `cmd/minimega`. Never edit the output by hand. |
 
 `cmd/plumbing/` holds four small helper commands (`count`, `delay`, `execf`,
 and `normal`) used with the [plumbing](../articles/plumbing.md) API. `scripts/build.bash`

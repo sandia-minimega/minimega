@@ -19,8 +19,10 @@ import (
 )
 
 // sendFiles reads the files and sends them in multiple chunks to the server.
-// It tries every file and returns all errors.
-func sendFiles(ID int, files []string) error {
+// It tries every file and returns all errors. The files only go out on s's
+// connection: the next one could be for another VM, and the same VM gets the
+// command again anyway.
+func sendFiles(ID int, files []string, s *session) error {
 	var errs []error
 
 	// expand and try to read each of the files
@@ -39,7 +41,7 @@ func sendFiles(ID int, files []string) error {
 		}
 
 		for _, name := range names {
-			if err := sendFile(ID, name); err != nil {
+			if err := sendFile(ID, name, s); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -49,7 +51,7 @@ func sendFiles(ID int, files []string) error {
 	return errors.Join(errs...)
 }
 
-func sendFile(ID int, filename string) error {
+func sendFile(ID int, filename string, s *session) error {
 	log.Debug("sendFile: %v for command %v", filename, ID)
 
 	// SendFile reports a file that it cannot read to the server and then
@@ -61,7 +63,7 @@ func sendFile(ID int, filename string) error {
 		if m.Error != "" {
 			failed = fmt.Errorf("file %v: %v", filename, m.Error)
 		}
-		return sendMessage(m)
+		return s.send(m)
 	})
 
 	return errors.Join(err, failed)
@@ -100,7 +102,7 @@ func recvFiles(files []string, s *session) error {
 
 		m := &ron.Message{
 			Type: ron.MESSAGE_FILE,
-			UUID: client.UUID,
+			UUID: clientUUID(),
 			File: &ron.File{
 				Name: v,
 			},

@@ -63,6 +63,8 @@ key=value pair. For example:
 	cc exec stderr=foo cat server.log
 	cc background stdin=foo stdout=bar /usr/bin/program
 
+Pipe names cannot be longer than 256 bytes.
+
 Executed commands can also be marked to be sent to miniccc clients only once.
 Each client gets the command once, including clients that connect after it was
 posted. It is not sent again if the client restarts (for example, after a
@@ -1075,6 +1077,13 @@ func ccCommandPreProcess(c []string) (*ron.Command, error) {
 		if !ok {
 			cmd.Command = c[i:]
 			return cmd, nil
+		}
+
+		switch key {
+		case "stdin", "stdout", "stderr":
+			if val != "" && !ron.ValidPipeName(val) {
+				return nil, fmt.Errorf("invalid pipe name: `%v`", val)
+			}
 		}
 
 		switch key {

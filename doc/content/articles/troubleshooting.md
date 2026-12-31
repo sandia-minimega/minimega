@@ -43,10 +43,10 @@ the `-base` value usually does not match the base directory of the daemon.
 - Read the log around the crash. If you started minimega with `-panic`, it
   dumps goroutine stacks when it stops on SIGINT or SIGTERM, but not on `quit`.
   A bug report needs those stacks.
-- Restart with `-recover` to pick up VMs that are still running.
-- If the host is in a bad state, use `nuke`. It kills every QEMU and container
-  that minimega started, removes its taps and bridges, deletes the base
-  directory, and then exits. It is a reset, not a routine command.
+- Restart with `-recover` to pick up KVM VMs that are still running.
+- If the host is in a bad state, use `nuke`. It kills every QEMU, container, and
+  Firecracker VM that minimega started, removes its taps and bridges, deletes
+  the base directory, and then exits. It is a reset, not a routine command.
 
     !!! warning
         At its default location, `files/` is in the base directory, so `nuke`

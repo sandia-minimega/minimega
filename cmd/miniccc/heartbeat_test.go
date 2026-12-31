@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"encoding/gob"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,6 +163,185 @@ func TestStaleHeartbeatStaysOffNewConnection(t *testing.T) {
 	}
 }
 
+// allSent decodes all messages in buf. It fails the test for a message that
+// the server refuses because of its size.
+func allSent(t *testing.T, buf *bytes.Buffer) []*ron.Client {
+	t.Helper()
+
+	var res []*ron.Client
+
+	dec := gob.NewDecoder(buf)
+	for buf.Len() != 0 {
+		before := buf.Len()
+
+		var m ron.Message
+		if err := dec.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if n := before - buf.Len(); n > ron.MaxMessageSize {
+			t.Fatalf("message %d has %d bytes, more than the limit of the server", len(res)+1, n)
+		}
+		res = append(res, m.Client)
+	}
+
+	return res
+}
+
+// A queue that is larger than one message to the server must go out in more
+// than one message, in order.
+func TestHeartbeatSplitsQueue(t *testing.T) {
+	large := strings.Repeat("x", maxOutput)
+
+	for _, tt := range []struct {
+		name      string
+		responses int
+		stdout    string
+		tags      int
+		value     string
+		messages  int
+	}{
+		{name: "large responses", responses: 5, stdout: large, messages: 5},
+		{name: "many responses", responses: maxBatch/32 + 1, messages: 2},
+		{name: "many tags", tags: 5000, messages: 1},
+		{name: "large tags", tags: 5, value: large[:200<<10], messages: 3},
+		{name: "small queue", responses: 3, stdout: "x", tags: 3, messages: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			queueState(t)
+			client.Responses = nil
+			for i := 0; i < tt.responses; i++ {
+				client.Responses = append(client.Responses, &ron.Response{ID: i, Stdout: tt.stdout})
+			}
+			client.Tags = map[string]string{}
+			for i := 0; i < tt.tags; i++ {
+				client.Tags[fmt.Sprint(i)] = tt.value
+			}
+
+			var buf bytes.Buffer
+			setEncoder(gob.NewEncoder(&buf))
+			heartbeat(nil)
+
+			sent := allSent(t, &buf)
+			if len(sent) != tt.messages {
+				t.Errorf("%d messages, want %d", len(sent), tt.messages)
+			}
+
+			next, tags := 0, map[string]bool{}
+			for _, c := range sent {
+				for _, r := range c.Responses {
+					if r.ID != next || len(r.Stdout) != len(tt.stdout) {
+						t.Fatalf("response %d with %d bytes, want response %d with %d bytes", r.ID, len(r.Stdout), next, len(tt.stdout))
+					}
+					next++
+				}
+				for k := range c.Tags {
+					tags[k] = true
+				}
+			}
+			if next != tt.responses || len(tags) != tt.tags {
+				t.Errorf("sent %d responses and %d tags, want %d and %d", next, len(tags), tt.responses, tt.tags)
+			}
+			if len(client.Responses) != 0 || len(client.Tags) != 0 {
+				t.Errorf("%d responses and %d tags stay in the queue", len(client.Responses), len(client.Tags))
+			}
+		})
+	}
+}
+
+// failAfter fails each write after the first n bytes.
+type failAfter struct {
+	buf *bytes.Buffer
+	n   int
+}
+
+func (w *failAfter) Write(p []byte) (int, error) {
+	if w.buf.Len() >= w.n {
+		return 0, errors.New("broken pipe")
+	}
+	return w.buf.Write(p)
+}
+
+// When the connection breaks between the messages of a heartbeat, the queue
+// keeps what did not go out, in order.
+func TestHeartbeatFailureKeepsRest(t *testing.T) {
+	queueState(t)
+	client.Tags = map[string]string{}
+	client.Responses = nil
+	for i := 0; i < 3; i++ {
+		client.Responses = append(client.Responses, &ron.Response{ID: i, Stdout: strings.Repeat("x", maxBatch)})
+	}
+
+	setEncoder(gob.NewEncoder(&failAfter{buf: new(bytes.Buffer), n: maxBatch}))
+	heartbeat(nil)
+
+	if len(client.Responses) != 2 || client.Responses[0].ID != 1 || client.Responses[1].ID != 2 {
+		t.Fatalf("queue after the failure: %d responses, want responses 1 and 2", len(client.Responses))
+	}
+}
+
+// The server refuses the whole message for one tag that it does not accept, so
+// such a tag must not go out with the responses.
+func TestHeartbeatDropsRefusedTags(t *testing.T) {
+	queueState(t)
+	client.Tags["new\nline"] = "v"
+	client.Tags["nul"] = "v\x00"
+
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf))
+	heartbeat(nil)
+
+	sent := allSent(t, &buf)
+	if len(sent) != 1 || len(sent[0].Responses) != 1 {
+		t.Fatalf("sent %+v, want one message with the response", sent)
+	}
+	if want := map[string]string{"a": "old", "b": "keep"}; !reflect.DeepEqual(sent[0].Tags, want) {
+		t.Fatalf("sent tags %v, want %v", slices.Collect(maps.Keys(sent[0].Tags)), want)
+	}
+	if len(client.Tags) != 0 {
+		t.Fatalf("%d tags stay in the queue", len(client.Tags))
+	}
+}
+
+// Command lines that don't fit in one message must not end the connection.
+func TestHeartbeatLimitsCommandLines(t *testing.T) {
+	queueState(t)
+
+	const long = 20
+	const count = 5000
+	arg := strings.Repeat("x", maxProcessList*3/4)
+	var procs []*Process
+	for pid := 1; pid <= count; pid++ {
+		p := &Process{PID: pid, Command: []string{"sleep"}}
+		if pid <= long {
+			p.Command = append(p.Command, arg)
+		}
+		procs = append(procs, p)
+	}
+	newProcessTable(t, procs...)
+
+	var buf bytes.Buffer
+	setEncoder(gob.NewEncoder(&buf))
+	heartbeat(nil)
+
+	sent := allSent(t, &buf)
+	if len(sent) != 1 {
+		t.Fatalf("%d messages, want 1", len(sent))
+	}
+	got := sent[0].Processes
+	if len(got) != count {
+		t.Fatalf("heartbeat has %d processes, want %d", len(got), count)
+	}
+	if cmd := got[1].Command; len(cmd) != 2 || cmd[1] != arg {
+		t.Errorf("process 1 lost its command line: %.40q", cmd)
+	}
+	if cmd := got[long].Command; !reflect.DeepEqual(cmd, []string{"[command line too long]"}) {
+		t.Errorf("command line of process %d = %.40q, want a note", long, cmd)
+	}
+	if cmd := got[long+1].Command; !reflect.DeepEqual(cmd, []string{"sleep"}) {
+		t.Errorf("command line of process %d = %.40q, want sleep", long+1, cmd)
+	}
+}
+
 type closeBuffer struct{ bytes.Buffer }
 
 func (*closeBuffer) Close() error { return nil }
@@ -214,14 +397,10 @@ func TestPeriodicReadsLastHeartbeatUnderLock(t *testing.T) {
 	queueState(t)
 	setEncoder(gob.NewEncoder(io.Discard))
 
-	old := HeartbeatRate
-	HeartbeatRate = time.Millisecond
-	t.Cleanup(func() { HeartbeatRate = old })
-
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
-		periodic(done)
+		periodic(done, time.Millisecond)
 		close(finished)
 	}()
 

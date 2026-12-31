@@ -63,12 +63,9 @@ func mux(s *session) {
 		switch m.Type {
 		case ron.MESSAGE_CLIENT:
 			// ACK of the handshake
-			if client.UUID == "" && m.Client != nil && m.Client.UUID != "" {
-				client.UUID = m.Client.UUID
-				log.Debug("adopted serial-bound UUID: %v", client.UUID)
-			}
+			uuid := ackHandshake(m.Client, s)
 			if !tunnelStarted {
-				go ron.Trunk(remote, client.UUID, sendMessage)
+				go ron.Trunk(remote, uuid, sendMessage)
 				tunnelStarted = true
 			}
 			log.Debug("handshake complete")
@@ -79,7 +76,7 @@ func mux(s *session) {
 			// and keep its timeout, or it cannot see a lost connection.
 			go replayPipes(s.done)
 
-			go periodic(s.done)
+			go periodic(s.done, HeartbeatRate)
 			s.startHandler()
 		case ron.MESSAGE_COMMAND:
 			dispatchCommands(s, m.Commands)

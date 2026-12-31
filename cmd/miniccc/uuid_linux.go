@@ -40,17 +40,27 @@ func readLinuxUUID(readFile func(string) ([]byte, error)) (string, error) {
 	return "", fmt.Errorf("no usable VM UUID source (%s)", strings.Join(errors, "; "))
 }
 
+// hostBoundChannel reports whether the host ties the connection to one VM and
+// supplies that VM's UUID in the handshake.
+func hostBoundChannel() bool {
+	return *f_serial != "" || *f_family == "vsock"
+}
+
 func getUUID() string {
-	uuid, err := readLinuxUUID(ioutil.ReadFile)
-	if err != nil {
-		if *f_serial == "" {
-			log.Fatal("unable to get UUID: %v", err)
-		}
-		// Serial MiniCCC connections are already bound to a specific VM by the
-		// host. Leave the UUID empty so that the server can return that trusted
-		// identity during the handshake.
-		log.Warn("unable to get UUID locally; requesting serial-bound identity: %v", err)
+	return guestUUID(ioutil.ReadFile)
+}
+
+// guestUUID returns "" on a host-bound channel, because the guest's DMI UUID
+// goes stale when a snapshot is restored into another VM.
+func guestUUID(readFile func(string) ([]byte, error)) string {
+	if hostBoundChannel() {
+		log.Debug("requesting host-bound identity")
 		return ""
+	}
+
+	uuid, err := readLinuxUUID(readFile)
+	if err != nil {
+		log.Fatal("unable to get UUID: %v", err)
 	}
 
 	log.Debug("got UUID: %v", uuid)

@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -40,6 +41,18 @@ type scheduleStat struct {
 	state string
 
 	launched, failures, total, hosts int
+}
+
+type launchingVMs struct {
+	count int // endLaunch removes the entry when count is 0
+
+	// names is a copy: the scheduler sets the entry's names without a lock
+	host  string
+	names []string
+}
+
+type namespaceVM struct {
+	name, uuid, host string
 }
 
 type Namespace struct {
@@ -76,19 +89,23 @@ type Namespace struct {
 	// QueuedVMs toggles whether we should queue VMs or not when launching
 	QueueVMs bool
 
+	// index of the names and UUIDs in queue, nil until a Queue needs it
+	queuedNames map[string][]string
+	queuedUUIDs map[string]bool
+
 	vmConfig      VMConfig
 	savedVMConfig map[string]VMConfig
 
 	// configLock protects savedVMConfig, queue, launching, and the writes that
 	// replace vmConfig, its BaseConfig, or its Networks. Hold it to read them
 	// from a different goroutine. "ns add-hosts" and "ns del-hosts" also hold it
-	// when they change Hosts, and vmInfoCommands holds it to read Hosts. Other
+	// when they change Hosts, and hostCommands holds it to read Hosts. Other
 	// readers of Hosts do not hold it.
 	configLock sync.Mutex
 
-	// launching counts the queued VMs that are launching. These VMs can be
+	// launching tracks the queued VMs that are launching. These VMs can be
 	// absent from queue and from VMs.
-	launching map[*QueuedVMs]int
+	launching map[*QueuedVMs]launchingVMs
 
 	captures // embed captures for this namespace
 
@@ -244,7 +261,8 @@ func (n *Namespace) Destroy() error {
 		log.Error("unable to delete mirrors: %v", err)
 	}
 
-	// Kill and flush all the VMs
+	// Kill and flush all the VMs. Kill waits for the VMs that are launching.
+	n.refuseLaunches()
 	n.Kill(Wildcard)
 	n.flushAll(n.ccServer)
 
@@ -282,15 +300,20 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 		return nil, errors.New("cannot launch multiple VMs with a pre-configured UUID")
 	}
 
-	// look for name and UUID conflicts across the namespace. takenName maps
-	// vmNameKey of each name to the names with that key.
+	// Look for name and UUID conflicts across the namespace. With queueing,
+	// leave this to Schedule, which checks the whole queue at once: a `vm info`
+	// across the namespace for every queued entry is too slow.
 	takenName := map[string][]string{}
 	takenUUID := map[string]bool{}
 
-	for _, vm := range globalVMs(n) {
-		key := vmNameKey(vm.GetName())
-		takenName[key] = append(takenName[key], vm.GetName())
-		takenUUID[vm.GetUUID()] = true
+	if !n.QueueVMs {
+		// Get the launching VMs first so that a VM that finishes launching in
+		// the meantime is in one list or the other.
+		n.configLock.Lock()
+		vms := n.launchingVMs()
+		n.configLock.Unlock()
+
+		takenName, takenUUID = takenVMs(append(vms, n.launchedVMs()...))
 	}
 
 	for _, name := range names {
@@ -313,32 +336,6 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 		return nil, fmt.Errorf("vm already exists with UUID `%s`", vmConfig.UUID)
 	}
 
-	// check the queued VM names only, so that an existing VM gives no second
-	// warning
-	takenName = map[string][]string{}
-
-	for _, q := range n.queued() {
-		for _, name := range q.Names {
-			if name != "" {
-				key := vmNameKey(name)
-				takenName[key] = append(takenName[key], name)
-			}
-		}
-		takenUUID[q.VMConfig.UUID] = true
-	}
-
-	for _, name := range names {
-		warning, err := nameTaken(takenName, name, "queued")
-		if err != nil {
-			return nil, err
-		}
-		warnings = appendWarning(warnings, warning)
-	}
-
-	if takenUUID[vmConfig.UUID] && vmConfig.UUID != "" {
-		return nil, fmt.Errorf("vm already queued with UUID `%s`", vmConfig.UUID)
-	}
-
 	q := &QueuedVMs{
 		VMConfig: vmConfig,
 		VMType:   vmType,
@@ -352,7 +349,35 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
 
+	launchWarnings, err := vmConflicts(n.launchingVMs(), []*QueuedVMs{q})
+	if err != nil {
+		return nil, err
+	}
+
+	for _, warning := range launchWarnings {
+		if !slices.Contains(warnings, warning) {
+			warnings = append(warnings, warning)
+		}
+	}
+
+	// The index has the queued VM names only, so that an existing VM gives no
+	// second warning.
+	n.indexQueue()
+
+	for _, name := range names {
+		warning, err := nameTaken(n.queuedNames, name, "queued")
+		if err != nil {
+			return nil, err
+		}
+		warnings = appendWarning(warnings, warning)
+	}
+
+	if n.queuedUUIDs[vmConfig.UUID] && vmConfig.UUID != "" {
+		return nil, fmt.Errorf("vm already queued with UUID `%s`", vmConfig.UUID)
+	}
+
 	n.queue = append(n.queue, q)
+	n.addToQueueIndex(q)
 
 	for _, warning := range warnings {
 		log.Warn("%v", warning)
@@ -406,16 +431,58 @@ func (n *Namespace) queued() []*QueuedVMs {
 	return slices.Clone(n.queue)
 }
 
-// queuedLaunching returns a copy of queue. Until done, the copied VMs also count
-// as launching VMs so that "clear vlans blacklist" finds their VLANs.
-func (n *Namespace) queuedLaunching() (queue []*QueuedVMs, done func()) {
+// queuedLaunching returns a copy of queue and the VMs that are launching. Until
+// done, the copied VMs also count as launching VMs so that "clear vlans
+// blacklist" finds their VLANs.
+func (n *Namespace) queuedLaunching() (queue []*QueuedVMs, launching []namespaceVM, done func()) {
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
 
 	queue = slices.Clone(n.queue)
+	launching = n.launchingVMs()
 	n.addLaunching(queue)
 
-	return queue, func() { n.endLaunch(queue) }
+	return queue, launching, func() { n.endLaunch(queue) }
+}
+
+// launchingVMs returns the VMs that have a host and are still launching, which
+// `vm info` does not report. A VM that the scheduler has not named yet has an
+// empty name. The caller must hold configLock.
+func (n *Namespace) launchingVMs() []namespaceVM {
+	var vms []namespaceVM
+
+	for q, l := range n.launching {
+		for _, name := range l.names {
+			vms = append(vms, namespaceVM{name: name, uuid: q.VMConfig.UUID, host: l.host})
+		}
+	}
+
+	return vms
+}
+
+func (n *Namespace) launchedVMs() []namespaceVM {
+	var vms []namespaceVM
+
+	for _, vm := range globalVMs(n) {
+		vms = append(vms, namespaceVM{name: vm.GetName(), uuid: vm.GetUUID(), host: vm.GetHost()})
+	}
+
+	return vms
+}
+
+func (n *Namespace) launchingVLANs() []int {
+	res := n.VMs.heldVLANs()
+
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	for q := range n.launching {
+		for _, nic := range q.Networks {
+			res = append(res, nic.VLAN)
+		}
+	}
+
+	return res
 }
 
 // copyVMConfig returns a copy of the VM configuration, or of the saved VM
@@ -439,6 +506,78 @@ func (n *Namespace) copyVMConfig(name string) (config VMConfig, done func(), err
 	n.addLaunching(pending)
 
 	return config, func() { n.endLaunch(pending) }, nil
+}
+
+func takenVMs(vms []namespaceVM) (map[string][]string, map[string]bool) {
+	takenName := map[string][]string{}
+	takenUUID := map[string]bool{}
+
+	for _, vm := range vms {
+		key := vmNameKey(vm.name)
+		takenName[key] = append(takenName[key], vm.name)
+		takenUUID[vm.uuid] = true
+	}
+
+	return takenName, takenUUID
+}
+
+// vmConflicts returns an error if a queued VM has the name or UUID of one of
+// vms, and a warning for each queued name that only differs by case.
+func vmConflicts(vms []namespaceVM, queue []*QueuedVMs) ([]string, error) {
+	takenName, takenUUID := takenVMs(vms)
+
+	var warnings []string
+
+	for _, q := range queue {
+		for _, name := range q.Names {
+			warning, err := nameTaken(takenName, name, "exists")
+			if err != nil {
+				return nil, err
+			}
+			warnings = appendWarning(warnings, warning)
+		}
+
+		if takenUUID[q.VMConfig.UUID] && q.VMConfig.UUID != "" {
+			return nil, fmt.Errorf("vm already exists with UUID `%s`", q.VMConfig.UUID)
+		}
+	}
+
+	return warnings, nil
+}
+
+// The caller must hold configLock.
+func (n *Namespace) clearQueue() {
+	n.queue = nil
+	n.queuedNames, n.queuedUUIDs = nil, nil
+}
+
+// The caller must hold configLock.
+func (n *Namespace) indexQueue() {
+	if n.queuedNames != nil {
+		return
+	}
+
+	n.queuedNames = map[string][]string{}
+	n.queuedUUIDs = map[string]bool{}
+
+	for _, q := range n.queue {
+		n.addToQueueIndex(q)
+	}
+}
+
+// The caller must hold configLock.
+func (n *Namespace) addToQueueIndex(q *QueuedVMs) {
+	if n.queuedNames == nil {
+		return
+	}
+
+	for _, name := range q.Names {
+		if name != "" {
+			key := vmNameKey(name)
+			n.queuedNames[key] = append(n.queuedNames[key], name)
+		}
+	}
+	n.queuedUUIDs[q.VMConfig.UUID] = true
 }
 
 // hostStats returns stats from hosts in the namespace.
@@ -472,26 +611,48 @@ func (n *Namespace) hostStats() []*HostStats {
 // If dryRun is true, the scheduler will determine VM placement but not
 // actually launch any VMs so that the user can tinker with the schedule.
 func (n *Namespace) Schedule(dryRun bool) error {
+	_, err := n.scheduleResponse(dryRun, nil)
+	return err
+}
+
+// scheduleResponse runs the scheduler, logs its warnings that are not in known,
+// and returns known plus those warnings.
+func (n *Namespace) scheduleResponse(dryRun bool, known []string) ([]string, error) {
+	warnings, err := n.scheduleWarnings(dryRun)
+
+	for _, warning := range warnings {
+		if !slices.Contains(known, warning) {
+			log.Warn("%v", warning)
+			known = append(known, warning)
+		}
+	}
+
+	return known, err
+}
+
+// scheduleWarnings does the work of Schedule, and returns a warning for each
+// queued VM name that only differs by case from a VM in the namespace.
+func (n *Namespace) scheduleWarnings(dryRun bool) ([]string, error) {
 	if len(n.Hosts) == 0 {
-		return errors.New("namespace must contain at least one host to launch VMs")
+		return nil, errors.New("namespace must contain at least one host to launch VMs")
 	}
 
 	// Keep the snapshot in launching because a flush can remove it from queue
-	queue, done := n.queuedLaunching()
+	queue, launching, done := n.queuedLaunching()
 	defer done()
 
 	if len(queue) == 0 {
-		return errors.New("namespace must contain at least one queued VM to launch VMs")
+		return nil, errors.New("namespace must contain at least one queued VM to launch VMs")
 	}
 
 	// already have assignment so if we're not doing a dry run, run it
 	if n.assignment != nil && !dryRun {
 		if err := n.schedule(n.assignment, queue); err != nil {
-			return err
+			return nil, err
 		}
 
 		n.assignment = nil
-		return nil
+		return nil, nil
 	}
 
 	// otherwise, generate a fresh assignment
@@ -505,11 +666,20 @@ func (n *Namespace) Schedule(dryRun bool) error {
 		}
 	}
 
-	// resolve any "colocated" VMs for VMs that are already launched
-	for _, vm := range globalVMs(n) {
+	vms := append(launching, n.launchedVMs()...)
+
+	// With queueing, Queue did not check the queued VMs against the VMs in the
+	// namespace.
+	warnings, err := vmConflicts(vms, queue)
+	if err != nil {
+		return nil, err
+	}
+
+	// resolve any "colocated" VMs for VMs that are already launched or launching
+	for _, vm := range vms {
 		for _, q := range queue {
-			if q.Colocate == vm.GetName() {
-				q.Schedule = vm.GetHost()
+			if q.Colocate != "" && q.Colocate == vm.name {
+				q.Schedule = vm.host
 			}
 		}
 	}
@@ -517,15 +687,19 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	// Create the host -> VMs assignment
 	assignment, err := schedule(queue, hostStats, hostSorter)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if dryRun {
 		n.assignment = assignment
-		return nil
+		return warnings, nil
 	}
 
-	return n.schedule(assignment, queue)
+	if err := n.schedule(assignment, queue); err != nil {
+		return nil, err
+	}
+
+	return warnings, nil
 }
 
 // schedule launches the VMs in assignment. queue is the copy of the queue that
@@ -542,7 +716,7 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 		launching = append(launching, queue...)
 	}
 
-	n.startLaunch(launching, queue)
+	n.startLaunch(assignment, queue)
 	defer n.endLaunch(launching)
 
 	stats := &scheduleStat{
@@ -554,49 +728,55 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 
 	n.scheduleStats = append(n.scheduleStats, stats)
 
-	// Result of vm launch commands
-	respChan := make(chan minicli.Responses)
+	// set names here instead of on the remote host to ensure that we get
+	// names that are unique across the namespace
+	for _, queue := range assignment {
+		for _, q := range queue {
+			for i, name := range q.Names {
+				if name == "" {
+					q.Names[i] = fmt.Sprintf("vm-%v", n.vmID.Next())
+				}
+			}
+		}
+	}
+
+	n.recordNames(assignment)
+
+	results := make(chan scheduleResult)
 
 	var wg sync.WaitGroup
 
 	for host, queue := range assignment {
-		wg.Add(1)
+		slots := make(chan struct{}, scheduleHostParallel())
 
-		go func(host string, queue []*QueuedVMs) {
-			defer wg.Done()
+		for _, q := range queue {
+			wg.Add(1)
 
-			for _, q := range queue {
-				// set name here instead of on the remote host to ensure that we
-				// get names that are unique across the namespace
-				for i, name := range q.Names {
-					if name == "" {
-						q.Names[i] = fmt.Sprintf("vm-%v", n.vmID.Next())
-					}
-				}
+			go func(host string, q *QueuedVMs) {
+				defer wg.Done()
 
-				n.hostLaunch(host, q, respChan)
-			}
-		}(host, queue)
+				slots <- struct{}{}
+				defer func() { <-slots }()
+
+				results <- scheduleLaunch(n, host, q)
+			}(host, q)
+		}
 	}
 
 	go func() {
 		wg.Wait()
-		close(respChan)
+		close(results)
 	}()
 
-	// Collect all the responses and log them
-	for resps := range respChan {
-		for _, resp := range resps {
-			if resp.Error != "" {
-				stats.failures += 1
-				log.Error("launch error, host %v -- %v", resp.Host, resp.Error)
-			} else {
-				// Response should number of VMs launched
-				i, _ := strconv.Atoi(resp.Response)
-				stats.launched += i
+	// Collect all the results and log them
+	for r := range results {
+		stats.launched += r.launched
+		stats.failures += r.failed
 
-				log.Debug("launch response, host %v -- %v", resp.Host, resp.Response)
-			}
+		if r.err != "" {
+			log.Error("launch error, host %v -- %v", r.host, r.err)
+		} else {
+			log.Debug("launch response, host %v -- %v launched", r.host, r.launched)
 		}
 	}
 
@@ -667,8 +847,14 @@ Outer:
 // Launch wraps VMs.Launch, registering the launched VMs with ron. It blocks
 // until all the VMs are launched.
 func (n *Namespace) Launch(requestor string, q *QueuedVMs) []error {
-	n.startLaunch([]*QueuedVMs{q}, nil)
+	n.startLaunch(map[string][]*QueuedVMs{hostname: {q}}, nil)
 	defer n.endLaunch([]*QueuedVMs{q})
+
+	if q.VMType == FIRECRACKER {
+		for _, w := range fcIgnoredLaunchSettings(q.VMConfig, n.hugepagesMountPath) {
+			log.Warn("%v", w)
+		}
+	}
 
 	// collect all the errors
 	errs := []error{}
@@ -679,10 +865,11 @@ func (n *Namespace) Launch(requestor string, q *QueuedVMs) []error {
 	return errs
 }
 
-// startLaunch adds qs to launching until endLaunch. Also removes the VMs in
-// dequeue from queue in the same step so that the VMs are always in queue or
-// launching. The VMs that other commands add to queue stay in queue.
-func (n *Namespace) startLaunch(qs, dequeue []*QueuedVMs) {
+// startLaunch adds the VMs in assignment to launching until endLaunch. Also
+// removes the VMs in dequeue from queue in the same step so that the VMs are
+// always in queue or launching. The VMs that other commands add to queue stay
+// in queue.
+func (n *Namespace) startLaunch(assignment map[string][]*QueuedVMs, dequeue []*QueuedVMs) {
 	n.configLock.Lock()
 	defer n.configLock.Unlock()
 
@@ -690,19 +877,43 @@ func (n *Namespace) startLaunch(qs, dequeue []*QueuedVMs) {
 		n.queue = slices.DeleteFunc(slices.Clone(n.queue), func(q *QueuedVMs) bool {
 			return slices.Contains(dequeue, q)
 		})
+		n.queuedNames, n.queuedUUIDs = nil, nil
 	}
 
-	n.addLaunching(qs)
+	for host, qs := range assignment {
+		n.addLaunching(qs)
+		n.recordHost(host, qs)
+	}
 }
 
 // addLaunching adds qs to launching. The caller must hold configLock.
 func (n *Namespace) addLaunching(qs []*QueuedVMs) {
 	if n.launching == nil {
-		n.launching = map[*QueuedVMs]int{}
+		n.launching = map[*QueuedVMs]launchingVMs{}
 	}
 
 	for _, q := range qs {
-		n.launching[q]++
+		l := n.launching[q]
+		l.count++
+		n.launching[q] = l
+	}
+}
+
+// The caller must hold configLock.
+func (n *Namespace) recordHost(host string, qs []*QueuedVMs) {
+	for _, q := range qs {
+		l := n.launching[q]
+		l.host, l.names = host, slices.Clone(q.Names)
+		n.launching[q] = l
+	}
+}
+
+func (n *Namespace) recordNames(assignment map[string][]*QueuedVMs) {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	for host, qs := range assignment {
+		n.recordHost(host, qs)
 	}
 }
 
@@ -712,8 +923,11 @@ func (n *Namespace) endLaunch(qs []*QueuedVMs) {
 	defer n.configLock.Unlock()
 
 	for _, q := range qs {
-		n.launching[q]--
-		if n.launching[q] <= 0 {
+		l := n.launching[q]
+		l.count--
+		n.launching[q] = l
+
+		if l.count <= 0 {
 			delete(n.launching, q)
 		}
 	}
@@ -731,27 +945,57 @@ func (ns *Namespace) NewCommand(c *ron.Command) int {
 	return id
 }
 
+type scheduleResult struct {
+	host             string
+	launched, failed int
+	err              string
+}
+
+// Tests replace scheduleLaunch.
+var scheduleLaunch = (*Namespace).hostLaunch
+
+// scheduleHostParallel limits the launches in progress on a host.
+func scheduleHostParallel() int {
+	return fcLaunchParallel()
+}
+
 // hostLaunch launches a queuedVM on the specified host and namespace.
-func (n *Namespace) hostLaunch(host string, queued *QueuedVMs, respChan chan<- minicli.Responses) {
+func (n *Namespace) hostLaunch(host string, queued *QueuedVMs) scheduleResult {
 	log.Info("scheduling %v %v VMs on %v", len(queued.Names), queued.VMType, host)
+
+	res := scheduleResult{host: host}
 
 	// Launching the VMs locally
 	if host == hostname {
-		resp := &minicli.Response{
-			Host:     hostname,
-			Response: strconv.Itoa(len(queued.Names)),
+		errs := n.Launch("", queued)
+
+		res.launched = launchedCount(len(queued.Names), errs)
+		res.failed = len(queued.Names) - res.launched
+		if err := makeErrSlice(errs); err != nil {
+			res.err = err.Error()
 		}
 
-		if err := makeErrSlice(n.Launch("", queued)); err != nil {
-			resp.Error = err.Error()
-		}
-
-		respChan <- minicli.Responses{resp}
-
-		return
+		return res
 	}
 
-	forward(meshageLaunch(host, n.Name, queued), respChan)
+	var resp *minicli.Response
+	for resps := range meshageLaunch(host, n.Name, queued) {
+		if len(resps) > 0 {
+			resp = resps[0]
+		}
+	}
+
+	if resp == nil {
+		res.failed = len(queued.Names)
+		res.err = "timed out"
+		return res
+	}
+
+	res.launched, _ = strconv.Atoi(resp.Response)
+	res.failed = len(queued.Names) - res.launched
+	res.err = resp.Error
+
+	return res
 }
 
 // hostSlice converts the hosts map into a slice of hostnames
@@ -896,8 +1140,9 @@ func (n *Namespace) processVMBonds(vals []string) error {
 }
 
 // Save creates a restorable namespace launch script and saves runtime state for
-// VM types that support minimega save semantics. KVM VMs have state and disk
-// files saved. Container and Android VMs are saved as configuration only.
+// VM types that support minimega save semantics. KVM VMs, and Firecracker VMs
+// that are running or paused, have state and disk files saved. Container and
+// Android VMs, and other Firecracker VMs, are saved as configuration only.
 // Android Emulator runtime state, AVD data changes, and guest-side network
 // configuration are not captured. If dir is not an absolute path, it will be a
 // subdirectory of iomBase.
@@ -1000,30 +1245,27 @@ func (n *Namespace) Save(dir string) error {
 
 			fmt.Fprintf(f, "vm config disks %s\n", diskConfigs.String())
 
-		} else if vm.GetType() == CONTAINER {
-			log.Warn("Saving configuration only for container: %q\n", vm.GetName())
-			fmt.Fprintf(f, "clear vm config\n")
+			fmt.Fprintf(f, "vm launch %v %q\n\n", vm.GetType(), vm.GetName())
+		} else if vm.GetType() == FIRECRACKER && vm.GetState()&(VM_RUNNING|VM_PAUSED) != 0 {
+			vmDst := filepath.Join(dir, vm.GetName())
+			cmd = minicli.MustCompilef("vm save %q %v", vm.GetName(), vmDst)
+			cmd.Record = false
 
-			if err := vm.WriteConfig(f); err != nil {
+			if err := consume(runCommands(cmd)); err != nil {
 				return err
 			}
-		} else if vm.GetType() == ANDROID {
-			log.Warn("Saving configuration only for Android VM: %q\n", vm.GetName())
 
-			fmt.Fprintf(f, "# Android VM %q is saved as configuration only.\n", vm.GetName())
-			fmt.Fprintf(f, "# Android Emulator runtime state, AVD data changes, guest IP addresses,\n")
-			fmt.Fprintf(f, "# guest policy routing, and guest firewall state are not captured.\n")
-
-			fmt.Fprintf(f, "clear vm config\n")
-
-			if err := vm.WriteConfig(f); err != nil {
+			// The launch script needs the saved files, so wait for the save.
+			if err := fcWaitVMSave(n, vm.GetHost(), vm.GetID(), vm.GetName(), vmDst); err != nil {
 				return err
 			}
-		} else {
-			return fmt.Errorf("namespace save does not support VM type %v for VM %q", vm.GetType(), vm.GetName())
+
+			if err := writeFirecrackerRestore(f, vm, vmDst, useIOM); err != nil {
+				return err
+			}
+		} else if err := saveVMConfigOnly(f, vm); err != nil {
+			return err
 		}
-
-		fmt.Fprintf(f, "vm launch %v %q\n\n", vm.GetType(), vm.GetName())
 	}
 
 	if n.QueueVMs {
@@ -1041,11 +1283,52 @@ func (n *Namespace) Save(dir string) error {
 	return nil
 }
 
+func saveVMConfigOnly(f io.Writer, vm VM) error {
+	switch vm.GetType() {
+	case CONTAINER:
+		log.Warn("Saving configuration only for container: %q\n", vm.GetName())
+		fmt.Fprintf(f, "clear vm config\n")
+
+		if err := vm.WriteConfig(f); err != nil {
+			return err
+		}
+	case ANDROID:
+		log.Warn("Saving configuration only for Android VM: %q\n", vm.GetName())
+
+		fmt.Fprintf(f, "# Android VM %q is saved as configuration only.\n", vm.GetName())
+		fmt.Fprintf(f, "# Android Emulator runtime state, AVD data changes, guest IP addresses,\n")
+		fmt.Fprintf(f, "# guest policy routing, and guest firewall state are not captured.\n")
+
+		fmt.Fprintf(f, "clear vm config\n")
+
+		if err := vm.WriteConfig(f); err != nil {
+			return err
+		}
+	case FIRECRACKER:
+		log.Warn("Saving configuration only for Firecracker VM: %q\n", vm.GetName())
+
+		fmt.Fprintf(f, "# Firecracker VM %q is saved as configuration only.\n", vm.GetName())
+		fmt.Fprintf(f, "clear vm config\n")
+
+		if err := vm.WriteConfig(f); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("namespace save does not support VM type %v for VM %q", vm.GetType(), vm.GetName())
+	}
+
+	fmt.Fprintf(f, "vm launch %v %q\n\n", vm.GetType(), vm.GetName())
+
+	return nil
+}
+
 // Start VMs matching target and setup interactions with namespace such as connecting
 // them to the correct ron.Server.
 func (ns *Namespace) Start(target string) error {
 	// For each VM, start it if it's in a startable state.
 	return ns.VMs.Apply(target, func(vm VM, wild bool) (bool, error) {
+		var restarted bool
+
 		switch vm.GetState() {
 		case VM_BUILDING:
 			// first launch, set affinity
@@ -1061,6 +1344,8 @@ func (ns *Namespace) Start(target string) error {
 			if wild {
 				return false, nil
 			}
+
+			restarted = true
 		case VM_RUNNING:
 			// shouldn't start an already running vm
 			if !wild {
@@ -1070,12 +1355,23 @@ func (ns *Namespace) Start(target string) error {
 			return false, nil
 		}
 
+		pid := vm.GetPID()
+
 		if err := vm.Start(); err != nil {
 			return true, err
 		}
 
 		if err := vm.Connect(ns.ccServer); err != nil {
 			log.Warn("unable to connect to cc for vm %v: %v", vm.GetID(), err)
+		}
+
+		// the VM has a new process, which has no affinity
+		if restarted && ns.affinityEnabled {
+			ns.dropAffinity(pid)
+
+			if err := ns.addAffinity(vm); err != nil {
+				return true, err
+			}
 		}
 
 		return true, nil
@@ -1273,7 +1569,8 @@ func InfoNamespaces() []NamespaceInfo {
 // NewHostStats populates HostStats with fields spanning all namespaces.
 func NewHostStats() *HostStats {
 	h := HostStats{
-		Name: hostname,
+		Name:           hostname,
+		LaunchingVLANs: map[string][]int{},
 	}
 
 	var err error
@@ -1308,6 +1605,7 @@ func NewHostStats() *HostStats {
 		h.NetworkCommit += net
 		h.VMs += ns.VMs.Count()
 		h.AndroidVMs += ns.VMs.CountTypeState(ANDROID, VM_KILLABLE)
+		h.LaunchingVLANs[ns.Name] = ns.launchingVLANs()
 
 		// update if limit is unlimited or we're not unlimited and we're less
 		// than the previous limit

@@ -32,6 +32,7 @@ const (
 	KVM
 	CONTAINER
 	ANDROID
+	FIRECRACKER
 )
 
 type VM interface {
@@ -106,6 +107,10 @@ type VM interface {
 
 	// Make a deep copy that shouldn't be used for anything but reads
 	Copy() VM
+
+	// copyNoLock is Copy without taking the VM lock. Only use it on a new VM,
+	// which stays locked until its launch finishes.
+	copyNoLock() VM
 }
 
 // BaseVM provides the bare-bones for base VM functionality. It implements
@@ -177,9 +182,14 @@ func init() {
 	gob.Register(&KvmVM{})
 	gob.Register(&ContainerVM{})
 	gob.Register(&AndroidVM{})
+	gob.Register(&FirecrackerVM{})
 }
 
 func NewVM(name, namespace string, vmType VMType, config VMConfig) (VM, error) {
+	if err := fcCheckDiskOptions(vmType, config.KVMConfig.Disks); err != nil {
+		return nil, err
+	}
+
 	switch vmType {
 	case KVM:
 		return NewKVM(name, namespace, config)
@@ -187,6 +197,8 @@ func NewVM(name, namespace string, vmType VMType, config VMConfig) (VM, error) {
 		return NewContainer(name, namespace, config)
 	case ANDROID:
 		return NewAndroid(name, namespace, config)
+	case FIRECRACKER:
+		return NewFirecracker(name, namespace, config)
 	}
 
 	return nil, errors.New("unknown VM type")
@@ -276,6 +288,8 @@ func (s VMType) String() string {
 		return "container"
 	case ANDROID:
 		return "android"
+	case FIRECRACKER:
+		return "firecracker"
 	default:
 		return "???"
 	}
@@ -289,6 +303,8 @@ func ParseVMType(s string) (VMType, error) {
 		return CONTAINER, nil
 	case "android":
 		return ANDROID, nil
+	case "firecracker":
+		return FIRECRACKER, nil
 	default:
 		return 0, errors.New("invalid VMType")
 	}

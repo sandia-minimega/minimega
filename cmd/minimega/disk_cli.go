@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
@@ -200,6 +201,55 @@ Examples:
 		Patterns: []string{"disk resize <image> <size>"},
 		Call:     wrapSimpleCLI(cliDiskResize),
 	},
+	{
+		HelpShort: "shows or clears the Firecracker image cache",
+		HelpLong: `
+Shows the image cache for Firecracker VMs on this host. Each entry is a raw
+copy of a disk image, kernel, or initrd, kept in the cache directory under
+-firecracker-dir. The columns are:
+
+	key     - name of the entry
+	source  - disk image, kernel, or initrd that was copied
+	format  - format of the source file
+	size    - size of the raw copy
+	created - when the entry was made
+	inuse   - number of Firecracker VMs on this host using the entry
+
+To remove the entries that no VM is using:
+
+	disk cache clear
+
+This returns the number of entries removed. It also cleans up temporary files
+left by copies that did not finish.`,
+		Patterns: []string{"disk cache [clear,]"},
+		Call:     wrapSimpleCLI(cliDiskCache),
+	},
+}
+
+func cliDiskCache(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	if c.BoolArgs["clear"] {
+		n, err := fcCacheClear()
+		if err != nil {
+			return err
+		}
+
+		resp.Response = strconv.Itoa(n)
+		return nil
+	}
+
+	entries, err := fcCacheList()
+	if err != nil {
+		return err
+	}
+
+	resp.Header = []string{"key", "source", "format", "size", "created", "inuse"}
+	for _, e := range entries {
+		resp.Tabular = append(resp.Tabular, []string{
+			e.Key, e.Source, e.Format, humanReadableBytes(e.Size), e.Created.Format(time.RFC3339), strconv.Itoa(e.InUse),
+		})
+	}
+
+	return nil
 }
 
 func getImage(c *minicli.Command) string {

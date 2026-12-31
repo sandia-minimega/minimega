@@ -13,16 +13,17 @@ minimega runs in a container or not.
 ## The image
 
 `ghcr.io/sandia-minimega/minimega` is built from `docker/Dockerfile` on every
-push to `master` and on every release. The image has three stages:
+push to `master` and on every release. The image has four stages:
 
 1. A `golang:1.24` builder that runs `scripts/all.bash`.
 2. A `python:3.13-slim` stage that builds this documentation.
-3. The runtime image on Ubuntu 24.04 with the runtime packages.
+3. A stage that downloads Firecracker and its jailer.
+4. The runtime image on Ubuntu 24.04 with the runtime packages.
 
 The runtime packages are `qemu-system-x86`, `qemu-utils`, `openvswitch-switch`,
 `dnsmasq`, `iproute2`, `isc-dhcp-client`, `ntfs-3g`, `openssh-client`,
-`iptables`, `ffmpeg`, `bash-completion`, `cpio`, `less`, `libpcap-dev`, and
-`libxkbfile1`.
+`iptables`, `ffmpeg`, `bash-completion`, `cpio`, `less`, `libpcap-dev`,
+`libxkbfile1`, `acl`, and `dmsetup`.
 
 The image contains these paths:
 
@@ -33,6 +34,7 @@ The image contains these paths:
 | `/opt/minimega/web/` | the miniweb root |
 | `/opt/minimega/web/docs/` | this documentation, also linked as `/opt/minimega/docs` |
 | `/usr/local/bin/mm` | `minimega -e "$@"`, a shortcut to run one command |
+| `/usr/local/bin/firecracker`, `/usr/local/bin/jailer` | Firecracker v1.17.0 and its jailer, for [Firecracker VMs](firecracker.md) (not in release 3.4.0 and earlier) |
 | `/start-minimega.sh` | the container's entry point |
 | `/usr/share/bash-completion/completions/minimega` | bash completion for shells inside the container |
 | `/usr/share/doc/minimega/` | `LICENSE` and the third-party licenses in `LICENSES/` |
@@ -112,8 +114,8 @@ To build the image from a checkout of the repository in place of a pull, add
 MINIMEGA_IMAGE=minimega docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-The build downloads the base images, apt and Python packages, and Go modules.
-On a closed network, it needs mirrors of them.
+The build downloads the base images, apt and Python packages, Go modules, and
+Firecracker. On a closed network, it needs mirrors of them.
 
 The Compose file of release 3.4.0 and earlier built an image with the name
 `minimega`. See
@@ -123,9 +125,9 @@ before you move from it to the new file.
 With `docker run`, the entry point, `/start-minimega.sh`, runs as PID 1. It
 removes a stale socket and PID file that a previous run left, starts Open
 vSwitch with `ovs-ctl`, and waits up to thirty seconds for `ovs-vsctl show` to
-succeed. Then it optionally adds host interfaces to a bridge, starts miniweb,
-and starts minimega with `-nostdin` and the flags that it builds from the
-variables below.
+succeed. Then it optionally adds host interfaces to a bridge, starts miniweb
+(unless `MINIWEB_ENABLED=false`), and starts minimega with `-nostdin` and the
+flags that it builds from the variables below.
 
 When you stop the container, the daemon receives SIGTERM and tears down VMs,
 taps and dnsmasq instances. A command after the image name replaces the entry
@@ -165,11 +167,17 @@ is unrelated to the `/etc/minimega/minimega.conf` of the host service.
 | `MM_VLANRANGE` | `101-4096` | `-vlanrange` |
 | `MM_CGROUP` | `/sys/fs/cgroup` | `-cgroup` |
 | `MM_ABSSNAPSHOT` | `false` | `-abssnapshot` |
+| `MM_FIRECRACKER_DIR` | `/var/lib/minimega/firecracker` | `-firecracker-dir` |
+| `MM_FIRECRACKER_UID_BASE` | `2000000000` | `-firecracker-uid-base` |
+| `MM_FIRECRACKER_LAUNCH_PARALLEL` | `0` | `-firecracker-launch-parallel` |
+| `MM_FIRECRACKER_START_PARALLEL` | `0` | `-firecracker-start-parallel` |
 | `MM_APPEND` | empty | appended verbatim to the command line |
+| `MM_OOM_SCORE_ADJ` | empty | `oom_score_adj` of minimega (see [OOM killer](#oom-killer)) |
 | `MINIWEB_ROOT` | `/opt/minimega/web` | miniweb `-root` |
 | `MINIWEB_HOST` | `0.0.0.0` | miniweb `-addr` (with `MINIWEB_PORT`) |
 | `MINIWEB_PORT` | `9001` | miniweb `-addr` |
 | `MINIWEB_APPEND` | empty | appended verbatim to the miniweb command line |
+| `MINIWEB_ENABLED` | `true` | `false` skips miniweb |
 | `OVS_APPEND` | empty | extra arguments to `ovs-ctl start` |
 | `OVS_HOST_IFACE` | empty | host interfaces to add to a bridge |
 
@@ -191,6 +199,17 @@ you change `MM_BASE`, also change the `/tmp/minimega` mount. With the new
 the health check use the new directory. A value that is only in
 `/etc/default/minimega` does not reach `docker exec`, so use
 `minimega -base <path> -e ...` there.
+
+### OOM killer
+
+The entry point sets `oom_score_adj` to `-1000` for the Open vSwitch daemons,
+so the OOM killer leaves them alone. Set `MM_OOM_SCORE_ADJ=-1000` to protect
+minimega the same way.
+
+!!! warning
+    The VMs that minimega starts inherit its `oom_score_adj`, so with `-1000`
+    the OOM killer cannot stop them either. Firecracker VMs are the exception
+    and always get `0`.
 
 ### Open vSwitch inside the container
 
@@ -256,6 +275,9 @@ documentation, served from `/opt/minimega/web/docs`. If you point
     Without `-passwords`, miniweb requires no login, and a visitor can list,
     start, stop, and kill VMs and connect to their consoles.
 
+Set `MINIWEB_ENABLED=false` to run without miniweb. Any value other than `true`
+or `false` is an error, and the entry point exits before it starts anything.
+
 `MINIWEB_APPEND` carries the miniweb flags that have no variable, for example
 `MINIWEB_APPEND="-passwords=/etc/miniweb/passwords"` to require a password (see
 [Authentication](miniweb.md#authentication)). Mount the files that the flags
@@ -286,7 +308,8 @@ cgroup v1 or cgroup v2. On a cgroup v2 host, the entry point moves the processes
 of the Docker container to a child cgroup (`init`), enables the `cpu` and
 `memory` controllers, and sets `MM_CGROUP` to the cgroup of the Docker
 container. The cgroups of the containers are below that cgroup and stop with
-the Docker container. This also works with `--cgroupns host`.
+the Docker container. This also works with `--cgroupns host`. The cgroups of
+Firecracker VMs go in the same place.
 
 This setup needs the writable cgroup filesystem that `--privileged` provides. It
 also needs the `cpu` and `memory` controllers in `cgroup.controllers` of the
@@ -323,7 +346,8 @@ docker run --rm minimega minimega -version
 ```
 
 `--build-arg BASE_IMAGE=...`, `GO_IMAGE=...` and `PYTHON_IMAGE=...` override
-the three base images.
+the three base images. `--build-arg FIRECRACKER_VERSION=` builds the image
+without Firecracker.
 
 ## See also
 

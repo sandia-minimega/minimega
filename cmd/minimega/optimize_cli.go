@@ -63,7 +63,11 @@ To view current CPU affinity mappings (by PID):
 To disable all optimizations, use "clear optimize".
 
 Note: affinity and hugepages can be selectively enabled in particular
-namespaces. KSM affects VMs across all namespaces.`,
+namespaces. KSM affects VMs across all namespaces.
+
+Note: for Firecracker VMs, affinity pins every thread of the Firecracker
+process, vCPU threads included. Hugepages and KSM have no effect on Firecracker
+VMs, and minimega logs a warning at launch if hugepages are enabled.`,
 		Patterns: []string{
 			"optimize",
 			"optimize <affinity,> <filter,> <filter>",

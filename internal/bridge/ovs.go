@@ -126,16 +126,20 @@ func ovsAddPort(bridge, tap string, vlan int, host bool) error {
 	}
 
 	if _, err := ovsCmdWrapper(args); err != nil {
-		if ovsCommandError(err) {
-			if br, err2 := ovsPortBridge(tap); err2 == nil && br == bridge {
-				return errAlreadyExists
-			}
-		}
-
-		return fmt.Errorf("add port failed: %v", err)
+		return ovsAddPortError(bridge, tap, err)
 	}
 
 	return nil
+}
+
+func ovsAddPortError(bridge, tap string, err error) error {
+	if ovsCommandError(err) {
+		if br, err2 := ovsPortBridge(tap); err2 == nil && br == bridge {
+			return errAlreadyExists
+		}
+	}
+
+	return fmt.Errorf("add port failed: %v", err)
 }
 
 // ovsPortBridge returns the name of the bridge that has the port, from
@@ -164,6 +168,66 @@ func ovsDelPort(bridge, tap string) error {
 	}
 
 	return nil
+}
+
+// ListSystemPorts returns the names of the Open vSwitch ports, on all bridges,
+// that are host network devices such as VM taps. Ports that Open vSwitch
+// creates itself (host taps, tunnels, bridges) and bonds are left out.
+func ListSystemPorts() ([]string, error) {
+	rows, err := ovsList("Port", "name")
+	if err != nil {
+		return nil, err
+	}
+
+	ifaces, err := ovsList("Interface", "name", "type")
+	if err != nil {
+		return nil, err
+	}
+
+	system := map[string]bool{}
+	for _, r := range ifaces {
+		if typ := ovsString(r["type"]); typ == "" || typ == "system" {
+			system[ovsString(r["name"])] = true
+		}
+	}
+
+	var ports []string
+	for _, r := range rows {
+		if name := ovsString(r["name"]); system[name] {
+			ports = append(ports, name)
+		}
+	}
+
+	return ports, nil
+}
+
+// DeletePorts removes the Open vSwitch ports from their bridges. A missing
+// port is not an error.
+func DeletePorts(ports []string) error {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	var errs []error
+
+	for len(ports) > 0 {
+		var args []string
+		n, size := 0, 0
+		for n < len(ports) && size < ovsBatchArgBytes {
+			for _, a := range []string{"--", "--if-exists", "del-port", ports[n]} {
+				args = append(args, a)
+				size += len(a) + 1
+			}
+			n++
+		}
+
+		// ovsCmdWrapper would put every argument in the error
+		if out, err := ovsExec(args); err != nil {
+			errs = append(errs, fmt.Errorf("remove %v ports failed: %v: %w", n, strings.TrimSpace(out), err))
+		}
+		ports = ports[n:]
+	}
+
+	return errors.Join(errs...)
 }
 
 // ovsSetPortQinQ sets VLAN mode to dot1q-tunnel for OVS port.
@@ -277,8 +341,8 @@ func ovsDelMirror(bridge, tap string) error {
 }
 
 // ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, stderr, and any
-// error produced running the command.
-func ovsCmdWrapper(args []string) (string, error) {
+// error produced running the command. Tests replace it.
+var ovsCmdWrapper = func(args []string) (string, error) {
 	out, err := ovsExec(args)
 	if err == nil {
 		return out, nil

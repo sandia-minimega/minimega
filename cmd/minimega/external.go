@@ -133,6 +133,9 @@ func checkExternal() error {
 		}
 	}
 
+	// Firecracker is optional, so this only logs warnings
+	checkFirecracker()
+
 	return nil
 }
 

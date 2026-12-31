@@ -105,6 +105,10 @@ func (vm *AndroidVM) Copy() VM {
 	vm.lock.Lock()
 	defer vm.lock.Unlock()
 
+	return vm.copyNoLock()
+}
+
+func (vm *AndroidVM) copyNoLock() VM {
 	vm2 := new(AndroidVM)
 
 	// Make shallow copies of all fields.
@@ -275,18 +279,27 @@ func (vm *AndroidVM) Info(field string) (string, error) {
 }
 
 func (vm *AndroidVM) Conflicts(vm2 VM) error {
+	vm.lock.Lock()
+	defer vm.lock.Unlock()
+
+	return vm.conflictsNoLock(vm2)
+}
+
+func (vm *AndroidVM) conflictsNoLock(vm2 VM) error {
 	switch vm2 := vm2.(type) {
 	case *AndroidVM:
 		return vm.conflictsAndroid(vm2)
 	case *KvmVM:
-		vm.lock.Lock()
-		defer vm.lock.Unlock()
-
 		if err := vm.conflictsKVMDisks(vm2.KVMConfig.Disks, vm2.Snapshot); err != nil {
 			return err
 		}
 		return vm.BaseVM.conflicts(vm2.BaseVM)
 	case *ContainerVM:
+		return vm.BaseVM.conflicts(vm2.BaseVM)
+	case *FirecrackerVM:
+		if err := vm2.conflictsDisks(vm.Disks, vm.Snapshot); err != nil {
+			return err
+		}
 		return vm.BaseVM.conflicts(vm2.BaseVM)
 	}
 
@@ -294,9 +307,6 @@ func (vm *AndroidVM) Conflicts(vm2 VM) error {
 }
 
 func (vm *AndroidVM) conflictsAndroid(vm2 *AndroidVM) error {
-	vm.lock.Lock()
-	defer vm.lock.Unlock()
-
 	if err := vm.conflictsKVMDisks(vm2.KVMConfig.Disks, vm2.Snapshot); err != nil {
 		return err
 	}

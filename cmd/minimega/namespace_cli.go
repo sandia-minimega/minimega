@@ -76,6 +76,11 @@ stops them on the removed hosts. See "help capture pcap namespace".
 Note: namespace save records Android VM configuration so Android VMs can be
 relaunched, but it does not capture Android Emulator runtime state, AVD data
 changes, guest IP addresses, guest policy routing, or guest firewall state.
+
+Note: namespace save uses "vm save" for running and paused Firecracker VMs,
+and the launch script restores them from those files. Firecracker VMs in any
+other state are saved as configuration only, without their memory and disk
+changes.
 `,
 		Patterns: []string{
 			"ns <hosts,>",
@@ -378,7 +383,7 @@ func cliNamespaceFlush(ns *Namespace, c *minicli.Command, resp *minicli.Response
 	ns.configLock.Lock()
 	defer ns.configLock.Unlock()
 
-	ns.queue = nil
+	ns.clearQueue()
 	return nil
 }
 
@@ -436,7 +441,10 @@ func cliNamespaceSchedule(ns *Namespace, c *minicli.Command, resp *minicli.Respo
 
 		return nil
 	default:
-		return ns.Schedule(false)
+		warnings, err := ns.scheduleResponse(false, nil)
+		resp.Response = strings.Join(warnings, "\n")
+
+		return err
 	}
 }
 
