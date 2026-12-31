@@ -14,8 +14,7 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// HeartbeatRate is a variable so that tests can shorten it.
-var HeartbeatRate = 5 * time.Second
+const HeartbeatRate = 5 * time.Second
 
 // The server drops a connection that sends a message over ron.MaxMessageSize.
 // These limits keep every heartbeat under that, even with the largest possible
@@ -39,13 +38,13 @@ func lastBeat() time.Time {
 }
 
 // periodically send the client heartbeat.
-func periodic(done chan struct{}) {
+func periodic(done chan struct{}, rate time.Duration) {
 	for {
-		t := time.NewTimer(HeartbeatRate)
+		t := time.NewTimer(rate)
 
 		select {
 		case <-t.C:
-			if time.Since(lastBeat()) > HeartbeatRate {
+			if time.Since(lastBeat()) > rate {
 				// issue a heartbeat
 				heartbeat(done)
 			}

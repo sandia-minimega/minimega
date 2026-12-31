@@ -76,7 +76,7 @@ func mux(s *session) {
 			// and keep its timeout, or it cannot see a lost connection.
 			go replayPipes(s.done)
 
-			go periodic(s.done)
+			go periodic(s.done, HeartbeatRate)
 			s.startHandler()
 		case ron.MESSAGE_COMMAND:
 			dispatchCommands(s, m.Commands)
