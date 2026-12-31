@@ -69,25 +69,43 @@ func main() {
 	log.Debug("using binary: %v", *f_bin)
 	log.Debug("using doc template: %v", *f_template)
 
+	handlers, err := loadHandlers(*f_bin)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	doc, err := generate(handlers, strings.Split(*f_sections, ","), *f_template, time.Now())
+	if err != nil {
+		log.Fatalln(err)
+	}
+	if _, err := fmt.Println(doc); err != nil {
+		log.Fatalln(err)
+	}
+}
+
+// loadHandlers returns the handlers that "bin -cli" prints.
+func loadHandlers(bin string) ([]*minicli.Handler, error) {
 	// invoke minimega and get the doc json
-	cmd := exec.Command(*f_bin, "-cli")
+	cmd := exec.Command(bin, "-cli")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	doc, err := cmd.Output()
 	if err != nil {
-		log.Fatal("error running `minimega -cli`: %s: %s", err, stderr.String())
+		return nil, fmt.Errorf("error running `minimega -cli`: %s: %s", err, stderr.String())
 	}
 	log.Debug("got doc: %v", string(doc))
 
 	// decode the JSON for our template
 	var handlers []*minicli.Handler
 	err = json.Unmarshal(doc, &handlers)
-	if err != nil {
-		log.Fatalln(err)
-	}
 
+	return handlers, err
+}
+
+// generate renders the template file tmpl for handlers. Each handler goes in
+// the first section that its prefix starts with.
+func generate(handlers []*minicli.Handler, sections []string, tmpl string, date time.Time) (string, error) {
 	api := apigen{
-		Date:     time.Now().Format("2 January 2006"),
+		Date:     date.Format("2 January 2006"),
 		Sections: map[string][]*minicli.Handler{},
 	}
 
@@ -110,7 +128,10 @@ func main() {
 		}
 	}
 
-	for _, s := range strings.Split(*f_sections, ",") {
+	for _, s := range sections {
+		if _, ok := api.Sections[s]; ok {
+			continue // duplicate section
+		}
 		matches := []*minicli.Handler{}
 
 		for i := range handlers {
@@ -143,17 +164,15 @@ func main() {
 		api.Sections[""] = handlers
 	}
 
-	// run the template and print to stdout
+	// run the template
 	var out bytes.Buffer
-	t, err := template.New(filepath.Base(*f_template)).Funcs(template.FuncMap{
+	t, err := template.New(filepath.Base(tmpl)).Funcs(template.FuncMap{
 		"markdownEscape": markdownEscape,
-	}).ParseFiles(*f_template)
+	}).ParseFiles(tmpl)
 	if err != nil {
-		log.Fatalln(err)
+		return "", err
 	}
 	err = t.Execute(&out, api)
-	if err != nil {
-		log.Fatalln(err)
-	}
-	fmt.Println(out.String())
+
+	return out.String(), err
 }

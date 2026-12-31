@@ -44,7 +44,7 @@ minimega. It is now in its own repository as
 | `rfbplay` | Serves a directory of VNC framebuffer recordings as MJPEG streams for a browser, or transcodes one recording to video with `ffmpeg`. | `rfbplay [-port 9004] <directory>` or `rfbplay <input> <output>` | [VNC](../articles/vnc.md) |
 | `vncdrone` | Replays recorded keyboard and mouse activity on running VMs whose names start with the prefix of a recording. It cycles each VM through `pre`, `run`, and `post` recordings with `vnc play`. | `-recordings <absolute directory, with trailing slash>`, `-base /tmp/minimega` | [VNC](../articles/vnc.md) |
 | `nfcat` | Prints the binary NetFlow v5 records written by `capture netflow` as text. | `nfcat [-gunzip] FILE...` | [Network capture](../articles/capture.md) |
-| `passwordify` | Unpacks an initramfs and sets a root password. It prompts for the password on a terminal, and otherwise reads it from the first line of standard input. It optionally installs an `authorized_keys` file for root. By default it generates an SSH key pair, so nodes booted from the image can reach each other without a password. If the image's sshd allows empty passwords, passwordify turns that off, because sshd then fails keyboard-interactive logins that use a password. It needs `bash`, `chroot`, `find`, `cpio`, `zcat`, and `gzip` on the path, and `ssh-keygen` in the default mode. | `passwordify [-keys <authorized_keys file>] [-passwordless=false] <source initramfs> <destination initramfs>` | none |
+| `passwordify` | Unpacks an initramfs and sets a root password. It prompts for the password on a terminal, and otherwise reads it from the first line of standard input. It optionally installs an `authorized_keys` file for root. By default it generates an SSH key pair, so nodes booted from the image can reach each other without a password. If the image's sshd allows empty passwords, passwordify turns that off, because sshd then fails keyboard-interactive logins that use a password. passwordify runs programs from the image as root, so use it only with an image that you trust. It needs `bash`, `chroot`, `find`, `cpio`, `zcat`, and `gzip` on the path, and `ssh-keygen` in the default mode. | `passwordify [-keys <authorized_keys file>] [-passwordless=false] <source initramfs> <destination initramfs>` | none |
 | `rond` | Standalone miniccc server for machines that minimega does not manage. It offers the `cc`-style commands (`clients`, `filter`, `exec`, `bg`, `send`, `recv`, `processes`, `responses`, `commands`, and others) at a `rond$` prompt or over its own command socket. | `-port 9005`, `-path /tmp/rond`, `-nostdin`, `-e` (run a command on a running rond) | [Command and Control (cc)](../articles/cc.md) |
 
 igor, the cluster reservation and provisioning manager that used to live in
@@ -66,14 +66,13 @@ cross-compiles `miniccc` and `protonuke` for Windows.
 
 | Tool | What it does | Key flags | Notes |
 |---|---|---|---|
-| `minitest` | Functional test runner. Replays the command files under `tests/` against a running minimega and writes `.got` output to compare against the `.want` expectations. | `-dir tests`, `-base /tmp/minimega`, `-run <regex>` | [minitest](../articles/minitest.md) |
 | `minifuzzer` | Starts a minimega, generates random commands from its `-cli` description, and runs them until minimega dies. It then restarts minimega with `-force`, runs `nuke`, and starts over. | `-minimega bin/minimega`, `-flags`, `-base`, `-exclude quit,read,write,deploy,nuke,shell`, `-chars`, `-values` | Run it only on a disposable host. |
 | `apigen` | Renders the command reference pages (`reference/minimega.md`, `reference/minirouter.md`) from `minimega -cli` JSON and a Markdown template. | `-bin`, `-template`, `-sections` | Run by `scripts/doc.bash`. |
 | `pyapigen` | Generates the Python bindings, `lib/minimega.py`, from `minimega -cli`. | `pyapigen [-out minimega.py] <path/to/minimega>` | Run by `scripts/build.bash` and `scripts/doc.bash`. See [Python API](../articles/python.md). |
 | `vmconfiger` | Generates `cmd/minimega/vmconfiger_cli.go`, the `vm config` handlers, from the Go configuration structs. | `-type BaseConfig,KVMConfig,ContainerConfig,AndroidConfig` | Run through `go generate` in `cmd/minimega`. Never edit the output by hand. |
 
-`cmd/plumbing/` holds four small helper commands (`count`, `delay`, `execf`,
-and `normal`) used with the [plumbing](../articles/plumbing.md) API. `scripts/build.bash`
+`cmd/plumbing/` holds three small helper commands (`count`, `delay`, and
+`normal`) used with the [plumbing](../articles/plumbing.md) API. `scripts/build.bash`
 builds them along with the rest of `cmd/`.
 
 ## See also

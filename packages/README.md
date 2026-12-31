@@ -12,7 +12,7 @@ releases without carrying the changes over (`git log -- packages/` and, before
 
 | Package | Used by | Local changes |
 |---|---|---|
-| `github.com/dutchcoders/goftp` | protonuke FTP client | bug fixes from upstream pull requests that were never merged, hit counting, IPv6 passive data address |
+| `github.com/dutchcoders/goftp` | protonuke FTP client | bug fixes from upstream pull requests that were never merged, per-connection hit counting, IPv6 passive data address |
 | `github.com/goftp/server` | protonuke FTP server | hit counting, minilog logging, TLS only after an upgrade on passive connections, race fixes |
 | `github.com/stargrave/goircd` | protonuke IRC server | converted from a program to a package, hit counting, room locking |
-| `github.com/thoj/go-ircevent` | protonuke IRC client | race fixes, hit counting, IPv6 server addresses |
+| `github.com/thoj/go-ircevent` | protonuke IRC client | race fixes, hit counting, IPv6 server addresses, per-connection send queue, checks for short lines and missing arguments |

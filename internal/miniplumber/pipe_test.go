@@ -756,7 +756,7 @@ func TestPlumbProcess(t *testing.T) {
 }
 
 // TestPlumbProcessNotFound checks that a pipeline whose process cannot start
-// goes away again.
+// returns an error and goes away again.
 func TestPlumbProcessNotFound(t *testing.T) {
 	// an element that is not in $PATH is a pipe, so use an executable file
 	// that is found but cannot start: its interpreter does not exist
@@ -770,9 +770,8 @@ func TestPlumbProcessNotFound(t *testing.T) {
 
 	p := New(nil)
 
-	// last, so that no reader of its output ends the pipeline instead
-	if err := p.Plumb("in", prog); err != nil {
-		t.Fatal(err)
+	if err := p.Plumb("in", prog); err == nil {
+		t.Error("Plumb of a program that cannot start returned no error")
 	}
 
 	waitForPipeline(t, p)
@@ -862,15 +861,15 @@ func TestFieldsQuoteEscape(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		if got := fieldsQuoteEscape(`"`, tt.input); !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("fieldsQuoteEscape(%q) = %q, want %q", tt.input, got, tt.want)
+		if got, err := fieldsQuoteEscape(`"`, tt.input); err != nil || !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("fieldsQuoteEscape(%q) = %q, %v, want %q", tt.input, got, err, tt.want)
 		}
 	}
 
 	if got := trimQuote("", "foo"); got != "" {
 		t.Errorf("trimQuote with nothing to trim = %q, want an empty string", got)
 	}
-	if got := strings.Join(fieldsQuoteEscape(`'`, `echo 'a b'`), "|"); got != "echo|a b" {
-		t.Errorf("single quotes: got %q", got)
+	if got, err := fieldsQuoteEscape(`'`, `echo 'a b'`); err != nil || strings.Join(got, "|") != "echo|a b" {
+		t.Errorf("single quotes: got %q, %v", got, err)
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"go/importer"
 	"go/types"
-	"io/ioutil"
 	"os"
 	"strings"
 	"unicode"
@@ -43,23 +42,27 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := generate(strings.Split(*f_types, ","), "vmconfiger_cli.go"); err != nil {
+		log.Fatalln(err)
+	}
+}
+
+// generate writes the CLI handlers for the given struct types of cmd/minimega
+// to the file out.
+func generate(types []string, out string) error {
 	config := &packages.Config{Mode: packages.LoadAllSyntax | packages.LoadFiles}
 
 	pkgs, err := packages.Load(config, "github.com/sandia-minimega/minimega/v2/cmd/minimega")
 	if err != nil {
-		log.Fatalln(err)
+		return err
 	}
 
 	g := Generator{
-		types: strings.Split(*f_types, ","),
+		types: types,
 		pkgs:  pkgs,
 	}
 
-	if err := g.Run(); err != nil {
-		log.Fatalln(err)
-	}
-
-	ioutil.WriteFile("vmconfiger_cli.go", g.Format(), 0644)
+	return g.write(out)
 }
 
 func checkTypes(pkg *packages.Package) error {

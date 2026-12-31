@@ -113,9 +113,7 @@ packages = "linux-headers-amd64 linux-image-amd64"
 packages = "linux-headers-generic linux-image-generic"
 ```
 
-!!! warning
-    Do not use `!tag`. vmbetter does not read `!tag` as "not tag", so a key
-    with a `!tag` constraint does not apply.
+A `!` before a tag negates it, as in `// +build !ubuntu`.
 
 To see what a chain of parents produces, run `vmbetter -dry-run <config>`.
 

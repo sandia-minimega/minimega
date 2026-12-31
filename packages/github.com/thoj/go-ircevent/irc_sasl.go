@@ -33,11 +33,17 @@ func (irc *Connection) setupSASLCallbacks(result chan<- *SASLResult) {
 		irc.SendRaw("AUTHENTICATE " + str)
 	})
 	irc.AddCallback("901", func(e *Event) {
+		if len(e.Arguments) < 2 {
+			return
+		}
 		irc.SendRaw("CAP END")
 		irc.SendRaw("QUIT")
 		result <- &SASLResult{true, errors.New(e.Arguments[1])}
 	})
 	irc.AddCallback("902", func(e *Event) {
+		if len(e.Arguments) < 2 {
+			return
+		}
 		irc.SendRaw("CAP END")
 		irc.SendRaw("QUIT")
 		result <- &SASLResult{true, errors.New(e.Arguments[1])}
@@ -47,6 +53,9 @@ func (irc *Connection) setupSASLCallbacks(result chan<- *SASLResult) {
 		result <- &SASLResult{false, nil}
 	})
 	irc.AddCallback("904", func(e *Event) {
+		if len(e.Arguments) < 2 {
+			return
+		}
 		irc.SendRaw("CAP END")
 		irc.SendRaw("QUIT")
 		result <- &SASLResult{true, errors.New(e.Arguments[1])}

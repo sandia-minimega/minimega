@@ -27,6 +27,7 @@ docker run -d \
   --name minimega \
   --hostname minimega \
   --privileged \
+  --stop-timeout 60 \
   -p 9000:9000/udp \
   -p 9001:9001 \
   -v /dev:/dev \
@@ -48,6 +49,9 @@ the [Compose file](#using-docker-compose), an init process is PID 1 and starts
 the script. On container stop, the script forwards the shutdown signal to
 minimega and removes stale PID/socket state. This means the minimega logs will
 be available in the container logs via Docker (`docker logs minimega`).
+
+The `--stop-timeout` flag gives minimega 60 seconds to stop its VMs. Without it,
+Docker kills the container 10 seconds after the shutdown signal.
 
 The image includes the documentation in `/opt/minimega/docs`. With the default
 `MINIWEB_ROOT`, miniweb also serves it at

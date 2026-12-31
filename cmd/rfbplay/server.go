@@ -29,6 +29,10 @@ import (
 // JPEG images to the client that it reads from a recording.
 type playbackServer struct {
 	root http.FileSystem
+
+	// failed, if not nil, gets the error of a recording that the server
+	// cannot read to its end.
+	failed func(error)
 }
 
 func (s *playbackServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -38,26 +42,30 @@ func (s *playbackServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = upath
 	}
 
-	serveFile(w, r, s.root, path.Clean(upath))
+	if err := serveFile(w, r, s.root, path.Clean(upath)); err != nil && s.failed != nil {
+		s.failed(err)
+	}
 }
 
-func serveFile(w http.ResponseWriter, r *http.Request, fs http.FileSystem, name string) {
+// serveFile returns the error of a recording that it cannot read to its end.
+func serveFile(w http.ResponseWriter, r *http.Request, fs http.FileSystem, name string) error {
 	f, err := fs.Open(name)
 	if err != nil {
 		http.NotFound(w, r)
-		return
+		return nil
 	}
 	defer f.Close()
 
 	d, err1 := f.Stat()
 	if err1 != nil {
 		http.NotFound(w, r)
-		return
+		return nil
 	}
 
 	if d.IsDir() {
 		// Directory, list the contents
 		dirList(w, f)
+		return nil
 	} else {
 		// Actually playback a recording
 		offset := time.Duration(0)
@@ -70,7 +78,7 @@ func serveFile(w http.ResponseWriter, r *http.Request, fs http.FileSystem, name 
 			}
 		}
 
-		streamRecording(r.Context(), w, f, offset)
+		return streamRecording(r.Context(), w, f, offset)
 	}
 }
 
@@ -103,16 +111,17 @@ func dirList(w http.ResponseWriter, f http.File) {
 // streamRecording sends the recording in f as a stream of JPEG images, with
 // the recorded delays between them. It skips the images before start. It
 // returns when the recording ends, when the client disconnects, or when ctx
-// is canceled, and it stops the reader of f before it returns.
-func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, start time.Duration) {
+// is canceled, and it stops the reader of f before it returns. It returns the
+// error of a recording that it cannot read to its end.
+func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, start time.Duration) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	updates, err := readFile(ctx, f)
+	updates, failed, err := readFile(ctx, f)
 	if err != nil {
 		log.Error("unable to read recording: %v", err)
 		http.Error(w, "unable to read recording", http.StatusInternalServerError)
-		return
+		return err
 	}
 	defer func() {
 		cancel()
@@ -159,7 +168,7 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 		sentAt = elapsed
 
 		if !sleepUntil(ctx, next) {
-			return
+			return nil
 		}
 
 		buf.Reset()
@@ -167,19 +176,26 @@ func streamRecording(ctx context.Context, w http.ResponseWriter, f io.Reader, st
 		log.Debug("writing image: %v", canvas.Bounds())
 		if err := jpeg.Encode(&buf, canvas, nil); err != nil {
 			log.Error("unable to encode jpeg: %v", err)
-			return
+			return err
 		}
 
 		mh.Set("Content-length", fmt.Sprintf("%d", buf.Len()))
 		fm, err := m.CreatePart(mh)
 		if err != nil {
 			log.Error("unable to create multipart: %v", err)
-			return
+			return nil
 		}
 		if _, err := io.Copy(fm, &buf); err != nil {
 			log.Error("unable to write multipart: %v", err)
-			return
+			return nil
 		}
+	}
+
+	select {
+	case err := <-failed:
+		return err
+	default:
+		return nil
 	}
 }
 

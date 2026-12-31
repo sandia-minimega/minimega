@@ -5,10 +5,17 @@
 package main
 
 import (
+	"os"
+
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 func init() {
+	// the helper process runs main, which does this setup
+	if os.Getenv(sysTMainEnv) == "1" {
+		return
+	}
+
 	// Setup up default logger to log to stdout at the debug level
 	log.LevelFlag = log.DEBUG
 	log.VerboseFlag = true

@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
 	"image/png"
 	"io"
 	"net"
@@ -69,6 +71,36 @@ func DistinctColors(b []byte) (int, error) {
 		}
 	}
 	return len(seen), nil
+}
+
+// CropPNG crops a PNG screenshot to the smallest box that holds every pixel
+// that is not black.
+func CropPNG(b []byte) ([]byte, error) {
+	img, err := png.Decode(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+
+	var box image.Rectangle
+	bounds := img.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			if r, g, b, _ := img.At(x, y).RGBA(); r|g|b != 0 {
+				box = box.Union(image.Rect(x, y, x+1, y+1))
+			}
+		}
+	}
+	if box.Empty() {
+		return nil, errors.New("the screenshot is black")
+	}
+
+	crop := image.NewRGBA(image.Rect(0, 0, box.Dx(), box.Dy()))
+	draw.Draw(crop, crop.Bounds(), img, box.Min, draw.Src)
+	var out bytes.Buffer
+	if err := png.Encode(&out, crop); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // ProcCPU returns the CPU time (user + system) from the contents of a

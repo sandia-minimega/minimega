@@ -59,7 +59,6 @@ Home = "index.md"
 Tools = [
   "tools/index.md",
   { miniweb = "articles/miniweb.md" },
-  { minitest = "articles/minitest.md" },
   { powerbot = "articles/powerbot.md" },
   { protonuke = "articles/protonuke.md" },
   { "Python API" = "articles/python.md" },
@@ -102,6 +101,7 @@ Miniclass = [
 [[project.nav]]
 Development = [
   { Contributing = "articles/contributing.md" },
+  { Testing = "articles/testing.md" },
   { Releases = "articles/developer/releases.md" },
   { Locking = "articles/developer/locking.md" },
   { "Namespace Internals" = "articles/developer/namespaces.md" },
@@ -214,6 +214,7 @@ meta_file = "meta.yml"
 # Add the old path here when you rename, move, or delete a page.
 [project.plugins.redirects.redirect_maps]
 "articles/developer/vendoring.md" = "articles/developer/dependencies.md"
+"articles/minitest.md" = "articles/testing.md"
 # Articles that moved into other articles.
 "articles/developer/naming.md" = "articles/contributing.md#naming-conventions"
 "articles/download.md" = "articles/installing.md"

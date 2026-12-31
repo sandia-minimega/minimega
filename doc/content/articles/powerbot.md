@@ -35,6 +35,10 @@ that node. If IPMI is not configured or the `ipmitool` call fails, powerbot
 falls back to the PDU outlet of the node. `temp` and `info` work only over
 IPMI, so powerbot skips nodes without IPMI and gives a message.
 
+If a PDU is unreachable, or a node has neither a PDU outlet nor working IPMI,
+powerbot logs the error, continues with the other nodes, and exits with
+status 1.
+
 | Flag | Default | Purpose |
 |---|---|---|
 | `-config` | `/etc/powerbot.conf` | Configuration file. |
@@ -125,7 +129,7 @@ command is `chassis power on`, `chassis power off`, `chassis power cycle`, or
 
 - `tripplite`: Tripp Lite PDUs with the SNMPWEBCARD interface, driven through
   the telnet CLI, normally on port 5214. Written against a PDU3VSR10L2130.
-  `status` is not implemented for this type and prints `not yet implemented`.
+  `status` is not implemented for this type and fails with an error.
 - `servertech`: Server Tech switched CDUs, driven through the telnet CLI,
   normally on port 23. Outlets are named as the unit reports them, for
   example `.AA1` or `.AB5`.
@@ -143,14 +147,12 @@ type PDU interface {
     Off(map[string]string) error
     Cycle(map[string]string) error
     Status(map[string]string) error
-    Temp() error // IPMI only - noop for PDUs
-    Info() error // IPMI only - noop for PDUs
 }
 ```
 
 `On`, `Off`, `Cycle`, and `Status` receive a map from node name to outlet name
 (`ccc1` to `4` in the example above). Most implementations need only the
-outlets, but the names help with logging. `Temp` and `Info` can return `nil`.
+outlets, but the names help with logging.
 
 Put the implementation in its own file, modeled on `tripplite.go` or
 `servertech.go`. Then add a constructor with the signature
