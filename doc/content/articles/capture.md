@@ -207,6 +207,8 @@ listening on eth0, link-type EN10MB (Ethernet), capture size 262144 bytes
 
 To remove mirrors, use `clear tap mirror <destination tap>`, `clear tap mirror <vm> <index or all>`, or `clear tap mirror` for all of them. `clear tap` removes them together with the host taps.
 
+`vm net connect`, `vm net disconnect`, and `vm net bond` on the source or destination interface delete the mirror, so create it again after `vm net connect`. An interface in a bond cannot have a mirror.
+
 `bridge mirrors` lists the Open vSwitch mirrors on the bridges of the host, and `bridge mirrors <bridge>` lists those of one bridge. Open vSwitch applies at most 32 mirrors on a bridge. Tap mirrors, bridge captures, and namespace captures share that limit, and minimega refuses a new mirror on a bridge that has 32. At startup and in `nuke`, minimega removes the mirrors of a minimega process on the host that no longer runs. With `-recover`, it keeps the tap mirrors of the recovered taps. It cannot check a minimega process in another PID namespace, such as another container, so it keeps the mirrors of that process. See [`bridge`](../reference/minimega.md#bridge).
 
 ## A Zeek sensor on the mirror

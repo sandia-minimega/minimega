@@ -114,7 +114,8 @@ second, without anyone connected to the console:
 [Download this example](vnc/vnc2.mm){ download="vnc2.mm" }
 
 The `stop` command ends the recording at once. The file is then a complete
-gzip stream.
+gzip stream. If the VNC server of the VM closes the connection, minimega ends
+the recording and logs the cause.
 
 An `.fb` file is not a video. Use `rfbplay` to view or transcode it.
 

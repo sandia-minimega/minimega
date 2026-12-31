@@ -166,10 +166,10 @@ minimega[dev2]$ ns del-hosts node5
 
 The command cannot stop commands on other hosts. A host can connect a VM to the VLAN after it returns its VMs. While the command runs, do not use the VLAN on other hosts.
 
-`clear vlans` forgets the aliases of the current namespace. In a namespace other than the default, `clear vlans` also forgets the range. `clear vlans <prefix>` forgets only the aliases that start with the prefix.
+`clear vlans` forgets the aliases and the range of the current namespace. In the default namespace, the global range returns to `-vlanrange`. `clear vlans <prefix>` forgets only the aliases that start with the prefix.
 
 !!! warning
-    `clear vlans all` wipes every alias, range and blacklist entry in every namespace on this node. The command does not run on other hosts, and it does not check whether a VM uses a VLAN. Kill the VMs first. If you clear an alias that VMs still use, its tag becomes available for an unrelated second allocation.
+    `clear vlans all` wipes every alias, range and blacklist entry in every namespace on this node, and the global range returns to `-vlanrange`. The command does not run on other hosts, and it does not check whether a VM uses a VLAN. Kill the VMs first. If you clear an alias that VMs still use, its tag becomes available for an unrelated second allocation.
 
 ## Host taps
 

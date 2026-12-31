@@ -88,7 +88,7 @@ Three commands change a chain after the fact:
   It copies whatever differs between the old and new backing files into `image`,
   so the contents of `image` do not change. With no backing file, minimega
   copies everything in, and the image becomes standalone.
-- `disk set-backing <image> [backing]` only rewrites the pointer
+- `disk set-backing <image> <backing>` only rewrites the pointer
   (`qemu-img rebase -u`). Use it for a backing file that was renamed or moved
   but whose content is identical.
 

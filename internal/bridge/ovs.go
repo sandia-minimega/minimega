@@ -5,6 +5,7 @@
 package bridge
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -149,6 +150,17 @@ func ovsPortBridge(port string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// ovsInterfaceType returns the type of an interface, which is empty for a
+// device that Open vSwitch did not create.
+func ovsInterfaceType(name string) (string, error) {
+	out, err := ovsCmdWrapper([]string{"get", "Interface", name, "type"})
+	if err != nil {
+		return "", fmt.Errorf("get interface type failed: %w", err)
+	}
+
+	return strings.Trim(strings.TrimSpace(out), `"`), nil
+}
+
 // ovsDelPort removes a port from an openvswitch bridge.
 func ovsDelPort(bridge, tap string) error {
 	// --if-exists: a port that is already gone is not an error
@@ -161,6 +173,25 @@ func ovsDelPort(bridge, tap string) error {
 
 	if _, err := ovsCmdWrapper(args); err != nil {
 		return fmt.Errorf("remove port failed: %w", err)
+	}
+
+	return nil
+}
+
+// ovsDelBondTap removes a tap from a bond port that has other taps. A tap
+// that is already gone is not an error.
+func ovsDelBondTap(bond, tap string) error {
+	args := []string{
+		"--", "--id=@tap", "get", "Interface", tap,
+		"--", "remove", "Port", bond, "interfaces", "@tap",
+	}
+
+	if _, err := ovsCmdWrapper(args); err != nil {
+		name, err2 := ovsCmdWrapper([]string{"--if-exists", "get", "Interface", tap, "name"})
+		if err2 == nil && strings.TrimSpace(name) == "" {
+			return nil
+		}
+		return fmt.Errorf("remove tap from bond failed: %w", err)
 	}
 
 	return nil
@@ -276,8 +307,8 @@ func ovsDelMirror(bridge, tap string) error {
 	return nil
 }
 
-// ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, stderr, and any
-// error produced running the command.
+// ovsCmdWrapper wraps `ovs-vsctl` commands, returning stdout, or an error that
+// holds the output of the failed command.
 func ovsCmdWrapper(args []string) (string, error) {
 	out, err := ovsExec(args)
 	if err == nil {
@@ -287,12 +318,22 @@ func ovsCmdWrapper(args []string) (string, error) {
 	return "", fmt.Errorf("ovs cmd failed: %v %v: %w", args, out, err)
 }
 
-// ovsExec runs ovs-vsctl with args and returns its combined output. Tests
-// replace it.
+// ovsExec runs ovs-vsctl with args, returning stdout and logging stderr. On
+// failure it returns both outputs and the error. Tests replace it.
 var ovsExec = func(args []string) (string, error) {
 	cmd := exec.Command("ovs-vsctl", args...)
 	log.Debug("running ovs cmd: %v", cmd)
 
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	if err := cmd.Run(); err != nil {
+		return stdout.String() + stderr.String(), err
+	}
+
+	if stderr.Len() > 0 {
+		log.Warn("ovs-vsctl %v: %v", args, strings.TrimSpace(stderr.String()))
+	}
+
+	return stdout.String(), nil
 }

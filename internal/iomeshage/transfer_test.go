@@ -32,7 +32,7 @@ func newTestIOM(t *testing.T, base string) *IOMeshage {
 	return &IOMeshage{
 		base:      base,
 		name:      "self",
-		TIDs:      make(map[int64]chan *Message),
+		TIDs:      make(map[int64]*transaction),
 		transfers: make(map[string]*Transfer),
 		waiters:   make(map[*Waiter]struct{}),
 		queue:     make(chan bool, QUEUE_LEN),
@@ -179,8 +179,8 @@ func TestTransferUsesOneCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("want the transfer file alone in %v, got %v entries", tr.Dir, len(entries))
+	if len(entries) != 2 || entries[0].Name() != transferMarker {
+		t.Fatalf("want the marker and the transfer file alone in %v, got %v", tr.Dir, entries)
 	}
 
 	iom.getParts(msg)
@@ -679,12 +679,14 @@ func TestRemoveStaleTransfers(t *testing.T) {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0644); err != nil {
-			t.Fatal(err)
+		for _, f := range []string{"f", transferMarker} {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0644); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
-	userFiles := []string{"transfer_self_42", "transfer_self_backup.qcow2", "transfer_self_x/f"}
+	userFiles := []string{"transfer_self_20261228/f", "transfer_self_42", "transfer_self_backup.qcow2", "transfer_self_x/f"}
 	for _, f := range userFiles {
 		path := filepath.Join(base, f)
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

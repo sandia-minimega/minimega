@@ -28,47 +28,49 @@ exclude:
 override:
   # Tier 1: libraries (goal 90%)
   - path: ^internal/bridge$
-    threshold: 64
+    threshold: 96
   - path: ^internal/iomeshage$
-    threshold: 75
+    threshold: 94
   - path: ^internal/meshage$
-    threshold: 28
+    threshold: 95
+  - path: ^internal/meshtest$
+    threshold: 95
   - path: ^internal/miniplumber$
-    threshold: 91
+    threshold: 95
   - path: ^internal/minitunnel$
-    threshold: 89
+    threshold: 91
   - path: ^internal/nbd$
-    threshold: 0
+    threshold: 97
   - path: ^internal/nscapture$
-    threshold: 87
+    threshold: 97
   - path: ^internal/polltest$
     threshold: 99
   - path: ^internal/qemu$
-    threshold: 59
+    threshold: 95
   - path: ^internal/qmp$
-    threshold: 4
+    threshold: 98
   - path: ^internal/recovery$
-    threshold: 42
+    threshold: 97
   - path: ^internal/ron$
-    threshold: 88
+    threshold: 95
   - path: ^internal/testenv$
     threshold: 93
   - path: ^internal/vlans$
-    threshold: 74
+    threshold: 98
   - path: ^internal/vmconfig$
-    threshold: 72
+    threshold: 96
   - path: ^internal/vnc$
-    threshold: 86
+    threshold: 95
   - path: ^pkg/minicli$
-    threshold: 46
+    threshold: 96
   - path: ^pkg/miniclient$
-    threshold: 74
+    threshold: 95
   - path: ^pkg/minilog$
-    threshold: 32
+    threshold: 98
   - path: ^pkg/minipager$
-    threshold: 33
+    threshold: 95
   - path: ^pkg/ranges$
-    threshold: 87
+    threshold: 96
   # Tier 3: tools (goal 60%)
   - path: ^cmd/apigen$
     threshold: 14
@@ -89,7 +91,7 @@ override:
   - path: ^cmd/vmconfiger$
     threshold: 0
   - path: ^internal/gonetflow$
-    threshold: 56
+    threshold: 88
   - path: ^internal/pcapfile$
     threshold: 95
   - path: ^tests/live/harness$

@@ -283,6 +283,9 @@ func cliCapture(ns *Namespace, c *minicli.Command, resp *minicli.Response) error
 }
 
 func cliCaptureConfig(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	ns.captures.mu.Lock()
+	defer ns.captures.mu.Unlock()
+
 	if c.BoolArgs["snaplen"] {
 		if v, ok := c.StringArgs["size"]; ok {
 			i, err := strconv.ParseUint(v, 10, 32)
@@ -400,7 +403,7 @@ func cliCaptureVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 		return err
 	}
 
-	config, err := parseCaptureOptions(captureKindVM, ns.Name, ns.captures.CaptureConfig, c.ListArgs["option"])
+	config, err := parseCaptureOptions(captureKindVM, ns.Name, ns.captures.newPcapConfig(), c.ListArgs["option"])
 	if err != nil {
 		return err
 	}
@@ -413,11 +416,16 @@ func cliCaptureVM(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 // of before clear capture fans out. The head is often not a namespace host.
 func wrapClearCapture(fn minicli.CLIFunc) minicli.CLIFunc {
 	return func(c *minicli.Command, respChan chan<- minicli.Responses) {
+		var err error
 		if c.Source == "" && !c.BoolArgs["netflow"] {
-			nsCaptureStopHead(resolveNamespace(c).Name, Wildcard, nsCaptureStopWait)
+			_, err = nsCaptureStopHead(resolveNamespace(c).Name, Wildcard, nsCaptureStopWait+nsCaptureStopGrace)
 		}
 
 		fn(c, respChan)
+
+		if err != nil {
+			respChan <- errResp(err)
+		}
 	}
 }
 
@@ -458,7 +466,7 @@ func cliCapturePcap(ns *Namespace, c *minicli.Command, resp *minicli.Response) e
 		return err
 	}
 
-	config, err := parseCaptureOptions(captureKindBridge, ns.Name, ns.captures.CaptureConfig, c.ListArgs["option"])
+	config, err := parseCaptureOptions(captureKindBridge, ns.Name, ns.captures.newPcapConfig(), c.ListArgs["option"])
 	if err != nil {
 		return err
 	}
@@ -502,14 +510,10 @@ func cliCaptureNetflow(ns *Namespace, c *minicli.Command, resp *minicli.Response
 				return err
 			}
 
-			captureNFTimeout = int(i)
-
-			updateNetflowTimeouts()
-
-			return nil
+			return setNetflowTimeout(int(i))
 		}
 
-		resp.Response = strconv.Itoa(captureNFTimeout)
+		resp.Response = strconv.Itoa(netflowTimeout())
 		return nil
 	default:
 		return unreachable()

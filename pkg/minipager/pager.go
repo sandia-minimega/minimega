@@ -5,6 +5,7 @@
 package minipager
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -47,8 +48,8 @@ func (_ defaultPager) Page(output string) {
 	runPager(output)
 }
 
-// runPager pipes output through $PAGER (which may include arguments). If the
-// pager cannot be run, the output is printed so it is not lost.
+// runPager pipes output through $PAGER (which may include arguments). It
+// prints output itself only if the pager never started, to not show it twice.
 func runPager(output string) {
 	pager := os.Getenv("PAGER")
 	if pager == "" {
@@ -61,8 +62,30 @@ func runPager(output string) {
 
 	if err := cmd.Run(); err != nil {
 		log.Error("problem paging: %s", err)
-		fmt.Println(output)
+
+		if pagerDidNotRun(pager, err) {
+			fmt.Println(output)
+		}
 	}
+}
+
+// pagerDidNotRun reports whether err from running sh -c with pager means that
+// the pager never started.
+func pagerDidNotRun(pager string, err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return true
+	}
+
+	switch exitErr.ExitCode() {
+	case 126, 127:
+		return true
+	case 2:
+		// a shell syntax error, or the pager's own status: sh -n only parses
+		return exec.Command("sh", "-n", "-c", pager).Run() != nil
+	}
+
+	return false
 }
 
 // IsTerminal reports whether stdout is a terminal.
