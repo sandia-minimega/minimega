@@ -337,10 +337,6 @@ func TestCaptureMaxSizeFull(t *testing.T) {
 		t.Errorf("unexpected info: %+v", info)
 	}
 
-	if fi, err := os.Stat(path); err != nil || fi.Size() != 24+2*116 {
-		t.Errorf("file size: %v %v", fi, err)
-	}
-
 	// the path is free again for a new capture
 	polltest.Until(t, "path release", func() bool {
 		release, err := ClaimCapturePath(path)
@@ -349,6 +345,11 @@ func TestCaptureMaxSizeFull(t *testing.T) {
 		}
 		return err == nil
 	})
+
+	// the capture is full before the file is complete, and frees the path after
+	if fi, err := os.Stat(path); err != nil || fi.Size() != 24+2*116 {
+		t.Errorf("file size: %v %v", fi, err)
+	}
 
 	if err := b.StopCapture(id); err != nil {
 		t.Fatal(err)
