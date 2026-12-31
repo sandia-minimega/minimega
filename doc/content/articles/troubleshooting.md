@@ -136,8 +136,8 @@ other server is most often a system-wide `dnsmasq` or the one that
 NetworkManager starts. Find the owner with `ss -ulpn 'sport = :53'`. The stub
 of systemd-resolved listens only on `127.0.0.53` and usually coexists.
 
-`dnsmasq start` still succeeds. After dnsmasq exits, minimega logs its error
-message at the default error level.
+`dnsmasq start` then returns the error message of dnsmasq. If dnsmasq exits
+later, minimega logs its error message at the default error level.
 
 ### The mesh does not form
 

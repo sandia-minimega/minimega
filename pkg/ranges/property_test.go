@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"pgregory.net/rapid"
 )
 
@@ -49,6 +50,31 @@ func TestUnsplitSplitRangeRoundTrip(t *testing.T) {
 
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Fatalf("SplitRange(UnsplitRange(%q)) = SplitRange(%q) mismatch (-want +got):\n%s", names, condensed, diff)
+		}
+	})
+}
+
+// uniqueSorted returns the names in sorted order with no duplicates.
+func uniqueSorted(names []string) []string {
+	return slices.Compact(slices.Sorted(slices.Values(names)))
+}
+
+// SplitList gives back each name that UnsplitList condensed, one time and with its zeros.
+func TestUnsplitListRoundTrip(t *testing.T) {
+	name := rapid.StringMatching(`(h|h-|node|n1a|h1\.)?[0-9]{0,3}`).Filter(func(s string) bool { return s != "" })
+
+	rapid.Check(t, func(t *rapid.T) {
+		names := rapid.SliceOfN(name, 0, 40).Draw(t, "names")
+
+		condensed := UnsplitList(names)
+		got, err := SplitList(condensed)
+		if err != nil {
+			t.Fatalf("SplitList(UnsplitList(%q)) = SplitList(%q) error = %v", names, condensed, err)
+		}
+		slices.Sort(got)
+
+		if diff := cmp.Diff(uniqueSorted(names), got, cmpopts.EquateEmpty()); diff != "" {
+			t.Fatalf("SplitList(UnsplitList(%q)) = SplitList(%q) mismatch (-want +got):\n%s", names, condensed, diff)
 		}
 	})
 }

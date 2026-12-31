@@ -21,6 +21,10 @@ func (b *Bridge) NewNetflow(timeout int) (*gonetflow.Netflow, error) {
 
 	log.Info("creating netflow on bridge %v", b.Name)
 
+	if b.destroyed() {
+		return nil, fmt.Errorf("bridge %v is destroyed", b.Name)
+	}
+
 	if b.nf != nil {
 		return nil, fmt.Errorf("bridge already has a netflow object")
 	}
@@ -46,6 +50,7 @@ func (b *Bridge) NewNetflow(timeout int) (*gonetflow.Netflow, error) {
 	}
 
 	if _, err := ovsCmdWrapper(args); err != nil {
+		nf.Stop()
 		return nil, fmt.Errorf("enable netflow failed: %v", err)
 	}
 
@@ -66,7 +71,8 @@ func (b *Bridge) GetNetflow() (*gonetflow.Netflow, error) {
 	return b.nf, nil
 }
 
-// DestroyNetflow destroys the active netflow.
+// DestroyNetflow destroys the active netflow. It waits until the netflow files
+// are closed and returns their errors.
 func (b *Bridge) DestroyNetflow() error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -74,14 +80,13 @@ func (b *Bridge) DestroyNetflow() error {
 	return b.destroyNetflow()
 }
 
+// destroyNetflow keeps b.nf only when Open vSwitch fails.
 func (b *Bridge) destroyNetflow() error {
 	log.Info("destroying netflow on %v", b.Name)
 
 	if b.nf == nil {
 		return ErrNoNetflow
 	}
-
-	b.nf.Stop()
 
 	// disconnect openvswitch from netflow object
 	args := []string{
@@ -95,9 +100,10 @@ func (b *Bridge) destroyNetflow() error {
 		return fmt.Errorf("destroy netflow failed: %v", err)
 	}
 
+	err := b.nf.Stop()
 	b.nf = nil
 
-	return nil
+	return err
 }
 
 // SetNetflowTimeout updates the timeout on the active netflow.

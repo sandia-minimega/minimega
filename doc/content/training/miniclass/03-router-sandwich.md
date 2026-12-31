@@ -369,9 +369,10 @@ The command file below holds everything above.
 
 The file leaves behind one thing: the response files that `cc` wrote under
 `/tmp/minimega/files/sandwich/`. Command ids start again at 1 in a new
-namespace, so a later `cc responses 4` prints the old output of the same id. The
-scripts that read responses therefore follow `namespace sandwich` with
-`clear cc responses`. Do the same whenever you rebuild an experiment by hand.
+namespace, so `cc responses` prints the old output of an id until a new command
+reuses it. The scripts that read responses therefore follow
+`namespace sandwich` with `clear cc responses`. Do the same whenever you
+rebuild an experiment by hand.
 
 Run the file with `read <path>` at the prompt or with
 `sudo minimega -e read <path>` from a shell.

@@ -124,7 +124,7 @@ func TestMinicccReconnectsAfterBadMessage(t *testing.T) {
 	s.RegisterVM(&muxVM{uuid: uuid})
 
 	sock := filepath.Join(dir, "ron.sock")
-	if err := s.ListenUnix(sock); err != nil {
+	if err := s.ListenUnix(sock, uuid); err != nil {
 		t.Fatal(err)
 	}
 	proxy := startMuxProxy(t, filepath.Join(dir, "proxy.sock"), sock)

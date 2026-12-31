@@ -174,7 +174,7 @@ router r0 route static 0.0.0.0/0 10.0.0.254
 router r0 route static 2001:db8:2::/64 2001:db8::2
 ```
 
-A third argument names the route, so that OSPF and BGP export filters can refer to it. To define a named prefix only to advertise it, use `0` as the next hop, as in `router r0 route static 10.0.0.0/24 0 lan-routes`.
+A third argument names the route, so that OSPF and BGP export filters can refer to it. To define a named IPv4 prefix only to advertise it, use `0` as the next hop, as in `router r0 route static 10.0.0.0/24 0 lan_routes`.
 
 ### OSPF
 
@@ -191,8 +191,8 @@ To advertise a prefix without running OSPF on the interface that carries it, or 
 
 ```minimega
 router r0 route ospf 0 export 10.0.0.0/24
-router r0 route static 0.0.0.0/0 10.0.0.254 default-route
-router r0 route ospf 0 export default-route
+router r0 route static 0.0.0.0/0 10.0.0.254 default_route
+router r0 route ospf 0 export default_route
 ```
 
 #### Link cost and other interface options
@@ -211,15 +211,15 @@ router routerA commit
 A BGP session is a named process with a local address and AS, a neighbor address and AS, and an export policy. `export all all` re-advertises the routes that the router learned over BGP, and `export filter <name>` advertises only a named static route. `rrclient` marks the neighbor as a route-reflector client:
 
 ```minimega
-router r1 route static 10.0.0.0/24 0 r1-lan
-router r1 route bgp to-r2 local 10.0.0.1 100
-router r1 route bgp to-r2 neighbor 10.0.1.1 200
-router r1 route bgp to-r2 export filter r1-lan
+router r1 route static 10.0.0.0/24 0 r1_lan
+router r1 route bgp to_r2 local 10.0.0.1 100
+router r1 route bgp to_r2 neighbor 10.0.1.1 200
+router r1 route bgp to_r2 export filter r1_lan
 
-router r2 route bgp to-r1 local 10.0.1.1 200
-router r2 route bgp to-r1 neighbor 10.0.0.1 100
-router r2 route bgp to-r1 export all all
-router r2 route bgp to-r1 rrclient
+router r2 route bgp to_r1 local 10.0.1.1 200
+router r2 route bgp to_r1 neighbor 10.0.0.1 100
+router r2 route bgp to_r1 export all all
+router r2 route bgp to_r1 rrclient
 ```
 
 !!! note "`export all` takes a trailing token"
@@ -254,7 +254,7 @@ router fw0 fw chain allow-http apply out 0
 
 Most subcommands have a `clear router <vm> ...` counterpart that removes that piece of the description, for example `clear router r0 dhcp 192.168.1.0` or `clear router r0 fw`. [`clear router`](../reference/minimega.md#clear-router) lists all of them.
 
-`clear router r0` clears everything except the gateway, the upstream DNS server, and the log level. To clear the first two, run `clear router r0 gw` and `clear router r0 upstream`. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
+`clear router r0` clears everything except the log level. `clear router` forgets every router in the namespace. Clearing only edits the description, so commit to make the router match.
 
 ## A first router
 

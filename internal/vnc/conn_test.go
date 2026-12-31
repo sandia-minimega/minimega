@@ -19,6 +19,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // fakeRFB is a fake RFB 3.3 server for tests of the minimega client.
@@ -50,6 +52,14 @@ func (f *fakeRFB) closeConns() {
 	for _, c := range f.conns {
 		c.Close()
 	}
+}
+
+// connCount returns the count of connections that the server accepted.
+func (f *fakeRFB) connCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return len(f.conns)
 }
 
 // listen starts the server on a loopback port and returns its address.
@@ -449,7 +459,7 @@ func TestDialClearsDeadline(t *testing.T) {
 }
 
 // A server name above maxCutText gives an error before the client allocates
-// the name.
+// the name. A name at the limit is read.
 func TestConnServerNameLimit(t *testing.T) {
 	client, server := net.Pipe()
 	t.Cleanup(func() {
@@ -489,6 +499,17 @@ func TestConnServerNameLimit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("handshake = %v, want a limit error", err)
 	}
+
+	hello := serverHello(4, 4)
+	hello = binary.BigEndian.AppendUint32(hello[:36], maxCutText)
+	hello = append(hello, make([]byte, maxCutText)...)
+	c, err := newConn(&scriptConn{r: bytes.NewReader(hello)}, time.Now().Add(testTimeout))
+	if err != nil {
+		t.Fatalf("handshake with a name of %d bytes: %v", maxCutText, err)
+	}
+	if len(c.s.Name) != maxCutText {
+		t.Errorf("server name has %d bytes, want %d", len(c.s.Name), maxCutText)
+	}
 }
 
 // dialTCP stops at the deadline. A deadline that has passed gives a timeout
@@ -518,4 +539,156 @@ func TestDialTCPDeadline(t *testing.T) {
 		t.Fatalf("dialTCP with a deadline in the future: %v", err)
 	}
 	c.Close()
+}
+
+// scriptConn is a net.Conn that reads a fixed server stream. It keeps each
+// Write, and Write number failAt, from 1, fails.
+type scriptConn struct {
+	net.Conn // nil, for the methods that no test needs
+
+	r      io.Reader
+	writes [][]byte
+	failAt int
+	closed int
+}
+
+func (c *scriptConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
+func (c *scriptConn) Write(b []byte) (int, error) {
+	c.writes = append(c.writes, bytes.Clone(b))
+	if len(c.writes) == c.failAt {
+		return 0, errWriteLimit
+	}
+	return len(b), nil
+}
+
+func (c *scriptConn) Close() error {
+	c.closed++
+	if r, ok := c.r.(io.Closer); ok {
+		return r.Close()
+	}
+	return nil
+}
+
+func (c *scriptConn) SetDeadline(time.Time) error      { return nil }
+func (c *scriptConn) SetWriteDeadline(time.Time) error { return nil }
+
+// serverHello returns the bytes of a server in a good handshake, with a
+// desktop of w x h.
+func serverHello(w, h uint16) []byte {
+	b := []byte("RFB 003.003\n")
+	b = append(b, 0, 0, 0, securityNone)
+	b = binary.BigEndian.AppendUint16(b, w)
+	b = binary.BigEndian.AppendUint16(b, h)
+
+	var pf bytes.Buffer
+	binary.Write(&pf, binary.BigEndian, clientFormat)
+	b = append(b, pf.Bytes()...)
+
+	return append(b, "\x00\x00\x00\x04fake"...)
+}
+
+// serverRefusal returns the bytes of a server that refuses the connection.
+func serverRefusal() []byte {
+	return []byte("RFB 003.003\n\x00\x00\x00\x00\x00\x00\x00\x08too many")
+}
+
+// The client names the field in which the server stream ends, closes the
+// connection, and answers only the fields that it got.
+func TestConnHandshakeTruncated(t *testing.T) {
+	type field struct {
+		end  int // offset after the field
+		want string
+	}
+	tests := []struct {
+		name     string
+		stream   []byte
+		from     int
+		fields   []field
+		complete string // error of the full stream, empty for none
+	}{
+		{"accept", serverHello(4, 4), 0, []field{
+			{12, "invalid server version"},
+			{16, "security type"},
+			{18, "width"},
+			{20, "height"},
+			{36, "pixel format"},
+			{40, "name length"},
+			{44, "unable to read name"},
+		}, ""},
+		{"refusal", serverRefusal(), 16, []field{{28, "server refused the connection"}}, `"too many"`},
+	}
+
+	version, clientInit := []byte("RFB 003.003\n"), []byte{1}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if last := tt.fields[len(tt.fields)-1].end; last != len(tt.stream) {
+				t.Fatalf("the fields end at %d, the stream has %d bytes", last, len(tt.stream))
+			}
+
+			for n := tt.from; n < len(tt.stream); n++ {
+				want := tt.fields[0].want
+				for _, f := range tt.fields {
+					if n < f.end {
+						want = f.want
+						break
+					}
+				}
+
+				var writes [][]byte
+				if n >= 12 {
+					writes = append(writes, version)
+				}
+				if n >= 16 && tt.complete == "" {
+					writes = append(writes, clientInit)
+				}
+
+				sc := &scriptConn{r: bytes.NewReader(tt.stream[:n])}
+				c, err := newConn(sc, time.Now().Add(testTimeout))
+				if c != nil || err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%d bytes: newConn = %v, %v; want an error with %q", n, c, err, want)
+				}
+				if sc.closed != 1 {
+					t.Errorf("%d bytes: connection closed %d times, want 1", n, sc.closed)
+				}
+				if diff := cmp.Diff(writes, sc.writes); diff != "" {
+					t.Errorf("%d bytes: client writes (-want +got):\n%s", n, diff)
+				}
+			}
+
+			sc := &scriptConn{r: bytes.NewReader(tt.stream)}
+			_, err := newConn(sc, time.Now().Add(testTimeout))
+			if tt.complete == "" && (err != nil || sc.closed != 0) {
+				t.Errorf("full stream: %v, closed %d times; want an open connection", err, sc.closed)
+			}
+			if tt.complete != "" && (err == nil || !strings.Contains(err.Error(), tt.complete)) {
+				t.Errorf("full stream: %v, want an error with %q", err, tt.complete)
+			}
+		})
+	}
+}
+
+// A failed write in the handshake ends it and closes the connection.
+func TestConnHandshakeWriteErrors(t *testing.T) {
+	for i, want := range []string{
+		"write limit",
+		"write limit",
+		"unable to set pixel format: unable to write message: write limit",
+		"unable to set encodings: unable to write message: write limit",
+	} {
+		failAt := i + 1
+
+		sc := &scriptConn{r: bytes.NewReader(serverHello(4, 4)), failAt: failAt}
+		c, err := newConn(sc, time.Now().Add(testTimeout))
+		if c != nil || err == nil || err.Error() != want {
+			t.Errorf("write %d fails: newConn = %v, %v; want the error %q", failAt, c, err, want)
+		}
+		if sc.closed != 1 {
+			t.Errorf("write %d fails: connection closed %d times, want 1", failAt, sc.closed)
+		}
+		if len(sc.writes) != failAt {
+			t.Errorf("write %d fails: %d writes, want no later write", failAt, len(sc.writes))
+		}
+	}
 }
