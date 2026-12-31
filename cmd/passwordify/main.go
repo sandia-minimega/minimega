@@ -24,6 +24,9 @@ var (
 	f_passwordless = flag.Bool("passwordless", true, "True if image should contain its own id_rsa.pub in authorized_keys for passwordless ssh between nodes")
 )
 
+// geteuid is os.Geteuid; tests replace it.
+var geteuid = os.Geteuid
+
 func usage() {
 	fmt.Println("usage: passwordify [option]... [source initramfs] [destination initramfs]")
 	fmt.Println("\nThe root password is prompted for on a terminal, or read from the first line of stdin otherwise.")
@@ -42,7 +45,7 @@ func main() {
 	}
 
 	// chroot requires root
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		log.Fatalln("passwordify must be run as root")
 	}
 
@@ -183,7 +186,7 @@ func checkPassword(pw string) error {
 
 // unpack extracts the gzipped cpio archive source into dir.
 func unpack(source, dir string) error {
-	cmd := exec.Command("bash", "-c", "set -o pipefail; zcat -- \"$1\" | cpio -idm --quiet", "unpack", source)
+	cmd := exec.Command("bash", "-c", "set -o pipefail; zcat -- \"$1\" | cpio -idm --quiet --no-absolute-filenames", "unpack", source)
 	cmd.Dir = dir
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("unable to unpack %v: %w: %s", source, err, output)
@@ -203,7 +206,7 @@ func repack(dir, destination string) error {
 
 // setPassword runs passwd in the image to set root's password.
 func setPassword(dir, password string) error {
-	cmd := exec.Command(process("chroot"), dir, "passwd")
+	cmd := exec.Command(externalProcesses["chroot"], dir, "passwd")
 	cmd.Stdin = strings.NewReader(password + "\n" + password + "\n")
 	output, err := cmd.CombinedOutput()
 	log.Info("passwd: %s", output)
@@ -299,7 +302,7 @@ func addPasswordless(root *os.Root) error {
 	defer os.RemoveAll(kdir)
 
 	keyfile := filepath.Join(kdir, "id_rsa")
-	cmd := exec.Command(process("ssh-keygen"), "-q", "-t", "rsa", "-f", keyfile, "-N", "")
+	cmd := exec.Command(externalProcesses["ssh-keygen"], "-q", "-t", "rsa", "-f", keyfile, "-N", "")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("ssh-keygen: %w: %s", err, output)
 	}
@@ -319,7 +322,15 @@ func addPasswordless(root *os.Root) error {
 	if err := writeFile(root, "root/.ssh/id_rsa.pub", pub, os.O_TRUNC, 0644); err != nil {
 		return err
 	}
-	return writeFile(root, "root/.ssh/authorized_keys", pub, os.O_APPEND, 0600)
+
+	// the existing keys may not end with a newline
+	const authorized = "root/.ssh/authorized_keys"
+	if keys, err := readFile(root, authorized); err == nil && len(keys) > 0 && keys[len(keys)-1] != '\n' {
+		pub = append([]byte("\n"), pub...)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeFile(root, authorized, pub, os.O_APPEND, 0600)
 }
 
 // mkdirSSH creates root/.ssh in the image if it does not exist.

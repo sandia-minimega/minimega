@@ -54,7 +54,8 @@ func listEths(dir string) ([]string, error) {
 	var names []string
 	for _, n := range dirs {
 		name := n.Name()
-		if name == "lo" || fallbackTunnels[name] {
+		// the bonding module adds a file, bonding_masters
+		if name == "lo" || fallbackTunnels[name] || n.Type().IsRegular() {
 			continue
 		}
 		// skip non-Ethernet devices such as tunnels; keep the interface if

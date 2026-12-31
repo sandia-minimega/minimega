@@ -47,6 +47,9 @@ var (
 	FileFlag    string
 )
 
+// exit ends the process. Tests replace it to observe a fatal exit.
+var exit = os.Exit
+
 func init() {
 	// Add non-builtin flag type
 	flag.Var(&LevelFlag, "level", "set log level: [debug, info, warn, error, fatal]")
@@ -142,9 +145,12 @@ func GetLevel(name string) (Level, error) {
 }
 
 // Log all input from an io.Reader, splitting on lines, until EOF. LogAll
-// starts a goroutine and returns immediately.
-func LogAll(i io.Reader, level Level, name string) {
+// starts a goroutine and returns immediately. The returned channel is closed
+// after the last line is logged.
+func LogAll(i io.Reader, level Level, name string) <-chan struct{} {
+	done := make(chan struct{})
 	go func(i io.Reader, level Level, name string) {
+		defer close(done)
 		r := bufio.NewReader(i)
 		for {
 			d, err := r.ReadString('\n')
@@ -152,13 +158,14 @@ func LogAll(i io.Reader, level Level, name string) {
 				log(level, name, "%s", d)
 			}
 			if level == FATAL {
-				os.Exit(1)
+				exit(1)
 			}
 			if err != nil {
 				break
 			}
 		}
 	}(i, level, name)
+	return done
 }
 
 // Setup log according to flags and OS.
@@ -177,12 +184,12 @@ func Init() {
 		err := os.MkdirAll(filepath.Dir(FileFlag), 0755)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			exit(1)
 		}
 		logfile, err := os.OpenFile(FileFlag, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0660)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			exit(1)
 		}
 
 		AddLogger("file", logfile, LevelFlag, false)
@@ -277,7 +284,7 @@ func Error(format string, arg ...interface{}) {
 func Fatal(format string, arg ...interface{}) {
 	log(FATAL, "", format, arg...)
 
-	os.Exit(1)
+	exit(1)
 }
 
 func Debugln(arg ...interface{}) {
@@ -299,5 +306,5 @@ func Errorln(arg ...interface{}) {
 func Fatalln(arg ...interface{}) {
 	logln(FATAL, "", arg...)
 
-	os.Exit(1)
+	exit(1)
 }

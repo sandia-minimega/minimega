@@ -37,37 +37,9 @@ type FramebufferUpdate struct {
 	Rectangles []Rectangle
 }
 
-type PixelFilter int
-
-const (
-	CopyFilter PixelFilter = iota
-	PaletteFilter
-	GradientFilter
-)
-
-type vncPixelFormat struct {
-	BitsPerPixel, Depth, BigEndianFlag, TrueColorFlag uint8
-	RedMax, GreenMax, BlueMax                         uint16
-	RedShift, GreenShift, BlueShift                   uint8
-	Padding                                           [3]byte
-}
-
 var (
 	f_port = flag.Int("port", 9004, "port to start rfbplay webservice (directory mode only)")
 )
-
-var pixelFormat = vncPixelFormat{
-	BitsPerPixel:  0x20,
-	Depth:         0x18,
-	BigEndianFlag: 0x0,
-	TrueColorFlag: 0x1,
-	RedMax:        0xff,
-	GreenMax:      0xff,
-	BlueMax:       0xff,
-	RedShift:      0x10,
-	GreenShift:    0x8,
-	BlueShift:     0x0,
-}
 
 func usage() {
 	fmt.Println("Usage:")
@@ -76,16 +48,18 @@ func usage() {
 	flag.PrintDefaults()
 }
 
-// readFile decodes the gzip recording in f and sends each update on the
-// returned channel. It closes the channel at the end of the recording, on an
-// error, or when ctx is canceled. It does not close f.
-func readFile(ctx context.Context, f io.Reader) (<-chan *FramebufferUpdate, error) {
+// readFile decodes the gzip recording in f and sends each update on the first
+// channel. It closes that channel at the end of the recording, on an error, or
+// when ctx is canceled; the second channel then has the error, if any. It does
+// not close f.
+func readFile(ctx context.Context, f io.Reader) (<-chan *FramebufferUpdate, <-chan error, error) {
 	gzipReader, err := gzip.NewReader(f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	reader := NewRecordingReader(bufio.NewReader(gzipReader))
 	output := make(chan *FramebufferUpdate)
+	failed := make(chan error, 1)
 
 	go func() {
 		defer close(output)
@@ -93,9 +67,13 @@ func readFile(ctx context.Context, f io.Reader) (<-chan *FramebufferUpdate, erro
 		for {
 			update, err := readUpdate(reader)
 			if err != nil {
-				if err != io.EOF {
-					log.Errorln("error decoding recording:", err)
+				if reader.err == io.EOF {
+					// a stopped recording can cut the last message
+					log.Debugln("end of the recording:", err)
+					return
 				}
+				log.Errorln("error decoding recording:", err)
+				failed <- err
 				return
 			}
 
@@ -107,24 +85,30 @@ func readFile(ctx context.Context, f io.Reader) (<-chan *FramebufferUpdate, erro
 		}
 	}()
 
-	return output, nil
+	return output, failed, nil
 }
 
+// readUpdate reads the next framebuffer update, skipping other server
+// messages. It returns io.EOF at the end of the recording.
 func readUpdate(reader *RecordingReader) (*FramebufferUpdate, error) {
-	// Decode the message type
-	var mType uint8
-	if err := binary.Read(reader, binary.BigEndian, &mType); err != nil {
-		if err == io.EOF {
-			return nil, err // No more updates
+	for {
+		// Decode the message type
+		var mType uint8
+		if err := binary.Read(reader, binary.BigEndian, &mType); err != nil {
+			if err == io.EOF {
+				return nil, err // No more updates
+			}
+			return nil, errors.New("unable to decode message type")
 		}
-		return nil, errors.New("unable to decode message type")
-	}
 
-	log.Debugln("message type:", mType)
+		log.Debugln("message type:", mType)
 
-	// Skip message that aren't framebuffer updates
-	if mType != 0 {
-		return nil, errors.New("unable to decode, found non-framebuffer update")
+		if mType == 0 {
+			break
+		}
+		if err := skipMessage(reader, mType); err != nil {
+			return nil, err
+		}
 	}
 
 	update := &FramebufferUpdate{Elapsed: reader.Elapsed()}
@@ -166,6 +150,9 @@ func readUpdate(reader *RecordingReader) (*FramebufferUpdate, error) {
 			err = fmt.Errorf("unaccepted encoding: %d", rect.EncodingType)
 		}
 
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF // io.EOF is only for an end between messages
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -176,11 +163,58 @@ func readUpdate(reader *RecordingReader) (*FramebufferUpdate, error) {
 	return update, nil
 }
 
+// maxCutText is the longest cut text. A longer one means damaged data, not a
+// recording that ends mid-message.
+const maxCutText = 16 << 20
+
+// skipMessage reads the rest of a server message that is not an update.
+func skipMessage(reader io.Reader, mType uint8) error {
+	var n int64
+	switch mType {
+	case 1: // SetColourMapEntries: 6 bytes for each color
+		var h struct {
+			_            uint8
+			First, Count uint16
+		}
+		if err := binary.Read(reader, binary.BigEndian, &h); err != nil {
+			return errors.New("unable to decode color map")
+		}
+		n = 6 * int64(h.Count)
+	case 2: // Bell
+	case 3: // ServerCutText: the length is negative in the extended form
+		var h struct {
+			_      [3]uint8
+			Length int32
+		}
+		if err := binary.Read(reader, binary.BigEndian, &h); err != nil {
+			return errors.New("unable to decode cut text")
+		}
+		n = max(int64(h.Length), -int64(h.Length))
+		if n > maxCutText {
+			return fmt.Errorf("cut text of %v bytes", n)
+		}
+	default:
+		return fmt.Errorf("unable to decode, found unknown message type %d", mType)
+	}
+
+	if _, err := io.CopyN(io.Discard, reader, n); err != nil {
+		return fmt.Errorf("unable to skip message type %d: %w", mType, err)
+	}
+	return nil
+}
+
 // serveTranscode serves the recordings in dir on ln and then calls run with
 // the URL of the recording name and out. The listener is ready before run
-// starts. serveTranscode closes ln when run returns.
+// starts. serveTranscode closes ln when run returns. It returns an error when
+// it could not read the recording to its end.
 func serveTranscode(ln net.Listener, dir, name, out string, run func(src, out string) error) error {
-	srv := &http.Server{Handler: &playbackServer{http.Dir(dir)}}
+	failed := make(chan error, 1)
+	srv := &http.Server{Handler: &playbackServer{root: http.Dir(dir), failed: func(err error) {
+		select {
+		case failed <- err:
+		default: // keep only the first error
+		}
+	}}}
 	defer srv.Close()
 
 	go func() {
@@ -191,7 +225,16 @@ func serveTranscode(ln net.Listener, dir, name, out string, run func(src, out st
 
 	src := &url.URL{Scheme: "http", Host: ln.Addr().String(), Path: "/" + name}
 
-	return run(src.String(), out)
+	if err := run(src.String(), out); err != nil {
+		return err
+	}
+
+	select {
+	case err := <-failed:
+		return fmt.Errorf("%v has only the recording before this error: %w", out, err)
+	default:
+		return nil
+	}
 }
 
 // transcodeFile serves the recording in on a free loopback port and calls
@@ -227,7 +270,7 @@ func main() {
 		addr := ":" + strconv.Itoa(*f_port)
 		log.Info("serving recordings from %s on %s", flag.Arg(0), addr)
 
-		http.Handle("/", &playbackServer{http.Dir(flag.Arg(0))})
+		http.Handle("/", &playbackServer{root: http.Dir(flag.Arg(0))})
 		log.Fatalln(http.ListenAndServe(addr, nil))
 	case 2: // transcode with ffmpeg
 		in := flag.Arg(0)
@@ -237,8 +280,5 @@ func main() {
 		if err := transcodeFile(in, out, transcode); err != nil {
 			log.Fatalln(err)
 		}
-	default:
-		usage()
-		os.Exit(1)
 	}
 }

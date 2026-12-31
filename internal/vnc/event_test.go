@@ -6,8 +6,12 @@ package vnc
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"os"
@@ -105,7 +109,8 @@ func TestParsePointerEventMask(t *testing.T) {
 	}
 }
 
-// ClickIt and ClickItEvent parse as a click. WaitForIt does not click.
+// ClickIt and ClickItEvent parse as a click. WaitForIt does not click. The
+// source of a base64 template is cut to 32 characters.
 func TestParseClickIt(t *testing.T) {
 	tmpl := b64PNG(t, noiseImage(3, 2, 1))
 
@@ -122,6 +127,9 @@ func TestParseClickIt(t *testing.T) {
 		}
 		if w.Click != click || w.Timeout != 2*time.Second || w.Template.Bounds() != image.Rect(0, 0, 3, 2) {
 			t.Errorf("parse %v = click %v, timeout %v, bounds %v", name, w.Click, w.Timeout, w.Template.Bounds())
+		}
+		if want := tmpl[:29] + "..."; w.Source != want {
+			t.Errorf("parse %v = source %q, want %q", name, w.Source, want)
 		}
 	}
 }
@@ -149,6 +157,106 @@ func TestParseTemplatePathFirst(t *testing.T) {
 
 	if _, err := parseEvent("WaitForIt,1s,missing.png"); err == nil || !strings.Contains(err.Error(), "missing.png") {
 		t.Errorf("parse of a missing file: %v, want an error that names the file", err)
+	}
+}
+
+// pngHeader returns a PNG whose header has the size w x h, with the pixels of
+// a 2x2 image.
+func pngHeader(t *testing.T, w, h uint32) []byte {
+	t.Helper()
+
+	b, err := base64.StdEncoding.DecodeString(b64PNG(t, noiseImage(2, 2, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint32(b[16:], w)
+	binary.BigEndian.PutUint32(b[20:], h)
+	binary.BigEndian.PutUint32(b[29:], crc32.ChecksumIEEE(b[12:29]))
+
+	return b
+}
+
+// jpegHeader returns a JPEG whose header has the size w x h, with the pixels
+// of a 2x2 image.
+func jpegHeader(t *testing.T, w, h uint16) []byte {
+	t.Helper()
+
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, noiseImage(2, 2, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	// the size comes after the SOF0 marker, the length, and the precision
+	i := bytes.Index(b.Bytes(), []byte{0xff, 0xc0})
+	if i < 0 {
+		t.Fatal("JPEG has no SOF0 marker")
+	}
+	binary.BigEndian.PutUint16(b.Bytes()[i+5:], h)
+	binary.BigEndian.PutUint16(b.Bytes()[i+7:], w)
+
+	return b.Bytes()
+}
+
+// A template at the limit of the width, the height, or the pixels decodes.
+func TestDecodeTemplateLimit(t *testing.T) {
+	enc := png.Encoder{CompressionLevel: png.NoCompression}
+
+	for _, size := range []image.Point{{65535, 1}, {1, 65535}, {4096, 4096}} {
+		var b bytes.Buffer
+		if err := enc.Encode(&b, image.NewGray(image.Rectangle{Max: size})); err != nil {
+			t.Fatal(err)
+		}
+
+		img, err := decodeTemplate(b.Bytes())
+		if err != nil {
+			t.Errorf("template of %v: %v", size, err)
+			continue
+		}
+		if got := img.Bounds().Size(); got != size {
+			t.Errorf("template of %v decodes as %v", size, got)
+		}
+	}
+}
+
+// parseEvent names what is wrong in a line.
+func TestParseEventErrors(t *testing.T) {
+	dir := t.TempDir()
+	text := filepath.Join(dir, "text.png")
+	if err := os.WriteFile(text, []byte("not an image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wait := func(b []byte) string { return "WaitForIt,1s," + base64.StdEncoding.EncodeToString(b) }
+
+	tests := []struct{ name, line, want string }{
+		{"key values", "KeyEvent,true", "expected 2 values for KeyEvent, got 1"},
+		{"pointer values", "PointerEvent,1,2,3,4", "expected 3 values for PointerEvent, got 4"},
+		{"load values", "LoadFile", "expected 1 values for LoadFile, got 0"},
+		{"wait values", "WaitForIt,1s", "expected 2 values for WaitForIt, got 1"},
+		{"click values", "ClickIt,1s,a,b", "expected 2 values for ClickIt, got 3"},
+		{"bool", "KeyEvent,down,a", `invalid KeyEvent: strconv.ParseBool: parsing "down"`},
+		{"key", "KeyEvent,true,NoSuchKey", "unknown key: `NoSuchKey`"},
+		{"mask", "PointerEvent,m,1,2", `invalid PointerEvent: strconv.ParseUint: parsing "m"`},
+		{"x", "PointerEvent,0,x,2", `invalid PointerEvent: strconv.ParseUint: parsing "x"`},
+		{"y", "PointerEvent,0,1,65536", `invalid PointerEvent: strconv.ParseUint: parsing "65536"`},
+		{"timeout", "ClickIt,soon,abcd", "invalid timeout for ClickIt"},
+		{"template folder", "WaitForIt,1s," + dir, "is a directory"},
+		{"template file", "WaitForIt,1s," + text, "template " + text + ": image: unknown format"},
+		{"template base64", "WaitForIt,1s,abcd", "base64 template: image: unknown format"},
+		{"template size", wait(pngHeader(t, 4097, 4096)), "image size 4097x4096 is not supported"},
+		{"template width", wait(pngHeader(t, 65536, 1)), "image size 65536x1 is not supported"},
+		{"template height", wait(pngHeader(t, 1, 65536)), "image size 1x65536 is not supported"},
+		{"template with no width", wait(jpegHeader(t, 0, 2)), "image size 0x2 is not supported"},
+		{"template with no height", wait(jpegHeader(t, 2, 0)), "image size 2x0 is not supported"},
+		{"event", "Scroll,1", "invalid event specified"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, err := parseEvent(tt.line)
+			if e != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("parseEvent = %#v, %v; want an error with %q", e, err, tt.want)
+			}
+		})
 	}
 }
 

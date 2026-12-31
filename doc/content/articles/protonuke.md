@@ -31,7 +31,8 @@ protonuke -http 10.0.0.0/24,mail.example.com,2001:db8::10
 ```
 
 A subnet expands to every address in it except the network and broadcast
-addresses, so a `/24` contributes 254 targets. Each enabled client protocol runs
+addresses, so a `/24` contributes 254 targets. The largest subnet is a `/8` for
+IPv4 and a `/104` for IPv6. Each enabled client protocol runs
 its own loop. Before every action, the loop sleeps for a random interval, drawn
 from a normal distribution with mean `-u` and standard deviation `-s` and
 clamped to `[-min, -max]`. Then the loop picks one target at random from the
@@ -64,7 +65,7 @@ General:
 | `-max` | `1m` | Longest allowed interval. |
 | `-report` | `10s` | Time between statistics reports. `0` disables them. |
 | `-ipv4` | `true` | Use IPv4. |
-| `-ipv6` | `true` | Use IPv6. Disable one of the two to force the other. At least one must stay enabled. |
+| `-ipv6` | `true` | Use IPv6. Disable one of the two to force the other. At least one must stay enabled. The DNS, IRC, FTP, and FTPS clients and servers ignore both flags. |
 | `-tlsversion` | | Highest TLS version the HTTPS and FTPS clients will negotiate: `tls1.0`, `tls1.1`, or `tls1.2`. |
 | `-level`, `-logfile`, `-v` | `error`, none, `true` | Logging. |
 
@@ -94,7 +95,7 @@ SMTP:
 | `-smtp` | `false` | Enable SMTP (port 25). |
 | `-smtptls` | `true` | Client: attempt `STARTTLS` on each connection. If it fails, fall back to plaintext. |
 | `-smtpmail <file>` | | Client: JSON file of messages to send instead of the built-in corpus. |
-| `-smtpuser <user>` | | Accepted for compatibility. The current code does not use it. |
+| `-smtpuser <user>` | | Client: recipient, at the target host, for messages with an empty `To`. |
 
 IRC:
 
@@ -131,7 +132,8 @@ The client requests `http://<target>/` (or `https://`), reads the body, and
 fetches every `src=` reference that it finds (images, scripts, style sheets). It
 adds every `href=` link to a cache of up to 128 URLs. The next request picks a
 random entry from that cache, so the client moves through a site instead of
-reloading its front page. Connections use a 30-second dial timeout.
+reloading its front page. Links, `src=` references, and redirects can take the
+client to hosts that are not targets. Connections use a 30-second dial timeout.
 
 The server listens on port 80 and 443. Without `-httproot`, every `GET` returns
 a generated page with a heading, the request URI, three random links back to the
@@ -186,8 +188,8 @@ Messages come from a built-in corpus or from a `-smtpmail` JSON file:
 ]
 ```
 
-An empty `To` becomes a random user at the target host, and an empty `From`
-becomes a random user at `protonuke.org`. `File` names a file to attach,
+An empty `To` becomes the `-smtpuser` user at the target host, or a random user
+without that flag. An empty `From` becomes a random user at `protonuke.org`. `File` names a file to attach,
 base64-encoded in a MIME part. If `File` is a directory, protonuke chooses a
 random file inside it for each message. With `-smtptls` (the default), the
 client tries `STARTTLS`. If the server declines, the client continues in

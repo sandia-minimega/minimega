@@ -42,7 +42,7 @@ the U.S. Government retains certain rights in this software.
 `
 
 func usage() {
-	fmt.Println(banner)
+	fmt.Print(banner + "\n")
 	fmt.Println("usage: miniccc.exe [option]... ")
 	flag.PrintDefaults()
 }

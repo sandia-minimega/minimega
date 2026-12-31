@@ -17,7 +17,6 @@ import (
 // RePwdPath is the default expression for matching files in the current working directory
 var (
 	RePwdPath = regexp.MustCompile(`\"(.*)\"`)
-	HitFunc func()
 )
 
 
@@ -40,10 +39,13 @@ type FTP struct {
 	dataEncryption bool
 	reader *bufio.Reader
 	writer *bufio.Writer
+
+	hit func()
 }
 
+// HitCallback sets the function that counts the commands of this connection.
 func (ftp *FTP) HitCallback (fn func()) {
-	HitFunc = fn
+	ftp.hit = fn
 }
 
 // Close ends the FTP connection
@@ -388,7 +390,9 @@ func (ftp *FTP) send(command string, arguments ...interface{}) error {
 		return err
 	}
 
-	HitFunc()
+	if ftp.hit != nil {
+		ftp.hit()
+	}
 
 	return nil
 }

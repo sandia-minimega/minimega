@@ -196,16 +196,19 @@ func (irc *Connection) setupCallbacks() {
 	// NICK Define a nickname.
 	// Set irc.nickcurrent to the new nick actually used in this connection.
 	irc.AddCallback("NICK", func(e *Event) {
-		if e.Nick == irc.nick {
-			irc.Lock()
-			irc.nickcurrent = e.Message()
-			irc.Unlock()
+		irc.Lock()
+		defer irc.Unlock()
+		if nick := e.Message(); nick != "" && e.Nick == irc.nick {
+			irc.nickcurrent = nick
 		}
 	})
 
 	// 1: RPL_WELCOME "Welcome to the Internet Relay Network <nick>!<user>@<host>"
 	// Set irc.nickcurrent to the actually used nick in this connection.
 	irc.AddCallback("001", func(e *Event) {
+		if len(e.Arguments) == 0 || e.Arguments[0] == "" {
+			return
+		}
 		irc.Lock()
 		irc.nickcurrent = e.Arguments[0]
 		irc.Unlock()

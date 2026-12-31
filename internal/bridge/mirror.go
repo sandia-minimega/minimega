@@ -11,6 +11,11 @@ import (
 	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
+type tapMirror struct {
+	src       string // empty for a mirror of the whole bridge
+	namespace string
+}
+
 // CreateMirror mirrors traffic. src is the tap to mirror, an empty src implies
 // mirroring the entire bridge. dst is the tap to mirror to, which must already
 // exist. namespace owns the mirror.
@@ -18,7 +23,32 @@ func (b *Bridge) CreateMirror(src, dst, namespace string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
 
-	return b.createMirror(src, dst, MirrorTags{Namespace: namespace, Kind: MirrorKindTap})
+	if err := b.createMirror(src, dst, MirrorTags{Namespace: namespace, Kind: MirrorKindTap}); err != nil {
+		return err
+	}
+
+	b.setTapMirror(dst, tapMirror{src: src, namespace: namespace})
+
+	return nil
+}
+
+// setTapMirror records the tap mirror to dst. Assumes bridgeLock is held.
+func (b *Bridge) setTapMirror(dst string, m tapMirror) {
+	if b.tapMirrors == nil {
+		b.tapMirrors = map[string]tapMirror{}
+	}
+	b.tapMirrors[dst] = m
+}
+
+// dropTapMirrors removes the tap mirrors from and to tap, whose port left the
+// bridge. Assumes bridgeLock is held.
+func (b *Bridge) dropTapMirrors(tap string) {
+	for dst, m := range b.tapMirrors {
+		if b.mirrors[dst] && (m.src == tap || dst == tap) {
+			log.Warn("the port of tap %v on bridge %v is gone, removing its mirror to %v", tap, b.Name, dst)
+			b.dropMirror(dst)
+		}
+	}
 }
 
 func (b *Bridge) createMirror(src, dst string, tags MirrorTags) error {
@@ -61,6 +91,21 @@ func (b *Bridge) createMirrorVLANs(src, dst string, vlans []int, tags MirrorTags
 	return nil
 }
 
+// MirrorOwner returns the namespace that owns the mirror to tap, or "" for a
+// capture's mirror. ok is false if no bridge has a mirror to tap.
+func (b Bridges) MirrorOwner(tap string) (namespace string, ok bool) {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	for _, br := range b.bridges {
+		if !br.destroyed() && br.mirrors[tap] {
+			return br.tapMirrors[tap].namespace, true
+		}
+	}
+
+	return "", false
+}
+
 func (b *Bridge) DestroyMirror(tap string) error {
 	bridgeLock.Lock()
 	defer bridgeLock.Unlock()
@@ -81,5 +126,7 @@ func (b *Bridge) destroyMirror(tap string) error {
 
 	b.forgetEdgeMirror(tap)
 	delete(b.mirrors, tap)
+	delete(b.tapMirrors, tap)
+	delete(b.leftMirrors, tap)
 	return nil
 }

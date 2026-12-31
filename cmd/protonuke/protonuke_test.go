@@ -1,17 +1,30 @@
 package main
 
 import (
-	"os"
+	"net"
 	"testing"
 	"time"
+
+	"github.com/stargrave/goircd"
+	"go.uber.org/goleak"
+
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
-// The clients under test loop forever, so the globals they read (hosts, keys,
-// flags) are set once here, before any of them starts.
 func TestMain(m *testing.M) {
-	hosts = map[string]string{"::1": "::1"}
-	keys = []string{"::1"}
 	*f_mean, *f_max = 2*time.Millisecond, 2*time.Millisecond
 	*f_channels = "#a"
-	os.Exit(m.Run())
+	f_httpImageSize, f_ftpFileSize = 1000, 1000
+
+	// the services log each error of a connection that a test ends
+	log.DelLogger("stderr")
+
+	// The goircd daemon cannot be stopped: one client starts its goroutines,
+	// which goleak then ignores. A room ends up to 10 s after its last user left.
+	conn, peer := net.Pipe()
+	peer.Close()
+	goircd.NewClient(conn).Processor(ircDaemon())
+
+	goleak.VerifyTestMain(m, goleak.IgnoreCurrent(),
+		goleak.IgnoreTopFunction("github.com/stargrave/goircd.(*Room).Processor"))
 }

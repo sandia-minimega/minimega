@@ -101,7 +101,7 @@ file later, each block explains itself.
 !!! warning "minitest clears the daemon"
     After each test, minitest runs `clear all` from `tests/epilog` on the
     daemon that it connects to. The run therefore destroys every VM and
-    namespace of that daemon.
+    namespace of that daemon and of the other nodes in its mesh.
 
 Start minimega from the same checkout with `images` in its environment, or
 set `images` at the prompt with `.env images /tmp/minimega/files`, which

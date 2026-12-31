@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -224,7 +225,7 @@ func streamFileFrom(t *testing.T, start time.Duration, chunks ...chunk) []image.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		(&playbackServer{fs}).ServeHTTP(w, req)
+		(&playbackServer{root: fs}).ServeHTTP(w, req)
 	}()
 	wait(t, done, "the handler")
 	wait(t, fs.closed, "the file to close")
@@ -330,11 +331,16 @@ func TestStreamBadFile(t *testing.T) {
 
 	fs := newTrackFS(dir)
 	w := newSyncWriter()
-	wait(t, serve(context.Background(), &playbackServer{fs}, w, "bad.fb"), "the handler")
+	var failed error
+	h := &playbackServer{root: fs, failed: func(err error) { failed = err }}
+	wait(t, serve(context.Background(), h, w, "bad.fb"), "the handler")
 	wait(t, fs.closed, "the file to close")
 
 	if code, _ := w.result(); code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want %d", code, http.StatusInternalServerError)
+	}
+	if failed != gzip.ErrHeader {
+		t.Errorf("failed got %v, want %v", failed, gzip.ErrHeader)
 	}
 }
 
@@ -372,7 +378,7 @@ func TestStreamClientDisconnect(t *testing.T) {
 
 	fs := newTrackFS(dir)
 	w := newSyncWriter()
-	done := serve(ctx, &playbackServer{fs}, w, "long.fb")
+	done := serve(ctx, &playbackServer{root: fs}, w, "long.fb")
 
 	wait(t, w.wrote, "the first frame")
 	cancel()
@@ -395,7 +401,7 @@ func TestStreamHTTPDisconnect(t *testing.T) {
 	handlerDone := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(handlerDone)
-		(&playbackServer{fs}).ServeHTTP(w, r)
+		(&playbackServer{root: fs}).ServeHTTP(w, r)
 	}))
 	defer srv.Close()
 
@@ -531,5 +537,104 @@ func TestRecordingReaderLeftover(t *testing.T) {
 	got, _ := io.ReadAll(r)
 	if string(got) != "cdefgh" {
 		t.Errorf("read %q, want %q", got, "cdefgh")
+	}
+}
+
+// Bug: rfbplay ended with status 0 when it could not read the recording to its end.
+// A normal stop can cut the last frame, and that is not an error.
+func TestServeTranscodeBadRecording(t *testing.T) {
+	frame := fbUpdate(rawRect(0, 0, 2, 2, testColor(1)))
+	for name, tc := range map[string]struct {
+		second []byte // the chunk after the first frame
+		cut    int    // bytes to remove from the end of the file
+		want   string
+	}{
+		"unknown message": {[]byte{9}, 0, "unknown message type 9"},
+		"cut frame":       {frame[:len(frame)-4], 0, "<nil>"},
+		"cut file":        {frame, 9, "unable to decode message type"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := filepath.Join(t.TempDir(), "a.fb")
+			writeRecording(t, in, chunk{0, frame}, chunk{0, tc.second})
+			b, err := os.ReadFile(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(in, b[:len(b)-tc.cut], 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			got := 0
+			err = transcodeFile(in, "out.mp4", func(src, out string) error {
+				resp, err := (&http.Client{Timeout: testTimeout}).Get(src)
+				if err != nil {
+					return err
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				got = len(frames(t, resp.Header.Get("Content-Type"), body))
+				return err
+			})
+			if !strings.Contains(fmt.Sprint(err), tc.want) {
+				t.Errorf("transcodeFile = %v, want %q", err, tc.want)
+			}
+			if want := 1 + min(tc.cut, 1); got != want {
+				t.Errorf("%d frames, want %d", got, want)
+			}
+		})
+	}
+}
+
+// The lists of two folders, a recording, and a file that does not exist.
+func TestServeDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "vm <1>"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRecording(t, filepath.Join(dir, "vm <1>", "a?.fb"), chunk{0, fbUpdate(rawRect(0, 0, 2, 2, testColor(1)))})
+	h := &playbackServer{root: http.Dir(dir)}
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+
+	for path, want := range map[string]string{
+		"/":              "<pre>\n<a href=\"vm%20%3C1%3E/\">vm &lt;1&gt;/</a>\n</pre>\n",
+		"/vm%20%3C1%3E/": "<pre>\n<a href=\"a%3F.fb\">a?.fb</a>\n</pre>\n",
+	} {
+		if w := get(path); w.Code != http.StatusOK || w.Body.String() != want {
+			t.Errorf("%v: status %d, %q, want 200 and %q", path, w.Code, w.Body, want)
+		}
+	}
+	// a bad offset plays from the start
+	for query, want := range map[string]int{"": 1, "?offset=0s": 1, "?offset=1s": 0, "?offset=soon": 1} {
+		w := get("/vm%20%3C1%3E/a%3F.fb" + query)
+		if got := frames(t, w.Header().Get("Content-Type"), w.Body.Bytes()); len(got) != want {
+			t.Errorf("recording%v: %d frames, want %d", query, len(got), want)
+		}
+	}
+	if w := get("/none.fb"); w.Code != http.StatusNotFound {
+		t.Errorf("no file: status %d, want 404", w.Code)
+	}
+}
+
+// A cut or wrong chunk is an error, not the end of the recording.
+func TestReadChunkErrors(t *testing.T) {
+	for _, tc := range []struct{ file, want string }{
+		{"0 1 2\r\n", "not two parts"},
+		{"x 1\r\na\r\n", "non-integer offset"},
+		{"0 x\r\na\r\n", "non-integer length"},
+		{"0 -1\r\n", "wrote 0/-1 bytes"},
+		{"0 " + strings.Repeat("1", 5000), "too long"},
+		{"0 1\r\nab\n", "missing `\\r`"},
+		{"0 1\r\na\rb", "missing `\\n`"},
+		{"0 2\r\n", "unexpected EOF"},
+		{"0 2\r\na", "unexpected EOF"},
+	} {
+		r := NewRecordingReader(bufio.NewReader(strings.NewReader(tc.file)))
+		if _, err := io.ReadAll(r); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%.20q: %v, want %q", tc.file, err, tc.want)
+		}
 	}
 }
