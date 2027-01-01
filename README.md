@@ -1,6 +1,8 @@
 minimega
 ========
 
+[![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/sandia-minimega/minimega?utm_source=oss&utm_medium=github&utm_campaign=sandia-minimega%2Fminimega&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)](https://coderabbit.ai)
+
 minimega is a tool for launching and managing virtual machines. It can run on
 your laptop or distributed across a cluster. minimega is fast, easy to deploy,
 and can scale to run on massive clusters with virtually no setup.
